@@ -99,7 +99,7 @@ pub fn new_ledger(records: Vec<ServiceRecoveryRecord>) -> RecoveryLedger {
 }
 
 /// Evaluates each tracked service in the ledger against current live proxy state.
-/// Only fields still equal to what 0Route wrote are eligible for automatic restoration.
+/// Only fields still equal to what NodalRoute wrote are eligible for automatic restoration.
 pub fn compute_recovery_plan(
     ledger: &RecoveryLedger,
     current_services: &[NetworkServiceProxy],

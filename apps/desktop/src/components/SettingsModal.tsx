@@ -88,7 +88,7 @@ export const SettingsModal: React.FC<Props> = ({
       >
         <div className="flex items-center justify-between border-b hig-hairline px-5 py-3.5">
           <div>
-            <h2 className="text-[15px] font-semibold">0Route 偏好设置</h2>
+            <h2 className="text-[15px] font-semibold">NodalRoute 偏好设置</h2>
             <p className="text-[11px] text-[var(--ds-text-secondary)]">
               默认全自动自适配运行；仅在需要时调整底层内核或参数
             </p>
@@ -137,7 +137,7 @@ export const SettingsModal: React.FC<Props> = ({
               <input
                 value={kPath}
                 onChange={(e) => setKPath(e.target.value)}
-                placeholder="添加 sing-box 二进制路径（或放入 ~/Library/Application Support/0Route/cores/）"
+                placeholder="添加 sing-box 二进制路径（或放入 ~/Library/Application Support/NodalRoute/cores/）"
                 className="flex-1 rounded-lg border hig-hairline bg-transparent px-2.5 py-1.5 text-xs"
               />
               <button

@@ -55,7 +55,7 @@ impl SystemProxyBackend for MacOsSystemProxyBackend {
 
 /// Reads the active macOS default-route BSD interface (e.g. `en0`) purely via `SCDynamicStore` FFI (<0.2ms).
 pub fn read_primary_interface_via_sc() -> Option<String> {
-    let store = SCDynamicStoreBuilder::new("0Route-primary-if").build()?;
+    let store = SCDynamicStoreBuilder::new("NodalRoute-primary-if").build()?;
     let plist = store.get(CFString::new("State:/Network/Global/IPv4"))?;
     let dict = plist.downcast::<CFDictionary>()?;
     get_dict_string(&dict, "PrimaryInterface")
@@ -63,7 +63,7 @@ pub fn read_primary_interface_via_sc() -> Option<String> {
 
 /// Reads the active macOS primary DNS server address purely via `SCDynamicStore` FFI (<0.2ms).
 pub fn read_primary_dns_via_sc() -> Option<String> {
-    let store = SCDynamicStoreBuilder::new("0Route-primary-dns").build()?;
+    let store = SCDynamicStoreBuilder::new("NodalRoute-primary-dns").build()?;
     let plist = store.get(CFString::new("State:/Network/Global/DNS"))?;
     let dict = plist.downcast::<CFDictionary>()?;
     let key = CFString::new("ServerAddresses");
@@ -89,9 +89,9 @@ pub fn read_primary_dns_via_sc() -> Option<String> {
 /// Reads macOS NetworkServices and their current Proxy setup dictionaries purely via
 /// `SCPreferences` + `SCDynamicStore` native FFI (zero subprocess spawns, <1ms).
 pub fn read_macos_services_via_sc() -> RouteResult<Vec<NetworkServiceProxy>> {
-    let app_name = CFString::new("0Route");
+    let app_name = CFString::new("NodalRoute");
     let prefs = SCPreferences::default(&app_name);
-    let store = SCDynamicStoreBuilder::new("0Route-read").build();
+    let store = SCDynamicStoreBuilder::new("NodalRoute-read").build();
     let sc_services = SCNetworkService::get_services(&prefs);
 
     let mut results = Vec::new();

@@ -32,7 +32,7 @@ const { config, script } = JSON.parse(raw);
 const sandbox = Object.create(null);
 sandbox.config = config;
 const ctx = vm.createContext(sandbox, {
-  name: '0route-js-override',
+  name: 'nodalroute-js-override',
   codeGeneration: { strings: false, wasm: false }
 });
 const wrapped = '"use strict";\n' + script + '\nif (typeof main !== "function") { throw new Error("JS override must define function main(config)"); }\nJSON.stringify(main(config));';

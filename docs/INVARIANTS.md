@@ -1,6 +1,6 @@
-# 0Route 形式化不变量与深度 Review 报告
+# NodalRoute 形式化不变量与深度 Review 报告
 
-本文档记录 0Route 的 5 条核心系统不变量、构造出的反例（Bug），以及对应的工程化修复与验证证据。
+本文档记录 NodalRoute 的 5 条核心系统不变量、构造出的反例（Bug），以及对应的工程化修复与验证证据。
 
 ---
 
@@ -14,8 +14,8 @@
 - **发现的反例**：
   - 机场 YAML 存在重名节点或文本格式 `rule-providers` 时，原转译器会生成重复 tag 或悬空 `RULE-SET` 引用，导致 `sing-box check` 报错。
 - **修复与验证**：
-  - [clash_translator.rs](file:///Users/ziy/Code/ClayCosmos/0Route/crates/singbox-compiler/src/clash_translator.rs) 对重名出站自动去重、双阶段校验组内引用、过滤悬空 `RULE-SET` 并补充 `nameserver-policy` 映射。
-  - [diff_and_guard.rs](file:///Users/ziy/Code/ClayCosmos/0Route/crates/singbox-compiler/src/diff_and_guard.rs) 提供形式化验证器 `verify_referential_integrity`，单测 `clash_translator_enforces_referential_integrity_on_messy_inputs` 通过。
+  - [clash_translator.rs](../../crates/singbox-compiler/src/clash_translator.rs) 对重名出站自动去重、双阶段校验组内引用、过滤悬空 `RULE-SET` 并补充 `nameserver-policy` 映射。
+  - [diff_and_guard.rs](../../crates/singbox-compiler/src/diff_and_guard.rs) 提供形式化验证器 `verify_referential_integrity`，单测 `clash_translator_enforces_referential_integrity_on_messy_inputs` 通过。
 
 ### I2 · 控制面安全隔离（Control-Plane Isolation）
 - **定义**：运行时注入的 `experimental.clash_api.external_controller` 必须绑定 `127.0.0.1:<ephemeral>`，`secret` 长度 $\ge 64$ 位随机十六进制；`last_known_good.json` 与导出的诊断包不得包含 `secret` 或原始节点 `uuid`/`password`。
@@ -32,7 +32,7 @@
   1. 连续两次调用 `enable_system_proxy`（例如切换 `mixed_port`）原实现会用 `127.0.0.1:7890` 覆盖 `original`，导致关闭代理后无法回到原本的 PAC/直连状态。
   2. 写入后只校验了 HTTP 端口；当 SOCKS 写入失败触发回滚时，`restore_from_ledger` 因 `current.socks != written.socks` 误判为外部冲突而拒绝回滚 HTTP 代理，留下半截死代理！
 - **修复与验证**：
-  - [macos-net/src/lib.rs](file:///Users/ziy/Code/ClayCosmos/0Route/crates/macos-net/src/lib.rs) 修复了 `true_original` 保留与事务级 `force_rollback_records`，并通过 `re_enabling_on_new_port_preserves_true_pre_0route_original` 与 `partial_write_failure_triggers_4_protocol_verification_rollback` 证明。
+  - [macos-net/src/lib.rs](../../crates/macos-net/src/lib.rs) 修复了 `true_original` 保留与事务级 `force_rollback_records`，并通过 `re_enabling_on_new_port_preserves_true_pre_nodalroute_original` 与 `partial_write_failure_triggers_4_protocol_verification_rollback` 证明。
 
 ### I4 · 无阻塞读快照与单写者一致性（Wait-Free Reads & Port Consistency）
 - **定义**：
@@ -44,7 +44,7 @@
 ### I5 · JS 覆写沙箱收敛性（Containment & Bounded Termination）
 - **定义**：JS `main(config)` 覆写必须在清空环境变量（`env_clear`）、关闭 `require`/`process`/`codeGeneration` 的隔离 V8 `vm` 上下文中运行，且恶意死循环必须在 1.5s 内被硬终止。
 - **修复与验证**：
-  - [js_sandbox.rs](file:///Users/ziy/Code/ClayCosmos/0Route/crates/singbox-compiler/src/js_sandbox.rs) 预解析 `node` 绝对路径并执行 `.env_clear()` + `vm.runInContext(..., { timeout: 500 })`，单测 `js_sandbox_blocks_env_and_infinite_loops` 与 `js_sandbox_blocks_filesystem_access` 通过。
+  - [js_sandbox.rs](../../crates/singbox-compiler/src/js_sandbox.rs) 预解析 `node` 绝对路径并执行 `.env_clear()` + `vm.runInContext(..., { timeout: 500 })`，单测 `js_sandbox_blocks_env_and_infinite_loops` 与 `js_sandbox_blocks_filesystem_access` 通过。
 
 ---
 

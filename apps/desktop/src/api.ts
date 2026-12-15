@@ -26,9 +26,9 @@ export type TelemetryEvent =
 export const api = {
   getSnapshot: () => invoke<RuntimeSnapshot>("get_snapshot"),
   onSnapshot: (cb: (s: RuntimeSnapshot) => void): Promise<UnlistenFn> =>
-    listen<RuntimeSnapshot>("0route://snapshot", (e) => cb(e.payload)),
+    listen<RuntimeSnapshot>("nodalroute://snapshot", (e) => cb(e.payload)),
   onTelemetry: (cb: (e: TelemetryEvent) => void): Promise<UnlistenFn> =>
-    listen<TelemetryEvent>("0route://telemetry", (e) => cb(e.payload)),
+    listen<TelemetryEvent>("nodalroute://telemetry", (e) => cb(e.payload)),
 
   listProfiles: () => invoke<ProfileMeta[]>("list_profiles"),
   importProfileText: (name: string, rawContent: string) =>

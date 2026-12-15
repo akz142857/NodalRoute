@@ -8,7 +8,7 @@
 - **归属感知恢复账本（`RecoveryLedger`）**：
   - 修改任何 NetworkService 前，先持久化其完整原始代理配置（HTTP/HTTPS/SOCKS/PAC/Bypass）并 `fsync`。
   - 写入后立即回读系统真值核验；只有完全匹配时才报告 `SystemProxyState::Active`。
-  - 恢复时逐字段比对：`当前系统值 == 0Route 写入值` 才还原为 `original`；若不一致，判定被外部 VPN/用户修改，上报 `ProxyConflict` 而不强行覆盖。
+  - 恢复时逐字段比对：`当前系统值 == NodalRoute 写入值` 才还原为 `original`；若不一致，判定被外部 VPN/用户修改，上报 `ProxyConflict` 而不强行覆盖。
   - 应用 `kill -9` 强杀重开时，启动初期优先扫描未关闭账本执行自愈对账。
 
 ## 2. TUN 虚拟网卡（`tun-provider`）

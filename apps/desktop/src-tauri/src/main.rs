@@ -375,14 +375,14 @@ async fn import_clash_party_dir(
 }
 
 fn setup_tray(app: &AppHandle, orch: Orchestrator) -> tauri::Result<()> {
-    let show_item = MenuItem::with_id(app, "show", "打开 0Route 控制台", true, None::<&str>)?;
+    let show_item = MenuItem::with_id(app, "show", "打开 NodalRoute 控制台", true, None::<&str>)?;
     let mode_rule = MenuItem::with_id(app, "mode_rule", "模式: 规则分流 (Rule)", true, None::<&str>)?;
     let mode_global = MenuItem::with_id(app, "mode_global", "模式: 全局代理 (Global)", true, None::<&str>)?;
     let mode_direct = MenuItem::with_id(app, "mode_direct", "模式: 全局直连 (Direct)", true, None::<&str>)?;
     let sysproxy_on = MenuItem::with_id(app, "proxy_on", "开启系统代理", true, None::<&str>)?;
     let sysproxy_off = MenuItem::with_id(app, "proxy_off", "关闭系统代理并恢复", true, None::<&str>)?;
     let panic_item = MenuItem::with_id(app, "panic", "Panic Reset（强制还原网络）", true, None::<&str>)?;
-    let quit_item = MenuItem::with_id(app, "quit", "安全退出 0Route", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", "安全退出 NodalRoute", true, None::<&str>)?;
 
     let menu = Menu::with_items(
         app,
@@ -403,7 +403,7 @@ fn setup_tray(app: &AppHandle, orch: Orchestrator) -> tauri::Result<()> {
 
     let icon = build_tray_icon();
 
-    TrayIconBuilder::with_id("0route-tray")
+    TrayIconBuilder::with_id("nodalroute-tray")
         .icon(icon)
         .menu(&menu)
         .show_menu_on_left_click(false)
@@ -494,7 +494,7 @@ fn build_tray_icon() -> tauri::image::Image<'static> {
 }
 
 fn main() {
-    let orch = Orchestrator::open().expect("Failed initializing 0Route orchestrator");
+    let orch = Orchestrator::open().expect("Failed initializing NodalRoute orchestrator");
     let orch_setup = orch.clone();
     let orch_exit = orch.clone();
 
@@ -553,7 +553,7 @@ fn main() {
             let emit_handle = app_handle.clone();
             tauri::async_runtime::spawn(async move {
                 while let Ok(snap) = rx.recv().await {
-                    let _ = emit_handle.emit("0route://snapshot", snap);
+                    let _ = emit_handle.emit("nodalroute://snapshot", snap);
                 }
             });
 
@@ -562,7 +562,7 @@ fn main() {
             let tel_handle = app_handle.clone();
             tauri::async_runtime::spawn(async move {
                 while let Ok(evt) = tel_rx.recv().await {
-                    let _ = tel_handle.emit("0route://telemetry", evt);
+                    let _ = tel_handle.emit("nodalroute://telemetry", evt);
                 }
             });
 
@@ -584,7 +584,7 @@ fn main() {
             Ok(())
         })
         .build(tauri::generate_context!())
-        .expect("Failed building 0Route Tauri application");
+        .expect("Failed building NodalRoute Tauri application");
 
     app.run(move |_app_handle, event| {
         if let tauri::RunEvent::ExitRequested { .. } = event {

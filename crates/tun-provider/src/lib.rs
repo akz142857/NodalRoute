@@ -4,8 +4,8 @@ use std::process::Command;
 use core_model::{FailureStage, RouteError, RouteResult, TunState};
 use serde::{Deserialize, Serialize};
 
-pub const TUN_PLIST_PATH: &str = "/Library/LaunchDaemons/ai.0route.tun.plist";
-pub const TUN_LABEL: &str = "ai.0route.tun";
+pub const TUN_PLIST_PATH: &str = "/Library/LaunchDaemons/ai.nodalroute.tun.plist";
+pub const TUN_LABEL: &str = "ai.nodalroute.tun";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TunComponentStatus {
@@ -53,9 +53,9 @@ impl LaunchdTunProvider {
     <key>KeepAlive</key>
     <false/>
     <key>StandardOutPath</key>
-    <string>/tmp/0route-tun.stdout.log</string>
+    <string>/tmp/nodalroute-tun.stdout.log</string>
     <key>StandardErrorPath</key>
-    <string>/tmp/0route-tun.stderr.log</string>
+    <string>/tmp/nodalroute-tun.stderr.log</string>
 </dict>
 </plist>
 "#,
@@ -152,7 +152,7 @@ impl TunProvider for LaunchdTunProvider {
 
     fn install(&self, singbox_bin: &Path, config_path: &Path, work_dir: &Path) -> RouteResult<()> {
         let plist = Self::render_plist(singbox_bin, config_path, work_dir);
-        let tmp_plist = PathBuf::from("/tmp/0route-tun-install.plist");
+        let tmp_plist = PathBuf::from("/tmp/nodalroute-tun-install.plist");
         std::fs::write(&tmp_plist, plist).map_err(|e| {
             RouteError::new(FailureStage::TunInstall, "Failed staging TUN plist")
                 .with_detail(e.to_string())
@@ -173,7 +173,7 @@ impl TunProvider for LaunchdTunProvider {
         } else {
             // Update plist arguments atomically so the active profile config is loaded
             let plist = Self::render_plist(singbox_bin, config_path, work_dir);
-            let tmp_plist = PathBuf::from("/tmp/0route-tun-install.plist");
+            let tmp_plist = PathBuf::from("/tmp/nodalroute-tun-install.plist");
             std::fs::write(&tmp_plist, plist).map_err(|e| {
                 RouteError::new(FailureStage::TunStart, "Failed staging TUN plist")
                     .with_detail(e.to_string())

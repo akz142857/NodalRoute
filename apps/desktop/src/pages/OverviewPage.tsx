@@ -71,9 +71,9 @@ export const OverviewPage: React.FC<Props> = ({
               <h1 className="text-[18px] font-semibold tracking-tight">
                 {snapshot.kernel_ready
                   ? snapshot.traffic_routed
-                    ? "0Route 正在保护网络"
+                    ? "NodalRoute 正在保护网络"
                     : "sing-box 内核已就绪"
-                  : "0Route 待机中"}
+                  : "NodalRoute 待机中"}
               </h1>
               <p className="mt-0.5 text-[12px] text-[var(--ds-text-secondary)]">
                 {snapshot.kernel.status === "running"

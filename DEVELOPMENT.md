@@ -1,4 +1,4 @@
-# 自用 macOS 网络代理客户端开发方案（0Route）
+# 自用 macOS 网络代理客户端开发方案（NodalRoute）
 
 状态为开发基准方案。技术栈采用 **Tauri 2 + Rust + `sing-box`**，首个目标平台为 Apple Silicon macOS。
 
@@ -12,13 +12,13 @@
 | --- | --- | --- |
 | **完全独立自研（采用）** | 基于 **Tauri 2 + Rust** 从零构建原生状态机、配置编译器与 macOS 网络接入层 | 自主掌控四层配置隔离、类型安全状态机、macOS 授权与归属感知恢复账本，避免遗留耦合 |
 | Fork Clash Verge Rev | 不直接 Fork | 上游面向 Mihomo 体系及多平台历史包袱，且 `sing-box` 的 JSON Schema、规则集与控制面差异较大 |
-| 借鉴 Clash Party | **借鉴功能心智与覆写语义，不复刻其 Electron/Node 代码** | Clash Party 为 Electron + TypeScript 架构；0Route 仅在产品体验与配置覆写语法上保持兼容 |
+| 借鉴 Clash Party | **借鉴功能心智与覆写语义，不复刻其 Electron/Node 代码** | Clash Party 为 Electron + TypeScript 架构；NodalRoute 仅在产品体验与配置覆写语法上保持兼容 |
 
 相关参考：[sing-box 源码与文档](https://github.com/SagerNet/sing-box) · [Clash Party 源码与特性](https://github.com/mihomo-party-org/clash-party) · [Clash Verge Rev 源码与许可证](https://github.com/clash-verge-rev/clash-verge-rev)
 
 ## Clash Party 的参考与兼容范围
 
-| 参考点 | 在 0Route（`sing-box` 核心）中的安排 |
+| 参考点 | 在 NodalRoute（`sing-box` 核心）中的安排 |
 | --- | --- |
 | 全局和单订阅覆写 | 承接“订阅源与用户覆写分离”的心智。编译管线顺序：`原始输入（Clash YAML / 节点 URI / sing-box JSON）→ 转译规范化 → 全局覆写 → 单订阅覆写 → 运行时安全注入`。支持 `+rules` 前置、`rules+` 追加、`!` 强制替换与深度合并；刷新前预览语义 Diff 与规则溯源，刷新后保留本地修改。 [覆写指南](https://clashparty.org/docs/guide/override) · [YAML 合并规则](https://clashparty.org/docs/guide/override/yaml) |
 | JS 覆写、多订阅聚合与 WebDAV | M3 通过纯 Rust 嵌入隔离 JS 沙箱兼容 `main(config)` 覆写（无宿主机文件与网络权限）；M4 提供原生多订阅聚合过滤与 WebDAV 端到端加密备份同步。 |
@@ -33,7 +33,7 @@
 | **1. 本机代理** | 导入 Clash YAML 或 `sing-box` JSON，通过配置编译器生成有效配置并用 `sing-box check` 预检；启停指定版本 `sing-box`；切换策略组节点与批量测速；查看连接、命中规则与日志。应用在 `127.0.0.1` 提供代理端口 | 一条真实请求经本机混合端口成功转发，并能在应用内查到该连接与命中规则；无效配置和内核异常退出均可精确诊断并自动回滚 |
 | **2. 系统代理（日常试用基线）** | 显式接管所选 macOS 网络服务的代理设置，实时监听外部改写冲突，关闭后精准恢复。支持 HTTPS 订阅手动/定时刷新、全局与单订阅覆写、`.srs` 规则集监控、原生菜单栏托盘与 Network Doctor | 普通退出、内核崩溃、`kill -9` 强杀重开、授权取消、Wi-Fi 切换与第三方工具改写代理场景全部真机通过；可作为日常客户端替换使用 |
 | **3. TUN 与极客能力** | 按需启用 TUN 虚拟网卡，查看特权组件状态，主动安装、停止或卸载；使用 Rule Lab 推演分流与 DNS、沙箱化 JS 覆写与 Clash Party 配置导入 | 真机通过 DNS、路由、休眠唤醒、切网和卸载后零残留验证；Rule Lab 推演结果与实际内核行为一致 |
-| **4. 生态同步与自动化** | WebDAV 加密同步、基于 Wi-Fi SSID 的场景自动化、`0route` 伴侣 CLI、`sing-box` 大版本 Schema 迁移顾问与签名公证 | 跨机配置同步恢复通过，CLI 与场景切换稳定运行 |
+| **4. 生态同步与自动化** | WebDAV 加密同步、基于 Wi-Fi SSID 的场景自动化、`nodalroute` 伴侣 CLI、`sing-box` 大版本 Schema 迁移顾问与签名公证 | 跨机配置同步恢复通过，CLI 与场景切换稳定运行 |
 
 ## 组件职责与数据
 

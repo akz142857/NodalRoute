@@ -29,7 +29,7 @@ impl<B: SystemProxyBackend> SystemProxyController<B> {
 
     /// Enables or updates system proxy on selected services.
     /// Invariant I3: If a RecoveryLedger already tracks a service and `current == written`,
-    /// preserves the true pre-0Route `original` value rather than overwriting it with 0Route's port.
+    /// preserves the true pre-NodalRoute `original` value rather than overwriting it with NodalRoute's port.
     pub fn enable_system_proxy(
         &self,
         ledger_path: &Path,
@@ -150,7 +150,7 @@ impl<B: SystemProxyBackend> SystemProxyController<B> {
     }
 
     /// Used ONLY when `enable_system_proxy` itself fails mid-transaction / post-write check,
-    /// restoring pre-0Route originals regardless of partial-write mismatch.
+    /// restoring pre-NodalRoute originals regardless of partial-write mismatch.
     fn force_rollback_records(&self, ledger_path: &Path, records: &[ServiceRecoveryRecord]) {
         let current = self.backend.list_services().unwrap_or_default();
         for rec in records {
@@ -160,7 +160,7 @@ impl<B: SystemProxyBackend> SystemProxyController<B> {
         let _ = ledger::remove_ledger(ledger_path);
     }
 
-    /// Restores only fields still owned by 0Route; surfaces conflicts without overwriting external tools.
+    /// Restores only fields still owned by NodalRoute; surfaces conflicts without overwriting external tools.
     pub fn restore_from_ledger(&self, ledger_path: &Path) -> RouteResult<RecoveryReport> {
         let Some(ledger) = ledger::load_ledger(ledger_path)? else {
             return Ok(RecoveryReport {
@@ -315,7 +315,7 @@ mod tests {
     }
 
     #[test]
-    fn re_enabling_on_new_port_preserves_true_pre_0route_original() {
+    fn re_enabling_on_new_port_preserves_true_pre_nodalroute_original() {
         let dir = TempDir::new().unwrap();
         let ledger_path = dir.path().join("recovery_ledger.json");
         let backend = MockBackend {

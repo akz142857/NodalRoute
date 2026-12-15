@@ -26,9 +26,9 @@ pub struct NetworkServiceProxy {
 pub struct ServiceRecoveryRecord {
     pub service_id: String,
     pub service_name: String,
-    /// Value present in SystemConfiguration before 0Route touched it.
+    /// Value present in SystemConfiguration before NodalRoute touched it.
     pub original: NetworkServiceProxy,
-    /// Value 0Route committed to SystemConfiguration.
+    /// Value NodalRoute committed to SystemConfiguration.
     pub written: NetworkServiceProxy,
 }
 

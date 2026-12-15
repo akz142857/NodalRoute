@@ -22,7 +22,7 @@ pub fn current_wifi_ssid() -> Option<String> {
     None
 }
 
-/// Runs Network Doctor comparing expected 0Route runtime snapshot against live macOS state.
+/// Runs Network Doctor comparing expected NodalRoute runtime snapshot against live macOS state.
 pub fn run_network_doctor(
     snapshot: &RuntimeSnapshot,
     live_services: &[core_model::NetworkServiceProxy],
@@ -123,11 +123,11 @@ pub fn run_network_doctor(
             } else {
                 CheckStatus::Warning
             },
-            expected: "0Route 未接管系统代理".into(),
+            expected: "NodalRoute 未接管系统代理".into(),
             actual: if active_proxies.is_empty() {
                 "无活跃代理".into()
             } else {
-                format!("存在非 0Route 代理: {}", active_proxies.join("; "))
+                format!("存在非 NodalRoute 代理: {}", active_proxies.join("; "))
             },
             fix_hint: if active_proxies.is_empty() {
                 None
@@ -180,7 +180,7 @@ pub fn run_network_doctor(
             id: "tun".into(),
             title: "TUN 虚拟网卡与路由".into(),
             status: CheckStatus::Ok,
-            expected: "0Route TUN 未启用".into(),
+            expected: "NodalRoute TUN 未启用".into(),
             actual: if utuns.is_empty() {
                 "无活跃 TUN 地址".into()
             } else {

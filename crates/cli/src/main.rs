@@ -3,7 +3,7 @@ use core_model::{AppSettings, RuleLabInput};
 use orchestrator::Orchestrator;
 
 #[derive(Parser)]
-#[command(name = "0route", about = "0Route companion CLI for sing-box & macOS network diagnostics")]
+#[command(name = "nodalroute", about = "NodalRoute companion CLI for sing-box & macOS network diagnostics")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -112,7 +112,7 @@ async fn main() {
             let orch = match Orchestrator::open() {
                 Ok(o) => o,
                 Err(e) => {
-                    eprintln!("Failed opening 0Route vault: {e}");
+                    eprintln!("Failed opening NodalRoute vault: {e}");
                     std::process::exit(1);
                 }
             };

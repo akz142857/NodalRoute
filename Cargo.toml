@@ -16,7 +16,7 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-authors = ["0Route Contributors"]
+authors = ["NodalRoute Contributors"]
 
 [profile.dev.package."*"]
 opt-level = 2

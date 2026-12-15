@@ -1,5 +1,5 @@
 [package]
-name = "zero-route-desktop"
+name = "nodalroute-desktop"
 version.workspace = true
 edition.workspace = true
 

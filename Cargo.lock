@@ -2059,6 +2059,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "nodalroute-desktop"
+version = "0.1.0"
+dependencies = [
+ "core-model",
+ "macos-net",
+ "orchestrator",
+ "serde",
+ "serde_json",
+ "singbox-compiler",
+ "tauri",
+ "tauri-build",
+ "tokio",
+ "tracing",
+ "tun-provider",
+]
+
+[[package]]
 name = "num-conv"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4860,23 +4877,6 @@ dependencies = [
  "quote",
  "syn 3.0.10",
  "synstructure",
-]
-
-[[package]]
-name = "zero-route-desktop"
-version = "0.1.0"
-dependencies = [
- "core-model",
- "macos-net",
- "orchestrator",
- "serde",
- "serde_json",
- "singbox-compiler",
- "tauri",
- "tauri-build",
- "tokio",
- "tracing",
- "tun-provider",
 ]
 
 [[package]]

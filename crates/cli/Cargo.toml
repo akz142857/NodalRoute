@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [[bin]]
-name = "0route"
+name = "nodalroute"
 path = "src/main.rs"
 
 [dependencies]

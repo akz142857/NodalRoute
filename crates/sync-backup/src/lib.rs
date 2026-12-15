@@ -16,7 +16,7 @@ static TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid token regex")
 });
 
-const KEYCHAIN_SERVICE: &str = "ai.0route.desktop";
+const KEYCHAIN_SERVICE: &str = "ai.nodalroute.desktop";
 
 /// Stores a secret in macOS Keychain when available, with a strict 0600 local vault fallback
 /// for headless/CI environments.
@@ -128,7 +128,7 @@ pub async fn upload_webdav_backup(
     password: &str,
     bundle: &BackupBundle,
 ) -> RouteResult<()> {
-    let target_url = format!("{}/0route-backup.json", webdav_url.trim_end_matches('/'));
+    let target_url = format!("{}/nodalroute-backup.json", webdav_url.trim_end_matches('/'));
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .build()
@@ -162,7 +162,7 @@ pub async fn download_webdav_backup(
     username: &str,
     password: &str,
 ) -> RouteResult<BackupBundle> {
-    let target_url = format!("{}/0route-backup.json", webdav_url.trim_end_matches('/'));
+    let target_url = format!("{}/nodalroute-backup.json", webdav_url.trim_end_matches('/'));
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .build()

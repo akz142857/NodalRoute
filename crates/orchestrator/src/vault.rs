@@ -24,7 +24,7 @@ pub struct VaultPaths {
 
 impl VaultPaths {
     pub fn resolve() -> RouteResult<Self> {
-        let root = if let Ok(custom) = std::env::var("ZERO_ROUTE_HOME") {
+        let root = if let Ok(custom) = std::env::var("NODAL_ROUTE_HOME") {
             PathBuf::from(custom)
         } else {
             dirs::data_dir()
@@ -34,7 +34,7 @@ impl VaultPaths {
                         "Unable to resolve macOS Application Support directory",
                     )
                 })?
-                .join("0Route")
+                .join("NodalRoute")
         };
         Self::from_root(root)
     }
@@ -165,7 +165,7 @@ pub struct ClashPartyImport {
 }
 
 /// Imports Clash Party profiles (`profiles/*.yaml`) and overrides (`override/*.yaml|*.js`)
-/// from an existing Clash Party data folder into 0Route.
+/// from an existing Clash Party data folder into NodalRoute.
 pub fn scan_clash_party_directory(dir: &Path) -> RouteResult<ClashPartyImport> {
     if !dir.exists() {
         return Err(RouteError::new(

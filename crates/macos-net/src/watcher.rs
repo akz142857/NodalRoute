@@ -18,7 +18,7 @@ pub enum NetworkChangeEvent {
 /// so Wi-Fi transitions and external proxy mutations trigger immediate reconciliation.
 pub fn spawn_network_watcher(tx: UnboundedSender<NetworkChangeEvent>) {
     thread::Builder::new()
-        .name("0route-sc-watcher".to_string())
+        .name("nodalroute-sc-watcher".to_string())
         .spawn(move || {
             let ctx = SCDynamicStoreCallBackContext {
                 callout: |_store, changed_keys, sender: &mut UnboundedSender<NetworkChangeEvent>| {
@@ -34,7 +34,7 @@ pub fn spawn_network_watcher(tx: UnboundedSender<NetworkChangeEvent>) {
                 info: tx,
             };
 
-            let Some(store) = SCDynamicStoreBuilder::new("0Route-watcher")
+            let Some(store) = SCDynamicStoreBuilder::new("NodalRoute-watcher")
                 .callback_context(ctx)
                 .build()
             else {

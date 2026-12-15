@@ -288,7 +288,7 @@ export default function App() {
         className="hig-glass flex h-[48px] shrink-0 items-center justify-between border-b hig-hairline pl-[80px] pr-4"
       >
         <div data-tauri-drag-region className="flex flex-1 items-center gap-3 py-2">
-          <span className="pointer-events-none text-[13px] font-semibold tracking-tight">0Route</span>
+          <span className="pointer-events-none text-[13px] font-semibold tracking-tight">NodalRoute</span>
           <span className="pointer-events-none rounded-md bg-black/6 px-1.5 py-0.5 text-[10px] text-[var(--ds-text-secondary)] dark:bg-white/10">
             sing-box
           </span>

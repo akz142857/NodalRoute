@@ -1,26 +1,60 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  AiReadinessReport,
+  AiServiceDetailReport,
+  AppRouteAction,
   AppSettings,
+  AutoGuardConfig,
+  ChainProxyRule,
+  CloudflareDiagnosticsReport,
   CompilationOutput,
   ConnectionsSnapshot,
+  ConnectivityMatrixReport,
+  DnsCompareReport,
   DoctorReport,
+  EvalHistorySnapshot,
+  EvalStateSnapshot,
+  ExitSummaryReport,
+  FirewallStatus,
+  IntelApiKeysStatus,
+  IpIntelReport,
+  KernelUpdateInfo,
   KernelVersionRecord,
+  LanRadarReport,
+  LeakDiagnosticsReport,
+  LocalNetworkSnapshot,
   LogEntry,
+  NetworkCommandResult,
+  NetworkInitPreset,
   NetworkServiceProxy,
+  NetworkToolchainReport,
   OverrideLayer,
   ProfileMeta,
   ProxiesSnapshot,
+  RdapLookupReport,
   RoutingMode,
   RuleLabInput,
+  RuleLabLiveProbe,
   RuleLabTrace,
   RuleSetStatus,
   RuntimeSnapshot,
+  ScoringPolicyDocument,
+  ScoringProfileMode,
+  ServiceStatusBoardReport,
+  SocketsSnapshot,
+  SpeedTestResult,
+  StealthAuditReport,
+  TailscalePingResult,
+  TailscaleStatusReport,
+  TlsInspectReport,
+  TracerouteReport,
   TunComponentStatus,
 } from "./types";
 
 export type TelemetryEvent =
   | { kind: "traffic"; up: number; down: number }
+  | { kind: "memory"; inuse: number }
   | { kind: "log"; entry: LogEntry };
 
 export const api = {
@@ -29,6 +63,10 @@ export const api = {
     listen<RuntimeSnapshot>("nodalroute://snapshot", (e) => cb(e.payload)),
   onTelemetry: (cb: (e: TelemetryEvent) => void): Promise<UnlistenFn> =>
     listen<TelemetryEvent>("nodalroute://telemetry", (e) => cb(e.payload)),
+  onAiReadiness: (cb: (r: AiReadinessReport) => void): Promise<UnlistenFn> =>
+    listen<AiReadinessReport>("nodalroute://ai-readiness", (e) => cb(e.payload)),
+  onEvalState: (cb: (s: EvalStateSnapshot) => void): Promise<UnlistenFn> =>
+    listen<EvalStateSnapshot>("nodalroute://eval-state", (e) => cb(e.payload)),
 
   listProfiles: () => invoke<ProfileMeta[]>("list_profiles"),
   importProfileText: (name: string, rawContent: string) =>
@@ -42,6 +80,22 @@ export const api = {
   saveOverride: (layer: OverrideLayer) =>
     invoke<OverrideLayer[]>("save_override", { layer }),
   deleteOverride: (id: string) => invoke<OverrideLayer[]>("delete_override", { id }),
+  importOverrideUrl: (
+    name: string,
+    url: string,
+    scope: "global" | "profile",
+    profileId: string | null,
+    useLocalProxy: boolean,
+  ) =>
+    invoke<OverrideLayer>("import_override_url", {
+      name,
+      url,
+      scope,
+      profileId,
+      useLocalProxy,
+    }),
+  refreshOverride: (id: string, useLocalProxy: boolean) =>
+    invoke<OverrideLayer>("refresh_override", { id, useLocalProxy }),
   previewCompile: (profileId: string) =>
     invoke<CompilationOutput>("preview_compile", { profileId }),
   getProfileRaw: (profileId: string) =>
@@ -50,6 +104,8 @@ export const api = {
     invoke<ProfileMeta>("save_profile_raw", { profileId, rawContent }),
   updateProfileInfo: (profileId: string, name: string, remoteUrl: string | null) =>
     invoke<ProfileMeta>("update_profile_info", { profileId, name, remoteUrl }),
+  setProfileUpdateInterval: (profileId: string, intervalSecs: number | null) =>
+    invoke<ProfileMeta>("set_profile_update_interval", { profileId, intervalSecs }),
   deleteProfile: (profileId: string) =>
     invoke<void>("delete_profile", { profileId }),
 
@@ -57,19 +113,26 @@ export const api = {
   registerKernel: (
     name: string,
     path: string,
-    source: "homebrew" | "system_path" | "custom_binary",
+    source: "bundled" | "managed_download" | "homebrew" | "system_path" | "custom_binary",
   ) => invoke<KernelVersionRecord>("register_kernel", { name, path, source }),
   switchKernel: (kernelId: string) => invoke<void>("switch_kernel", { kernelId }),
   rollbackKernel: () => invoke<string>("rollback_kernel"),
+  deleteKernel: (kernelId: string) => invoke<KernelVersionRecord[]>("delete_kernel", { kernelId }),
+  checkKernelUpdate: () => invoke<KernelUpdateInfo>("check_kernel_update"),
+  downloadLatestKernel: (useLocalProxy: boolean) =>
+    invoke<KernelVersionRecord>("download_latest_kernel", { useLocalProxy }),
 
   startProfile: (profileId: string) =>
     invoke<RuntimeSnapshot>("start_profile", { profileId }),
   stopKernel: () => invoke<RuntimeSnapshot>("stop_kernel"),
+  restartKernel: () => invoke<RuntimeSnapshot>("restart_kernel"),
 
   enableSystemProxy: (services: string[]) =>
     invoke<RuntimeSnapshot>("enable_system_proxy", { services }),
   disableSystemProxy: () =>
     invoke<[RuntimeSnapshot, unknown]>("disable_system_proxy"),
+  abandonSystemProxyConflict: () =>
+    invoke<RuntimeSnapshot>("abandon_system_proxy_conflict"),
   panicReset: () => invoke<RuntimeSnapshot>("panic_reset"),
   listNetworkServices: () => invoke<NetworkServiceProxy[]>("list_network_services"),
 
@@ -82,9 +145,12 @@ export const api = {
   selectProxy: (group: string, node: string) =>
     invoke<void>("select_proxy", { group, node }),
   testProxyDelay: (name: string) => invoke<number>("test_proxy_delay", { name }),
+  testProxiesBatch: (names: string[]) =>
+    invoke<Record<string, number | null>>("test_proxies_batch", { names }),
 
   getConnections: () => invoke<ConnectionsSnapshot>("get_connections"),
   closeConnection: (id: string) => invoke<void>("close_connection", { id }),
+  closeAllConnections: () => invoke<void>("close_all_connections"),
   setRoutingMode: (mode: RoutingMode) =>
     invoke<RuntimeSnapshot>("set_routing_mode", { mode }),
   getRecentLogs: () => invoke<LogEntry[]>("get_recent_logs"),
@@ -101,13 +167,163 @@ export const api = {
     invoke<AppSettings>("update_settings", { settings }),
   importClashPartyDir: (dirPath: string) =>
     invoke<[number, number]>("import_clash_party_dir", { dirPath }),
+  setWebdavPassword: (password: string) =>
+    invoke<void>("set_webdav_password", { password }),
+  uploadEncryptedBackup: (passphrase: string) =>
+    invoke<void>("upload_encrypted_backup", { passphrase }),
+  restoreEncryptedBackup: (passphrase: string) =>
+    invoke<[number, number]>("restore_encrypted_backup", { passphrase }),
+
+  probeExitSummary: () => invoke<ExitSummaryReport>("probe_exit_summary"),
+  verifyRuleLabLive: (target: string, port: number | null) =>
+    invoke<RuleLabLiveProbe>("verify_rule_lab_live", { target, port }),
+  probeConnectivityMatrix: () =>
+    invoke<ConnectivityMatrixReport>("probe_connectivity_matrix"),
+  probeCloudflareDiagnostics: () =>
+    invoke<CloudflareDiagnosticsReport>("probe_cloudflare_diagnostics"),
+  runCloudflareSpeedtest: (downloadMb: number, uploadMb: number) =>
+    invoke<SpeedTestResult>("run_cloudflare_speedtest", { downloadMb, uploadMb }),
+  probeAiReadiness: () => invoke<AiReadinessReport>("probe_ai_readiness"),
+  getCachedAiReadiness: () => invoke<AiReadinessReport | null>("get_cached_ai_readiness"),
+  getEvalState: () => invoke<EvalStateSnapshot>("get_eval_state"),
+  setEvalInterval: (intervalMins: number) =>
+    invoke<EvalStateSnapshot>("set_eval_interval", { intervalMins }),
+  getScoringPolicy: () => invoke<ScoringPolicyDocument>("get_scoring_policy"),
+  updateScoringPolicyJson: (rawJson: string) =>
+    invoke<ScoringPolicyDocument>("update_scoring_policy_json", { rawJson }),
+  updateScoringPolicyFromUrl: (url: string, useLocalProxy: boolean) =>
+    invoke<ScoringPolicyDocument>("update_scoring_policy_from_url", { url, useLocalProxy }),
+  resetScoringPolicy: () => invoke<ScoringPolicyDocument>("reset_scoring_policy"),
+  setScoringProfileMode: (mode: ScoringProfileMode) =>
+    invoke<EvalStateSnapshot>("set_scoring_profile_mode", { mode }),
+  setAiGuardConfig: (guard: AutoGuardConfig) =>
+    invoke<EvalStateSnapshot>("set_ai_guard_config", { guard }),
+  getEvalHistory: () => invoke<EvalHistorySnapshot>("get_eval_history"),
+  clearEvalHistory: () => invoke<EvalHistorySnapshot>("clear_eval_history"),
+  probeAiServiceDetail: (serviceId: string, force = false) =>
+    invoke<AiServiceDetailReport>("probe_ai_service_detail", { serviceId, force }),
+  switchAiGroupToBestNode: () => invoke<string>("switch_ai_group_to_best_node"),
+  getIntelApiKeysStatus: () => invoke<IntelApiKeysStatus>("get_intel_api_keys_status"),
+  setIntelApiKeys: (ipapiIsKey: string | null, abuseipdbKey: string | null) =>
+    invoke<IntelApiKeysStatus>("set_intel_api_keys", { ipapiIsKey, abuseipdbKey }),
+  applyNetworkHardening: (opts: {
+    enableDnsOverride?: boolean;
+    enableBlockQuic?: boolean;
+    enableTcpFastOpen?: boolean;
+    disableIpv6?: boolean;
+    chainRule?: ChainProxyRule;
+    autoSelectChainLanding?: boolean;
+  }) =>
+    invoke<RuntimeSnapshot>("apply_network_hardening", {
+      enableDnsOverride: opts.enableDnsOverride ?? null,
+      enableBlockQuic: opts.enableBlockQuic ?? null,
+      enableTcpFastOpen: opts.enableTcpFastOpen ?? null,
+      disableIpv6: opts.disableIpv6 ?? null,
+      chainRule: opts.chainRule ?? null,
+      autoSelectChainLanding: opts.autoSelectChainLanding ?? null,
+    }),
+  getLaunchAtLogin: () => invoke<boolean>("get_launch_at_login"),
+  setLaunchAtLogin: (enabled: boolean) =>
+    invoke<boolean>("set_launch_at_login", { enabled }),
+  setAdsTelemetryShield: (enabled: boolean) =>
+    invoke<RuntimeSnapshot>("set_ads_telemetry_shield", { enabled }),
+  applyAiAppsProxyPreset: () => invoke<RuntimeSnapshot>("apply_ai_apps_proxy_preset"),
+  probeServiceStatuses: () =>
+    invoke<ServiceStatusBoardReport>("probe_service_statuses"),
+  probeLeaks: () => invoke<LeakDiagnosticsReport>("probe_leaks"),
+  probeIpIntel: (query: string | null) =>
+    invoke<IpIntelReport>("probe_ip_intel", { query }),
+  probeRdap: (query: string) => invoke<RdapLookupReport>("probe_rdap", { query }),
+
+  // Local Network, Tailscale, Stealth & Recon Toolbox
+  getLocalOverviewBundle: () =>
+    invoke<{
+      local_net: LocalNetworkSnapshot;
+      tailscale: TailscaleStatusReport;
+      stealth: StealthAuditReport;
+    }>("get_local_overview_bundle"),
+  inspectLocalNetwork: (force = false) =>
+    invoke<LocalNetworkSnapshot>("inspect_local_network", { force }),
+  inspectLocalSockets: (force = false) =>
+    invoke<SocketsSnapshot>("inspect_local_sockets", { force }),
+  killLocalProcess: (pid: number) => invoke<void>("kill_local_process", { pid }),
+  scanLanDevices: () => invoke<LanRadarReport>("scan_lan_devices"),
+  inspectTailscale: (force = false) =>
+    invoke<TailscaleStatusReport>("inspect_tailscale", { force }),
+  tailscalePingPeer: (target: string) =>
+    invoke<TailscalePingResult>("tailscale_ping_peer", { target }),
+  tailscaleSetExitNode: (exitNode: string | null) =>
+    invoke<TailscaleStatusReport>("tailscale_set_exit_node", { exitNode }),
+  tailscaleSetConnected: (connect: boolean) =>
+    invoke<TailscaleStatusReport>("tailscale_set_connected", { connect }),
+  applyTailscaleCoexistence: (magicDnsSuffix: string | null) =>
+    invoke<RuntimeSnapshot>("apply_tailscale_coexistence", { magicDnsSuffix }),
+  auditLocalStealth: (force = false) =>
+    invoke<StealthAuditReport>("audit_local_stealth", { force }),
+  setMacosStealthFirewall: (enableFirewall: boolean, enableStealth: boolean) =>
+    invoke<FirewallStatus>("set_macos_stealth_firewall", { enableFirewall, enableStealth }),
+  applyPublicWifiShield: () => invoke<RuntimeSnapshot>("apply_public_wifi_shield"),
+  upsertAppRouteRule: (processName: string, action: AppRouteAction, note?: string | null) =>
+    invoke<RuntimeSnapshot>("upsert_app_route_rule", {
+      processName,
+      action,
+      note: note ?? null,
+    }),
+  deleteAppRouteRule: (ruleId: string) =>
+    invoke<RuntimeSnapshot>("delete_app_route_rule", { ruleId }),
+  runTraceroute: (target: string) => invoke<TracerouteReport>("run_traceroute", { target }),
+  inspectTlsCert: (host: string, port?: number | null) =>
+    invoke<TlsInspectReport>("inspect_tls_cert", { host, port: port ?? 443 }),
+  compareDnsResolvers: (domain: string) =>
+    invoke<DnsCompareReport>("compare_dns_resolvers", { domain }),
+  inspectNetworkToolchain: () =>
+    invoke<NetworkToolchainReport>("inspect_network_toolchain"),
+  flushSystemDnsCache: () =>
+    invoke<NetworkCommandResult>("flush_system_dns_cache"),
+  applyNetworkInitPreset: (preset: NetworkInitPreset) =>
+    invoke<RuntimeSnapshot>("apply_network_init_preset", { preset }),
+  showMainWindow: (tab?: string | null) =>
+    invoke<void>("show_main_window", { tab: tab ?? null }),
+  hideTrayPopover: () => invoke<void>("hide_tray_popover"),
+  copyProxyEnvVars: () => invoke<string>("copy_proxy_env_vars"),
+  openDataDir: () => invoke<void>("open_data_dir"),
+  onTrayOpened: (cb: () => void) => listen<void>("nodalroute://tray-opened", () => cb()),
+  onNavigate: (cb: (tab: string) => void) =>
+    listen<string>("nodalroute://navigate", (e) => cb(e.payload)),
 };
+
+export function maskIp(ip: string | null | undefined, hidden: boolean): string {
+  if (!ip) return "-";
+  if (!hidden) return ip;
+  if (ip.includes(".")) {
+    const parts = ip.split(".");
+    if (parts.length === 4) return `${parts[0]}.${parts[1]}.*.*`;
+  }
+  if (ip.includes(":")) {
+    const parts = ip.split(":");
+    return `${parts.slice(0, 2).join(":")}::****`;
+  }
+  return "***";
+}
 
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+export function formatRelativeTime(iso: string | null | undefined, nowMs = Date.now()): string {
+  if (!iso) return "";
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return "";
+  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  if (diffSec < 15) return "刚刚更新";
+  if (diffSec < 60) return `${diffSec} 秒前`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin} 分钟前`;
+  const diffHr = Math.floor(diffMin / 60);
+  return `${diffHr} 小时前`;
 }
 
 export function formatError(err: unknown): string {

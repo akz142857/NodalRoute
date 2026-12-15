@@ -12,6 +12,7 @@ core-model = { path = "../core-model" }
 orchestrator = { path = "../orchestrator" }
 singbox-compiler = { path = "../singbox-compiler" }
 macos-net = { path = "../macos-net" }
+net-probe = { path = "../net-probe" }
 clap.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

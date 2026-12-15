@@ -443,6 +443,7 @@ dependencies = [
  "clap",
  "core-model",
  "macos-net",
+ "net-probe",
  "orchestrator",
  "serde_json",
  "singbox-compiler",
@@ -1888,6 +1889,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
+name = "local-net"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "core-model",
+ "libc",
+ "nix",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2041,6 +2056,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "net-probe"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "core-model",
+ "futures-util",
+ "rand 0.9.5",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "new_debug_unreachable"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2064,6 +2096,9 @@ version = "0.1.0"
 dependencies = [
  "core-model",
  "macos-net",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
  "orchestrator",
  "serde",
  "serde_json",
@@ -2334,7 +2369,10 @@ dependencies = [
  "core-model",
  "dirs 6.0.0",
  "hex",
+ "local-net",
  "macos-net",
+ "net-probe",
+ "nix",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -3395,6 +3433,7 @@ dependencies = [
  "core-model",
  "regex",
  "reqwest 0.12.28",
+ "ring",
  "security-framework",
  "serde",
  "serde_json",
@@ -4067,6 +4106,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

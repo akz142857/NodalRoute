@@ -87,6 +87,16 @@ impl ClashApiClient {
                     .with_detail(e.to_string())
             })?;
 
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(RouteError::new(
+                FailureStage::ApiProbe,
+                format!("/proxies returned HTTP {status}"),
+            )
+            .with_detail(text));
+        }
+
         let val: Value = resp.json().await.map_err(|e| {
             RouteError::new(FailureStage::ApiProbe, "Invalid /proxies response")
                 .with_detail(e.to_string())
@@ -145,9 +155,10 @@ impl ClashApiClient {
     }
 
     pub async fn select_proxy(&self, group: &str, node: &str) -> RouteResult<()> {
+        let encoded_group = encode_path_segment(group);
         let resp = self
             .http
-            .put(format!("{}/proxies/{group}", self.base_url))
+            .put(format!("{}/proxies/{encoded_group}", self.base_url))
             .bearer_auth(&self.secret)
             .json(&serde_json::json!({ "name": node }))
             .send()
@@ -175,9 +186,10 @@ impl ClashApiClient {
         test_url: &str,
         timeout_ms: u64,
     ) -> RouteResult<u64> {
+        let encoded_name = encode_path_segment(name);
         let resp = self
             .http
-            .get(format!("{}/proxies/{name}/delay", self.base_url))
+            .get(format!("{}/proxies/{encoded_name}/delay", self.base_url))
             .bearer_auth(&self.secret)
             .query(&[
                 ("url", test_url),
@@ -220,6 +232,16 @@ impl ClashApiClient {
                 RouteError::new(FailureStage::ApiProbe, "Failed fetching /connections")
                     .with_detail(e.to_string())
             })?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(RouteError::new(
+                FailureStage::ApiProbe,
+                format!("/connections returned HTTP {status}"),
+            )
+            .with_detail(text));
+        }
 
         let val: Value = resp.json().await.map_err(|e| {
             RouteError::new(FailureStage::ApiProbe, "Invalid /connections JSON")
@@ -322,8 +344,10 @@ impl ClashApiClient {
     }
 
     pub async fn close_connection(&self, id: &str) -> RouteResult<()> {
-        self.http
-            .delete(format!("{}/connections/{id}", self.base_url))
+        let encoded_id = encode_path_segment(id);
+        let resp = self
+            .http
+            .delete(format!("{}/connections/{encoded_id}", self.base_url))
             .bearer_auth(&self.secret)
             .send()
             .await
@@ -331,11 +355,18 @@ impl ClashApiClient {
                 RouteError::new(FailureStage::ApiProbe, "Failed closing connection")
                     .with_detail(e.to_string())
             })?;
+        if !resp.status().is_success() {
+            return Err(RouteError::new(
+                FailureStage::ApiProbe,
+                format!("Closing connection rejected with HTTP {}", resp.status()),
+            ));
+        }
         Ok(())
     }
 
     pub async fn close_all_connections(&self) -> RouteResult<()> {
-        self.http
+        let resp = self
+            .http
             .delete(format!("{}/connections", self.base_url))
             .bearer_auth(&self.secret)
             .send()
@@ -344,6 +375,12 @@ impl ClashApiClient {
                 RouteError::new(FailureStage::ApiProbe, "Failed closing all connections")
                     .with_detail(e.to_string())
             })?;
+        if !resp.status().is_success() {
+            return Err(RouteError::new(
+                FailureStage::ApiProbe,
+                format!("Closing all connections rejected with HTTP {}", resp.status()),
+            ));
+        }
         Ok(())
     }
 
@@ -371,5 +408,43 @@ impl ClashApiClient {
             ));
         }
         Ok(())
+    }
+}
+
+/// RFC 3986 unreserved-only percent encoder for single URL path segments.
+/// Ensures proxy group / node names containing CJK, Emoji, spaces, `/`, `?`, `#`, `%`
+/// are safely routed to sing-box's Clash API.
+pub fn encode_path_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len() * 2);
+    for b in segment.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char);
+            }
+            other => {
+                use std::fmt::Write;
+                let _ = write!(&mut out, "%{other:02X}");
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_cjk_emoji_and_reserved_chars_in_path_segments() {
+        let encoded = encode_path_segment("🚀 香港 01 | IEPL / #1?a=b");
+        assert!(!encoded.contains(' '));
+        assert!(!encoded.contains('/'));
+        assert!(!encoded.contains('?'));
+        assert!(!encoded.contains('#'));
+        assert!(encoded.contains("%20"));
+        assert!(encoded.contains("%2F"));
+        assert!(encoded.contains("%23"));
+        assert!(encoded.contains("%3F"));
+        assert_eq!(encode_path_segment("SG-Node_1.0~a"), "SG-Node_1.0~a");
     }
 }

@@ -1,0 +1,91 @@
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-label="NodalRoute">
+  <defs>
+    <path id="plate" d="M388 100H636C737 100 788 100 839 128C865 142 882 159 896 185C924 236 924 287 924 388V636C924 737 924 788 896 839C882 865 865 882 839 896C788 924 737 924 636 924H388C287 924 236 924 185 896C159 882 142 865 128 839C100 788 100 737 100 636V388C100 287 100 236 128 185C142 159 159 142 185 128C236 100 287 100 388 100Z"/>
+    <linearGradient id="rim" gradientUnits="userSpaceOnUse" x1="512" y1="100" x2="512" y2="924">
+      <stop offset="0" stop-color="#fff"/>
+      <stop offset="0.34" stop-color="#e9effc"/>
+      <stop offset="0.85" stop-color="#bdcbe8"/>
+      <stop offset="1" stop-color="#a1adca"/>
+    </linearGradient>
+    <linearGradient id="face" gradientUnits="userSpaceOnUse" x1="472" y1="100" x2="552" y2="924">
+      <stop offset="0" stop-color="#fff"/>
+      <stop offset="0.45" stop-color="#fbfcff"/>
+      <stop offset="0.78" stop-color="#f3f6fc"/>
+      <stop offset="1" stop-color="#e1e8f6"/>
+    </linearGradient>
+    <linearGradient id="bevel" gradientUnits="userSpaceOnUse" x1="512" y1="100" x2="512" y2="924">
+      <stop offset="0" stop-color="#fff"/>
+      <stop offset="0.32" stop-color="#f8faff"/>
+      <stop offset="0.88" stop-color="#e4ebfb"/>
+      <stop offset="1" stop-color="#f6faff"/>
+    </linearGradient>
+    <linearGradient id="reflection" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="256">
+      <stop offset="0" stop-color="#fff" stop-opacity="0.68"/>
+      <stop offset="0.28" stop-color="#fff" stop-opacity="0.04"/>
+      <stop offset="0.72" stop-color="#fff" stop-opacity="0"/>
+      <stop offset="1" stop-color="#893116" stop-opacity="0.25"/>
+    </linearGradient>
+    <filter id="ambient" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="21"/>
+    </filter>
+    <filter id="contact" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="6"/>
+    </filter>
+    <filter id="scatter" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="13"/>
+    </filter>
+  </defs>
+  <use xlink:href="#plate" fill="#081431" transform="translate(5.120 29.120) scale(0.99)" filter="url(#ambient)" opacity=".22"/>
+  <use xlink:href="#plate" fill="#091536" transform="translate(2.048 8.048) scale(0.996)" filter="url(#contact)" opacity=".12"/>
+  <use xlink:href="#plate" fill="url(#rim)" transform="translate(0 0) scale(1)"/>
+  <use xlink:href="#plate" fill="url(#bevel)" transform="translate(4.096 2.096) scale(0.992)"/>
+  <use xlink:href="#plate" fill="url(#face)" transform="translate(13.824 7.824) scale(0.973)"/>
+  <g transform="translate(211.2 233.2) scale(2.35)">
+    <g fill="url(#route)" filter="url(#scatter)" opacity=".22">
+      <path d="M16 68 A44 44 0 0 1 94.36 40.51 L189 158.81 V118 a25.5 25.5 0 0 1 51 0 V188 A44 44 0 0 1 161.64 215.49 L67 97.19 V138 a25.5 25.5 0 0 1 -51 0 V68Z"/>
+      <circle cx="41.5" cy="206.5" r="25.5"/>
+      <circle cx="214.5" cy="49.5" r="25.5"/>
+    </g>
+  </g>
+  <g transform="translate(211.2 221.2) scale(2.35)">
+    <g fill="#9a3619" filter="url(#contact)" opacity=".18">
+      <path d="M16 68 A44 44 0 0 1 94.36 40.51 L189 158.81 V118 a25.5 25.5 0 0 1 51 0 V188 A44 44 0 0 1 161.64 215.49 L67 97.19 V138 a25.5 25.5 0 0 1 -51 0 V68Z"/>
+      <circle cx="41.5" cy="206.5" r="25.5"/>
+      <circle cx="214.5" cy="49.5" r="25.5"/>
+    </g>
+  </g>
+  <g transform="translate(211.2 211.2) scale(2.35)">
+    <defs>
+      <linearGradient id="route" gradientUnits="userSpaceOnUse" x1="41" y1="37" x2="215" y2="219">
+        <stop offset="0" stop-color="#F5774D"/>
+        <stop offset="0.27" stop-color="#EB643E"/>
+        <stop offset="0.55" stop-color="#EB643E"/>
+        <stop offset="0.81" stop-color="#EB643E"/>
+        <stop offset="1" stop-color="#F77444"/>
+      </linearGradient>
+      <linearGradient id="in" gradientUnits="userSpaceOnUse" x1="62" y1="85" x2="27" y2="150">
+        <stop offset="0" stop-color="#9E2F16"/>
+        <stop offset="0.33" stop-color="#CD4824"/>
+        <stop offset="0.8" stop-color="#E95D36"/>
+        <stop offset="1" stop-color="#EB643E"/>
+      </linearGradient>
+      <linearGradient id="out" gradientUnits="userSpaceOnUse" x1="194" y1="171" x2="229" y2="106">
+        <stop offset="0" stop-color="#9F321B"/>
+        <stop offset="0.42" stop-color="#D84E29"/>
+        <stop offset="1" stop-color="#EB643E"/>
+      </linearGradient>
+    </defs>
+    <path fill="url(#in)" d="M16 68 H67 V97.19 V138 a25.5 25.5 0 0 1 -51 0 V68Z"/>
+    <path fill="url(#out)" d="M240 188 H189 V158.81 V118 a25.5 25.5 0 0 1 51 0 V188Z"/>
+    <path fill="url(#route)" d="M16 68 A44 44 0 0 1 94.36 40.51 L189 158.81 C206 180.06 240 168.04 240 140.83 L240 188 A44 44 0 0 1 161.64 215.49 L67 97.19 C50 75.94 16 87.96 16 115.17Z"/>
+    <circle cx="41.5" cy="206.5" r="25.5" fill="#EB643E"/>
+    <circle cx="214.5" cy="49.5" r="25.5" fill="#EB643E"/>
+  </g>
+  <g transform="translate(211.2 211.2) scale(2.35)">
+    <g fill="none" stroke="url(#reflection)" stroke-width="1.6">
+      <path d="M16 68 A44 44 0 0 1 94.36 40.51 L189 158.81 V118 a25.5 25.5 0 0 1 51 0 V188 A44 44 0 0 1 161.64 215.49 L67 97.19 V138 a25.5 25.5 0 0 1 -51 0 V68Z"/>
+      <circle cx="41.5" cy="206.5" r="25.5"/>
+      <circle cx="214.5" cy="49.5" r="25.5"/>
+    </g>
+  </g>
+</svg>

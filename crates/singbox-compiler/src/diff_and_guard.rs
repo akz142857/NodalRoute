@@ -78,8 +78,9 @@ fn join_path(base: &str, key: &str) -> String {
 
 fn summarize(v: &Value) -> String {
     let s = v.to_string();
-    if s.len() > 96 {
-        format!("{}...", &s[..93])
+    if s.chars().count() > 96 {
+        let prefix: String = s.chars().take(93).collect();
+        format!("{prefix}...")
     } else {
         s
     }
@@ -97,16 +98,14 @@ pub fn run_schema_guards(doc: &Value) -> Vec<String> {
     if let Some(ctrl) = doc
         .pointer("/experimental/clash_api/external_controller")
         .and_then(|v| v.as_str())
-    {
-        if !ctrl.starts_with("127.0.0.1:") && !ctrl.starts_with("[::1]:") {
+        && !ctrl.starts_with("127.0.0.1:") && !ctrl.starts_with("[::1]:") {
             warnings.push(format!(
                 "Security: clash_api.external_controller '{ctrl}' is non-loopback; runtime injection will pin it to 127.0.0.1"
             ));
         }
-    }
 
-    if let Some(dns) = doc.get("dns").and_then(|v| v.as_object()) {
-        if let Some(servers) = dns.get("servers").and_then(|v| v.as_array()) {
+    if let Some(dns) = doc.get("dns").and_then(|v| v.as_object())
+        && let Some(servers) = dns.get("servers").and_then(|v| v.as_array()) {
             for (i, srv) in servers.iter().enumerate() {
                 if srv.get("address").is_some() && srv.get("type").is_none() {
                     warnings.push(format!(
@@ -115,21 +114,18 @@ pub fn run_schema_guards(doc: &Value) -> Vec<String> {
                 }
             }
         }
-    }
 
-    if let Some(route) = doc.get("route").and_then(|v| v.as_object()) {
-        if let Some(rules) = route.get("rules").and_then(|v| v.as_array()) {
+    if let Some(route) = doc.get("route").and_then(|v| v.as_object())
+        && let Some(rules) = route.get("rules").and_then(|v| v.as_array()) {
             for (i, rule) in rules.iter().enumerate() {
-                if let Some(ob) = rule.get("outbound").and_then(|v| v.as_str()) {
-                    if ob.eq_ignore_ascii_case("dns-out") || ob.eq_ignore_ascii_case("block") {
+                if let Some(ob) = rule.get("outbound").and_then(|v| v.as_str())
+                    && (ob.eq_ignore_ascii_case("dns-out") || ob.eq_ignore_ascii_case("block")) {
                         warnings.push(format!(
                             "route.rules[{i}] uses legacy outbound '{ob}'; sing-box 1.11+ prefers rule actions ('hijack-dns' / 'reject')"
                         ));
                     }
-                }
             }
         }
-    }
 
     for rs in inspect_rule_sets(doc) {
         if rs.potential_loop_risk {
@@ -143,38 +139,152 @@ pub fn run_schema_guards(doc: &Value) -> Vec<String> {
     warnings
 }
 
-/// Formal Invariant I1 checker: verifies every outbound and rule_set reference resolves.
+/// Formal Invariant I1 checker: verifies tag uniqueness, no self-references, and that every
+/// outbound, DNS server, and rule_set reference resolves.
 pub fn verify_referential_integrity(doc: &Value) -> Result<(), Vec<String>> {
     let mut violations = Vec::new();
 
-    let outbound_tags: HashSet<&str> = doc
-        .get("outbounds")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|o| o.get("tag").and_then(|t| t.as_str()))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut outbound_tags: HashSet<&str> = HashSet::new();
+    if let Some(outbounds) = doc.get("outbounds").and_then(|v| v.as_array()) {
+        for ob in outbounds {
+            if let Some(tag) = ob.get("tag").and_then(|t| t.as_str())
+                && !outbound_tags.insert(tag)
+            {
+                violations.push(format!(
+                    "Referential integrity violation: duplicate outbound tag '{tag}'"
+                ));
+            }
+        }
+    }
 
-    let rule_set_tags: HashSet<&str> = doc
-        .pointer("/route/rule_set")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|r| r.get("tag").and_then(|t| t.as_str()))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut rule_set_tags: HashSet<&str> = HashSet::new();
+    if let Some(rule_sets) = doc.pointer("/route/rule_set").and_then(|v| v.as_array()) {
+        for rs in rule_sets {
+            if let Some(tag) = rs.get("tag").and_then(|t| t.as_str()) {
+                if !rule_set_tags.insert(tag) {
+                    violations.push(format!(
+                        "Referential integrity violation: duplicate rule_set tag '{tag}'"
+                    ));
+                }
+                if let Some(detour) = rs
+                    .get("download_detour")
+                    .or_else(|| rs.pointer("/http_client/detour"))
+                    .and_then(|v| v.as_str())
+                    && !outbound_tags.contains(detour)
+                {
+                    violations.push(format!(
+                        "Referential integrity violation: rule_set '{tag}' detour references missing outbound '{detour}'"
+                    ));
+                }
+            }
+        }
+    }
 
+    let mut dns_server_tags: HashSet<&str> = HashSet::new();
+    if let Some(arr) = doc.pointer("/dns/servers").and_then(|v| v.as_array()) {
+        for srv in arr {
+            if let Some(tag) = srv.get("tag").and_then(|t| t.as_str())
+                && !dns_server_tags.insert(tag)
+            {
+                violations.push(format!(
+                    "Referential integrity violation: duplicate DNS server tag '{tag}'"
+                ));
+            }
+            if let Some(detour) = srv.get("detour").and_then(|v| v.as_str())
+                && !outbound_tags.contains(detour)
+            {
+                let tag = srv.get("tag").and_then(|t| t.as_str()).unwrap_or("?");
+                violations.push(format!(
+                    "Referential integrity violation: DNS server '{tag}' detour references missing outbound '{detour}'"
+                ));
+            }
+        }
+    }
+
+    let mut detour_edges: HashMap<&str, &str> = HashMap::new();
     if let Some(outbounds) = doc.get("outbounds").and_then(|v| v.as_array()) {
         for ob in outbounds {
             let tag = ob.get("tag").and_then(|v| v.as_str()).unwrap_or("?");
             if let Some(members) = ob.get("outbounds").and_then(|v| v.as_array()) {
                 for m in members.iter().filter_map(|v| v.as_str()) {
-                    if !outbound_tags.contains(m) {
+                    if m == tag {
+                        violations.push(format!(
+                            "Referential integrity violation: group '{tag}' references itself"
+                        ));
+                    } else if !outbound_tags.contains(m) {
                         violations.push(format!(
                             "Referential integrity violation: group '{tag}' references missing outbound '{m}'"
+                        ));
+                    }
+                }
+            }
+            if let Some(detour) = ob.get("detour").and_then(|v| v.as_str()) {
+                if detour == tag {
+                    violations.push(format!(
+                        "Detour DAG violation (I6): outbound '{tag}' detours to itself"
+                    ));
+                } else if !outbound_tags.contains(detour) {
+                    violations.push(format!(
+                        "Referential integrity violation (I6): outbound '{tag}' detour references missing outbound '{detour}'"
+                    ));
+                } else {
+                    detour_edges.insert(tag, detour);
+                }
+            }
+        }
+    }
+
+    // Formal Invariant I6: Verify outbound detour graph is strictly acyclic (detects cycles of any length k >= 2)
+    let mut visited_global: HashSet<&str> = HashSet::new();
+    for &start in detour_edges.keys() {
+        if visited_global.contains(start) {
+            continue;
+        }
+        let mut path_seen: HashSet<&str> = HashSet::new();
+        let mut cur = start;
+        while let Some(&next) = detour_edges.get(cur) {
+            if !path_seen.insert(cur) {
+                violations.push(format!(
+                    "Detour DAG violation (I6): circular outbound detour cycle detected involving '{cur}'"
+                ));
+                break;
+            }
+            if path_seen.contains(next) {
+                violations.push(format!(
+                    "Detour DAG violation (I6): circular outbound detour cycle detected '{cur}' -> '{next}'"
+                ));
+                break;
+            }
+            if visited_global.contains(next) {
+                break;
+            }
+            cur = next;
+        }
+        visited_global.extend(path_seen);
+    }
+
+    if let Some(final_ob) = doc.pointer("/route/final").and_then(|v| v.as_str())
+        && !outbound_tags.contains(final_ob)
+    {
+        violations.push(format!(
+            "Referential integrity violation: route.final references missing outbound '{final_ob}'"
+        ));
+    }
+
+    if let Some(rules) = doc.pointer("/route/rules").and_then(|v| v.as_array()) {
+        for (i, r) in rules.iter().enumerate() {
+            if let Some(ob) = r.get("outbound").and_then(|v| v.as_str())
+                && !outbound_tags.contains(ob)
+            {
+                violations.push(format!(
+                    "Referential integrity violation: route.rules[{i}] references missing outbound '{ob}'"
+                ));
+            }
+            if let Some(rs_arr) = r.get("rule_set").and_then(|v| v.as_array()) {
+                for rs in rs_arr.iter().filter_map(|v| v.as_str()) {
+                    if !rule_set_tags.contains(rs) {
+                        violations.push(format!(
+                            "Referential integrity violation: route.rules[{i}] references missing rule_set '{rs}'"
                         ));
                     }
                 }
@@ -182,28 +292,30 @@ pub fn verify_referential_integrity(doc: &Value) -> Result<(), Vec<String>> {
         }
     }
 
-    if let Some(final_ob) = doc.pointer("/route/final").and_then(|v| v.as_str()) {
-        if !outbound_tags.contains(final_ob) {
-            violations.push(format!(
-                "Referential integrity violation: route.final references missing outbound '{final_ob}'"
-            ));
-        }
+    if !dns_server_tags.is_empty()
+        && let Some(final_dns) = doc.pointer("/dns/final").and_then(|v| v.as_str())
+        && !dns_server_tags.contains(final_dns)
+    {
+        violations.push(format!(
+            "Referential integrity violation: dns.final references missing DNS server '{final_dns}'"
+        ));
     }
 
-    if let Some(rules) = doc.pointer("/route/rules").and_then(|v| v.as_array()) {
-        for (i, r) in rules.iter().enumerate() {
-            if let Some(ob) = r.get("outbound").and_then(|v| v.as_str()) {
-                if !outbound_tags.contains(ob) {
-                    violations.push(format!(
-                        "Referential integrity violation: route.rules[{i}] references missing outbound '{ob}'"
-                    ));
-                }
+    if let Some(dns_rules) = doc.pointer("/dns/rules").and_then(|v| v.as_array()) {
+        for (i, r) in dns_rules.iter().enumerate() {
+            if !dns_server_tags.is_empty()
+                && let Some(srv) = r.get("server").and_then(|v| v.as_str())
+                && !dns_server_tags.contains(srv)
+            {
+                violations.push(format!(
+                    "Referential integrity violation: dns.rules[{i}] references missing DNS server '{srv}'"
+                ));
             }
             if let Some(rs_arr) = r.get("rule_set").and_then(|v| v.as_array()) {
                 for rs in rs_arr.iter().filter_map(|v| v.as_str()) {
                     if !rule_set_tags.contains(rs) {
                         violations.push(format!(
-                            "Referential integrity violation: route.rules[{i}] references missing rule_set '{rs}'"
+                            "Referential integrity violation: dns.rules[{i}] references missing rule_set '{rs}'"
                         ));
                     }
                 }
@@ -242,6 +354,7 @@ pub fn inspect_rule_sets(doc: &Value) -> Vec<RuleSetStatus> {
             let url = item.get("url").and_then(|v| v.as_str()).map(|s| s.to_string());
             let download_detour = item
                 .get("download_detour")
+                .or_else(|| item.pointer("/http_client/detour"))
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
 

@@ -36,6 +36,16 @@ impl<B: SystemProxyBackend> SystemProxyController<B> {
         target_service_names: &[String],
         mixed_port: u16,
     ) -> RouteResult<Vec<String>> {
+        self.enable_system_proxy_with_bypass(ledger_path, target_service_names, mixed_port, &[])
+    }
+
+    pub fn enable_system_proxy_with_bypass(
+        &self,
+        ledger_path: &Path,
+        target_service_names: &[String],
+        mixed_port: u16,
+        custom_bypass: &[String],
+    ) -> RouteResult<Vec<String>> {
         let existing_ledger = ledger::load_ledger(ledger_path)?;
         let all_services = self.backend.list_services()?;
         let primary_iface = crate::sysproxy::read_primary_interface_via_sc();
@@ -83,16 +93,19 @@ impl<B: SystemProxyBackend> SystemProxyController<B> {
                     .find(|r| r.service_id == current.service_id)
                 {
                     let conflicts = ledger::detect_service_conflicts(prev_rec, current);
-                    if !conflicts.is_empty() {
-                        return Err(RouteError::new(
-                            FailureStage::SystemProxyWrite,
-                            format!(
-                                "External proxy modification detected on '{}' ({}); resolve conflict before re-enabling",
-                                current.service_name, conflicts[0].field
-                            ),
-                        ));
+                    if conflicts.is_empty() {
+                        // NodalRoute still owns this service (e.g. port update): preserve original (Invariant I3)
+                        prev_rec.original.clone()
+                    } else if !has_any_proxy_enabled(current) {
+                        // External tool already cleared system proxy; stale ledger can be superseded cleanly
+                        current.clone()
+                    } else if is_loopback_proxy(current) && !is_loopback_proxy(&prev_rec.original) {
+                        // Another local proxy (e.g. Clash Party) briefly took over; keep true non-loopback original
+                        prev_rec.original.clone()
+                    } else {
+                        // User explicitly requested takeover over a new external/corporate proxy; record it as original
+                        current.clone()
                     }
-                    prev_rec.original.clone()
                 } else {
                     current.clone()
                 }
@@ -100,7 +113,7 @@ impl<B: SystemProxyBackend> SystemProxyController<B> {
                 current.clone()
             };
 
-            let target = build_managed_proxy_target(&true_original, mixed_port);
+            let target = build_managed_proxy_target(&true_original, mixed_port, custom_bypass);
             records.push(ServiceRecoveryRecord {
                 service_id: current.service_id.clone(),
                 service_name: current.service_name.clone(),
@@ -199,6 +212,12 @@ impl<B: SystemProxyBackend> SystemProxyController<B> {
         })
     }
 
+    /// Abandons NodalRoute's proxy ledger without touching current macOS proxy settings.
+    /// Used when external VPN/proxy conflicts exist and the user prefers keeping the external tool active.
+    pub fn abandon_ledger(&self, ledger_path: &Path) -> RouteResult<()> {
+        ledger::remove_ledger(ledger_path)
+    }
+
     /// Panic Reset: forcibly turns off HTTP/HTTPS/SOCKS/PAC on primary desktop services and clears ledger.
     pub fn panic_reset(&self, ledger_path: &Path) -> RouteResult<Vec<String>> {
         let services = self.backend.list_services()?;
@@ -222,6 +241,27 @@ impl<B: SystemProxyBackend> SystemProxyController<B> {
         ledger::remove_ledger(ledger_path)?;
         Ok(reset_names)
     }
+}
+
+fn has_any_proxy_enabled(s: &NetworkServiceProxy) -> bool {
+    s.http_enabled || s.https_enabled || s.socks_enabled || s.pac_enabled
+}
+
+fn is_loopback_proxy(s: &NetworkServiceProxy) -> bool {
+    let hosts = [
+        s.http_enabled.then_some(s.http_host.as_deref()).flatten(),
+        s.https_enabled.then_some(s.https_host.as_deref()).flatten(),
+        s.socks_enabled.then_some(s.socks_host.as_deref()).flatten(),
+    ];
+    let mut saw_any = false;
+    for host in hosts.into_iter().flatten() {
+        saw_any = true;
+        let h = host.trim().to_ascii_lowercase();
+        if h != "127.0.0.1" && h != "localhost" && h != "::1" {
+            return false;
+        }
+    }
+    saw_any && !s.pac_enabled
 }
 
 pub fn is_primary_desktop_service(name: &str) -> bool {
@@ -389,5 +429,118 @@ mod tests {
         let after = backend.list_services().unwrap();
         assert!(!after[0].http_enabled);
         assert!(after[0].pac_enabled);
+    }
+
+    #[test]
+    fn abandon_ledger_preserves_external_vpn_proxy_and_clears_conflict() {
+        let dir = TempDir::new().unwrap();
+        let ledger_path = dir.path().join("recovery_ledger.json");
+        let backend = MockBackend {
+            services: Arc::new(Mutex::new(vec![sample_wifi_with_pac()])),
+            drop_socks_on_write: false,
+        };
+        let ctrl = SystemProxyController::new(backend.clone());
+
+        ctrl.enable_system_proxy(&ledger_path, &["Wi-Fi".into()], 7890)
+            .unwrap();
+        {
+            let mut guard = backend.services.lock().unwrap();
+            guard[0].http_port = Some(8888);
+        }
+
+        ctrl.abandon_ledger(&ledger_path).unwrap();
+        assert!(!ledger_path.exists());
+        let current = backend.list_services().unwrap();
+        assert_eq!(current[0].http_port, Some(8888));
+    }
+
+    #[test]
+    fn custom_bypass_domains_applied_and_original_bypass_restored() {
+        let dir = TempDir::new().unwrap();
+        let ledger_path = dir.path().join("recovery_ledger.json");
+        let backend = MockBackend {
+            services: Arc::new(Mutex::new(vec![sample_wifi_with_pac()])),
+            drop_socks_on_write: false,
+        };
+        let ctrl = SystemProxyController::new(backend.clone());
+
+        let custom = vec!["127.0.0.1".into(), "*.ts.net".into(), "100.64.0.0/10".into()];
+        ctrl.enable_system_proxy_with_bypass(&ledger_path, &["Wi-Fi".into()], 7890, &custom)
+            .unwrap();
+        let live = backend.list_services().unwrap();
+        assert_eq!(live[0].bypass_domains, custom);
+
+        ctrl.restore_from_ledger(&ledger_path).unwrap();
+        let restored = backend.list_services().unwrap();
+        assert_eq!(restored[0].bypass_domains, vec!["*.corp.internal"]);
+    }
+
+    #[test]
+    fn explicit_reenable_supersedes_stale_ledger_after_external_proxy_switch() {
+        let dir = TempDir::new().unwrap();
+        let ledger_path = dir.path().join("recovery_ledger.json");
+        let backend = MockBackend {
+            services: Arc::new(Mutex::new(vec![sample_wifi_with_pac()])),
+            drop_socks_on_write: false,
+        };
+        let ctrl = SystemProxyController::new(backend.clone());
+
+        // NodalRoute enables on 7893
+        ctrl.enable_system_proxy(&ledger_path, &["Wi-Fi".into()], 7893)
+            .unwrap();
+
+        // Simulate Clash Party taking over port 7890 while NodalRoute's ledger is still on disk
+        {
+            let mut guard = backend.services.lock().unwrap();
+            guard[0].http_port = Some(7890);
+            guard[0].https_port = Some(7890);
+            guard[0].socks_port = Some(7890);
+        }
+
+        // User explicitly clicks "Start / Enable System Proxy" in NodalRoute (port 7891) -> must NOT error!
+        ctrl.enable_system_proxy(&ledger_path, &["Wi-Fi".into()], 7891)
+            .unwrap();
+        let live = backend.list_services().unwrap();
+        assert_eq!(live[0].http_port, Some(7891));
+
+        // Later disabling NodalRoute still restores the true pre-proxy corporate PAC (not dead 7890!)
+        ctrl.restore_from_ledger(&ledger_path).unwrap();
+        let restored = backend.list_services().unwrap();
+        assert!(!restored[0].http_enabled);
+        assert!(restored[0].pac_enabled);
+        assert_eq!(
+            restored[0].pac_url.as_deref(),
+            Some("http://corp.internal/proxy.pac")
+        );
+    }
+
+    #[test]
+    fn restore_clears_stale_ledger_when_live_state_already_matches_original() {
+        let dir = TempDir::new().unwrap();
+        let ledger_path = dir.path().join("recovery_ledger.json");
+        let clean_wifi = NetworkServiceProxy {
+            service_id: "WIFI-UUID-2".into(),
+            service_name: "Wi-Fi".into(),
+            interface_name: Some("en0".into()),
+            is_active: true,
+            ..Default::default()
+        };
+        let backend = MockBackend {
+            services: Arc::new(Mutex::new(vec![clean_wifi.clone()])),
+            drop_socks_on_write: false,
+        };
+        let ctrl = SystemProxyController::new(backend.clone());
+
+        ctrl.enable_system_proxy(&ledger_path, &["Wi-Fi".into()], 7891)
+            .unwrap();
+        // External tool turned system proxy off (matches original!)
+        {
+            let mut guard = backend.services.lock().unwrap();
+            guard[0] = clean_wifi;
+        }
+
+        let report = ctrl.restore_from_ledger(&ledger_path).unwrap();
+        assert!(report.conflicts.is_empty());
+        assert!(!ledger_path.exists());
     }
 }

@@ -1,22 +1,31 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod tray;
+
+use std::sync::Arc;
+
 use core_model::{
-    AppSettings, CompilationOutput, ConnectionsSnapshot, DoctorReport, KernelSource,
-    KernelVersionRecord, LogEntry, NetworkServiceProxy, OverrideLayer, ProfileMeta,
-    ProxiesSnapshot, RecoveryReport, RoutingMode, RuleLabInput, RuleLabTrace, RuleSetStatus,
-    RuntimeSnapshot,
+    AiReadinessReport, AiServiceDetailReport, AppRouteAction, AppSettings, AutoGuardConfig,
+    ChainProxyRule,
+    CloudflareDiagnosticsReport, CompilationOutput, ConnectionsSnapshot, ConnectivityMatrixReport,
+    DnsCompareReport, DoctorReport, EvalHistorySnapshot, EvalStateSnapshot, ExitSummaryReport,
+    FirewallStatus, IntelApiKeysStatus, IpIntelReport, KernelSource, KernelUpdateInfo,
+    KernelVersionRecord, LanRadarReport, LeakDiagnosticsReport, LocalNetworkSnapshot, LogEntry,
+    NetworkCommandResult, NetworkInitPreset, NetworkServiceProxy, NetworkToolchainReport,
+    OverrideLayer, OverrideScope, ProfileMeta, ProxiesSnapshot, RdapLookupReport, RecoveryReport,
+    RoutingMode, RuleLabInput, RuleLabLiveProbe, RuleLabTrace, RuleSetStatus, RuntimeSnapshot,
+    ScoringPolicyDocument, ScoringProfileMode, ServiceStatusBoardReport, SocketsSnapshot,
+    SpeedTestResult, StealthAuditReport, TailscalePingResult, TailscaleStatusReport,
+    TlsInspectReport, TracerouteReport,
 };
-use orchestrator::{DiagnosticBundle, Orchestrator};
+use orchestrator::{DiagnosticBundle, LocalOverviewBundle, Orchestrator};
 use serde::Serialize;
-use tauri::{
-    AppHandle, Emitter, Manager, State,
-    menu::{Menu, MenuItem, PredefinedMenuItem},
-    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tun_provider::TunComponentStatus;
 
 struct AppState {
     orch: Orchestrator,
+    tray_reg: Arc<tray::TrayMenuRegistry>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -106,6 +115,35 @@ async fn save_override(
 #[tauri::command]
 async fn delete_override(state: State<'_, AppState>, id: String) -> CmdResult<Vec<OverrideLayer>> {
     state.orch.delete_override(&id).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn import_override_url(
+    state: State<'_, AppState>,
+    name: String,
+    url: String,
+    scope: OverrideScope,
+    profile_id: Option<String>,
+    use_local_proxy: bool,
+) -> CmdResult<OverrideLayer> {
+    state
+        .orch
+        .import_override_url(name, url, scope, profile_id, use_local_proxy)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn refresh_override(
+    state: State<'_, AppState>,
+    id: String,
+    use_local_proxy: bool,
+) -> CmdResult<OverrideLayer> {
+    state
+        .orch
+        .refresh_override(&id, use_local_proxy)
+        .await
+        .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -199,6 +237,52 @@ async fn rollback_kernel(state: State<'_, AppState>) -> CmdResult<String> {
 }
 
 #[tauri::command]
+async fn delete_kernel(
+    state: State<'_, AppState>,
+    kernel_id: String,
+) -> CmdResult<Vec<KernelVersionRecord>> {
+    state
+        .orch
+        .delete_kernel(&kernel_id)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn check_kernel_update(state: State<'_, AppState>) -> CmdResult<KernelUpdateInfo> {
+    state
+        .orch
+        .check_kernel_update()
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn download_latest_kernel(
+    state: State<'_, AppState>,
+    use_local_proxy: bool,
+) -> CmdResult<KernelVersionRecord> {
+    state
+        .orch
+        .download_latest_kernel(use_local_proxy)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn set_profile_update_interval(
+    state: State<'_, AppState>,
+    profile_id: String,
+    interval_secs: Option<u64>,
+) -> CmdResult<ProfileMeta> {
+    state
+        .orch
+        .set_profile_update_interval(&profile_id, interval_secs)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
 async fn start_profile(
     state: State<'_, AppState>,
     profile_id: String,
@@ -213,6 +297,11 @@ async fn start_profile(
 #[tauri::command]
 async fn stop_kernel(state: State<'_, AppState>) -> CmdResult<RuntimeSnapshot> {
     state.orch.stop_kernel().await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn restart_kernel(state: State<'_, AppState>) -> CmdResult<RuntimeSnapshot> {
+    state.orch.restart_kernel().await.map_err(Into::into)
 }
 
 #[tauri::command]
@@ -232,6 +321,15 @@ async fn disable_system_proxy(
     state: State<'_, AppState>,
 ) -> CmdResult<(RuntimeSnapshot, RecoveryReport)> {
     state.orch.disable_system_proxy().await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn abandon_system_proxy_conflict(state: State<'_, AppState>) -> CmdResult<RuntimeSnapshot> {
+    state
+        .orch
+        .abandon_system_proxy_conflict()
+        .await
+        .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -270,17 +368,32 @@ async fn get_proxies(state: State<'_, AppState>) -> CmdResult<ProxiesSnapshot> {
 }
 
 #[tauri::command]
-async fn select_proxy(state: State<'_, AppState>, group: String, node: String) -> CmdResult<()> {
-    state
-        .orch
-        .select_proxy(&group, &node)
-        .await
-        .map_err(Into::into)
+async fn select_proxy(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group: String,
+    node: String,
+) -> CmdResult<()> {
+    state.orch.select_proxy(&group, &node).await?;
+    tray::rebuild_tray_menu(&app, &state.orch, &state.tray_reg).await;
+    Ok(())
 }
 
 #[tauri::command]
 async fn test_proxy_delay(state: State<'_, AppState>, name: String) -> CmdResult<u64> {
     state.orch.test_proxy_delay(&name).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn test_proxies_batch(
+    state: State<'_, AppState>,
+    names: Vec<String>,
+) -> CmdResult<std::collections::HashMap<String, Option<u64>>> {
+    state
+        .orch
+        .test_proxies_batch(names)
+        .await
+        .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -291,6 +404,44 @@ async fn get_connections(state: State<'_, AppState>) -> CmdResult<ConnectionsSna
 #[tauri::command]
 async fn close_connection(state: State<'_, AppState>, id: String) -> CmdResult<()> {
     state.orch.close_connection(&id).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn close_all_connections(state: State<'_, AppState>) -> CmdResult<()> {
+    state.orch.close_all_connections().await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn set_webdav_password(state: State<'_, AppState>, password: String) -> CmdResult<()> {
+    state
+        .orch
+        .set_webdav_password(&password)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn upload_encrypted_backup(
+    state: State<'_, AppState>,
+    passphrase: String,
+) -> CmdResult<()> {
+    state
+        .orch
+        .upload_encrypted_backup(&passphrase)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn restore_encrypted_backup(
+    state: State<'_, AppState>,
+    passphrase: String,
+) -> CmdResult<(usize, usize)> {
+    state
+        .orch
+        .restore_encrypted_backup(&passphrase)
+        .await
+        .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -374,132 +525,607 @@ async fn import_clash_party_dir(
         .map_err(Into::into)
 }
 
-fn setup_tray(app: &AppHandle, orch: Orchestrator) -> tauri::Result<()> {
-    let show_item = MenuItem::with_id(app, "show", "打开 NodalRoute 控制台", true, None::<&str>)?;
-    let mode_rule = MenuItem::with_id(app, "mode_rule", "模式: 规则分流 (Rule)", true, None::<&str>)?;
-    let mode_global = MenuItem::with_id(app, "mode_global", "模式: 全局代理 (Global)", true, None::<&str>)?;
-    let mode_direct = MenuItem::with_id(app, "mode_direct", "模式: 全局直连 (Direct)", true, None::<&str>)?;
-    let sysproxy_on = MenuItem::with_id(app, "proxy_on", "开启系统代理", true, None::<&str>)?;
-    let sysproxy_off = MenuItem::with_id(app, "proxy_off", "关闭系统代理并恢复", true, None::<&str>)?;
-    let panic_item = MenuItem::with_id(app, "panic", "Panic Reset（强制还原网络）", true, None::<&str>)?;
-    let quit_item = MenuItem::with_id(app, "quit", "安全退出 NodalRoute", true, None::<&str>)?;
+#[tauri::command]
+async fn probe_exit_summary(state: State<'_, AppState>) -> CmdResult<ExitSummaryReport> {
+    state.orch.probe_exit_summary().await.map_err(Into::into)
+}
 
-    let menu = Menu::with_items(
-        app,
-        &[
-            &show_item,
-            &PredefinedMenuItem::separator(app)?,
-            &mode_rule,
-            &mode_global,
-            &mode_direct,
-            &PredefinedMenuItem::separator(app)?,
-            &sysproxy_on,
-            &sysproxy_off,
-            &panic_item,
-            &PredefinedMenuItem::separator(app)?,
-            &quit_item,
-        ],
-    )?;
+#[tauri::command]
+async fn verify_rule_lab_live(
+    state: State<'_, AppState>,
+    target: String,
+    port: Option<u16>,
+) -> CmdResult<RuleLabLiveProbe> {
+    state
+        .orch
+        .verify_rule_lab_live(target, port)
+        .await
+        .map_err(Into::into)
+}
 
-    let icon = build_tray_icon();
+#[tauri::command]
+async fn probe_connectivity_matrix(
+    state: State<'_, AppState>,
+) -> CmdResult<ConnectivityMatrixReport> {
+    state
+        .orch
+        .probe_connectivity_matrix()
+        .await
+        .map_err(Into::into)
+}
 
-    TrayIconBuilder::with_id("nodalroute-tray")
-        .icon(icon)
-        .menu(&menu)
-        .show_menu_on_left_click(false)
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                if let Some(win) = tray.app_handle().get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                }
-            }
-        })
-        .on_menu_event(move |app_handle, event| {
-            let o = orch.clone();
-            let handle = app_handle.clone();
-            match event.id().as_ref() {
-                "show" => {
-                    if let Some(win) = handle.get_webview_window("main") {
-                        let _ = win.show();
-                        let _ = win.set_focus();
-                    }
-                }
-                "mode_rule" => {
-                    tauri::async_runtime::spawn(async move {
-                        let _ = o.set_routing_mode(RoutingMode::Rule).await;
-                    });
-                }
-                "mode_global" => {
-                    tauri::async_runtime::spawn(async move {
-                        let _ = o.set_routing_mode(RoutingMode::Global).await;
-                    });
-                }
-                "mode_direct" => {
-                    tauri::async_runtime::spawn(async move {
-                        let _ = o.set_routing_mode(RoutingMode::Direct).await;
-                    });
-                }
-                "proxy_on" => {
-                    tauri::async_runtime::spawn(async move {
-                        let _ = o.enable_system_proxy(Vec::new()).await;
-                    });
-                }
-                "proxy_off" => {
-                    tauri::async_runtime::spawn(async move {
-                        let _ = o.disable_system_proxy().await;
-                    });
-                }
-                "panic" => {
-                    tauri::async_runtime::spawn(async move {
-                        let _ = o.panic_reset().await;
-                    });
-                }
-                "quit" => {
-                    tauri::async_runtime::spawn(async move {
-                        let _ = o.stop_kernel().await;
-                        handle.exit(0);
-                    });
-                }
-                _ => {}
-            }
-        })
-        .build(app)?;
+#[tauri::command]
+async fn probe_cloudflare_diagnostics(
+    state: State<'_, AppState>,
+) -> CmdResult<CloudflareDiagnosticsReport> {
+    state
+        .orch
+        .probe_cloudflare_diagnostics()
+        .await
+        .map_err(Into::into)
+}
 
+#[tauri::command]
+async fn run_cloudflare_speedtest(
+    state: State<'_, AppState>,
+    download_mb: u32,
+    upload_mb: u32,
+) -> CmdResult<SpeedTestResult> {
+    state
+        .orch
+        .run_cloudflare_speedtest(download_mb, upload_mb)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn probe_ai_readiness(state: State<'_, AppState>) -> CmdResult<AiReadinessReport> {
+    state.orch.probe_ai_readiness().await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn get_cached_ai_readiness(
+    state: State<'_, AppState>,
+) -> CmdResult<Option<AiReadinessReport>> {
+    Ok(state.orch.get_cached_ai_readiness().await)
+}
+
+#[tauri::command]
+async fn get_eval_state(state: State<'_, AppState>) -> CmdResult<EvalStateSnapshot> {
+    Ok(state.orch.get_eval_state().await)
+}
+
+#[tauri::command]
+async fn set_eval_interval(
+    state: State<'_, AppState>,
+    interval_mins: u32,
+) -> CmdResult<EvalStateSnapshot> {
+    state
+        .orch
+        .set_eval_interval(interval_mins)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn get_scoring_policy(state: State<'_, AppState>) -> CmdResult<ScoringPolicyDocument> {
+    Ok(state.orch.get_scoring_policy().await)
+}
+
+#[tauri::command]
+async fn update_scoring_policy_json(
+    state: State<'_, AppState>,
+    raw_json: String,
+) -> CmdResult<ScoringPolicyDocument> {
+    state
+        .orch
+        .update_scoring_policy_json(raw_json)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn update_scoring_policy_from_url(
+    state: State<'_, AppState>,
+    url: String,
+    use_local_proxy: bool,
+) -> CmdResult<ScoringPolicyDocument> {
+    state
+        .orch
+        .update_scoring_policy_from_url(url, use_local_proxy)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn reset_scoring_policy(state: State<'_, AppState>) -> CmdResult<ScoringPolicyDocument> {
+    state
+        .orch
+        .reset_scoring_policy()
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn set_scoring_profile_mode(
+    state: State<'_, AppState>,
+    mode: ScoringProfileMode,
+) -> CmdResult<EvalStateSnapshot> {
+    state
+        .orch
+        .set_scoring_profile_mode(mode)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn set_ai_guard_config(
+    state: State<'_, AppState>,
+    guard: AutoGuardConfig,
+) -> CmdResult<EvalStateSnapshot> {
+    state
+        .orch
+        .set_ai_guard_config(guard)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn get_eval_history(state: State<'_, AppState>) -> CmdResult<EvalHistorySnapshot> {
+    Ok(state.orch.get_eval_history().await)
+}
+
+#[tauri::command]
+async fn clear_eval_history(state: State<'_, AppState>) -> CmdResult<EvalHistorySnapshot> {
+    state
+        .orch
+        .clear_eval_history()
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn probe_ai_service_detail(
+    state: State<'_, AppState>,
+    service_id: String,
+    force: bool,
+) -> CmdResult<AiServiceDetailReport> {
+    state
+        .orch
+        .probe_ai_service_detail(service_id, force)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn switch_ai_group_to_best_node(state: State<'_, AppState>) -> CmdResult<String> {
+    state
+        .orch
+        .switch_ai_group_to_best_node()
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn get_intel_api_keys_status(state: State<'_, AppState>) -> CmdResult<IntelApiKeysStatus> {
+    Ok(state.orch.get_intel_api_keys_status().await)
+}
+
+#[tauri::command]
+async fn set_intel_api_keys(
+    state: State<'_, AppState>,
+    ipapi_is_key: Option<String>,
+    abuseipdb_key: Option<String>,
+) -> CmdResult<IntelApiKeysStatus> {
+    state
+        .orch
+        .set_intel_api_keys(ipapi_is_key, abuseipdb_key)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn apply_network_hardening(
+    state: State<'_, AppState>,
+    enable_dns_override: Option<bool>,
+    enable_block_quic: Option<bool>,
+    enable_tcp_fast_open: Option<bool>,
+    disable_ipv6: Option<bool>,
+    chain_rule: Option<ChainProxyRule>,
+    auto_select_chain_landing: Option<bool>,
+) -> CmdResult<RuntimeSnapshot> {
+    state
+        .orch
+        .apply_network_hardening(
+            enable_dns_override,
+            enable_block_quic,
+            enable_tcp_fast_open,
+            disable_ipv6,
+            chain_rule,
+            auto_select_chain_landing,
+        )
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn get_launch_at_login(state: State<'_, AppState>) -> CmdResult<bool> {
+    Ok(state.orch.get_launch_at_login())
+}
+
+#[tauri::command]
+async fn set_launch_at_login(state: State<'_, AppState>, enabled: bool) -> CmdResult<bool> {
+    state.orch.set_launch_at_login(enabled).map_err(Into::into)
+}
+
+#[tauri::command]
+async fn set_ads_telemetry_shield(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> CmdResult<RuntimeSnapshot> {
+    state
+        .orch
+        .set_ads_telemetry_shield(enabled)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn apply_ai_apps_proxy_preset(state: State<'_, AppState>) -> CmdResult<RuntimeSnapshot> {
+    state
+        .orch
+        .apply_ai_apps_proxy_preset()
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn probe_service_statuses(
+    state: State<'_, AppState>,
+) -> CmdResult<ServiceStatusBoardReport> {
+    state
+        .orch
+        .probe_service_statuses()
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn probe_leaks(state: State<'_, AppState>) -> CmdResult<LeakDiagnosticsReport> {
+    state.orch.probe_leaks().await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn probe_ip_intel(
+    state: State<'_, AppState>,
+    query: Option<String>,
+) -> CmdResult<IpIntelReport> {
+    state.orch.probe_ip_intel(query).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn probe_rdap(state: State<'_, AppState>, query: String) -> CmdResult<RdapLookupReport> {
+    state.orch.probe_rdap(query).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn get_local_overview_bundle(state: State<'_, AppState>) -> CmdResult<LocalOverviewBundle> {
+    state
+        .orch
+        .get_local_overview_bundle()
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn inspect_local_network(
+    state: State<'_, AppState>,
+    force: Option<bool>,
+) -> CmdResult<LocalNetworkSnapshot> {
+    state
+        .orch
+        .inspect_local_network(force.unwrap_or(false))
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn inspect_local_sockets(
+    state: State<'_, AppState>,
+    force: Option<bool>,
+) -> CmdResult<SocketsSnapshot> {
+    state
+        .orch
+        .inspect_local_sockets(force.unwrap_or(false))
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn kill_local_process(state: State<'_, AppState>, pid: u32) -> CmdResult<()> {
+    state.orch.kill_local_process(pid).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn scan_lan_devices(state: State<'_, AppState>) -> CmdResult<LanRadarReport> {
+    state.orch.scan_lan_devices().await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn inspect_tailscale(
+    state: State<'_, AppState>,
+    force: Option<bool>,
+) -> CmdResult<TailscaleStatusReport> {
+    state
+        .orch
+        .inspect_tailscale(force.unwrap_or(false))
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn tailscale_ping_peer(
+    state: State<'_, AppState>,
+    target: String,
+) -> CmdResult<TailscalePingResult> {
+    state
+        .orch
+        .tailscale_ping_peer(target)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn tailscale_set_exit_node(
+    state: State<'_, AppState>,
+    exit_node: Option<String>,
+) -> CmdResult<TailscaleStatusReport> {
+    state
+        .orch
+        .tailscale_set_exit_node(exit_node)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn tailscale_set_connected(
+    state: State<'_, AppState>,
+    connect: bool,
+) -> CmdResult<TailscaleStatusReport> {
+    state
+        .orch
+        .tailscale_set_connected(connect)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn apply_tailscale_coexistence(
+    state: State<'_, AppState>,
+    magic_dns_suffix: Option<String>,
+) -> CmdResult<RuntimeSnapshot> {
+    state
+        .orch
+        .apply_tailscale_coexistence(magic_dns_suffix)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn audit_local_stealth(
+    state: State<'_, AppState>,
+    force: Option<bool>,
+) -> CmdResult<StealthAuditReport> {
+    state
+        .orch
+        .audit_local_stealth(force.unwrap_or(false))
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn set_macos_stealth_firewall(
+    state: State<'_, AppState>,
+    enable_firewall: bool,
+    enable_stealth: bool,
+) -> CmdResult<FirewallStatus> {
+    state
+        .orch
+        .set_macos_stealth_firewall(enable_firewall, enable_stealth)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn apply_public_wifi_shield(state: State<'_, AppState>) -> CmdResult<RuntimeSnapshot> {
+    state
+        .orch
+        .apply_public_wifi_shield()
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn upsert_app_route_rule(
+    state: State<'_, AppState>,
+    process_name: String,
+    action: AppRouteAction,
+    note: Option<String>,
+) -> CmdResult<RuntimeSnapshot> {
+    state
+        .orch
+        .upsert_app_route_rule(process_name, action, note)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn delete_app_route_rule(
+    state: State<'_, AppState>,
+    rule_id: String,
+) -> CmdResult<RuntimeSnapshot> {
+    state
+        .orch
+        .delete_app_route_rule(rule_id)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn run_traceroute(
+    state: State<'_, AppState>,
+    target: String,
+) -> CmdResult<TracerouteReport> {
+    state.orch.run_traceroute(target).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn inspect_tls_cert(
+    state: State<'_, AppState>,
+    host: String,
+    port: Option<u16>,
+) -> CmdResult<TlsInspectReport> {
+    state
+        .orch
+        .inspect_tls_cert(host, port)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn compare_dns_resolvers(
+    state: State<'_, AppState>,
+    domain: String,
+) -> CmdResult<DnsCompareReport> {
+    state
+        .orch
+        .compare_dns_resolvers(domain)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn inspect_network_toolchain(
+    state: State<'_, AppState>,
+) -> CmdResult<NetworkToolchainReport> {
+    state
+        .orch
+        .inspect_network_toolchain()
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn flush_system_dns_cache(state: State<'_, AppState>) -> CmdResult<NetworkCommandResult> {
+    state
+        .orch
+        .flush_system_dns_cache()
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn apply_network_init_preset(
+    state: State<'_, AppState>,
+    preset: NetworkInitPreset,
+) -> CmdResult<RuntimeSnapshot> {
+    state
+        .orch
+        .apply_network_init_preset(preset)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn show_main_window(app: AppHandle, tab: Option<String>) -> CmdResult<()> {
+    tray::show_main_window(&app, tab.as_deref());
     Ok(())
 }
 
-fn build_tray_icon() -> tauri::image::Image<'static> {
-    let size = 18u32;
-    let mut rgba = Vec::with_capacity((size * size * 4) as usize);
-    let c = size as f32 / 2.0;
-    for y in 0..size {
-        for x in 0..size {
-            let dx = x as f32 + 0.5 - c;
-            let dy = y as f32 + 0.5 - c;
-            let d = (dx * dx + dy * dy).sqrt();
-            if (3.5..=7.8).contains(&d) {
-                rgba.extend_from_slice(&[16, 185, 129, 255]);
-            } else {
-                rgba.extend_from_slice(&[0, 0, 0, 0]);
-            }
-        }
+#[tauri::command]
+async fn hide_tray_popover(app: AppHandle) -> CmdResult<()> {
+    if let Some(pop) = app.get_webview_window(tray::TRAY_POPOVER_LABEL) {
+        let _ = pop.hide();
     }
-    tauri::image::Image::new_owned(rgba, size, size)
+    Ok(())
+}
+
+#[tauri::command]
+async fn copy_proxy_env_vars(state: State<'_, AppState>) -> CmdResult<String> {
+    let port = state.orch.effective_mixed_port().await;
+    let cmd = tray::build_proxy_env_export(port);
+    tray::copy_text_to_clipboard(&cmd).map_err(|msg| ApiError {
+        stage: "Clipboard".into(),
+        message: msg,
+        detail: None,
+        rolled_back: false,
+    })?;
+    Ok(cmd)
+}
+
+#[tauri::command]
+async fn open_data_dir(state: State<'_, AppState>) -> CmdResult<()> {
+    let dir = state.orch.data_dir().await;
+    tray::open_directory_in_os(&dir).map_err(|msg| ApiError {
+        stage: "OpenDir".into(),
+        message: msg,
+        detail: None,
+        rolled_back: false,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn update_dock_icon(app: &AppHandle, event: &tauri::RunEvent) {
+    use objc2::{AllocAnyThread, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+
+    // Tauri installs its development ICNS just before delivering Ready.
+    let theme = match event {
+        tauri::RunEvent::Ready => app.get_webview_window("main").and_then(|w| w.theme().ok()),
+        tauri::RunEvent::WindowEvent {
+            label,
+            event: tauri::WindowEvent::ThemeChanged(theme),
+            ..
+        } if label == "main" => Some(*theme),
+        _ => return,
+    };
+
+    // A packaged app on macOS 26+ should respect the user's separate icon style.
+    if !tauri::is_dev()
+        && objc2::available!(macos = 26.0)
+        && app
+            .path()
+            .resource_dir()
+            .is_ok_and(|dir| dir.join("Assets.car").is_file())
+    {
+        return;
+    }
+
+    let bytes: &[u8] = match theme {
+        Some(tauri::Theme::Dark) => include_bytes!("../icons/route/icon-dark.png"),
+        Some(tauri::Theme::Light) => include_bytes!("../icons/route/icon.png"),
+        _ => return,
+    };
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    if let Some(image) = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(bytes)) {
+        let application = NSApplication::sharedApplication(mtm);
+        // SAFETY: AppKit receives a non-null NSImage on the main thread.
+        unsafe { application.setApplicationIconImage(Some(&image)) };
+    }
 }
 
 fn main() {
     let orch = Orchestrator::open().expect("Failed initializing NodalRoute orchestrator");
+    let tray_reg = Arc::new(tray::TrayMenuRegistry::default());
     let orch_setup = orch.clone();
     let orch_exit = orch.clone();
+    let tray_reg_setup = tray_reg.clone();
 
     let app = tauri::Builder::default()
-        .manage(AppState { orch })
+        .manage(AppState { orch, tray_reg })
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
             list_profiles,
@@ -509,6 +1135,8 @@ fn main() {
             list_overrides,
             save_override,
             delete_override,
+            import_override_url,
+            refresh_override,
             preview_compile,
             get_profile_raw,
             save_profile_raw,
@@ -518,10 +1146,16 @@ fn main() {
             register_kernel,
             switch_kernel,
             rollback_kernel,
+            delete_kernel,
+            check_kernel_update,
+            download_latest_kernel,
+            set_profile_update_interval,
             start_profile,
             stop_kernel,
+            restart_kernel,
             enable_system_proxy,
             disable_system_proxy,
+            abandon_system_proxy_conflict,
             panic_reset,
             list_network_services,
             tun_status,
@@ -531,8 +1165,10 @@ fn main() {
             get_proxies,
             select_proxy,
             test_proxy_delay,
+            test_proxies_batch,
             get_connections,
             close_connection,
+            close_all_connections,
             set_routing_mode,
             get_recent_logs,
             inspect_rule_sets,
@@ -542,18 +1178,79 @@ fn main() {
             get_settings,
             update_settings,
             import_clash_party_dir,
+            set_webdav_password,
+            upload_encrypted_backup,
+            restore_encrypted_backup,
+            probe_exit_summary,
+            verify_rule_lab_live,
+            probe_connectivity_matrix,
+            probe_cloudflare_diagnostics,
+            run_cloudflare_speedtest,
+            probe_ai_readiness,
+            get_cached_ai_readiness,
+            get_eval_state,
+            set_eval_interval,
+            get_scoring_policy,
+            update_scoring_policy_json,
+            update_scoring_policy_from_url,
+            reset_scoring_policy,
+            set_scoring_profile_mode,
+            set_ai_guard_config,
+            get_eval_history,
+            clear_eval_history,
+            probe_ai_service_detail,
+            switch_ai_group_to_best_node,
+            get_intel_api_keys_status,
+            set_intel_api_keys,
+            apply_network_hardening,
+            probe_service_statuses,
+            probe_leaks,
+            probe_ip_intel,
+            probe_rdap,
+            get_local_overview_bundle,
+            inspect_local_network,
+            inspect_local_sockets,
+            kill_local_process,
+            scan_lan_devices,
+            inspect_tailscale,
+            tailscale_ping_peer,
+            tailscale_set_exit_node,
+            tailscale_set_connected,
+            apply_tailscale_coexistence,
+            audit_local_stealth,
+            set_macos_stealth_firewall,
+            apply_public_wifi_shield,
+            set_ads_telemetry_shield,
+            apply_ai_apps_proxy_preset,
+            get_launch_at_login,
+            set_launch_at_login,
+            upsert_app_route_rule,
+            delete_app_route_rule,
+            run_traceroute,
+            inspect_tls_cert,
+            compare_dns_resolvers,
+            inspect_network_toolchain,
+            flush_system_dns_cache,
+            apply_network_init_preset,
+            show_main_window,
+            hide_tray_popover,
+            copy_proxy_env_vars,
+            open_data_dir,
         ])
         .setup(move |app| {
             let app_handle = app.handle().clone();
             let o1 = orch_setup.clone();
-            setup_tray(&app_handle, orch_setup.clone())?;
+            tray::setup_tray(&app_handle, orch_setup.clone(), tray_reg_setup.clone())?;
 
-            // Forward runtime snapshot events to frontend
+            // Forward runtime snapshot events to frontend + keep right-click tray menu in sync
             let mut rx = o1.subscribe_snapshots();
             let emit_handle = app_handle.clone();
+            let o_tray_sync = o1.clone();
+            let reg_tray_sync = tray_reg_setup.clone();
             tauri::async_runtime::spawn(async move {
                 while let Ok(snap) = rx.recv().await {
                     let _ = emit_handle.emit("nodalroute://snapshot", snap);
+                    tray::rebuild_tray_menu(&emit_handle, &o_tray_sync, &reg_tray_sync).await;
                 }
             });
 
@@ -566,10 +1263,57 @@ fn main() {
                 }
             });
 
-            // Startup self-healing & SCDynamicStore network change listener
+            // Forward unified evaluation state (running / interval / engine version / report) to all windows
+            let mut eval_rx = o1.subscribe_eval_state();
+            let eval_handle = app_handle.clone();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(state) = eval_rx.recv().await {
+                    if let Some(ref report) = state.report
+                        && let Some(tray) = eval_handle.tray_by_id("nodalroute-tray")
+                    {
+                        let tip = format!(
+                            "NodalRoute ({}) · Net {} · Claude {} · GPT {} · Gemini {} · AGY {}",
+                            state.engine_version,
+                            report.network_score,
+                            report.claude_score,
+                            report.gpt_score,
+                            report.gemini_score,
+                            report.antigravity_score
+                        );
+                        let _ = tray.set_tooltip(Some(&tip));
+                    }
+                    let _ = eval_handle.emit("nodalroute://eval-state", state);
+                }
+            });
+
+            // Legacy report event channel (kept for compatibility with any listeners)
+            let mut ai_rx = o1.subscribe_ai_reports();
+            let ai_handle = app_handle.clone();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(report) = ai_rx.recv().await {
+                    let _ = ai_handle.emit("nodalroute://ai-readiness", report);
+                }
+            });
+
+            // Startup self-healing, subscription scheduler, kernel updater, & continuous AI readiness monitor
             let o_init = o1.clone();
+            let handle_init = app_handle.clone();
+            let reg_init = tray_reg_setup.clone();
             tauri::async_runtime::spawn(async move {
                 let _ = o_init.initialize_and_reconcile().await;
+                tray::rebuild_tray_menu(&handle_init, &o_init, &reg_init).await;
+            });
+            let o_sched = o1.clone();
+            tauri::async_runtime::spawn(async move {
+                let _sched = o_sched.spawn_subscription_scheduler();
+            });
+            let o_upd = o1.clone();
+            tauri::async_runtime::spawn(async move {
+                let _upd = o_upd.spawn_kernel_auto_updater();
+            });
+            let o_eval = o1.clone();
+            tauri::async_runtime::spawn(async move {
+                let _eval = o_eval.spawn_ai_readiness_monitor();
             });
 
             let (net_tx, mut net_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -587,10 +1331,13 @@ fn main() {
         .expect("Failed building NodalRoute Tauri application");
 
     app.run(move |_app_handle, event| {
+        #[cfg(target_os = "macos")]
+        update_dock_icon(_app_handle, &event);
+
         if let tauri::RunEvent::ExitRequested { .. } = event {
             let o = orch_exit.clone();
             tauri::async_runtime::block_on(async move {
-                let _ = o.stop_kernel().await;
+                o.shutdown_on_exit().await;
             });
         }
     });

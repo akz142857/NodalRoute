@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="-42 -42 340 340" role="img" aria-label="NodalRoute">
+  <defs>
+    <linearGradient id="route" gradientUnits="userSpaceOnUse" x1="41" y1="37" x2="215" y2="219">
+      <stop offset="0" stop-color="#F5774D"/>
+      <stop offset="0.27" stop-color="#EB643E"/>
+      <stop offset="0.55" stop-color="#EB643E"/>
+      <stop offset="0.81" stop-color="#EB643E"/>
+      <stop offset="1" stop-color="#F77444"/>
+    </linearGradient>
+    <linearGradient id="in" gradientUnits="userSpaceOnUse" x1="62" y1="85" x2="27" y2="150">
+      <stop offset="0" stop-color="#9E2F16"/>
+      <stop offset="0.33" stop-color="#CD4824"/>
+      <stop offset="0.8" stop-color="#E95D36"/>
+      <stop offset="1" stop-color="#EB643E"/>
+    </linearGradient>
+    <linearGradient id="out" gradientUnits="userSpaceOnUse" x1="194" y1="171" x2="229" y2="106">
+      <stop offset="0" stop-color="#9F321B"/>
+      <stop offset="0.42" stop-color="#D84E29"/>
+      <stop offset="1" stop-color="#EB643E"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#in)" d="M16 68 H67 V97.19 V138 a25.5 25.5 0 0 1 -51 0 V68Z"/>
+  <path fill="url(#out)" d="M240 188 H189 V158.81 V118 a25.5 25.5 0 0 1 51 0 V188Z"/>
+  <path fill="url(#route)" d="M16 68 A44 44 0 0 1 94.36 40.51 L189 158.81 C206 180.06 240 168.04 240 140.83 L240 188 A44 44 0 0 1 161.64 215.49 L67 97.19 C50 75.94 16 87.96 16 115.17Z"/>
+  <circle cx="41.5" cy="206.5" r="25.5" fill="#EB643E"/>
+  <circle cx="214.5" cy="49.5" r="25.5" fill="#EB643E"/>
+</svg>

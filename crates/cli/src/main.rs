@@ -1,5 +1,5 @@
-use clap::{Parser, Subcommand};
-use core_model::{AppSettings, RuleLabInput};
+use clap::{Parser, Subcommand, ValueEnum};
+use core_model::{AppSettings, NetworkInitPreset, RuleLabInput};
 use orchestrator::Orchestrator;
 
 #[derive(Parser)]
@@ -11,6 +11,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Show vault profiles, registered kernels, and live TUN status
+    Status,
     /// Show active vault profiles and live macOS network doctor report
     Doctor,
     /// Compile a local Clash YAML / URI / sing-box JSON file to sing-box config.json
@@ -24,6 +26,8 @@ enum Commands {
         target: String,
         #[arg(short, long)]
         port: Option<u16>,
+        #[arg(short, long, default_value = "tcp")]
+        network: String,
         #[arg(long)]
         process: Option<String>,
         #[arg(short, long)]
@@ -35,6 +39,95 @@ enum Commands {
     ImportClashParty { dir: String },
     /// Export redacted diagnostic bundle JSON
     Diagnostics { out: String },
+    /// Upload or restore an AES-256-GCM encrypted WebDAV backup
+    Backup {
+        #[command(subcommand)]
+        action: BackupAction,
+    },
+    /// Run live network diagnostics (exit IPs, connectivity matrix, Cloudflare, AI readiness, leaks, IP/RDAP)
+    Probe {
+        /// Optional local HTTP/SOCKS proxy port (e.g. 7890); omit to probe direct network
+        #[arg(short, long)]
+        proxy_port: Option<u16>,
+        #[command(subcommand)]
+        action: ProbeAction,
+    },
+    /// Local network inspection, Tailscale, stealth audit, OS toolchain check & initialization commands
+    Local {
+        #[command(subcommand)]
+        action: LocalAction,
+    },
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]
+enum InitPresetArg {
+    AiDev,
+    FastDev,
+    PublicWifi,
+}
+
+#[derive(Subcommand)]
+enum LocalAction {
+    /// Inspect local interfaces, Wi-Fi, gateway, DNS, routes & ARP MITM check
+    Status,
+    /// Inspect listening ports (highlighting 0.0.0.0 LAN exposure) & active processes
+    Sockets,
+    /// Inspect Tailscale tailnet peers, P2P/DERP links & NodalRoute coexistence
+    Tailscale,
+    /// Audit macOS firewall, stealth mode & local exposure posture
+    Stealth,
+    /// Scan LAN subnet devices (non-root ICMP + ARP + Bonjour)
+    Radar,
+    /// Audit OS-native built-in & optional extension network toolchain
+    Tools,
+    /// Flush OS DNS resolver cache (macOS dscacheutil / Windows ipconfig /flushdns)
+    FlushDns,
+    /// Apply one-click network stack initialization preset (ai-dev | fast-dev | public-wifi)
+    Init {
+        #[arg(long, value_enum, default_value_t = InitPresetArg::AiDev)]
+        preset: InitPresetArg,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProbeAction {
+    /// Detect direct/proxy exit IPs and split-tunneling exits
+    Exit,
+    /// Run 24-site multi-region connectivity & latency matrix
+    Matrix,
+    /// Inspect Cloudflare edge Colo, TLS/HTTP protocol, and tier consistency
+    Cf,
+    /// Run Cloudflare download/upload throughput speedtest
+    Speed {
+        #[arg(long, default_value_t = 10)]
+        download_mb: u32,
+        #[arg(long, default_value_t = 2)]
+        upload_mb: u32,
+    },
+    /// Evaluate Claude / ChatGPT / Gemini readiness & macOS env consistency
+    Ai,
+    /// Fetch official Statuspage health for AI, cloud, and dev services
+    Status,
+    /// Run active DNS leak & UDP/STUN leak diagnostics
+    Leaks,
+    /// Lookup IP/domain GeoIP, PTR, Bogon, 12-source DNSBL & RDAP
+    Ip { query: Option<String> },
+    /// Query standard IANA RDAP for a domain, IP, or ASN (e.g. AS15169)
+    Rdap { query: String },
+}
+
+#[derive(Subcommand)]
+enum BackupAction {
+    /// Encrypt and upload vault settings/overrides/profiles to configured WebDAV
+    Upload {
+        #[arg(long)]
+        passphrase: String,
+    },
+    /// Download and decrypt encrypted WebDAV backup into local vault
+    Restore {
+        #[arg(long)]
+        passphrase: String,
+    },
 }
 
 #[tokio::main]
@@ -80,13 +173,14 @@ async fn main() {
         Commands::Test {
             target,
             port,
+            network,
             process,
             file: Some(path),
         } => {
             let input = RuleLabInput {
                 target,
                 port,
-                network: "tcp".to_string(),
+                network,
                 process_name: process,
             };
             let raw = std::fs::read_to_string(&path).unwrap();
@@ -108,6 +202,53 @@ async fn main() {
             );
             println!("{}", serde_json::to_string_pretty(&trace).unwrap());
         }
+        Commands::Probe { proxy_port, action } => {
+            let out: Result<String, core_model::RouteError> = match action {
+                ProbeAction::Exit => net_probe::exit::probe_exit_summary(proxy_port)
+                    .await
+                    .map(|r| serde_json::to_string_pretty(&r).unwrap()),
+                ProbeAction::Matrix => net_probe::connectivity::probe_connectivity_matrix(proxy_port)
+                    .await
+                    .map(|r| serde_json::to_string_pretty(&r).unwrap()),
+                ProbeAction::Cf => net_probe::cloudflare::probe_cloudflare_diagnostics(proxy_port)
+                    .await
+                    .map(|r| serde_json::to_string_pretty(&r).unwrap()),
+                ProbeAction::Speed {
+                    download_mb,
+                    upload_mb,
+                } => net_probe::cloudflare::run_cloudflare_speedtest(
+                    proxy_port,
+                    download_mb,
+                    upload_mb,
+                )
+                .await
+                .map(|r| serde_json::to_string_pretty(&r).unwrap()),
+                ProbeAction::Ai => net_probe::ai::probe_ai_readiness(proxy_port)
+                    .await
+                    .map(|r| serde_json::to_string_pretty(&r).unwrap()),
+                ProbeAction::Status => net_probe::ai::probe_service_statuses(proxy_port)
+                    .await
+                    .map(|r| serde_json::to_string_pretty(&r).unwrap()),
+                ProbeAction::Leaks => net_probe::leaks::probe_leaks(proxy_port)
+                    .await
+                    .map(|r| serde_json::to_string_pretty(&r).unwrap()),
+                ProbeAction::Ip { query } => {
+                    net_probe::intel::probe_ip_intel(query.as_deref(), proxy_port)
+                        .await
+                        .map(|r| serde_json::to_string_pretty(&r).unwrap())
+                }
+                ProbeAction::Rdap { query } => net_probe::intel::probe_rdap(&query, proxy_port)
+                    .await
+                    .map(|r| serde_json::to_string_pretty(&r).unwrap()),
+            };
+            match out {
+                Ok(json) => println!("{json}"),
+                Err(e) => {
+                    eprintln!("Probe failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         other => {
             let orch = match Orchestrator::open() {
                 Ok(o) => o,
@@ -117,6 +258,19 @@ async fn main() {
                 }
             };
             match other {
+                Commands::Status => {
+                    let profiles = orch.list_profiles().await;
+                    let kernels = orch.list_kernels().await;
+                    let tun = orch.tun_status().await;
+                    let services = orch.list_network_services().await.unwrap_or_default();
+                    let summary = serde_json::json!({
+                        "profiles": profiles,
+                        "kernels": kernels,
+                        "tun": tun,
+                        "active_services": services.into_iter().filter(|s| s.is_active).collect::<Vec<_>>(),
+                    });
+                    println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+                }
                 Commands::Doctor => match orch.run_doctor().await {
                     Ok(report) => println!("{}", serde_json::to_string_pretty(&report).unwrap()),
                     Err(e) => {
@@ -127,13 +281,14 @@ async fn main() {
                 Commands::Test {
                     target,
                     port,
+                    network,
                     process,
                     file: None,
                 } => {
                     let input = RuleLabInput {
                         target,
                         port,
-                        network: "tcp".to_string(),
+                        network,
                         process_name: process,
                     };
                     let profiles = orch.list_profiles().await;
@@ -173,7 +328,94 @@ async fn main() {
                         std::process::exit(1);
                     }
                 },
-                Commands::Compile { .. } | Commands::Test { file: Some(_), .. } => unreachable!(),
+                Commands::Backup { action } => match action {
+                    BackupAction::Upload { passphrase } => {
+                        if let Err(e) = orch.upload_encrypted_backup(&passphrase).await {
+                            eprintln!("Encrypted backup upload failed: {e}");
+                            std::process::exit(1);
+                        }
+                        println!("Uploaded AES-256-GCM encrypted backup to WebDAV.");
+                    }
+                    BackupAction::Restore { passphrase } => {
+                        match orch.restore_encrypted_backup(&passphrase).await {
+                            Ok((p, o)) => {
+                                println!("Restored {p} profiles and {o} overrides from WebDAV.")
+                            }
+                            Err(e) => {
+                                eprintln!("Encrypted backup restore failed: {e}");
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                },
+                Commands::Local { action } => match action {
+                    LocalAction::Status => match orch.inspect_local_network(true).await {
+                        Ok(r) => println!("{}", serde_json::to_string_pretty(&r).unwrap()),
+                        Err(e) => {
+                            eprintln!("Local status failed: {e}");
+                            std::process::exit(1);
+                        }
+                    },
+                    LocalAction::Sockets => match orch.inspect_local_sockets(true).await {
+                        Ok(r) => println!("{}", serde_json::to_string_pretty(&r).unwrap()),
+                        Err(e) => {
+                            eprintln!("Local sockets failed: {e}");
+                            std::process::exit(1);
+                        }
+                    },
+                    LocalAction::Tailscale => match orch.inspect_tailscale(true).await {
+                        Ok(r) => println!("{}", serde_json::to_string_pretty(&r).unwrap()),
+                        Err(e) => {
+                            eprintln!("Tailscale inspection failed: {e}");
+                            std::process::exit(1);
+                        }
+                    },
+                    LocalAction::Stealth => match orch.audit_local_stealth(true).await {
+                        Ok(r) => println!("{}", serde_json::to_string_pretty(&r).unwrap()),
+                        Err(e) => {
+                            eprintln!("Stealth audit failed: {e}");
+                            std::process::exit(1);
+                        }
+                    },
+                    LocalAction::Radar => match orch.scan_lan_devices().await {
+                        Ok(r) => println!("{}", serde_json::to_string_pretty(&r).unwrap()),
+                        Err(e) => {
+                            eprintln!("LAN radar failed: {e}");
+                            std::process::exit(1);
+                        }
+                    },
+                    LocalAction::Tools => match orch.inspect_network_toolchain().await {
+                        Ok(r) => println!("{}", serde_json::to_string_pretty(&r).unwrap()),
+                        Err(e) => {
+                            eprintln!("Toolchain check failed: {e}");
+                            std::process::exit(1);
+                        }
+                    },
+                    LocalAction::FlushDns => match orch.flush_system_dns_cache().await {
+                        Ok(r) => println!("{}", serde_json::to_string_pretty(&r).unwrap()),
+                        Err(e) => {
+                            eprintln!("Flush DNS failed: {e}");
+                            std::process::exit(1);
+                        }
+                    },
+                    LocalAction::Init { preset } => {
+                        let p = match preset {
+                            InitPresetArg::AiDev => NetworkInitPreset::AiDev,
+                            InitPresetArg::FastDev => NetworkInitPreset::FastDev,
+                            InitPresetArg::PublicWifi => NetworkInitPreset::PublicWifi,
+                        };
+                        match orch.apply_network_init_preset(p).await {
+                            Ok(snap) => println!("{}", serde_json::to_string_pretty(&snap).unwrap()),
+                            Err(e) => {
+                                eprintln!("Network init preset failed: {e}");
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                },
+                Commands::Compile { .. }
+                | Commands::Test { file: Some(_), .. }
+                | Commands::Probe { .. } => unreachable!(),
             }
         }
     }

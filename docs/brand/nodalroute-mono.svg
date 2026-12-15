@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="NodalRoute">
+  <path d="M16 68 A44 44 0 0 1 94.36 40.51 L189 158.81 V125 a25.5 25.5 0 0 1 51 0 V188 A44 44 0 0 1 161.64 215.49 L67 97.19 V131 a25.5 25.5 0 0 1 -51 0 V68Z"/>
+  <circle cx="41.5" cy="206.5" r="25.5"/>
+  <circle cx="214.5" cy="49.5" r="25.5"/>
+</svg>

@@ -1,9 +1,15 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use chrono::Utc;
-use core_model::{FailureStage, KernelSource, KernelVersionRecord, RouteError, RouteResult};
+use core_model::{
+    FailureStage, KernelSource, KernelUpdateInfo, KernelVersionRecord, RouteError, RouteResult,
+};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
+
+const SINGBOX_LATEST_RELEASE_API: &str =
+    "https://api.github.com/repos/SagerNet/sing-box/releases/latest";
 
 /// Inspects a `sing-box` binary on disk, computes its SHA-256 hash, and queries `sing-box version`.
 pub fn inspect_kernel_binary(
@@ -64,4 +70,399 @@ pub fn inspect_kernel_binary(
         source,
         added_at: Utc::now(),
     })
+}
+
+/// Returns the sing-box release target suffix for the current macOS CPU architecture.
+pub fn current_macos_arch_suffix() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "darwin-arm64.tar.gz"
+    } else {
+        "darwin-amd64.tar.gz"
+    }
+}
+
+/// Queries GitHub Releases for the latest official `SagerNet/sing-box` release matching this Mac.
+pub async fn check_latest_singbox_release(
+    current_version: Option<&str>,
+    proxy_addr: Option<&str>,
+) -> RouteResult<KernelUpdateInfo> {
+    let client = build_download_client(proxy_addr, 20)?;
+    let resp = client
+        .get(SINGBOX_LATEST_RELEASE_API)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| {
+            RouteError::new(
+                FailureStage::KernelPreflight,
+                "Failed querying GitHub for latest sing-box release",
+            )
+            .with_detail(e.to_string())
+        })?;
+
+    if !resp.status().is_success() {
+        return Err(RouteError::new(
+            FailureStage::KernelPreflight,
+            format!("GitHub Releases API returned HTTP {}", resp.status()),
+        ));
+    }
+
+    let release: Value = resp.json().await.map_err(|e| {
+        RouteError::new(
+            FailureStage::KernelPreflight,
+            "Invalid GitHub release metadata JSON",
+        )
+        .with_detail(e.to_string())
+    })?;
+
+    let suffix = current_macos_arch_suffix();
+    parse_release_info(&release, current_version, suffix)
+}
+
+/// Downloads the latest official `sing-box` release tarball, extracts the verified binary into
+/// `cores_dir/sing-box-<version>` (preserving prior versions for rollback), refreshes
+/// `cores_dir/sing-box`, and returns the inspected `KernelVersionRecord`.
+pub async fn download_and_install_singbox(
+    cores_dir: &Path,
+    proxy_addr: Option<&str>,
+) -> RouteResult<KernelVersionRecord> {
+    let info = check_latest_singbox_release(None, proxy_addr).await?;
+    let client = build_download_client(proxy_addr, 120)?;
+
+    let resp = client
+        .get(&info.download_url)
+        .send()
+        .await
+        .map_err(|e| {
+            RouteError::new(
+                FailureStage::KernelPreflight,
+                format!("Failed downloading {}", info.asset_name),
+            )
+            .with_detail(e.to_string())
+        })?;
+
+    if !resp.status().is_success() {
+        return Err(RouteError::new(
+            FailureStage::KernelPreflight,
+            format!(
+                "Downloading {} failed with HTTP {}",
+                info.asset_name,
+                resp.status()
+            ),
+        ));
+    }
+
+    let archive_bytes = resp.bytes().await.map_err(|e| {
+        RouteError::new(
+            FailureStage::KernelPreflight,
+            "Failed reading sing-box archive bytes",
+        )
+        .with_detail(e.to_string())
+    })?;
+
+    let cores_owned = cores_dir.to_path_buf();
+    let version = info.latest_version.clone();
+    let asset_name = info.asset_name.clone();
+
+    tokio::task::spawn_blocking(move || {
+        extract_and_verify_archive(&cores_owned, &version, &asset_name, &archive_bytes)
+    })
+    .await
+    .map_err(|e| RouteError::new(FailureStage::KernelPreflight, e.to_string()))?
+}
+
+fn extract_and_verify_archive(
+    cores_dir: &Path,
+    version: &str,
+    asset_name: &str,
+    archive_bytes: &[u8],
+) -> RouteResult<KernelVersionRecord> {
+    std::fs::create_dir_all(cores_dir).map_err(|e| {
+        RouteError::new(FailureStage::StorageIo, "Failed creating cores directory")
+            .with_detail(e.to_string())
+    })?;
+
+    let stage_dir = cores_dir.join(format!(".staging-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&stage_dir).map_err(|e| {
+        RouteError::new(FailureStage::StorageIo, "Failed creating staging directory")
+            .with_detail(e.to_string())
+    })?;
+
+    let result = (|| -> RouteResult<KernelVersionRecord> {
+        let archive_path = stage_dir.join(asset_name);
+        std::fs::write(&archive_path, archive_bytes).map_err(|e| {
+            RouteError::new(FailureStage::StorageIo, "Failed writing downloaded archive")
+                .with_detail(e.to_string())
+        })?;
+
+        let tar_out = Command::new("/usr/bin/tar")
+            .args(["-xzf"])
+            .arg(&archive_path)
+            .arg("-C")
+            .arg(&stage_dir)
+            .output()
+            .map_err(|e| {
+                RouteError::new(FailureStage::KernelPreflight, "Failed invoking tar")
+                    .with_detail(e.to_string())
+            })?;
+
+        if !tar_out.status.success() {
+            let stderr = String::from_utf8_lossy(&tar_out.stderr).trim().to_string();
+            return Err(RouteError::new(
+                FailureStage::KernelPreflight,
+                "Failed extracting sing-box tarball",
+            )
+            .with_detail(stderr));
+        }
+
+        let extracted_bin = find_singbox_binary(&stage_dir).ok_or_else(|| {
+            RouteError::new(
+                FailureStage::KernelPreflight,
+                "sing-box executable not found inside downloaded archive",
+            )
+        })?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&extracted_bin, std::fs::Permissions::from_mode(0o755));
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let _ = Command::new("/usr/bin/xattr")
+                .args(["-d", "com.apple.quarantine"])
+                .arg(&extracted_bin)
+                .output();
+        }
+
+        let safe_ver: String = version
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let versioned_path = cores_dir.join(format!("sing-box-{safe_ver}"));
+        let tmp_final = cores_dir.join(format!(".sing-box-{safe_ver}.{}.tmp", uuid::Uuid::new_v4()));
+        std::fs::copy(&extracted_bin, &tmp_final).map_err(|e| {
+            RouteError::new(FailureStage::StorageIo, "Failed staging sing-box binary")
+                .with_detail(e.to_string())
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp_final, std::fs::Permissions::from_mode(0o755));
+        }
+        std::fs::rename(&tmp_final, &versioned_path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_final);
+            RouteError::new(FailureStage::StorageIo, "Failed committing sing-box binary")
+                .with_detail(e.to_string())
+        })?;
+
+        // Keep `cores/sing-box` pointing to the latest downloaded binary for quick discovery
+        let canonical = cores_dir.join("sing-box");
+        let tmp_canon = cores_dir.join(format!(".sing-box-cur.{}.tmp", uuid::Uuid::new_v4()));
+        if std::fs::copy(&versioned_path, &tmp_canon).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ =
+                    std::fs::set_permissions(&tmp_canon, std::fs::Permissions::from_mode(0o755));
+            }
+            let _ = std::fs::rename(&tmp_canon, &canonical);
+        }
+
+        inspect_kernel_binary(
+            format!("core-official-{safe_ver}"),
+            format!("sing-box (Official v{safe_ver})"),
+            &versioned_path,
+            KernelSource::ManagedDownload,
+        )
+    })();
+
+    let _ = std::fs::remove_dir_all(&stage_dir);
+    result
+}
+
+fn find_singbox_binary(root: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(root).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() && p.file_name().and_then(|n| n.to_str()) == Some("sing-box") {
+            return Some(p);
+        }
+        if p.is_dir()
+            && let Some(found) = find_singbox_binary(&p)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn build_download_client(
+    proxy_addr: Option<&str>,
+    timeout_secs: u64,
+) -> RouteResult<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .user_agent("NodalRoute/0.1 (macOS)");
+    if let Some(addr) = proxy_addr {
+        let proxy = reqwest::Proxy::all(format!("http://{addr}")).map_err(|e| {
+            RouteError::new(
+                FailureStage::KernelPreflight,
+                "Invalid local proxy address for kernel download",
+            )
+            .with_detail(e.to_string())
+        })?;
+        builder = builder.proxy(proxy);
+    }
+    builder.build().map_err(|e| {
+        RouteError::new(
+            FailureStage::KernelPreflight,
+            "Failed creating HTTP client for kernel download",
+        )
+        .with_detail(e.to_string())
+    })
+}
+
+pub fn parse_release_info(
+    release: &Value,
+    current_version: Option<&str>,
+    arch_suffix: &str,
+) -> RouteResult<KernelUpdateInfo> {
+    let release_tag = release
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            RouteError::new(
+                FailureStage::KernelPreflight,
+                "GitHub release missing tag_name",
+            )
+        })?
+        .to_string();
+    let latest_version = release_tag.trim_start_matches('v').to_string();
+    let published_at = release
+        .get("published_at")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let assets = release
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| {
+            RouteError::new(
+                FailureStage::KernelPreflight,
+                "GitHub release missing assets list",
+            )
+        })?;
+
+    let asset = assets
+        .iter()
+        .find(|a| {
+            a.get("name")
+                .and_then(|n| n.as_str())
+                .is_some_and(|name| name.ends_with(arch_suffix) && !name.contains("legacy"))
+        })
+        .ok_or_else(|| {
+            RouteError::new(
+                FailureStage::KernelPreflight,
+                format!("No sing-box asset matching '{arch_suffix}' found in {release_tag}"),
+            )
+        })?;
+
+    let asset_name = asset
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(arch_suffix)
+        .to_string();
+    let download_url = asset
+        .get("browser_download_url")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            RouteError::new(
+                FailureStage::KernelPreflight,
+                "Release asset missing browser_download_url",
+            )
+        })?
+        .to_string();
+
+    let has_update = match current_version {
+        Some(curr) => is_newer_version(curr, &latest_version),
+        None => true,
+    };
+
+    Ok(KernelUpdateInfo {
+        current_version: current_version.map(|s| s.to_string()),
+        latest_version,
+        release_tag,
+        download_url,
+        asset_name,
+        has_update,
+        published_at,
+    })
+}
+
+/// Compares dotted numeric semantic versions (`1.12.4` vs `1.13.14`).
+pub fn is_newer_version(current: &str, latest: &str) -> bool {
+    let parse_parts = |s: &str| -> Vec<u64> {
+        s.trim()
+            .trim_start_matches('v')
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|p| !p.is_empty())
+            .filter_map(|p| p.parse::<u64>().ok())
+            .collect()
+    };
+    let c = parse_parts(current);
+    let l = parse_parts(latest);
+    let max_len = c.len().max(l.len());
+    for i in 0..max_len {
+        let cv = *c.get(i).unwrap_or(&0);
+        let lv = *l.get(i).unwrap_or(&0);
+        if lv != cv {
+            return lv > cv;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn compares_semver_versions_accurately() {
+        assert!(is_newer_version("1.11.4", "1.12.0"));
+        assert!(is_newer_version("1.12.9", "1.12.14"));
+        assert!(!is_newer_version("1.13.14", "1.13.14"));
+        assert!(!is_newer_version("1.13.14", "1.12.9"));
+        assert!(is_newer_version("v1.11.0", "v1.12.1"));
+    }
+
+    #[test]
+    fn selects_non_legacy_macos_arm64_asset() {
+        let release = json!({
+            "tag_name": "v1.13.14",
+            "published_at": "2026-10-01T00:00:00Z",
+            "assets": [
+                {
+                    "name": "sing-box-1.13.14-darwin-arm64-legacy.tar.gz",
+                    "browser_download_url": "https://example.com/legacy.tar.gz"
+                },
+                {
+                    "name": "sing-box-1.13.14-darwin-arm64.tar.gz",
+                    "browser_download_url": "https://example.com/arm64.tar.gz"
+                }
+            ]
+        });
+        let info = parse_release_info(&release, Some("1.12.0"), "darwin-arm64.tar.gz").unwrap();
+        assert!(info.has_update);
+        assert_eq!(info.latest_version, "1.13.14");
+        assert_eq!(info.download_url, "https://example.com/arm64.tar.gz");
+    }
 }

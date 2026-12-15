@@ -1,15 +1,20 @@
 import React, { useState } from "react";
 import {
+  Check,
   ClipboardPaste,
-  MoreVertical,
+  Clock,
+  FileText,
+  Globe,
+  Link2,
+  MoreHorizontal,
   Plus,
   RefreshCw,
   Sparkles,
-  X,
 } from "lucide-react";
 import type { ProfileMeta } from "../types";
 import { api, formatBytes, formatError } from "../api";
 import { ContextMenu, type ContextMenuItem } from "../components/ContextMenu";
+import { AppleSheet } from "../components/AppleSheet";
 
 interface Props {
   profiles: ProfileMeta[];
@@ -45,7 +50,7 @@ rules:
   - MATCH,Proxy
 `;
 
-export const SubscriptionsPage: React.FC<Props> = ({
+export const SubscriptionsPage: React.FC<Props> = React.memo(({
   profiles,
   activeProfileId,
   onRefreshData,
@@ -56,20 +61,23 @@ export const SubscriptionsPage: React.FC<Props> = ({
   const [urlInput, setUrlInput] = useState("");
   const [useProxy, setUseProxy] = useState(false);
   const [importing, setImporting] = useState(false);
+  const [refreshingId, setRefreshingId] = useState<string | null>(null);
+  const [refreshingAll, setRefreshingAll] = useState(false);
 
   const [menu, setMenu] = useState<{ x: number; y: number; items: ContextMenuItem[] } | null>(null);
 
-  // New local/text import modal
+  // New local/text import sheet
   const [createOpen, setCreateOpen] = useState(false);
   const [newName, setNewName] = useState("Local Profile");
   const [newText, setNewText] = useState("");
 
-  // Edit info modal
+  // Edit info sheet
   const [editInfoTarget, setEditInfoTarget] = useState<ProfileMeta | null>(null);
   const [editName, setEditName] = useState("");
   const [editUrl, setEditUrl] = useState("");
+  const [editInterval, setEditInterval] = useState<string>("");
 
-  // Edit raw source modal
+  // Edit raw source sheet
   const [editRawTarget, setEditRawTarget] = useState<ProfileMeta | null>(null);
   const [rawContent, setRawContent] = useState("");
 
@@ -105,12 +113,15 @@ export const SubscriptionsPage: React.FC<Props> = ({
   };
 
   const handleRefreshOne = async (id: string) => {
+    setRefreshingId(id);
     try {
       const out = await api.refreshSubscription(id, useProxy);
       await onRefreshData();
       onNotify(`订阅已刷新并通过校验（${out.diff_from_previous.length} 项变更）`);
     } catch (e) {
       onNotify(formatError(e));
+    } finally {
+      setRefreshingId(null);
     }
   };
 
@@ -120,6 +131,7 @@ export const SubscriptionsPage: React.FC<Props> = ({
       onNotify("当前没有远程订阅可刷新");
       return;
     }
+    setRefreshingAll(true);
     let ok = 0;
     for (const p of remotes) {
       try {
@@ -130,6 +142,7 @@ export const SubscriptionsPage: React.FC<Props> = ({
       }
     }
     await onRefreshData();
+    setRefreshingAll(false);
     onNotify(`已刷新 ${ok}/${remotes.length} 个远程订阅`);
   };
 
@@ -165,11 +178,12 @@ export const SubscriptionsPage: React.FC<Props> = ({
       },
       {
         id: "edit-info",
-        label: "编辑信息",
+        label: "编辑信息与自动刷新",
         onSelect: () => {
           setEditInfoTarget(p);
           setEditName(p.name);
           setEditUrl("");
+          setEditInterval(p.update_interval_secs ? String(p.update_interval_secs) : "");
         },
       },
       {
@@ -192,7 +206,7 @@ export const SubscriptionsPage: React.FC<Props> = ({
       },
       {
         id: "delete",
-        label: "删除",
+        label: "删除配置",
         danger: true,
         separatorBefore: true,
         onSelect: async () => {
@@ -210,330 +224,448 @@ export const SubscriptionsPage: React.FC<Props> = ({
   };
 
   return (
-    <div className="mx-auto max-w-4xl space-y-5">
-      {/* Header */}
-      <div className="flex items-center justify-between">
+    <div className="hig-bento-scope mx-auto max-w-4xl space-y-6 pb-4">
+      {/* Apple HIG Page Header */}
+      <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-[18px] font-semibold tracking-tight">订阅管理</h1>
-          <p className="text-xs text-[var(--ds-text-secondary)]">
-            支持 Clash YAML、sing-box JSON 与节点链接；更新前先预检再切换
+          <h1 className="text-[20px] font-semibold tracking-tight">订阅管理</h1>
+          <p className="mt-0.5 text-[12px] text-[var(--ds-text-secondary)]">
+            支持 Clash YAML、sing-box JSON 与节点链接；更新前先通过 sing-box 预检再安全切换
           </p>
         </div>
+
         <div className="flex items-center gap-2">
           <button
+            type="button"
             onClick={handleLoadSample}
-            className="flex items-center gap-1.5 rounded-lg border hig-hairline bg-[var(--ds-surface-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--ds-accent)] hover:opacity-85"
+            className="hig-bezel inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-[11.5px] font-medium text-[var(--ds-accent)]"
           >
             <Sparkles className="h-3.5 w-3.5" />
             示例配置
           </button>
           <button
+            type="button"
+            disabled={refreshingAll}
             onClick={handleRefreshAll}
-            className="rounded-lg border hig-hairline bg-[var(--ds-surface-elevated)] p-1.5 text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
+            className="hig-bezel inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-[11.5px] font-medium disabled:opacity-45"
             title="刷新全部远程订阅"
           >
-            <RefreshCw className="h-4 w-4" />
+            <RefreshCw className={`h-3.5 w-3.5 text-[var(--ds-accent)] ${refreshingAll ? "animate-spin" : ""}`} />
+            刷新全部
           </button>
           <button
+            type="button"
             onClick={() => setCreateOpen(true)}
-            className="flex items-center gap-1 rounded-lg bg-[var(--ds-accent)] px-3 py-1.5 text-xs font-medium text-[var(--ds-on-accent)]"
-            title="粘贴文本新建配置"
+            className="hig-bezel inline-flex h-7 items-center gap-1 rounded-lg px-2.5 text-[11.5px] font-medium"
+            title="粘贴文本新建本地配置"
           >
-            <Plus className="h-4 w-4" />
-            新建
+            <Plus className="h-3.5 w-3.5" />
+            手动新建
           </button>
         </div>
       </div>
 
-      {/* Clash Party-style Single-Row Full-Width URL Bar */}
-      <div className="flex items-center gap-2 rounded-2xl border hig-hairline bg-[var(--ds-surface-elevated)]/65 p-2">
-        <input
-          value={urlInput}
-          onChange={(e) => setUrlInput(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-            if (e.key === "Enter") handleImportUrl();
-          }}
-          placeholder="请输入您的订阅网址 (HTTPS / Clash YAML / sing-box / URI)"
-          className="min-w-0 flex-1 bg-transparent px-2.5 py-1.5 text-[13px] focus:outline-none"
-        />
-        <button
-          onClick={handlePasteUrl}
-          className="shrink-0 rounded-lg p-1.5 text-[var(--ds-text-secondary)] hover:bg-black/6 hover:text-[var(--ds-text-primary)] dark:hover:bg-white/10"
-          title="从剪贴板粘贴"
-        >
-          <ClipboardPaste className="h-4 w-4" />
-        </button>
-        <label className="flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg px-2 py-1 text-xs text-[var(--ds-text-secondary)]">
-          <input
-            type="checkbox"
-            checked={useProxy}
-            onChange={(e) => setUseProxy(e.target.checked)}
-          />
-          代理
-        </label>
-        <button
-          disabled={importing || !urlInput.trim()}
-          onClick={handleImportUrl}
-          className="shrink-0 whitespace-nowrap rounded-xl bg-[var(--ds-accent)] px-4 py-1.5 text-xs font-medium text-[var(--ds-on-accent)] transition hover:opacity-90 disabled:opacity-40"
-        >
-          {importing ? "拉取中..." : "导入"}
-        </button>
-      </div>
-
-      {/* Spacious 2-Column Subscription Cards (Clash Party inspired + Apple HIG) */}
-      <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
-        {profiles.map((p) => {
-          const isActive = p.id === activeProfileId;
-          const ui = p.subscription_userinfo;
-          const used = ui ? ui.upload_bytes + ui.download_bytes : 0;
-          const pct = ui && ui.total_bytes > 0 ? Math.min(100, (used / ui.total_bytes) * 100) : 0;
-          const expireText = ui?.expire_timestamp
-            ? new Date(ui.expire_timestamp * 1000).toLocaleDateString("zh-CN")
-            : null;
-
-          return (
-            <div
-              key={p.id}
-              onClick={() => onStartProfile(p.id)}
-              onContextMenu={(e) => {
-                e.preventDefault();
-                openMenuForProfile(p, e.clientX, e.clientY);
-              }}
-              className={`cursor-pointer rounded-2xl border p-4 transition ${
-                isActive
-                  ? "border-[var(--ds-accent)] bg-[var(--ds-accent)]/10"
-                  : "hig-hairline bg-[var(--ds-surface-elevated)]/65 hover:border-[var(--ds-text-secondary)]/35"
-              }`}
-            >
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="truncate text-[15px] font-semibold">{p.name}</div>
-                  <div className="mt-1 flex items-center gap-2 text-[11px]">
-                    <span className="rounded-md bg-[var(--ds-accent)]/15 px-2 py-0.5 font-medium text-[var(--ds-accent)]">
-                      {p.has_remote_url ? "远程" : "本地"}
-                    </span>
-                    <span className="text-[var(--ds-text-secondary)]">
-                      {p.source_kind === "clash_yaml"
-                        ? "Clash YAML"
-                        : p.source_kind === "sing_box_json"
-                          ? "sing-box"
-                          : "URI"}
-                    </span>
-                    <span className="text-[var(--ds-text-secondary)]">
-                      {p.proxy_count} 节点 · {p.rule_count} 规则
-                    </span>
-                  </div>
-                </div>
-
-                <div
-                  className="flex shrink-0 items-center gap-1"
-                  onClick={(e) => e.stopPropagation()}
-                >
-                  {p.has_remote_url && (
-                    <button
-                      onClick={() => handleRefreshOne(p.id)}
-                      className="rounded-lg p-1.5 text-[var(--ds-text-secondary)] hover:bg-black/6 hover:text-[var(--ds-text-primary)] dark:hover:bg-white/10"
-                      title="刷新订阅"
-                    >
-                      <RefreshCw className="h-4 w-4" />
-                    </button>
-                  )}
-                  <button
-                    onClick={(e) => openMenuForProfile(p, e.clientX, e.clientY)}
-                    className="rounded-lg p-1.5 text-[var(--ds-text-secondary)] hover:bg-black/6 hover:text-[var(--ds-text-primary)] dark:hover:bg-white/10"
-                    title="更多操作"
-                  >
-                    <MoreVertical className="h-4 w-4" />
-                  </button>
-                </div>
-              </div>
-
-              {ui && (
-                <div className="mt-3 space-y-1.5">
-                  <div className="flex items-center justify-between text-[11px] text-[var(--ds-text-secondary)]">
-                    <span className="mono">
-                      {formatBytes(used)} / {formatBytes(ui.total_bytes)}
-                    </span>
-                    {expireText && <span>{expireText}</span>}
-                  </div>
-                  <div className="h-1.5 overflow-hidden rounded-full bg-black/8 dark:bg-white/10">
-                    <div
-                      className="h-full rounded-full bg-[var(--ds-accent)]"
-                      style={{ width: `${pct}%` }}
-                    />
-                  </div>
-                </div>
-              )}
-            </div>
-          );
-        })}
-      </div>
-
-      {profiles.length === 0 && (
-        <div className="rounded-2xl border hig-hairline bg-[var(--ds-surface-elevated)]/40 py-14 text-center text-xs text-[var(--ds-text-secondary)]">
-          暂无订阅配置。在上方粘贴订阅链接导入，或点击右上角「示例配置 / 新建」。
+      {/* Apple Spotlight-style Unified Subscription Import Bar */}
+      <section aria-labelledby="sec-sub-import">
+        <div className="mb-2 px-1">
+          <h2 id="sec-sub-import" className="hig-section-header">
+            导入远程订阅
+          </h2>
         </div>
-      )}
+        <div className="hig-card flex flex-wrap items-center gap-2 rounded-2xl p-2 pl-3.5">
+          <Link2 className="h-4 w-4 shrink-0 text-[var(--ds-accent)]" />
+          <input
+            value={urlInput}
+            onChange={(e) => setUrlInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (e.key === "Enter") handleImportUrl();
+            }}
+            placeholder="输入订阅网址 (HTTPS / Clash YAML / sing-box / 节点链接)"
+            className="min-w-0 flex-1 bg-transparent py-1.5 text-[13px] placeholder:text-[var(--ds-text-secondary)]/70 focus:outline-none"
+          />
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={handlePasteUrl}
+              className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--ds-text-secondary)] hover:bg-[var(--ds-control-bg)] hover:text-[var(--ds-text-primary)]"
+              title="从剪贴板粘贴"
+            >
+              <ClipboardPaste className="h-3.5 w-3.5" />
+            </button>
+
+            <button
+              type="button"
+              role="switch"
+              aria-checked={useProxy}
+              onClick={() => setUseProxy((v) => !v)}
+              className={`inline-flex h-7 items-center gap-1.5 rounded-lg border px-2.5 text-[11.5px] font-medium transition ${
+                useProxy
+                  ? "border-[var(--ds-accent)]/40 bg-[var(--ds-accent)]/12 text-[var(--ds-accent)]"
+                  : "border-[var(--ds-separator)] bg-[var(--ds-control-bg)] text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
+              }`}
+              title="通过当前本地代理拉取订阅链接"
+            >
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  useProxy ? "bg-[var(--ds-accent)]" : "bg-[var(--ds-text-secondary)]/45"
+                }`}
+              />
+              经代理拉取
+            </button>
+
+            <button
+              type="button"
+              disabled={importing || !urlInput.trim()}
+              onClick={handleImportUrl}
+              className="inline-flex h-7 items-center rounded-full bg-[var(--ds-accent)] px-4 text-[12px] font-medium text-[var(--ds-on-accent)] transition hover:opacity-90 disabled:opacity-40"
+            >
+              {importing ? "拉取中..." : "导入订阅"}
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* Apple Grouped Profile Cards */}
+      <section aria-labelledby="sec-sub-list">
+        <div className="mb-2 flex items-center justify-between px-1">
+          <h2 id="sec-sub-list" className="hig-section-header tabular-nums">
+            已导入配置 ({profiles.length})
+          </h2>
+          {profiles.length > 0 && (
+            <span className="text-[11px] text-[var(--ds-text-secondary)]">
+              点击卡片立即切换 · 右键查看更多操作
+            </span>
+          )}
+        </div>
+
+        {profiles.length > 0 ? (
+          <div className="hig-ai-grid gap-3.5">
+            {profiles.map((p) => {
+              const isActive = p.id === activeProfileId;
+              const ui = p.subscription_userinfo;
+              const used = ui ? ui.upload_bytes + ui.download_bytes : 0;
+              const pct = ui && ui.total_bytes > 0 ? Math.min(100, (used / ui.total_bytes) * 100) : 0;
+              const expireText = ui?.expire_timestamp
+                ? new Date(ui.expire_timestamp * 1000).toLocaleDateString("zh-CN")
+                : null;
+              const barColor =
+                pct >= 95
+                  ? "bg-[var(--ds-red)]"
+                  : pct >= 80
+                    ? "bg-[var(--ds-amber)]"
+                    : "bg-[var(--ds-accent)]";
+
+              return (
+                <article
+                  key={p.id}
+                  onClick={() => onStartProfile(p.id)}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    openMenuForProfile(p, e.clientX, e.clientY);
+                  }}
+                  className={`hig-card group cursor-pointer rounded-2xl p-4 transition active:scale-[0.99] ${
+                    isActive
+                      ? "bg-[var(--ds-accent)]/8! ring-1 ring-[var(--ds-accent)]/60"
+                      : "hover:border-[var(--ds-text-secondary)]/30"
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex min-w-0 items-start gap-3">
+                      <div
+                        className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-[9px] transition-colors ${
+                          isActive
+                            ? "bg-[var(--ds-accent)] text-white shadow-xs"
+                            : "bg-[var(--ds-accent)]/12 text-[var(--ds-accent)]"
+                        }`}
+                      >
+                        {isActive ? (
+                          <Check className="h-4 w-4 stroke-[2.5]" />
+                        ) : p.has_remote_url ? (
+                          <Globe className="h-4 w-4" />
+                        ) : (
+                          <FileText className="h-4 w-4" />
+                        )}
+                      </div>
+
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <h3 className="truncate text-[14.5px] font-semibold tracking-[-0.01em]">
+                            {p.name}
+                          </h3>
+                          {isActive && (
+                            <span className="shrink-0 rounded-full bg-[var(--ds-accent)]/14 px-2 py-0.5 text-[10px] font-medium text-[var(--ds-accent)]">
+                              当前使用
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] text-[var(--ds-text-secondary)] tabular-nums">
+                          <span>{p.has_remote_url ? "远程订阅" : "本地配置"}</span>
+                          <span>·</span>
+                          <span>
+                            {p.source_kind === "clash_yaml"
+                              ? "Clash YAML"
+                              : p.source_kind === "sing_box_json"
+                                ? "sing-box JSON"
+                                : "节点链接"}
+                          </span>
+                          <span>·</span>
+                          <span>
+                            {p.proxy_count} 节点 · {p.rule_count} 规则
+                          </span>
+                        </div>
+
+                        {p.update_interval_secs && (
+                          <div className="mt-1.5 inline-flex items-center gap-1 rounded-md bg-black/5 px-1.5 py-0.5 text-[10.5px] text-[var(--ds-text-secondary)] dark:bg-white/8">
+                            <Clock className="h-3 w-3" />
+                            每 {Math.round(p.update_interval_secs / 3600)} 小时自动刷新
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div
+                      className="flex shrink-0 items-center gap-1"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {p.has_remote_url && (
+                        <button
+                          type="button"
+                          disabled={refreshingId === p.id}
+                          onClick={() => handleRefreshOne(p.id)}
+                          className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--ds-text-secondary)] hover:bg-[var(--ds-control-bg)] hover:text-[var(--ds-text-primary)] disabled:opacity-45"
+                          title="刷新订阅"
+                        >
+                          <RefreshCw
+                            className={`h-3.5 w-3.5 ${refreshingId === p.id ? "animate-spin text-[var(--ds-accent)]" : ""}`}
+                          />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={(e) => openMenuForProfile(p, e.clientX, e.clientY)}
+                        className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--ds-text-secondary)] hover:bg-[var(--ds-control-bg)] hover:text-[var(--ds-text-primary)]"
+                        title="更多操作"
+                      >
+                        <MoreHorizontal className="h-4 w-4" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {ui && (
+                    <div className="mt-3.5 border-t border-[var(--ds-separator)] pt-3">
+                      <div className="flex items-center justify-between text-[11px] text-[var(--ds-text-secondary)]">
+                        <span className="mono font-medium text-[var(--ds-text-primary)]/85">
+                          {formatBytes(used)} / {formatBytes(ui.total_bytes)}
+                        </span>
+                        <span className="tabular-nums">
+                          {expireText ? `到期 ${expireText}` : `${Math.round(pct)}% 已用`}
+                        </span>
+                      </div>
+                      <div className="mt-1.5 h-[5px] overflow-hidden rounded-full bg-black/8 dark:bg-white/10">
+                        <div
+                          className={`h-full rounded-full transition-all duration-300 ${barColor}`}
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                    </div>
+                  )}
+                </article>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="hig-card flex flex-col items-center rounded-2xl py-14 text-center">
+            <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-[var(--ds-accent)]/12 text-[var(--ds-accent)]">
+              <Link2 className="h-5 w-5" />
+            </div>
+            <div className="mt-3 text-[13.5px] font-semibold">暂无订阅配置</div>
+            <p className="mt-1 text-[12px] text-[var(--ds-text-secondary)]">
+              在上方粘贴订阅链接导入，或点击右上角「示例配置」「手动新建」。
+            </p>
+          </div>
+        )}
+      </section>
 
       {menu && <ContextMenu x={menu.x} y={menu.y} items={menu.items} onClose={() => setMenu(null)} />}
 
-      {/* Create Local Profile Sheet */}
-      {createOpen && (
-        <div
-          onClick={() => setCreateOpen(false)}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-xs"
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="hig-glass w-full max-w-lg rounded-2xl border hig-hairline p-5 shadow-2xl space-y-3"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="text-[15px] font-semibold">新建本地配置</h3>
-              <button onClick={() => setCreateOpen(false)} className="p-1 opacity-70 hover:opacity-100">
-                <X className="h-4 w-4" />
-              </button>
-            </div>
+      {/* Native macOS Sheet: Create Local Profile */}
+      <AppleSheet
+        open={createOpen}
+        title="新建本地配置"
+        subtitle="支持直接粘贴 Clash YAML、sing-box JSON 或多行节点链接"
+        onClose={() => setCreateOpen(false)}
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={() => setCreateOpen(false)}
+              className="hig-bezel rounded-lg px-3.5 py-1.5 text-[12px] font-medium"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              disabled={!newText.trim()}
+              onClick={handleImportText}
+              className="rounded-lg bg-[var(--ds-accent)] px-4 py-1.5 text-[12px] font-medium text-[var(--ds-on-accent)] disabled:opacity-40"
+            >
+              保存并导入
+            </button>
+          </>
+        }
+      >
+        <div className="space-y-3">
+          <label className="block space-y-1.5 text-[12px]">
+            <span className="font-medium text-[var(--ds-text-secondary)]">配置名称</span>
             <input
+              autoFocus
               value={newName}
               onChange={(e) => setNewName(e.target.value)}
-              placeholder="配置名称"
-              className="w-full rounded-lg border hig-hairline bg-[var(--ds-surface)] px-3 py-1.5 text-xs"
+              placeholder="例如：公司专线 / 备用节点"
+              className="hig-input w-full rounded-xl px-3 py-2 text-[12.5px]"
             />
+          </label>
+          <label className="block space-y-1.5 text-[12px]">
+            <span className="font-medium text-[var(--ds-text-secondary)]">配置内容</span>
             <textarea
               rows={9}
               value={newText}
               onChange={(e) => setNewText(e.target.value)}
-              placeholder="粘贴 Clash YAML / sing-box JSON / vless:// 链接列表..."
-              className="mono w-full rounded-lg border hig-hairline bg-[var(--ds-surface)] p-3 text-xs"
+              placeholder="粘贴 Clash YAML / sing-box JSON / vless:// / hysteria2:// 链接..."
+              className="hig-input mono w-full rounded-xl p-3 text-[11.5px]"
             />
-            <div className="flex justify-end gap-2">
-              <button
-                onClick={() => setCreateOpen(false)}
-                className="rounded-lg border hig-hairline px-3.5 py-1.5 text-xs"
-              >
-                取消
-              </button>
-              <button
-                onClick={handleImportText}
-                className="rounded-lg bg-[var(--ds-accent)] px-4 py-1.5 text-xs font-medium text-[var(--ds-on-accent)]"
-              >
-                保存并导入
-              </button>
-            </div>
-          </div>
+          </label>
         </div>
-      )}
+      </AppleSheet>
 
-      {/* Edit Profile Info Sheet */}
-      {editInfoTarget && (
-        <div
-          onClick={() => setEditInfoTarget(null)}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-xs"
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="hig-glass w-full max-w-md rounded-2xl border hig-hairline p-5 shadow-2xl space-y-3"
-          >
-            <h3 className="text-[15px] font-semibold">编辑订阅信息</h3>
-            <label className="block space-y-1 text-xs">
-              <span className="text-[var(--ds-text-secondary)]">名称</span>
-              <input
-                value={editName}
-                onChange={(e) => setEditName(e.target.value)}
-                className="w-full rounded-lg border hig-hairline bg-[var(--ds-surface)] px-3 py-1.5"
-              />
-            </label>
-            <label className="block space-y-1 text-xs">
-              <span className="text-[var(--ds-text-secondary)]">
-                更新订阅链接（留空保持原链接不变）
-              </span>
-              <input
-                value={editUrl}
-                onChange={(e) => setEditUrl(e.target.value)}
-                placeholder={editInfoTarget.remote_url_display ?? "https://..."}
-                className="w-full rounded-lg border hig-hairline bg-[var(--ds-surface)] px-3 py-1.5"
-              />
-            </label>
-            <div className="flex justify-end gap-2 pt-1">
-              <button
-                onClick={() => setEditInfoTarget(null)}
-                className="rounded-lg border hig-hairline px-3.5 py-1.5 text-xs"
-              >
-                取消
-              </button>
-              <button
-                onClick={async () => {
-                  try {
-                    await api.updateProfileInfo(
-                      editInfoTarget.id,
-                      editName,
-                      editUrl.trim() ? editUrl.trim() : null,
-                    );
-                    setEditInfoTarget(null);
-                    await onRefreshData();
-                    onNotify("订阅信息已更新");
-                  } catch (e) {
-                    onNotify(formatError(e));
-                  }
-                }}
-                className="rounded-lg bg-[var(--ds-accent)] px-4 py-1.5 text-xs font-medium text-[var(--ds-on-accent)]"
-              >
-                保存
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Edit Raw Source Sheet */}
-      {editRawTarget && (
-        <div
-          onClick={() => setEditRawTarget(null)}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-xs"
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="hig-glass w-full max-w-2xl rounded-2xl border hig-hairline p-5 shadow-2xl space-y-3"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="text-[15px] font-semibold">编辑订阅源码 · {editRawTarget.name}</h3>
-              <button onClick={() => setEditRawTarget(null)} className="p-1 opacity-70 hover:opacity-100">
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <textarea
-              rows={16}
-              value={rawContent}
-              onChange={(e) => setRawContent(e.target.value)}
-              className="mono w-full rounded-xl border hig-hairline bg-[var(--ds-surface)] p-3 text-xs"
+      {/* Native macOS Sheet: Edit Profile Info */}
+      <AppleSheet
+        open={!!editInfoTarget}
+        title="编辑订阅信息"
+        subtitle={editInfoTarget?.name}
+        maxWidthClass="w-[min(460px,calc(100vw-2rem))]"
+        onClose={() => setEditInfoTarget(null)}
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={() => setEditInfoTarget(null)}
+              className="hig-bezel rounded-lg px-3.5 py-1.5 text-[12px] font-medium"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                if (!editInfoTarget) return;
+                try {
+                  await api.updateProfileInfo(
+                    editInfoTarget.id,
+                    editName,
+                    editUrl.trim() ? editUrl.trim() : null,
+                  );
+                  await api.setProfileUpdateInterval(
+                    editInfoTarget.id,
+                    editInterval ? Number(editInterval) : null,
+                  );
+                  setEditInfoTarget(null);
+                  await onRefreshData();
+                  onNotify("订阅信息已更新");
+                } catch (e) {
+                  onNotify(formatError(e));
+                }
+              }}
+              className="rounded-lg bg-[var(--ds-accent)] px-4 py-1.5 text-[12px] font-medium text-[var(--ds-on-accent)]"
+            >
+              保存更改
+            </button>
+          </>
+        }
+      >
+        <div className="space-y-3.5">
+          <label className="block space-y-1.5 text-[12px]">
+            <span className="font-medium text-[var(--ds-text-secondary)]">名称</span>
+            <input
+              autoFocus
+              value={editName}
+              onChange={(e) => setEditName(e.target.value)}
+              className="hig-input w-full rounded-xl px-3 py-2 text-[12.5px]"
             />
-            <div className="flex justify-end gap-2">
-              <button
-                onClick={() => setEditRawTarget(null)}
-                className="rounded-lg border hig-hairline px-3.5 py-1.5 text-xs"
-              >
-                取消
-              </button>
-              <button
-                onClick={async () => {
-                  try {
-                    await api.saveProfileRaw(editRawTarget.id, rawContent);
-                    setEditRawTarget(null);
-                    await onRefreshData();
-                    onNotify("源码已保存并重新编译校验通过");
-                  } catch (e) {
-                    onNotify(formatError(e));
-                  }
-                }}
-                className="rounded-lg bg-[var(--ds-accent)] px-4 py-1.5 text-xs font-medium text-[var(--ds-on-accent)]"
-              >
-                校验并保存
-              </button>
-            </div>
-          </div>
+          </label>
+          <label className="block space-y-1.5 text-[12px]">
+            <span className="font-medium text-[var(--ds-text-secondary)]">
+              更新订阅链接（留空保持原链接不变）
+            </span>
+            <input
+              value={editUrl}
+              onChange={(e) => setEditUrl(e.target.value)}
+              placeholder={editInfoTarget?.remote_url_display ?? "https://..."}
+              className="hig-input mono w-full rounded-xl px-3 py-2 text-[12px]"
+            />
+          </label>
+          <label className="block space-y-1.5 text-[12px]">
+            <span className="font-medium text-[var(--ds-text-secondary)]">定时自动刷新</span>
+            <select
+              value={editInterval}
+              onChange={(e) => setEditInterval(e.target.value)}
+              className="hig-input w-full rounded-xl px-3 py-2 text-[12.5px]"
+            >
+              <option value="">关闭（仅手动刷新）</option>
+              <option value="3600">每 1 小时</option>
+              <option value="21600">每 6 小时</option>
+              <option value="43200">每 12 小时</option>
+              <option value="86400">每 24 小时</option>
+            </select>
+          </label>
         </div>
-      )}
+      </AppleSheet>
+
+      {/* Native macOS Sheet: Edit Raw Source */}
+      <AppleSheet
+        open={!!editRawTarget}
+        title={`编辑订阅源码 · ${editRawTarget?.name ?? ""}`}
+        subtitle="保存时自动通过 sing-box 编译器校验语法与出站引用完整性"
+        maxWidthClass="w-[min(680px,calc(100vw-2rem))]"
+        onClose={() => setEditRawTarget(null)}
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={() => setEditRawTarget(null)}
+              className="hig-bezel rounded-lg px-3.5 py-1.5 text-[12px] font-medium"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                if (!editRawTarget) return;
+                try {
+                  await api.saveProfileRaw(editRawTarget.id, rawContent);
+                  setEditRawTarget(null);
+                  await onRefreshData();
+                  onNotify("源码已保存并重新编译校验通过");
+                } catch (e) {
+                  onNotify(formatError(e));
+                }
+              }}
+              className="rounded-lg bg-[var(--ds-accent)] px-4 py-1.5 text-[12px] font-medium text-[var(--ds-on-accent)]"
+            >
+              校验并保存
+            </button>
+          </>
+        }
+      >
+        <textarea
+          rows={18}
+          value={rawContent}
+          onChange={(e) => setRawContent(e.target.value)}
+          className="hig-input mono w-full rounded-xl p-3.5 text-[11.5px] leading-relaxed"
+        />
+      </AppleSheet>
     </div>
   );
-};
+});

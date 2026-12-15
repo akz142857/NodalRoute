@@ -1,4 +1,5 @@
 use chrono::{DateTime, Utc};
+use crate::probe::{AutoGuardConfig, ScoringProfileMode};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +60,8 @@ pub struct OverrideLayer {
     pub enabled: bool,
     pub order: i32,
     pub content: String,
+    #[serde(default)]
+    pub remote_url: Option<String>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -109,9 +112,22 @@ pub struct CompilationOutput {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KernelSource {
+    Bundled,
+    ManagedDownload,
     Homebrew,
     SystemPath,
     CustomBinary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KernelUpdateInfo {
+    pub current_version: Option<String>,
+    pub latest_version: String,
+    pub release_tag: String,
+    pub download_url: String,
+    pub asset_name: String,
+    pub has_update: bool,
+    pub published_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,6 +160,191 @@ pub enum ContextAction {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TunSettings {
+    pub stack: String,
+    pub interface_name: Option<String>,
+    pub mtu: u32,
+    pub auto_route: bool,
+    pub strict_route: bool,
+    pub route_exclude_address: Vec<String>,
+}
+
+impl Default for TunSettings {
+    fn default() -> Self {
+        Self {
+            stack: "mixed".to_string(),
+            interface_name: None,
+            mtu: 1500,
+            auto_route: true,
+            strict_route: false,
+            route_exclude_address: default_tun_exclude_cidrs(),
+        }
+    }
+}
+
+pub fn default_tun_exclude_cidrs() -> Vec<String> {
+    vec![
+        "10.0.0.0/8".to_string(),
+        "100.64.0.0/10".to_string(),
+        "169.254.0.0/16".to_string(),
+        "172.16.0.0/12".to_string(),
+        "192.168.0.0/16".to_string(),
+        "fc00::/7".to_string(),
+        "fe80::/10".to_string(),
+    ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SniffSettings {
+    pub enabled: bool,
+    pub override_destination: bool,
+    pub exclude_domains: Vec<String>,
+    pub exclude_cidrs: Vec<String>,
+}
+
+impl Default for SniffSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            override_destination: true,
+            exclude_domains: vec!["push.apple.com".to_string()],
+            exclude_cidrs: vec![
+                "91.105.192.0/23".to_string(),
+                "91.108.4.0/22".to_string(),
+                "91.108.8.0/21".to_string(),
+                "91.108.12.0/22".to_string(),
+                "91.108.16.0/22".to_string(),
+                "91.108.56.0/22".to_string(),
+                "149.154.160.0/20".to_string(),
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DnsMode {
+    #[default]
+    RealIp,
+    FakeIp,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostEntry {
+    pub domain: String,
+    pub ips: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DnsOverrideSettings {
+    pub enabled: bool,
+    pub mode: DnsMode,
+    pub fakeip_inet4_range: String,
+    pub fakeip_inet6_range: String,
+    pub fakeip_exclude_domains: Vec<String>,
+    pub bootstrap_dns: String,
+    pub direct_dns: String,
+    pub remote_dns: String,
+    pub custom_hosts: Vec<HostEntry>,
+}
+
+impl Default for DnsOverrideSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: DnsMode::RealIp,
+            fakeip_inet4_range: "198.18.0.0/15".to_string(),
+            fakeip_inet6_range: "fc00::/18".to_string(),
+            fakeip_exclude_domains: vec![
+                "localhost".to_string(),
+                "*.local".to_string(),
+                "*.lan".to_string(),
+                "+.ts.net".to_string(),
+                "time.apple.com".to_string(),
+                "*.ntp.org".to_string(),
+            ],
+            bootstrap_dns: "223.5.5.5".to_string(),
+            direct_dns: "https://dns.alidns.com/dns-query".to_string(),
+            remote_dns: "https://1.1.1.1/dns-query".to_string(),
+            custom_hosts: Vec::new(),
+        }
+    }
+}
+
+pub fn default_system_proxy_bypass() -> Vec<String> {
+    vec![
+        "127.0.0.1".to_string(),
+        "localhost".to_string(),
+        "::1".to_string(),
+        "*.local".to_string(),
+        "*.ts.net".to_string(),
+        "10.0.0.0/8".to_string(),
+        "172.16.0.0/12".to_string(),
+        "192.168.0.0/16".to_string(),
+        "100.64.0.0/10".to_string(),
+        "17.0.0.0/8".to_string(),
+    ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChainProxyRule {
+    pub id: String,
+    pub enabled: bool,
+    /// Landing / exit node tag (e.g. `US-Residential` SOCKS5 node)
+    pub landing_tag: String,
+    /// High-speed transit node or selector tag (e.g. `SG-02` Hysteria2)
+    pub transit_tag: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IntelApiKeysStatus {
+    pub has_ipapi_is_key: bool,
+    pub has_abuseipdb_key: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppRouteAction {
+    Proxy,
+    Direct,
+    Block,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppRouteRule {
+    pub id: String,
+    pub enabled: bool,
+    pub process_name: String,
+    pub action: AppRouteAction,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TailscaleCoexistenceSettings {
+    /// Automatically bypass Tailscale CGNAT (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) and route MagicDNS.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub bypass_cgnat: bool,
+    #[serde(default = "default_true")]
+    pub route_magic_dns: bool,
+    #[serde(default)]
+    pub magic_dns_suffix: Option<String>,
+}
+
+impl Default for TailscaleCoexistenceSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            bypass_cgnat: true,
+            route_magic_dns: true,
+            magic_dns_suffix: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub mixed_port: u16,
     pub allow_lan: bool,
@@ -151,7 +352,57 @@ pub struct AppSettings {
     pub test_timeout_ms: u64,
     pub auto_start_kernel: bool,
     pub auto_restore_on_exit: bool,
+    #[serde(default = "default_auto_update_kernel")]
+    pub auto_update_kernel: bool,
     pub tun_stack: String,
+    #[serde(default)]
+    pub tun: TunSettings,
+    #[serde(default)]
+    pub sniff: SniffSettings,
+    #[serde(default)]
+    pub dns_override: DnsOverrideSettings,
+    #[serde(default = "default_system_proxy_bypass")]
+    pub system_proxy_bypass: Vec<String>,
+    #[serde(default)]
+    pub enable_ipv6: bool,
+    #[serde(default = "default_log_level")]
+    pub log_level: String,
+    #[serde(default = "default_true")]
+    pub store_fakeip: bool,
+    /// Blocks UDP/443 QUIC traffic so browsers fall back to reliable HTTP/2 over TLS/TCP.
+    #[serde(default)]
+    pub block_quic: bool,
+    /// Enables TCP Fast Open on direct and proxy outbounds where supported.
+    #[serde(default)]
+    pub tcp_fast_open: bool,
+    /// Blocks common ad & background telemetry tracker domains via native sing-box reject rules.
+    #[serde(default)]
+    pub block_ads_telemetry: bool,
+    /// First-class core AI stability guard: pins Anthropic/Claude, OpenAI/GPT, Google Gemini,
+    /// and Google Antigravity domains to the primary AI/Proxy group & remote DoH DNS.
+    #[serde(default = "default_true")]
+    pub ai_core_stability: bool,
+    /// Visual chain-proxy landing rules (`landing_tag.detour = transit_tag`).
+    #[serde(default)]
+    pub chain_proxies: Vec<ChainProxyRule>,
+    /// Per-process outbound routing & firewall rules (`process_name` -> Proxy / Direct / Block).
+    #[serde(default)]
+    pub app_route_rules: Vec<AppRouteRule>,
+    /// First-class Tailscale coexistence (CGNAT bypass + MagicDNS forwarding + TUN exclusions).
+    #[serde(default)]
+    pub tailscale: TailscaleCoexistenceSettings,
+    /// Periodic background Network/Claude/GPT evaluation interval in minutes (0 = manual only, default = 5).
+    #[serde(default = "default_auto_eval_interval_mins")]
+    pub auto_eval_interval_mins: u32,
+    /// Scenario-specific scoring profile mode (Balanced / AI Risk First / Low Latency Dev).
+    #[serde(default)]
+    pub scoring_profile_mode: ScoringProfileMode,
+    /// Optional remote URL for hot-updating `scoring-policy.json`.
+    #[serde(default)]
+    pub scoring_policy_url: Option<String>,
+    /// Smart Guard closed-loop alert & optional auto-switch configuration.
+    #[serde(default)]
+    pub ai_guard: AutoGuardConfig,
     pub webdav_url: Option<String>,
     pub webdav_username: Option<String>,
     pub context_rules: Vec<ContextRule>,
@@ -166,10 +417,45 @@ impl Default for AppSettings {
             test_timeout_ms: 5000,
             auto_start_kernel: false,
             auto_restore_on_exit: true,
+            auto_update_kernel: true,
             tun_stack: "mixed".to_string(),
+            tun: TunSettings::default(),
+            sniff: SniffSettings::default(),
+            dns_override: DnsOverrideSettings::default(),
+            system_proxy_bypass: default_system_proxy_bypass(),
+            enable_ipv6: false,
+            log_level: default_log_level(),
+            store_fakeip: true,
+            block_quic: false,
+            tcp_fast_open: false,
+            block_ads_telemetry: false,
+            ai_core_stability: true,
+            chain_proxies: Vec::new(),
+            app_route_rules: Vec::new(),
+            tailscale: TailscaleCoexistenceSettings::default(),
+            auto_eval_interval_mins: default_auto_eval_interval_mins(),
+            scoring_profile_mode: ScoringProfileMode::default(),
+            scoring_policy_url: None,
+            ai_guard: AutoGuardConfig::default(),
             webdav_url: None,
             webdav_username: None,
             context_rules: Vec::new(),
         }
     }
+}
+
+fn default_auto_update_kernel() -> bool {
+    true
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_log_level() -> String {
+    "info".to_string()
+}
+
+fn default_auto_eval_interval_mins() -> u32 {
+    5
 }

@@ -61,7 +61,7 @@ pub async fn preflight_check_config(binary_path: &Path, config_path: &Path) -> R
     let output = tokio::time::timeout(
         Duration::from_secs(10),
         Command::new(binary_path)
-            .args(["check", "-c"])
+            .args(["check", "--disable-color", "-c"])
             .arg(config_path)
             .output(),
     )
@@ -81,8 +81,8 @@ pub async fn preflight_check_config(binary_path: &Path, config_path: &Path) -> R
     })?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let stderr = strip_ansi_codes(String::from_utf8_lossy(&output.stderr).trim());
+        let stdout = strip_ansi_codes(String::from_utf8_lossy(&output.stdout).trim());
         let detail = if stderr.is_empty() { stdout } else { stderr };
         return Err(RouteError::new(
             FailureStage::KernelPreflight,
@@ -119,7 +119,7 @@ impl ManagedKernelProcess {
         mixed_port: u16,
     ) -> RouteResult<Self> {
         let mut child = Command::new(&binary_path)
-            .args(["run", "-c"])
+            .args(["run", "--disable-color", "-c"])
             .arg(&config_path)
             .arg("-D")
             .arg(&working_dir)
@@ -156,8 +156,10 @@ impl ManagedKernelProcess {
             logs,
         };
 
-        // Poll Clash API up to 5s while checking early child exit
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        // Poll Clash API up to 15s (allowing initial remote .srs rule-set download on cold start)
+        // with fast initial backoff (25ms -> 50ms -> 100ms) for sub-100ms hot starts.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let mut poll_ms = 25u64;
         loop {
             if let Some(status) = handle.try_wait_exit()? {
                 let tail = handle.recent_logs_text(12);
@@ -189,7 +191,8 @@ impl ManagedKernelProcess {
                 .with_detail(tail));
             }
 
-            tokio::time::sleep(Duration::from_millis(120)).await;
+            tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+            poll_ms = (poll_ms * 2).min(100);
         }
     }
 
@@ -267,11 +270,14 @@ fn spawn_log_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
 ) {
     tokio::spawn(async move {
         let mut lines = BufReader::new(reader).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        while let Ok(Some(raw_line)) = lines.next_line().await {
+            let line = strip_ansi_codes(&raw_line);
             let level = if line.contains("FATAL") || line.contains("ERROR") {
                 "error"
             } else if line.contains("WARN") {
                 "warn"
+            } else if line.contains("INFO") {
+                "info"
             } else {
                 default_level
             };
@@ -287,4 +293,22 @@ fn spawn_log_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
             }
         }
     });
+}
+
+fn strip_ansi_codes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if next.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }

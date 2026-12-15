@@ -9,4 +9,15 @@ export default defineConfig({
     port: 1420,
     strictPort: true,
   },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          "vendor-react": ["react", "react-dom"],
+          "vendor-icons": ["lucide-react"],
+          "vendor-tauri": ["@tauri-apps/api/core", "@tauri-apps/api/event"],
+        },
+      },
+    },
+  },
 });

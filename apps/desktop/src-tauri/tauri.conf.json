@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "NodalRoute",
   "version": "0.1.0",
-  "identifier": "ai.nodalroute.desktop",
+  "identifier": "com.claycosmos.nodalroute",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
@@ -18,17 +18,37 @@
         "minWidth": 880,
         "minHeight": 600,
         "titleBarStyle": "Overlay",
-        "hiddenTitle": true
+        "hiddenTitle": true,
+        "trafficLightPosition": {
+          "x": 16,
+          "y": 24
+        }
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' ipc: http://ipc.localhost"
     }
   },
   "bundle": {
-    "active": false,
+    "active": true,
+    "targets": ["app", "dmg"],
+    "category": "DeveloperTool",
+    "shortDescription": "Native macOS sing-box proxy client with formal recovery invariants",
     "icon": [
-      "icons/icon.png"
-    ]
+      "icons/route/32x32.png",
+      "icons/route/128x128.png",
+      "icons/route/128x128@2x.png",
+      "icons/route/icon.icns",
+      "icons/route/Icon.icon",
+      "icons/route/icon.png"
+    ],
+    "resources": {
+      "resources/cores/*": "cores/"
+    },
+    "macOS": {
+      "minimumSystemVersion": "13.0",
+      "entitlements": "Entitlements.plist",
+      "hardenedRuntime": true
+    }
   }
 }

@@ -1,0 +1,617 @@
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+
+use core_model::{KernelState, RoutingMode, SystemProxyState, TunState};
+use orchestrator::Orchestrator;
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, Rect, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder,
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+};
+
+pub const TRAY_ID: &str = "nodalroute-tray";
+pub const TRAY_POPOVER_LABEL: &str = "tray-popover";
+
+const POPOVER_WIDTH_LOGICAL: f64 = 342.0;
+const POPOVER_HEIGHT_LOGICAL: f64 = 532.0;
+
+#[derive(Default)]
+pub struct TrayMenuRegistry {
+    /// Menu ID ("psel_0", ...) -> (group_name, node_name)
+    proxy_selections: Mutex<HashMap<String, (String, String)>>,
+    /// Menu ID ("prof_0", ...) -> profile_id
+    profile_selections: Mutex<HashMap<String, String>>,
+}
+
+impl TrayMenuRegistry {
+    pub fn replace_bindings(
+        &self,
+        proxies: HashMap<String, (String, String)>,
+        profiles: HashMap<String, String>,
+    ) {
+        if let Ok(mut guard) = self.proxy_selections.lock() {
+            *guard = proxies;
+        }
+        if let Ok(mut guard) = self.profile_selections.lock() {
+            *guard = profiles;
+        }
+    }
+
+    pub fn lookup_proxy(&self, id: &str) -> Option<(String, String)> {
+        self.proxy_selections
+            .lock()
+            .ok()
+            .and_then(|g| g.get(id).cloned())
+    }
+
+    pub fn lookup_profile(&self, id: &str) -> Option<String> {
+        self.profile_selections
+            .lock()
+            .ok()
+            .and_then(|g| g.get(id).cloned())
+    }
+}
+
+pub fn build_proxy_env_export(port: u16) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        format!(
+            "$env:HTTPS_PROXY=\"http://127.0.0.1:{port}\"; $env:HTTP_PROXY=\"http://127.0.0.1:{port}\"; $env:ALL_PROXY=\"socks5://127.0.0.1:{port}\""
+        )
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        format!(
+            "export https_proxy=http://127.0.0.1:{port} http_proxy=http://127.0.0.1:{port} all_proxy=socks5://127.0.0.1:{port}"
+        )
+    }
+}
+
+pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut child = Command::new("/usr/bin/pbcopy")
+            .stdin(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Failed launching pbcopy: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(text.as_bytes())
+                .map_err(|e| format!("Failed writing clipboard: {e}"))?;
+        }
+        let status = child
+            .wait()
+            .map_err(|e| format!("pbcopy failed waiting: {e}"))?;
+        if !status.success() {
+            return Err(format!("pbcopy exited with {status}"));
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut child = Command::new("cmd")
+            .args(["/C", "clip"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Failed launching clip: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(text.as_bytes())
+                .map_err(|e| format!("Failed writing clipboard: {e}"))?;
+        }
+        let status = child
+            .wait()
+            .map_err(|e| format!("clip failed waiting: {e}"))?;
+        if !status.success() {
+            return Err(format!("clip exited with {status}"));
+        }
+        Ok(())
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        let mut child = Command::new("wl-copy")
+            .stdin(Stdio::piped())
+            .spawn()
+            .or_else(|_| {
+                Command::new("xclip")
+                    .args(["-selection", "clipboard"])
+                    .stdin(Stdio::piped())
+                    .spawn()
+            })
+            .map_err(|e| format!("No clipboard utility found: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(text.as_bytes())
+                .map_err(|e| format!("Failed writing clipboard: {e}"))?;
+        }
+        let status = child
+            .wait()
+            .map_err(|e| format!("clipboard helper failed: {e}"))?;
+        if !status.success() {
+            return Err(format!("clipboard helper exited with {status}"));
+        }
+        Ok(())
+    }
+}
+
+pub fn open_directory_in_os(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("/usr/bin/open")
+            .arg(path)
+            .spawn()
+            .map_err(|e| format!("Failed opening Finder: {e}"))?;
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer")
+            .arg(path)
+            .spawn()
+            .map_err(|e| format!("Failed opening Explorer: {e}"))?;
+        Ok(())
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map_err(|e| format!("Failed opening file manager: {e}"))?;
+        Ok(())
+    }
+}
+
+pub fn show_main_window(app: &AppHandle, tab: Option<&str>) {
+    if let Some(pop) = app.get_webview_window(TRAY_POPOVER_LABEL) {
+        let _ = pop.hide();
+    }
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+    if let Some(target_tab) = tab {
+        let _ = app.emit("nodalroute://navigate", target_tab.to_string());
+    }
+}
+
+pub fn ensure_tray_popover_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
+    if let Some(existing) = app.get_webview_window(TRAY_POPOVER_LABEL) {
+        return Ok(existing);
+    }
+
+    let win = WebviewWindowBuilder::new(
+        app,
+        TRAY_POPOVER_LABEL,
+        WebviewUrl::App("index.html?window=tray".into()),
+    )
+    .title("NodalRoute Control Center")
+    .inner_size(POPOVER_WIDTH_LOGICAL, POPOVER_HEIGHT_LOGICAL)
+    .resizable(false)
+    .maximizable(false)
+    .minimizable(false)
+    .decorations(false)
+    .shadow(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .visible(false)
+    .build()?;
+
+    let win_handle = win.clone();
+    win.on_window_event(move |evt| {
+        if let tauri::WindowEvent::Focused(false) = evt {
+            let _ = win_handle.hide();
+        }
+    });
+
+    Ok(win)
+}
+
+fn position_popover_under_tray(win: &WebviewWindow, rect: Rect) {
+    let scale = win.scale_factor().unwrap_or(2.0);
+    let tray_pos = rect.position.to_physical::<f64>(scale);
+    let tray_size = rect.size.to_physical::<f64>(scale);
+
+    let pop_w = POPOVER_WIDTH_LOGICAL * scale;
+    let pop_h = POPOVER_HEIGHT_LOGICAL * scale;
+    let margin = 10.0 * scale;
+    let gap = 6.0 * scale;
+
+    let mut x = tray_pos.x + (tray_size.width / 2.0) - (pop_w / 2.0);
+    let mut y = tray_pos.y + tray_size.height + gap;
+
+    if let Ok(Some(monitor)) = win.current_monitor().or_else(|_| win.primary_monitor()) {
+        let m_pos = monitor.position();
+        let m_size = monitor.size();
+        let min_x = m_pos.x as f64 + margin;
+        let max_x = (m_pos.x as f64 + m_size.width as f64) - pop_w - margin;
+        let max_y = (m_pos.y as f64 + m_size.height as f64) - pop_h - margin;
+
+        x = x.clamp(min_x, max_x.max(min_x));
+        if y > max_y {
+            // Taskbar at bottom (e.g. Windows): open above the tray icon
+            y = (tray_pos.y - pop_h - gap).max(m_pos.y as f64 + margin);
+        }
+    }
+
+    let _ = win.set_position(PhysicalPosition::new(x.round() as i32, y.round() as i32));
+}
+
+pub fn toggle_tray_popover(app: &AppHandle, click_rect: Option<Rect>) {
+    let Ok(win) = ensure_tray_popover_window(app) else {
+        show_main_window(app, None);
+        return;
+    };
+
+    if win.is_visible().unwrap_or(false) {
+        let _ = win.hide();
+        return;
+    }
+
+    if let Some(rect) = click_rect {
+        position_popover_under_tray(&win, rect);
+    }
+
+    let _ = win.show();
+    let _ = win.set_focus();
+    let _ = app.emit("nodalroute://tray-opened", ());
+}
+
+/// Rebuilds the right-click native macOS context menu so checkmarks, active selector groups,
+/// profiles, and active mixed_port env export stay live and accurate.
+pub async fn rebuild_tray_menu(
+    app: &AppHandle,
+    orch: &Orchestrator,
+    reg: &Arc<TrayMenuRegistry>,
+) {
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return;
+    };
+
+    let snap = orch.get_snapshot().await;
+    let profiles = orch.list_profiles().await;
+    let port = orch.effective_mixed_port().await;
+    let proxies_snap = if snap.kernel_ready {
+        orch.get_proxies().await.ok()
+    } else {
+        None
+    };
+
+    let mut proxy_map: HashMap<String, (String, String)> = HashMap::new();
+    let mut profile_map: HashMap<String, String> = HashMap::new();
+
+    let Ok(menu) = Menu::new(app) else {
+        return;
+    };
+
+    let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>);
+    if let Ok(item) = show_item {
+        let _ = menu.append(&item);
+    }
+    if let Ok(sep) = PredefinedMenuItem::separator(app) {
+        let _ = menu.append(&sep);
+    }
+
+    // Routing mode check items (mutually exclusive)
+    for (id, label, mode) in [
+        ("mode_rule", "规则分流", RoutingMode::Rule),
+        ("mode_global", "全局代理", RoutingMode::Global),
+        ("mode_direct", "全局直连", RoutingMode::Direct),
+    ] {
+        if let Ok(item) = CheckMenuItem::with_id(
+            app,
+            id,
+            label,
+            true,
+            snap.routing_mode == mode,
+            None::<&str>,
+        ) {
+            let _ = menu.append(&item);
+        }
+    }
+
+    if let Ok(sep) = PredefinedMenuItem::separator(app) {
+        let _ = menu.append(&sep);
+    }
+
+    // System proxy & TUN check items
+    let sys_active = matches!(snap.system_proxy, SystemProxyState::Active { .. });
+    let tun_active = matches!(snap.tun, TunState::Active { .. });
+    let sys_enabled = snap.kernel_ready || sys_active;
+    let tun_enabled = snap.active_profile_id.is_some() || tun_active;
+
+    if let Ok(item) = CheckMenuItem::with_id(
+        app,
+        "toggle_sysproxy",
+        "系统代理",
+        sys_enabled,
+        sys_active,
+        None::<&str>,
+    ) {
+        let _ = menu.append(&item);
+    }
+    if let Ok(item) = CheckMenuItem::with_id(
+        app,
+        "toggle_tun",
+        "TUN 虚拟网卡",
+        tun_enabled,
+        tun_active,
+        None::<&str>,
+    ) {
+        let _ = menu.append(&item);
+    }
+
+    // Dynamic Selector Proxy Group Submenus (when kernel running)
+    if let Some(ps) = proxies_snap {
+        let mut selectors: Vec<_> = ps
+            .groups
+            .into_iter()
+            .filter(|g| g.group_type.eq_ignore_ascii_case("selector") && !g.all.is_empty())
+            .collect();
+
+        // Prioritize AI / Manual / Proxy / GLOBAL groups at top
+        selectors.sort_by_key(|g| {
+            let low = g.name.to_lowercase();
+            if low.contains("ai") {
+                0
+            } else if low.contains("manual") || low.contains("proxy") || low.contains("节点") {
+                1
+            } else if low == "global" {
+                2
+            } else {
+                3
+            }
+        });
+        selectors.truncate(5);
+
+        if !selectors.is_empty() {
+            if let Ok(sep) = PredefinedMenuItem::separator(app) {
+                let _ = menu.append(&sep);
+            }
+            let mut idx = 0usize;
+            for grp in selectors {
+                let title = match &grp.now {
+                    Some(now) if !now.is_empty() => format!("{}  ({})", grp.name, now),
+                    _ => grp.name.clone(),
+                };
+                if let Ok(sub) = Submenu::new(app, title, true) {
+                    for node in grp.all.iter().take(32) {
+                        let id = format!("psel_{idx}");
+                        idx += 1;
+                        let checked = grp.now.as_deref() == Some(node.as_str());
+                        let delay_suffix = ps
+                            .nodes
+                            .get(node)
+                            .and_then(|n| n.delay_ms)
+                            .map(|ms| format!("  · {ms}ms"))
+                            .unwrap_or_default();
+                        let label = format!("{node}{delay_suffix}");
+                        if let Ok(item) =
+                            CheckMenuItem::with_id(app, &id, label, true, checked, None::<&str>)
+                        {
+                            let _ = sub.append(&item);
+                            proxy_map.insert(id, (grp.name.clone(), node.clone()));
+                        }
+                    }
+                    let _ = menu.append(&sub);
+                }
+            }
+        }
+    }
+
+    // Subscriptions submenu
+    if !profiles.is_empty() {
+        if let Ok(sep) = PredefinedMenuItem::separator(app) {
+            let _ = menu.append(&sep);
+        }
+        if let Ok(sub) = Submenu::new(app, "订阅配置", true) {
+            for (i, prof) in profiles.iter().take(20).enumerate() {
+                let id = format!("prof_{i}");
+                let checked = snap.active_profile_id.as_deref() == Some(prof.id.as_str());
+                if let Ok(item) =
+                    CheckMenuItem::with_id(app, &id, &prof.name, true, checked, None::<&str>)
+                {
+                    let _ = sub.append(&item);
+                    profile_map.insert(id, prof.id.clone());
+                }
+            }
+            let _ = menu.append(&sub);
+        }
+    }
+
+    if let Ok(sep) = PredefinedMenuItem::separator(app) {
+        let _ = menu.append(&sep);
+    }
+
+    // Essential Power Tools (Copy Env Vars is mandatory!)
+    let env_label = match snap.kernel {
+        KernelState::Running { mixed_port, .. } => format!("复制环境变量 (:{mixed_port})"),
+        _ => format!("复制环境变量 (:{port})"),
+    };
+    if let Ok(item) = MenuItem::with_id(app, "copy_env", env_label, true, None::<&str>) {
+        let _ = menu.append(&item);
+    }
+    if let Ok(item) = MenuItem::with_id(app, "refresh_ai", "刷新核心 AI 评估", true, None::<&str>) {
+        let _ = menu.append(&item);
+    }
+    if let Ok(item) = MenuItem::with_id(app, "open_dir", "打开配置目录", true, None::<&str>) {
+        let _ = menu.append(&item);
+    }
+
+    if let Ok(sep) = PredefinedMenuItem::separator(app) {
+        let _ = menu.append(&sep);
+    }
+
+    if let Ok(item) = MenuItem::with_id(
+        app,
+        "restart_kernel",
+        "重启内核",
+        snap.kernel_ready,
+        None::<&str>,
+    ) {
+        let _ = menu.append(&item);
+    }
+    if let Ok(item) = MenuItem::with_id(app, "panic", "Panic Reset（还原网络）", true, None::<&str>) {
+        let _ = menu.append(&item);
+    }
+
+    if let Ok(sep) = PredefinedMenuItem::separator(app) {
+        let _ = menu.append(&sep);
+    }
+
+    if let Ok(item) = MenuItem::with_id(app, "quit", "退出 NodalRoute", true, Some("CmdOrCtrl+Q")) {
+        let _ = menu.append(&item);
+    }
+
+    reg.replace_bindings(proxy_map, profile_map);
+    let _ = tray.set_menu(Some(menu));
+}
+
+pub fn setup_tray(
+    app: &AppHandle,
+    orch: Orchestrator,
+    reg: Arc<TrayMenuRegistry>,
+) -> tauri::Result<()> {
+    // Pre-create hidden Control Center popover so first left-click is instant
+    let _ = ensure_tray_popover_window(app);
+
+    let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+    let copy_env_item = MenuItem::with_id(app, "copy_env", "复制环境变量", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", "退出 NodalRoute", true, Some("CmdOrCtrl+Q"))?;
+
+    let initial_menu = Menu::with_items(
+        app,
+        &[
+            &show_item,
+            &PredefinedMenuItem::separator(app)?,
+            &copy_env_item,
+            &PredefinedMenuItem::separator(app)?,
+            &quit_item,
+        ],
+    )?;
+
+    let icon = tauri::include_image!("icons/route/tray.png");
+    let reg_events = reg.clone();
+
+    TrayIconBuilder::with_id(TRAY_ID)
+        .icon_templated(icon)
+        .menu(&initial_menu)
+        .show_menu_on_left_click(false)
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                rect,
+                ..
+            } = event
+            {
+                toggle_tray_popover(tray.app_handle(), Some(rect));
+            }
+        })
+        .on_menu_event(move |app_handle, event| {
+            let o = orch.clone();
+            let handle = app_handle.clone();
+            let reg_cb = reg_events.clone();
+            let id = event.id().as_ref().to_string();
+
+            match id.as_str() {
+                "show" => show_main_window(&handle, None),
+                "mode_rule" => {
+                    tauri::async_runtime::spawn(async move {
+                        let _ = o.set_routing_mode(RoutingMode::Rule).await;
+                        rebuild_tray_menu(&handle, &o, &reg_cb).await;
+                    });
+                }
+                "mode_global" => {
+                    tauri::async_runtime::spawn(async move {
+                        let _ = o.set_routing_mode(RoutingMode::Global).await;
+                        rebuild_tray_menu(&handle, &o, &reg_cb).await;
+                    });
+                }
+                "mode_direct" => {
+                    tauri::async_runtime::spawn(async move {
+                        let _ = o.set_routing_mode(RoutingMode::Direct).await;
+                        rebuild_tray_menu(&handle, &o, &reg_cb).await;
+                    });
+                }
+                "toggle_sysproxy" => {
+                    tauri::async_runtime::spawn(async move {
+                        let snap = o.get_snapshot().await;
+                        if matches!(snap.system_proxy, SystemProxyState::Active { .. }) {
+                            let _ = o.disable_system_proxy().await;
+                        } else {
+                            let _ = o.enable_system_proxy(Vec::new()).await;
+                        }
+                        rebuild_tray_menu(&handle, &o, &reg_cb).await;
+                    });
+                }
+                "toggle_tun" => {
+                    tauri::async_runtime::spawn(async move {
+                        let snap = o.get_snapshot().await;
+                        if matches!(snap.tun, TunState::Active { .. }) {
+                            let _ = o.disable_tun().await;
+                        } else {
+                            let _ = o.enable_tun().await;
+                        }
+                        rebuild_tray_menu(&handle, &o, &reg_cb).await;
+                    });
+                }
+                "copy_env" => {
+                    tauri::async_runtime::spawn(async move {
+                        let port = o.effective_mixed_port().await;
+                        let cmd = build_proxy_env_export(port);
+                        let _ = copy_text_to_clipboard(&cmd);
+                    });
+                }
+                "refresh_ai" => {
+                    tauri::async_runtime::spawn(async move {
+                        let _ = o.probe_ai_readiness().await;
+                    });
+                }
+                "open_dir" => {
+                    tauri::async_runtime::spawn(async move {
+                        let dir = o.data_dir().await;
+                        let _ = open_directory_in_os(&dir);
+                    });
+                }
+                "restart_kernel" => {
+                    tauri::async_runtime::spawn(async move {
+                        let _ = o.restart_kernel().await;
+                        rebuild_tray_menu(&handle, &o, &reg_cb).await;
+                    });
+                }
+                "panic" => {
+                    tauri::async_runtime::spawn(async move {
+                        let _ = o.panic_reset().await;
+                        rebuild_tray_menu(&handle, &o, &reg_cb).await;
+                    });
+                }
+                "quit" => {
+                    tauri::async_runtime::spawn(async move {
+                        o.shutdown_on_exit().await;
+                        handle.exit(0);
+                    });
+                }
+                other => {
+                    if let Some((group, node)) = reg_cb.lookup_proxy(other) {
+                        tauri::async_runtime::spawn(async move {
+                            let _ = o.select_proxy(&group, &node).await;
+                            rebuild_tray_menu(&handle, &o, &reg_cb).await;
+                        });
+                    } else if let Some(profile_id) = reg_cb.lookup_profile(other) {
+                        tauri::async_runtime::spawn(async move {
+                            let _ = o.start_or_reload_profile(&profile_id).await;
+                            rebuild_tray_menu(&handle, &o, &reg_cb).await;
+                        });
+                    }
+                }
+            }
+        })
+        .build(app)?;
+
+    Ok(())
+}

@@ -97,6 +97,7 @@ export interface OverrideLayer {
   enabled: boolean;
   order: number;
   content: string;
+  remote_url?: string | null;
   updated_at: string;
 }
 
@@ -136,8 +137,18 @@ export interface KernelVersionRecord {
   path: string;
   version: string;
   sha256: string;
-  source: "homebrew" | "system_path" | "custom_binary";
+  source: "bundled" | "managed_download" | "homebrew" | "system_path" | "custom_binary";
   added_at: string;
+}
+
+export interface KernelUpdateInfo {
+  current_version: string | null;
+  latest_version: string;
+  release_tag: string;
+  download_url: string;
+  asset_name: string;
+  has_update: boolean;
+  published_at: string | null;
 }
 
 export interface ProxyGroupInfo {
@@ -258,6 +269,78 @@ export interface NetworkServiceProxy {
   bypass_domains: string[];
 }
 
+export interface TunSettings {
+  stack: string;
+  interface_name: string | null;
+  mtu: number;
+  auto_route: boolean;
+  strict_route: boolean;
+  route_exclude_address: string[];
+}
+
+export interface SniffSettings {
+  enabled: boolean;
+  override_destination: boolean;
+  exclude_domains: string[];
+  exclude_cidrs: string[];
+}
+
+export type DnsMode = "real_ip" | "fake_ip";
+
+export interface HostEntry {
+  domain: string;
+  ips: string[];
+}
+
+export interface DnsOverrideSettings {
+  enabled: boolean;
+  mode: DnsMode;
+  bootstrap_dns: string;
+  direct_dns: string;
+  remote_dns: string;
+  fakeip_inet4_range: string;
+  fakeip_inet6_range: string;
+  fakeip_exclude_domains: string[];
+  custom_hosts: HostEntry[];
+}
+
+export interface ChainProxyRule {
+  id: string;
+  enabled: boolean;
+  landing_tag: string;
+  transit_tag: string;
+}
+
+export interface IntelApiKeysStatus {
+  has_ipapi_is_key: boolean;
+  has_abuseipdb_key: boolean;
+}
+
+export type AppRouteAction = "proxy" | "direct" | "block";
+
+export interface AppRouteRule {
+  id: string;
+  enabled: boolean;
+  process_name: string;
+  action: AppRouteAction;
+  note?: string | null;
+}
+
+export interface TailscaleCoexistenceSettings {
+  enabled: boolean;
+  bypass_cgnat: boolean;
+  route_magic_dns: boolean;
+  magic_dns_suffix: string | null;
+}
+
+export interface EvidenceItem {
+  category: string;
+  source: string;
+  label: string;
+  value: string;
+  status: "ok" | "warning" | "error";
+}
+
 export interface AppSettings {
   mixed_port: number;
   allow_lan: boolean;
@@ -265,7 +348,23 @@ export interface AppSettings {
   test_timeout_ms: number;
   auto_start_kernel: boolean;
   auto_restore_on_exit: boolean;
+  auto_update_kernel: boolean;
   tun_stack: string;
+  enable_ipv6: boolean;
+  block_quic: boolean;
+  tcp_fast_open: boolean;
+  block_ads_telemetry: boolean;
+  ai_core_stability: boolean;
+  log_level: string;
+  store_fakeip: boolean;
+  tun: TunSettings;
+  sniff: SniffSettings;
+  dns_override: DnsOverrideSettings;
+  system_proxy_bypass: string[];
+  chain_proxies: ChainProxyRule[];
+  app_route_rules: AppRouteRule[];
+  tailscale: TailscaleCoexistenceSettings;
+  auto_eval_interval_mins: number;
   webdav_url: string | null;
   webdav_username: string | null;
   context_rules: {
@@ -279,4 +378,772 @@ export interface AppSettings {
       | { type: "disable_system_proxy" }
       | { type: "enable_system_proxy" };
   }[];
+}
+
+export interface IpGeoSummary {
+  ip: string;
+  country: string | null;
+  country_code: string | null;
+  region: string | null;
+  city: string | null;
+  asn: string | null;
+  org: string | null;
+  timezone: string | null;
+  is_hosting: boolean | null;
+  is_proxy: boolean | null;
+  source: string;
+}
+
+export interface SplitExitEntry {
+  id: string;
+  label: string;
+  category: string;
+  target: string;
+  path: "direct" | "proxy" | string;
+  exit_ip: string | null;
+  country: string | null;
+  country_code: string | null;
+  org: string | null;
+  colo: string | null;
+  latency_ms: number | null;
+  ok: boolean;
+  error: string | null;
+}
+
+export interface ExitSummaryReport {
+  proxy_running: boolean;
+  mixed_port: number | null;
+  direct_exit: IpGeoSummary | null;
+  proxy_exit: IpGeoSummary | null;
+  cloudflare_colo: string | null;
+  split_checks: SplitExitEntry[];
+  unique_exit_ips: string[];
+  generated_at: string;
+}
+
+export type LatencyTier = "excellent" | "good" | "slow" | "timeout";
+
+export interface SiteProbeResult {
+  id: string;
+  name: string;
+  group: string;
+  url: string;
+  reachable: boolean;
+  status_code: number | null;
+  latency_ms: number | null;
+  tier: LatencyTier;
+  error: string | null;
+}
+
+export interface ConnectivityGroupSummary {
+  group: string;
+  total: number;
+  reachable: number;
+  avg_latency_ms: number | null;
+  items: SiteProbeResult[];
+}
+
+export interface ConnectivityMatrixReport {
+  via_proxy: boolean;
+  groups: ConnectivityGroupSummary[];
+  total_reachable: number;
+  total_tested: number;
+  generated_at: string;
+}
+
+export interface CloudflareTierTrace {
+  label: string;
+  tier: string;
+  host: string;
+  ok: boolean;
+  ip: string | null;
+  loc: string | null;
+  colo: string | null;
+  colo_location: string | null;
+  http_version: string | null;
+  tls_version: string | null;
+  sni: string | null;
+  kex: string | null;
+  warp: string | null;
+  gateway: string | null;
+  latency_ms: number | null;
+  error: string | null;
+}
+
+export interface CloudflareDiagnosticsReport {
+  via_proxy: boolean;
+  primary_ip: string | null;
+  primary_colo: string | null;
+  primary_colo_location: string | null;
+  primary_loc: string | null;
+  protocol_summary: string | null;
+  warp_status: string | null;
+  routing_consistent: boolean;
+  consistency_note: string;
+  tiers: CloudflareTierTrace[];
+  generated_at: string;
+}
+
+export interface SpeedTestResult {
+  via_proxy: boolean;
+  download_mbps: number;
+  upload_mbps: number;
+  rtt_ms: number;
+  jitter_ms: number;
+  downloaded_bytes: number;
+  uploaded_bytes: number;
+  colo: string | null;
+  colo_location: string | null;
+  exit_ip: string | null;
+  generated_at: string;
+}
+
+export interface AiEndpointProbe {
+  name: string;
+  host: string;
+  reachable: boolean;
+  status_code: number | null;
+  latency_ms: number | null;
+  cf_mitigated: string | null;
+  geo_blocked: boolean;
+  error: string | null;
+}
+
+export type ScoringProfileMode = "balanced" | "ai_risk_first" | "low_latency_dev";
+
+export interface PolicyEndpointDef {
+  name: string;
+  url: string;
+  is_api_endpoint: boolean;
+}
+
+export interface ServicePolicyDef {
+  id: string;
+  name: string;
+  endpoints: PolicyEndpointDef[];
+}
+
+export interface ScoringPolicy {
+  version: string;
+  restricted_ai_countries: string[];
+  extra_hosting_keywords: string[];
+  services: ServicePolicyDef[];
+  latency_free_ms: number;
+  latency_max_ms: number;
+  network_latency_max_penalty: number;
+  service_latency_max_penalty: number;
+  jitter_free_ms: number;
+  jitter_max_ms: number;
+  jitter_max_penalty: number;
+  proxy_disabled_penalty: number;
+  cf_trace_failed_penalty: number;
+  cf_waf_challenge_penalty: number;
+  geo_blocked_penalty: number;
+  region_unsupported_penalty: number;
+  region_unknown_penalty: number;
+  claude_hosting_penalty: number;
+  default_hosting_penalty: number;
+  proxy_or_tor_penalty: number;
+  dnsbl_per_hit_penalty: number;
+  dnsbl_max_penalty: number;
+  proxycheck_network_max_penalty: number;
+  proxycheck_service_max_penalty: number;
+  unreachable_endpoint_penalty: number;
+  unreachable_max_penalty: number;
+  official_degraded_penalty: number;
+  timezone_mismatch_penalty: number;
+  same_ip_ema_alpha: number;
+}
+
+export interface ScoringPolicyDocument {
+  policy: ScoringPolicy;
+  source: string;
+  remote_url: string | null;
+  updated_at: string | null;
+}
+
+export interface AutoGuardConfig {
+  enabled: boolean;
+  auto_switch: boolean;
+  threshold: number;
+  consecutive_breaches: number;
+}
+
+export interface AutoGuardEvent {
+  id: string;
+  kind: "alert" | "auto_switched" | string;
+  group_name: string | null;
+  from_node: string | null;
+  to_node: string | null;
+  worst_service: string;
+  worst_score: number;
+  threshold: number;
+  message: string;
+  timestamp: string;
+}
+
+export interface EvalHistoryPoint {
+  timestamp: string;
+  exit_ip: string | null;
+  country_code: string | null;
+  active_ai_node: string | null;
+  network_score: number;
+  claude_score: number;
+  gpt_score: number;
+  gemini_score: number;
+  antigravity_score: number;
+  avg_latency_ms: number | null;
+  cf_challenged: boolean;
+  scoring_mode?: ScoringProfileMode;
+}
+
+export interface NodeEvalStats {
+  node_name: string;
+  exit_ip: string | null;
+  sample_count: number;
+  avg_ai_score: number;
+  avg_network_score: number;
+  waf_trigger_rate: number;
+  last_ai_score: number;
+  last_seen: string;
+}
+
+export interface EvalHistorySnapshot {
+  points: EvalHistoryPoint[];
+  node_stats: NodeEvalStats[];
+  guard_events: AutoGuardEvent[];
+}
+
+export interface ScoreBreakdown {
+  ip_purity_score: number;
+  gate_waf_score: number;
+  link_quality_score: number;
+  deductions: string[];
+}
+
+export interface EvalStateSnapshot {
+  running: boolean;
+  interval_mins: number;
+  engine_version: string;
+  profile_mode?: ScoringProfileMode;
+  policy_source?: string;
+  guard?: AutoGuardConfig;
+  consecutive_breaches?: number;
+  last_guard_event?: AutoGuardEvent | null;
+  report: AiReadinessReport | null;
+  last_error: string | null;
+}
+
+export interface AiServiceReadiness {
+  id: string;
+  name: string;
+  score: number;
+  score_label: string;
+  breakdown?: ScoreBreakdown | null;
+  exit_ip: string | null;
+  exit_country_code: string | null;
+  exit_colo: string | null;
+  ip_type: string;
+  risk_source_score: number | null;
+  subnet_devices: number | null;
+  cf_challenged: boolean;
+  dnsbl_hits: number;
+  dnsbl_total: number;
+  tor_exit: boolean;
+  ptr_hostname: string | null;
+  score_reasons: string[];
+  evidence_items: EvidenceItem[];
+  region_supported: boolean | null;
+  region_note: string;
+  status: "ok" | "warning" | "error";
+  official_status: string | null;
+  official_indicator: string | null;
+  endpoints: AiEndpointProbe[];
+}
+
+export interface EnvConsistencyCheck {
+  local_timezone: string | null;
+  exit_timezone: string | null;
+  timezone_match: boolean | null;
+  local_locale: string | null;
+  exit_country_code: string | null;
+  notes: string[];
+}
+
+export interface AiReadinessReport {
+  scoring_version?: string;
+  scoring_mode?: ScoringProfileMode;
+  via_proxy: boolean;
+  exit_geo: IpGeoSummary | null;
+  direct_exit: IpGeoSummary | null;
+  cloudflare_colo: string | null;
+  avg_latency_ms: number | null;
+  jitter_ms: number | null;
+  dnsbl_hits: number;
+  dnsbl_total: number;
+  tor_exit: boolean;
+  proxycheck_risk: number | null;
+  proxycheck_type: string | null;
+  subnet_devices: number | null;
+  ptr_hostname: string | null;
+  ipapi_abuser: boolean | null;
+  abuseipdb_confidence: number | null;
+  network_score: number;
+  network_label: string;
+  network_breakdown?: ScoreBreakdown | null;
+  network_reasons: string[];
+  claude_score: number;
+  gpt_score: number;
+  gemini_score: number;
+  antigravity_score: number;
+  risk_score: number;
+  risk_label: string;
+  risk_reasons: string[];
+  evidence_items: EvidenceItem[];
+  action_hints: string[];
+  services: AiServiceReadiness[];
+  env_consistency: EnvConsistencyCheck;
+  generated_at: string;
+}
+
+export interface ServiceIncidentItem {
+  name: string;
+  status: string;
+  impact: string;
+  updated_at: string;
+}
+
+export interface ExternalServiceStatus {
+  id: string;
+  name: string;
+  category: string;
+  indicator: string;
+  description: string;
+  status_url: string;
+  latency_ms: number | null;
+  active_incidents: ServiceIncidentItem[];
+}
+
+export interface ServiceStatusBoardReport {
+  via_proxy: boolean;
+  services: ExternalServiceStatus[];
+  degraded_count: number;
+  generated_at: string;
+}
+
+export interface DnsResolverObservation {
+  resolver_ip: string;
+  geo: string | null;
+  path: string;
+  matches_exit: boolean | null;
+}
+
+export interface StunObservation {
+  path: string;
+  server: string;
+  mapped_ip: string | null;
+  mapped_port: number | null;
+  latency_ms: number | null;
+  ok: boolean;
+  error: string | null;
+}
+
+export interface LeakDiagnosticsReport {
+  proxy_running: boolean;
+  proxy_exit_ip: string | null;
+  proxy_exit_country: string | null;
+  direct_exit_ip: string | null;
+  system_dns_servers: string[];
+  dns_observations: DnsResolverObservation[];
+  dns_verdict: "ok" | "warning" | "error";
+  dns_summary: string;
+  stun_observations: StunObservation[];
+  udp_verdict: "ok" | "warning" | "error";
+  udp_summary: string;
+  generated_at: string;
+}
+
+export interface DnsblEntry {
+  name: string;
+  zone: string;
+  category: string;
+  listed: boolean;
+  return_code: string | null;
+  latency_ms: number;
+  error: string | null;
+}
+
+export interface IpIntelReport {
+  query: string;
+  resolved_ip: string;
+  geo: IpGeoSummary | null;
+  ptr: string | null;
+  is_bogon: boolean;
+  trust_score: number;
+  trust_label: string;
+  dnsbl_listed_count: number;
+  dnsbl_total_count: number;
+  dnsbl: DnsblEntry[];
+  rdap_handle: string | null;
+  rdap_cidr: string | null;
+  rdap_rir: string | null;
+  rdap_abuse_email: string | null;
+  generated_at: string;
+}
+
+export interface RdapLookupReport {
+  query: string;
+  kind: "domain" | "ip" | "asn" | string;
+  handle: string | null;
+  name: string | null;
+  registrar_or_rir: string | null;
+  country: string | null;
+  cidr: string | null;
+  statuses: string[];
+  nameservers: string[];
+  created_at: string | null;
+  updated_at: string | null;
+  expires_at: string | null;
+  abuse_email: string | null;
+  raw_json: string;
+  generated_at: string;
+}
+
+export interface RuleLabLiveProbe {
+  target: string;
+  port: number;
+  direct_reachable: boolean;
+  direct_status_code: number | null;
+  direct_latency_ms: number | null;
+  direct_error: string | null;
+  proxy_running: boolean;
+  proxy_reachable: boolean | null;
+  proxy_status_code: number | null;
+  proxy_latency_ms: number | null;
+  proxy_error: string | null;
+  proxy_exit_ip: string | null;
+  proxy_exit_country: string | null;
+  generated_at: string;
+}
+
+export interface BgpUpstreamPeer {
+  asn: number;
+  name: string;
+  power: number;
+  share_pct: number;
+  is_tier1: boolean;
+}
+
+export interface BgpTopologyReport {
+  source_asn: number;
+  source_name: string;
+  prefix: string | null;
+  rpki_status: string;
+  observed_paths: number;
+  upstreams: BgpUpstreamPeer[];
+  peers_count: number;
+  queried_at: string;
+}
+
+export interface GeoSourcePoint {
+  source: string;
+  country_code: string | null;
+  country: string | null;
+  region: string | null;
+  city: string | null;
+  note: string | null;
+}
+
+export interface AiServiceDetailReport {
+  service_id: string;
+  exit_ip: string | null;
+  is_bogon: boolean;
+  ip_native: boolean | null;
+  rdap_country: string | null;
+  rdap_handle: string | null;
+  rdap_name: string | null;
+  rdap_cidr: string | null;
+  rdap_rir: string | null;
+  rdap_created_at: string | null;
+  rdap_abuse_email: string | null;
+  ptr: string | null;
+  rpki_status: string | null;
+  bgp_topology: BgpTopologyReport | null;
+  geo_sources: GeoSourcePoint[];
+  dnsbl: DnsblEntry[];
+  dnsbl_listed_count: number;
+  dnsbl_total_count: number;
+  leaks: LeakDiagnosticsReport | null;
+  generated_at: string;
+}
+
+// ─── Local Network, Tailscale, Stealth Audit & Recon Toolbox ───
+
+export interface NetworkInterfaceInfo {
+  name: string;
+  display_name: string | null;
+  kind: string;
+  status: string;
+  is_primary: boolean;
+  mac_address: string | null;
+  ipv4: string[];
+  ipv6: string[];
+  mtu: number | null;
+}
+
+export interface WifiInfo {
+  interface: string;
+  ssid: string | null;
+  bssid: string | null;
+  channel: string | null;
+  rssi: number | null;
+  noise: number | null;
+  tx_rate_mbps: number | null;
+  security: string | null;
+}
+
+export interface GatewayInfo {
+  ip: string;
+  interface: string;
+  mac_address: string | null;
+  vendor: string | null;
+}
+
+export interface RouteEntry {
+  destination: string;
+  gateway: string;
+  flags: string;
+  interface: string;
+}
+
+export interface MitmCheckResult {
+  status: "ok" | "warning" | "error";
+  gateway_ip: string | null;
+  current_mac: string | null;
+  baseline_mac: string | null;
+  duplicate_mac_ips: string[];
+  summary: string;
+}
+
+export interface LocalNetworkSnapshot {
+  hostname: string;
+  primary_interface: string | null;
+  wifi: WifiInfo | null;
+  gateway: GatewayInfo | null;
+  dns_servers: string[];
+  interfaces: NetworkInterfaceInfo[];
+  routes: RouteEntry[];
+  mitm_check: MitmCheckResult;
+  generated_at: string;
+}
+
+export interface SocketEntry {
+  pid: number;
+  process_name: string;
+  user: string;
+  protocol: string;
+  local_addr: string;
+  local_port: number;
+  remote_addr: string | null;
+  remote_port: number | null;
+  state: string;
+  exposed_lan: boolean;
+  risk_note: string | null;
+}
+
+export interface ProcessNetSummary {
+  pid: number;
+  process_name: string;
+  user: string;
+  listen_count: number;
+  outbound_count: number;
+  exposed_lan_ports: number[];
+  remote_hosts: string[];
+}
+
+export interface SocketsSnapshot {
+  listening: SocketEntry[];
+  outbound: SocketEntry[];
+  processes: ProcessNetSummary[];
+  exposed_lan_count: number;
+  generated_at: string;
+}
+
+export interface BonjourService {
+  name: string;
+  service_type: string;
+  domain: string;
+}
+
+export interface LanDevice {
+  ip: string;
+  mac: string;
+  interface: string;
+  vendor: string | null;
+  hostname: string | null;
+  is_self: boolean;
+  is_gateway: boolean;
+  is_new: boolean;
+  open_hint_ports: number[];
+}
+
+export interface LanRadarReport {
+  subnet_cidr: string | null;
+  interface: string | null;
+  gateway_ip: string | null;
+  devices: LanDevice[];
+  bonjour_services: BonjourService[];
+  new_device_count: number;
+  generated_at: string;
+}
+
+export interface FirewallStatus {
+  global_enabled: boolean | null;
+  stealth_mode: boolean | null;
+  block_all_incoming: boolean | null;
+  raw_summary: string;
+}
+
+export interface SecurityCheckItem {
+  id: string;
+  category: string;
+  title: string;
+  status: "ok" | "warning" | "error";
+  detail: string;
+  action_hint: string | null;
+}
+
+export interface StealthAuditReport {
+  score: number;
+  grade: string;
+  firewall: FirewallStatus;
+  exposed_lan_ports: number;
+  checks: SecurityCheckItem[];
+  generated_at: string;
+}
+
+export interface TailscalePeer {
+  id: string;
+  hostname: string;
+  dns_name: string;
+  os: string | null;
+  tailscale_ips: string[];
+  online: boolean;
+  active: boolean;
+  direct_addr: string | null;
+  relay: string | null;
+  rx_bytes: number;
+  tx_bytes: number;
+  exit_node_option: boolean;
+  is_exit_node: boolean;
+  tags: string[];
+}
+
+export interface TailscaleStatusReport {
+  installed: boolean;
+  cli_path: string | null;
+  version: string | null;
+  backend_state: string;
+  running: boolean;
+  tailnet_name: string | null;
+  magic_dns_suffix: string | null;
+  self_hostname: string | null;
+  self_dns_name: string | null;
+  self_ips: string[];
+  active_exit_node_id: string | null;
+  active_exit_node_name: string | null;
+  peers: TailscalePeer[];
+  online_peer_count: number;
+  exit_node_candidates: string[];
+  coexistence_ready: boolean;
+  conflict_warnings: string[];
+  error: string | null;
+  generated_at: string;
+}
+
+export interface TailscalePingResult {
+  target: string;
+  reachable: boolean;
+  via: string;
+  latency_ms: number | null;
+  raw_output: string;
+}
+
+export interface TracerouteHop {
+  hop: number;
+  ip: string | null;
+  rtt_ms: number[];
+  timed_out: boolean;
+}
+
+export interface TracerouteReport {
+  target: string;
+  hops: TracerouteHop[];
+  completed: boolean;
+  raw_error: string | null;
+  generated_at: string;
+}
+
+export interface TlsInspectReport {
+  host: string;
+  port: number;
+  ok: boolean;
+  tls_version: string | null;
+  cipher: string | null;
+  subject: string | null;
+  issuer: string | null;
+  not_before: string | null;
+  not_after: string | null;
+  san_domains: string[];
+  verify_ok: boolean;
+  verify_message: string;
+  latency_ms: number;
+  error: string | null;
+  generated_at: string;
+}
+
+export interface DnsCompareEntry {
+  resolver_name: string;
+  resolver_endpoint: string;
+  ips: string[];
+  latency_ms: number;
+  ok: boolean;
+  error: string | null;
+}
+
+export interface DnsCompareReport {
+  domain: string;
+  entries: DnsCompareEntry[];
+  consistent: boolean;
+  verdict: string;
+  generated_at: string;
+}
+
+export type NetworkInitPreset = "ai_dev" | "fast_dev" | "public_wifi";
+
+export interface NetworkToolItem {
+  name: string;
+  category: "builtin" | "extension" | string;
+  role: string;
+  available: boolean;
+  path: string | null;
+  install_hint: string | null;
+}
+
+export interface NetworkToolchainReport {
+  platform: string;
+  builtin_ready: number;
+  builtin_total: number;
+  extension_ready: number;
+  extension_total: number;
+  tools: NetworkToolItem[];
+  generated_at: string;
+}
+
+export interface NetworkCommandResult {
+  command: string;
+  ok: boolean;
+  summary: string;
+  detail: string | null;
+  generated_at: string;
 }

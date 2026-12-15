@@ -19,6 +19,8 @@ pub struct VaultPaths {
     pub kernels_index: PathBuf,
     pub settings_file: PathBuf,
     pub recovery_ledger: PathBuf,
+    pub scoring_policy_file: PathBuf,
+    pub eval_history_file: PathBuf,
     pub cache_db: PathBuf,
 }
 
@@ -57,7 +59,9 @@ impl VaultPaths {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700));
+            for dir in [&root, &profiles_dir, &run_dir, &cores_dir] {
+                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+            }
         }
 
         Ok(Self {
@@ -66,6 +70,8 @@ impl VaultPaths {
             kernels_index: root.join("kernels.json"),
             settings_file: root.join("settings.json"),
             recovery_ledger: root.join("recovery_ledger.json"),
+            scoring_policy_file: root.join("scoring-policy.json"),
+            eval_history_file: root.join("eval-history.json"),
             cache_db: run_dir.join("cache.db"),
             root,
             profiles_dir,
@@ -97,6 +103,68 @@ impl VaultPaths {
     pub fn profile_runtime_path(&self, id: &str) -> PathBuf {
         self.run_dir.join(format!("{id}.runtime.json"))
     }
+
+    pub fn tun_cache_db(&self) -> PathBuf {
+        self.run_dir.join("tun-cache.db")
+    }
+
+    /// Securely removes temporary runtime configs (`*.runtime.json` / `*.tun.json`) that
+    /// carried per-session Clash API secrets so credentials do not linger on disk when idle.
+    pub fn purge_runtime_configs(&self) {
+        if let Ok(entries) = fs::read_dir(&self.run_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if let Some(name) = p.file_name().and_then(|n| n.to_str())
+                    && (name.ends_with(".runtime.json") || name.ends_with(".tun.json"))
+                {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+    }
+}
+
+pub fn write_bytes_atomic(path: &Path, data: &[u8]) -> RouteResult<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            RouteError::new(FailureStage::StorageIo, "Failed creating parent dir")
+                .with_detail(e.to_string())
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("vault");
+    let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = fs::File::create(&tmp).map_err(|e| {
+        RouteError::new(FailureStage::StorageIo, "Failed creating temp file")
+            .with_detail(e.to_string())
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    file.write_all(data).map_err(|e| {
+        RouteError::new(FailureStage::StorageIo, "Failed writing temp file")
+            .with_detail(e.to_string())
+    })?;
+    file.sync_all().map_err(|e| {
+        RouteError::new(FailureStage::StorageIo, "Failed fsyncing temp file")
+            .with_detail(e.to_string())
+    })?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        RouteError::new(FailureStage::StorageIo, "Failed committing atomic file")
+            .with_detail(e.to_string())
+    })?;
+    Ok(())
 }
 
 pub fn load_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> RouteResult<T> {
@@ -120,26 +188,11 @@ pub fn load_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> Route
 }
 
 pub fn save_json_atomic<T: Serialize>(path: &Path, val: &T) -> RouteResult<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| {
-            RouteError::new(FailureStage::StorageIo, "Failed creating parent dir")
-                .with_detail(e.to_string())
-        })?;
-    }
-    let tmp = path.with_extension("tmp");
     let data = serde_json::to_vec_pretty(val).map_err(|e| {
         RouteError::new(FailureStage::StorageIo, "Failed serializing vault JSON")
             .with_detail(e.to_string())
     })?;
-    fs::write(&tmp, data).map_err(|e| {
-        RouteError::new(FailureStage::StorageIo, "Failed writing temp vault JSON")
-            .with_detail(e.to_string())
-    })?;
-    fs::rename(&tmp, path).map_err(|e| {
-        RouteError::new(FailureStage::StorageIo, "Failed committing vault JSON")
-            .with_detail(e.to_string())
-    })?;
-    Ok(())
+    write_bytes_atomic(path, &data)
 }
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -178,15 +231,15 @@ pub fn scan_clash_party_directory(dir: &Path) -> RouteResult<ClashPartyImport> {
     let mut overrides = Vec::new();
 
     let profiles_sub = dir.join("profiles");
-    if profiles_sub.is_dir() {
-        if let Ok(entries) = fs::read_dir(&profiles_sub) {
+    if profiles_sub.is_dir()
+        && let Ok(entries) = fs::read_dir(&profiles_sub) {
             for entry in entries.flatten() {
                 let p = entry.path();
                 if matches!(
                     p.extension().and_then(|e| e.to_str()),
                     Some("yaml" | "yml" | "json")
-                ) {
-                    if let Ok(content) = fs::read_to_string(&p) {
+                )
+                    && let Ok(content) = fs::read_to_string(&p) {
                         let name = p
                             .file_stem()
                             .and_then(|s| s.to_str())
@@ -195,14 +248,12 @@ pub fn scan_clash_party_directory(dir: &Path) -> RouteResult<ClashPartyImport> {
                         let kind = singbox_compiler::detect_source_kind(&content);
                         profiles.push(ImportedProfileEntry { name, content, kind });
                     }
-                }
             }
         }
-    }
 
     let override_sub = dir.join("override");
-    if override_sub.is_dir() {
-        if let Ok(entries) = fs::read_dir(&override_sub) {
+    if override_sub.is_dir()
+        && let Ok(entries) = fs::read_dir(&override_sub) {
             for (idx, entry) in entries.flatten().enumerate() {
                 let p = entry.path();
                 let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -212,8 +263,8 @@ pub fn scan_clash_party_directory(dir: &Path) -> RouteResult<ClashPartyImport> {
                     "js" => Some(OverrideKind::JsScript),
                     _ => None,
                 };
-                if let Some(ov_kind) = kind {
-                    if let Ok(content) = fs::read_to_string(&p) {
+                if let Some(ov_kind) = kind
+                    && let Ok(content) = fs::read_to_string(&p) {
                         let name = p
                             .file_stem()
                             .and_then(|s| s.to_str())
@@ -228,13 +279,12 @@ pub fn scan_clash_party_directory(dir: &Path) -> RouteResult<ClashPartyImport> {
                             enabled: false,
                             order: idx as i32,
                             content,
+                            remote_url: None,
                             updated_at: Utc::now(),
                         });
                     }
-                }
             }
         }
-    }
 
     Ok(ClashPartyImport {
         profiles,

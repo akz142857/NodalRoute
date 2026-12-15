@@ -25,6 +25,7 @@ pub enum FailureStage {
     StorageIo,
     KeychainIo,
     BackupSync,
+    NetProbe,
 }
 
 #[derive(Debug, Error, Clone, Serialize, Deserialize)]

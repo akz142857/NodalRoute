@@ -5,3 +5,4 @@ apps/desktop/src-tauri/gen/
 .DS_Store
 *.log
 .pnpm-store/
+apps/desktop/src-tauri/resources/cores/sing-box*

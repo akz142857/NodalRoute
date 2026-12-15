@@ -1,0 +1,26 @@
+{
+  "fill-specializations": [
+    { "value": { "automatic-gradient": "srgb:0.96,0.97,1.0,1.0" } },
+    { "appearance": "dark", "value": { "automatic-gradient": "srgb:0.1059,0.1294,0.1882,1.0" } }
+  ],
+  "groups": [
+    {
+      "name": "NodalRoute",
+      "layers": [
+        {
+          "name": "Route",
+          "image-name-specializations": [
+            { "value": "Route.svg" },
+            { "appearance": "dark", "value": "RouteDark.svg" }
+          ],
+          "glass": false
+        }
+      ],
+      "shadow": { "kind": "neutral", "opacity": 0.35 },
+      "lighting": "individual",
+      "specular": true,
+      "translucency": { "enabled": false, "value": 0.5 }
+    }
+  ],
+  "supported-platforms": { "squares": ["macOS"] }
+}

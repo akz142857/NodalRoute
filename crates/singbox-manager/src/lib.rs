@@ -4,7 +4,9 @@ pub mod process_guard;
 pub mod telemetry;
 
 pub use clash_api::ClashApiClient;
-pub use kernel_registry::inspect_kernel_binary;
+pub use kernel_registry::{
+    check_latest_singbox_release, download_and_install_singbox, inspect_kernel_binary,
+};
 pub use process_guard::{
     ManagedKernelProcess, allocate_loopback_port, generate_session_secret, preflight_check_config,
     resolve_adaptive_mixed_port,

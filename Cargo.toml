@@ -5,6 +5,8 @@ members = [
     "crates/singbox-compiler",
     "crates/singbox-manager",
     "crates/macos-net",
+    "crates/local-net",
+    "crates/net-probe",
     "crates/tun-provider",
     "crates/sync-backup",
     "crates/orchestrator",
@@ -21,6 +23,12 @@ authors = ["NodalRoute Contributors"]
 [profile.dev.package."*"]
 opt-level = 2
 
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
 [workspace.dependencies]
 anyhow = "1.0"
 axum = "0.8"
@@ -35,6 +43,7 @@ nix = { version = "0.31", features = ["signal", "process", "user"] }
 rand = "0.9"
 regex = "1.13"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+ring = "0.17"
 security-framework = "3.7"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

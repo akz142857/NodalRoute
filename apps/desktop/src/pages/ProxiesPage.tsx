@@ -1,24 +1,323 @@
-import React, { useEffect, useState } from "react";
-import { ChevronDown, ChevronRight, Crosshair, Gauge, Info, Search } from "lucide-react";
-import type { ProxiesSnapshot, RoutingMode } from "../types";
+import React, { useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  AlignJustify,
+  AlignLeft,
+  ArrowUpDown,
+  CaseSensitive,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Cpu,
+  Crosshair,
+  Download,
+  EyeOff,
+  Filter,
+  Gauge,
+  Globe,
+  Info,
+  Play,
+  RefreshCw,
+  Search,
+  SlidersHorizontal,
+  Sparkles,
+  X,
+} from "lucide-react";
+import type { ProxiesSnapshot, ProxyGroupInfo, ProxyNodeInfo, RoutingMode } from "../types";
 import { api, formatError } from "../api";
 import { ContextMenu, type ContextMenuItem } from "../components/ContextMenu";
+
+type ProxySortMode = "default" | "delay" | "name";
+type ProxyInfoMode = "compact" | "detailed";
+
+interface ProxyViewPrefs {
+  showHiddenGroups: boolean;
+  hideUnavailableNodes: boolean;
+  sortMode: ProxySortMode;
+  infoMode: ProxyInfoMode;
+}
+
+const PREFS_STORAGE_KEY = "nodalroute_proxies_view_prefs_v1";
+
+const DEFAULT_VIEW_PREFS: ProxyViewPrefs = {
+  showHiddenGroups: false,
+  hideUnavailableNodes: false,
+  sortMode: "default",
+  infoMode: "detailed",
+};
+
+function loadViewPrefs(): ProxyViewPrefs {
+  try {
+    const raw = localStorage.getItem(PREFS_STORAGE_KEY);
+    if (!raw) return DEFAULT_VIEW_PREFS;
+    const parsed = JSON.parse(raw) as Partial<ProxyViewPrefs>;
+    return {
+      showHiddenGroups: Boolean(parsed.showHiddenGroups),
+      hideUnavailableNodes: Boolean(parsed.hideUnavailableNodes),
+      sortMode:
+        parsed.sortMode === "delay" || parsed.sortMode === "name" ? parsed.sortMode : "default",
+      infoMode: parsed.infoMode === "compact" ? "compact" : "detailed",
+    };
+  } catch {
+    return DEFAULT_VIEW_PREFS;
+  }
+}
+
+function isHiddenSystemGroup(group: ProxyGroupInfo, routingMode: RoutingMode): boolean {
+  const upper = group.name.toUpperCase();
+  if (upper === "GLOBAL") {
+    return routingMode !== "global";
+  }
+  if (upper === "DIRECT" || upper === "REJECT" || upper === "COMPATIBLE" || upper === "PASS") {
+    return true;
+  }
+  return group.name.startsWith(".") || group.name.startsWith("_");
+}
+
+function formatProtocolLabel(raw?: string | null): string {
+  if (!raw) return "Selector";
+  const low = raw.toLowerCase();
+  if (low === "hysteria2") return "Hysteria2";
+  if (low === "hysteria") return "Hysteria";
+  if (low === "vless") return "VLESS";
+  if (low === "vmess") return "VMess";
+  if (low === "shadowsocks" || low === "ss") return "Shadowsocks";
+  if (low === "trojan") return "Trojan";
+  if (low === "tuic") return "TUIC";
+  if (low === "wireguard") return "WireGuard";
+  if (low === "selector") return "Selector";
+  if (low === "urltest") return "URLTest";
+  if (low === "direct") return "Direct";
+  if (low === "block" || low === "reject") return "Reject";
+  return raw.charAt(0).toUpperCase() + raw.slice(1);
+}
 
 interface Props {
   kernelReady: boolean;
   routingMode: RoutingMode;
+  activeProfileId: string | null;
+  hasKernel: boolean;
+  busy: boolean;
+  downloadingKernel: boolean;
+  onStartProfile: (id: string) => void;
+  onDownloadKernel: () => void;
+  onOpenSettings: () => void;
+  onGoSubscriptions: () => void;
   onNotify: (msg: string) => void;
 }
 
-export const ProxiesPage: React.FC<Props> = ({ kernelReady, routingMode, onNotify }) => {
+interface CompiledOutbound {
+  tag?: string;
+  type?: string;
+  outbounds?: string[];
+  default?: string;
+}
+
+function extractStaticProxiesSnapshot(compiledJson: unknown): ProxiesSnapshot {
+  const groups: ProxyGroupInfo[] = [];
+  const nodes: Record<string, ProxyNodeInfo> = {};
+  if (!compiledJson || typeof compiledJson !== "object") {
+    return { groups, nodes };
+  }
+  const rawOutbounds = (compiledJson as { outbounds?: unknown }).outbounds;
+  if (!Array.isArray(rawOutbounds)) {
+    return { groups, nodes };
+  }
+
+  const standaloneTags: string[] = [];
+  for (const item of rawOutbounds as CompiledOutbound[]) {
+    if (!item || typeof item.tag !== "string" || typeof item.type !== "string") continue;
+    if (Array.isArray(item.outbounds) && item.outbounds.length > 0) {
+      groups.push({
+        name: item.tag,
+        type: item.type,
+        now: item.default ?? item.outbounds[0] ?? null,
+        all: item.outbounds.filter((m): m is string => typeof m === "string"),
+      });
+    } else {
+      nodes[item.tag] = {
+        name: item.tag,
+        type: item.type,
+        udp: null,
+        delay_ms: null,
+        alive: null,
+      };
+      if (item.type !== "direct" && item.type !== "block" && item.type !== "dns") {
+        standaloneTags.push(item.tag);
+      }
+    }
+  }
+
+  if (groups.length === 0 && standaloneTags.length > 0) {
+    groups.push({
+      name: "全部节点",
+      type: "preview",
+      now: standaloneTags[0] ?? null,
+      all: standaloneTags,
+    });
+  }
+
+  return { groups, nodes };
+}
+
+function modeLabel(mode: RoutingMode): string {
+  if (mode === "global") return "全局代理";
+  if (mode === "direct") return "全局直连";
+  return "规则分流";
+}
+
+export const ProxiesPage: React.FC<Props> = React.memo(({
+  kernelReady,
+  routingMode,
+  activeProfileId,
+  hasKernel,
+  busy,
+  downloadingKernel,
+  onStartProfile,
+  onDownloadKernel,
+  onOpenSettings,
+  onGoSubscriptions,
+  onNotify,
+}) => {
   const [data, setData] = useState<ProxiesSnapshot | null>(null);
+  const [previewData, setPreviewData] = useState<ProxiesSnapshot | null>(null);
   const [groupFilters, setGroupFilters] = useState<Record<string, string>>({});
   const [searchOpen, setSearchOpen] = useState<Record<string, boolean>>({});
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const [sortByDelayOverride, setSortByDelayOverride] = useState<Record<string, boolean>>({});
+  const [timedOutNodes, setTimedOutNodes] = useState<Record<string, boolean>>({});
   const [testingGroup, setTestingGroup] = useState<string | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; items: ContextMenuItem[] } | null>(null);
+  const [viewPrefs, setViewPrefs] = useState<ProxyViewPrefs>(loadViewPrefs);
+  const [viewMenuOpen, setViewMenuOpen] = useState(false);
 
-  const load = async () => {
+  const viewMenuTriggerId = useId();
+  const viewMenuPopoverId = useId();
+  const viewAnchorName = useMemo(
+    () => `--proxy-view-${viewMenuTriggerId.replace(/[^a-zA-Z0-9_-]/g, "")}`,
+    [viewMenuTriggerId],
+  );
+  const supportsFocusGroup =
+    typeof HTMLElement !== "undefined" && "focusGroup" in HTMLElement.prototype;
+  const viewTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const viewPopoverRef = useRef<HTMLDivElement | null>(null);
+  const viewMenuGroupRef = useRef<HTMLDivElement | null>(null);
+  const openViaKeyboardRef = useRef(false);
+
+  const updateViewPrefs = (patch: Partial<ProxyViewPrefs>) => {
+    setViewPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      try {
+        localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // ignore storage failures
+      }
+      return next;
+    });
+    if (patch.sortMode !== undefined) {
+      // Clear per-group sort overrides so the global sort choice applies immediately everywhere
+      setSortByDelayOverride({});
+    }
+  };
+
+  useEffect(() => {
+    const pop = viewPopoverRef.current;
+    if (!pop) return;
+
+    const positionFallback = () => {
+      if (CSS.supports("position-area: block-end")) return;
+      const trigger = viewTriggerRef.current;
+      if (!trigger) return;
+      const tr = trigger.getBoundingClientRect();
+      const pr = pop.getBoundingClientRect();
+      const width = pr.width || 228;
+      const height = pr.height || 310;
+      const margin = 10;
+      let left = tr.right - width;
+      if (left < margin) left = margin;
+      if (left + width > window.innerWidth - margin) {
+        left = Math.max(margin, window.innerWidth - width - margin);
+      }
+      let top = tr.bottom + 6;
+      if (top + height > window.innerHeight - margin && tr.top - height - 6 >= margin) {
+        top = tr.top - height - 6;
+      }
+      pop.style.left = `${Math.round(left)}px`;
+      pop.style.top = `${Math.round(top)}px`;
+    };
+
+    const onToggle = (ev: Event) => {
+      const toggleEvt = ev as ToggleEvent;
+      const isOpen = toggleEvt.newState === "open";
+      setViewMenuOpen(isOpen);
+      if (isOpen) {
+        positionFallback();
+        if (openViaKeyboardRef.current) {
+          openViaKeyboardRef.current = false;
+          const firstItem = viewMenuGroupRef.current?.querySelector<HTMLButtonElement>(
+            "button:not(:disabled)",
+          );
+          firstItem?.focus({ preventScroll: true });
+        }
+      }
+    };
+
+    const onResize = () => {
+      if (pop.matches(":popover-open")) {
+        positionFallback();
+      }
+    };
+
+    pop.addEventListener("toggle", onToggle);
+    window.addEventListener("resize", onResize);
+    return () => {
+      pop.removeEventListener("toggle", onToggle);
+      window.removeEventListener("resize", onResize);
+    };
+  }, []);
+
+  const handleViewMenuKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const group = viewMenuGroupRef.current;
+    if (!group) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      viewPopoverRef.current?.hidePopover();
+      viewTriggerRef.current?.focus();
+      return;
+    }
+    if (e.key === "Tab") {
+      viewPopoverRef.current?.hidePopover();
+      return;
+    }
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
+    if ("focusGroup" in HTMLElement.prototype) return;
+    const items = Array.from(group.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"));
+    if (items.length === 0) return;
+    const current = items.indexOf(document.activeElement as HTMLButtonElement);
+    const nextIdx =
+      e.key === "Home"
+        ? 0
+        : e.key === "End"
+          ? items.length - 1
+          : current < 0
+            ? 0
+            : (current + (e.key === "ArrowUp" ? -1 : 1) + items.length) % items.length;
+    e.preventDefault();
+    items[nextIdx].focus({ preventScroll: true });
+  };
+
+  const toggleViewMenu = () => {
+    const pop = viewPopoverRef.current as
+      | (HTMLDivElement & { showPopover: (opts?: { source?: HTMLElement }) => void; hidePopover: () => void })
+      | null;
+    if (!pop) return;
+    if (pop.matches(":popover-open")) {
+      pop.hidePopover();
+    } else {
+      pop.showPopover(viewTriggerRef.current ? { source: viewTriggerRef.current } : undefined);
+    }
+  };
+
+  const loadLive = async () => {
     if (!kernelReady) return;
     try {
       setData(await api.getProxies());
@@ -27,35 +326,122 @@ export const ProxiesPage: React.FC<Props> = ({ kernelReady, routingMode, onNotif
     }
   };
 
+  const loadPreview = async () => {
+    if (!activeProfileId) {
+      setPreviewData(null);
+      return;
+    }
+    try {
+      const out = await api.previewCompile(activeProfileId);
+      setPreviewData(extractStaticProxiesSnapshot(out.compiled_json));
+    } catch {
+      setPreviewData(null);
+    }
+  };
+
   useEffect(() => {
-    load();
-  }, [kernelReady]);
+    if (kernelReady) {
+      loadLive();
+    } else {
+      setData(null);
+      loadPreview();
+    }
+  }, [kernelReady, activeProfileId]);
+
+  const effectiveData = kernelReady ? data : previewData;
+
+  const { visibleGroups, hiddenGroupCount } = useMemo(() => {
+    const allGroups = effectiveData?.groups ?? [];
+    if (viewPrefs.showHiddenGroups) {
+      return { visibleGroups: allGroups, hiddenGroupCount: 0 };
+    }
+    const nonHidden = allGroups.filter((g) => !isHiddenSystemGroup(g, routingMode));
+    if (nonHidden.length === 0 && allGroups.length > 0) {
+      // Never leave the user with an empty screen if all groups are system groups
+      return { visibleGroups: allGroups, hiddenGroupCount: 0 };
+    }
+    return {
+      visibleGroups: nonHidden,
+      hiddenGroupCount: allGroups.length - nonHidden.length,
+    };
+  }, [effectiveData, viewPrefs.showHiddenGroups, routingMode]);
+
+  const hasCustomViewPrefs =
+    viewPrefs.showHiddenGroups ||
+    viewPrefs.hideUnavailableNodes ||
+    viewPrefs.sortMode !== "default" ||
+    viewPrefs.infoMode !== "detailed";
+
+  const totalUniqueNodes = useMemo(() => {
+    if (!effectiveData) return 0;
+    return Object.values(effectiveData.nodes).filter(
+      (n) => n.type !== "direct" && n.type !== "block" && n.type !== "dns",
+    ).length;
+  }, [effectiveData]);
+
+  const allCollapsed = useMemo(() => {
+    return visibleGroups.length > 0 && visibleGroups.every((g) => !!collapsed[g.name]);
+  }, [visibleGroups, collapsed]);
+
+  const toggleAllCollapsed = () => {
+    const nextState: Record<string, boolean> = {};
+    for (const g of visibleGroups) {
+      nextState[g.name] = !allCollapsed;
+    }
+    setCollapsed(nextState);
+  };
+
+  const ensureKernelForAction = (): boolean => {
+    if (kernelReady) return true;
+    if (!hasKernel) {
+      onNotify("尚未注册 sing-box 内核：请先在「偏好设置 (⌘,)」注册 sing-box 路径，再启动代理");
+    } else {
+      onNotify("sing-box 内核未启动：请先点击上方「启动代理」后再切换节点或测速");
+    }
+    return false;
+  };
 
   const handleSelect = async (group: string, node: string) => {
+    if (!ensureKernelForAction()) return;
     try {
       await api.selectProxy(group, node);
-      await load();
+      await loadLive();
     } catch (e) {
       onNotify(formatError(e));
     }
   };
 
   const handleTestSingle = async (nodeName: string) => {
+    if (!ensureKernelForAction()) return;
     try {
-      await api.testProxyDelay(nodeName);
-      await load();
+      const ms = await api.testProxyDelay(nodeName);
+      setTimedOutNodes((prev) => ({ ...prev, [nodeName]: !(ms > 0) }));
+      await loadLive();
     } catch (err) {
+      setTimedOutNodes((prev) => ({ ...prev, [nodeName]: true }));
       onNotify(formatError(err));
     }
   };
 
   const handleTestGroup = async (groupName: string, members: string[]) => {
+    if (!ensureKernelForAction()) return;
     setTestingGroup(groupName);
-    await Promise.allSettled(
-      members.filter((m) => m !== "direct" && m !== "REJECT").map((m) => api.testProxyDelay(m)),
-    );
-    await load();
-    setTestingGroup(null);
+    const targets = members.filter((m) => m !== "direct" && m !== "REJECT");
+    try {
+      const results = await api.testProxiesBatch(targets);
+      setTimedOutNodes((prev) => {
+        const next = { ...prev };
+        for (const [name, delay] of Object.entries(results)) {
+          next[name] = delay === null || delay === 0;
+        }
+        return next;
+      });
+      await loadLive();
+    } catch (err) {
+      onNotify(formatError(err));
+    } finally {
+      setTestingGroup(null);
+    }
   };
 
   const locateCurrent = (groupName: string, activeNode: string | null) => {
@@ -68,170 +454,706 @@ export const ProxiesPage: React.FC<Props> = ({ kernelReady, routingMode, onNotif
     });
   };
 
-  if (!kernelReady) {
+  if (!kernelReady && !activeProfileId) {
     return (
-      <div className="mx-auto max-w-2xl rounded-2xl border hig-hairline bg-[var(--ds-surface-elevated)]/65 p-12 text-center text-[13px] text-[var(--ds-text-secondary)]">
-        请先在「概览」启动 sing-box，策略组与节点延迟测速将在此实时呈现
+      <div className="mx-auto max-w-2xl py-10">
+        <div className="hig-card flex flex-col items-center rounded-2xl p-10 text-center">
+          <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--ds-accent)]/12 text-[var(--ds-accent)]">
+            <Globe className="h-6 w-6" />
+          </div>
+          <h2 className="mt-4 text-[15px] font-semibold tracking-tight">暂无可用配置</h2>
+          <p className="mt-1 max-w-sm text-[12px] text-[var(--ds-text-secondary)]">
+            请先在「订阅管理」导入 Clash YAML、sing-box JSON 或节点链接，即可在此管理策略组与测速。
+          </p>
+          <button
+            type="button"
+            onClick={onGoSubscriptions}
+            className="mt-5 rounded-full bg-[var(--ds-accent)] px-5 py-2 text-[12.5px] font-medium text-[var(--ds-on-accent)] transition hover:opacity-90"
+          >
+            前往订阅管理
+          </button>
+        </div>
       </div>
     );
   }
 
   return (
-    <div className="mx-auto max-w-4xl space-y-4">
-      {routingMode === "direct" && (
-        <div className="flex items-center gap-2 rounded-xl border border-[var(--ds-amber)]/35 bg-[var(--ds-amber)]/10 px-4 py-2.5 text-xs">
-          <Info className="h-4 w-4 shrink-0 text-[var(--ds-amber)]" />
-          当前处于「全局直连」模式，所有流量直接走 direct 出站。
+    <div className="hig-bento-scope mx-auto max-w-4xl space-y-5 pb-4">
+      {/* Apple HIG Page Header */}
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 className="text-[20px] font-semibold tracking-tight">策略组与节点</h1>
+          <p className="mt-0.5 text-[12px] text-[var(--ds-text-secondary)] tabular-nums">
+            {effectiveData
+              ? `${visibleGroups.length} 个策略组${hiddenGroupCount > 0 ? `（已隐藏 ${hiddenGroupCount} 个）` : ""} · ${totalUniqueNodes} 个出站节点`
+              : "加载配置中..."}
+            {" · "}
+            {modeLabel(routingMode)}
+            {!kernelReady && " · 静态预览"}
+          </p>
         </div>
-      )}
 
-      {data?.groups.map((group) => {
-        const isCollapsed = !!collapsed[group.name];
-        const filterText = (groupFilters[group.name] ?? "").toLowerCase();
-        const visible = group.all.filter((n) => n.toLowerCase().includes(filterText));
-
-        return (
-          <div
-            key={group.name}
-            className="overflow-hidden rounded-2xl border hig-hairline bg-[var(--ds-surface-elevated)]/65"
+        <div className="flex items-center gap-2">
+          {visibleGroups.length > 1 && (
+            <button
+              type="button"
+              onClick={toggleAllCollapsed}
+              className="hig-bezel inline-flex h-7 items-center gap-1 rounded-lg px-2.5 text-[11.5px] font-medium text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
+            >
+              {allCollapsed ? "全部展开" : "全部折叠"}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={kernelReady ? loadLive : loadPreview}
+            className="hig-bezel inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-[11.5px] font-medium"
+            title="刷新全部策略组状态"
           >
-            {/* Clash Party-inspired Group Header + Apple HIG Icons */}
-            <div className="flex items-center justify-between px-4 py-3">
-              <div
-                onClick={() => setCollapsed((p) => ({ ...p, [group.name]: !isCollapsed }))}
-                className="min-w-0 flex-1 cursor-pointer"
+            <RefreshCw className="h-3.5 w-3.5 text-[var(--ds-accent)]" />
+            刷新
+          </button>
+
+          {/* Apple Top-Right Display, Sort & Density Popover Menu */}
+          <button
+            ref={viewTriggerRef}
+            id={viewMenuTriggerId}
+            type="button"
+            style={{ anchorName: viewAnchorName } as React.CSSProperties}
+            aria-haspopup="menu"
+            aria-expanded={viewMenuOpen}
+            aria-controls={viewMenuPopoverId}
+            aria-label="显示与排序选项"
+            title="显示与排序选项"
+            onClick={toggleViewMenu}
+            onKeyDown={(e) => {
+              if (e.key === "ArrowDown" || e.key === "Enter" || e.key === " ") {
+                if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  openViaKeyboardRef.current = true;
+                  const pop = viewPopoverRef.current as
+                    | (HTMLDivElement & { showPopover: (opts?: { source?: HTMLElement }) => void })
+                    | null;
+                  if (pop && !pop.matches(":popover-open")) {
+                    pop.showPopover(
+                      viewTriggerRef.current ? { source: viewTriggerRef.current } : undefined,
+                    );
+                  } else {
+                    const first = viewMenuGroupRef.current?.querySelector<HTMLButtonElement>(
+                      "button:not(:disabled)",
+                    );
+                    first?.focus({ preventScroll: true });
+                  }
+                } else {
+                  openViaKeyboardRef.current = true;
+                }
+              }
+            }}
+            className={`hig-bezel relative inline-flex h-7 w-7 items-center justify-center rounded-lg transition ${
+              viewMenuOpen
+                ? "border-[var(--ds-accent)]/60 bg-[var(--ds-accent)]/14 text-[var(--ds-accent)]"
+                : "text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
+            }`}
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" />
+            {hasCustomViewPrefs && !viewMenuOpen && (
+              <span
+                aria-hidden="true"
+                className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-[var(--ds-accent)]"
+              />
+            )}
+          </button>
+
+          <div
+            ref={viewPopoverRef}
+            id={viewMenuPopoverId}
+            style={{ positionAnchor: viewAnchorName } as React.CSSProperties}
+            {...({ popover: "auto" } as Record<string, string>)}
+            className="hig-popover-menu"
+          >
+            <div
+              ref={viewMenuGroupRef}
+              {...({ focusgroup: "menu nomemory" } as Record<string, string>)}
+              role={supportsFocusGroup ? undefined : "menu"}
+              aria-labelledby={viewMenuTriggerId}
+              onKeyDown={handleViewMenuKeyDown}
+              className="flex flex-col"
+            >
+              {/* Group 1: Display Content */}
+              <div className="px-2.5 pb-1 pt-1 text-[11px] font-medium text-[var(--ds-text-secondary)]">
+                显示内容
+              </div>
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={viewPrefs.showHiddenGroups}
+                onClick={() => updateViewPrefs({ showHiddenGroups: !viewPrefs.showHiddenGroups })}
+                className="hig-popover-menu-item"
               >
-                <div className="text-[15px] font-semibold tracking-tight">{group.name}</div>
-                <div className="mt-0.5 truncate text-[12px] text-[var(--ds-text-secondary)]">
-                  {group.type} · {group.now ?? "未选"} ({group.all.length})
+                <Filter className="h-3.5 w-3.5 shrink-0 text-[var(--ds-text-secondary)]" />
+                <span className="flex-1">显示隐藏代理组</span>
+                {viewPrefs.showHiddenGroups && (
+                  <Check aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--ds-accent)]" />
+                )}
+              </button>
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={viewPrefs.hideUnavailableNodes}
+                onClick={() =>
+                  updateViewPrefs({ hideUnavailableNodes: !viewPrefs.hideUnavailableNodes })
+                }
+                className="hig-popover-menu-item"
+              >
+                <EyeOff className="h-3.5 w-3.5 shrink-0 text-[var(--ds-text-secondary)]" />
+                <span className="flex-1">隐藏不可用节点</span>
+                {viewPrefs.hideUnavailableNodes && (
+                  <Check aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--ds-accent)]" />
+                )}
+              </button>
+
+              <hr aria-hidden="true" className="my-1.5 border-0 border-t border-[var(--ds-separator)]" />
+
+              {/* Group 2: Sort */}
+              <div role="group" aria-label="排序">
+                <div className="px-2.5 pb-1 pt-0.5 text-[11px] font-medium text-[var(--ds-text-secondary)]">
+                  排序
                 </div>
+                <button
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={viewPrefs.sortMode === "default"}
+                  onClick={() => updateViewPrefs({ sortMode: "default" })}
+                  className="hig-popover-menu-item"
+                >
+                  <span
+                    aria-hidden="true"
+                    className="flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full border border-current text-[9px] font-bold leading-none text-[var(--ds-text-secondary)]"
+                  >
+                    D
+                  </span>
+                  <span className="flex-1">默认</span>
+                  {viewPrefs.sortMode === "default" && (
+                    <Check aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--ds-accent)]" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={viewPrefs.sortMode === "delay"}
+                  onClick={() => updateViewPrefs({ sortMode: "delay" })}
+                  className="hig-popover-menu-item"
+                >
+                  <Gauge className="h-3.5 w-3.5 shrink-0 text-[var(--ds-text-secondary)]" />
+                  <span className="flex-1">延迟</span>
+                  {viewPrefs.sortMode === "delay" && (
+                    <Check aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--ds-accent)]" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={viewPrefs.sortMode === "name"}
+                  onClick={() => updateViewPrefs({ sortMode: "name" })}
+                  className="hig-popover-menu-item"
+                >
+                  <CaseSensitive className="h-3.5 w-3.5 shrink-0 text-[var(--ds-text-secondary)]" />
+                  <span className="flex-1">名称</span>
+                  {viewPrefs.sortMode === "name" && (
+                    <Check aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--ds-accent)]" />
+                  )}
+                </button>
               </div>
 
-              <div className="flex shrink-0 items-center gap-1">
-                {searchOpen[group.name] && (
-                  <input
-                    autoFocus
-                    value={groupFilters[group.name] ?? ""}
-                    onChange={(e) =>
-                      setGroupFilters((p) => ({ ...p, [group.name]: e.target.value }))
-                    }
-                    placeholder="过滤节点..."
-                    className="mr-1 w-32 rounded-lg border hig-hairline bg-[var(--ds-surface)] px-2.5 py-1 text-xs focus:outline-none"
-                  />
-                )}
+              <hr aria-hidden="true" className="my-1.5 border-0 border-t border-[var(--ds-separator)]" />
+
+              {/* Group 3: Info Mode */}
+              <div role="group" aria-label="信息模式">
+                <div className="px-2.5 pb-1 pt-0.5 text-[11px] font-medium text-[var(--ds-text-secondary)]">
+                  信息模式
+                </div>
                 <button
-                  onClick={() => setSearchOpen((p) => ({ ...p, [group.name]: !p[group.name] }))}
-                  className="rounded-lg p-1.5 text-[var(--ds-text-secondary)] hover:bg-black/6 hover:text-[var(--ds-text-primary)] dark:hover:bg-white/10"
-                  title="筛选节点"
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={viewPrefs.infoMode === "compact"}
+                  onClick={() => updateViewPrefs({ infoMode: "compact" })}
+                  className="hig-popover-menu-item"
                 >
-                  <Search className="h-4 w-4" />
+                  <AlignLeft className="h-3.5 w-3.5 shrink-0 text-[var(--ds-text-secondary)]" />
+                  <span className="flex-1">简洁信息</span>
+                  {viewPrefs.infoMode === "compact" && (
+                    <Check aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--ds-accent)]" />
+                  )}
                 </button>
                 <button
-                  onClick={() => locateCurrent(group.name, group.now)}
-                  className="rounded-lg p-1.5 text-[var(--ds-text-secondary)] hover:bg-black/6 hover:text-[var(--ds-text-primary)] dark:hover:bg-white/10"
-                  title="定位当前选中节点"
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={viewPrefs.infoMode === "detailed"}
+                  onClick={() => updateViewPrefs({ infoMode: "detailed" })}
+                  className="hig-popover-menu-item"
                 >
-                  <Crosshair className="h-4 w-4" />
-                </button>
-                <button
-                  disabled={testingGroup === group.name}
-                  onClick={() => handleTestGroup(group.name, group.all)}
-                  className="rounded-lg p-1.5 text-[var(--ds-text-secondary)] hover:bg-black/6 hover:text-[var(--ds-accent)] disabled:opacity-40 dark:hover:bg-white/10"
-                  title="整组测速"
-                >
-                  <Gauge
-                    className={`h-4 w-4 ${testingGroup === group.name ? "animate-pulse text-[var(--ds-accent)]" : ""}`}
-                  />
-                </button>
-                <button
-                  onClick={() => setCollapsed((p) => ({ ...p, [group.name]: !isCollapsed }))}
-                  className="rounded-lg p-1.5 text-[var(--ds-text-secondary)] hover:bg-black/6 hover:text-[var(--ds-text-primary)] dark:hover:bg-white/10"
-                  title={isCollapsed ? "展开" : "折叠"}
-                >
-                  {isCollapsed ? (
-                    <ChevronRight className="h-4 w-4" />
-                  ) : (
-                    <ChevronDown className="h-4 w-4" />
+                  <AlignJustify className="h-3.5 w-3.5 shrink-0 text-[var(--ds-text-secondary)]" />
+                  <span className="flex-1">详细信息</span>
+                  {viewPrefs.infoMode === "detailed" && (
+                    <Check aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--ds-accent)]" />
                   )}
                 </button>
               </div>
             </div>
+          </div>
+        </div>
+      </div>
 
-            {/* Clash Party-style 2-Column Compact Node Pills */}
-            {!isCollapsed && (
-              <div className="grid grid-cols-1 gap-2 border-t hig-hairline p-3 sm:grid-cols-2">
-                {visible.map((nodeName) => {
-                  const info = data.nodes[nodeName];
-                  const selected = group.now === nodeName;
-                  const delay = info?.delay_ms;
-                  return (
+      {/* Calm Apple Status Banner when Kernel is Idle */}
+      {!kernelReady && (
+        <div className="hig-card flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-3.5">
+          <div className="flex min-w-0 items-center gap-3.5">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[9px] bg-[var(--ds-accent)]/14 text-[var(--ds-accent)]">
+              <Cpu className="h-4 w-4" />
+            </div>
+            <div className="min-w-0">
+              <div className="text-[13px] font-semibold tracking-[-0.01em]">
+                {hasKernel ? "sing-box 内核未启动" : "尚未安装 sing-box 内核"}
+              </div>
+              <p className="mt-0.5 text-[11.5px] text-[var(--ds-text-secondary)]">
+                {hasKernel
+                  ? "当前展示配置静态节点预览，启动后即可实时切换策略组并批量测速。"
+                  : "节点切换与测速需要 sing-box 内核支持，可一键下载官方最新版或手动指定路径。"}
+              </p>
+            </div>
+          </div>
+
+          {hasKernel && activeProfileId ? (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => onStartProfile(activeProfileId)}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--ds-accent)] px-4 py-1.5 text-[12px] font-medium text-[var(--ds-on-accent)] transition hover:opacity-90 disabled:opacity-40"
+            >
+              <Play className="h-3 w-3 fill-current" />
+              启动代理
+            </button>
+          ) : (
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                disabled={downloadingKernel}
+                onClick={onDownloadKernel}
+                className="inline-flex items-center gap-1.5 rounded-full bg-[var(--ds-accent)] px-4 py-1.5 text-[12px] font-medium text-[var(--ds-on-accent)] disabled:opacity-40"
+              >
+                <Download className="h-3.5 w-3.5" />
+                {downloadingKernel ? "下载中..." : "一键下载 sing-box"}
+              </button>
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                className="hig-bezel rounded-full px-3.5 py-1.5 text-[12px] font-medium"
+              >
+                手动指定
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {kernelReady && routingMode === "direct" && (
+        <div className="flex items-center gap-2.5 rounded-xl border border-[var(--ds-amber)]/35 bg-[var(--ds-amber)]/10 px-4 py-2.5 text-[12px]">
+          <Info className="h-4 w-4 shrink-0 text-[var(--ds-amber)]" />
+          <span>当前处于「全局直连」模式，所有流量直接走 direct 出站，策略组选择将在切换回规则或全局模式后生效。</span>
+        </div>
+      )}
+
+      {/* Proxy Group Grouped Cards */}
+      <div className="space-y-4">
+        {effectiveData &&
+          visibleGroups.map((group) => {
+            const isCollapsed = !!collapsed[group.name];
+            const filterText = (groupFilters[group.name] ?? "").toLowerCase();
+            const groupSortMode: ProxySortMode = sortByDelayOverride[group.name]
+              ? "delay"
+              : viewPrefs.sortMode;
+            const isSortedByDelay = groupSortMode === "delay";
+            const isAiGroup = group.name.toLowerCase().includes("ai");
+
+            const isNodeUnavailable = (nodeName: string) => {
+              if (!kernelReady) return false;
+              const upper = nodeName.toUpperCase();
+              if (upper === "DIRECT" || upper === "REJECT") return false;
+              const info = effectiveData.nodes[nodeName];
+              return (
+                Boolean(timedOutNodes[nodeName]) ||
+                info?.alive === false ||
+                info?.delay_ms === 0
+              );
+            };
+
+            const textFiltered = group.all.filter((n) => n.toLowerCase().includes(filterText));
+            const availFiltered = viewPrefs.hideUnavailableNodes
+              ? textFiltered.filter((n) => n === group.now || !isNodeUnavailable(n))
+              : textFiltered;
+            const hiddenUnavailableCount = textFiltered.length - availFiltered.length;
+
+            const delayRank = (nodeName: string) => {
+              if (isNodeUnavailable(nodeName)) return Number.MAX_SAFE_INTEGER;
+              const ms = effectiveData.nodes[nodeName]?.delay_ms;
+              return ms != null && ms > 0 ? ms : Number.MAX_SAFE_INTEGER - 1;
+            };
+
+            const visible =
+              groupSortMode === "delay"
+                ? [...availFiltered].sort((a, b) => delayRank(a) - delayRank(b))
+                : groupSortMode === "name"
+                  ? [...availFiltered].sort((a, b) =>
+                      a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }),
+                    )
+                  : availFiltered;
+
+            const isCompact = viewPrefs.infoMode === "compact";
+
+            return (
+              <section
+                key={group.name}
+                aria-label={group.name}
+                className="hig-card overflow-hidden rounded-2xl"
+              >
+                {/* Refined Apple Group Header */}
+                <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+                  <button
+                    type="button"
+                    onClick={() => setCollapsed((p) => ({ ...p, [group.name]: !isCollapsed }))}
+                    className="flex min-w-0 flex-1 items-center gap-3 text-left active:scale-100!"
+                  >
                     <div
-                      id={`node-${group.name}-${nodeName}`}
-                      key={nodeName}
-                      onClick={() => handleSelect(group.name, nodeName)}
-                      onContextMenu={(e) => {
-                        e.preventDefault();
-                        setMenu({
-                          x: e.clientX,
-                          y: e.clientY,
-                          items: [
-                            {
-                              id: "select",
-                              label: "切换到此节点",
-                              onSelect: () => handleSelect(group.name, nodeName),
-                            },
-                            {
-                              id: "delay",
-                              label: "测试节点延迟",
-                              onSelect: () => handleTestSingle(nodeName),
-                            },
-                            {
-                              id: "copy",
-                              label: "复制节点名称",
-                              separatorBefore: true,
-                              onSelect: () => {
-                                navigator.clipboard.writeText(nodeName);
-                                onNotify(`已复制 ${nodeName}`);
-                              },
-                            },
-                          ],
-                        });
-                      }}
-                      className={`flex h-10 cursor-pointer items-center justify-between rounded-xl border px-3.5 transition ${
-                        selected
-                          ? "border-[var(--ds-accent)] bg-[var(--ds-accent)]/12"
-                          : "hig-hairline bg-[var(--ds-surface)]/80 hover:border-[var(--ds-text-secondary)]/40"
+                      className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] ${
+                        isAiGroup
+                          ? "bg-[var(--ds-indigo)]/15 text-[var(--ds-indigo)]"
+                          : "bg-[var(--ds-accent)]/14 text-[var(--ds-accent)]"
                       }`}
                     >
-                      <span className="truncate pr-2 text-[13px] font-medium">{nodeName}</span>
+                      {isAiGroup ? (
+                        <Sparkles className="h-3.5 w-3.5" />
+                      ) : (
+                        <SlidersHorizontal className="h-3.5 w-3.5" />
+                      )}
+                    </div>
+
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="truncate text-[14px] font-semibold tracking-[-0.01em]">
+                          {group.name}
+                        </span>
+                        {kernelReady && group.now ? (
+                          <span className="inline-flex max-w-[180px] items-center gap-1.5 truncate rounded-full bg-[var(--ds-accent)]/12 px-2 py-0.5 text-[11px] font-medium text-[var(--ds-accent)]">
+                            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--ds-accent)]" />
+                            <span className="truncate">{group.now}</span>
+                          </span>
+                        ) : (
+                          <span className="rounded-full bg-black/5 px-2 py-0.5 text-[10.5px] text-[var(--ds-text-secondary)] dark:bg-white/8">
+                            静态预览
+                          </span>
+                        )}
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-[var(--ds-text-secondary)] tabular-nums">
+                        {formatProtocolLabel(group.type)} · {visible.length} 个节点
+                        {hiddenUnavailableCount > 0 && `（已隐藏 ${hiddenUnavailableCount} 个不可用）`}
+                      </div>
+                    </div>
+                  </button>
+
+                  {/* Grouped Apple Toolbar Cluster */}
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {searchOpen[group.name] && (
+                      <div className="relative flex items-center">
+                        <Search className="pointer-events-none absolute left-2.5 h-3 w-3 text-[var(--ds-text-secondary)]" />
+                        <input
+                          autoFocus
+                          value={groupFilters[group.name] ?? ""}
+                          onChange={(e) =>
+                            setGroupFilters((p) => ({ ...p, [group.name]: e.target.value }))
+                          }
+                          placeholder="过滤节点..."
+                          className="hig-input h-7 w-36 rounded-lg pl-7 pr-6 text-[11.5px]"
+                        />
+                        {groupFilters[group.name] && (
+                          <button
+                            type="button"
+                            aria-label="清除搜索"
+                            onClick={() => setGroupFilters((p) => ({ ...p, [group.name]: "" }))}
+                            className="absolute right-1.5 text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={testingGroup === group.name || !kernelReady}
+                      onClick={() => handleTestGroup(group.name, group.all)}
+                      className="hig-bezel inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-[11.5px] font-medium disabled:opacity-40"
+                      title="测试整组节点延迟"
+                    >
+                      <Gauge
+                        className={`h-3.5 w-3.5 text-[var(--ds-accent)] ${
+                          testingGroup === group.name ? "animate-pulse" : ""
+                        }`}
+                      />
+                      {testingGroup === group.name ? "测速中" : "测速"}
+                    </button>
+
+                    <div className="inline-flex h-7 items-center rounded-lg border border-[var(--ds-separator)] bg-[var(--ds-control-bg)] p-0.5">
                       <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleTestSingle(nodeName);
-                        }}
-                        className={`mono shrink-0 rounded px-1.5 py-0.5 text-[12px] font-medium hover:bg-black/8 dark:hover:bg-white/10 ${
-                          delay == null
+                        type="button"
+                        onClick={() =>
+                          setSearchOpen((p) => ({ ...p, [group.name]: !p[group.name] }))
+                        }
+                        className={`flex h-6 w-6 items-center justify-center rounded-md transition ${
+                          searchOpen[group.name]
+                            ? "bg-[var(--ds-surface-elevated)] text-[var(--ds-accent)] shadow-2xs"
+                            : "text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
+                        }`}
+                        title="筛选节点"
+                      >
+                        <Search className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSortByDelayOverride((p) => ({
+                            ...p,
+                            [group.name]: !isSortedByDelay,
+                          }))
+                        }
+                        className={`flex h-6 w-6 items-center justify-center rounded-md transition ${
+                          isSortedByDelay
+                            ? "bg-[var(--ds-surface-elevated)] text-[var(--ds-accent)] shadow-2xs"
+                            : "text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
+                        }`}
+                        title={isSortedByDelay ? "恢复默认排序" : "按延迟升序排列"}
+                      >
+                        <ArrowUpDown className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!kernelReady}
+                        onClick={() => locateCurrent(group.name, group.now)}
+                        className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)] disabled:opacity-35"
+                        title="定位当前选中节点"
+                      >
+                        <Crosshair className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+
+                    <button
+                      type="button"
+                      aria-label={isCollapsed ? "展开策略组" : "折叠策略组"}
+                      onClick={() => setCollapsed((p) => ({ ...p, [group.name]: !isCollapsed }))}
+                      className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--ds-text-secondary)] hover:bg-[var(--ds-control-bg)] hover:text-[var(--ds-text-primary)]"
+                    >
+                      {isCollapsed ? (
+                        <ChevronRight className="h-4 w-4" />
+                      ) : (
+                        <ChevronDown className="h-4 w-4" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Size-Aware Apple Node Bento Grid */}
+                {!isCollapsed && (
+                  <div className="border-t border-[var(--ds-separator)] p-3">
+                    <div className="hig-node-grid">
+                      {visible.map((nodeName) => {
+                        const info = effectiveData.nodes[nodeName];
+                        const selected = kernelReady && group.now === nodeName;
+                        const unavailable = isNodeUnavailable(nodeName);
+                        const delay = unavailable ? null : info?.delay_ms;
+                        const hasDelay = delay != null && delay > 0;
+                        const dotClass = unavailable
+                          ? "bg-[var(--ds-red)]"
+                          : !hasDelay
+                            ? "bg-[var(--ds-text-secondary)]/40"
+                            : delay < 250
+                              ? "bg-[var(--ds-green)]"
+                              : delay < 600
+                                ? "bg-[var(--ds-amber)]"
+                                : "bg-[var(--ds-red)]";
+                        const delayTextClass = unavailable
+                          ? "text-[var(--ds-red)]"
+                          : !hasDelay
                             ? "text-[var(--ds-text-secondary)]"
                             : delay < 250
                               ? "text-[var(--ds-green)]"
                               : delay < 600
                                 ? "text-[var(--ds-amber)]"
-                                : "text-[var(--ds-red)]"
-                        }`}
-                        title="点击单独测速"
-                      >
-                        {delay != null ? `${delay}` : "--"}
-                      </button>
+                                : "text-[var(--ds-red)]";
+
+                        return (
+                          <div
+                            id={`node-${group.name}-${nodeName}`}
+                            key={nodeName}
+                            role="button"
+                            tabIndex={0}
+                            onClick={() => handleSelect(group.name, nodeName)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                handleSelect(group.name, nodeName);
+                              }
+                            }}
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              setMenu({
+                                x: e.clientX,
+                                y: e.clientY,
+                                items: [
+                                  {
+                                    id: "select",
+                                    label: "切换到此节点",
+                                    onSelect: () => handleSelect(group.name, nodeName),
+                                  },
+                                  {
+                                    id: "delay",
+                                    label: "测试节点延迟",
+                                    onSelect: () => handleTestSingle(nodeName),
+                                  },
+                                  {
+                                    id: "copy",
+                                    label: "复制节点名称",
+                                    separatorBefore: true,
+                                    onSelect: () => {
+                                      navigator.clipboard.writeText(nodeName);
+                                      onNotify(`已复制 ${nodeName}`);
+                                    },
+                                  },
+                                ],
+                              });
+                            }}
+                            className={`group rounded-xl px-3.5 transition ${
+                              isCompact
+                                ? "flex h-[42px] items-center justify-between gap-2.5"
+                                : "flex min-h-[60px] flex-col justify-center gap-1.5 py-2.5"
+                            } ${
+                              selected
+                                ? "bg-[var(--ds-accent)]/14 ring-1 ring-[var(--ds-accent)]/65"
+                                : "border border-[var(--ds-separator)] bg-[var(--ds-surface)]/80 hover:border-[var(--ds-text-secondary)]/30 hover:bg-[var(--ds-surface)]"
+                            }`}
+                          >
+                            {isCompact ? (
+                              <>
+                                <div className="flex min-w-0 flex-1 items-center gap-2">
+                                  {selected && (
+                                    <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-[var(--ds-accent)] text-white">
+                                      <Check className="h-2.5 w-2.5 stroke-[3]" />
+                                    </span>
+                                  )}
+                                  <span
+                                    className={`truncate text-[13px] tracking-[-0.01em] ${
+                                      selected
+                                        ? "font-semibold text-[var(--ds-text-primary)]"
+                                        : "font-medium"
+                                    }`}
+                                  >
+                                    {nodeName}
+                                  </span>
+                                </div>
+
+                                {kernelReady ? (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleTestSingle(nodeName);
+                                    }}
+                                    className={`mono ml-auto shrink-0 rounded-md px-1.5 py-0.5 text-right text-[12px] font-medium tabular-nums transition hover:bg-black/6 dark:hover:bg-white/10 ${delayTextClass}`}
+                                    title="点击单独测速"
+                                  >
+                                    {unavailable ? "超时" : hasDelay ? `${delay} ms` : "测速"}
+                                  </button>
+                                ) : (
+                                  <span className="mono ml-auto shrink-0 text-[11px] text-[var(--ds-text-secondary)]/55">
+                                    --
+                                  </span>
+                                )}
+                              </>
+                            ) : (
+                              <>
+                                <div className="flex min-w-0 items-center gap-2">
+                                  {selected && (
+                                    <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-[var(--ds-accent)] text-white">
+                                      <Check className="h-2.5 w-2.5 stroke-[3]" />
+                                    </span>
+                                  )}
+                                  <span
+                                    className={`truncate text-[13px] tracking-[-0.01em] ${
+                                      selected
+                                        ? "font-semibold text-[var(--ds-text-primary)]"
+                                        : "font-medium"
+                                    }`}
+                                  >
+                                    {nodeName}
+                                  </span>
+                                </div>
+
+                                <div className="flex items-center justify-between gap-2">
+                                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                                    <span className="mono rounded-md bg-black/6 px-1.5 py-0.5 text-[10px] font-medium text-[var(--ds-text-secondary)] dark:bg-white/10">
+                                      {formatProtocolLabel(info?.type)}
+                                    </span>
+                                    {info?.udp === true && (
+                                      <span className="mono rounded-md bg-black/5 px-1.5 py-0.5 text-[10px] text-[var(--ds-text-secondary)]/85 dark:bg-white/8">
+                                        udp
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  {kernelReady ? (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleTestSingle(nodeName);
+                                      }}
+                                      className={`mono ml-auto inline-flex shrink-0 items-center gap-1.5 rounded-md px-1.5 py-0.5 text-right text-[11.5px] font-medium tabular-nums transition hover:bg-black/6 dark:hover:bg-white/10 ${delayTextClass}`}
+                                      title="点击单独测速"
+                                    >
+                                      <span className={`h-1.5 w-1.5 rounded-full ${dotClass}`} />
+                                      {unavailable ? "超时" : hasDelay ? `${delay} ms` : "测速"}
+                                    </button>
+                                  ) : (
+                                    <span className="mono ml-auto shrink-0 text-[11px] text-[var(--ds-text-secondary)]/55">
+                                      --
+                                    </span>
+                                  )}
+                                </div>
+                              </>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        );
-      })}
+
+                    {visible.length === 0 && (
+                      <div className="py-6 text-center text-[12px] text-[var(--ds-text-secondary)]">
+                        {groupFilters[group.name]
+                          ? `未找到匹配「${groupFilters[group.name]}」的节点`
+                          : "当前策略组无可用节点（可在右上角关闭「隐藏不可用节点」）"}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </section>
+            );
+          })}
+      </div>
+
+      {effectiveData && effectiveData.groups.length === 0 && (
+        <div className="hig-card rounded-2xl p-10 text-center text-[12px] text-[var(--ds-text-secondary)]">
+          当前配置中未解析出可展示的策略组或代理节点，请前往「覆写」页检查编译后的 sing-box JSON 与告警。
+        </div>
+      )}
 
       {menu && <ContextMenu x={menu.x} y={menu.y} items={menu.items} onClose={() => setMenu(null)} />}
     </div>
   );
-};
+});

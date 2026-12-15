@@ -134,11 +134,10 @@ pub fn read_macos_services_via_sc() -> RouteResult<Vec<NetworkServiceProxy>> {
             ..Default::default()
         };
 
-        if let Some(plist) = store.as_ref().and_then(|s| s.get(CFString::new(&setup_key))) {
-            if let Some(dict) = plist.downcast::<CFDictionary>() {
+        if let Some(plist) = store.as_ref().and_then(|s| s.get(CFString::new(&setup_key)))
+            && let Some(dict) = plist.downcast::<CFDictionary>() {
                 populate_from_cf_dict(&dict, &mut entry);
             }
-        }
 
         results.push(entry);
     }
@@ -345,9 +344,12 @@ fn run_networksetup(args: &[&str]) -> RouteResult<()> {
 }
 
 /// Builds the target proxy state for enabling local mixed-port system proxy on a service.
+/// When `custom_bypass` is non-empty, applies those bypass entries (the service's pre-existing
+/// `original.bypass_domains` remains preserved in the RecoveryLedger for restoration).
 pub fn build_managed_proxy_target(
     original: &NetworkServiceProxy,
     mixed_port: u16,
+    custom_bypass: &[String],
 ) -> NetworkServiceProxy {
     let mut target = original.clone();
     target.http_enabled = true;
@@ -360,7 +362,14 @@ pub fn build_managed_proxy_target(
     target.socks_host = Some("127.0.0.1".to_string());
     target.socks_port = Some(mixed_port);
     target.pac_enabled = false;
-    if target.bypass_domains.is_empty() {
+    let cleaned: Vec<String> = custom_bypass
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !cleaned.is_empty() {
+        target.bypass_domains = cleaned;
+    } else if target.bypass_domains.is_empty() {
         target.bypass_domains = DEFAULT_BYPASS_DOMAINS
             .iter()
             .map(|s| s.to_string())

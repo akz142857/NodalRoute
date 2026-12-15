@@ -3,9 +3,11 @@ use std::process::Command;
 
 use core_model::{FailureStage, RouteError, RouteResult, TunState};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
-pub const TUN_PLIST_PATH: &str = "/Library/LaunchDaemons/ai.nodalroute.tun.plist";
-pub const TUN_LABEL: &str = "ai.nodalroute.tun";
+pub const TUN_PLIST_PATH: &str = "/Library/LaunchDaemons/com.claycosmos.nodalroute.tun.plist";
+pub const TUN_LABEL: &str = "com.claycosmos.nodalroute.tun";
+const LEGACY_TUN_PLIST_PATH: &str = "/Library/LaunchDaemons/ai.nodalroute.tun.plist";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TunComponentStatus {
@@ -20,7 +22,12 @@ pub struct TunComponentStatus {
 pub trait TunProvider: Send + Sync {
     fn status(&self) -> TunComponentStatus;
     fn install(&self, singbox_bin: &Path, config_path: &Path, work_dir: &Path) -> RouteResult<()>;
-    fn start(&self, singbox_bin: &Path, config_path: &Path, work_dir: &Path) -> RouteResult<TunState>;
+    fn start(
+        &self,
+        singbox_bin: &Path,
+        config_path: &Path,
+        work_dir: &Path,
+    ) -> RouteResult<TunState>;
     fn stop(&self) -> RouteResult<()>;
     fn uninstall(&self) -> RouteResult<()>;
 }
@@ -32,6 +39,11 @@ pub struct LaunchdTunProvider;
 
 impl LaunchdTunProvider {
     pub fn render_plist(singbox_bin: &Path, config_path: &Path, work_dir: &Path) -> String {
+        let bin_xml = xml_escape(&singbox_bin.to_string_lossy());
+        let cfg_xml = xml_escape(&config_path.to_string_lossy());
+        let dir_xml = xml_escape(&work_dir.to_string_lossy());
+        let stdout_xml = xml_escape(&work_dir.join("tun.stdout.log").to_string_lossy());
+        let stderr_xml = xml_escape(&work_dir.join("tun.stderr.log").to_string_lossy());
         format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -41,28 +53,54 @@ impl LaunchdTunProvider {
     <string>{TUN_LABEL}</string>
     <key>ProgramArguments</key>
     <array>
-        <string>{}</string>
+        <string>{bin_xml}</string>
         <string>run</string>
         <string>-c</string>
-        <string>{}</string>
+        <string>{cfg_xml}</string>
         <string>-D</string>
-        <string>{}</string>
+        <string>{dir_xml}</string>
     </array>
     <key>RunAtLoad</key>
     <false/>
     <key>KeepAlive</key>
     <false/>
     <key>StandardOutPath</key>
-    <string>/tmp/nodalroute-tun.stdout.log</string>
+    <string>{stdout_xml}</string>
     <key>StandardErrorPath</key>
-    <string>/tmp/nodalroute-tun.stderr.log</string>
+    <string>{stderr_xml}</string>
 </dict>
 </plist>
-"#,
-            singbox_bin.display(),
-            config_path.display(),
-            work_dir.display()
+"#
         )
+    }
+
+    fn stage_plist_in_private_dir(
+        singbox_bin: &Path,
+        config_path: &Path,
+        work_dir: &Path,
+        stage: FailureStage,
+    ) -> RouteResult<PathBuf> {
+        for p in [singbox_bin, config_path, work_dir] {
+            let s = p.to_string_lossy();
+            if s.contains('\0') || s.contains('\n') || s.contains('\r') {
+                return Err(RouteError::new(
+                    stage,
+                    "Refusing to pass path containing control characters to privileged helper",
+                ));
+            }
+        }
+        let plist = Self::render_plist(singbox_bin, config_path, work_dir);
+        let staged = work_dir.join(format!("tun-staging-{}.plist", Uuid::new_v4()));
+        std::fs::write(&staged, plist).map_err(|e| {
+            RouteError::new(stage, "Failed staging TUN plist inside private run directory")
+                .with_detail(e.to_string())
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(staged)
     }
 
     fn run_privileged_shell(script: &str, stage: FailureStage) -> RouteResult<()> {
@@ -151,41 +189,42 @@ impl TunProvider for LaunchdTunProvider {
     }
 
     fn install(&self, singbox_bin: &Path, config_path: &Path, work_dir: &Path) -> RouteResult<()> {
-        let plist = Self::render_plist(singbox_bin, config_path, work_dir);
-        let tmp_plist = PathBuf::from("/tmp/nodalroute-tun-install.plist");
-        std::fs::write(&tmp_plist, plist).map_err(|e| {
-            RouteError::new(FailureStage::TunInstall, "Failed staging TUN plist")
-                .with_detail(e.to_string())
-        })?;
+        let staged =
+            Self::stage_plist_in_private_dir(singbox_bin, config_path, work_dir, FailureStage::TunInstall)?;
+        let staged_q = shell_single_quote(&staged.to_string_lossy());
+        let dest_q = shell_single_quote(TUN_PLIST_PATH);
 
         let script = format!(
-            "cp '{}' '{TUN_PLIST_PATH}' && chown root:wheel '{TUN_PLIST_PATH}' && chmod 644 '{TUN_PLIST_PATH}' && launchctl bootstrap system '{TUN_PLIST_PATH}'",
-            tmp_plist.display()
+            "install -o root -g wheel -m 644 {staged_q} {dest_q} && launchctl bootstrap system {dest_q}"
         );
         let res = Self::run_privileged_shell(&script, FailureStage::TunInstall);
-        let _ = std::fs::remove_file(&tmp_plist);
+        let _ = std::fs::remove_file(&staged);
         res
     }
 
-    fn start(&self, singbox_bin: &Path, config_path: &Path, work_dir: &Path) -> RouteResult<TunState> {
-        if !Path::new(TUN_PLIST_PATH).exists() {
-            self.install(singbox_bin, config_path, work_dir)?;
+    fn start(
+        &self,
+        singbox_bin: &Path,
+        config_path: &Path,
+        work_dir: &Path,
+    ) -> RouteResult<TunState> {
+        let staged =
+            Self::stage_plist_in_private_dir(singbox_bin, config_path, work_dir, FailureStage::TunStart)?;
+        let staged_q = shell_single_quote(&staged.to_string_lossy());
+        let dest_q = shell_single_quote(TUN_PLIST_PATH);
+
+        let script = if !Path::new(TUN_PLIST_PATH).exists() {
+            format!(
+                "install -o root -g wheel -m 644 {staged_q} {dest_q} && launchctl bootstrap system {dest_q} && launchctl kickstart -k system/{TUN_LABEL}"
+            )
         } else {
-            // Update plist arguments atomically so the active profile config is loaded
-            let plist = Self::render_plist(singbox_bin, config_path, work_dir);
-            let tmp_plist = PathBuf::from("/tmp/nodalroute-tun-install.plist");
-            std::fs::write(&tmp_plist, plist).map_err(|e| {
-                RouteError::new(FailureStage::TunStart, "Failed staging TUN plist")
-                    .with_detail(e.to_string())
-            })?;
-            let script = format!(
-                "cp '{}' '{TUN_PLIST_PATH}' && launchctl kickstart -k system/{TUN_LABEL}",
-                tmp_plist.display()
-            );
-            let res = Self::run_privileged_shell(&script, FailureStage::TunStart);
-            let _ = std::fs::remove_file(&tmp_plist);
-            res?;
-        }
+            format!(
+                "install -o root -g wheel -m 644 {staged_q} {dest_q} && launchctl bootout system/{TUN_LABEL} 2>/dev/null || true; launchctl bootstrap system {dest_q} && launchctl kickstart -k system/{TUN_LABEL}"
+            )
+        };
+        let res = Self::run_privileged_shell(&script, FailureStage::TunStart);
+        let _ = std::fs::remove_file(&staged);
+        res?;
 
         let pid = Self::query_launchd_pid();
         let iface = Self::active_utuns()
@@ -202,16 +241,37 @@ impl TunProvider for LaunchdTunProvider {
     }
 
     fn stop(&self) -> RouteResult<()> {
-        let script = format!("launchctl kill SIGTERM system/{TUN_LABEL} || true");
+        let script = format!("launchctl kill SIGTERM system/{TUN_LABEL} 2>/dev/null || true");
         Self::run_privileged_shell(&script, FailureStage::TunStop)
     }
 
     fn uninstall(&self) -> RouteResult<()> {
+        let dest_q = shell_single_quote(TUN_PLIST_PATH);
+        let legacy_q = shell_single_quote(LEGACY_TUN_PLIST_PATH);
         let script = format!(
-            "launchctl bootout system '{TUN_PLIST_PATH}' || true; rm -f '{TUN_PLIST_PATH}'"
+            "launchctl bootout system {dest_q} 2>/dev/null || true; rm -f {dest_q}; launchctl bootout system {legacy_q} 2>/dev/null || true; rm -f {legacy_q}"
         );
         Self::run_privileged_shell(&script, FailureStage::TunUninstall)
     }
+}
+
+pub fn xml_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+pub fn shell_single_quote(input: &str) -> String {
+    format!("'{}'", input.replace('\'', "'\"'\"'"))
 }
 
 #[cfg(test)]
@@ -219,15 +279,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renders_valid_launchd_plist() {
+    fn renders_valid_xml_escaped_launchd_plist() {
         let plist = LaunchdTunProvider::render_plist(
-            Path::new("/app/sing-box"),
-            Path::new("/app/runtime.json"),
+            Path::new("/Users/a&b's/sing-box"),
+            Path::new("/app/runtime<1>.json"),
             Path::new("/app/run"),
         );
         assert!(plist.contains(TUN_LABEL));
-        assert!(plist.contains("/app/sing-box"));
-        assert!(plist.contains("/app/runtime.json"));
-        assert!(plist.contains("<key>RunAtLoad</key>"));
+        assert!(plist.contains("/Users/a&amp;b&apos;s/sing-box"));
+        assert!(plist.contains("/app/runtime&lt;1&gt;.json"));
+        assert!(plist.contains("/app/run/tun.stdout.log"));
+        assert!(!plist.contains("/tmp/nodalroute-tun"));
+    }
+
+    #[test]
+    fn shell_single_quote_neutralizes_embedded_quotes() {
+        let quoted = shell_single_quote("/Users/o'connor/run/a.plist");
+        assert_eq!(quoted, "'/Users/o'\"'\"'connor/run/a.plist'");
     }
 }

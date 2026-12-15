@@ -128,6 +128,9 @@ pub fn compute_recovery_plan(
         let svc_conflicts = detect_service_conflicts(record, current);
         if svc_conflicts.is_empty() {
             to_restore.push(record.original.clone());
+        } else if endpoints_match(&record.original, current) {
+            // Live state already matches pre-NodalRoute original (e.g. external tool turned proxy off);
+            // no restoration write needed and no conflict to keep in the ledger.
         } else {
             conflicts.extend(svc_conflicts);
             remaining_records.push(record.clone());
@@ -186,7 +189,7 @@ pub fn detect_service_conflicts(
         fmt_pac(current.pac_enabled, &current.pac_url),
         fmt_pac(o.pac_enabled, &o.pac_url),
     );
-    if w.bypass_domains != current.bypass_domains {
+    if normalized_bypass(&w.bypass_domains) != normalized_bypass(&current.bypass_domains) {
         conflicts.push(ProxyConflict {
             service_id: record.service_id.clone(),
             service_name: record.service_name.clone(),
@@ -198,6 +201,27 @@ pub fn detect_service_conflicts(
     }
 
     conflicts
+}
+
+pub fn endpoints_match(a: &NetworkServiceProxy, b: &NetworkServiceProxy) -> bool {
+    fmt_endpoint(a.http_enabled, &a.http_host, a.http_port)
+        == fmt_endpoint(b.http_enabled, &b.http_host, b.http_port)
+        && fmt_endpoint(a.https_enabled, &a.https_host, a.https_port)
+            == fmt_endpoint(b.https_enabled, &b.https_host, b.https_port)
+        && fmt_endpoint(a.socks_enabled, &a.socks_host, a.socks_port)
+            == fmt_endpoint(b.socks_enabled, &b.socks_host, b.socks_port)
+        && fmt_pac(a.pac_enabled, &a.pac_url) == fmt_pac(b.pac_enabled, &b.pac_url)
+}
+
+fn normalized_bypass(items: &[String]) -> Vec<String> {
+    let mut set: Vec<String> = items
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    set.sort();
+    set.dedup();
+    set
 }
 
 fn fmt_endpoint(enabled: bool, host: &Option<String>, port: Option<u16>) -> String {

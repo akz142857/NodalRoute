@@ -241,11 +241,10 @@ fn list_active_utun_with_ipv4() -> Vec<String> {
             } else {
                 None
             };
-        } else if let Some(ref iface) = current_utun {
-            if line.trim_start().starts_with("inet ") {
+        } else if let Some(ref iface) = current_utun
+            && line.trim_start().starts_with("inet ") {
                 found.push(iface.clone());
             }
-        }
     }
     found
 }

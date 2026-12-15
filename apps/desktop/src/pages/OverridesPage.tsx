@@ -1,7 +1,30 @@
-import React, { useEffect, useState } from "react";
-import { Layers, Plus, Pencil, Trash2, FolderInput, Eye, Copy } from "lucide-react";
+import React, { useEffect, useMemo, useState } from "react";
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  Ban,
+  Check,
+  ClipboardPaste,
+  Code2,
+  Copy,
+  Eye,
+  FolderInput,
+  Globe,
+  Layers,
+  Link2,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Shield,
+  SlidersHorizontal,
+  Sparkles,
+  Trash2,
+  Zap,
+} from "lucide-react";
 import type { CompilationOutput, OverrideLayer, ProfileMeta, RuleSetStatus } from "../types";
 import { api, formatError } from "../api";
+import { AppleSheet } from "../components/AppleSheet";
 
 interface Props {
   profiles: ProfileMeta[];
@@ -12,7 +35,217 @@ interface Props {
   onNotify: (msg: string) => void;
 }
 
-export const OverridesPage: React.FC<Props> = ({
+type MatchField = "domain_suffix" | "domain" | "domain_keyword" | "ip_cidr" | "process_name";
+type RouteActionKind = "proxy" | "direct" | "reject";
+type RulePosition = "prepend" | "append";
+
+interface VisualRuleDraft {
+  matchField: MatchField;
+  valuesText: string;
+  action: RouteActionKind;
+  proxyGroup: string;
+  position: RulePosition;
+}
+
+const MATCH_FIELD_OPTIONS: ReadonlyArray<{
+  value: MatchField;
+  label: string;
+  placeholder: string;
+  hint: string;
+}> = [
+  {
+    value: "domain_suffix",
+    label: "域名后缀（推荐）",
+    placeholder: "例如：perplexity.ai, github.com（可直接粘贴完整网址，自动提取域名）",
+    hint: "匹配该域名及其全部子域名",
+  },
+  {
+    value: "domain",
+    label: "精确域名",
+    placeholder: "例如：api.example.com, console.anthropic.com",
+    hint: "仅匹配完全一致的主机名",
+  },
+  {
+    value: "domain_keyword",
+    label: "域名关键词",
+    placeholder: "例如：openai, googleapis",
+    hint: "域名中包含任意关键词即命中",
+  },
+  {
+    value: "ip_cidr",
+    label: "IP / 网段",
+    placeholder: "例如：10.0.0.0/8, 192.168.10.0/24",
+    hint: "按目标 IP 或 CIDR 网段匹配",
+  },
+  {
+    value: "process_name",
+    label: "本机应用进程",
+    placeholder: "例如：Cursor, Antigravity, Slack",
+    hint: "按发起请求的进程名称匹配（建议开启 TUN）",
+  },
+];
+
+function extractAvailableProxyGroups(compiledJson: unknown): string[] {
+  if (!compiledJson || typeof compiledJson !== "object") return [];
+  const outbounds = (compiledJson as { outbounds?: unknown }).outbounds;
+  if (!Array.isArray(outbounds)) return [];
+
+  const groups: string[] = [];
+  for (const item of outbounds) {
+    if (!item || typeof item !== "object") continue;
+    const tag = (item as { tag?: unknown }).tag;
+    const type = (item as { type?: unknown }).type;
+    if (typeof tag !== "string" || typeof type !== "string") continue;
+    if (type === "selector" || type === "urltest") {
+      groups.push(tag);
+    }
+  }
+
+  groups.sort((a, b) => {
+    const rank = (name: string) => {
+      const low = name.toLowerCase();
+      if (low.includes("ai")) return 0;
+      if (low.includes("manual") || low.includes("proxy") || low.includes("节点")) return 1;
+      if (low === "global") return 2;
+      return 3;
+    };
+    return rank(a) - rank(b);
+  });
+
+  return groups;
+}
+
+function sanitizeVisualValues(matchField: MatchField, rawText: string): string[] {
+  const tokens = rawText
+    .split(/[\n,，;；]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const out: string[] = [];
+  const seen = new Set<string>();
+
+  for (let tok of tokens) {
+    if (matchField === "domain_suffix" || matchField === "domain") {
+      // Allow pasting full URLs like https://console.anthropic.com/settings?tab=1
+      if (/^https?:\/\//i.test(tok)) {
+        try {
+          tok = new URL(tok).hostname;
+        } catch {
+          tok = tok.replace(/^https?:\/\//i, "");
+        }
+      }
+      tok = tok.split("/")[0].split("?")[0].split("#")[0];
+      tok = tok.replace(/:\d+$/, "");
+      tok = tok.replace(/^\*\./, "").replace(/^\.+/, "").toLowerCase().trim();
+    } else if (matchField === "domain_keyword") {
+      tok = tok.toLowerCase();
+    }
+    if (tok && !seen.has(tok)) {
+      seen.add(tok);
+      out.push(tok);
+    }
+  }
+  return out;
+}
+
+function compileVisualRuleToYaml(draft: VisualRuleDraft, values: string[]): string {
+  const key = draft.position === "append" ? "rules+" : "+rules";
+  const serializedValues = JSON.stringify(values);
+  if (draft.action === "reject") {
+    return `route:\n  ${key}:\n    - ${draft.matchField}: ${serializedValues}\n      action: reject`;
+  }
+  const outbound = draft.action === "direct" ? "direct" : draft.proxyGroup || "Proxy";
+  return `route:\n  ${key}:\n    - ${draft.matchField}: ${serializedValues}\n      outbound: ${JSON.stringify(outbound)}`;
+}
+
+function tryParseYamlToVisualRule(content: string): VisualRuleDraft | null {
+  const trimmed = content.trim();
+  const posMatch = trimmed.match(/^route:\s*\n\s*(\+rules|rules\+):\s*\n([\s\S]+)$/);
+  if (!posMatch) return null;
+  const position: RulePosition = posMatch[1] === "rules+" ? "append" : "prepend";
+  const body = posMatch[2];
+
+  // Only treat as simple visual rule when there is a single list entry
+  const entryCount = (body.match(/^\s*-\s+/gm) ?? []).length;
+  if (entryCount !== 1) return null;
+
+  const fieldMatch = body.match(
+    /-\s*(domain_suffix|domain|domain_keyword|ip_cidr|process_name):\s*(\[[^\]]+\])/,
+  );
+  if (!fieldMatch) return null;
+
+  let parsedVals: unknown;
+  try {
+    parsedVals = JSON.parse(fieldMatch[2]);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parsedVals) || !parsedVals.every((v) => typeof v === "string")) {
+    return null;
+  }
+
+  const isReject = /\baction:\s*["']?reject["']?/.test(body);
+  const outMatch = body.match(/\boutbound:\s*(?:"([^"]+)"|'([^']+)'|([^\s#]+))/);
+  if (!isReject && !outMatch) return null;
+
+  const outbound = outMatch ? (outMatch[1] ?? outMatch[2] ?? outMatch[3] ?? "") : "";
+  const action: RouteActionKind = isReject
+    ? "reject"
+    : outbound.toLowerCase() === "direct"
+      ? "direct"
+      : "proxy";
+
+  return {
+    matchField: fieldMatch[1] as MatchField,
+    valuesText: (parsedVals as string[]).join(", "),
+    action,
+    proxyGroup: action === "proxy" ? outbound : "",
+    position,
+  };
+}
+
+function summarizeLayer(ov: OverrideLayer): {
+  label: string;
+  toneClass: string;
+} {
+  if (ov.kind === "js_script") {
+    return {
+      label: "JS 沙箱脚本",
+      toneClass: "bg-[var(--ds-indigo)]/14 text-[var(--ds-indigo)]",
+    };
+  }
+  if (ov.kind === "json_patch") {
+    return {
+      label: "JSON 补丁",
+      toneClass: "bg-black/6 text-[var(--ds-text-secondary)] dark:bg-white/10",
+    };
+  }
+  const parsed = tryParseYamlToVisualRule(ov.content);
+  if (parsed) {
+    if (parsed.action === "reject") {
+      return {
+        label: "拦截屏蔽",
+        toneClass: "bg-[var(--ds-red)]/14 text-[var(--ds-red)]",
+      };
+    }
+    if (parsed.action === "direct") {
+      return {
+        label: "强制直连",
+        toneClass: "bg-[var(--ds-green)]/14 text-[var(--ds-green)]",
+      };
+    }
+    return {
+      label: `走 ${parsed.proxyGroup || "代理"}`,
+      toneClass: "bg-[var(--ds-accent)]/14 text-[var(--ds-accent)]",
+    };
+  }
+  return {
+    label: "YAML 规则",
+    toneClass: "bg-black/6 text-[var(--ds-text-secondary)] dark:bg-white/10",
+  };
+}
+
+export const OverridesPage: React.FC<Props> = React.memo(({
   profiles,
   activeProfileId,
   inspectTargetId,
@@ -23,8 +256,20 @@ export const OverridesPage: React.FC<Props> = ({
   const [selectedPid, setSelectedPid] = useState(
     inspectTargetId ?? activeProfileId ?? profiles[0]?.id ?? "",
   );
+  const [builderMode, setBuilderMode] = useState<"visual" | "code">("visual");
   const [editingOvId, setEditingOvId] = useState<string | null>(null);
-  const [ovName, setOvName] = useState("自定义规则前置");
+
+  // Zero-code Visual Rule Builder state
+  const [visualName, setVisualName] = useState("");
+  const [visualField, setVisualField] = useState<MatchField>("domain_suffix");
+  const [visualValues, setVisualValues] = useState("");
+  const [visualAction, setVisualAction] = useState<RouteActionKind>("proxy");
+  const [visualProxyGroup, setVisualProxyGroup] = useState("");
+  const [visualPosition, setVisualPosition] = useState<RulePosition>("prepend");
+  const [visualScope, setVisualScope] = useState<"global" | "profile">("global");
+
+  // Advanced Code / Script Editor state
+  const [ovName, setOvName] = useState("自定义高级规则");
   const [ovScope, setOvScope] = useState<"global" | "profile">("global");
   const [ovKind, setOvKind] = useState<"yaml_patch" | "json_patch" | "js_script">("yaml_patch");
   const [ovContent, setOvContent] = useState(
@@ -33,10 +278,50 @@ export const OverridesPage: React.FC<Props> = ({
 
   const [preview, setPreview] = useState<CompilationOutput | null>(null);
   const [ruleSets, setRuleSets] = useState<RuleSetStatus[]>([]);
-  const [previewTab, setPreviewTab] = useState<"json" | "diff" | "provenance" | "ruleset">("json");
+  const [previewTab, setPreviewTab] = useState<"json" | "diff" | "provenance" | "ruleset">("provenance");
+
+  // Secondary Sheets (keeps main workspace clutter-free)
+  const [remoteOpen, setRemoteOpen] = useState(false);
+  const [remoteUrl, setRemoteUrl] = useState("");
+  const [remoteUseProxy, setRemoteUseProxy] = useState(false);
+  const [importingUrl, setImportingUrl] = useState(false);
+
+  const [migrateOpen, setMigrateOpen] = useState(false);
   const [cpDir, setCpDir] = useState("");
 
+  const [refreshingId, setRefreshingId] = useState<string | null>(null);
+  const [copiedJson, setCopiedJson] = useState(false);
+
   const effectivePid = selectedPid || activeProfileId || profiles[0]?.id || "";
+
+  const availableGroups = useMemo(
+    () => extractAvailableProxyGroups(preview?.compiled_json),
+    [preview?.compiled_json],
+  );
+
+  const effectiveProxyGroup = visualProxyGroup || availableGroups[0] || "Proxy";
+  const aiPreferredGroup =
+    availableGroups.find((g) => g.toLowerCase().includes("ai")) ?? availableGroups[0] ?? "Proxy";
+  const mainProxyGroup =
+    availableGroups.find((g) => {
+      const low = g.toLowerCase();
+      return low.includes("manual") || low.includes("proxy") || low.includes("节点");
+    }) ??
+    availableGroups[0] ??
+    "Proxy";
+
+  const sanitizedValues = useMemo(
+    () => sanitizeVisualValues(visualField, visualValues),
+    [visualField, visualValues],
+  );
+
+  const autoRuleName = useMemo(() => {
+    const sample = sanitizedValues[0] ?? "自定义目标";
+    const suffix = sanitizedValues.length > 1 ? ` 等 ${sanitizedValues.length} 项` : "";
+    if (visualAction === "direct") return `直连：${sample}${suffix}`;
+    if (visualAction === "reject") return `拦截：${sample}${suffix}`;
+    return `走 ${effectiveProxyGroup}：${sample}${suffix}`;
+  }, [sanitizedValues, visualAction, effectiveProxyGroup]);
 
   const runPreview = async (pid: string) => {
     if (!pid) return;
@@ -58,36 +343,166 @@ export const OverridesPage: React.FC<Props> = ({
     }
   }, [inspectTargetId, profiles.length]);
 
-  const handleSaveOverride = async () => {
+  const resetVisualForm = () => {
+    setEditingOvId(null);
+    setVisualName("");
+    setVisualValues("");
+  };
+
+  const handleSaveVisualRule = async () => {
+    if (sanitizedValues.length === 0) {
+      onNotify("请先输入至少一个域名、IP 或应用进程名");
+      return;
+    }
+    const content = compileVisualRuleToYaml(
+      {
+        matchField: visualField,
+        valuesText: visualValues,
+        action: visualAction,
+        proxyGroup: effectiveProxyGroup,
+        position: visualPosition,
+      },
+      sanitizedValues,
+    );
+    const finalName = visualName.trim() || autoRuleName;
     try {
+      const existing = editingOvId ? overrides.find((o) => o.id === editingOvId) : undefined;
       await api.saveOverride({
         id: editingOvId ?? `ov-${Date.now()}`,
-        name: ovName,
-        scope: ovScope,
-        profile_id: ovScope === "profile" ? effectivePid || null : null,
-        kind: ovKind,
-        enabled: true,
-        order: editingOvId
-          ? overrides.find((o) => o.id === editingOvId)?.order ?? overrides.length + 1
-          : overrides.length + 1,
-        content: ovContent,
+        name: finalName,
+        scope: visualScope,
+        profile_id: visualScope === "profile" ? effectivePid || null : null,
+        kind: "yaml_patch",
+        enabled: existing?.enabled ?? true,
+        order: existing?.order ?? overrides.length + 1,
+        content,
+        remote_url: null,
         updated_at: new Date().toISOString(),
       });
-      setEditingOvId(null);
+      resetVisualForm();
       await onRefreshData();
       if (effectivePid) await runPreview(effectivePid);
-      onNotify(editingOvId ? "覆写层已更新并重编译" : "覆写层已添加");
+      onNotify(
+        editingOvId
+          ? `规则「${finalName}」已更新并重新编译校验通过`
+          : `规则「${finalName}」已添加（刷新订阅永不丢失）`,
+      );
     } catch (e) {
       onNotify(formatError(e));
     }
   };
 
+  const handleSaveCodeOverride = async () => {
+    try {
+      const existing = editingOvId ? overrides.find((o) => o.id === editingOvId) : undefined;
+      await api.saveOverride({
+        id: editingOvId ?? `ov-${Date.now()}`,
+        name: ovName.trim() || "高级覆写层",
+        scope: ovScope,
+        profile_id: ovScope === "profile" ? effectivePid || null : null,
+        kind: ovKind,
+        enabled: existing?.enabled ?? true,
+        order: existing?.order ?? overrides.length + 1,
+        content: ovContent,
+        remote_url: existing?.remote_url ?? null,
+        updated_at: new Date().toISOString(),
+      });
+      setEditingOvId(null);
+      await onRefreshData();
+      if (effectivePid) await runPreview(effectivePid);
+      onNotify(editingOvId ? "覆写脚本已更新并重编译" : "高级覆写层已添加");
+    } catch (e) {
+      onNotify(formatError(e));
+    }
+  };
+
+  const applyQuickScenario = (scenario: "corp_direct" | "ai_route" | "block_ads" | "dev_boost") => {
+    setBuilderMode("visual");
+    setEditingOvId(null);
+    setVisualPosition("prepend");
+    setVisualScope("global");
+    if (scenario === "corp_direct") {
+      setVisualName("公司内网与私有网段直连");
+      setVisualField("ip_cidr");
+      setVisualValues("10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16");
+      setVisualAction("direct");
+    } else if (scenario === "ai_route") {
+      setVisualName(`常用 AI 工具走 ${aiPreferredGroup}`);
+      setVisualField("domain_suffix");
+      setVisualValues("perplexity.ai, cursor.sh, poe.com, x.ai");
+      setVisualAction("proxy");
+      setVisualProxyGroup(aiPreferredGroup);
+    } else if (scenario === "block_ads") {
+      setVisualName("屏蔽常见广告与追踪域名");
+      setVisualField("domain_suffix");
+      setVisualValues("doubleclick.net, adservice.google.com, pagead2.googlesyndication.com");
+      setVisualAction("reject");
+    } else {
+      setVisualName(`GitHub 与开发依赖走 ${mainProxyGroup}`);
+      setVisualField("domain_suffix");
+      setVisualValues("github.com, githubusercontent.com, npmjs.org, pypi.org");
+      setVisualAction("proxy");
+      setVisualProxyGroup(mainProxyGroup);
+    }
+  };
+
+  const handleImportRemoteOverride = async () => {
+    const trimmed = remoteUrl.trim();
+    if (!trimmed) return;
+    setImportingUrl(true);
+    try {
+      const layer = await api.importOverrideUrl(
+        "",
+        trimmed,
+        ovScope,
+        ovScope === "profile" ? effectivePid || null : null,
+        remoteUseProxy,
+      );
+      setRemoteUrl("");
+      setRemoteOpen(false);
+      await onRefreshData();
+      if (effectivePid) await runPreview(effectivePid);
+      onNotify(`已导入远程覆写「${layer.name}」`);
+    } catch (e) {
+      onNotify(formatError(e));
+    } finally {
+      setImportingUrl(false);
+    }
+  };
+
+  const handleRefreshRemoteOverride = async (ov: OverrideLayer) => {
+    setRefreshingId(ov.id);
+    try {
+      await api.refreshOverride(ov.id, remoteUseProxy);
+      await onRefreshData();
+      if (effectivePid) await runPreview(effectivePid);
+      onNotify(`远程覆写「${ov.name}」已刷新并重编译`);
+    } catch (e) {
+      onNotify(formatError(e));
+    } finally {
+      setRefreshingId(null);
+    }
+  };
+
   const handleEditOverride = (ov: OverrideLayer) => {
     setEditingOvId(ov.id);
-    setOvName(ov.name);
-    setOvScope(ov.scope);
-    setOvKind(ov.kind);
-    setOvContent(ov.content);
+    const parsed = ov.kind === "yaml_patch" ? tryParseYamlToVisualRule(ov.content) : null;
+    if (parsed) {
+      setBuilderMode("visual");
+      setVisualName(ov.name);
+      setVisualField(parsed.matchField);
+      setVisualValues(parsed.valuesText);
+      setVisualAction(parsed.action);
+      setVisualProxyGroup(parsed.proxyGroup);
+      setVisualPosition(parsed.position);
+      setVisualScope(ov.scope);
+    } else {
+      setBuilderMode("code");
+      setOvName(ov.name);
+      setOvScope(ov.scope);
+      setOvKind(ov.kind);
+      setOvContent(ov.content);
+    }
   };
 
   const handleToggleOverride = async (ov: OverrideLayer) => {
@@ -100,10 +515,53 @@ export const OverridesPage: React.FC<Props> = ({
     }
   };
 
+  const sortedOverrides = [...overrides].sort((a, b) => a.order - b.order);
+
+  const handleMoveOverride = async (idx: number, delta: -1 | 1) => {
+    const targetIdx = idx + delta;
+    if (targetIdx < 0 || targetIdx >= sortedOverrides.length) return;
+    const curr = sortedOverrides[idx];
+    const swap = sortedOverrides[targetIdx];
+    const now = new Date().toISOString();
+    try {
+      await api.saveOverride({ ...curr, order: swap.order, updated_at: now });
+      await api.saveOverride({ ...swap, order: curr.order, updated_at: now });
+      await onRefreshData();
+      if (effectivePid) await runPreview(effectivePid);
+    } catch (e) {
+      onNotify(formatError(e));
+    }
+  };
+
+  const applyCodeTemplate = (tpl: "prepend_rule" | "block_ads" | "js_main") => {
+    setEditingOvId(null);
+    if (tpl === "prepend_rule") {
+      setOvName("公司内网直连前置");
+      setOvKind("yaml_patch");
+      setOvContent(
+        "route:\n  +rules:\n    - domain_suffix: [\"internal.corp\"]\n      outbound: direct",
+      );
+    } else if (tpl === "block_ads") {
+      setOvName("拒绝广告域名");
+      setOvKind("yaml_patch");
+      setOvContent(
+        "route:\n  +rules:\n    - domain_suffix: [\"doubleclick.net\", \"adservice.google.com\"]\n      action: reject",
+      );
+    } else {
+      setOvName("JS 沙箱自定义脚本");
+      setOvKind("js_script");
+      setOvContent(
+        "function main(config) {\n  config.route = config.route || {};\n  config.route.rules = config.route.rules || [];\n  config.route.rules.unshift({ domain_suffix: [\"example.com\"], outbound: \"direct\" });\n  return config;\n}",
+      );
+    }
+  };
+
   const handleImportClashParty = async () => {
     if (!cpDir.trim()) return;
     try {
       const [p, o] = await api.importClashPartyDir(cpDir.trim());
+      setMigrateOpen(false);
+      setCpDir("");
       await onRefreshData();
       onNotify(`已从 Clash Party 导入 ${p} 个配置与 ${o} 个覆写`);
     } catch (e) {
@@ -111,312 +569,839 @@ export const OverridesPage: React.FC<Props> = ({
     }
   };
 
+  const handleCopyCompiledJson = () => {
+    if (!preview) return;
+    navigator.clipboard.writeText(preview.compiled_pretty);
+    setCopiedJson(true);
+    window.setTimeout(() => setCopiedJson(false), 1800);
+    onNotify("已复制编译后的 sing-box JSON");
+  };
+
+  const currentFieldMeta =
+    MATCH_FIELD_OPTIONS.find((m) => m.value === visualField) ?? MATCH_FIELD_OPTIONS[0];
+
   return (
-    <div className="mx-auto max-w-5xl space-y-5">
-      {/* Header + Profile Selector + Clash Party Migration */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
+    <div className="hig-bento-scope mx-auto max-w-5xl space-y-6 pb-4">
+      {/* Apple HIG Page Header */}
+      <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-[18px] font-semibold tracking-tight">覆写与配置编译</h1>
-          <p className="text-xs text-[var(--ds-text-secondary)]">
-            支持 Clash Party +rules / rules+ / ! 强制替换 / 隔离 JS 沙箱，订阅刷新不丢失本地修改
+          <h1 className="text-[20px] font-semibold tracking-tight">自定义分流与覆写</h1>
+          <p className="mt-0.5 text-[12px] text-[var(--ds-text-secondary)]">
+            不用写代码，直接指定域名或应用走代理、直连或拦截；刷新远程订阅时个人规则永不丢失
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
-          <div className="flex items-center gap-1.5 rounded-lg border hig-hairline bg-[var(--ds-surface-elevated)] px-2.5 py-1">
-            <FolderInput className="h-3.5 w-3.5 text-[var(--ds-text-secondary)]" />
-            <input
-              value={cpDir}
-              onChange={(e) => setCpDir(e.target.value)}
-              placeholder="Clash Party 数据目录"
-              className="w-36 bg-transparent text-xs focus:outline-none"
-            />
-            <button
-              onClick={handleImportClashParty}
-              className="text-xs font-medium text-[var(--ds-accent)] hover:underline"
+        <div className="flex flex-wrap items-center gap-2">
+          {profiles.length > 0 && (
+            <select
+              aria-label="选择生效预览配置"
+              value={effectivePid}
+              onChange={(e) => {
+                setSelectedPid(e.target.value);
+                runPreview(e.target.value);
+              }}
+              className="hig-bezel h-7 rounded-lg px-2.5 text-[11.5px] font-medium"
             >
-              迁移
-            </button>
-          </div>
-
-          <select
-            value={effectivePid}
-            onChange={(e) => {
-              setSelectedPid(e.target.value);
-              runPreview(e.target.value);
-            }}
-            className="rounded-lg border hig-hairline bg-[var(--ds-surface-elevated)] px-2.5 py-1.5 text-xs"
-          >
-            {profiles.map((p) => (
-              <option key={p.id} value={p.id}>
-                预览目标：{p.name}
-              </option>
-            ))}
-          </select>
+              {profiles.map((p) => (
+                <option key={p.id} value={p.id}>
+                  预览：{p.name}
+                </option>
+              ))}
+            </select>
+          )}
 
           <button
-            onClick={() => runPreview(effectivePid)}
-            className="flex items-center gap-1.5 rounded-lg border hig-hairline bg-[var(--ds-surface-elevated)] px-3 py-1.5 text-xs font-medium"
+            type="button"
+            onClick={() => setRemoteOpen(true)}
+            className="hig-bezel inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-[11.5px] font-medium text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
           >
-            <Eye className="h-3.5 w-3.5 text-[var(--ds-accent)]" />
-            编译预览
+            <Link2 className="h-3.5 w-3.5 text-[var(--ds-accent)]" />
+            远程脚本
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setMigrateOpen(true)}
+            className="hig-bezel inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-[11.5px] font-medium text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
+          >
+            <FolderInput className="h-3.5 w-3.5" />
+            迁移导入
           </button>
         </div>
       </div>
 
-      {/* 2-Column Spacious Override Workbench */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-        {/* Left: Override Layers + Editor (5 cols) */}
-        <div className="space-y-4 lg:col-span-5">
-          <div className="rounded-2xl border hig-hairline bg-[var(--ds-surface-elevated)]/65 p-4 space-y-3">
-            <div className="flex items-center justify-between">
-              <span className="flex items-center gap-2 text-[13px] font-medium">
-                <Layers className="h-4 w-4 text-[var(--ds-accent)]" />
-                覆写规则编辑
-              </span>
-              {editingOvId && (
+      {/* 2-Column Apple Progressive-Disclosure Workbench */}
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+        {/* Left: Zero-Code Rule Builder + Active Rules List (5 cols) */}
+        <div className="space-y-5 lg:col-span-5">
+          {/* Rule Builder Card (Visual by default, Code on demand) */}
+          <section aria-labelledby="sec-rule-builder">
+            <div className="mb-2 flex items-center justify-between px-1">
+              <h2 id="sec-rule-builder" className="hig-section-header">
+                {editingOvId ? "正在编辑规则" : "添加自定义规则"}
+              </h2>
+              <div className="inline-flex rounded-lg bg-black/6 p-0.5 text-[11px] dark:bg-white/8">
                 <button
-                  onClick={() => setEditingOvId(null)}
-                  className="text-xs text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
+                  type="button"
+                  onClick={() => setBuilderMode("visual")}
+                  className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition ${
+                    builderMode === "visual"
+                      ? "bg-[var(--ds-surface-elevated)] text-[var(--ds-text-primary)] shadow-2xs"
+                      : "text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
+                  }`}
                 >
-                  取消编辑
+                  <SlidersHorizontal className="h-3 w-3" />
+                  可视化
                 </button>
-              )}
-            </div>
-
-            <div className="flex gap-2">
-              <input
-                value={ovName}
-                onChange={(e) => setOvName(e.target.value)}
-                className="min-w-0 flex-1 rounded-lg border hig-hairline bg-[var(--ds-surface)] px-2.5 py-1.5 text-xs"
-              />
-              <select
-                value={ovScope}
-                onChange={(e) => setOvScope(e.target.value as "global" | "profile")}
-                className="rounded-lg border hig-hairline bg-[var(--ds-surface)] px-2 py-1.5 text-xs"
-              >
-                <option value="global">全局</option>
-                <option value="profile">当前订阅</option>
-              </select>
-              <select
-                value={ovKind}
-                onChange={(e) =>
-                  setOvKind(e.target.value as "yaml_patch" | "json_patch" | "js_script")
-                }
-                className="rounded-lg border hig-hairline bg-[var(--ds-surface)] px-2 py-1.5 text-xs"
-              >
-                <option value="yaml_patch">YAML</option>
-                <option value="json_patch">JSON</option>
-                <option value="js_script">JS 沙箱</option>
-              </select>
-            </div>
-
-            <textarea
-              rows={7}
-              value={ovContent}
-              onChange={(e) => setOvContent(e.target.value)}
-              className="mono w-full rounded-xl border hig-hairline bg-[var(--ds-surface)] p-3 text-xs"
-            />
-
-            <button
-              onClick={handleSaveOverride}
-              className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-[var(--ds-accent)] py-2 text-xs font-medium text-[var(--ds-on-accent)]"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              {editingOvId ? "更新覆写层并预览" : "添加覆写层"}
-            </button>
-          </div>
-
-          <div className="rounded-2xl border hig-hairline bg-[var(--ds-surface-elevated)]/65 p-4 space-y-2">
-            <div className="text-xs font-medium text-[var(--ds-text-secondary)]">
-              已配置覆写层 ({overrides.length})
-            </div>
-            {overrides.map((ov) => (
-              <div
-                key={ov.id}
-                className={`flex items-center justify-between rounded-xl border px-3 py-2 text-xs ${
-                  editingOvId === ov.id
-                    ? "border-[var(--ds-accent)] bg-[var(--ds-accent)]/10"
-                    : "hig-hairline bg-[var(--ds-surface)]/80"
-                }`}
-              >
-                <div className="min-w-0 truncate">
-                  <span className="font-medium">{ov.name}</span>
-                  <span className="ml-2 rounded bg-black/6 px-1.5 py-0.5 text-[10px] text-[var(--ds-text-secondary)] dark:bg-white/10">
-                    {ov.scope} · {ov.kind}
-                  </span>
-                </div>
-                <div className="flex shrink-0 items-center gap-2">
-                  <button
-                    onClick={() => handleEditOverride(ov)}
-                    className="text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
-                    title="编辑"
-                  >
-                    <Pencil className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    onClick={() => handleToggleOverride(ov)}
-                    className={`rounded px-2 py-0.5 text-[11px] ${
-                      ov.enabled
-                        ? "bg-[var(--ds-green)]/15 text-[var(--ds-green)]"
-                        : "bg-black/6 text-[var(--ds-text-secondary)] dark:bg-white/10"
-                    }`}
-                  >
-                    {ov.enabled ? "启用" : "停用"}
-                  </button>
-                  <button
-                    onClick={async () => {
-                      await api.deleteOverride(ov.id);
-                      await onRefreshData();
-                      if (effectivePid) await runPreview(effectivePid);
-                    }}
-                    className="text-[var(--ds-text-secondary)] hover:text-[var(--ds-red)]"
-                    title="删除"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => setBuilderMode("code")}
+                  className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition ${
+                    builderMode === "code"
+                      ? "bg-[var(--ds-surface-elevated)] text-[var(--ds-text-primary)] shadow-2xs"
+                      : "text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
+                  }`}
+                >
+                  <Code2 className="h-3 w-3" />
+                  高级脚本
+                </button>
               </div>
-            ))}
-            {overrides.length === 0 && (
-              <div className="py-4 text-center text-xs text-[var(--ds-text-secondary)]">
-                暂无覆写层，可在上方添加
-              </div>
-            )}
-          </div>
-        </div>
+            </div>
 
-        {/* Right: Compiler Preview & Provenance (7 cols) */}
-        <div className="rounded-2xl border hig-hairline bg-[var(--ds-surface-elevated)]/65 p-4 lg:col-span-7 flex flex-col">
-          {preview ? (
-            <div className="flex flex-1 flex-col space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex gap-1 rounded-lg bg-black/6 p-0.5 text-xs dark:bg-white/8">
-                  {(
-                    [
-                      ["json", "sing-box JSON"],
-                      ["diff", `Diff (${preview.diff_from_previous.length})`],
-                      ["provenance", `规则溯源 (${preview.provenance.length})`],
-                      ["ruleset", `.srs (${ruleSets.length})`],
-                    ] as const
-                  ).map(([tab, label]) => (
+            {builderMode === "visual" ? (
+              <div className="hig-card space-y-3.5 rounded-2xl p-4">
+                {/* 1-Click Common Scenarios (Zero Typing) */}
+                <div>
+                  <div className="mb-1.5 text-[11px] font-medium text-[var(--ds-text-secondary)]">
+                    常用场景一键填入
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
                     <button
-                      key={tab}
-                      onClick={() => setPreviewTab(tab)}
-                      className={`rounded-md px-2.5 py-1 font-medium transition ${
-                        previewTab === tab
-                          ? "bg-[var(--ds-surface)] text-[var(--ds-text-primary)] shadow-xs"
-                          : "text-[var(--ds-text-secondary)]"
-                      }`}
+                      type="button"
+                      onClick={() => applyQuickScenario("ai_route")}
+                      className="hig-bezel flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-left text-[11.5px] font-medium"
                     >
-                      {label}
+                      <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--ds-indigo)]" />
+                      <span className="truncate">AI 工具专线</span>
                     </button>
-                  ))}
+                    <button
+                      type="button"
+                      onClick={() => applyQuickScenario("dev_boost")}
+                      className="hig-bezel flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-left text-[11.5px] font-medium"
+                    >
+                      <Zap className="h-3.5 w-3.5 shrink-0 text-[var(--ds-accent)]" />
+                      <span className="truncate">GitHub 加速</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => applyQuickScenario("corp_direct")}
+                      className="hig-bezel flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-left text-[11.5px] font-medium"
+                    >
+                      <Globe className="h-3.5 w-3.5 shrink-0 text-[var(--ds-green)]" />
+                      <span className="truncate">内网网段直连</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => applyQuickScenario("block_ads")}
+                      className="hig-bezel flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-left text-[11.5px] font-medium"
+                    >
+                      <Shield className="h-3.5 w-3.5 shrink-0 text-[var(--ds-red)]" />
+                      <span className="truncate">屏蔽广告追踪</span>
+                    </button>
+                  </div>
                 </div>
-                <button
-                  onClick={() => {
-                    navigator.clipboard.writeText(preview.compiled_pretty);
-                    onNotify("已复制编译后的 sing-box JSON");
-                  }}
-                  className="flex items-center gap-1 rounded-md border hig-hairline px-2 py-1 text-[11px] text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
-                >
-                  <Copy className="h-3 w-3" />
-                  复制 JSON
-                </button>
-              </div>
 
-              {preview.warnings.length > 0 && (
-                <div className="rounded-lg bg-[var(--ds-amber)]/10 p-2.5 text-xs">
-                  {preview.warnings.map((w, i) => (
-                    <div key={i}>• {w}</div>
-                  ))}
+                <div className="h-px bg-[var(--ds-separator)]" />
+
+                {/* Step 1: Match Type + Target Input */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="visual-field-select"
+                      className="text-[11.5px] font-medium text-[var(--ds-text-secondary)]"
+                    >
+                      当访问以下目标时
+                    </label>
+                    <select
+                      id="visual-field-select"
+                      value={visualField}
+                      onChange={(e) => setVisualField(e.target.value as MatchField)}
+                      className="hig-bezel h-6 rounded-md px-2 text-[11px] font-medium"
+                    >
+                      {MATCH_FIELD_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <textarea
+                    rows={2}
+                    value={visualValues}
+                    onChange={(e) => setVisualValues(e.target.value)}
+                    placeholder={currentFieldMeta.placeholder}
+                    className="hig-input w-full rounded-xl px-3 py-2 text-[12px] leading-relaxed"
+                  />
+                  <div className="flex items-center justify-between text-[10.5px] text-[var(--ds-text-secondary)]">
+                    <span>{currentFieldMeta.hint}（多个用逗号或换行分隔）</span>
+                    {sanitizedValues.length > 0 && (
+                      <span className="mono shrink-0 text-[var(--ds-accent)]">
+                        已识别 {sanitizedValues.length} 项
+                      </span>
+                    )}
+                  </div>
                 </div>
-              )}
 
-              {previewTab === "json" && (
-                <pre className="mono max-h-[30rem] flex-1 overflow-auto rounded-xl bg-[var(--ds-surface)] p-3 text-[11px]">
-                  {preview.compiled_pretty}
-                </pre>
-              )}
+                {/* Step 2: Action Picker (Proxy / Direct / Reject) */}
+                <div className="space-y-2">
+                  <div className="text-[11.5px] font-medium text-[var(--ds-text-secondary)]">
+                    执行分流动作
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {(
+                      [
+                        {
+                          key: "proxy",
+                          label: "走代理",
+                          icon: <Globe className="h-3.5 w-3.5" />,
+                          activeCls:
+                            "bg-[var(--ds-accent)]/14 text-[var(--ds-accent)] ring-1 ring-[var(--ds-accent)]/55",
+                        },
+                        {
+                          key: "direct",
+                          label: "直连",
+                          icon: <Zap className="h-3.5 w-3.5" />,
+                          activeCls:
+                            "bg-[var(--ds-green)]/14 text-[var(--ds-green)] ring-1 ring-[var(--ds-green)]/55",
+                        },
+                        {
+                          key: "reject",
+                          label: "拦截屏蔽",
+                          icon: <Ban className="h-3.5 w-3.5" />,
+                          activeCls:
+                            "bg-[var(--ds-red)]/14 text-[var(--ds-red)] ring-1 ring-[var(--ds-red)]/55",
+                        },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.key}
+                        type="button"
+                        onClick={() => setVisualAction(opt.key)}
+                        className={`flex h-9 items-center justify-center gap-1.5 rounded-xl text-[12px] font-medium transition ${
+                          visualAction === opt.key
+                            ? opt.activeCls
+                            : "hig-bezel text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
+                        }`}
+                      >
+                        {opt.icon}
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
 
-              {previewTab === "diff" && (
-                <div className="max-h-[30rem] space-y-1 overflow-auto text-xs">
-                  {preview.diff_from_previous.map((d, i) => (
-                    <div key={i} className="mono rounded-lg bg-[var(--ds-surface)] px-3 py-1.5">
-                      <span className="mr-2 font-semibold text-[var(--ds-amber)]">[{d.kind}]</span>
-                      {d.path}: {d.before ?? "-"} → {d.after ?? "-"}
-                    </div>
-                  ))}
-                  {preview.diff_from_previous.length === 0 && (
-                    <div className="py-8 text-center text-[var(--ds-text-secondary)]">
-                      与上一可用版一致
+                  {visualAction === "proxy" && (
+                    <div className="flex items-center justify-between gap-2 pt-0.5">
+                      <span className="text-[11.5px] text-[var(--ds-text-secondary)]">
+                        指定出口策略组
+                      </span>
+                      <select
+                        aria-label="指定出口策略组"
+                        value={effectiveProxyGroup}
+                        onChange={(e) => setVisualProxyGroup(e.target.value)}
+                        className="hig-input h-7 max-w-[200px] flex-1 rounded-lg px-2.5 text-[11.5px] font-medium"
+                      >
+                        {(availableGroups.length > 0 ? availableGroups : ["Proxy"]).map((g) => (
+                          <option key={g} value={g}>
+                            {g}
+                          </option>
+                        ))}
+                      </select>
                     </div>
                   )}
                 </div>
-              )}
 
-              {previewTab === "provenance" && (
-                <div className="max-h-[30rem] space-y-1 overflow-auto text-xs">
-                  {preview.provenance.map((r) => (
-                    <div
-                      key={r.index}
-                      className="flex items-center justify-between rounded-lg bg-[var(--ds-surface)] px-3 py-1.5"
-                    >
-                      <span className="mono truncate">
-                        #{r.index} {r.summary}
-                      </span>
-                      <span className="ml-3 shrink-0 rounded bg-black/6 px-2 py-0.5 text-[11px] text-[var(--ds-accent)] dark:bg-white/10">
-                        {r.origin.origin}
-                        {"name" in r.origin ? `: ${r.origin.name}` : ""}
-                      </span>
-                    </div>
-                  ))}
+                {/* Step 3: Optional Name + Priority & Scope */}
+                <div className="grid grid-cols-2 gap-2">
+                  <select
+                    aria-label="规则优先级"
+                    value={visualPosition}
+                    onChange={(e) => setVisualPosition(e.target.value as RulePosition)}
+                    className="hig-input h-8 rounded-xl px-2.5 text-[11.5px]"
+                  >
+                    <option value="prepend">优先匹配（置顶生效）</option>
+                    <option value="append">兜底匹配（末尾生效）</option>
+                  </select>
+                  <select
+                    aria-label="生效范围"
+                    value={visualScope}
+                    onChange={(e) => setVisualScope(e.target.value as "global" | "profile")}
+                    className="hig-input h-8 rounded-xl px-2.5 text-[11.5px]"
+                  >
+                    <option value="global">对所有订阅生效</option>
+                    <option value="profile">仅对当前订阅生效</option>
+                  </select>
                 </div>
-              )}
 
-              {previewTab === "ruleset" && (
-                <div className="max-h-[30rem] space-y-1.5 overflow-auto text-xs">
-                  {ruleSets.map((rs) => (
-                    <div
-                      key={rs.tag}
-                      className="flex items-center justify-between rounded-lg bg-[var(--ds-surface)] px-3 py-2"
+                <input
+                  value={visualName}
+                  onChange={(e) => setVisualName(e.target.value)}
+                  placeholder={`备注名称（可选，默认：${autoRuleName}）`}
+                  className="hig-input w-full rounded-xl px-3 py-1.5 text-[12px]"
+                />
+
+                {/* Plain-Chinese Live Effect Preview */}
+                {sanitizedValues.length > 0 && (
+                  <div className="rounded-xl bg-black/5 px-3 py-2 text-[11.5px] leading-relaxed text-[var(--ds-text-secondary)] dark:bg-white/6">
+                    <span className="font-medium text-[var(--ds-text-primary)]">生效效果：</span>
+                    访问{" "}
+                    <span className="mono text-[var(--ds-text-primary)]">
+                      {sanitizedValues.slice(0, 2).join("、")}
+                      {sanitizedValues.length > 2 ? ` 等 ${sanitizedValues.length} 项` : ""}
+                    </span>{" "}
+                    时，{visualPosition === "prepend" ? "优先" : "兜底"}
+                    {visualAction === "direct"
+                      ? "直接连接（不走代理）"
+                      : visualAction === "reject"
+                        ? "拦截屏蔽请求"
+                        : `通过「${effectiveProxyGroup}」代理转发`}
+                    。
+                  </div>
+                )}
+
+                <div className="flex items-center gap-2">
+                  {editingOvId && (
+                    <button
+                      type="button"
+                      onClick={resetVisualForm}
+                      className="hig-bezel rounded-xl px-3.5 py-2 text-[12px] font-medium"
                     >
-                      <div className="min-w-0">
-                        <div className="font-medium">
-                          {rs.tag}{" "}
-                          <span className="text-[var(--ds-text-secondary)]">
-                            ({rs.source_type} · {rs.format})
-                          </span>
-                        </div>
-                        {rs.url && (
-                          <div className="mono truncate text-[11px] text-[var(--ds-text-secondary)]">
-                            {rs.url}
-                          </div>
-                        )}
-                      </div>
-                      <span
-                        className={`ml-3 shrink-0 rounded px-2 py-0.5 ${
-                          rs.potential_loop_risk
-                            ? "bg-[var(--ds-amber)]/15 text-[var(--ds-amber)]"
-                            : "bg-[var(--ds-green)]/15 text-[var(--ds-green)]"
+                      取消
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={sanitizedValues.length === 0}
+                    onClick={handleSaveVisualRule}
+                    className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-[var(--ds-accent)] py-2 text-[12.5px] font-medium text-[var(--ds-on-accent)] transition hover:opacity-90 disabled:opacity-40"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    {editingOvId ? "保存规则修改" : "保存规则并生效"}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              /* Power-User Code / Script Editor */
+              <div className="hig-card space-y-3 rounded-2xl p-4">
+                <div className="flex gap-2">
+                  <input
+                    value={ovName}
+                    onChange={(e) => setOvName(e.target.value)}
+                    placeholder="覆写层名称"
+                    className="hig-input min-w-0 flex-1 rounded-xl px-3 py-1.5 text-[12px]"
+                  />
+                  <select
+                    aria-label="作用域"
+                    value={ovScope}
+                    onChange={(e) => setOvScope(e.target.value as "global" | "profile")}
+                    className="hig-input rounded-xl px-2.5 py-1.5 text-[11.5px]"
+                  >
+                    <option value="global">全局</option>
+                    <option value="profile">当前订阅</option>
+                  </select>
+                  <select
+                    aria-label="语法格式"
+                    value={ovKind}
+                    onChange={(e) =>
+                      setOvKind(e.target.value as "yaml_patch" | "json_patch" | "js_script")
+                    }
+                    className="hig-input rounded-xl px-2.5 py-1.5 text-[11.5px]"
+                  >
+                    <option value="yaml_patch">YAML</option>
+                    <option value="json_patch">JSON</option>
+                    <option value="js_script">JS 沙箱</option>
+                  </select>
+                </div>
+
+                <textarea
+                  rows={8}
+                  value={ovContent}
+                  onChange={(e) => setOvContent(e.target.value)}
+                  className="hig-input mono w-full rounded-xl p-3 text-[11.5px] leading-relaxed"
+                />
+
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--ds-text-secondary)]">
+                  <span>语法示例：</span>
+                  <button
+                    type="button"
+                    onClick={() => applyCodeTemplate("prepend_rule")}
+                    className="hig-bezel rounded-md px-2 py-0.5 text-[11px]"
+                  >
+                    +rules 直连
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyCodeTemplate("block_ads")}
+                    className="hig-bezel rounded-md px-2 py-0.5 text-[11px]"
+                  >
+                    reject 拦截
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyCodeTemplate("js_main")}
+                    className="hig-bezel rounded-md px-2 py-0.5 text-[11px]"
+                  >
+                    JS main(config)
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {editingOvId && (
+                    <button
+                      type="button"
+                      onClick={() => setEditingOvId(null)}
+                      className="hig-bezel rounded-xl px-3.5 py-2 text-[12px] font-medium"
+                    >
+                      取消
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleSaveCodeOverride}
+                    className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-[var(--ds-accent)] py-2 text-[12.5px] font-medium text-[var(--ds-on-accent)] transition hover:opacity-90"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    {editingOvId ? "更新覆写脚本" : "保存高级覆写"}
+                  </button>
+                </div>
+              </div>
+            )}
+          </section>
+
+          {/* Active Rules Grouped List */}
+          <section aria-labelledby="sec-ov-layers">
+            <div className="mb-2 flex items-center justify-between px-1">
+              <h2 id="sec-ov-layers" className="hig-section-header tabular-nums">
+                已保存的个人规则 ({overrides.length})
+              </h2>
+              <span className="text-[11px] text-[var(--ds-text-secondary)]">自上而下依次生效</span>
+            </div>
+
+            <div className="hig-card overflow-hidden rounded-2xl">
+              {sortedOverrides.length > 0 ? (
+                <div className="divide-y divide-[var(--ds-separator)]">
+                  {sortedOverrides.map((ov, idx) => {
+                    const summary = summarizeLayer(ov);
+                    return (
+                      <div
+                        key={ov.id}
+                        className={`flex items-center justify-between gap-2.5 px-3.5 py-2.5 transition-colors ${
+                          editingOvId === ov.id
+                            ? "bg-[var(--ds-accent)]/10"
+                            : "hover:bg-[var(--ds-row-hover)]"
                         }`}
                       >
-                        {rs.potential_loop_risk
-                          ? "冷启动回环风险"
-                          : `detour: ${rs.download_detour ?? "default"}`}
-                      </span>
-                    </div>
-                  ))}
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          <span className="mono flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-black/6 text-[10.5px] font-semibold text-[var(--ds-text-secondary)] dark:bg-white/10">
+                            {idx + 1}
+                          </span>
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className={`truncate text-[12.5px] font-medium ${
+                                  !ov.enabled ? "text-[var(--ds-text-secondary)] line-through" : ""
+                                }`}
+                              >
+                                {ov.name}
+                              </span>
+                            </div>
+                            <div className="mt-0.5 flex items-center gap-1.5 text-[10.5px]">
+                              <span
+                                className={`rounded-full px-1.5 py-0.2 font-medium ${summary.toneClass}`}
+                              >
+                                {summary.label}
+                              </span>
+                              {ov.remote_url && (
+                                <span className="text-[var(--ds-accent)]">远程脚本</span>
+                              )}
+                              <span className="text-[var(--ds-text-secondary)]">
+                                {ov.scope === "global" ? "全部订阅" : "仅当前订阅"}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-0.5">
+                          {ov.remote_url && (
+                            <button
+                              type="button"
+                              disabled={refreshingId === ov.id}
+                              onClick={() => handleRefreshRemoteOverride(ov)}
+                              className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--ds-text-secondary)] hover:bg-[var(--ds-control-bg)] hover:text-[var(--ds-accent)] disabled:opacity-40"
+                              title="刷新远程覆写脚本"
+                            >
+                              <RefreshCw
+                                className={`h-3 w-3 ${refreshingId === ov.id ? "animate-spin" : ""}`}
+                              />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={idx === 0}
+                            onClick={() => handleMoveOverride(idx, -1)}
+                            className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--ds-text-secondary)] hover:bg-[var(--ds-control-bg)] hover:text-[var(--ds-text-primary)] disabled:opacity-25"
+                            title="上移优先级"
+                          >
+                            <ArrowUp className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={idx === sortedOverrides.length - 1}
+                            onClick={() => handleMoveOverride(idx, 1)}
+                            className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--ds-text-secondary)] hover:bg-[var(--ds-control-bg)] hover:text-[var(--ds-text-primary)] disabled:opacity-25"
+                            title="下移优先级"
+                          >
+                            <ArrowDown className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleEditOverride(ov)}
+                            className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--ds-text-secondary)] hover:bg-[var(--ds-control-bg)] hover:text-[var(--ds-text-primary)]"
+                            title="编辑规则"
+                          >
+                            <Pencil className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await api.deleteOverride(ov.id);
+                              await onRefreshData();
+                              if (effectivePid) await runPreview(effectivePid);
+                              onNotify(`已删除规则「${ov.name}」`);
+                            }}
+                            className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--ds-text-secondary)] hover:bg-[var(--ds-red)]/12 hover:text-[var(--ds-red)]"
+                            title="删除规则"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={ov.enabled}
+                            aria-label={`启用 ${ov.name}`}
+                            onClick={() => handleToggleOverride(ov)}
+                            className="hig-switch-sm ml-1"
+                          >
+                            <span className="hig-switch-sm-thumb" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="px-4 py-6 text-center text-[12px] text-[var(--ds-text-secondary)]">
+                  还没有个人规则。在上方填入域名或点击「常用场景」即可一键添加。
                 </div>
               )}
             </div>
-          ) : (
-            <div className="flex flex-1 items-center justify-center text-xs text-[var(--ds-text-secondary)]">
-              选择或导入一个配置后，将在此实时显示编译后的 sing-box JSON 与规则溯源
-            </div>
-          )}
+          </section>
         </div>
+
+        {/* Right: Transparent Compiler & Rule Provenance Inspector (7 cols) */}
+        <section aria-labelledby="sec-ov-inspector" className="flex flex-col lg:col-span-7">
+          <div className="mb-2 flex items-center justify-between px-1">
+            <h2 id="sec-ov-inspector" className="hig-section-header">
+              最终生效规则预览（自动校验）
+            </h2>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => runPreview(effectivePid)}
+                className="hig-bezel inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] font-medium text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
+              >
+                <Eye className="h-3 w-3 text-[var(--ds-accent)]" />
+                刷新
+              </button>
+              {preview && (
+                <button
+                  type="button"
+                  onClick={handleCopyCompiledJson}
+                  className={`inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] font-medium transition ${
+                    copiedJson
+                      ? "bg-[var(--ds-green)]/14 text-[var(--ds-green)]"
+                      : "hig-bezel text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
+                  }`}
+                >
+                  {copiedJson ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                  {copiedJson ? "已复制" : "复制 JSON"}
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="hig-card flex flex-1 flex-col overflow-hidden rounded-2xl">
+            {preview ? (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--ds-separator)] px-4 py-2.5">
+                  <div className="inline-flex rounded-lg bg-black/6 p-0.5 text-[11.5px] dark:bg-white/8">
+                    {(
+                      [
+                        ["provenance", `规则清单 (${preview.provenance.length})`],
+                        ["diff", `变更 (${preview.diff_from_previous.length})`],
+                        ["ruleset", `规则集 (${ruleSets.length})`],
+                        ["json", "sing-box JSON"],
+                      ] as const
+                    ).map(([tab, label]) => (
+                      <button
+                        key={tab}
+                        type="button"
+                        onClick={() => setPreviewTab(tab)}
+                        className={`rounded-md px-2.5 py-1 font-medium tabular-nums transition ${
+                          previewTab === tab
+                            ? "bg-[var(--ds-surface-elevated)] text-[var(--ds-text-primary)] shadow-2xs"
+                            : "text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <span className="mono text-[10.5px] text-[var(--ds-text-secondary)]">
+                    sing-box 校验就绪
+                  </span>
+                </div>
+
+                {preview.warnings.length > 0 && (
+                  <div className="border-b border-[var(--ds-amber)]/25 bg-[var(--ds-amber)]/10 px-4 py-2.5 text-[11.5px]">
+                    <div className="mb-1 flex items-center gap-1.5 font-medium text-[var(--ds-amber)]">
+                      <AlertTriangle className="h-3.5 w-3.5" />
+                      编译提示 ({preview.warnings.length})
+                    </div>
+                    <ul className="space-y-0.5 text-[var(--ds-text-primary)]/90">
+                      {preview.warnings.map((w, i) => (
+                        <li key={i}>• {w}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                <div className="flex-1 overflow-auto bg-[var(--ds-surface)]/55 p-3.5">
+                  {previewTab === "provenance" && (
+                    <div className="max-h-[36rem] divide-y divide-[var(--ds-separator)] overflow-auto rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-card-cell)] text-[11.5px]">
+                      {preview.provenance.map((r) => (
+                        <div
+                          key={r.index}
+                          className="flex items-center justify-between gap-3 px-3.5 py-2"
+                        >
+                          <div className="flex min-w-0 items-center gap-2">
+                            <span className="mono w-8 shrink-0 text-[10.5px] text-[var(--ds-text-secondary)]">
+                              #{r.index}
+                            </span>
+                            <span className="mono truncate">{r.summary}</span>
+                          </div>
+                          <span className="shrink-0 rounded-full bg-[var(--ds-accent)]/12 px-2 py-0.5 text-[10.5px] font-medium text-[var(--ds-accent)]">
+                            {r.origin.origin}
+                            {"name" in r.origin ? ` · ${r.origin.name}` : ""}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {previewTab === "diff" && (
+                    <div className="max-h-[36rem] divide-y divide-[var(--ds-separator)] overflow-auto rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-card-cell)] text-[11.5px]">
+                      {preview.diff_from_previous.map((d, i) => (
+                        <div key={i} className="mono px-3.5 py-2">
+                          <span className="mr-2 rounded bg-[var(--ds-amber)]/14 px-1.5 py-0.5 text-[10px] font-semibold text-[var(--ds-amber)]">
+                            {d.kind}
+                          </span>
+                          <span className="font-medium">{d.path}</span>
+                          <span className="mx-1.5 text-[var(--ds-text-secondary)]">:</span>
+                          <span className="text-[var(--ds-text-secondary)]">{d.before ?? "-"}</span>
+                          <span className="mx-1.5 text-[var(--ds-accent)]">→</span>
+                          <span>{d.after ?? "-"}</span>
+                        </div>
+                      ))}
+                      {preview.diff_from_previous.length === 0 && (
+                        <div className="py-10 text-center text-[12px] text-[var(--ds-text-secondary)]">
+                          与上一可用版本完全一致，无结构变更
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {previewTab === "ruleset" && (
+                    <div className="max-h-[36rem] divide-y divide-[var(--ds-separator)] overflow-auto rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-card-cell)] text-[11.5px]">
+                      {ruleSets.map((rs) => (
+                        <div
+                          key={rs.tag}
+                          className="flex items-center justify-between gap-3 px-3.5 py-2.5"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-medium">
+                              {rs.tag}{" "}
+                              <span className="text-[11px] font-normal text-[var(--ds-text-secondary)]">
+                                · {rs.source_type} · {rs.format}
+                              </span>
+                            </div>
+                            {rs.url && (
+                              <div className="mono mt-0.5 truncate text-[10.5px] text-[var(--ds-text-secondary)]">
+                                {rs.url}
+                              </div>
+                            )}
+                          </div>
+                          <span
+                            className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10.5px] font-medium ${
+                              rs.potential_loop_risk
+                                ? "bg-[var(--ds-amber)]/15 text-[var(--ds-amber)]"
+                                : "bg-[var(--ds-green)]/12 text-[var(--ds-green)]"
+                            }`}
+                          >
+                            {rs.potential_loop_risk
+                              ? "冷启动回环风险"
+                              : `detour: ${rs.download_detour ?? "default"}`}
+                          </span>
+                        </div>
+                      ))}
+                      {ruleSets.length === 0 && (
+                        <div className="py-10 text-center text-[12px] text-[var(--ds-text-secondary)]">
+                          当前配置未引用外部 .srs 规则集
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {previewTab === "json" && (
+                    <pre className="mono max-h-[36rem] overflow-auto text-[11.5px] leading-relaxed text-[var(--ds-text-primary)]/90">
+                      {preview.compiled_pretty}
+                    </pre>
+                  )}
+                </div>
+              </>
+            ) : (
+              <div className="flex flex-1 flex-col items-center justify-center p-10 text-center">
+                <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-[var(--ds-accent)]/12 text-[var(--ds-accent)]">
+                  <Layers className="h-5 w-5" />
+                </div>
+                <div className="mt-3 text-[13.5px] font-semibold">尚无生效预览</div>
+                <p className="mt-1 max-w-xs text-[12px] text-[var(--ds-text-secondary)]">
+                  选择或导入一个订阅配置后，将在此实时展示最终生效的分流规则清单与完整配置。
+                </p>
+              </div>
+            )}
+          </div>
+        </section>
       </div>
+
+      {/* Native macOS Sheet: Remote Override Script URL */}
+      <AppleSheet
+        open={remoteOpen}
+        title="导入远程覆写脚本"
+        subtitle="支持社区维护的 YAML / JSON / JS 覆写链接，导入后可一键刷新同步"
+        maxWidthClass="w-[min(500px,calc(100vw-2rem))]"
+        onClose={() => setRemoteOpen(false)}
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={() => setRemoteOpen(false)}
+              className="hig-bezel rounded-lg px-3.5 py-1.5 text-[12px] font-medium"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              disabled={importingUrl || !remoteUrl.trim()}
+              onClick={handleImportRemoteOverride}
+              className="rounded-lg bg-[var(--ds-accent)] px-4 py-1.5 text-[12px] font-medium text-[var(--ds-on-accent)] disabled:opacity-40"
+            >
+              {importingUrl ? "拉取中..." : "导入脚本"}
+            </button>
+          </>
+        }
+      >
+        <div className="space-y-3">
+          <div className="flex items-center gap-2">
+            <input
+              autoFocus
+              value={remoteUrl}
+              onChange={(e) => setRemoteUrl(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                if (e.key === "Enter") handleImportRemoteOverride();
+              }}
+              placeholder="https://example.com/override.yaml"
+              className="hig-input mono min-w-0 flex-1 rounded-xl px-3 py-2 text-[12px]"
+            />
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  const txt = await navigator.clipboard.readText();
+                  if (txt) setRemoteUrl(txt.trim());
+                } catch {
+                  onNotify("无法读取剪贴板，请直接粘贴");
+                }
+              }}
+              className="hig-bezel flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
+              title="粘贴剪贴板链接"
+            >
+              <ClipboardPaste className="h-4 w-4" />
+            </button>
+          </div>
+          <label className="flex cursor-pointer items-center gap-2 text-[12px] text-[var(--ds-text-secondary)]">
+            <input
+              type="checkbox"
+              checked={remoteUseProxy}
+              onChange={(e) => setRemoteUseProxy(e.target.checked)}
+            />
+            经当前本地代理拉取该远程脚本
+          </label>
+        </div>
+      </AppleSheet>
+
+      {/* Native macOS Sheet: Clash Party Directory Migration */}
+      <AppleSheet
+        open={migrateOpen}
+        title="从 Clash Party 迁移配置"
+        subtitle="自动读取 Clash Party 数据目录中的订阅配置与本地覆写脚本，无损转译为 NodalRoute 架构"
+        maxWidthClass="w-[min(480px,calc(100vw-2rem))]"
+        onClose={() => setMigrateOpen(false)}
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={() => setMigrateOpen(false)}
+              className="hig-bezel rounded-lg px-3.5 py-1.5 text-[12px] font-medium"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              disabled={!cpDir.trim()}
+              onClick={handleImportClashParty}
+              className="rounded-lg bg-[var(--ds-accent)] px-4 py-1.5 text-[12px] font-medium text-[var(--ds-on-accent)] disabled:opacity-40"
+            >
+              开始迁移
+            </button>
+          </>
+        }
+      >
+        <label className="block space-y-1.5 text-[12px]">
+          <span className="font-medium text-[var(--ds-text-secondary)]">Clash Party 数据目录路径</span>
+          <input
+            autoFocus
+            value={cpDir}
+            onChange={(e) => setCpDir(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") handleImportClashParty();
+            }}
+            placeholder="~/Library/Application Support/mihomo-party"
+            className="hig-input mono w-full rounded-xl px-3 py-2 text-[12px]"
+          />
+        </label>
+      </AppleSheet>
     </div>
   );
-};
+});

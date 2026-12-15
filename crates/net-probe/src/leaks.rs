@@ -1,0 +1,601 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use core_model::{
+    CheckStatus, DnsResolverObservation, LeakDiagnosticsReport, RouteResult, StunObservation,
+};
+use rand::Rng;
+use serde_json::Value;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket};
+use uuid::Uuid;
+
+use crate::{build_http_client, fetch_ip_geo};
+
+const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
+const STUN_SERVER_PRIMARY: &str = "stun.cloudflare.com:3478";
+const STUN_SERVER_FALLBACK: &str = "stun.l.google.com:19302";
+
+/// Actively probes DNS resolvers (direct vs proxy via unique wildcard subdomain `edns.ip-api.com`)
+/// and UDP/STUN mapped addresses (Direct UDP + SOCKS5 UDP Associate via `sing-box` mixed port).
+pub async fn probe_leaks(proxy_port: Option<u16>) -> RouteResult<LeakDiagnosticsReport> {
+    let direct_client = build_http_client(None, 8)?;
+    let proxy_client = match proxy_port {
+        Some(p) => Some(build_http_client(Some(p), 10)?),
+        None => None,
+    };
+
+    let sys_dns_fut = tokio::task::spawn_blocking(read_system_dns_servers);
+    let direct_geo_fut = fetch_ip_geo(&direct_client, None);
+    let proxy_geo_fut = async {
+        match &proxy_client {
+            Some(c) => fetch_ip_geo(c, None).await,
+            None => None,
+        }
+    };
+    let direct_dns_fut = probe_edns_resolver(&direct_client, "direct");
+    let proxy_dns_fut = async {
+        match &proxy_client {
+            Some(c) => probe_edns_resolver(c, "proxy").await,
+            None => None,
+        }
+    };
+    let direct_stun_fut = probe_direct_stun();
+    let proxy_stun_fut = async {
+        match proxy_port {
+            Some(p) => Some(probe_socks5_udp_stun(p).await),
+            None => None,
+        }
+    };
+
+    let (
+        sys_dns_res,
+        direct_geo,
+        proxy_geo,
+        direct_dns,
+        proxy_dns,
+        direct_stun,
+        proxy_stun,
+    ) = tokio::join!(
+        sys_dns_fut,
+        direct_geo_fut,
+        proxy_geo_fut,
+        direct_dns_fut,
+        proxy_dns_fut,
+        direct_stun_fut,
+        proxy_stun_fut
+    );
+
+    let system_dns_servers = sys_dns_res.unwrap_or_default();
+    let proxy_exit_ip = proxy_geo.as_ref().map(|g| g.ip.clone());
+    let proxy_exit_country = proxy_geo.as_ref().and_then(|g| g.country.clone());
+    let direct_exit_ip = direct_geo.as_ref().map(|g| g.ip.clone());
+    let direct_country = direct_geo.as_ref().and_then(|g| g.country.clone());
+
+    let mut dns_observations = Vec::new();
+    if let Some(mut obs) = proxy_dns {
+        obs.matches_exit = compare_geo_match(obs.geo.as_deref(), proxy_exit_country.as_deref());
+        dns_observations.push(obs);
+    }
+    if let Some(mut obs) = direct_dns {
+        obs.matches_exit = compare_geo_match(obs.geo.as_deref(), direct_country.as_deref());
+        dns_observations.push(obs);
+    }
+
+    let (dns_verdict, dns_summary) = evaluate_dns_verdict(
+        proxy_port.is_some(),
+        &dns_observations,
+        proxy_exit_country.as_deref(),
+        direct_country.as_deref(),
+    );
+
+    let mut stun_observations = Vec::new();
+    if let Some(ps) = proxy_stun {
+        stun_observations.push(ps);
+    }
+    stun_observations.push(direct_stun);
+
+    let (udp_verdict, udp_summary) = evaluate_udp_verdict(
+        proxy_port.is_some(),
+        &stun_observations,
+        proxy_exit_ip.as_deref(),
+        direct_exit_ip.as_deref(),
+    );
+
+    Ok(LeakDiagnosticsReport {
+        proxy_running: proxy_port.is_some(),
+        proxy_exit_ip,
+        proxy_exit_country,
+        direct_exit_ip,
+        system_dns_servers,
+        dns_observations,
+        dns_verdict,
+        dns_summary,
+        stun_observations,
+        udp_verdict,
+        udp_summary,
+        generated_at: Utc::now().to_rfc3339(),
+    })
+}
+
+async fn probe_edns_resolver(
+    client: &reqwest::Client,
+    path: &str,
+) -> Option<DnsResolverObservation> {
+    let token = Uuid::new_v4().simple().to_string();
+    let url = format!("http://{token}.edns.ip-api.com/json");
+    let resp = client.get(&url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val: Value = resp.json().await.ok()?;
+    let dns_ip = val.pointer("/dns/ip")?.as_str()?.to_string();
+    let dns_geo = val
+        .pointer("/dns/geo")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    Some(DnsResolverObservation {
+        resolver_ip: dns_ip,
+        geo: dns_geo,
+        path: path.to_string(),
+        matches_exit: None,
+    })
+}
+
+fn compare_geo_match(dns_geo: Option<&str>, exit_country: Option<&str>) -> Option<bool> {
+    let (Some(dg), Some(ec)) = (dns_geo, exit_country) else {
+        return None;
+    };
+    Some(dg.to_ascii_lowercase().contains(&ec.to_ascii_lowercase()))
+}
+
+fn evaluate_dns_verdict(
+    proxy_running: bool,
+    obs: &[DnsResolverObservation],
+    proxy_country: Option<&str>,
+    direct_country: Option<&str>,
+) -> (CheckStatus, String) {
+    if !proxy_running {
+        return (
+            CheckStatus::Warning,
+            "sing-box 未运行，当前仅检测本机直连 DNS 解析路径".to_string(),
+        );
+    }
+    let proxy_obs = obs.iter().find(|o| o.path == "proxy");
+    let direct_obs = obs.iter().find(|o| o.path == "direct");
+
+    match proxy_obs {
+        Some(po) => {
+            if let (Some(dc), Some(dg)) = (direct_country, po.geo.as_deref()) {
+                let proxy_differs_from_direct = proxy_country
+                    .map(|pc| !pc.eq_ignore_ascii_case(dc))
+                    .unwrap_or(false);
+                if proxy_differs_from_direct
+                    && dg.to_ascii_lowercase().contains(&dc.to_ascii_lowercase())
+                {
+                    return (
+                        CheckStatus::Error,
+                        format!(
+                            "代理路径 DNS 解析器 ({} · {}) 仍落在本机直连区域，存在 DNS 泄露风险",
+                            po.resolver_ip, dg
+                        ),
+                    );
+                }
+            }
+            if let Some(do_) = direct_obs
+                && po.resolver_ip == do_.resolver_ip && proxy_country != direct_country {
+                    return (
+                        CheckStatus::Warning,
+                        format!(
+                            "代理路径与直连路径使用同一解析器 ({})，建议检查 sing-box DNS 分流规则",
+                            po.resolver_ip
+                        ),
+                    );
+                }
+            (
+                CheckStatus::Ok,
+                format!(
+                    "代理 DNS 解析器为 {} ({})，未检测到明显 DNS 泄露",
+                    po.resolver_ip,
+                    po.geo.as_deref().unwrap_or("未知地区")
+                ),
+            )
+        }
+        None => (
+            CheckStatus::Warning,
+            "未能触达代理 DNS 探测端点（可能节点拦截 HTTP 或超时）".to_string(),
+        ),
+    }
+}
+
+fn evaluate_udp_verdict(
+    proxy_running: bool,
+    obs: &[StunObservation],
+    proxy_exit_ip: Option<&str>,
+    direct_exit_ip: Option<&str>,
+) -> (CheckStatus, String) {
+    let direct_stun = obs.iter().find(|o| o.path == "direct_udp");
+    let proxy_stun = obs.iter().find(|o| o.path == "proxy_socks5_udp");
+
+    if !proxy_running {
+        return match direct_stun {
+            Some(ds) if ds.ok => (
+                CheckStatus::Warning,
+                format!(
+                    "sing-box 未运行；本机直连 STUN 公网 UDP IP 为 {}",
+                    ds.mapped_ip.as_deref().unwrap_or("-")
+                ),
+            ),
+            _ => (CheckStatus::Warning, "sing-box 未运行且直连 STUN 未响应".to_string()),
+        };
+    }
+
+    match proxy_stun {
+        Some(ps) if ps.ok => {
+            if let (Some(udp_ip), Some(http_ip)) = (ps.mapped_ip.as_deref(), proxy_exit_ip) {
+                if udp_ip == http_ip {
+                    return (
+                        CheckStatus::Ok,
+                        format!("节点支持 SOCKS5 UDP 转发，UDP 出口 IP ({udp_ip}) 与代理出口一致"),
+                    );
+                }
+                if Some(udp_ip) == direct_exit_ip {
+                    return (
+                        CheckStatus::Error,
+                        format!(
+                            "代理 UDP 出口 ({udp_ip}) 与本机直连 IP 相同，存在 UDP/WebRTC 泄露风险"
+                        ),
+                    );
+                }
+                return (
+                    CheckStatus::Ok,
+                    format!(
+                        "节点支持 UDP 转发，UDP 出口为 {udp_ip}（与 HTTP 出口 {http_ip} 为双出口落地）"
+                    ),
+                );
+            }
+            (
+                CheckStatus::Ok,
+                format!(
+                    "节点支持 SOCKS5 UDP 转发，STUN 映射为 {}",
+                    ps.mapped_ip.as_deref().unwrap_or("-")
+                ),
+            )
+        }
+        Some(ps) => (
+            CheckStatus::Warning,
+            format!(
+                "当前节点 SOCKS5 UDP 转发未通（{}）；未开 TUN 时浏览器 WebRTC 可能直连泄露本机 IP",
+                ps.error.as_deref().unwrap_or("超时")
+            ),
+        ),
+        None => (CheckStatus::Warning, "未执行代理 UDP 探测".to_string()),
+    }
+}
+
+fn read_system_dns_servers() -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("scutil").arg("--dns").output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut servers = Vec::new();
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("nameserver[")
+                    && let Some((_, addr)) = rest.split_once(':')
+                {
+                    let ip = addr.trim().to_string();
+                    if !ip.is_empty() && !servers.contains(&ip) {
+                        servers.push(ip);
+                    }
+                }
+            }
+            return servers;
+        }
+    }
+    Vec::new()
+}
+
+/// Builds a 20-byte RFC 5389 STUN Binding Request packet and returns `(packet, txn_id)`.
+pub fn build_stun_binding_request() -> ([u8; 20], [u8; 12]) {
+    let mut pkt = [0u8; 20];
+    // Type: Binding Request (0x0001), Length: 0x0000
+    pkt[0] = 0x00;
+    pkt[1] = 0x01;
+    pkt[2] = 0x00;
+    pkt[3] = 0x00;
+    pkt[4..8].copy_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+    let mut txn_id = [0u8; 12];
+    rand::rng().fill(&mut txn_id);
+    pkt[8..20].copy_from_slice(&txn_id);
+    (pkt, txn_id)
+}
+
+/// Parses a RFC 5389 STUN Binding Success Response (`0x0101`) extracting XOR-MAPPED-ADDRESS or MAPPED-ADDRESS.
+pub fn parse_stun_binding_response(buf: &[u8], expected_txn: &[u8; 12]) -> Option<SocketAddr> {
+    if buf.len() < 20 {
+        return None;
+    }
+    let msg_type = u16::from_be_bytes([buf[0], buf[1]]);
+    if msg_type != 0x0101 {
+        return None;
+    }
+    let msg_len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+    let cookie = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    if cookie != STUN_MAGIC_COOKIE || &buf[8..20] != expected_txn {
+        return None;
+    }
+
+    let end = (20 + msg_len).min(buf.len());
+    let mut offset = 20;
+    let mut fallback_mapped: Option<SocketAddr> = None;
+
+    while offset + 4 <= end {
+        let attr_type = u16::from_be_bytes([buf[offset], buf[offset + 1]]);
+        let attr_len = u16::from_be_bytes([buf[offset + 2], buf[offset + 3]]) as usize;
+        offset += 4;
+        if offset + attr_len > end {
+            break;
+        }
+        let val = &buf[offset..offset + attr_len];
+        if attr_type == 0x0020 && val.len() >= 8 {
+            // XOR-MAPPED-ADDRESS
+            let family = val[1];
+            let xport = u16::from_be_bytes([val[2], val[3]]) ^ ((STUN_MAGIC_COOKIE >> 16) as u16);
+            if family == 0x01 && val.len() >= 8 {
+                let cookie_bytes = STUN_MAGIC_COOKIE.to_be_bytes();
+                let ip = Ipv4Addr::new(
+                    val[4] ^ cookie_bytes[0],
+                    val[5] ^ cookie_bytes[1],
+                    val[6] ^ cookie_bytes[2],
+                    val[7] ^ cookie_bytes[3],
+                );
+                return Some(SocketAddr::new(IpAddr::V4(ip), xport));
+            } else if family == 0x02 && val.len() >= 20 {
+                let mut mask = [0u8; 16];
+                mask[0..4].copy_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+                mask[4..16].copy_from_slice(expected_txn);
+                let mut ip_bytes = [0u8; 16];
+                for i in 0..16 {
+                    ip_bytes[i] = val[4 + i] ^ mask[i];
+                }
+                return Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(ip_bytes)), xport));
+            }
+        } else if attr_type == 0x0001 && val.len() >= 8 {
+            // MAPPED-ADDRESS
+            let family = val[1];
+            let port = u16::from_be_bytes([val[2], val[3]]);
+            if family == 0x01 {
+                let ip = Ipv4Addr::new(val[4], val[5], val[6], val[7]);
+                fallback_mapped = Some(SocketAddr::new(IpAddr::V4(ip), port));
+            }
+        }
+        // STUN attributes are padded to 4-byte boundaries
+        let padded = (attr_len + 3) & !3;
+        offset += padded;
+    }
+
+    fallback_mapped
+}
+
+async fn probe_direct_stun() -> StunObservation {
+    for server in [STUN_SERVER_PRIMARY, STUN_SERVER_FALLBACK] {
+        let start = Instant::now();
+        let res = tokio::time::timeout(Duration::from_secs(4), async {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host(server)
+                .await
+                .map_err(|e| e.to_string())?
+                .filter(|a| a.is_ipv4())
+                .collect();
+            let target = *addrs.first().ok_or_else(|| "无法解析 STUN 服务器".to_string())?;
+            let sock = UdpSocket::bind("0.0.0.0:0")
+                .await
+                .map_err(|e| e.to_string())?;
+            let (pkt, txn) = build_stun_binding_request();
+            sock.send_to(&pkt, target)
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut buf = [0u8; 512];
+            let (n, _) = sock.recv_from(&mut buf).await.map_err(|e| e.to_string())?;
+            parse_stun_binding_response(&buf[..n], &txn)
+                .ok_or_else(|| "STUN 响应格式无效".to_string())
+        })
+        .await;
+
+        let ms = start.elapsed().as_millis() as u64;
+        if let Ok(Ok(mapped)) = res {
+            return StunObservation {
+                path: "direct_udp".to_string(),
+                server: server.to_string(),
+                mapped_ip: Some(mapped.ip().to_string()),
+                mapped_port: Some(mapped.port()),
+                latency_ms: Some(ms),
+                ok: true,
+                error: None,
+            };
+        }
+    }
+
+    StunObservation {
+        path: "direct_udp".to_string(),
+        server: STUN_SERVER_PRIMARY.to_string(),
+        mapped_ip: None,
+        mapped_port: None,
+        latency_ms: None,
+        ok: false,
+        error: Some("直连 UDP STUN 超时".to_string()),
+    }
+}
+
+/// Sends a STUN Binding Request via RFC 1928 SOCKS5 UDP Associate on `127.0.0.1:<mixed_port>`.
+async fn probe_socks5_udp_stun(mixed_port: u16) -> StunObservation {
+    let server = STUN_SERVER_PRIMARY;
+    let start = Instant::now();
+    let res = tokio::time::timeout(Duration::from_secs(5), async {
+        // 1. Open SOCKS5 control TCP connection to local sing-box mixed inbound
+        let mut tcp = TcpStream::connect(("127.0.0.1", mixed_port))
+            .await
+            .map_err(|e| format!("连接本地代理失败: {e}"))?;
+        // Greeting: VER=5, NMETHODS=1, NO-AUTH=0
+        tcp.write_all(&[0x05, 0x01, 0x00])
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut greeting_resp = [0u8; 2];
+        tcp.read_exact(&mut greeting_resp)
+            .await
+            .map_err(|e| e.to_string())?;
+        if greeting_resp != [0x05, 0x00] {
+            return Err("SOCKS5 握手被拒绝".to_string());
+        }
+
+        // 2. Request UDP ASSOCIATE (CMD=0x03, ATYP=IPv4 0.0.0.0:0)
+        tcp.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut hdr = [0u8; 4];
+        tcp.read_exact(&mut hdr).await.map_err(|e| e.to_string())?;
+        if hdr[0] != 0x05 || hdr[1] != 0x00 {
+            return Err(format!("SOCKS5 UDP Associate 失败 (REP={})", hdr[1]));
+        }
+        let relay_addr: SocketAddr = match hdr[3] {
+            0x01 => {
+                let mut b = [0u8; 6];
+                tcp.read_exact(&mut b).await.map_err(|e| e.to_string())?;
+                let ip = Ipv4Addr::new(b[0], b[1], b[2], b[3]);
+                let port = u16::from_be_bytes([b[4], b[5]]);
+                let ip = if ip.is_unspecified() {
+                    Ipv4Addr::LOCALHOST
+                } else {
+                    ip
+                };
+                SocketAddr::new(IpAddr::V4(ip), port)
+            }
+            0x04 => {
+                let mut b = [0u8; 18];
+                tcp.read_exact(&mut b).await.map_err(|e| e.to_string())?;
+                let ip_bytes: [u8; 16] = b[0..16].try_into().unwrap();
+                let port = u16::from_be_bytes([b[16], b[17]]);
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::from(ip_bytes)), port)
+            }
+            other => return Err(format!("不支持的 SOCKS5 Relay ATYP={other}")),
+        };
+
+        // 3. Wrap STUN request in SOCKS5 UDP header using domain name ATYP=0x03
+        //    so sing-box resolves stun.cloudflare.com through its own DNS rules.
+        let host = "stun.cloudflare.com";
+        let port: u16 = 3478;
+        let (stun_pkt, txn) = build_stun_binding_request();
+        let mut udp_frame = Vec::with_capacity(7 + host.len() + stun_pkt.len());
+        udp_frame.extend_from_slice(&[0x00, 0x00, 0x00, 0x03, host.len() as u8]);
+        udp_frame.extend_from_slice(host.as_bytes());
+        udp_frame.extend_from_slice(&port.to_be_bytes());
+        udp_frame.extend_from_slice(&stun_pkt);
+
+        let udp = UdpSocket::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| e.to_string())?;
+        udp.send_to(&udp_frame, relay_addr)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let mut buf = [0u8; 1024];
+        let (n, _) = udp
+            .recv_from(&mut buf)
+            .await
+            .map_err(|e| format!("UDP 中继无响应: {e}"))?;
+
+        // Strip SOCKS5 UDP header
+        let payload = strip_socks5_udp_header(&buf[..n])
+            .ok_or_else(|| "SOCKS5 UDP 响应头解析失败".to_string())?;
+        // Keep tcp alive until recv completes
+        drop(tcp);
+
+        parse_stun_binding_response(payload, &txn)
+            .ok_or_else(|| "代理返回的 STUN 响应无效".to_string())
+    })
+    .await;
+
+    let ms = start.elapsed().as_millis() as u64;
+    match res {
+        Ok(Ok(mapped)) => StunObservation {
+            path: "proxy_socks5_udp".to_string(),
+            server: server.to_string(),
+            mapped_ip: Some(mapped.ip().to_string()),
+            mapped_port: Some(mapped.port()),
+            latency_ms: Some(ms),
+            ok: true,
+            error: None,
+        },
+        Ok(Err(e)) => StunObservation {
+            path: "proxy_socks5_udp".to_string(),
+            server: server.to_string(),
+            mapped_ip: None,
+            mapped_port: None,
+            latency_ms: Some(ms),
+            ok: false,
+            error: Some(e),
+        },
+        Err(_) => StunObservation {
+            path: "proxy_socks5_udp".to_string(),
+            server: server.to_string(),
+            mapped_ip: None,
+            mapped_port: None,
+            latency_ms: Some(ms),
+            ok: false,
+            error: Some("代理 UDP 转发超时（节点可能未开启 UDP）".to_string()),
+        },
+    }
+}
+
+fn strip_socks5_udp_header(frame: &[u8]) -> Option<&[u8]> {
+    if frame.len() < 4 {
+        return None;
+    }
+    match frame[3] {
+        0x01 if frame.len() >= 10 => Some(&frame[10..]),
+        0x04 if frame.len() >= 22 => Some(&frame[22..]),
+        0x03 if frame.len() >= 5 => {
+            let dlen = frame[4] as usize;
+            let hdr_len = 5 + dlen + 2;
+            if frame.len() >= hdr_len {
+                Some(&frame[hdr_len..])
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stun_xor_mapped_ipv4_roundtrip() {
+        let (_req, txn) = build_stun_binding_request();
+        // Build synthetic Binding Success Response for 203.0.113.45:54321
+        let ip = [203u8, 0, 113, 45];
+        let port: u16 = 54321;
+        let cookie = STUN_MAGIC_COOKIE.to_be_bytes();
+        let xport = port ^ ((STUN_MAGIC_COOKIE >> 16) as u16);
+
+        let mut resp = Vec::new();
+        resp.extend_from_slice(&[0x01, 0x01, 0x00, 0x0C]); // type + len=12
+        resp.extend_from_slice(&cookie);
+        resp.extend_from_slice(&txn);
+        // XOR-MAPPED-ADDRESS attr: type=0x0020, len=8
+        resp.extend_from_slice(&[0x00, 0x20, 0x00, 0x08, 0x00, 0x01]);
+        resp.extend_from_slice(&xport.to_be_bytes());
+        for i in 0..4 {
+            resp.push(ip[i] ^ cookie[i]);
+        }
+
+        let parsed = parse_stun_binding_response(&resp, &txn).expect("should parse STUN");
+        assert_eq!(parsed.ip().to_string(), "203.0.113.45");
+        assert_eq!(parsed.port(), 54321);
+    }
+}

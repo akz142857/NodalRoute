@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="192" viewBox="0 0 960 192" role="img" aria-label="NodalRoute">
+  <g transform="translate(0 0) scale(0.75)">
+    <defs>
+      <linearGradient id="route" gradientUnits="userSpaceOnUse" x1="41" y1="37" x2="215" y2="219">
+        <stop offset="0" stop-color="#FF8058"/>
+        <stop offset="0.27" stop-color="#F67248"/>
+        <stop offset="0.55" stop-color="#EB643E"/>
+        <stop offset="0.81" stop-color="#EB643E"/>
+        <stop offset="1" stop-color="#FC8050"/>
+      </linearGradient>
+      <linearGradient id="in" gradientUnits="userSpaceOnUse" x1="62" y1="85" x2="27" y2="150">
+        <stop offset="0" stop-color="#A93318"/>
+        <stop offset="0.33" stop-color="#D44C25"/>
+        <stop offset="0.8" stop-color="#F26B43"/>
+        <stop offset="1" stop-color="#FF8058"/>
+      </linearGradient>
+      <linearGradient id="out" gradientUnits="userSpaceOnUse" x1="194" y1="171" x2="229" y2="106">
+        <stop offset="0" stop-color="#A9321B"/>
+        <stop offset="0.42" stop-color="#DC512C"/>
+        <stop offset="1" stop-color="#FF8058"/>
+      </linearGradient>
+    </defs>
+    <path fill="url(#in)" d="M16 68 H67 V97.19 V138 a25.5 25.5 0 0 1 -51 0 V68Z"/>
+    <path fill="url(#out)" d="M240 188 H189 V158.81 V118 a25.5 25.5 0 0 1 51 0 V188Z"/>
+    <path fill="url(#route)" d="M16 68 A44 44 0 0 1 94.36 40.51 L189 158.81 C206 180.06 240 168.04 240 140.83 L240 188 A44 44 0 0 1 161.64 215.49 L67 97.19 C50 75.94 16 87.96 16 115.17Z"/>
+    <circle cx="41.5" cy="206.5" r="25.5" fill="#EB643E"/>
+    <circle cx="214.5" cy="49.5" r="25.5" fill="#EB643E"/>
+  </g>
+  <g transform="translate(209 45) scale(1)">
+    <g fill="#ffffff" fill-rule="evenodd">
+      <path transform="translate(0 0)" d="M0 100V0H17.2L64 67.8V0H82.6V100H65.5L18.6 32.5V100Z"/>
+      <path transform="translate(93.5 0)" d="M36 22C57.5 22 72 37.2 72 61.8S57.5 101.6 36 101.6 0 86.4 0 61.8 14.5 22 36 22ZM36 37.2C24.3 37.2 18.4 46.8 18.4 61.8S24.3 86.4 36 86.4 53.6 76.8 53.6 61.8 47.7 37.2 36 37.2Z"/>
+      <path transform="translate(174 0)" d="M54 0H72V100H54.4V88H54C50.8 95.4 42.4 101.5 31.4 101.5 12.1 101.5 0 85.6 0 61.7 0 37.6 12.5 22 31.4 22 42.6 22 50.5 27.8 53.6 35H54ZM36.5 37.4C24.8 37.4 18.5 46.6 18.5 61.7S24.8 86 36.5 86 54.5 76.4 54.5 61.7 48.2 37.4 36.5 37.4Z"/>
+      <path transform="translate(257 0)" d="M3 45C4.7 30.9 17.2 22 35.8 22 55.1 22 67 31.7 67 48V100H49.5V89.2C44.7 97.2 36.5 101.5 25.7 101.5 10.2 101.5 0 92.5 0 78.6 0 64.2 10.1 56.8 29.2 55.5L49 54.1V49.1C49 40.5 44 36.2 35.2 36.2 27.3 36.2 22.4 39.6 20.8 45ZM49 66L31 67.4C22.2 68.1 18.1 71.7 18.1 77.4 18.1 83.8 23.2 87.5 31 87.5 41.4 87.5 49 80.7 49 71.6Z"/>
+      <path transform="translate(338 0)" d="M0 0H18V100H0Z"/>
+      <path transform="translate(372 0)" d="M0 0H40C62.3 0 76.2 12.3 76.2 32.6 76.2 47.2 68.8 58.2 56.3 62.6L79.5 100H57.6L36.8 65.4H19V100H0ZM19 16V49.7H38.2C50.3 49.7 56.6 44 56.6 32.8S50.2 16 38 16Z"/>
+      <path transform="translate(455 0)" d="M36 22C57.5 22 72 37.2 72 61.8S57.5 101.6 36 101.6 0 86.4 0 61.8 14.5 22 36 22ZM36 37.2C24.3 37.2 18.4 46.8 18.4 61.8S24.3 86.4 36 86.4 53.6 76.8 53.6 61.8 47.7 37.2 36 37.2Z"/>
+      <path transform="translate(537.5 0)" d="M0 23.5H18.1V68.3C18.1 79.7 23.1 85.8 33 85.8 42.8 85.8 49.8 78.1 49.8 66.7V23.5H68V100H50.5V87.6H50.1C46.1 96.6 38 101.4 26.4 101.4 9.9 101.4 0 90.7 0 72.9Z"/>
+      <path transform="translate(614 0)" d="M0 23.5H11.5V4.5H29.5V23.5H45V38H29.5V75.9C29.5 83.4 32.4 85.9 39.2 85.9H45V100C42.2 100.6 39.4 101 35.4 101 18.6 101 11.5 95.1 11.5 79V38H0Z"/>
+      <path transform="translate(666 0)" d="M70.8 67.4H18.1C18.8 80.5 26.3 87.4 37.3 87.4 45.6 87.4 51 84 52.8 78.8H70C67 93.1 54.2 101.6 36.9 101.6 14.2 101.6 0 86.2 0 62.2 0 38.5 14.1 22 36 22 57.5 22 70.8 37.7 70.8 60.2ZM18.3 55H53C52.4 43.5 46.1 36.4 36.1 36.4 26.4 36.4 19.6 43.1 18.3 55Z"/>
+    </g>
+  </g>
+</svg>

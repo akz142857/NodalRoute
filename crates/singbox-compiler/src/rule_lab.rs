@@ -1,9 +1,12 @@
 use std::net::IpAddr;
 
 use core_model::{RuleLabInput, RuleLabTrace, RuleProvenance};
+use regex::Regex;
 use serde_json::Value;
 
-/// Pure-Rust zero-allocation-hot-loop simulator for `sing-box` `dns.rules` and `route.rules`.
+/// Pure-Rust simulator for `sing-box` `dns.rules` and `route.rules`.
+/// Follows `sing-box` rule semantics: multiple matcher keys inside a single rule object are
+/// evaluated with logical AND, and `invert: true` negates the combined predicate.
 pub fn simulate_rule_lab(
     compiled: &Value,
     provenance: &[RuleProvenance],
@@ -45,18 +48,23 @@ pub fn simulate_rule_lab(
 
     if let Some(route_rules) = compiled.pointer("/route/rules").and_then(|v| v.as_array()) {
         for (idx, rule) in route_rules.iter().enumerate() {
+            // Non-terminal sniff action passes through to subsequent rules
             if rule.get("action").and_then(|v| v.as_str()) == Some("sniff")
-                && rule.as_object().map(|m| m.len()).unwrap_or(0) == 1
+                && rule.get("outbound").is_none()
             {
                 continue;
             }
             if rule_matches(rule, &target, target_ip, input, &mut notes) {
                 matched_route_rule = Some(rule.to_string());
                 rule_origin = provenance.get(idx).map(|p| p.origin.clone());
-                if let Some(action) = rule.get("action").and_then(|v| v.as_str()) {
-                    final_outbound = format!("action:{action}");
-                } else if let Some(ob) = rule.get("outbound").and_then(|v| v.as_str()) {
+                let action = rule.get("action").and_then(|v| v.as_str());
+                let outbound = rule.get("outbound").and_then(|v| v.as_str());
+                if let Some(ob) = outbound
+                    && matches!(action, None | Some("route"))
+                {
                     final_outbound = ob.to_string();
+                } else if let Some(act) = action {
+                    final_outbound = format!("action:{act}");
                 }
                 break;
             }
@@ -86,6 +94,28 @@ fn ends_with_domain_suffix(target: &str, suffix: &str) -> bool {
     target.len() == s.len() || target.as_bytes()[target.len() - s.len() - 1] == b'.'
 }
 
+fn value_as_string_list(v: &Value) -> Vec<&str> {
+    if let Some(s) = v.as_str() {
+        vec![s]
+    } else if let Some(arr) = v.as_array() {
+        arr.iter().filter_map(|x| x.as_str()).collect()
+    } else {
+        Vec::new()
+    }
+}
+
+fn value_as_u16_list(v: &Value) -> Vec<u16> {
+    if let Some(n) = v.as_u64().and_then(|x| u16::try_from(x).ok()) {
+        vec![n]
+    } else if let Some(arr) = v.as_array() {
+        arr.iter()
+            .filter_map(|x| x.as_u64().and_then(|n| u16::try_from(n).ok()))
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
 fn rule_matches(
     rule: &Value,
     target: &str,
@@ -93,73 +123,153 @@ fn rule_matches(
     input: &RuleLabInput,
     notes: &mut Vec<String>,
 ) -> bool {
-    if let Some(domains) = rule.get("domain").and_then(|v| v.as_array()) {
-        if domains
+    let Some(map) = rule.as_object() else {
+        return false;
+    };
+
+    let mut has_condition = false;
+    let mut matched = true;
+
+    if let Some(v) = map.get("protocol") {
+        has_condition = true;
+        let protos = value_as_string_list(v);
+        let proto_ok = protos.iter().any(|p| {
+            p.eq_ignore_ascii_case("dns") && input.port == Some(53)
+        });
+        matched &= proto_ok;
+    }
+
+    if matched && let Some(v) = map.get("network") {
+        has_condition = true;
+        let nets = value_as_string_list(v);
+        matched &= nets
             .iter()
-            .filter_map(|d| d.as_str())
-            .any(|d| d.eq_ignore_ascii_case(target))
-        {
-            return true;
-        }
+            .any(|n| n.eq_ignore_ascii_case(&input.network));
     }
-    if let Some(suffixes) = rule.get("domain_suffix").and_then(|v| v.as_array()) {
-        for s in suffixes.iter().filter_map(|v| v.as_str()) {
-            if ends_with_domain_suffix(target, &s.to_ascii_lowercase()) {
-                return true;
-            }
-        }
+
+    if matched && let Some(v) = map.get("domain") {
+        has_condition = true;
+        let domains = value_as_string_list(v);
+        matched &= domains.iter().any(|d| d.eq_ignore_ascii_case(target));
     }
-    if let Some(keywords) = rule.get("domain_keyword").and_then(|v| v.as_array()) {
-        if keywords
+
+    if matched && let Some(v) = map.get("domain_suffix") {
+        has_condition = true;
+        let suffixes = value_as_string_list(v);
+        matched &= suffixes
             .iter()
-            .filter_map(|v| v.as_str())
-            .any(|kw| target.contains(&kw.to_ascii_lowercase()))
-        {
-            return true;
-        }
+            .any(|s| ends_with_domain_suffix(target, &s.to_ascii_lowercase()));
     }
-    if let Some(ports) = rule.get("port").and_then(|v| v.as_array()) {
-        if let Some(q_port) = input.port {
-            if ports.iter().any(|p| p.as_u64() == Some(u64::from(q_port))) {
-                return true;
-            }
-        }
+
+    if matched && let Some(v) = map.get("domain_keyword") {
+        has_condition = true;
+        let keywords = value_as_string_list(v);
+        matched &= keywords
+            .iter()
+            .any(|kw| target.contains(&kw.to_ascii_lowercase()));
     }
-    if let Some(procs) = rule.get("process_name").and_then(|v| v.as_array()) {
-        if let Some(ref qp) = input.process_name {
-            if procs
+
+    if matched && let Some(v) = map.get("domain_regex") {
+        has_condition = true;
+        let patterns = value_as_string_list(v);
+        matched &= patterns
+            .iter()
+            .any(|pat| Regex::new(pat).is_ok_and(|re| re.is_match(target)));
+    }
+
+    if matched && let Some(v) = map.get("port") {
+        has_condition = true;
+        let ports = value_as_u16_list(v);
+        matched &= input.port.is_some_and(|qp| ports.contains(&qp));
+    }
+
+    if matched && let Some(v) = map.get("port_range") {
+        has_condition = true;
+        let ranges = value_as_string_list(v);
+        matched &= input
+            .port
+            .is_some_and(|qp| ranges.iter().any(|r| port_in_range(r, qp)));
+    }
+
+    if matched && let Some(v) = map.get("process_name") {
+        has_condition = true;
+        let procs = value_as_string_list(v);
+        matched &= input.process_name.as_deref().is_some_and(|qp| {
+            let base = qp.rsplit('/').next().unwrap_or(qp);
+            procs
                 .iter()
-                .filter_map(|v| v.as_str())
-                .any(|p| p.eq_ignore_ascii_case(qp))
-            {
-                return true;
-            }
-        }
+                .any(|p| p.eq_ignore_ascii_case(qp) || p.eq_ignore_ascii_case(base))
+        });
     }
-    if rule.get("ip_is_private").and_then(|v| v.as_bool()) == Some(true) {
-        if let Some(ip) = target_ip {
-            if is_private_ip(ip) {
-                return true;
-            }
-        }
+
+    if matched && let Some(v) = map.get("process_path") {
+        has_condition = true;
+        let paths = value_as_string_list(v);
+        matched &= input
+            .process_name
+            .as_deref()
+            .is_some_and(|qp| paths.iter().any(|p| p.eq_ignore_ascii_case(qp)));
     }
-    if let Some(cidrs) = rule.get("ip_cidr").and_then(|v| v.as_array()) {
-        if let Some(ip) = target_ip {
-            for c in cidrs.iter().filter_map(|v| v.as_str()) {
-                if cidr_contains(c, ip) {
-                    return true;
-                }
-            }
-        }
+
+    if matched && map.get("ip_is_private").and_then(|v| v.as_bool()) == Some(true) {
+        has_condition = true;
+        matched &= target_ip.is_some_and(is_private_ip);
     }
-    if let Some(rs) = rule.get("rule_set").and_then(|v| v.as_array()) {
-        let mut tags = rs.iter().filter_map(|v| v.as_str());
-        if tags.any(|t| t == "geosite-cn") && target.ends_with(".cn") {
+
+    if matched && let Some(v) = map.get("ip_cidr") {
+        has_condition = true;
+        let cidrs = value_as_string_list(v);
+        matched &= target_ip.is_some_and(|ip| cidrs.iter().any(|c| cidr_contains(c, ip)));
+    }
+
+    if matched && let Some(v) = map.get("rule_set") {
+        has_condition = true;
+        let tags = value_as_string_list(v);
+        let rs_hit = tags.contains(&"geosite-cn") && target.ends_with(".cn");
+        if rs_hit {
             notes.push("Matched '.cn' TLD heuristic for rule_set 'geosite-cn'.".to_string());
-            return true;
+        } else if !tags.is_empty() {
+            let note = format!(
+                "Binary rule_set [{}] cannot be fully evaluated offline; heuristic did not match.",
+                tags.join(", ")
+            );
+            if !notes.contains(&note) {
+                notes.push(note);
+            }
         }
+        matched &= rs_hit;
     }
-    false
+
+    if !has_condition {
+        return false;
+    }
+
+    if map.get("invert").and_then(|v| v.as_bool()) == Some(true) {
+        !matched
+    } else {
+        matched
+    }
+}
+
+fn port_in_range(range: &str, port: u16) -> bool {
+    let Some((start_s, end_s)) = range.split_once(':') else {
+        return range.parse::<u16>().ok() == Some(port);
+    };
+    let start = if start_s.is_empty() {
+        0
+    } else if let Ok(v) = start_s.parse::<u16>() {
+        v
+    } else {
+        return false;
+    };
+    let end = if end_s.is_empty() {
+        u16::MAX
+    } else if let Ok(v) = end_s.parse::<u16>() {
+        v
+    } else {
+        return false;
+    };
+    port >= start && port <= end
 }
 
 fn is_private_ip(ip: IpAddr) -> bool {
@@ -222,7 +332,8 @@ fn resolve_outbound_chain(compiled: &Value, start: &str) -> Vec<String> {
                     .and_then(|v| v.as_array())
                     .and_then(|arr| arr.first())
                     .and_then(|v| v.as_str())
-            });
+            })
+            .or_else(|| ob.get("detour").and_then(|v| v.as_str()));
         if let Some(n) = next {
             if chain.contains(&n.to_string()) {
                 break;

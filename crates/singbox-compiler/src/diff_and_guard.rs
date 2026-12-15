@@ -1,0 +1,296 @@
+use std::collections::{HashMap, HashSet};
+
+use core_model::{ConfigDiffItem, DiffKind, ProvenanceOrigin, RuleProvenance, RuleSetStatus};
+use serde_json::Value;
+
+/// Computes a flattened semantic diff between two compiled JSON documents.
+pub fn compute_semantic_diff(previous: Option<&Value>, current: &Value) -> Vec<ConfigDiffItem> {
+    let Some(prev) = previous else {
+        return Vec::new();
+    };
+    let mut diffs = Vec::new();
+    diff_values("", prev, current, &mut diffs);
+    diffs
+}
+
+fn diff_values(path: &str, prev: &Value, curr: &Value, out: &mut Vec<ConfigDiffItem>) {
+    if prev == curr {
+        return;
+    }
+
+    match (prev, curr) {
+        (Value::Object(p_map), Value::Object(c_map)) => {
+            for (k, pv) in p_map {
+                let child_path = join_path(path, k);
+                match c_map.get(k) {
+                    Some(cv) => diff_values(&child_path, pv, cv, out),
+                    None => out.push(ConfigDiffItem {
+                        kind: DiffKind::Removed,
+                        path: child_path,
+                        before: Some(summarize(pv)),
+                        after: None,
+                    }),
+                }
+            }
+            for (k, cv) in c_map {
+                if !p_map.contains_key(k) {
+                    out.push(ConfigDiffItem {
+                        kind: DiffKind::Added,
+                        path: join_path(path, k),
+                        before: None,
+                        after: Some(summarize(cv)),
+                    });
+                }
+            }
+        }
+        (Value::Array(p_arr), Value::Array(c_arr)) => {
+            if p_arr.len() != c_arr.len() || path.ends_with(".rules") {
+                out.push(ConfigDiffItem {
+                    kind: DiffKind::Modified,
+                    path: path.to_string(),
+                    before: Some(format!("{} items", p_arr.len())),
+                    after: Some(format!("{} items", c_arr.len())),
+                });
+            } else {
+                for (i, (pv, cv)) in p_arr.iter().zip(c_arr.iter()).enumerate() {
+                    diff_values(&format!("{path}[{i}]"), pv, cv, out);
+                }
+            }
+        }
+        _ => {
+            out.push(ConfigDiffItem {
+                kind: DiffKind::Modified,
+                path: path.to_string(),
+                before: Some(summarize(prev)),
+                after: Some(summarize(curr)),
+            });
+        }
+    }
+}
+
+fn join_path(base: &str, key: &str) -> String {
+    if base.is_empty() {
+        key.to_string()
+    } else {
+        format!("{base}.{key}")
+    }
+}
+
+fn summarize(v: &Value) -> String {
+    let s = v.to_string();
+    if s.len() > 96 {
+        format!("{}...", &s[..93])
+    } else {
+        s
+    }
+}
+
+/// Checks Invariant I1 (referential integrity), sing-box 1.11–1.14 schema hazards,
+/// control-plane security (Invariant I2), and `.srs` `download_detour` proxy loops.
+pub fn run_schema_guards(doc: &Value) -> Vec<String> {
+    let mut warnings = Vec::new();
+
+    if let Err(violations) = verify_referential_integrity(doc) {
+        warnings.extend(violations);
+    }
+
+    if let Some(ctrl) = doc
+        .pointer("/experimental/clash_api/external_controller")
+        .and_then(|v| v.as_str())
+    {
+        if !ctrl.starts_with("127.0.0.1:") && !ctrl.starts_with("[::1]:") {
+            warnings.push(format!(
+                "Security: clash_api.external_controller '{ctrl}' is non-loopback; runtime injection will pin it to 127.0.0.1"
+            ));
+        }
+    }
+
+    if let Some(dns) = doc.get("dns").and_then(|v| v.as_object()) {
+        if let Some(servers) = dns.get("servers").and_then(|v| v.as_array()) {
+            for (i, srv) in servers.iter().enumerate() {
+                if srv.get("address").is_some() && srv.get("type").is_none() {
+                    warnings.push(format!(
+                        "dns.servers[{i}] uses legacy 'address' field; sing-box 1.12+ prefers typed servers"
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Some(route) = doc.get("route").and_then(|v| v.as_object()) {
+        if let Some(rules) = route.get("rules").and_then(|v| v.as_array()) {
+            for (i, rule) in rules.iter().enumerate() {
+                if let Some(ob) = rule.get("outbound").and_then(|v| v.as_str()) {
+                    if ob.eq_ignore_ascii_case("dns-out") || ob.eq_ignore_ascii_case("block") {
+                        warnings.push(format!(
+                            "route.rules[{i}] uses legacy outbound '{ob}'; sing-box 1.11+ prefers rule actions ('hijack-dns' / 'reject')"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    for rs in inspect_rule_sets(doc) {
+        if rs.potential_loop_risk {
+            warnings.push(format!(
+                "rule_set '{}' downloads via '{:?}' which may stall if that selector depends on the rule_set itself during cold start",
+                rs.tag, rs.download_detour
+            ));
+        }
+    }
+
+    warnings
+}
+
+/// Formal Invariant I1 checker: verifies every outbound and rule_set reference resolves.
+pub fn verify_referential_integrity(doc: &Value) -> Result<(), Vec<String>> {
+    let mut violations = Vec::new();
+
+    let outbound_tags: HashSet<&str> = doc
+        .get("outbounds")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|o| o.get("tag").and_then(|t| t.as_str()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let rule_set_tags: HashSet<&str> = doc
+        .pointer("/route/rule_set")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|r| r.get("tag").and_then(|t| t.as_str()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if let Some(outbounds) = doc.get("outbounds").and_then(|v| v.as_array()) {
+        for ob in outbounds {
+            let tag = ob.get("tag").and_then(|v| v.as_str()).unwrap_or("?");
+            if let Some(members) = ob.get("outbounds").and_then(|v| v.as_array()) {
+                for m in members.iter().filter_map(|v| v.as_str()) {
+                    if !outbound_tags.contains(m) {
+                        violations.push(format!(
+                            "Referential integrity violation: group '{tag}' references missing outbound '{m}'"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(final_ob) = doc.pointer("/route/final").and_then(|v| v.as_str()) {
+        if !outbound_tags.contains(final_ob) {
+            violations.push(format!(
+                "Referential integrity violation: route.final references missing outbound '{final_ob}'"
+            ));
+        }
+    }
+
+    if let Some(rules) = doc.pointer("/route/rules").and_then(|v| v.as_array()) {
+        for (i, r) in rules.iter().enumerate() {
+            if let Some(ob) = r.get("outbound").and_then(|v| v.as_str()) {
+                if !outbound_tags.contains(ob) {
+                    violations.push(format!(
+                        "Referential integrity violation: route.rules[{i}] references missing outbound '{ob}'"
+                    ));
+                }
+            }
+            if let Some(rs_arr) = r.get("rule_set").and_then(|v| v.as_array()) {
+                for rs in rs_arr.iter().filter_map(|v| v.as_str()) {
+                    if !rule_set_tags.contains(rs) {
+                        violations.push(format!(
+                            "Referential integrity violation: route.rules[{i}] references missing rule_set '{rs}'"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(violations)
+    }
+}
+
+pub fn inspect_rule_sets(doc: &Value) -> Vec<RuleSetStatus> {
+    let Some(arr) = doc
+        .pointer("/route/rule_set")
+        .and_then(|v| v.as_array())
+    else {
+        return Vec::new();
+    };
+
+    arr.iter()
+        .filter_map(|item| {
+            let tag = item.get("tag")?.as_str()?.to_string();
+            let source_type = item
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("remote")
+                .to_string();
+            let format = item
+                .get("format")
+                .and_then(|v| v.as_str())
+                .unwrap_or("binary")
+                .to_string();
+            let url = item.get("url").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let download_detour = item
+                .get("download_detour")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+
+            let potential_loop_risk = source_type == "remote"
+                && url.as_deref().is_some_and(|u| u.contains("github"))
+                && download_detour.as_deref() == Some("direct");
+
+            Some(RuleSetStatus {
+                tag,
+                source_type,
+                format,
+                url,
+                download_detour,
+                cached_size_bytes: None,
+                potential_loop_risk,
+            })
+        })
+        .collect()
+}
+
+/// O(N) rule provenance builder backed by a HashMap index.
+pub fn build_rule_provenance(
+    doc: &Value,
+    default_origin: &ProvenanceOrigin,
+    injected_rules: &[(String, ProvenanceOrigin)],
+) -> Vec<RuleProvenance> {
+    let Some(rules) = doc.pointer("/route/rules").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+
+    let mut lookup: HashMap<&str, &ProvenanceOrigin> =
+        HashMap::with_capacity(injected_rules.len());
+    for (sig, origin) in injected_rules {
+        lookup.insert(sig.as_str(), origin);
+    }
+
+    let mut result = Vec::with_capacity(rules.len());
+    for (idx, rule) in rules.iter().enumerate() {
+        let summary = rule.to_string();
+        let origin = lookup
+            .get(summary.as_str())
+            .map(|o| (*o).clone())
+            .unwrap_or_else(|| default_origin.clone());
+        result.push(RuleProvenance {
+            index: idx,
+            section: "route.rules".to_string(),
+            summary,
+            origin,
+        });
+    }
+    result
+}

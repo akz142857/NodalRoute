@@ -1,0 +1,824 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use core_model::{FailureStage, RouteError, RouteResult};
+use serde_json::{Map, Value, json};
+use serde_yaml_ng::Value as YamlValue;
+
+#[derive(Debug, Default)]
+pub struct ClashTranslationReport {
+    pub warnings: Vec<String>,
+    pub proxy_count: usize,
+    pub group_count: usize,
+    pub rule_count: usize,
+}
+
+/// Translates a Clash / Mihomo YAML document into modern `sing-box` 1.12/1.13+ JSON
+/// while enforcing referential integrity (every outbound and rule_set reference resolves).
+pub fn translate_clash_yaml(yaml_text: &str) -> RouteResult<(Value, ClashTranslationReport)> {
+    let root: YamlValue = serde_yaml_ng::from_str(yaml_text).map_err(|e| {
+        RouteError::new(FailureStage::ParseSource, "Failed to parse Clash YAML")
+            .with_detail(e.to_string())
+    })?;
+
+    let mapping = root.as_mapping().ok_or_else(|| {
+        RouteError::new(FailureStage::ParseSource, "Clash YAML root must be a map")
+    })?;
+
+    let mut report = ClashTranslationReport::default();
+
+    let log_level = get_str(mapping, "log-level").unwrap_or_else(|| "info".to_string());
+    let mixed_port = get_u16(mapping, "mixed-port").unwrap_or(7890);
+    let allow_lan = get_bool(mapping, "allow-lan").unwrap_or(false);
+    let listen_addr = if allow_lan { "0.0.0.0" } else { "127.0.0.1" };
+    let mode = get_str(mapping, "mode").unwrap_or_else(|| "rule".to_string());
+
+    // 1. Outbounds: proxies (deduplicated) + proxy-groups + direct
+    let mut outbounds: Vec<Value> = Vec::new();
+    let mut known_tags: BTreeSet<String> = BTreeSet::new();
+    let mut tag_counts: HashMap<String, usize> = HashMap::new();
+
+    if let Some(proxies) = mapping
+        .get(YamlValue::from("proxies"))
+        .and_then(|v| v.as_sequence())
+    {
+        for p in proxies {
+            if let Some(p_map) = p.as_mapping() {
+                match translate_proxy(p_map) {
+                    Ok(Some(mut ob)) => {
+                        if let Some(raw_tag) = ob
+                            .get("tag")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string())
+                        {
+                            let count = tag_counts.entry(raw_tag.clone()).or_insert(0);
+                            *count += 1;
+                            let unique_tag = if *count == 1 {
+                                raw_tag
+                            } else {
+                                let renamed = format!("{raw_tag} #{count}");
+                                report.warnings.push(format!(
+                                    "Duplicate proxy tag renamed to '{renamed}' to satisfy sing-box uniqueness"
+                                ));
+                                renamed
+                            };
+                            ob["tag"] = Value::String(unique_tag.clone());
+                            known_tags.insert(unique_tag);
+                        }
+                        outbounds.push(ob);
+                        report.proxy_count += 1;
+                    }
+                    Ok(None) => {}
+                    Err(msg) => report.warnings.push(msg),
+                }
+            }
+        }
+    }
+
+    known_tags.insert("direct".to_string());
+
+    // Two-pass group translation so nested group references resolve accurately
+    let raw_groups: Vec<&serde_yaml_ng::Mapping> = mapping
+        .get(YamlValue::from("proxy-groups"))
+        .and_then(|v| v.as_sequence())
+        .map(|seq| seq.iter().filter_map(|v| v.as_mapping()).collect())
+        .unwrap_or_default();
+
+    for g in &raw_groups {
+        if let Some(name) = get_str(g, "name") {
+            known_tags.insert(name);
+        }
+    }
+
+    let mut primary_group_tag: Option<String> = None;
+    for g_map in raw_groups {
+        match translate_group(g_map, &known_tags) {
+            Ok(Some(ob)) => {
+                if let Some(tag) = ob.get("tag").and_then(|v| v.as_str()) {
+                    if primary_group_tag.is_none() {
+                        primary_group_tag = Some(tag.to_string());
+                    }
+                }
+                outbounds.push(ob);
+                report.group_count += 1;
+            }
+            Ok(None) => {}
+            Err(msg) => {
+                if let Some(name) = get_str(g_map, "name") {
+                    known_tags.remove(&name);
+                }
+                report.warnings.push(msg);
+            }
+        }
+    }
+
+    outbounds.push(json!({ "type": "direct", "tag": "direct" }));
+    let default_proxy_tag = primary_group_tag.unwrap_or_else(|| "direct".to_string());
+
+    // 2. Pre-register explicit rule-providers (binary .mrs only; warn on yaml/text)
+    let mut rule_sets: BTreeMap<String, Value> = BTreeMap::new();
+    if let Some(rp_map) = mapping
+        .get(YamlValue::from("rule-providers"))
+        .and_then(|v| v.as_mapping())
+    {
+        for (k, v) in rp_map {
+            let Some(tag) = k.as_str() else { continue };
+            if let Some(rp) = v.as_mapping() {
+                if let Some(url) = get_str(rp, "url") {
+                    let format = get_str(rp, "format").unwrap_or_else(|| "yaml".to_string());
+                    if format == "mrs" {
+                        rule_sets.entry(tag.to_string()).or_insert_with(|| {
+                            json!({
+                                "tag": tag,
+                                "type": "remote",
+                                "format": "binary",
+                                "url": url,
+                                "download_detour": default_proxy_tag
+                            })
+                        });
+                    } else {
+                        report.warnings.push(format!(
+                            "rule-provider '{tag}' uses '{format}' format; only binary .mrs/.srs providers map automatically"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Rules
+    let mut route_rules: Vec<Value> = vec![
+        json!({ "action": "sniff" }),
+        json!({ "protocol": "dns", "action": "hijack-dns" }),
+        json!({ "ip_is_private": true, "outbound": "direct" }),
+    ];
+
+    let mut final_outbound = default_proxy_tag.clone();
+
+    if let Some(rules_seq) = mapping
+        .get(YamlValue::from("rules"))
+        .and_then(|v| v.as_sequence())
+    {
+        for r in rules_seq {
+            let Some(rule_str) = r.as_str() else {
+                continue;
+            };
+            report.rule_count += 1;
+            match translate_rule(rule_str, &default_proxy_tag, &mut rule_sets) {
+                RuleTranslation::Rule(val) => route_rules.push(val),
+                RuleTranslation::Final(target) => final_outbound = target,
+                RuleTranslation::Skip(warn) => {
+                    if let Some(w) = warn {
+                        report.warnings.push(w);
+                    }
+                }
+            }
+        }
+    }
+
+    // Referential integrity: guarantee final_outbound and every rule outbound exist
+    if !known_tags.contains(&final_outbound) {
+        report.warnings.push(format!(
+            "MATCH target '{final_outbound}' not found; fell back to '{default_proxy_tag}'"
+        ));
+        final_outbound = default_proxy_tag.clone();
+    }
+
+    let sanitized_rules: Vec<Value> = route_rules
+        .into_iter()
+        .map(|mut r| {
+            if let Some(ob) = r.get("outbound").and_then(|v| v.as_str()) {
+                if !known_tags.contains(ob) {
+                    r.as_object_mut().unwrap().insert(
+                        "outbound".to_string(),
+                        Value::String(default_proxy_tag.clone()),
+                    );
+                }
+            }
+            r
+        })
+        .collect();
+
+    // 4. DNS translation (modern sing-box 1.12/1.13+ typed servers + nameserver-policy)
+    let dns_block = translate_dns(mapping, &default_proxy_tag, &mut rule_sets);
+
+    let mut route_obj = Map::new();
+    if !rule_sets.is_empty() {
+        route_obj.insert(
+            "rule_set".to_string(),
+            Value::Array(rule_sets.into_values().collect()),
+        );
+    }
+    route_obj.insert("rules".to_string(), Value::Array(sanitized_rules));
+    route_obj.insert("final".to_string(), Value::String(final_outbound));
+    route_obj.insert("auto_detect_interface".to_string(), Value::Bool(true));
+    route_obj.insert(
+        "default_domain_resolver".to_string(),
+        Value::String("local-dns".to_string()),
+    );
+
+    let result = json!({
+        "log": {
+            "level": log_level,
+            "timestamp": true
+        },
+        "dns": dns_block,
+        "inbounds": [
+            {
+                "type": "mixed",
+                "tag": "mixed-in",
+                "listen": listen_addr,
+                "listen_port": mixed_port
+            }
+        ],
+        "outbounds": outbounds,
+        "route": Value::Object(route_obj),
+        "experimental": {
+            "clash_api": {
+                "external_controller": "127.0.0.1:9090",
+                "default_mode": mode
+            },
+            "cache_file": {
+                "enabled": true,
+                "store_rdrc": true
+            }
+        }
+    });
+
+    Ok((result, report))
+}
+
+fn translate_proxy(p: &serde_yaml_ng::Mapping) -> Result<Option<Value>, String> {
+    let name = get_str(p, "name").ok_or_else(|| "Proxy missing name".to_string())?;
+    let p_type = get_str(p, "type")
+        .ok_or_else(|| format!("Proxy '{name}' missing type"))?
+        .to_lowercase();
+    let server = get_str(p, "server").ok_or_else(|| format!("Proxy '{name}' missing server"))?;
+    let port = get_u16(p, "port").ok_or_else(|| format!("Proxy '{name}' missing port"))?;
+
+    let outbound = match p_type.as_str() {
+        "vless" => {
+            let uuid = get_str(p, "uuid").ok_or_else(|| format!("VLESS '{name}' missing uuid"))?;
+            let mut obj = json!({
+                "type": "vless",
+                "tag": name,
+                "server": server,
+                "server_port": port,
+                "uuid": uuid
+            });
+            if let Some(flow) = get_str(p, "flow") {
+                if !flow.is_empty() {
+                    obj["flow"] = Value::String(flow);
+                }
+            }
+            if let Some(pe) = get_str(p, "packet-encoding") {
+                obj["packet_encoding"] = Value::String(pe);
+            }
+            if let Some(tls) = build_tls(p) {
+                obj["tls"] = tls;
+            }
+            if let Some(transport) = build_transport(p) {
+                obj["transport"] = transport;
+            }
+            obj
+        }
+        "hysteria2" => {
+            let password = get_str(p, "password")
+                .ok_or_else(|| format!("Hysteria2 '{name}' missing password"))?;
+            let mut obj = json!({
+                "type": "hysteria2",
+                "tag": name,
+                "server": server,
+                "server_port": port,
+                "password": password
+            });
+            if let Some(up) = get_u64_mbps(p, "up") {
+                obj["up_mbps"] = json!(up);
+            }
+            if let Some(down) = get_u64_mbps(p, "down") {
+                obj["down_mbps"] = json!(down);
+            }
+            if let Some(obfs) = get_str(p, "obfs") {
+                let mut o = json!({ "type": obfs });
+                if let Some(pw) = get_str(p, "obfs-password") {
+                    o["password"] = Value::String(pw);
+                }
+                obj["obfs"] = o;
+            }
+            if let Some(tls) = build_tls_force(p, true) {
+                obj["tls"] = tls;
+            }
+            obj
+        }
+        "socks5" => {
+            let mut obj = json!({
+                "type": "socks",
+                "tag": name,
+                "server": server,
+                "server_port": port
+            });
+            if let Some(u) = get_str(p, "username") {
+                obj["username"] = Value::String(u);
+            }
+            if let Some(pw) = get_str(p, "password") {
+                obj["password"] = Value::String(pw);
+            }
+            if get_bool(p, "tls").unwrap_or(false) {
+                if let Some(tls) = build_tls(p) {
+                    obj["tls"] = tls;
+                }
+            }
+            obj
+        }
+        "http" => {
+            let mut obj = json!({
+                "type": "http",
+                "tag": name,
+                "server": server,
+                "server_port": port
+            });
+            if let Some(u) = get_str(p, "username") {
+                obj["username"] = Value::String(u);
+            }
+            if let Some(pw) = get_str(p, "password") {
+                obj["password"] = Value::String(pw);
+            }
+            if get_bool(p, "tls").unwrap_or(false) {
+                if let Some(tls) = build_tls(p) {
+                    obj["tls"] = tls;
+                }
+            }
+            obj
+        }
+        "ss" => {
+            let method = get_str(p, "cipher").ok_or_else(|| format!("SS '{name}' missing cipher"))?;
+            let password =
+                get_str(p, "password").ok_or_else(|| format!("SS '{name}' missing password"))?;
+            json!({
+                "type": "shadowsocks",
+                "tag": name,
+                "server": server,
+                "server_port": port,
+                "method": method,
+                "password": password
+            })
+        }
+        "trojan" => {
+            let password =
+                get_str(p, "password").ok_or_else(|| format!("Trojan '{name}' missing password"))?;
+            let mut obj = json!({
+                "type": "trojan",
+                "tag": name,
+                "server": server,
+                "server_port": port,
+                "password": password
+            });
+            if let Some(tls) = build_tls_force(p, true) {
+                obj["tls"] = tls;
+            }
+            if let Some(transport) = build_transport(p) {
+                obj["transport"] = transport;
+            }
+            obj
+        }
+        "vmess" => {
+            let uuid = get_str(p, "uuid").ok_or_else(|| format!("VMess '{name}' missing uuid"))?;
+            let security = get_str(p, "cipher").unwrap_or_else(|| "auto".to_string());
+            let mut obj = json!({
+                "type": "vmess",
+                "tag": name,
+                "server": server,
+                "server_port": port,
+                "uuid": uuid,
+                "security": security,
+                "alter_id": get_u16(p, "alterId").unwrap_or(0)
+            });
+            if let Some(tls) = build_tls(p) {
+                obj["tls"] = tls;
+            }
+            if let Some(transport) = build_transport(p) {
+                obj["transport"] = transport;
+            }
+            obj
+        }
+        "tuic" => {
+            let uuid = get_str(p, "uuid").ok_or_else(|| format!("TUIC '{name}' missing uuid"))?;
+            let password =
+                get_str(p, "password").ok_or_else(|| format!("TUIC '{name}' missing password"))?;
+            let mut obj = json!({
+                "type": "tuic",
+                "tag": name,
+                "server": server,
+                "server_port": port,
+                "uuid": uuid,
+                "password": password,
+                "congestion_control": get_str(p, "congestion-controller").unwrap_or_else(|| "bbr".to_string())
+            });
+            if let Some(tls) = build_tls_force(p, true) {
+                obj["tls"] = tls;
+            }
+            obj
+        }
+        other => {
+            return Err(format!("Unsupported proxy protocol '{other}' for '{name}'"));
+        }
+    };
+
+    Ok(Some(outbound))
+}
+
+fn build_tls(p: &serde_yaml_ng::Mapping) -> Option<Value> {
+    build_tls_force(p, get_bool(p, "tls").unwrap_or(false))
+}
+
+fn build_tls_force(p: &serde_yaml_ng::Mapping, enabled: bool) -> Option<Value> {
+    if !enabled {
+        return None;
+    }
+    let mut tls = Map::new();
+    tls.insert("enabled".to_string(), Value::Bool(true));
+
+    if let Some(sni) = get_str(p, "servername").or_else(|| get_str(p, "sni")) {
+        tls.insert("server_name".to_string(), Value::String(sni));
+    }
+    if get_bool(p, "skip-cert-verify").unwrap_or(false) {
+        tls.insert("insecure".to_string(), Value::Bool(true));
+    }
+    if let Some(alpn) = p.get(YamlValue::from("alpn")).and_then(|v| v.as_sequence()) {
+        let items: Vec<Value> = alpn
+            .iter()
+            .filter_map(|x| x.as_str().map(|s| Value::String(s.to_string())))
+            .collect();
+        if !items.is_empty() {
+            tls.insert("alpn".to_string(), Value::Array(items));
+        }
+    }
+    if let Some(fp) = get_str(p, "client-fingerprint") {
+        tls.insert("utls".to_string(), json!({ "enabled": true, "fingerprint": fp }));
+    }
+    if let Some(reality) = p
+        .get(YamlValue::from("reality-opts"))
+        .and_then(|v| v.as_mapping())
+    {
+        if let Some(pk) = get_str(reality, "public-key") {
+            let mut r = json!({ "enabled": true, "public_key": pk });
+            if let Some(sid) = get_str(reality, "short-id") {
+                r["short_id"] = Value::String(sid);
+            }
+            tls.insert("reality".to_string(), r);
+        }
+    }
+    Some(Value::Object(tls))
+}
+
+fn build_transport(p: &serde_yaml_ng::Mapping) -> Option<Value> {
+    let net = get_str(p, "network")?.to_lowercase();
+    match net.as_str() {
+        "ws" => {
+            let mut obj = json!({ "type": "ws" });
+            if let Some(ws) = p.get(YamlValue::from("ws-opts")).and_then(|v| v.as_mapping()) {
+                if let Some(path) = get_str(ws, "path") {
+                    obj["path"] = Value::String(path);
+                }
+                if let Some(headers) = ws.get(YamlValue::from("headers")).and_then(|v| v.as_mapping()) {
+                    if let Ok(json_h) = serde_json::to_value(headers) {
+                        obj["headers"] = json_h;
+                    }
+                }
+            }
+            Some(obj)
+        }
+        "grpc" => {
+            let mut obj = json!({ "type": "grpc" });
+            if let Some(grpc) = p.get(YamlValue::from("grpc-opts")).and_then(|v| v.as_mapping()) {
+                if let Some(svc) = get_str(grpc, "grpc-service-name") {
+                    obj["service_name"] = Value::String(svc);
+                }
+            }
+            Some(obj)
+        }
+        "httpupgrade" => {
+            let mut obj = json!({ "type": "httpupgrade" });
+            if let Some(ws) = p.get(YamlValue::from("ws-opts")).and_then(|v| v.as_mapping()) {
+                if let Some(path) = get_str(ws, "path") {
+                    obj["path"] = Value::String(path);
+                }
+            }
+            Some(obj)
+        }
+        _ => None,
+    }
+}
+
+fn translate_group(
+    g: &serde_yaml_ng::Mapping,
+    known_tags: &BTreeSet<String>,
+) -> Result<Option<Value>, String> {
+    let name = get_str(g, "name").ok_or_else(|| "Proxy group missing name".to_string())?;
+    let g_type = get_str(g, "type")
+        .ok_or_else(|| format!("Group '{name}' missing type"))?
+        .to_lowercase();
+
+    let mut members: Vec<Value> = g
+        .get(YamlValue::from("proxies"))
+        .and_then(|v| v.as_sequence())
+        .map(|seq| {
+            seq.iter()
+                .filter_map(|v| v.as_str())
+                .map(|s| {
+                    if s.eq_ignore_ascii_case("DIRECT") {
+                        "direct".to_string()
+                    } else {
+                        s.to_string()
+                    }
+                })
+                .filter(|s| s != &name && known_tags.contains(s))
+                .map(Value::String)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if members.is_empty() {
+        members.push(Value::String("direct".to_string()));
+    }
+
+    let ob = match g_type.as_str() {
+        "select" | "fallback" => json!({
+            "type": "selector",
+            "tag": name,
+            "outbounds": members
+        }),
+        "url-test" | "load-balance" => {
+            let mut obj = json!({
+                "type": "urltest",
+                "tag": name,
+                "outbounds": members
+            });
+            if let Some(url) = get_str(g, "url") {
+                obj["url"] = Value::String(url);
+            }
+            if let Some(interval) = get_u16(g, "interval") {
+                obj["interval"] = Value::String(format!("{interval}s"));
+            }
+            if let Some(tolerance) = get_u16(g, "tolerance") {
+                obj["tolerance"] = json!(tolerance);
+            }
+            obj
+        }
+        other => return Err(format!("Unsupported group type '{other}' for '{name}'")),
+    };
+
+    Ok(Some(ob))
+}
+
+enum RuleTranslation {
+    Rule(Value),
+    Final(String),
+    Skip(Option<String>),
+}
+
+fn translate_rule(
+    rule_str: &str,
+    default_proxy: &str,
+    rule_sets: &mut BTreeMap<String, Value>,
+) -> RuleTranslation {
+    let parts: Vec<&str> = rule_str.split(',').map(|s| s.trim()).collect();
+    if parts.is_empty() {
+        return RuleTranslation::Skip(None);
+    }
+
+    let r_type = parts[0].to_uppercase();
+    if r_type == "MATCH" {
+        let target = parts.get(1).copied().unwrap_or(default_proxy);
+        return RuleTranslation::Final(map_target(target));
+    }
+
+    if parts.len() < 3 {
+        return RuleTranslation::Skip(Some(format!("Skipped malformed rule: {rule_str}")));
+    }
+
+    let payload = parts[1];
+    let raw_target = parts[2];
+    let is_reject = raw_target.eq_ignore_ascii_case("REJECT")
+        || raw_target.eq_ignore_ascii_case("REJECT-DROP");
+    let outbound = map_target(raw_target);
+
+    let mut obj = Map::new();
+    match r_type.as_str() {
+        "DOMAIN" => {
+            obj.insert("domain".to_string(), json!([payload]));
+        }
+        "DOMAIN-SUFFIX" => {
+            obj.insert("domain_suffix".to_string(), json!([payload]));
+        }
+        "DOMAIN-KEYWORD" => {
+            obj.insert("domain_keyword".to_string(), json!([payload]));
+        }
+        "DOMAIN-REGEX" => {
+            obj.insert("domain_regex".to_string(), json!([payload]));
+        }
+        "IP-CIDR" | "IP-CIDR6" => {
+            obj.insert("ip_cidr".to_string(), json!([payload]));
+        }
+        "DST-PORT" => {
+            if payload.contains('-') {
+                obj.insert(
+                    "port_range".to_string(),
+                    json!([payload.replace('-', ":")]),
+                );
+            } else if let Ok(p) = payload.parse::<u16>() {
+                obj.insert("port".to_string(), json!([p]));
+            } else {
+                return RuleTranslation::Skip(Some(format!("Invalid DST-PORT rule: {rule_str}")));
+            }
+        }
+        "SRC-PORT" => {
+            if let Ok(p) = payload.parse::<u16>() {
+                obj.insert("source_port".to_string(), json!([p]));
+            } else {
+                return RuleTranslation::Skip(None);
+            }
+        }
+        "PROCESS-NAME" => {
+            obj.insert("process_name".to_string(), json!([payload]));
+        }
+        "GEOIP" => {
+            let code = payload.to_lowercase();
+            if code == "lan" || code == "private" {
+                obj.insert("ip_is_private".to_string(), Value::Bool(true));
+            } else {
+                let tag = format!("geoip-{code}");
+                rule_sets.entry(tag.clone()).or_insert_with(|| {
+                    json!({
+                        "tag": tag,
+                        "type": "remote",
+                        "format": "binary",
+                        "url": format!("https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/{tag}.srs"),
+                        "download_detour": default_proxy
+                    })
+                });
+                obj.insert("rule_set".to_string(), json!([tag]));
+            }
+        }
+        "GEOSITE" => {
+            let site = payload.to_lowercase();
+            let tag = format!("geosite-{site}");
+            rule_sets.entry(tag.clone()).or_insert_with(|| {
+                json!({
+                    "tag": tag,
+                    "type": "remote",
+                    "format": "binary",
+                    "url": format!("https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/{tag}.srs"),
+                    "download_detour": default_proxy
+                })
+            });
+            obj.insert("rule_set".to_string(), json!([tag]));
+        }
+        "RULE-SET" => {
+            if rule_sets.contains_key(payload) {
+                obj.insert("rule_set".to_string(), json!([payload]));
+            } else {
+                return RuleTranslation::Skip(Some(format!(
+                    "Skipped RULE-SET '{payload}' because no compatible .mrs provider was defined"
+                )));
+            }
+        }
+        other => {
+            return RuleTranslation::Skip(Some(format!(
+                "Skipped unsupported Clash rule type '{other}': {rule_str}"
+            )));
+        }
+    }
+
+    if is_reject {
+        obj.insert("action".to_string(), Value::String("reject".to_string()));
+    } else {
+        obj.insert("outbound".to_string(), Value::String(outbound));
+    }
+
+    RuleTranslation::Rule(Value::Object(obj))
+}
+
+fn translate_dns(
+    mapping: &serde_yaml_ng::Mapping,
+    default_proxy: &str,
+    rule_sets: &mut BTreeMap<String, Value>,
+) -> Value {
+    let mut servers = vec![
+        json!({
+            "tag": "remote-dns",
+            "type": "https",
+            "server": "1.1.1.1",
+            "detour": default_proxy
+        }),
+        json!({
+            "tag": "local-dns",
+            "type": "udp",
+            "server": "223.5.5.5"
+        }),
+    ];
+
+    let mut dns_rules = Vec::new();
+
+    if let Some(dns_map) = mapping.get(YamlValue::from("dns")).and_then(|v| v.as_mapping()) {
+        if let Some(first_local) = dns_map
+            .get(YamlValue::from("direct-nameserver"))
+            .or_else(|| dns_map.get(YamlValue::from("default-nameserver")))
+            .and_then(|v| v.as_sequence())
+            .and_then(|s| s.first())
+            .and_then(|v| v.as_str())
+        {
+            if let Some(ip) = extract_plain_ip(first_local) {
+                servers[1]["server"] = Value::String(ip);
+            }
+        }
+
+        // Translate common `nameserver-policy` keys (e.g. `geosite:cn`, `+.example.com`)
+        if let Some(policy) = dns_map
+            .get(YamlValue::from("nameserver-policy"))
+            .and_then(|v| v.as_mapping())
+        {
+            for (k, _) in policy {
+                let Some(key_str) = k.as_str() else { continue };
+                if let Some(site) = key_str.strip_prefix("geosite:") {
+                    let tag = format!("geosite-{}", site.to_lowercase());
+                    if rule_sets.contains_key(&tag) {
+                        dns_rules.push(json!({
+                            "rule_set": [tag],
+                            "server": "local-dns"
+                        }));
+                    }
+                } else if let Some(suffix) = key_str.strip_prefix("+.") {
+                    dns_rules.push(json!({
+                        "domain_suffix": [suffix],
+                        "server": "local-dns"
+                    }));
+                }
+            }
+        }
+    }
+
+    if rule_sets.contains_key("geosite-cn")
+        && !dns_rules
+            .iter()
+            .any(|r| r.pointer("/rule_set/0").and_then(|v| v.as_str()) == Some("geosite-cn"))
+    {
+        dns_rules.push(json!({
+            "rule_set": ["geosite-cn"],
+            "server": "local-dns"
+        }));
+    }
+
+    json!({
+        "servers": servers,
+        "rules": dns_rules,
+        "final": "remote-dns",
+        "strategy": "prefer_ipv4"
+    })
+}
+
+fn extract_plain_ip(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().split('#').next()?.trim();
+    if trimmed.contains("://") {
+        return None;
+    }
+    let host = trimmed.split(':').next()?;
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        Some(host.to_string())
+    } else {
+        None
+    }
+}
+
+fn map_target(raw: &str) -> String {
+    if raw.eq_ignore_ascii_case("DIRECT") {
+        "direct".to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+fn get_str(m: &serde_yaml_ng::Mapping, k: &str) -> Option<String> {
+    m.get(YamlValue::from(k)).and_then(|v| match v {
+        YamlValue::String(s) => Some(s.clone()),
+        YamlValue::Number(n) => Some(n.to_string()),
+        _ => None,
+    })
+}
+
+fn get_u16(m: &serde_yaml_ng::Mapping, k: &str) -> Option<u16> {
+    m.get(YamlValue::from(k)).and_then(|v| match v {
+        YamlValue::Number(n) => n.as_u64().and_then(|x| u16::try_from(x).ok()),
+        YamlValue::String(s) => s.parse::<u16>().ok(),
+        _ => None,
+    })
+}
+
+fn get_u64_mbps(m: &serde_yaml_ng::Mapping, k: &str) -> Option<u64> {
+    let s = get_str(m, k)?;
+    let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u64>().ok()
+}
+
+fn get_bool(m: &serde_yaml_ng::Mapping, k: &str) -> Option<bool> {
+    m.get(YamlValue::from(k)).and_then(|v| v.as_bool())
+}

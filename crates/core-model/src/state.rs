@@ -1,0 +1,121 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::network::ProxyConflict;
+
+/// High-level routing mode exposed via sing-box Clash API (`PATCH /configs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RoutingMode {
+    #[default]
+    Rule,
+    Global,
+    Direct,
+}
+
+/// State machine for the managed sing-box child process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum KernelState {
+    #[default]
+    Stopped,
+    Validating {
+        profile_id: String,
+    },
+    Starting {
+        profile_id: String,
+    },
+    Running {
+        profile_id: String,
+        kernel_version: String,
+        pid: u32,
+        mixed_port: u16,
+        api_addr: String,
+        started_at: DateTime<Utc>,
+    },
+    RollingBack {
+        from_profile_id: String,
+        reason: String,
+    },
+    Error {
+        stage: String,
+        message: String,
+    },
+}
+
+/// State machine for macOS SystemConfiguration proxy ownership.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SystemProxyState {
+    #[default]
+    Disabled,
+    Active {
+        services: Vec<String>,
+        mixed_port: u16,
+        verified_at: DateTime<Utc>,
+    },
+    Conflict {
+        conflicts: Vec<ProxyConflict>,
+    },
+    AuthCancelled {
+        message: String,
+    },
+    Error {
+        message: String,
+    },
+}
+
+/// State machine for TUN virtual network interface.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum TunState {
+    #[default]
+    Disabled,
+    Installing,
+    Active {
+        interface_name: String,
+        stack: String,
+        provider: String,
+        pid: Option<u32>,
+    },
+    ResidualDetected {
+        detail: String,
+    },
+    Error {
+        message: String,
+    },
+}
+
+/// Single authoritative snapshot pushed from Rust orchestrator to Tauri UI & CLI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeSnapshot {
+    pub kernel: KernelState,
+    pub system_proxy: SystemProxyState,
+    pub tun: TunState,
+    pub routing_mode: RoutingMode,
+    pub active_profile_id: Option<String>,
+    pub active_kernel_id: Option<String>,
+    /// True only when sing-box process is alive AND clash_api probe passed.
+    pub kernel_ready: bool,
+    /// True when at least one inbound path (system proxy or TUN) is actively routing OS traffic.
+    pub traffic_routed: bool,
+    pub last_error: Option<crate::error::RouteError>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl Default for RuntimeSnapshot {
+    fn default() -> Self {
+        Self {
+            kernel: KernelState::Stopped,
+            system_proxy: SystemProxyState::Disabled,
+            tun: TunState::Disabled,
+            routing_mode: RoutingMode::Rule,
+            active_profile_id: None,
+            active_kernel_id: None,
+            kernel_ready: false,
+            traffic_routed: false,
+            last_error: None,
+            updated_at: Utc::now(),
+        }
+    }
+}

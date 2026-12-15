@@ -1,0 +1,71 @@
+use std::thread;
+
+use system_configuration::core_foundation::{
+    array::CFArray,
+    runloop::{CFRunLoop, kCFRunLoopCommonModes},
+    string::CFString,
+};
+use system_configuration::dynamic_store::{SCDynamicStoreBuilder, SCDynamicStoreCallBackContext};
+use tokio::sync::mpsc::UnboundedSender;
+
+#[derive(Debug, Clone)]
+pub enum NetworkChangeEvent {
+    ProxiesChanged(Vec<String>),
+    InterfaceOrWifiChanged(Vec<String>),
+}
+
+/// Starts a native `SCDynamicStore` RunLoop watcher on a dedicated background thread
+/// so Wi-Fi transitions and external proxy mutations trigger immediate reconciliation.
+pub fn spawn_network_watcher(tx: UnboundedSender<NetworkChangeEvent>) {
+    thread::Builder::new()
+        .name("0route-sc-watcher".to_string())
+        .spawn(move || {
+            let ctx = SCDynamicStoreCallBackContext {
+                callout: |_store, changed_keys, sender: &mut UnboundedSender<NetworkChangeEvent>| {
+                    let keys: Vec<String> = changed_keys.iter().map(|k| k.to_string()).collect();
+                    let is_proxy = keys.iter().any(|k| k.contains("Proxies"));
+                    let evt = if is_proxy {
+                        NetworkChangeEvent::ProxiesChanged(keys)
+                    } else {
+                        NetworkChangeEvent::InterfaceOrWifiChanged(keys)
+                    };
+                    let _ = sender.send(evt);
+                },
+                info: tx,
+            };
+
+            let Some(store) = SCDynamicStoreBuilder::new("0Route-watcher")
+                .callback_context(ctx)
+                .build()
+            else {
+                tracing::warn!("Failed creating SCDynamicStore watcher");
+                return;
+            };
+
+            let keys = CFArray::from_CFTypes(&[
+                CFString::new("State:/Network/Global/Proxies"),
+                CFString::new("State:/Network/Global/IPv4"),
+            ]);
+            let patterns = CFArray::from_CFTypes(&[
+                CFString::new("Setup:/Network/Service/.*/Proxies"),
+                CFString::new("State:/Network/Interface/.*/AirPort"),
+            ]);
+
+            if !store.set_notification_keys(&keys, &patterns) {
+                tracing::warn!("Failed registering SCDynamicStore notification keys");
+                return;
+            }
+
+            let Some(source) = store.create_run_loop_source() else {
+                tracing::warn!("Failed creating CFRunLoopSource for SCDynamicStore");
+                return;
+            };
+
+            let rl = CFRunLoop::get_current();
+            unsafe {
+                rl.add_source(&source, kCFRunLoopCommonModes);
+            }
+            CFRunLoop::run_current();
+        })
+        .ok();
+}

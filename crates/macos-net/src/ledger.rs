@@ -1,0 +1,221 @@
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::Path;
+
+use chrono::Utc;
+use core_model::{
+    FailureStage, NetworkServiceProxy, ProxyConflict, RecoveryLedger, RouteError, RouteResult,
+    ServiceRecoveryRecord,
+};
+use uuid::Uuid;
+
+/// Outcome of reconciling a persisted RecoveryLedger against live macOS state.
+#[derive(Debug, Clone)]
+pub struct RecoveryPlan {
+    pub to_restore: Vec<NetworkServiceProxy>,
+    pub conflicts: Vec<ProxyConflict>,
+    pub remaining_records: Vec<ServiceRecoveryRecord>,
+}
+
+/// Atomically persists the RecoveryLedger to disk with `fsync` before mutating SystemConfiguration.
+pub fn write_ledger_atomic(path: &Path, ledger: &RecoveryLedger) -> RouteResult<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            RouteError::new(
+                FailureStage::StorageIo,
+                "Failed creating recovery ledger directory",
+            )
+            .with_detail(e.to_string())
+        })?;
+    }
+
+    let tmp_path = path.with_extension("json.tmp");
+    let data = serde_json::to_vec_pretty(ledger).map_err(|e| {
+        RouteError::new(FailureStage::StorageIo, "Failed serializing recovery ledger")
+            .with_detail(e.to_string())
+    })?;
+
+    let mut file = File::create(&tmp_path).map_err(|e| {
+        RouteError::new(
+            FailureStage::StorageIo,
+            "Failed creating temporary recovery ledger file",
+        )
+        .with_detail(e.to_string())
+    })?;
+    file.write_all(&data).map_err(|e| {
+        RouteError::new(
+            FailureStage::StorageIo,
+            "Failed writing recovery ledger bytes",
+        )
+        .with_detail(e.to_string())
+    })?;
+    file.sync_all().map_err(|e| {
+        RouteError::new(FailureStage::StorageIo, "Failed fsyncing recovery ledger")
+            .with_detail(e.to_string())
+    })?;
+
+    fs::rename(&tmp_path, path).map_err(|e| {
+        RouteError::new(
+            FailureStage::StorageIo,
+            "Failed committing recovery ledger atomically",
+        )
+        .with_detail(e.to_string())
+    })?;
+    Ok(())
+}
+
+pub fn load_ledger(path: &Path) -> RouteResult<Option<RecoveryLedger>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let bytes = fs::read(path).map_err(|e| {
+        RouteError::new(FailureStage::StorageIo, "Failed reading recovery ledger")
+            .with_detail(e.to_string())
+    })?;
+    let ledger: RecoveryLedger = serde_json::from_slice(&bytes).map_err(|e| {
+        RouteError::new(FailureStage::StorageIo, "Corrupted recovery ledger JSON")
+            .with_detail(e.to_string())
+    })?;
+    Ok(Some(ledger))
+}
+
+pub fn remove_ledger(path: &Path) -> RouteResult<()> {
+    if path.exists() {
+        fs::remove_file(path).map_err(|e| {
+            RouteError::new(FailureStage::StorageIo, "Failed removing recovery ledger")
+                .with_detail(e.to_string())
+        })?;
+    }
+    Ok(())
+}
+
+pub fn new_ledger(records: Vec<ServiceRecoveryRecord>) -> RecoveryLedger {
+    RecoveryLedger {
+        session_id: Uuid::new_v4().to_string(),
+        owner_pid: std::process::id(),
+        created_at: Utc::now(),
+        services: records,
+    }
+}
+
+/// Evaluates each tracked service in the ledger against current live proxy state.
+/// Only fields still equal to what 0Route wrote are eligible for automatic restoration.
+pub fn compute_recovery_plan(
+    ledger: &RecoveryLedger,
+    current_services: &[NetworkServiceProxy],
+) -> RecoveryPlan {
+    let mut to_restore = Vec::new();
+    let mut conflicts = Vec::new();
+    let mut remaining_records = Vec::new();
+
+    for record in &ledger.services {
+        let Some(current) = current_services
+            .iter()
+            .find(|s| s.service_id == record.service_id || s.service_name == record.service_name)
+        else {
+            conflicts.push(ProxyConflict {
+                service_id: record.service_id.clone(),
+                service_name: record.service_name.clone(),
+                field: "network_service".to_string(),
+                written_value: "present".to_string(),
+                current_value: "missing".to_string(),
+                original_value: "present".to_string(),
+            });
+            remaining_records.push(record.clone());
+            continue;
+        };
+
+        let svc_conflicts = detect_service_conflicts(record, current);
+        if svc_conflicts.is_empty() {
+            to_restore.push(record.original.clone());
+        } else {
+            conflicts.extend(svc_conflicts);
+            remaining_records.push(record.clone());
+        }
+    }
+
+    RecoveryPlan {
+        to_restore,
+        conflicts,
+        remaining_records,
+    }
+}
+
+pub fn detect_service_conflicts(
+    record: &ServiceRecoveryRecord,
+    current: &NetworkServiceProxy,
+) -> Vec<ProxyConflict> {
+    let mut conflicts = Vec::new();
+    let w = &record.written;
+    let o = &record.original;
+
+    let mut check = |field: &str, written_val: String, current_val: String, orig_val: String| {
+        if written_val != current_val {
+            conflicts.push(ProxyConflict {
+                service_id: record.service_id.clone(),
+                service_name: record.service_name.clone(),
+                field: field.to_string(),
+                written_value: written_val,
+                current_value: current_val,
+                original_value: orig_val,
+            });
+        }
+    };
+
+    check(
+        "http_proxy",
+        fmt_endpoint(w.http_enabled, &w.http_host, w.http_port),
+        fmt_endpoint(current.http_enabled, &current.http_host, current.http_port),
+        fmt_endpoint(o.http_enabled, &o.http_host, o.http_port),
+    );
+    check(
+        "https_proxy",
+        fmt_endpoint(w.https_enabled, &w.https_host, w.https_port),
+        fmt_endpoint(current.https_enabled, &current.https_host, current.https_port),
+        fmt_endpoint(o.https_enabled, &o.https_host, o.https_port),
+    );
+    check(
+        "socks_proxy",
+        fmt_endpoint(w.socks_enabled, &w.socks_host, w.socks_port),
+        fmt_endpoint(current.socks_enabled, &current.socks_host, current.socks_port),
+        fmt_endpoint(o.socks_enabled, &o.socks_host, o.socks_port),
+    );
+    check(
+        "pac_proxy",
+        fmt_pac(w.pac_enabled, &w.pac_url),
+        fmt_pac(current.pac_enabled, &current.pac_url),
+        fmt_pac(o.pac_enabled, &o.pac_url),
+    );
+    if w.bypass_domains != current.bypass_domains {
+        conflicts.push(ProxyConflict {
+            service_id: record.service_id.clone(),
+            service_name: record.service_name.clone(),
+            field: "bypass_domains".to_string(),
+            written_value: w.bypass_domains.join(","),
+            current_value: current.bypass_domains.join(","),
+            original_value: o.bypass_domains.join(","),
+        });
+    }
+
+    conflicts
+}
+
+fn fmt_endpoint(enabled: bool, host: &Option<String>, port: Option<u16>) -> String {
+    if !enabled {
+        "off".to_string()
+    } else {
+        format!(
+            "on:{}:{}",
+            host.as_deref().unwrap_or(""),
+            port.unwrap_or(0)
+        )
+    }
+}
+
+fn fmt_pac(enabled: bool, url: &Option<String>) -> String {
+    if !enabled {
+        "off".to_string()
+    } else {
+        format!("on:{}", url.as_deref().unwrap_or(""))
+    }
+}

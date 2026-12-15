@@ -1,0 +1,19 @@
+[package]
+name = "zero-route-desktop"
+version.workspace = true
+edition.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2.8", features = [] }
+
+[dependencies]
+core-model = { path = "../../../crates/core-model" }
+orchestrator = { path = "../../../crates/orchestrator" }
+singbox-compiler = { path = "../../../crates/singbox-compiler" }
+macos-net = { path = "../../../crates/macos-net" }
+tun-provider = { path = "../../../crates/tun-provider" }
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2.13", features = ["tray-icon"] }
+tokio.workspace = true
+tracing.workspace = true

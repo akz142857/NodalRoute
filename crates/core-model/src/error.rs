@@ -1,0 +1,67 @@
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Exact pipeline stage where an operation failed so the UI and CLI never swallow context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureStage {
+    ParseSource,
+    TranslateClash,
+    CompileOverride,
+    SchemaGuard,
+    KernelPreflight,
+    KernelSpawn,
+    ApiProbe,
+    Rollback,
+    SystemProxyRead,
+    SystemProxyAuth,
+    SystemProxyWrite,
+    SystemProxyRestore,
+    TunInstall,
+    TunStart,
+    TunStop,
+    TunUninstall,
+    SubscriptionFetch,
+    StorageIo,
+    KeychainIo,
+    BackupSync,
+}
+
+#[derive(Debug, Error, Clone, Serialize, Deserialize)]
+#[error("[{stage:?}] {message}")]
+pub struct RouteError {
+    pub stage: FailureStage,
+    pub message: String,
+    pub detail: Option<String>,
+    pub recoverable: bool,
+    pub rolled_back: bool,
+}
+
+impl RouteError {
+    pub fn new(stage: FailureStage, message: impl Into<String>) -> Self {
+        Self {
+            stage,
+            message: message.into(),
+            detail: None,
+            recoverable: true,
+            rolled_back: false,
+        }
+    }
+
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    pub fn with_rolled_back(mut self, rolled_back: bool) -> Self {
+        self.rolled_back = rolled_back;
+        self
+    }
+
+    pub fn non_recoverable(mut self) -> Self {
+        self.recoverable = false;
+        self
+    }
+}
+
+pub type RouteResult<T> = Result<T, RouteError>;

@@ -1,3 +1,4 @@
+import { tr } from "./interface";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
@@ -322,19 +323,19 @@ export function formatRelativeTime(iso: string | null | undefined, nowMs = Date.
   const ts = Date.parse(iso);
   if (Number.isNaN(ts)) return "";
   const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
-  if (diffSec < 15) return "刚刚更新";
-  if (diffSec < 60) return `${diffSec} 秒前`;
+  if (diffSec < 15) return tr("刚刚更新");
+  if (diffSec < 60) return tr("{0} 秒前", diffSec);
   const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return `${diffMin} 分钟前`;
+  if (diffMin < 60) return tr("{0} 分钟前", diffMin);
   const diffHr = Math.floor(diffMin / 60);
-  return `${diffHr} 小时前`;
+  return tr("{0} 小时前", diffHr);
 }
 
 export function formatError(err: unknown): string {
   if (typeof err === "object" && err !== null && "message" in err) {
     const e = err as { stage?: string; message: string; detail?: string; rolled_back?: boolean };
     if (e.stage === "KernelPreflight" && !e.detail && !e.rolled_back) return e.message;
-    const rb = e.rolled_back ? " (已自动回滚至上一可用版)" : "";
+    const rb = e.rolled_back ? tr(" (已自动回滚至上一可用版)") : "";
     const detail = e.detail ? `\n${e.detail}` : "";
     return `[${e.stage ?? "Error"}] ${e.message}${rb}${detail}`;
   }
@@ -343,10 +344,10 @@ export function formatError(err: unknown): string {
 
 export function formatOrigin(origin: ProvenanceOrigin): string {
   switch (origin.origin) {
-    case "raw_profile": return "原始配置";
-    case "translated_from_clash": return "Clash 转译";
-    case "global_override": return `全局覆写 · ${origin.name}`;
-    case "profile_override": return `订阅覆写 · ${origin.name}`;
-    case "runtime_injected": return "内置规则";
+    case "raw_profile": return tr("原始配置");
+    case "translated_from_clash": return tr("Clash 转译");
+    case "global_override": return tr("全局覆写 · {0}", origin.name);
+    case "profile_override": return tr("订阅覆写 · {0}", origin.name);
+    case "runtime_injected": return tr("内置规则");
   }
 }

@@ -28,6 +28,7 @@ window.snap = {revision: 1, kernel: {status: "stopped"}, system_proxy:{status:"d
   routing_mode:"rule", active_kernel_id:null, last_error:null, updated_at:new Date().toISOString()};
 if (location.search === "?setup") snap.active_profile_id = null;
 window.calls = [];
+window.isTauri = true;
 window.settings = {
   mixed_port:7890, allow_lan:false, auto_start_kernel:false, auto_restore_on_exit:true,
   auto_update_kernel:true, enable_ipv6:false, block_quic:false, tcp_fast_open:false,
@@ -64,6 +65,7 @@ window.__TAURI_INTERNALS__ = {
   async invoke(cmd, arg) {
     window.calls.push(cmd);
     switch(cmd) {
+      case "set_interface_preferences": window.nativeUI = arg; return;
       case "plugin:event|listen": listeners[arg.event] = callbacks[arg.handler]; return arg.handler;
       case "plugin:event|unlisten": return;
       case "get_snapshot": return window.snap;
@@ -161,6 +163,90 @@ def check_scroll(page, panel, *, expect_scroll=True):
         panel.evaluate("el => el.scrollTop = 0")
 
 
+def check_interface(page, capture):
+    page.set_viewport_size({"width": 1080, "height": 920})
+    page.emulate_media(color_scheme="dark", reduced_motion="reduce")
+    page.goto("https://app.test/")
+    page.get_by_role("button", name=re.compile("^偏好设置")).click()
+    root = page.locator("html")
+    theme = page.get_by_role("combobox", name="外观", exact=True)
+    expect(theme).to_have_value("system")
+    expect(root).to_have_css("color-scheme", "dark")
+    theme.select_option("light")
+    expect(root).to_have_css("color-scheme", "light")
+    expect(page.get_by_role("heading", level=1)).to_have_css("color", "rgb(29, 29, 31)")
+    expect(page.get_by_text("外观", exact=True)).to_have_css("color", "rgb(29, 29, 31)")
+    capture("settings-zh-light")
+    page.get_by_role("switch", name="启动时自动运行内核").click()
+    page.get_by_role("combobox", name="语言", exact=True).select_option("en")
+    expect(root).to_have_attribute("lang", "en")
+    expect(page.get_by_role("switch", name="Start core on launch")).to_have_attribute("aria-checked", "true")
+    page.get_by_role("button", name="Revert", exact=True).click()
+    expect(page.get_by_role("switch", name="Start core on launch")).to_have_attribute("aria-checked", "false")
+    theme = page.get_by_role("combobox", name="Appearance", exact=True)
+    expect(theme).to_have_value("light")
+    page.emulate_media(color_scheme="light")
+    theme.select_option("dark")
+    expect(root).to_have_css("color-scheme", "dark")
+    assert page.evaluate("window.nativeUI.english && window.nativeUI.appearance === 'dark'")
+    assert page.evaluate("!calls.includes('update_settings') && !calls.includes('restart_kernel')")
+    expect(page.get_by_role("heading", level=1)).to_have_css("color", "rgb(245, 245, 247)")
+    expect(page.get_by_text("Appearance", exact=True)).to_have_css("color", "rgb(245, 245, 247)")
+    capture("settings-en-dark")
+    search = page.get_by_role("searchbox", name="Search Settings")
+    search.fill("语言")
+    expect(theme).to_be_visible()
+    search.fill("language")
+    expect(page.get_by_role("navigation", name="Settings").get_by_role("button")).to_have_count(1)
+    search.fill("")
+    page.get_by_role("button", name="Back to App").click()
+    expect(page.get_by_role("button", name="Start Proxy", exact=True)).to_be_visible()
+    expect(page.get_by_text(re.compile("^Profile · 日常网络"))).to_be_visible()
+    capture("overview-en-dark")
+    page.reload()
+    expect(page.get_by_role("button", name="Start Proxy", exact=True)).to_be_visible()
+    expect(root).to_have_css("color-scheme", "dark")
+    page.set_viewport_size({"width": 880, "height": 600})
+    for key, title in enumerate(["Overview", "Proxies", "Subscriptions", "Route Overrides",
+                                 "Network Tests", "Local Network", "Activity"], 1):
+        page.keyboard.press(f"Meta+{key}")
+        expect(page.locator("header:visible").get_by_text(title, exact=True).first).to_be_visible()
+    tabs = page.get_by_role("group", name="Activity views")
+    expect(tabs.get_by_role("button")).to_have_count(6)
+    assert tabs.evaluate("el => el.scrollWidth <= el.clientWidth")
+    tabs.get_by_role("button", name="Route Lab").click()
+    expect(page.get_by_role("button", name="Simulate Route and DNS")).to_be_visible()
+    capture("activity-en-dark")
+    page.keyboard.press("Meta+,")
+    expect(theme).to_have_value("dark")
+    # Existing popovers use the same origin. Exercise cross-window changes without reloading.
+    tray = page.context.new_page()
+    try:
+        tray.route("**/*", serve)
+        tray.add_init_script(MOCK + ACTIVITY)
+        tray.set_viewport_size({"width": 342, "height": 452})
+        tray.goto("https://app.test/?window=tray")
+        expect(tray.get_by_role("button", name="Open Window", exact=True)).to_be_visible()
+        expect(tray.locator("html")).to_have_css("color-scheme", "dark")
+        if len(sys.argv) > 1:
+            tray.screenshot(path=Path(sys.argv[1]) / "tray-en-dark.png")
+        theme.select_option("system")
+        expect(root).to_have_css("color-scheme", "light")
+        expect(tray.locator("html")).to_have_css("color-scheme", "light")
+        page.emulate_media(color_scheme="dark")
+        expect(root).to_have_css("color-scheme", "dark")
+        # In a hidden macOS WebView, the media query can lag behind AppKit.
+        page.evaluate("publish('system-dark', false)")
+        expect(root).to_have_css("color-scheme", "light")
+        page.evaluate("publish('system-dark', true)")
+        expect(root).to_have_css("color-scheme", "dark")
+        page.get_by_role("combobox", name="Language", exact=True).select_option("zh-CN")
+        expect(tray.get_by_role("button", name="打开主窗口", exact=True)).to_be_visible()
+        expect(page.get_by_role("heading", name="通用")).to_be_visible()
+    finally:
+        tray.close()
+
+
 def smoke(page):
     def capture(name):
         if len(sys.argv) > 1:
@@ -175,6 +261,7 @@ def smoke(page):
     def nav(key):
         page.keyboard.press("Meta+" + key)
 
+    check_interface(page, capture)
     check_activity(page, capture)
     page.set_viewport_size({"width": 880, "height": 600})
     page.emulate_media(color_scheme="light", reduced_motion="no-preference")
@@ -623,7 +710,8 @@ if __name__ == "__main__":
         Path(sys.argv[1]).mkdir(exist_ok=True, parents=True)
     with sync_playwright() as pw:
         browser = pw[os.environ.get("BROWSER", "chromium")].launch()
-        page = browser.new_page(viewport={"width": 880, "height": 600})
+        context = browser.new_context(viewport={"width": 880, "height": 600})
+        page = context.new_page()
         page.set_default_timeout(4500)
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))

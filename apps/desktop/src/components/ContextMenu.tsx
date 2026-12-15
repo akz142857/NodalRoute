@@ -1,3 +1,4 @@
+import { tr } from "../interface";
 import React, { useEffect, useLayoutEffect, useRef } from "react";
 
 export interface ContextMenuItem {
@@ -58,7 +59,7 @@ export const ContextMenu: React.FC<Props> = ({ x, y, items, onClose }) => {
     <div
       ref={menuRef}
       role="menu"
-      aria-label="操作菜单"
+      aria-label={tr("操作菜单")}
       onKeyDown={(event) => {
         if (event.nativeEvent.isComposing || event.keyCode === 229) return;
         if (event.key === "Escape" || event.key === "Tab") {

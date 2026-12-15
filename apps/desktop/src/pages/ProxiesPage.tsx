@@ -1,3 +1,4 @@
+import { tr, useLanguage } from "../interface";
 import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   AlignJustify,
@@ -150,7 +151,7 @@ function extractStaticProxiesSnapshot(compiledJson: unknown): ProxiesSnapshot {
 
   if (groups.length === 0 && standaloneTags.length > 0) {
     groups.push({
-      name: "全部节点",
+      name: tr("全部节点"),
       type: "preview",
       now: standaloneTags[0] ?? null,
       all: standaloneTags,
@@ -161,9 +162,9 @@ function extractStaticProxiesSnapshot(compiledJson: unknown): ProxiesSnapshot {
 }
 
 function modeLabel(mode: RoutingMode): string {
-  if (mode === "global") return "全局代理";
-  if (mode === "direct") return "全局直连";
-  return "规则分流";
+  if (mode === "global") return tr("全局代理");
+  if (mode === "direct") return tr("全局直连");
+  return tr("规则分流");
 }
 
 export const ProxiesPage: React.FC<Props> = React.memo(({
@@ -180,6 +181,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
   onGoSubscriptions,
   onNotify,
 }) => {
+  useLanguage();
   const [data, setData] = useState<ProxiesSnapshot | null>(null);
   const [previewData, setPreviewData] = useState<ProxiesSnapshot | null>(null);
   const [groupFilters, setGroupFilters] = useState<Record<string, string>>({});
@@ -402,9 +404,9 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
   const ensureKernelForAction = (): boolean => {
     if (kernelReady) return true;
     if (!hasKernel) {
-      onNotify("尚未注册 sing-box 内核：请先在「偏好设置 (⌘,)」注册 sing-box 路径，再启动代理");
+      onNotify(tr("尚未注册 sing-box 内核：请先在「偏好设置 (⌘,)」注册 sing-box 路径，再启动代理"));
     } else {
-      onNotify("sing-box 内核未启动：请先点击上方「启动代理」后再切换节点或测速");
+      onNotify(tr("sing-box 内核未启动：请先点击上方「启动代理」后再切换节点或测速"));
     }
     return false;
   };
@@ -472,16 +474,16 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
           <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--ds-accent)]/12 text-[var(--ds-accent)]">
             <Globe className="h-6 w-6" />
           </div>
-          <h2 className="mt-4 text-[15px] font-semibold tracking-tight">暂无可用配置</h2>
+          <h2 className="mt-4 text-[15px] font-semibold tracking-tight">{tr("暂无可用配置")}</h2>
           <p className="mt-1 max-w-sm text-[12px] text-[var(--ds-text-secondary)]">
-            请先在「订阅服务」导入 Clash YAML、sing-box JSON 或节点链接，即可在此管理策略组与测速。
+            {tr("请先在「订阅服务」导入 Clash YAML、sing-box JSON 或节点链接，即可在此管理策略组与测速。")}
           </p>
           <button
             type="button"
             onClick={onGoSubscriptions}
             className="mt-5 rounded-full bg-[var(--ds-accent)] px-5 py-2 text-[12.5px] font-medium text-[var(--ds-on-accent)] transition hover:opacity-90"
           >
-            前往订阅服务
+            {tr("前往订阅服务")}
           </button>
         </div>
       </div>
@@ -493,14 +495,14 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
       {/* Apple HIG Page Header */}
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-[20px] font-semibold tracking-tight">策略组与节点</h1>
+          <h1 className="text-[20px] font-semibold tracking-tight">{tr("策略组与节点")}</h1>
           <p className="mt-0.5 text-[12px] text-[var(--ds-text-secondary)] tabular-nums">
             {effectiveData
-              ? `${visibleGroups.length} 个策略组${hiddenGroupCount > 0 ? `（已隐藏 ${hiddenGroupCount} 个）` : ""} · ${totalUniqueNodes} 个出站节点`
-              : "加载配置中..."}
+              ? tr("{0} 个策略组{1} · {2} 个出站节点", visibleGroups.length, hiddenGroupCount > 0 ? tr("（已隐藏 {0} 个）", hiddenGroupCount) : "", totalUniqueNodes)
+              : tr("加载配置中...")}
             {" · "}
             {modeLabel(routingMode)}
-            {!kernelReady && " · 静态预览"}
+            {!kernelReady && tr(" · 静态预览")}
           </p>
         </div>
 
@@ -511,17 +513,17 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
               onClick={toggleAllCollapsed}
               className="hig-bezel inline-flex h-7 items-center gap-1 rounded-lg px-2.5 text-[11.5px] font-medium text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
             >
-              {allCollapsed ? "全部展开" : "全部折叠"}
+              {allCollapsed ? tr("全部展开") : tr("全部折叠")}
             </button>
           )}
           <button
             type="button"
             onClick={kernelReady ? loadLive : loadPreview}
             className="hig-bezel inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-[11.5px] font-medium"
-            title="刷新全部策略组状态"
+            title={tr("刷新全部策略组状态")}
           >
             <RefreshCw className="h-3.5 w-3.5 text-[var(--ds-accent)]" />
-            刷新
+            {tr("刷新")}
           </button>
 
           {/* Apple Top-Right Display, Sort & Density Popover Menu */}
@@ -533,8 +535,8 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
             aria-haspopup="menu"
             aria-expanded={viewMenuOpen}
             aria-controls={viewMenuPopoverId}
-            aria-label="显示与排序选项"
-            title="显示与排序选项"
+            aria-label={tr("显示与排序选项")}
+            title={tr("显示与排序选项")}
             onClick={toggleViewMenu}
             onKeyDown={(e) => {
               if (e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -592,7 +594,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
             >
               {/* Group 1: Display Content */}
               <div className="px-2.5 pb-1 pt-1 text-[11px] font-medium text-[var(--ds-text-secondary)]">
-                显示内容
+                {tr("显示内容")}
               </div>
               <button
                 type="button"
@@ -602,7 +604,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                 className="hig-popover-menu-item"
               >
                 <Filter className="h-3.5 w-3.5 shrink-0 text-[var(--ds-text-secondary)]" />
-                <span className="flex-1">显示隐藏代理组</span>
+                <span className="flex-1">{tr("显示隐藏代理组")}</span>
                 {viewPrefs.showHiddenGroups && (
                   <Check aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--ds-accent)]" />
                 )}
@@ -617,7 +619,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                 className="hig-popover-menu-item"
               >
                 <EyeOff className="h-3.5 w-3.5 shrink-0 text-[var(--ds-text-secondary)]" />
-                <span className="flex-1">隐藏不可用节点</span>
+                <span className="flex-1">{tr("隐藏不可用节点")}</span>
                 {viewPrefs.hideUnavailableNodes && (
                   <Check aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--ds-accent)]" />
                 )}
@@ -626,10 +628,8 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
               <hr aria-hidden="true" className="my-1.5 border-0 border-t border-[var(--ds-separator)]" />
 
               {/* Group 2: Sort */}
-              <div role="group" aria-label="排序">
-                <div className="px-2.5 pb-1 pt-0.5 text-[11px] font-medium text-[var(--ds-text-secondary)]">
-                  排序
-                </div>
+              <div role="group" aria-label={tr("排序")}>
+                <div className="px-2.5 pb-1 pt-0.5 text-[11px] font-medium text-[var(--ds-text-secondary)]">{tr("排序")}</div>
                 <button
                   type="button"
                   role="menuitemradio"
@@ -643,7 +643,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                   >
                     D
                   </span>
-                  <span className="flex-1">默认</span>
+                  <span className="flex-1">{tr("默认")}</span>
                   {viewPrefs.sortMode === "default" && (
                     <Check aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--ds-accent)]" />
                   )}
@@ -656,7 +656,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                   className="hig-popover-menu-item"
                 >
                   <Gauge className="h-3.5 w-3.5 shrink-0 text-[var(--ds-text-secondary)]" />
-                  <span className="flex-1">延迟</span>
+                  <span className="flex-1">{tr("延迟")}</span>
                   {viewPrefs.sortMode === "delay" && (
                     <Check aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--ds-accent)]" />
                   )}
@@ -669,7 +669,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                   className="hig-popover-menu-item"
                 >
                   <CaseSensitive className="h-3.5 w-3.5 shrink-0 text-[var(--ds-text-secondary)]" />
-                  <span className="flex-1">名称</span>
+                  <span className="flex-1">{tr("名称")}</span>
                   {viewPrefs.sortMode === "name" && (
                     <Check aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--ds-accent)]" />
                   )}
@@ -679,10 +679,8 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
               <hr aria-hidden="true" className="my-1.5 border-0 border-t border-[var(--ds-separator)]" />
 
               {/* Group 3: Info Mode */}
-              <div role="group" aria-label="信息模式">
-                <div className="px-2.5 pb-1 pt-0.5 text-[11px] font-medium text-[var(--ds-text-secondary)]">
-                  信息模式
-                </div>
+              <div role="group" aria-label={tr("信息模式")}>
+                <div className="px-2.5 pb-1 pt-0.5 text-[11px] font-medium text-[var(--ds-text-secondary)]">{tr("信息模式")}</div>
                 <button
                   type="button"
                   role="menuitemradio"
@@ -691,7 +689,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                   className="hig-popover-menu-item"
                 >
                   <AlignLeft className="h-3.5 w-3.5 shrink-0 text-[var(--ds-text-secondary)]" />
-                  <span className="flex-1">简洁信息</span>
+                  <span className="flex-1">{tr("简洁信息")}</span>
                   {viewPrefs.infoMode === "compact" && (
                     <Check aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--ds-accent)]" />
                   )}
@@ -704,7 +702,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                   className="hig-popover-menu-item"
                 >
                   <AlignJustify className="h-3.5 w-3.5 shrink-0 text-[var(--ds-text-secondary)]" />
-                  <span className="flex-1">详细信息</span>
+                  <span className="flex-1">{tr("详细信息")}</span>
                   {viewPrefs.infoMode === "detailed" && (
                     <Check aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--ds-accent)]" />
                   )}
@@ -724,12 +722,12 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
             </div>
             <div className="min-w-0">
               <div className="text-[13px] font-semibold tracking-[-0.01em]">
-                {hasKernel ? "sing-box 内核未启动" : "尚未安装 sing-box 内核"}
+                {hasKernel ? tr("sing-box 内核未启动") : tr("尚未安装 sing-box 内核")}
               </div>
               <p className="mt-0.5 text-[11.5px] text-[var(--ds-text-secondary)]">
                 {hasKernel
-                  ? "当前展示配置静态节点预览，启动后即可实时切换策略组并批量测速。"
-                  : "节点切换与测速需要 sing-box 内核支持，可一键下载官方最新版或手动指定路径。"}
+                  ? tr("当前展示配置静态节点预览，启动后即可实时切换策略组并批量测速。")
+                  : tr("节点切换与测速需要 sing-box 内核支持，可一键下载官方最新版或手动指定路径。")}
               </p>
             </div>
           </div>
@@ -742,7 +740,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
               className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--ds-accent)] px-4 py-1.5 text-[12px] font-medium text-[var(--ds-on-accent)] transition hover:opacity-90 disabled:opacity-40"
             >
               <Play className="h-3 w-3 fill-current" />
-              启动代理
+              {tr("启动代理")}
             </button>
           ) : (
             <div className="flex shrink-0 items-center gap-2">
@@ -753,14 +751,14 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                 className="inline-flex items-center gap-1.5 rounded-full bg-[var(--ds-accent)] px-4 py-1.5 text-[12px] font-medium text-[var(--ds-on-accent)] disabled:opacity-40"
               >
                 <Download className="h-3.5 w-3.5" />
-                {downloadingKernel ? "下载中..." : "一键下载 sing-box"}
+                {downloadingKernel ? tr("下载中...") : tr("一键下载 sing-box")}
               </button>
               <button
                 type="button"
                 onClick={onOpenSettings}
                 className="hig-bezel rounded-full px-3.5 py-1.5 text-[12px] font-medium"
               >
-                手动指定
+                {tr("手动指定")}
               </button>
             </div>
           )}
@@ -770,7 +768,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
       {kernelReady && routingMode === "direct" && (
         <div className="flex items-center gap-2.5 rounded-xl border border-[var(--ds-amber)]/35 bg-[var(--ds-amber)]/10 px-4 py-2.5 text-[12px]">
           <Info className="h-4 w-4 shrink-0 text-[var(--ds-amber)]" />
-          <span>当前处于「全局直连」模式，所有流量直接走 direct 出站，策略组选择将在切换回规则或全局模式后生效。</span>
+          <span>{tr("当前处于「全局直连」模式，所有流量直接走 direct 出站，策略组选择将在切换回规则或全局模式后生效。")}</span>
         </div>
       )}
 
@@ -860,13 +858,13 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                           </span>
                         ) : (
                           <span className="rounded-full bg-black/5 px-2 py-0.5 text-[10.5px] text-[var(--ds-text-secondary)] dark:bg-white/8">
-                            静态预览
+                            {tr("静态预览")}
                           </span>
                         )}
                       </div>
                       <div className="mt-0.5 text-[11px] text-[var(--ds-text-secondary)] tabular-nums">
-                        {formatProtocolLabel(group.type)} · {visible.length} 个节点
-                        {hiddenUnavailableCount > 0 && `（已隐藏 ${hiddenUnavailableCount} 个不可用）`}
+                        {formatProtocolLabel(group.type)} · {visible.length}{tr(" 个节点")}
+                        {hiddenUnavailableCount > 0 && tr("（已隐藏 {0} 个不可用）", hiddenUnavailableCount)}
                       </div>
                     </div>
                   </button>
@@ -882,13 +880,13 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                           onChange={(e) =>
                             setGroupFilters((p) => ({ ...p, [group.name]: e.target.value }))
                           }
-                          placeholder="过滤节点..."
+                          placeholder={tr("过滤节点...")}
                           className="hig-input h-7 w-36 rounded-lg pl-7 pr-6 text-[11.5px]"
                         />
                         {groupFilters[group.name] && (
                           <button
                             type="button"
-                            aria-label="清除搜索"
+                            aria-label={tr("清除搜索")}
                             onClick={() => setGroupFilters((p) => ({ ...p, [group.name]: "" }))}
                             className="absolute right-1.5 text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
                           >
@@ -903,14 +901,14 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                       disabled={testingGroup === group.name || !kernelReady}
                       onClick={() => handleTestGroup(group.name, group.all)}
                       className="hig-bezel inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-[11.5px] font-medium disabled:opacity-40"
-                      title="测试整组节点延迟"
+                      title={tr("测试整组节点延迟")}
                     >
                       <Gauge
                         className={`h-3.5 w-3.5 text-[var(--ds-accent)] ${
                           testingGroup === group.name ? "animate-pulse" : ""
                         }`}
                       />
-                      {testingGroup === group.name ? "测速中" : "测速"}
+                      {testingGroup === group.name ? tr("测速中") : tr("测速")}
                     </button>
 
                     <div className="inline-flex h-7 items-center rounded-lg border border-[var(--ds-separator)] bg-[var(--ds-control-bg)] p-0.5">
@@ -924,7 +922,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                             ? "bg-[var(--ds-surface-elevated)] text-[var(--ds-accent)] shadow-2xs"
                             : "text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
                         }`}
-                        title="筛选节点"
+                        title={tr("筛选节点")}
                       >
                         <Search className="h-3.5 w-3.5" />
                       </button>
@@ -941,7 +939,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                             ? "bg-[var(--ds-surface-elevated)] text-[var(--ds-accent)] shadow-2xs"
                             : "text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
                         }`}
-                        title={isSortedByDelay ? "恢复默认排序" : "按延迟升序排列"}
+                        title={isSortedByDelay ? tr("恢复默认排序") : tr("按延迟升序排列")}
                       >
                         <ArrowUpDown className="h-3.5 w-3.5" />
                       </button>
@@ -950,7 +948,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                         disabled={!kernelReady}
                         onClick={() => locateCurrent(group.name, group.now)}
                         className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)] disabled:opacity-35"
-                        title="定位当前选中节点"
+                        title={tr("定位当前选中节点")}
                       >
                         <Crosshair className="h-3.5 w-3.5" />
                       </button>
@@ -958,7 +956,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
 
                     <button
                       type="button"
-                      aria-label={isCollapsed ? "展开策略组" : "折叠策略组"}
+                      aria-label={isCollapsed ? tr("展开策略组") : tr("折叠策略组")}
                       onClick={() => setCollapsed((p) => ({ ...p, [group.name]: !isCollapsed }))}
                       className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--ds-text-secondary)] hover:bg-[var(--ds-control-bg)] hover:text-[var(--ds-text-primary)]"
                     >
@@ -1022,21 +1020,21 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                                 items: [
                                   {
                                     id: "select",
-                                    label: "切换到此节点",
+                                    label: tr("切换到此节点"),
                                     onSelect: () => handleSelect(group.name, nodeName),
                                   },
                                   {
                                     id: "delay",
-                                    label: "测试节点延迟",
+                                    label: tr("测试节点延迟"),
                                     onSelect: () => handleTestSingle(nodeName),
                                   },
                                   {
                                     id: "copy",
-                                    label: "复制节点名称",
+                                    label: tr("复制节点名称"),
                                     separatorBefore: true,
                                     onSelect: () => {
                                       navigator.clipboard.writeText(nodeName);
-                                      onNotify(`已复制 ${nodeName}`);
+                                      onNotify(tr("已复制 {0}", nodeName));
                                     },
                                   },
                                 ],
@@ -1079,9 +1077,9 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                                       handleTestSingle(nodeName);
                                     }}
                                     className={`mono ml-auto shrink-0 rounded-md px-1.5 py-0.5 text-right text-[12px] font-medium tabular-nums transition hover:bg-black/6 dark:hover:bg-white/10 ${delayTextClass}`}
-                                    title="点击单独测速"
+                                    title={tr("点击单独测速")}
                                   >
-                                    {unavailable ? "超时" : hasDelay ? `${delay} ms` : "测速"}
+                                    {unavailable ? tr("超时") : hasDelay ? `${delay} ms` : tr("测速")}
                                   </button>
                                 ) : (
                                   <span className="mono ml-auto shrink-0 text-[11px] text-[var(--ds-text-secondary)]/55">
@@ -1128,10 +1126,10 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                                         handleTestSingle(nodeName);
                                       }}
                                       className={`mono ml-auto inline-flex shrink-0 items-center gap-1.5 rounded-md px-1.5 py-0.5 text-right text-[11.5px] font-medium tabular-nums transition hover:bg-black/6 dark:hover:bg-white/10 ${delayTextClass}`}
-                                      title="点击单独测速"
+                                      title={tr("点击单独测速")}
                                     >
                                       <span className={`h-1.5 w-1.5 rounded-full ${dotClass}`} />
-                                      {unavailable ? "超时" : hasDelay ? `${delay} ms` : "测速"}
+                                      {unavailable ? tr("超时") : hasDelay ? `${delay} ms` : tr("测速")}
                                     </button>
                                   ) : (
                                     <span className="mono ml-auto shrink-0 text-[11px] text-[var(--ds-text-secondary)]/55">
@@ -1149,8 +1147,8 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                     {visible.length === 0 && (
                       <div className="py-6 text-center text-[12px] text-[var(--ds-text-secondary)]">
                         {groupFilters[group.name]
-                          ? `未找到匹配「${groupFilters[group.name]}」的节点`
-                          : "当前策略组无可用节点（可在右上角关闭「隐藏不可用节点」）"}
+                          ? tr("未找到匹配「{0}」的节点", groupFilters[group.name])
+                          : tr("当前策略组无可用节点（可在右上角关闭「隐藏不可用节点」）")}
                       </div>
                     )}
                   </div>
@@ -1162,7 +1160,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
 
       {effectiveData && effectiveData.groups.length === 0 && (
         <div className="hig-card rounded-2xl p-10 text-center text-[12px] text-[var(--ds-text-secondary)]">
-          当前配置中未解析出可展示的策略组或代理节点，请前往「分流覆写」页检查编译后的 sing-box JSON 与告警。
+          {tr("当前配置中未解析出可展示的策略组或代理节点，请前往「分流覆写」页检查编译后的 sing-box JSON 与告警。")}
         </div>
       )}
 

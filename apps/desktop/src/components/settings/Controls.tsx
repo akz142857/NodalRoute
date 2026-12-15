@@ -1,3 +1,4 @@
+import { tr } from "../../interface";
 import { useId, useState, type ReactNode } from "react";
 import { Plus, RotateCcw, Trash2 } from "lucide-react";
 import type { AppSettings } from "../../types";
@@ -83,7 +84,7 @@ export function ListEditor({ title, hint, placeholder, items, defaults, onChange
         <div className="flex items-center justify-between gap-3">
           <p className="pref-hint">{hint}</p>
           <button className="pref-button" onClick={() => onChange([...defaults])}>
-            <RotateCcw className="size-3" aria-hidden />恢复默认
+            <RotateCcw className="size-3" aria-hidden />{tr("恢复默认")}
           </button>
         </div>
         <div className="flex gap-2">
@@ -95,7 +96,7 @@ export function ListEditor({ title, hint, placeholder, items, defaults, onChange
               }
             }} />
           <button className="pref-button" disabled={!clean || duplicate} onClick={add}>
-            <Plus className="size-3.5" aria-hidden />{duplicate ? "已添加" : "添加"}
+            <Plus className="size-3.5" aria-hidden />{duplicate ? tr("已添加") : tr("添加")}
           </button>
         </div>
       </div>
@@ -103,10 +104,10 @@ export function ListEditor({ title, hint, placeholder, items, defaults, onChange
         {items.map((item, index) => (
           <li key={item + index}>
             <span className="mono min-w-0 wrap-anywhere">{item}</span>
-            <Remove label={`删除 ${item}`} onClick={() => onChange(items.filter((_, i) => i !== index))} />
+            <Remove label={tr("删除 {0}", item)} onClick={() => onChange(items.filter((_, i) => i !== index))} />
           </li>
         ))}
-        {!items.length && <li className="text-[var(--ds-text-secondary)]">尚未添加条目</li>}
+        {!items.length && <li className="text-[var(--ds-text-secondary)]">{tr("尚未添加条目")}</li>}
       </ul>
     </Group>
   );

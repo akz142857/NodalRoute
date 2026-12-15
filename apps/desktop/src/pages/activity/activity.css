@@ -48,9 +48,7 @@
   box-shadow: 0 1px 3px #0002, 0 0 0 0.5px var(--ds-separator);
   font-weight: 600;
 }
-@media (prefers-color-scheme: dark) {
-  .act-tabs [aria-pressed="true"] { background: #565659; }
-}
+:root.dark .act-tabs [aria-pressed="true"] { background: #565659; }
 .act-tools, .act-buttons, .act-search, .act-button, .act-actions {
   display: flex;
   align-items: center;

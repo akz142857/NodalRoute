@@ -1,3 +1,4 @@
+import { tr, useLanguage } from "../interface";
 import React, { useEffect, useId, useMemo, useState } from "react";
 import { Search } from "lucide-react";
 import { ModalDialog } from "./AppleSheet";
@@ -20,6 +21,7 @@ interface Props {
 }
 
 export const CommandPalette: React.FC<Props> = React.memo(({ open, items, onClose }) => {
+  useLanguage();
   const [query, setQuery] = useState("");
   const [selectedIdx, setSelectedIdx] = useState(0);
   const listId = useId();
@@ -59,7 +61,7 @@ export const CommandPalette: React.FC<Props> = React.memo(({ open, items, onClos
   return (
     <ModalDialog
       open={open}
-      label={{ text: "命令面板" }}
+      label={{ text: tr("命令面板") }}
       onClose={onClose}
       className="hig-sheet hig-command-palette w-[min(512px,calc(100vw-2rem))]"
     >
@@ -67,7 +69,7 @@ export const CommandPalette: React.FC<Props> = React.memo(({ open, items, onClos
         <Search className="h-4 w-4 shrink-0 text-[var(--ds-text-secondary)]" />
         <input
           autoFocus
-          aria-label="搜索命令"
+          aria-label={tr("搜索命令")}
           role="combobox"
           aria-expanded={true}
           aria-controls={listId}
@@ -89,7 +91,7 @@ export const CommandPalette: React.FC<Props> = React.memo(({ open, items, onClos
               if (!event.repeat) execute(filtered[activeIndex]);
             }
           }}
-          placeholder="搜索命令、页面、Tailscale、分流模式或检测工具..."
+          placeholder={tr("搜索命令、页面、Tailscale、分流模式或检测工具...")}
           className="w-full bg-transparent text-[13px] text-[var(--ds-text-primary)] placeholder:text-[var(--ds-text-secondary)] focus:outline-none"
         />
         <span className="mono shrink-0 rounded bg-black/6 px-1.5 py-0.5 text-[10px] text-[var(--ds-text-secondary)] dark:bg-white/10">
@@ -97,7 +99,7 @@ export const CommandPalette: React.FC<Props> = React.memo(({ open, items, onClos
         </span>
       </div>
 
-      <div id={listId} role="listbox" aria-label="可用命令" className="max-h-[min(20rem,65vh)] overflow-auto p-1">
+      <div id={listId} role="listbox" aria-label={tr("可用命令")} className="max-h-[min(20rem,65vh)] overflow-auto p-1">
         {filtered.map((item, idx) => {
           const active = idx === activeIndex;
           const prevSection = idx > 0 ? filtered[idx - 1].section : null;
@@ -140,7 +142,7 @@ export const CommandPalette: React.FC<Props> = React.memo(({ open, items, onClos
         })}
         {filtered.length === 0 && (
           <div className="px-3 py-6 text-center text-xs text-[var(--ds-text-secondary)]">
-            未找到匹配「{query}」的命令
+            {tr("未找到匹配「")}{query}{tr("」的命令")}
           </div>
         )}
       </div>

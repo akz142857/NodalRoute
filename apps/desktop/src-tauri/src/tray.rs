@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use core_model::{KernelState, RoutingMode, SystemProxyState, TunState};
@@ -21,6 +22,7 @@ const POPOVER_HEIGHT_LOGICAL: f64 = 452.0;
 
 #[derive(Default)]
 pub struct TrayMenuRegistry {
+    english: AtomicBool,
     // One native check item shared by the startup menu and every subsequent rebuild.
     login_item: OnceLock<CheckMenuItem<tauri::Wry>>,
     login_write: tokio::sync::Mutex<()>,
@@ -31,6 +33,10 @@ pub struct TrayMenuRegistry {
 }
 
 impl TrayMenuRegistry {
+    pub fn set_english(&self, english: bool) -> bool {
+        self.english.swap(english, Ordering::Relaxed) != english
+    }
+
     pub async fn set_login(
         &self,
         orch: &Orchestrator,
@@ -338,7 +344,9 @@ pub async fn rebuild_tray_menu(
         return;
     };
 
-    let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>);
+    let english = reg.english.load(Ordering::Relaxed);
+    let label = |zh: &'static str, en: &'static str| if english { en } else { zh };
+    let show_item = MenuItem::with_id(app, "show", label("显示主窗口", "Show Main Window"), true, None::<&str>);
     if let Ok(item) = show_item {
         let _ = menu.append(&item);
     }
@@ -348,9 +356,9 @@ pub async fn rebuild_tray_menu(
 
     // Routing mode check items (mutually exclusive)
     for (id, label, mode) in [
-        ("mode_rule", "规则分流", RoutingMode::Rule),
-        ("mode_global", "全局代理", RoutingMode::Global),
-        ("mode_direct", "全局直连", RoutingMode::Direct),
+        ("mode_rule", label("规则分流", "Rule"), RoutingMode::Rule),
+        ("mode_global", label("全局代理", "Global"), RoutingMode::Global),
+        ("mode_direct", label("全局直连", "Direct"), RoutingMode::Direct),
     ] {
         if let Ok(item) = CheckMenuItem::with_id(
             app,
@@ -376,13 +384,13 @@ pub async fn rebuild_tray_menu(
     let tun_enabled = snap.active_profile_id.is_some() || tun_active;
 
     if proxy_changed {
-        if let Ok(item) = MenuItem::with_id(app, "proxy_options", "系统代理选项…", true, None::<&str>) {
+        if let Ok(item) = MenuItem::with_id(app, "proxy_options", label("系统代理选项…", "System Proxy Options…"), true, None::<&str>) {
             let _ = menu.append(&item);
         }
     } else if let Ok(item) = CheckMenuItem::with_id(
         app,
         "toggle_sysproxy",
-        "系统代理",
+        label("系统代理", "System Proxy"),
         sys_enabled,
         sys_active,
         None::<&str>,
@@ -392,7 +400,7 @@ pub async fn rebuild_tray_menu(
     if let Ok(item) = CheckMenuItem::with_id(
         app,
         "toggle_tun",
-        "TUN 虚拟网卡",
+        label("TUN 虚拟网卡", "TUN Interface"),
         tun_enabled,
         tun_active,
         None::<&str>,
@@ -463,7 +471,7 @@ pub async fn rebuild_tray_menu(
         if let Ok(sep) = PredefinedMenuItem::separator(app) {
             let _ = menu.append(&sep);
         }
-        if let Ok(sub) = Submenu::new(app, "订阅配置", true) {
+        if let Ok(sub) = Submenu::new(app, label("订阅配置", "Profiles"), true) {
             for (i, prof) in profiles.iter().take(20).enumerate() {
                 let id = format!("prof_{i}");
                 let checked = snap.active_profile_id.as_deref() == Some(prof.id.as_str());
@@ -483,17 +491,18 @@ pub async fn rebuild_tray_menu(
     }
 
     // Essential Power Tools (Copy Env Vars is mandatory!)
+    let copy = label("复制环境变量", "Copy Proxy Variables");
     let env_label = match snap.kernel {
-        KernelState::Running { mixed_port, .. } => format!("复制环境变量 (:{mixed_port})"),
-        _ => format!("复制环境变量 (:{port})"),
+        KernelState::Running { mixed_port, .. } => format!("{copy} (:{mixed_port})"),
+        _ => format!("{copy} (:{port})"),
     };
     if let Ok(item) = MenuItem::with_id(app, "copy_env", env_label, true, None::<&str>) {
         let _ = menu.append(&item);
     }
-    if let Ok(item) = MenuItem::with_id(app, "refresh_ai", "刷新核心 AI 评估", true, None::<&str>) {
+    if let Ok(item) = MenuItem::with_id(app, "refresh_ai", label("刷新核心 AI 评估", "Refresh AI Checks"), true, None::<&str>) {
         let _ = menu.append(&item);
     }
-    if let Ok(item) = MenuItem::with_id(app, "open_dir", "打开配置目录", true, None::<&str>) {
+    if let Ok(item) = MenuItem::with_id(app, "open_dir", label("打开配置目录", "Open Config Folder"), true, None::<&str>) {
         let _ = menu.append(&item);
     }
 
@@ -504,13 +513,13 @@ pub async fn rebuild_tray_menu(
     if let Ok(item) = MenuItem::with_id(
         app,
         "restart_kernel",
-        "重启内核",
+        label("重启内核", "Restart Core"),
         snap.kernel_ready,
         None::<&str>,
     ) {
         let _ = menu.append(&item);
     }
-    if let Ok(item) = MenuItem::with_id(app, "panic", "Panic Reset（还原网络）", true, None::<&str>) {
+    if let Ok(item) = MenuItem::with_id(app, "panic", label("Panic Reset（还原网络）", "Reset Network"), true, None::<&str>) {
         let _ = menu.append(&item);
     }
 
@@ -519,9 +528,10 @@ pub async fn rebuild_tray_menu(
     }
 
     if let Some(item) = reg.login_item.get() {
+        let _ = item.set_text(label("登录时打开", "Open at Login"));
         let _ = menu.append(item);
     }
-    if let Ok(item) = MenuItem::with_id(app, "quit", "退出 NodalRoute", true, Some("CmdOrCtrl+Q")) {
+    if let Ok(item) = MenuItem::with_id(app, "quit", label("退出 NodalRoute", "Quit NodalRoute"), true, Some("CmdOrCtrl+Q")) {
         let _ = menu.append(&item);
     }
 

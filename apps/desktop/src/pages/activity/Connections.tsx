@@ -1,3 +1,4 @@
+import { tr, useLanguage } from "../../interface";
 import { useMemo, useState } from "react";
 import { Activity, FlaskConical, Search, X } from "lucide-react";
 import { api, formatBytes, formatError, maskIp } from "../../api";
@@ -28,11 +29,12 @@ export function Connections({ records, running, query, change, hideIp, onRefresh
   const [menu, setMenu] = useState<{ x: number; y: number; items: ContextMenuItem[] } | null>(null);
   const [detail, setDetail] = useState<ConnectionRecord | null>(null);
   const [confirm, setConfirm] = useState(false);
+  const language = useLanguage();
   const term = query.trim().toLowerCase();
   const shown = useMemo(() => !term ? records : records.filter(c => [
     address(c, hideIp), maskIp(c.destination_ip, hideIp), c.network, c.process, rawRule(c),
     connectionRule(rawRule(c)), ...c.chains,
-  ].some(v => v?.toLowerCase().includes(term))), [records, term, hideIp]);
+  ].some(v => v?.toLowerCase().includes(term))), [records, term, hideIp, language]);
 
   function inspect(c: ConnectionRecord) {
     onInspect({ target: c.host || c.destination_ip, port: Number(c.destination_port) || null,
@@ -43,31 +45,31 @@ export function Connections({ records, running, query, change, hideIp, onRefresh
     catch (error) { onNotify(formatError(error)); }
   }
   async function copy(c: ConnectionRecord) {
-    try { await navigator.clipboard.writeText(address(c, hideIp)); onNotify("已复制目标地址"); }
-    catch { onNotify("无法访问剪贴板，请在连接详情中手动复制"); }
+    try { await navigator.clipboard.writeText(address(c, hideIp)); onNotify(tr("已复制目标地址")); }
+    catch { onNotify(tr("无法访问剪贴板，请在连接详情中手动复制")); }
   }
   function context(e: React.MouseEvent, c: ConnectionRecord) {
     e.preventDefault();
     setMenu({ x: e.clientX, y: e.clientY, items: [
-      { id: "details", label: "查看连接详情", onSelect: () => setDetail(c) },
-      { id: "copy", label: "复制目标地址", onSelect: () => void copy(c) },
-      { id: "lab", label: "在分流推演中调试", onSelect: () => inspect(c) },
-      { id: "intel", label: "查询目标 IP 情报", onSelect: () => onIntel(c.destination_ip || c.host) },
-      { id: "close", label: "断开此连接", danger: true, separatorBefore: true, onSelect: () => void close(c) },
+      { id: "details", label: tr("查看连接详情"), onSelect: () => setDetail(c) },
+      { id: "copy", label: tr("复制目标地址"), onSelect: () => void copy(c) },
+      { id: "lab", label: tr("在分流推演中调试"), onSelect: () => inspect(c) },
+      { id: "intel", label: tr("查询目标 IP 情报"), onSelect: () => onIntel(c.destination_ip || c.host) },
+      { id: "close", label: tr("断开此连接"), danger: true, separatorBefore: true, onSelect: () => void close(c) },
     ] });
   }
 
   return <>
     <div className="act-tools">
-      <Count shown={shown.length} total={records.length} unit="个连接" />
-      <FilterField query={query} change={change} label="搜索目标、进程或规则" />
-      <button className="act-button hig-bezel act-danger" disabled={!records.length} onClick={() => setConfirm(true)}>全部断开…</button>
+      <Count shown={shown.length} total={records.length} unit={tr("个连接")} />
+      <FilterField query={query} change={change} label={tr("搜索目标、进程或规则")} />
+      <button className="act-button hig-bezel act-danger" disabled={!records.length} onClick={() => setConfirm(true)}>{tr("全部断开…")}</button>
     </div>
     <div className={"act-scroll act-list hig-card" + (!shown.length ? " act-empty-table" : "")} key={term}>
-      <table className="act-connections" aria-label="实时连接">
+      <table className="act-connections" aria-label={tr("实时连接")}>
         <thead><tr>
-          <th>目标<span className="act-combined"> / 进程</span></th>
-          <th className="act-process">进程</th><th>命中规则</th><th>策略链</th><th>流量</th><th>操作</th>
+          <th>{tr("目标")}<span className="act-combined">{tr(" / 进程")}</span></th>
+          <th className="act-process">{tr("进程")}</th><th>{tr("命中规则")}</th><th>{tr("策略链")}</th><th>{tr("流量")}</th><th>{tr("操作")}</th>
         </tr></thead>
         <tbody>
           {shown.map(c => {
@@ -92,14 +94,14 @@ export function Connections({ records, running, query, change, hideIp, onRefresh
                 {c.chains.length > 1 && <span className="act-compact-chain hidden truncate">→ {c.chains.slice(1).join(" → ")}</span>}
               </td>
               <td className="act-traffic mono">
-                <div title={"上传 " + formatBytes(c.upload)}>↑ {formatBytes(c.upload)}</div>
-                <div title={"下载 " + formatBytes(c.download)}>↓ {formatBytes(c.download)}</div>
+                <div title={tr("上传 ") + formatBytes(c.upload)}>↑ {formatBytes(c.upload)}</div>
+                <div title={tr("下载 ") + formatBytes(c.download)}>↓ {formatBytes(c.download)}</div>
               </td>
               <td>
                 <div className="act-actions">
-                  <button title="在分流推演中调试" aria-label="在分流推演中调试" onClick={() => inspect(c)}><FlaskConical /></button>
-                  <button title="查询目标 IP 情报" aria-label="查询目标 IP 情报" onClick={() => onIntel(c.destination_ip || c.host)}><Search /></button>
-                  <button title="断开此连接" aria-label="断开此连接" onClick={() => void close(c)}><X /></button>
+                  <button title={tr("在分流推演中调试")} aria-label={tr("在分流推演中调试")} onClick={() => inspect(c)}><FlaskConical /></button>
+                  <button title={tr("查询目标 IP 情报")} aria-label={tr("查询目标 IP 情报")} onClick={() => onIntel(c.destination_ip || c.host)}><Search /></button>
+                  <button title={tr("断开此连接")} aria-label={tr("断开此连接")} onClick={() => void close(c)}><X /></button>
                 </div>
               </td>
             </tr>;
@@ -107,24 +109,24 @@ export function Connections({ records, running, query, change, hideIp, onRefresh
         </tbody>
       </table>
       {!shown.length && (records.length
-        ? <Empty icon={<Search />} hint="请尝试其他关键词或清除搜索。">没有匹配的连接</Empty>
-        : <Empty icon={<Activity />} hint={running ? "有新连接时，列表会自动更新。" : "在「全局概览」启动代理后，可在这里查看实时连接。"}>
-            {running ? "暂无活跃连接" : "内核尚未就绪"}
+        ? <Empty icon={<Search />} hint={tr("请尝试其他关键词或清除搜索。")}>{tr("没有匹配的连接")}</Empty>
+        : <Empty icon={<Activity />} hint={running ? tr("有新连接时，列表会自动更新。") : tr("在「全局概览」启动代理后，可在这里查看实时连接。")}>
+            {running ? tr("暂无活跃连接") : tr("内核尚未就绪")}
           </Empty>)}
     </div>
-    {detail && <AppleSheet open title="连接详情" subtitle="打开详情时的连接快照" onClose={() => setDetail(null)}
-      footer={<button className="act-button hig-bezel" onClick={() => void copy(detail)}>复制目标地址</button>}>
+    {detail && <AppleSheet open title={tr("连接详情")} subtitle={tr("打开详情时的连接快照")} onClose={() => setDetail(null)}
+      footer={<button className="act-button hig-bezel" onClick={() => void copy(detail)}>{tr("复制目标地址")}</button>}>
       <dl className="act-facts">
-        {[["目标", address(detail, hideIp)], ["目标 IP", maskIp(detail.destination_ip, hideIp)],
-          ["协议", detail.network.toUpperCase()], ["进程", detail.process], ["命中规则", rawRule(detail)],
-          ["策略链", detail.chains.join(" → ")], ["上传 / 下载", formatBytes(detail.upload) + " / " + formatBytes(detail.download)],
-          ["开始时间", detail.start]].map(([label, value]) =>
+        {[[tr("目标"), address(detail, hideIp)], [tr("目标 IP"), maskIp(detail.destination_ip, hideIp)],
+          [tr("协议"), detail.network.toUpperCase()], [tr("进程"), detail.process], [tr("命中规则"), rawRule(detail)],
+          [tr("策略链"), detail.chains.join(" → ")], [tr("上传 / 下载"), formatBytes(detail.upload) + " / " + formatBytes(detail.download)],
+          [tr("开始时间"), detail.start]].map(([label, value]) =>
           <div key={label}><dt>{label}</dt><dd>{value || "—"}</dd></div>)}
       </dl>
     </AppleSheet>}
-    {confirm && <ConfirmSheet title="断开全部连接？" action="全部断开" onCancel={() => setConfirm(false)}
-      message="所有活跃连接都会断开，包括被筛选隐藏的连接。正在进行的下载或通话可能会中断。"
-      onConfirm={async () => { await api.closeAllConnections(); onRefresh(); onNotify("已断开全部活跃连接"); }} />}
+    {confirm && <ConfirmSheet title={tr("断开全部连接？")} action={tr("全部断开")} onCancel={() => setConfirm(false)}
+      message={tr("所有活跃连接都会断开，包括被筛选隐藏的连接。正在进行的下载或通话可能会中断。")}
+      onConfirm={async () => { await api.closeAllConnections(); onRefresh(); onNotify(tr("已断开全部活跃连接")); }} />}
     {menu && <ContextMenu {...menu} onClose={() => setMenu(null)} />}
   </>;
 }

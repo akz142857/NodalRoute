@@ -1,3 +1,4 @@
+import { tr, useLanguage } from "../interface";
 import { memo, useState } from "react";
 import type { RuleProvenance } from "../types";
 import { formatOrigin } from "../api";
@@ -9,6 +10,7 @@ export const RuleList = memo(function RuleList({ rules, loading = false, renderR
   loading?: boolean;
   renderRow?: (rule: RuleProvenance) => React.ReactNode;
 }) {
+  useLanguage();
   const [page, setPage] = useState(0);
   const last = Math.max(0, Math.ceil(rules.length / PAGE_SIZE) - 1);
   const current = Math.min(page, last);
@@ -20,9 +22,9 @@ export const RuleList = memo(function RuleList({ rules, loading = false, renderR
         <div className="flex items-center justify-end gap-3 border-b hig-hairline px-3 py-2">
           <span aria-live="polite">{start + 1}–{end} / {rules.length}</span>
           <button className="text-[var(--ds-accent)] disabled:opacity-40" disabled={!current}
-            onClick={() => setPage(current - 1)}>上一页</button>
+            onClick={() => setPage(current - 1)}>{tr("上一页")}</button>
           <button className="text-[var(--ds-accent)] disabled:opacity-40" disabled={current >= last}
-            onClick={() => setPage(current + 1)}>下一页</button>
+            onClick={() => setPage(current + 1)}>{tr("下一页")}</button>
         </div>
       )}
       <div key={current} className={renderRow ? "act-scroll" : "max-h-[32rem] divide-y divide-[var(--ds-separator)] overflow-auto"}>
@@ -39,7 +41,7 @@ export const RuleList = memo(function RuleList({ rules, loading = false, renderR
         ))}
         {!rules.length && (
           <div className="p-10 text-center text-[var(--ds-text-secondary)]">
-            {loading ? "正在加载配置规则…" : "暂无匹配的配置规则"}
+            {loading ? tr("正在加载配置规则…") : tr("暂无匹配的配置规则")}
           </div>
         )}
       </div>

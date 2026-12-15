@@ -1,3 +1,4 @@
+import { tr, useLanguage } from "../../interface";
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ChevronRight, Pause, Play, RefreshCw, ScrollText, Search, Trash2 } from "lucide-react";
 import { api, formatError, formatOrigin } from "../../api";
@@ -42,28 +43,29 @@ export function Rules({ visible, profileId, query, change }: Filter & { visible:
   }, [visible, profileId, refresh]);
 
   const term = query.trim().toLowerCase();
+  const language = useLanguage();
   const searching = !!term;
   const index = useMemo(() => searching ? rules.map(r =>
     [r.summary, r.section, formatOrigin(r.origin), "#" + r.index, describeRule(r.summary)].join("\n").toLowerCase()
-  ) : null, [rules, searching]);
+  ) : null, [rules, searching, language]);
   const shown = useMemo(() => index ? rules.filter((_, i) => index[i].includes(term)) : rules, [rules, index, term]);
   return <>
     <div className="act-tools">
-      {profileId && !error && !loading ? <Count total={rules.length} shown={shown.length} unit="条路由规则" />
-        : <span className="act-count">配置预览</span>}
-      <FilterField query={query} change={change} label="搜索规则或来源" />
+      {profileId && !error && !loading ? <Count total={rules.length} shown={shown.length} unit={tr("条路由规则")} />
+        : <span className="act-count">{tr("配置预览")}</span>}
+      <FilterField query={query} change={change} label={tr("搜索规则或来源")} />
       <button className="act-button hig-bezel" disabled={loading || !profileId} onClick={() => setRefresh(n => n + 1)}>
-        <RefreshCw size={13} />重新编译刷新
+        <RefreshCw size={13} />{tr("重新编译刷新")}
       </button>
     </div>
     {!profileId || loading || error || !rules.length ?
-      <Empty>{!profileId ? "请先导入配置" : loading ? "正在编译配置…" : error || "此配置没有路由规则"}</Empty>
-      : !shown.length ? <Empty icon={<Search />} hint="请尝试其他关键词或清除搜索。">没有匹配的规则</Empty>
+      <Empty>{!profileId ? tr("请先导入配置") : loading ? tr("正在编译配置…") : error || tr("此配置没有路由规则")}</Empty>
+      : !shown.length ? <Empty icon={<Search />} hint={tr("请尝试其他关键词或清除搜索。")}>{tr("没有匹配的规则")}</Empty>
       : <RuleList key={term} rules={shown} renderRow={row} />}
   </>;
 }
 
-const time = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
+const time = new Intl.DateTimeFormat([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
 const LogLine = memo(function LogLine({ entry }: { entry: LogEntry }) {
   const timestamp = Date.parse(entry.timestamp);
   return <div className="act-log">
@@ -110,29 +112,29 @@ export function Logs({ logs, level, setLevel, query, change, onClear }: LogProps
 
   return <>
     <div className="act-tools">
-      <Count total={source.length} shown={shown.length} unit="条日志" />
-      <select className="act-field" aria-label="日志级别" value={level} onChange={e => setLevel(e.target.value)}>
-        <option value="all">全部级别</option>
+      <Count total={source.length} shown={shown.length} unit={tr("条日志")} />
+      <select className="act-field" aria-label={tr("日志级别")} value={level} onChange={e => setLevel(e.target.value)}>
+        <option value="all">{tr("全部级别")}</option>
         {["trace", "debug", "info", "warn", "error", "fatal"].map(item =>
           <option value={item} key={item}>{item.toUpperCase()}</option>)}
       </select>
-      <FilterField query={query} change={change} label="搜索日志" />
-      <button className="act-button hig-bezel" title={paused ? "回到最新日志" : "暂停显示，后台继续接收日志"}
+      <FilterField query={query} change={change} label={tr("搜索日志")} />
+      <button className="act-button hig-bezel" title={paused ? tr("回到最新日志") : tr("暂停显示，后台继续接收日志")}
         onClick={() => setPaused(paused ? null : logs)}>
-        {paused ? <><Play size={13} />继续</> : <><Pause size={13} />暂停</>}
+        {paused ? <><Play size={13} />{tr("继续")}</> : <><Pause size={13} />{tr("暂停")}</>}
       </button>
       <button className="act-button hig-bezel" disabled={!source.length && !logs.length}
-        onClick={() => { setPaused(null); onClear(); }}><Trash2 size={13} />清空</button>
+        onClick={() => { setPaused(null); onClear(); }}><Trash2 size={13} />{tr("清空")}</button>
     </div>
-    <div className="act-list act-scroll act-logs hig-card mono" ref={list} aria-label="内核日志内容"
+    <div className="act-list act-scroll act-logs hig-card mono" ref={list} aria-label={tr("内核日志内容")}
       onScroll={e => {
         const el = e.currentTarget;
         if (!paused && el.scrollHeight - el.scrollTop - el.clientHeight > 8) setPaused(logs);
       }}>
       {shown.length ? lines : source.length
-        ? <Empty icon={<Search />} hint="请更改日志级别或清除搜索。">没有匹配的日志</Empty>
-        : <Empty icon={<ScrollText />} hint={paused ? "点按「继续」查看最新日志。" : "收到内核消息后，列表会自动更新。"}>
-            {paused ? "已暂停显示日志" : "暂无内核日志"}
+        ? <Empty icon={<Search />} hint={tr("请更改日志级别或清除搜索。")}>{tr("没有匹配的日志")}</Empty>
+        : <Empty icon={<ScrollText />} hint={paused ? tr("点按「继续」查看最新日志。") : tr("收到内核消息后，列表会自动更新。")}>
+            {paused ? tr("已暂停显示日志") : tr("暂无内核日志")}
           </Empty>}
     </div>
   </>;

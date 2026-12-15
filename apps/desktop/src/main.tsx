@@ -1,6 +1,9 @@
 import React, { Suspense } from "react";
 import ReactDOM from "react-dom/client";
 import "./styles.css";
+import { initializeInterface } from "./interface";
+
+initializeInterface();
 
 // Suppress the WebView page menu in both windows. Keep native text editing
 // and let React's node, subscription and connection menus handle their events.

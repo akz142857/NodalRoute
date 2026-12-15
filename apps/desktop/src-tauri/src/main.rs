@@ -754,6 +754,33 @@ async fn apply_network_hardening(
 }
 
 #[tauri::command]
+async fn set_interface_preferences(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    appearance: &str,
+    english: bool,
+) -> Result<(), String> {
+    let theme = match appearance {
+        "light" => Some(tauri::Theme::Light),
+        "dark" => Some(tauri::Theme::Dark),
+        "system" => None,
+        _ => return Err("Unsupported appearance".into()),
+    };
+    app.set_theme(theme);
+    // A hidden WKWebView can retain the last forced color scheme. Send the
+    // effective AppKit appearance to both views when restoring System.
+    if theme.is_none()
+        && let Some(current) = app.get_webview_window("main").and_then(|w| w.theme().ok())
+    {
+        let _ = app.emit("nodalroute://system-dark", current == tauri::Theme::Dark);
+    }
+    if state.tray_reg.set_english(english) {
+        tray::rebuild_tray_menu(&app, &state.orch, &state.tray_reg).await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
 async fn get_launch_at_login(state: State<'_, AppState>) -> CmdResult<bool> {
     Ok(state.orch.get_launch_at_login())
 }
@@ -1096,7 +1123,10 @@ fn update_dock_icon(app: &AppHandle, event: &tauri::RunEvent) {
             label,
             event: tauri::WindowEvent::ThemeChanged(theme),
             ..
-        } if label == "main" => Some(*theme),
+        } if label == "main" => {
+            let _ = app.emit("nodalroute://system-dark", *theme == tauri::Theme::Dark);
+            Some(*theme)
+        }
         _ => return,
     };
 
@@ -1232,6 +1262,7 @@ fn main() {
             apply_public_wifi_shield,
             set_ads_telemetry_shield,
             apply_ai_apps_proxy_preset,
+            set_interface_preferences,
             get_launch_at_login,
             set_launch_at_login,
             upsert_app_route_rule,

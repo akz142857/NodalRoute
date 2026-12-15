@@ -1,3 +1,4 @@
+import { tr } from "../interface";
 import React, { useId, useLayoutEffect, useRef } from "react";
 import { X } from "lucide-react";
 
@@ -113,7 +114,7 @@ export const AppleSheet: React.FC<AppleSheetProps> = ({
           </div>
           <button
             type="button"
-            aria-label="关闭窗口"
+            aria-label={tr("关闭窗口")}
             onClick={onClose}
             className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-black/6 text-[var(--ds-text-secondary)] hover:bg-black/12 hover:text-[var(--ds-text-primary)] dark:bg-white/10 dark:hover:bg-white/16"
           >

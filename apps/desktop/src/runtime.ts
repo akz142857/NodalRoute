@@ -1,3 +1,4 @@
+import { tr } from "./interface";
 import { useCallback, useEffect, useState } from "react";
 import type { AiServiceReadiness, ProxyConflict, RuntimeSnapshot } from "./types";
 
@@ -10,15 +11,15 @@ export const routingModes = [
 // An HTTP response proves reachability, not account or API access.
 export function serviceStatus(service: AiServiceReadiness): { text: string; tone: "amber" | "green" | "red" | "neutral" } {
   const endpoints = service.endpoints;
-  if (endpoints.some(e => e.geo_blocked)) return { text: "区域受限", tone: "red" };
-  if (service.cf_challenged) return { text: "需要验证", tone: "amber" };
-  if (!endpoints.length) return { text: "待检测", tone: "neutral" };
-  if (!endpoints.some(e => e.reachable)) return { text: "无响应", tone: "red" };
-  if (service.region_supported === false) return { text: "地区不支持", tone: "amber" };
-  if (endpoints.some(e => !e.reachable)) return { text: "部分响应", tone: "amber" };
-  if (endpoints.some(e => e.status_code != null && e.status_code >= 500)) return { text: "服务异常", tone: "amber" };
-  if (endpoints.some(e => e.status_code === 403 || e.status_code === 429)) return { text: "请求受限", tone: "amber" };
-  return { text: "有响应", tone: "green" };
+  if (endpoints.some(e => e.geo_blocked)) return { text: tr("区域受限"), tone: "red" };
+  if (service.cf_challenged) return { text: tr("需要验证"), tone: "amber" };
+  if (!endpoints.length) return { text: tr("待检测"), tone: "neutral" };
+  if (!endpoints.some(e => e.reachable)) return { text: tr("无响应"), tone: "red" };
+  if (service.region_supported === false) return { text: tr("地区不支持"), tone: "amber" };
+  if (endpoints.some(e => !e.reachable)) return { text: tr("部分响应"), tone: "amber" };
+  if (endpoints.some(e => e.status_code != null && e.status_code >= 500)) return { text: tr("服务异常"), tone: "amber" };
+  if (endpoints.some(e => e.status_code === 403 || e.status_code === 429)) return { text: tr("请求受限"), tone: "amber" };
+  return { text: tr("有响应"), tone: "green" };
 }
 
 const initial: RuntimeSnapshot = {
@@ -50,15 +51,15 @@ export function runningSession(snapshot: RuntimeSnapshot) {
 }
 
 export function runtimeTitle(snapshot: RuntimeSnapshot) {
-  if (snapshot.tun.status === "active") return "TUN 已启动";
-  if (snapshot.tun.status === "installing") return "正在准备 TUN…";
+  if (snapshot.tun.status === "active") return tr("TUN 已启动");
+  if (snapshot.tun.status === "installing") return tr("正在准备 TUN…");
   switch (snapshot.kernel.status) {
-    case "validating": return "正在校验配置…";
-    case "starting": return "正在启动内核…";
-    case "rolling_back": return "正在恢复上次配置…";
-    case "error": return "内核运行异常";
-    case "running": return snapshot.traffic_routed ? "系统代理已接管" : "内核就绪 · 未接管";
-    default: return "NodalRoute 待机";
+    case "validating": return tr("正在校验配置…");
+    case "starting": return tr("正在启动内核…");
+    case "rolling_back": return tr("正在恢复上次配置…");
+    case "error": return tr("内核运行异常");
+    case "running": return snapshot.traffic_routed ? tr("系统代理已接管") : tr("内核就绪 · 未接管");
+    default: return tr("NodalRoute 待机");
   }
 }
 
@@ -71,18 +72,18 @@ export function proxyChangeSummary(changes: ProxyConflict[]) {
     ["http_proxy", "https_proxy", "socks_proxy", "pac_proxy"].includes(change.field) &&
     change.current_value.startsWith("on:")
   )) {
-    return network ? `${network} 已切换到其他代理，当前设置已保留。` : "检测到其他代理，当前设置已保留。";
+    return network ? tr("{0} 已切换到其他代理，当前设置已保留。", network) : tr("检测到其他代理，当前设置已保留。");
   }
   if (changes.length && changes.every(change => change.field === "network_service")) {
-    return network ? `${network} 暂时不可用，代理设置未更改。` : "原网络服务暂时不可用，代理设置未更改。";
+    return network ? tr("{0} 暂时不可用，代理设置未更改。", network) : tr("原网络服务暂时不可用，代理设置未更改。");
   }
-  return "系统代理设置已更改，NodalRoute 已保留当前设置。";
+  return tr("系统代理设置已更改，NodalRoute 已保留当前设置。");
 }
 
 export function recoveryMessage(snapshot: RuntimeSnapshot) {
   if (snapshot.system_proxy.status === "conflict") return proxyChangeSummary(snapshot.system_proxy.conflicts);
-  if (snapshot.system_proxy.status === "disabled") return "系统代理已关闭或恢复";
-  return "请检查系统代理状态";
+  if (snapshot.system_proxy.status === "disabled") return tr("系统代理已关闭或恢复");
+  return tr("请检查系统代理状态");
 }
 
 const privacyKey = "nodalroute_hide_ip";

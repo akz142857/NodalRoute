@@ -1,3 +1,4 @@
+import { tr } from "./interface";
 import { useSyncExternalStore } from "react";
 import { api, formatError } from "./api";
 import { pushToast } from "./toastStore";
@@ -190,8 +191,8 @@ export async function setGlobalEvalInterval(intervalMins: number, options?: { si
     if (!options?.silent) {
       pushToast(
         intervalMins > 0
-          ? `已设为每 ${intervalMins} 分钟自动在后台评估环境`
-          : "已关闭定时自动评估（仍可随时手动刷新）",
+          ? tr("已设为每 {0} 分钟自动在后台评估环境", intervalMins)
+          : tr("已关闭定时自动评估（仍可随时手动刷新）"),
       );
     }
   } catch (e) {
@@ -211,11 +212,11 @@ export async function setGlobalScoringMode(mode: ScoringProfileMode) {
     const snap = await api.setScoringProfileMode(mode);
     applySnapshot(snap, false);
     const labels: Record<ScoringProfileMode, string> = {
-      balanced: "均衡标准",
-      ai_risk_first: "AI 账号风控优先",
-      low_latency_dev: "低延迟开发优先",
+      balanced: tr("均衡标准"),
+      ai_risk_first: tr("AI 账号风控优先"),
+      low_latency_dev: tr("低延迟开发优先"),
     };
-    pushToast(`已切换为「${labels[mode]}」评分权重模式，正在自动复测`);
+    pushToast(tr("已切换为「{0}」评分权重模式，正在自动复测", labels[mode]));
   } catch (e) {
     state = { ...state, profileMode: prev };
     emit();

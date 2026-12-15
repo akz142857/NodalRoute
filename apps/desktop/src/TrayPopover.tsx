@@ -1,3 +1,4 @@
+import { tr, useLanguage } from "./interface";
 import { routingModes, runtimeTitle, serviceStatus, useIpPrivacy, useRuntimeSnapshot } from "./runtime";
 import React, { useCallback, useEffect, useState } from "react";
 import {
@@ -33,6 +34,7 @@ function scoreColor(score: number | null): string {
 }
 
 const PopoverSpeedStrip = React.memo(function PopoverSpeedStrip() {
+  useLanguage();
   const { downPerSec, upPerSec } = useTelemetry();
   return (
     <span className="inline-flex gap-2 whitespace-nowrap text-[11px] tabular-nums text-[var(--ds-text-secondary)]">
@@ -43,6 +45,7 @@ const PopoverSpeedStrip = React.memo(function PopoverSpeedStrip() {
 });
 
 export const TrayPopover: React.FC = () => {
+  useLanguage();
   const [snapshot, setSnapshot] = useRuntimeSnapshot();
   const [profiles, setProfiles] = useState<ProfileMeta[]>([]);
   const { report: evalReport, running: evaluating } = useEvalState();
@@ -245,7 +248,7 @@ export const TrayPopover: React.FC = () => {
                   <PopoverSpeedStrip />
                 ) : (
                   <span className="text-[11px] text-[var(--ds-text-secondary)]">
-                    {activeProfile ? activeProfile.name : "尚未导入订阅"}
+                    {activeProfile ? activeProfile.name : tr("尚未导入订阅")}
                   </span>
                 )}
               </div>
@@ -266,19 +269,19 @@ export const TrayPopover: React.FC = () => {
               {snapshot.kernel_ready ? (
                 <>
                   <Square className="h-2.5 w-2.5 fill-current" />
-                  停止
+                  {tr("停止")}
                 </>
               ) : (
                 <>
                   <Play className="h-2.5 w-2.5 fill-current" />
-                  {!activeProfile ? "导入配置" : !snapshot.active_kernel_id ? "设置内核" : "启动内核"}
+                  {!activeProfile ? tr("导入配置") : !snapshot.active_kernel_id ? tr("设置内核") : tr("启动内核")}
                 </>
               )}
             </button>
             <button
               type="button"
               onClick={() => api.showMainWindow("overview")}
-              title="打开 NodalRoute 主窗口"
+              title={tr("打开 NodalRoute 主窗口")}
               className="hig-bezel flex h-7 w-7 items-center justify-center rounded-full text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
             >
               <ExternalLink className="h-3.5 w-3.5" />
@@ -297,7 +300,7 @@ export const TrayPopover: React.FC = () => {
           {routingModes.map(([m, label, hint]) => (
             <button
               key={m}
-              title={hint}
+              title={tr(hint)}
               aria-pressed={snapshot.routing_mode === m}
               type="button"
               disabled={busy}
@@ -308,7 +311,7 @@ export const TrayPopover: React.FC = () => {
                   : "text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
               }`}
             >
-              {label}
+              {tr(label)}
             </button>
           ))}
         </div>
@@ -332,9 +335,9 @@ export const TrayPopover: React.FC = () => {
               <Globe className="h-3.5 w-3.5" />
             </span>
             <div className="min-w-0">
-              <div className="truncate text-[12px] font-semibold">系统代理</div>
+              <div className="truncate text-[12px] font-semibold">{tr("系统代理")}</div>
               <div className="truncate text-[10.5px] text-[var(--ds-text-secondary)]">
-                {proxyChanged ? "查看选项…" : sysProxyActive ? "已接管" : "未接管"}
+                {proxyChanged ? tr("查看选项…") : sysProxyActive ? tr("已接管") : tr("未接管")}
               </div>
             </div>
           </button>
@@ -355,11 +358,11 @@ export const TrayPopover: React.FC = () => {
               <ShieldCheck className="h-3.5 w-3.5" />
             </span>
             <div className="min-w-0">
-              <div className="truncate text-[12px] font-semibold">TUN 网卡</div>
+              <div className="truncate text-[12px] font-semibold">{tr("TUN 网卡")}</div>
               <div className="truncate text-[10.5px] text-[var(--ds-text-secondary)]">
                 {tunActive && snapshot.tun.status === "active"
                   ? snapshot.tun.interface_name
-                  : "已关闭"}
+                  : tr("已关闭")}
               </div>
             </div>
           </button>
@@ -378,27 +381,27 @@ export const TrayPopover: React.FC = () => {
           >
             <div className="min-w-0">
               <div className="flex items-center gap-2 text-[12px] font-semibold">
-                <span>出口网络综合</span>
+                <span>{tr("出口网络综合")}</span>
                 <span
                   className="mono text-[12px] font-bold"
                   style={{ color: scoreColor(evalReport?.network_score ?? null) }}
                 >
-                  {evalReport ? `${evalReport.network_score}分` : "--"}
+                  {evalReport ? tr("{0}分", evalReport.network_score) : "--"}
                 </span>
               </div>
               <div className="mono mt-0.5 truncate text-[10.5px] text-[var(--ds-text-secondary)]">
                 {evalReport?.exit_geo
                   ? `${maskIp(evalReport.exit_geo.ip, hideIp)} · ${evalReport.exit_geo.country_code ?? "-"}${evalReport.cloudflare_colo ? ` · CF ${evalReport.cloudflare_colo}` : ""}`
                   : evaluating
-                    ? "实测双出口与 AI 就绪度..."
-                    : "点击刷新核心网络评分"}
+                    ? tr("实测双出口与 AI 就绪度...")
+                    : tr("点击刷新核心网络评分")}
               </div>
             </div>
             <button
               type="button"
               onClick={handleRefreshAi}
               disabled={evaluating}
-              title="立即刷新核心 AI 评估"
+              title={tr("立即刷新核心 AI 评估")}
               className="hig-bezel flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--ds-text-secondary)] hover:text-[var(--ds-accent)]"
             >
               <RefreshCw className={`h-3 w-3 ${evaluating ? "animate-spin" : ""}`} />
@@ -420,7 +423,7 @@ export const TrayPopover: React.FC = () => {
                   <div className="min-w-0">
                     <div className="truncate text-[11.5px] font-medium">{p.label}</div>
                     <div className="truncate text-[10px] text-[var(--ds-text-secondary)]">
-                      {svc ? serviceStatus(svc).text : "待检测"}
+                      {svc ? serviceStatus(svc).text : tr("待检测")}
                     </div>
                   </div>
                   <span
@@ -449,7 +452,7 @@ export const TrayPopover: React.FC = () => {
         >
           <span className="flex min-w-0 items-center gap-1.5">
             {copiedEnv ? <Check className="h-3.5 w-3.5" /> : <Terminal className="h-3.5 w-3.5 text-[var(--ds-accent)]" />}
-            {copiedEnv ? "已复制环境变量" : "复制环境变量"}
+            {copiedEnv ? tr("已复制环境变量") : tr("复制环境变量")}
           </span>
           <span className="mono text-[10.5px] opacity-75">127.0.0.1:{effectivePort}</span>
         </button>
@@ -462,7 +465,7 @@ export const TrayPopover: React.FC = () => {
               className="inline-flex items-center gap-1 hover:text-[var(--ds-text-primary)]"
             >
               <Radar className="h-3 w-3" />
-              本地网络
+              {tr("本地网络")}
             </button>
             <button
               type="button"
@@ -470,7 +473,7 @@ export const TrayPopover: React.FC = () => {
               className="inline-flex items-center gap-1 hover:text-[var(--ds-text-primary)]"
             >
               <FolderOpen className="h-3 w-3" />
-              配置目录
+              {tr("配置目录")}
             </button>
           </div>
           <button
@@ -478,7 +481,7 @@ export const TrayPopover: React.FC = () => {
             onClick={() => api.showMainWindow("overview")}
             className="inline-flex items-center gap-0.5 font-medium text-[var(--ds-accent)] hover:underline"
           >
-            打开主窗口
+            {tr("打开主窗口")}
             <ChevronRight className="h-3 w-3" />
           </button>
         </div>

@@ -1,3 +1,4 @@
+import { tr, useLanguage } from "../interface";
 import React, { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -49,11 +50,11 @@ interface Props {
 }
 
 const TABS: { id: LocalNetTab; label: string; icon: React.ReactNode }[] = [
-  { id: "local", label: "本机与路由", icon: <Wifi className="h-3.5 w-3.5" /> },
-  { id: "tailscale", label: "Tailscale 组网", icon: <Network className="h-3.5 w-3.5" /> },
-  { id: "sockets", label: "进程与端口", icon: <Cpu className="h-3.5 w-3.5" /> },
-  { id: "radar", label: "局域网雷达", icon: <Radar className="h-3.5 w-3.5" /> },
-  { id: "stealth", label: "隐身与侦查箱", icon: <Shield className="h-3.5 w-3.5" /> },
+  { id: "local", get label() { return tr("本机与路由"); }, icon: <Wifi className="h-3.5 w-3.5" /> },
+  { id: "tailscale", get label() { return tr("Tailscale 组网"); }, icon: <Network className="h-3.5 w-3.5" /> },
+  { id: "sockets", get label() { return tr("进程与端口"); }, icon: <Cpu className="h-3.5 w-3.5" /> },
+  { id: "radar", get label() { return tr("局域网雷达"); }, icon: <Radar className="h-3.5 w-3.5" /> },
+  { id: "stealth", get label() { return tr("隐身与侦查箱"); }, icon: <Shield className="h-3.5 w-3.5" /> },
 ];
 
 export const LocalNetworkPage: React.FC<Props> = React.memo(({
@@ -63,6 +64,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
   onSnapshotUpdate,
   onNotify,
 }) => {
+  useLanguage();
   const [tab, setTab] = useState<LocalNetTab>(initialTab ?? "local");
   const [loading, setLoading] = useState<Record<string, boolean>>({});
   const autoLoadedRef = useRef<Set<string>>(new Set());
@@ -119,7 +121,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
       (snap) => {
         onSnapshotUpdate(snap);
         loadStealth(true);
-        onNotify(`已完成「${label}」初始化、刷新系统 DNS 缓存并热重载内核`);
+        onNotify(tr("已完成「{0}」初始化、刷新系统 DNS 缓存并热重载内核", label));
       },
     );
   };
@@ -140,14 +142,14 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
   }, [tab]);
 
   const handleSetAppRule = async (processName: string, action: AppRouteAction) => {
-    const label = action === "proxy" ? "强制走代理" : action === "direct" ? "直连" : "阻断拦截";
+    const label = action === "proxy" ? tr("强制走代理") : action === "direct" ? tr("直连") : tr("阻断拦截");
     runTask(
       `rule-${processName}`,
       () => api.upsertAppRouteRule(processName, action, null),
       (snap) => {
         onSnapshotUpdate(snap);
         api.getSettings().then(setSettings).catch(() => {});
-        onNotify(`已为进程 ${processName} 添加「${label}」规则并热重载 sing-box（TUN 模式下对全系统生效）`);
+        onNotify(tr("已为进程 {0} 添加「{1}」规则并热重载 sing-box（TUN 模式下对全系统生效）", processName, label));
       },
     );
   };
@@ -159,7 +161,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
       (snap) => {
         onSnapshotUpdate(snap);
         api.getSettings().then(setSettings).catch(() => {});
-        onNotify("已移除进程出站规则并热重载内核");
+        onNotify(tr("已移除进程出站规则并热重载内核"));
       },
     );
   };
@@ -170,7 +172,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
       `kill-${pid}`,
       () => api.killLocalProcess(pid),
       () => {
-        onNotify(`已向进程 ${name} (PID ${pid}) 发送终止信号`);
+        onNotify(tr("已向进程 {0} (PID {1}) 发送终止信号", name, pid));
         setTimeout(() => loadSockets(true), 400);
       },
     );
@@ -212,16 +214,16 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
   return (
     <div className="hig-bento-scope mx-auto max-w-4xl space-y-5 pb-4">
       <div>
-        <h1 className="text-[20px] font-semibold tracking-tight">本地网络与安全工作台</h1>
+        <h1 className="text-[20px] font-semibold tracking-tight">{tr("本地网络与安全工作台")}</h1>
         <p className="mt-0.5 text-[12px] text-[var(--ds-text-secondary)]">
-          看清本机接口、进程端口、局域网设备与 Tailscale 组网态势，并与 NodalRoute 代理内核安全联动
+          {tr("看清本机接口、进程端口、局域网设备与 Tailscale 组网态势，并与 NodalRoute 代理内核安全联动")}
         </p>
       </div>
 
       {/* Apple macOS Segmented Tab Bar */}
       <div
         role="tablist"
-        aria-label="本地网络工作台"
+        aria-label={tr("本地网络工作台")}
         className="inline-flex flex-wrap gap-0.5 rounded-xl bg-black/6 p-1 dark:bg-white/8"
       >
         {TABS.map((t) => (
@@ -258,7 +260,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
         <div className="space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
             <span className="text-[12px] text-[var(--ds-text-secondary)]">
-              实时解析物理网卡、虚拟网卡、默认网关、DNS 栈与网关 ARP 防中间人基线
+              {tr("实时解析物理网卡、虚拟网卡、默认网关、DNS 栈与网关 ARP 防中间人基线")}
             </span>
             <button
               type="button"
@@ -267,7 +269,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
               className="inline-flex h-7 items-center gap-1.5 rounded-full bg-[var(--ds-accent)] px-3.5 text-[11.5px] font-medium text-[var(--ds-on-accent)] transition hover:opacity-90 disabled:opacity-50"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading.local ? "animate-spin" : ""}`} />
-              刷新本机状态
+              {tr("刷新本机状态")}
             </button>
           </div>
 
@@ -278,7 +280,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                 <div className="hig-local-grid gap-px bg-[var(--ds-separator)]">
                   <div className="hig-grid-cell p-4 text-[12px]">
                     <div className="flex items-center justify-between text-[11px] text-[var(--ds-text-secondary)]">
-                      <span className="font-medium">主出口网卡与 Wi-Fi</span>
+                      <span className="font-medium">{tr("主出口网卡与 Wi-Fi")}</span>
                       <span className="mono rounded-full bg-black/6 px-2 py-0.5 text-[10px] dark:bg-white/10">
                         {localSnap.primary_interface ?? "-"}
                       </span>
@@ -294,13 +296,13 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
 
                   <div className="hig-grid-cell p-4 text-[12px]">
                     <div className="flex items-center justify-between text-[11px] text-[var(--ds-text-secondary)]">
-                      <span className="font-medium">默认网关 (Gateway)</span>
+                      <span className="font-medium">{tr("默认网关 (Gateway)")}</span>
                       <span className="mono rounded-full bg-black/6 px-2 py-0.5 text-[10px] dark:bg-white/10">
                         {localSnap.gateway?.interface ?? "-"}
                       </span>
                     </div>
                     <div className="mono mt-2 text-[14.5px] font-semibold tracking-tight">
-                      {localSnap.gateway?.ip ? maskIp(localSnap.gateway.ip, hideIp) : "未检测到网关"}
+                      {localSnap.gateway?.ip ? maskIp(localSnap.gateway.ip, hideIp) : tr("未检测到网关")}
                     </div>
                     <div className="mono mt-1 truncate text-[11px] text-[var(--ds-text-secondary)]">
                       {hideIp ? "**:**:**:**:**:**" : localSnap.gateway?.mac_address ?? "-"}
@@ -310,16 +312,16 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
 
                   <div className="hig-grid-cell p-4 text-[12px]">
                     <div className="flex items-center justify-between text-[11px] text-[var(--ds-text-secondary)]">
-                      <span className="font-medium">系统 DNS 解析器</span>
+                      <span className="font-medium">{tr("系统 DNS 解析器")}</span>
                       <span className="rounded-full bg-black/6 px-2 py-0.5 text-[10px] tabular-nums dark:bg-white/10">
-                        {localSnap.dns_servers.length} 个
+                        {localSnap.dns_servers.length}{tr(" 个")}
                       </span>
                     </div>
                     <div className="mono mt-2 truncate text-[14.5px] font-semibold tracking-tight">
                       {localSnap.dns_servers[0] ?? "-"}
                     </div>
                     <div className="mono mt-1 truncate text-[11px] text-[var(--ds-text-secondary)]">
-                      {localSnap.dns_servers.slice(1, 4).join(", ") || "单一解析器"}
+                      {localSnap.dns_servers.slice(1, 4).join(", ") || tr("单一解析器")}
                     </div>
                   </div>
                 </div>
@@ -347,7 +349,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                   {renderStatusIcon(localSnap.mitm_check.status)}
                 </div>
                 <div className="min-w-0 flex-1">
-                  <div className="text-[13px] font-semibold">网关 ARP 防中间人 (MITM) 校验</div>
+                  <div className="text-[13px] font-semibold">{tr("网关 ARP 防中间人 (MITM) 校验")}</div>
                   <div className="mt-0.5 text-[11.5px] text-[var(--ds-text-secondary)]">
                     {localSnap.mitm_check.summary}
                   </div>
@@ -358,15 +360,15 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
               <section>
                 <div className="mb-2 px-1">
                   <h2 className="hig-section-header tabular-nums">
-                    本机活跃网络接口 ({localSnap.interfaces.length})
+                    {tr("本机活跃网络接口 (")}{localSnap.interfaces.length})
                   </h2>
                 </div>
                 <div className="hig-card overflow-auto rounded-2xl">
                   <table className="w-full text-left text-[12px]">
                     <thead className="border-b border-[var(--ds-separator)] text-[11px] text-[var(--ds-text-secondary)]">
                       <tr>
-                        <th className="px-4 py-2.5 font-medium">接口</th>
-                        <th className="px-4 py-2.5 font-medium">类型</th>
+                        <th className="px-4 py-2.5 font-medium">{tr("接口")}</th>
+                        <th className="px-4 py-2.5 font-medium">{tr("类型")}</th>
                         <th className="px-4 py-2.5 font-medium">IPv4 / IPv6</th>
                         <th className="px-4 py-2.5 font-medium">MAC / MTU</th>
                       </tr>
@@ -378,7 +380,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                             {iface.name}
                             {iface.is_primary && (
                               <span className="ml-1.5 rounded-full bg-[var(--ds-accent)]/14 px-2 py-0.5 text-[10px] font-medium text-[var(--ds-accent)]">
-                                主接口
+                                {tr("主接口")}
                               </span>
                             )}
                           </td>
@@ -408,7 +410,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
               <section>
                 <div className="mb-2 px-1">
                   <h2 className="hig-section-header tabular-nums">
-                    IPv4 核心路由表（前 {localSnap.routes.length} 条）
+                    {tr("IPv4 核心路由表（前 ")}{localSnap.routes.length}{tr(" 条）")}
                   </h2>
                 </div>
                 <div className="hig-card overflow-hidden rounded-2xl">
@@ -416,10 +418,10 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                     <table className="w-full text-left text-[12px]">
                       <thead className="sticky top-0 border-b border-[var(--ds-separator)] bg-[var(--ds-card-cell)] text-[11px] text-[var(--ds-text-secondary)]">
                         <tr>
-                          <th className="px-4 py-2 font-medium">目标网段</th>
-                          <th className="px-4 py-2 font-medium">下一跳 Gateway</th>
+                          <th className="px-4 py-2 font-medium">{tr("目标网段")}</th>
+                          <th className="px-4 py-2 font-medium">{tr("下一跳 Gateway")}</th>
                           <th className="px-4 py-2 font-medium">Flags</th>
-                          <th className="px-4 py-2 font-medium">出口网卡</th>
+                          <th className="px-4 py-2 font-medium">{tr("出口网卡")}</th>
                         </tr>
                       </thead>
                       <tbody className="mono divide-y divide-[var(--ds-separator)] text-[11px]">
@@ -449,7 +451,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
         <div className="space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
             <span className="text-[12px] text-[var(--ds-text-secondary)]">
-              优先原生支持 Tailscale：查看 P2P/DERP 链路、切换 Exit Node，并保障与 sing-box 零路由冲突
+              {tr("优先原生支持 Tailscale：查看 P2P/DERP 链路、切换 Exit Node，并保障与 sing-box 零路由冲突")}
             </span>
             <div className="flex items-center gap-2">
               <button
@@ -462,14 +464,14 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                     (snap) => {
                       onSnapshotUpdate(snap);
                       loadTailscale();
-                      onNotify("已配置 Tailscale 零冲突共存（100.64.0.0/10 直连 + MagicDNS 100.100.100.100）并热重载内核");
+                      onNotify(tr("已配置 Tailscale 零冲突共存（100.64.0.0/10 直连 + MagicDNS 100.100.100.100）并热重载内核"));
                     },
                   )
                 }
                 className="hig-bezel inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-[11.5px] font-medium text-[var(--ds-accent)] disabled:opacity-50"
               >
                 <ShieldCheck className="h-3.5 w-3.5" />
-                一键零冲突共存
+                {tr("一键零冲突共存")}
               </button>
               <button
                 type="button"
@@ -478,7 +480,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                 className="inline-flex h-7 items-center gap-1.5 rounded-full bg-[var(--ds-accent)] px-3.5 text-[11.5px] font-medium text-[var(--ds-on-accent)] transition hover:opacity-90 disabled:opacity-50"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${loading.tailscale ? "animate-spin" : ""}`} />
-                刷新 Tailscale
+                {tr("刷新 Tailscale")}
               </button>
             </div>
           </div>
@@ -489,10 +491,9 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                 <Network className="h-5 w-5" />
               </div>
               <div>
-                <div className="text-[14px] font-semibold">未检测到本机安装 Tailscale</div>
+                <div className="text-[14px] font-semibold">{tr("未检测到本机安装 Tailscale")}</div>
                 <p className="mt-1 leading-relaxed text-[var(--ds-text-secondary)]">
-                  NodalRoute 已在底层默认开启 Tailscale 兼容策略（自动绕过 <code className="mono">100.64.0.0/10</code> CGNAT 网段与 <code className="mono">*.ts.net</code> MagicDNS）。
-                  安装 Tailscale 后，此处将自动识别您的 Tailnet 节点、P2P/DERP 链路与 Exit Node。
+                  {tr("NodalRoute 已在底层默认开启 Tailscale 兼容策略（自动绕过 ")}<code className="mono">100.64.0.0/10</code>{tr(" CGNAT 网段与 ")}<code className="mono">*.ts.net</code>{tr(" MagicDNS）。 安装 Tailscale 后，此处将自动识别您的 Tailnet 节点、P2P/DERP 链路与 Exit Node。")}
                 </p>
               </div>
             </div>
@@ -534,7 +535,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                         )}
                       </div>
                       <div className="mono mt-0.5 text-[11px] text-[var(--ds-text-secondary)]">
-                        本机：{tsReport.self_hostname ?? "-"}
+                        {tr("本机：")}{tsReport.self_hostname ?? "-"}
                         {tsReport.self_ips[0] ? ` · ${maskIp(tsReport.self_ips[0], hideIp)}` : ""}
                         {tsReport.magic_dns_suffix ? ` · MagicDNS ${tsReport.magic_dns_suffix}` : ""}
                       </div>
@@ -548,12 +549,12 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                         onClick={() =>
                           runTask("tsExit", () => api.tailscaleSetExitNode(null), (r) => {
                             setTsReport(r);
-                            onNotify("已取消 Tailscale Exit Node");
+                            onNotify(tr("已取消 Tailscale Exit Node"));
                           })
                         }
                         className="rounded-full border border-[var(--ds-amber)]/40 bg-[var(--ds-amber)]/12 px-3 py-1 text-[11.5px] font-medium text-[var(--ds-amber)]"
                       >
-                        退出 Exit Node ({tsReport.active_exit_node_name})
+                        {tr("退出 Exit Node (")}{tsReport.active_exit_node_name})
                       </button>
                     )}
                     <button
@@ -565,13 +566,13 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                           () => api.tailscaleSetConnected(!tsReport.running),
                           (r) => {
                             setTsReport(r);
-                            onNotify(r.running ? "Tailscale 已连接" : "Tailscale 已断开");
+                            onNotify(r.running ? tr("Tailscale 已连接") : tr("Tailscale 已断开"));
                           },
                         )
                       }
                       className="hig-bezel rounded-full px-3.5 py-1 text-[11.5px] font-medium"
                     >
-                      {tsReport.running ? "断开 Tailscale" : "连接 Tailscale"}
+                      {tsReport.running ? tr("断开 Tailscale") : tr("连接 Tailscale")}
                     </button>
                   </div>
                 </div>
@@ -584,7 +585,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
 
                 {tsReport.conflict_warnings.length > 0 ? (
                   <div className="mt-3 space-y-1 rounded-xl border border-[var(--ds-amber)]/35 bg-[var(--ds-amber)]/10 p-3 text-[11.5px]">
-                    <div className="font-medium text-[var(--ds-amber)]">协同冲突提示：</div>
+                    <div className="font-medium text-[var(--ds-amber)]">{tr("协同冲突提示：")}</div>
                     {tsReport.conflict_warnings.map((w, i) => (
                       <div key={i}>• {w}</div>
                     ))}
@@ -592,7 +593,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                 ) : (
                   <div className="mt-3 flex items-center gap-2 rounded-xl bg-[var(--ds-green)]/10 px-3 py-2 text-[11.5px] text-[var(--ds-green)]">
                     <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                    与 NodalRoute 共存就绪：100.64.0.0/10 已直连绕过，MagicDNS 与 TUN 排除项均正常
+                    {tr("与 NodalRoute 共存就绪：100.64.0.0/10 已直连绕过，MagicDNS 与 TUN 排除项均正常")}
                   </div>
                 )}
               </div>
@@ -601,20 +602,20 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
               <section>
                 <div className="mb-2 flex flex-wrap items-center justify-between gap-2 px-1">
                   <h2 className="hig-section-header tabular-nums">
-                    Tailnet 节点列表（在线 {tsReport.online_peer_count} / {tsReport.peers.length}）
+                    {tr("Tailnet 节点列表（在线 ")}{tsReport.online_peer_count} / {tsReport.peers.length}）
                   </h2>
                   <span className="text-[11px] text-[var(--ds-text-secondary)]">
-                    支持一键探测 P2P / DERP 延迟及切换住宅 Exit Node
+                    {tr("支持一键探测 P2P / DERP 延迟及切换住宅 Exit Node")}
                   </span>
                 </div>
                 <div className="hig-card overflow-auto rounded-2xl">
                   <table className="w-full text-left text-[12px]">
                     <thead className="border-b border-[var(--ds-separator)] text-[11px] text-[var(--ds-text-secondary)]">
                       <tr>
-                        <th className="px-4 py-2.5 font-medium">设备 / OS</th>
+                        <th className="px-4 py-2.5 font-medium">{tr("设备 / OS")}</th>
                         <th className="px-4 py-2.5 font-medium">Tailscale IP / DNS</th>
-                        <th className="px-4 py-2.5 font-medium">连接链路</th>
-                        <th className="px-4 py-2.5 text-right font-medium">操作</th>
+                        <th className="px-4 py-2.5 font-medium">{tr("连接链路")}</th>
+                        <th className="px-4 py-2.5 text-right font-medium">{tr("操作")}</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[var(--ds-separator)]">
@@ -633,7 +634,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                                 <span>{peer.hostname}</span>
                                 {peer.is_exit_node && (
                                   <span className="rounded-full bg-[var(--ds-accent)]/14 px-2 py-0.5 text-[10px] font-medium text-[var(--ds-accent)]">
-                                    当前 Exit Node
+                                    {tr("当前 Exit Node")}
                                   </span>
                                 )}
                               </div>
@@ -655,20 +656,20 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                             <td className="px-4 py-2.5 text-[11px]">
                               {peer.direct_addr ? (
                                 <span className="rounded-full bg-[var(--ds-green)]/14 px-2 py-0.5 text-[10.5px] font-medium text-[var(--ds-green)]">
-                                  P2P 直连
+                                  {tr("P2P 直连")}
                                 </span>
                               ) : peer.relay ? (
                                 <span className="rounded-full bg-[var(--ds-amber)]/15 px-2 py-0.5 text-[10.5px] font-medium text-[var(--ds-amber)]">
                                   DERP ({peer.relay})
                                 </span>
                               ) : (
-                                <span className="text-[var(--ds-text-secondary)]">待机</span>
+                                <span className="text-[var(--ds-text-secondary)]">{tr("待机")}</span>
                               )}
                               {ping && (
                                 <div className="mono mt-1 text-[10.5px] text-[var(--ds-text-secondary)]">
                                   {ping.reachable
                                     ? `${ping.via}${ping.latency_ms !== null ? ` · ${ping.latency_ms.toFixed(1)} ms` : ""}`
-                                    : "Ping 超时"}
+                                    : tr("Ping 超时")}
                                 </div>
                               )}
                             </td>
@@ -701,8 +702,8 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                                           setTsReport(r);
                                           onNotify(
                                             peer.is_exit_node
-                                              ? "已取消 Tailscale Exit Node"
-                                              : `已切换 Tailscale Exit Node 为 ${peer.hostname}`,
+                                              ? tr("已取消 Tailscale Exit Node")
+                                              : tr("已切换 Tailscale Exit Node 为 {0}", peer.hostname),
                                           );
                                         },
                                       )
@@ -713,7 +714,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                                         : "bg-[var(--ds-accent)] text-[var(--ds-on-accent)]"
                                     }`}
                                   >
-                                    {peer.is_exit_node ? "取消出口" : "设为出口"}
+                                    {peer.is_exit_node ? tr("取消出口") : tr("设为出口")}
                                   </button>
                                 )}
                               </div>
@@ -724,7 +725,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                       {tsReport.peers.length === 0 && (
                         <tr>
                           <td colSpan={4} className="p-6 text-center text-[var(--ds-text-secondary)]">
-                            当前 Tailnet 下暂无其他节点
+                            {tr("当前 Tailnet 下暂无其他节点")}
                           </td>
                         </tr>
                       )}
@@ -746,7 +747,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
               <input
                 value={socketFilter}
                 onChange={(e) => setSocketFilter(e.target.value)}
-                placeholder="过滤进程名、端口号或目标 IP..."
+                placeholder={tr("过滤进程名、端口号或目标 IP...")}
                 className="min-w-[160px] flex-1 bg-transparent py-1 text-[12.5px] focus:outline-none"
               />
               <button
@@ -765,7 +766,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                     exposedOnly ? "bg-[var(--ds-amber)]" : "bg-[var(--ds-text-secondary)]/45"
                   }`}
                 />
-                仅看局域网暴露 (0.0.0.0)
+                {tr("仅看局域网暴露 (0.0.0.0)")}
               </button>
             </div>
             <div className="flex shrink-0 items-center gap-1.5">
@@ -780,7 +781,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                       onSnapshotUpdate(snap);
                       api.getSettings().then(setSettings).catch(() => {});
                       onNotify(
-                        "已为 Claude / ChatGPT / Codex / Gemini / Antigravity / Cursor 添加核心代理规则并热重载内核",
+                        tr("已为 Claude / ChatGPT / Codex / Gemini / Antigravity / Cursor 添加核心代理规则并热重载内核"),
                       );
                     },
                   )
@@ -788,7 +789,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                 className="hig-bezel inline-flex h-7 items-center gap-1 rounded-lg px-2.5 text-[11.5px] font-medium text-[var(--ds-accent)] disabled:opacity-50"
               >
                 <Zap className="h-3.5 w-3.5" />
-                AI 应用预设
+                {tr("AI 应用预设")}
               </button>
               <button
                 type="button"
@@ -797,7 +798,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                 className="inline-flex h-7 items-center gap-1.5 rounded-full bg-[var(--ds-accent)] px-3.5 text-[11.5px] font-medium text-[var(--ds-on-accent)] transition hover:opacity-90 disabled:opacity-50"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${loading.sockets ? "animate-spin" : ""}`} />
-                重新扫描
+                {tr("重新扫描")}
               </button>
             </div>
           </div>
@@ -806,9 +807,9 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
           {settings && settings.app_route_rules && settings.app_route_rules.length > 0 && (
             <section>
               <div className="mb-2 flex items-center justify-between px-1">
-                <h2 className="hig-section-header">已配置的 VPN 应用级出站规则</h2>
+                <h2 className="hig-section-header">{tr("已配置的 VPN 应用级出站规则")}</h2>
                 <span className="text-[11px] text-[var(--ds-text-secondary)]">
-                  开启 TUN 模式时对全部应用与终端进程生效
+                  {tr("开启 TUN 模式时对全部应用与终端进程生效")}
                 </span>
               </div>
               <div className="hig-card flex flex-wrap gap-2 rounded-2xl p-3.5">
@@ -827,13 +828,13 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                             : "bg-[var(--ds-green)]/14 text-[var(--ds-green)]"
                       }`}
                     >
-                      {r.action === "block" ? "阻断拦截" : r.action === "proxy" ? "走代理" : "直连"}
+                      {r.action === "block" ? tr("阻断拦截") : r.action === "proxy" ? tr("走代理") : tr("直连")}
                     </span>
                     <button
                       type="button"
                       onClick={() => handleDeleteAppRule(r.id)}
                       className="text-[var(--ds-text-secondary)] hover:text-[var(--ds-red)]"
-                      title="删除规则"
+                      title={tr("删除规则")}
                     >
                       <Trash2 className="h-3 w-3" />
                     </button>
@@ -847,10 +848,10 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
           <section>
             <div className="mb-2 flex flex-wrap items-center justify-between gap-2 px-1">
               <h2 className="hig-section-header tabular-nums">
-                本机监听端口 ({filteredListening.length}，局域网暴露 {socketsSnap?.exposed_lan_count ?? 0} 个)
+                {tr("本机监听端口 (")}{filteredListening.length}{tr("，局域网暴露 ")}{socketsSnap?.exposed_lan_count ?? 0}{tr(" 个)")}
               </h2>
               <span className="text-[11px] text-[var(--ds-text-secondary)]">
-                绑定 0.0.0.0 / * 的端口可被同一 Wi-Fi 下其他设备访问
+                {tr("绑定 0.0.0.0 / * 的端口可被同一 Wi-Fi 下其他设备访问")}
               </span>
             </div>
             <div className="hig-card overflow-hidden rounded-2xl">
@@ -858,10 +859,10 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                 <table className="w-full text-left text-[12px]">
                   <thead className="sticky top-0 border-b border-[var(--ds-separator)] bg-[var(--ds-card-cell)] text-[11px] text-[var(--ds-text-secondary)]">
                     <tr>
-                      <th className="px-4 py-2 font-medium">进程 / PID</th>
-                      <th className="px-4 py-2 font-medium">监听地址:端口</th>
-                      <th className="px-4 py-2 font-medium">暴露风险评估</th>
-                      <th className="px-4 py-2 text-right font-medium">操作</th>
+                      <th className="px-4 py-2 font-medium">{tr("进程 / PID")}</th>
+                      <th className="px-4 py-2 font-medium">{tr("监听地址:端口")}</th>
+                      <th className="px-4 py-2 font-medium">{tr("暴露风险评估")}</th>
+                      <th className="px-4 py-2 text-right font-medium">{tr("操作")}</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[var(--ds-separator)]">
@@ -884,10 +885,10 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                         <td className="px-4 py-2.5 text-[11.5px]">
                           {s.exposed_lan ? (
                             <span className="rounded-full bg-[var(--ds-amber)]/14 px-2 py-0.5 text-[10.5px] font-medium text-[var(--ds-amber)]">
-                              {s.risk_note ?? "局域网可访问"}
+                              {s.risk_note ?? tr("局域网可访问")}
                             </span>
                           ) : (
-                            <span className="text-[var(--ds-green)]">仅本机回环 (安全)</span>
+                            <span className="text-[var(--ds-green)]">{tr("仅本机回环 (安全)")}</span>
                           )}
                         </td>
                         <td className="px-4 py-2.5 text-right">
@@ -898,14 +899,14 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                                 onClick={() => handleKillPid(s.pid, s.process_name)}
                                 className="rounded-lg bg-[var(--ds-red)] px-2.5 py-0.5 text-[10.5px] font-medium text-white"
                               >
-                                确认终止
+                                {tr("确认终止")}
                               </button>
                               <button
                                 type="button"
                                 onClick={() => setConfirmKillPid(null)}
                                 className="hig-bezel rounded-lg px-2 py-0.5 text-[10.5px]"
                               >
-                                取消
+                                {tr("取消")}
                               </button>
                             </div>
                           ) : (
@@ -913,9 +914,9 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                               type="button"
                               onClick={() => setConfirmKillPid(s.pid)}
                               className="hig-bezel rounded-lg px-2.5 py-0.5 text-[10.5px] text-[var(--ds-red)] hover:bg-[var(--ds-red)]/12"
-                              title="二次确认后终止该进程以释放端口"
+                              title={tr("二次确认后终止该进程以释放端口")}
                             >
-                              释放端口
+                              {tr("释放端口")}
                             </button>
                           )}
                         </td>
@@ -924,7 +925,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                     {filteredListening.length === 0 && (
                       <tr>
                         <td colSpan={4} className="p-6 text-center text-[var(--ds-text-secondary)]">
-                          {loading.sockets ? "扫描本机监听端口中..." : "无匹配的监听端口"}
+                          {loading.sockets ? tr("扫描本机监听端口中...") : tr("无匹配的监听端口")}
                         </td>
                       </tr>
                     )}
@@ -938,10 +939,10 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
           <section>
             <div className="mb-2 flex items-center justify-between px-1">
               <h2 className="hig-section-header tabular-nums">
-                本机联网进程汇总 ({filteredProcesses.length})
+                {tr("本机联网进程汇总 (")}{filteredProcesses.length})
               </h2>
               <span className="text-[11px] text-[var(--ds-text-secondary)]">
-                一键联动 VPN 分流或阻断
+                {tr("一键联动 VPN 分流或阻断")}
               </span>
             </div>
             <div className="hig-card overflow-hidden rounded-2xl">
@@ -949,10 +950,10 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                 <table className="w-full text-left text-[12px]">
                   <thead className="sticky top-0 border-b border-[var(--ds-separator)] bg-[var(--ds-card-cell)] text-[11px] text-[var(--ds-text-secondary)]">
                     <tr>
-                      <th className="px-4 py-2 font-medium">进程</th>
-                      <th className="px-4 py-2 font-medium">活跃外连 / 监听</th>
-                      <th className="px-4 py-2 font-medium">近期连接目标</th>
-                      <th className="px-4 py-2 text-right font-medium">VPN 策略联动</th>
+                      <th className="px-4 py-2 font-medium">{tr("进程")}</th>
+                      <th className="px-4 py-2 font-medium">{tr("活跃外连 / 监听")}</th>
+                      <th className="px-4 py-2 font-medium">{tr("近期连接目标")}</th>
+                      <th className="px-4 py-2 text-right font-medium">{tr("VPN 策略联动")}</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[var(--ds-separator)]">
@@ -968,7 +969,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                           </div>
                         </td>
                         <td className="mono px-4 py-2.5 text-[11px]">
-                          外连 {p.outbound_count} · 监听 {p.listen_count}
+                          {tr("外连 ")}{p.outbound_count}{tr(" · 监听 ")}{p.listen_count}
                         </td>
                         <td className="mono max-w-[220px] truncate px-4 py-2.5 text-[10.5px] text-[var(--ds-text-secondary)]">
                           {p.remote_hosts.slice(0, 3).map((h) => maskIp(h, hideIp)).join(", ") || "-"}
@@ -980,14 +981,14 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                               onClick={() => handleSetAppRule(p.process_name, "proxy")}
                               className="rounded-full bg-[var(--ds-accent)]/14 px-2.5 py-0.5 text-[10.5px] font-medium text-[var(--ds-accent)] hover:bg-[var(--ds-accent)]/22"
                             >
-                              走代理
+                              {tr("走代理")}
                             </button>
                             <button
                               type="button"
                               onClick={() => handleSetAppRule(p.process_name, "direct")}
                               className="rounded-full bg-[var(--ds-green)]/14 px-2.5 py-0.5 text-[10.5px] font-medium text-[var(--ds-green)] hover:bg-[var(--ds-green)]/22"
                             >
-                              直连
+                              {tr("直连")}
                             </button>
                             <button
                               type="button"
@@ -995,7 +996,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                               className="inline-flex items-center gap-0.5 rounded-full bg-[var(--ds-red)]/14 px-2.5 py-0.5 text-[10.5px] font-medium text-[var(--ds-red)] hover:bg-[var(--ds-red)]/22"
                             >
                               <Ban className="h-2.5 w-2.5" />
-                              拦截
+                              {tr("拦截")}
                             </button>
                           </div>
                         </td>
@@ -1014,7 +1015,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
         <div className="space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
             <span className="text-[12px] text-[var(--ds-text-secondary)]">
-              扫描当前子网 {radarReport?.subnet_cidr ?? ""} 活跃设备、识别硬件厂商、发现 Bonjour 服务并标记新设备
+              {tr("扫描当前子网 ")}{radarReport?.subnet_cidr ?? ""}{tr(" 活跃设备、识别硬件厂商、发现 Bonjour 服务并标记新设备")}
             </span>
             <button
               type="button"
@@ -1023,7 +1024,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
               className="inline-flex h-7 items-center gap-1.5 rounded-full bg-[var(--ds-accent)] px-3.5 text-[11.5px] font-medium text-[var(--ds-on-accent)] transition hover:opacity-90 disabled:opacity-50"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading.radar ? "animate-spin" : ""}`} />
-              {loading.radar ? "扫描子网中..." : "重新扫描局域网"}
+              {loading.radar ? tr("扫描子网中...") : tr("重新扫描局域网")}
             </button>
           </div>
 
@@ -1032,11 +1033,11 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
               <section>
                 <div className="mb-2 flex items-center justify-between px-1">
                   <h2 className="hig-section-header tabular-nums">
-                    发现局域网设备 ({radarReport.devices.length} 台)
+                    {tr("发现局域网设备 (")}{radarReport.devices.length}{tr(" 台)")}
                   </h2>
                   {radarReport.new_device_count > 0 && (
                     <span className="rounded-full bg-[var(--ds-amber)]/15 px-2.5 py-0.5 text-[11px] font-medium text-[var(--ds-amber)]">
-                      本次新发现 {radarReport.new_device_count} 台设备
+                      {tr("本次新发现 ")}{radarReport.new_device_count}{tr(" 台设备")}
                     </span>
                   )}
                 </div>
@@ -1044,10 +1045,10 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                   <table className="w-full text-left text-[12px]">
                     <thead className="border-b border-[var(--ds-separator)] text-[11px] text-[var(--ds-text-secondary)]">
                       <tr>
-                        <th className="px-4 py-2.5 font-medium">IP 地址</th>
-                        <th className="px-4 py-2.5 font-medium">MAC / 硬件厂商</th>
-                        <th className="px-4 py-2.5 font-medium">角色与主机名</th>
-                        <th className="px-4 py-2.5 font-medium">开放服务端口</th>
+                        <th className="px-4 py-2.5 font-medium">{tr("IP 地址")}</th>
+                        <th className="px-4 py-2.5 font-medium">{tr("MAC / 硬件厂商")}</th>
+                        <th className="px-4 py-2.5 font-medium">{tr("角色与主机名")}</th>
+                        <th className="px-4 py-2.5 font-medium">{tr("开放服务端口")}</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[var(--ds-separator)]">
@@ -1057,24 +1058,24 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                           <td className="px-4 py-2.5">
                             <div className="mono text-[11px]">{hideIp ? "**:**:**:**:**" : d.mac}</div>
                             <div className="text-[10.5px] text-[var(--ds-text-secondary)]">
-                              {d.vendor ?? "未知厂商"}
+                              {d.vendor ?? tr("未知厂商")}
                             </div>
                           </td>
                           <td className="px-4 py-2.5">
                             <div className="flex flex-wrap items-center gap-1.5">
                               {d.is_gateway && (
                                 <span className="rounded-full bg-[var(--ds-accent)]/14 px-2 py-0.5 text-[10px] font-medium text-[var(--ds-accent)]">
-                                  网关路由器
+                                  {tr("网关路由器")}
                                 </span>
                               )}
                               {d.is_self && (
                                 <span className="rounded-full bg-[var(--ds-green)]/14 px-2 py-0.5 text-[10px] font-medium text-[var(--ds-green)]">
-                                  本机
+                                  {tr("本机")}
                                 </span>
                               )}
                               {d.is_new && (
                                 <span className="rounded-full bg-[var(--ds-amber)]/15 px-2 py-0.5 text-[10px] font-medium text-[var(--ds-amber)]">
-                                  新设备
+                                  {tr("新设备")}
                                 </span>
                               )}
                               {d.hostname && <span className="text-[11.5px]">{d.hostname}</span>}
@@ -1096,7 +1097,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                 <section>
                   <div className="mb-2 px-1">
                     <h2 className="hig-section-header tabular-nums">
-                      Bonjour / mDNS 局域网广播服务 ({radarReport.bonjour_services.length})
+                      {tr("Bonjour / mDNS 局域网广播服务 (")}{radarReport.bonjour_services.length})
                     </h2>
                   </div>
                   <div className="hig-card flex flex-wrap gap-2 rounded-2xl p-4">
@@ -1125,7 +1126,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
         <div className="space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
             <span className="text-[12px] text-[var(--ds-text-secondary)]">
-              本机安全隐身体检（防火墙、隐身模式、暴露面、公共 Wi-Fi 加固）与链路侦查工具箱
+              {tr("本机安全隐身体检（防火墙、隐身模式、暴露面、公共 Wi-Fi 加固）与链路侦查工具箱")}
             </span>
             <button
               type="button"
@@ -1134,7 +1135,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
               className="inline-flex h-7 items-center gap-1.5 rounded-full bg-[var(--ds-accent)] px-3.5 text-[11.5px] font-medium text-[var(--ds-on-accent)] transition hover:opacity-90 disabled:opacity-50"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading.stealth ? "animate-spin" : ""}`} />
-              重新体检
+              {tr("重新体检")}
             </button>
           </div>
 
@@ -1143,7 +1144,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
               <div className="flex flex-wrap items-center justify-between gap-4 px-5 py-4">
                 <div>
                   <div className="text-[11.5px] font-medium text-[var(--ds-text-secondary)]">
-                    本机网络隐身与安全评分
+                    {tr("本机网络隐身与安全评分")}
                   </div>
                   <div className="mt-1 flex items-baseline gap-2">
                     <span
@@ -1171,7 +1172,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                         "fw",
                         () => api.setMacosStealthFirewall(true, true),
                         () => {
-                          onNotify("已开启 macOS 应用防火墙 + 隐身模式 (Stealth Mode)");
+                          onNotify(tr("已开启 macOS 应用防火墙 + 隐身模式 (Stealth Mode)"));
                           loadStealth(true);
                         },
                       )
@@ -1179,7 +1180,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                     className="inline-flex h-7 items-center gap-1.5 rounded-full bg-[var(--ds-accent)] px-3.5 text-[11.5px] font-medium text-[var(--ds-on-accent)] disabled:opacity-50"
                   >
                     <Lock className="h-3.5 w-3.5" />
-                    防火墙 + 隐身模式
+                    {tr("防火墙 + 隐身模式")}
                   </button>
                   <button
                     type="button"
@@ -1190,7 +1191,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                         () => api.applyPublicWifiShield(),
                         (snap) => {
                           onSnapshotUpdate(snap);
-                          onNotify("已启用公共 Wi-Fi 隐身加固（关闭 LAN 共享、禁 IPv6、托管 DoH、阻断 QUIC + 广告遥测 + TFO）");
+                          onNotify(tr("已启用公共 Wi-Fi 隐身加固（关闭 LAN 共享、禁 IPv6、托管 DoH、阻断 QUIC + 广告遥测 + TFO）"));
                           loadStealth(true);
                         },
                       )
@@ -1198,7 +1199,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                     className="hig-bezel inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-[11.5px] font-medium text-[var(--ds-green)] disabled:opacity-50"
                   >
                     <Zap className="h-3.5 w-3.5" />
-                    公共 Wi-Fi 加固
+                    {tr("公共 Wi-Fi 加固")}
                   </button>
                   <button
                     type="button"
@@ -1213,7 +1214,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                     className="hig-bezel inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-[11.5px] font-medium disabled:opacity-50"
                   >
                     <RefreshCw className={`h-3.5 w-3.5 ${loading.flushDns ? "animate-spin" : ""}`} />
-                    刷新 DNS 缓存
+                    {tr("刷新 DNS 缓存")}
                   </button>
                   <button
                     type="button"
@@ -1226,7 +1227,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                         (snap) => {
                           onSnapshotUpdate(snap);
                           api.getSettings().then(setSettings).catch(() => {});
-                          onNotify(next ? "已开启广告与后台遥测域名拦截并热重载" : "已关闭广告与后台遥测拦截");
+                          onNotify(next ? tr("已开启广告与后台遥测域名拦截并热重载") : tr("已关闭广告与后台遥测拦截"));
                         },
                       );
                     }}
@@ -1237,7 +1238,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                     }`}
                   >
                     <ShieldCheck className="h-3.5 w-3.5" />
-                    {settings?.block_ads_telemetry ? "广告/遥测拦截：已开" : "广告/遥测拦截"}
+                    {settings?.block_ads_telemetry ? tr("广告/遥测拦截：已开") : tr("广告/遥测拦截")}
                   </button>
                 </div>
               </div>
@@ -1269,9 +1270,9 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
           {/* Network Stack Initializer Presets + OS-Native & Extension Toolchain Audit */}
           <section>
             <div className="mb-2 flex flex-wrap items-center justify-between gap-2 px-1">
-              <h2 className="hig-section-header">一键网络初始化预设与系统命令箱</h2>
+              <h2 className="hig-section-header">{tr("一键网络初始化预设与系统命令箱")}</h2>
               <span className="text-[11px] text-[var(--ds-text-secondary)]">
-                优先调用系统内置工具，兼容终端 <code className="mono">nodalroute local</code>
+                {tr("优先调用系统内置工具，兼容终端 ")}<code className="mono">nodalroute local</code>
               </span>
             </div>
 
@@ -1280,39 +1281,39 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                 <button
                   type="button"
                   disabled={loading["preset-ai_dev"]}
-                  onClick={() => applyInitPreset("ai_dev", "AI 隐私开发栈")}
+                  onClick={() => applyInitPreset("ai_dev", tr("AI 隐私开发栈"))}
                   className="hig-grid-cell p-4 text-left disabled:opacity-50"
                 >
                   <div className="flex items-center justify-between gap-2 font-semibold">
-                    <span>AI 隐私开发栈</span>
+                    <span>{tr("AI 隐私开发栈")}</span>
                     <span className="rounded-full bg-[var(--ds-accent)]/14 px-2 py-0.5 text-[10px] font-medium text-[var(--ds-accent)]">
-                      推荐
+                      {tr("推荐")}
                     </span>
                   </div>
                   <div className="mt-1.5 text-[11px] leading-relaxed text-[var(--ds-text-secondary)]">
-                    托管 DoH · 禁 IPv6 · 阻断 QUIC + TFO · Tailscale 共存 · 四大 AI 稳定护航 · 广告拦截
+                    {tr("托管 DoH · 禁 IPv6 · 阻断 QUIC + TFO · Tailscale 共存 · 四大 AI 稳定护航 · 广告拦截")}
                   </div>
                 </button>
                 <button
                   type="button"
                   disabled={loading["preset-fast_dev"]}
-                  onClick={() => applyInitPreset("fast_dev", "极速日常开发栈")}
+                  onClick={() => applyInitPreset("fast_dev", tr("极速日常开发栈"))}
                   className="hig-grid-cell p-4 text-left disabled:opacity-50"
                 >
-                  <div className="font-semibold">极速日常开发栈</div>
+                  <div className="font-semibold">{tr("极速日常开发栈")}</div>
                   <div className="mt-1.5 text-[11px] leading-relaxed text-[var(--ds-text-secondary)]">
-                    托管 DoH · 阻断 QUIC + TFO · Tailscale 零冲突共存（不拦截广告、不强制进程规则）
+                    {tr("托管 DoH · 阻断 QUIC + TFO · Tailscale 零冲突共存（不拦截广告、不强制进程规则）")}
                   </div>
                 </button>
                 <button
                   type="button"
                   disabled={loading["preset-public_wifi"]}
-                  onClick={() => applyInitPreset("public_wifi", "公共 Wi-Fi 强隐身栈")}
+                  onClick={() => applyInitPreset("public_wifi", tr("公共 Wi-Fi 强隐身栈"))}
                   className="hig-grid-cell p-4 text-left disabled:opacity-50"
                 >
-                  <div className="font-semibold">公共 Wi-Fi 强隐身栈</div>
+                  <div className="font-semibold">{tr("公共 Wi-Fi 强隐身栈")}</div>
                   <div className="mt-1.5 text-[11px] leading-relaxed text-[var(--ds-text-secondary)]">
-                    关闭 LAN 代理共享 · 禁 IPv6 · 托管 DoH · 阻断 QUIC + 广告遥测 · 刷新 DNS 缓存
+                    {tr("关闭 LAN 代理共享 · 禁 IPv6 · 托管 DoH · 阻断 QUIC + 广告遥测 · 刷新 DNS 缓存")}
                   </div>
                 </button>
               </div>
@@ -1321,17 +1322,17 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                 <div className="border-t border-[var(--ds-separator)] p-4">
                   <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
                     <span className="font-medium tabular-nums">
-                      本机网络工具链（{toolchainReport.platform}）：系统内置{" "}
+                      {tr("本机网络工具链（")}{toolchainReport.platform}{tr("）：系统内置")}{" "}
                       <strong className="text-[var(--ds-green)]">
                         {toolchainReport.builtin_ready}/{toolchainReport.builtin_total}
                       </strong>{" "}
-                      · 可选扩展{" "}
+                      {tr("· 可选扩展")}{" "}
                       <strong className="text-[var(--ds-accent)]">
                         {toolchainReport.extension_ready}/{toolchainReport.extension_total}
                       </strong>
                     </span>
                     <span className="text-[10.5px] text-[var(--ds-text-secondary)]">
-                      优先使用系统自带能力，扩展工具按需安装
+                      {tr("优先使用系统自带能力，扩展工具按需安装")}
                     </span>
                   </div>
                   <div className="hig-ai-grid gap-1.5">
@@ -1349,7 +1350,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                             />
                             <span className="mono font-medium">{t.name}</span>
                             <span className="rounded-full bg-black/6 px-1.5 py-0.2 text-[9.5px] text-[var(--ds-text-secondary)] dark:bg-white/10">
-                              {t.category === "builtin" ? "系统内置" : "扩展"}
+                              {t.category === "builtin" ? tr("系统内置") : tr("扩展")}
                             </span>
                           </div>
                           <div className="mt-0.5 truncate text-[10.5px] text-[var(--ds-text-secondary)]">
@@ -1357,7 +1358,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                           </div>
                         </div>
                         <div className="mono shrink-0 text-[10.5px] text-[var(--ds-text-secondary)]">
-                          {t.available ? "就绪" : t.install_hint ?? "未安装"}
+                          {t.available ? tr("就绪") : t.install_hint ?? tr("未安装")}
                         </div>
                       </div>
                     ))}
@@ -1370,14 +1371,14 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
           {/* On-Demand Recon Toolbox: Traceroute / TLS Cert / Multi-DNS Poisoning Check */}
           <section>
             <div className="mb-2 px-1">
-              <h2 className="hig-section-header">链路侦查工具箱（DNS 污染 · TLS 审计 · Traceroute）</h2>
+              <h2 className="hig-section-header">{tr("链路侦查工具箱（DNS 污染 · TLS 审计 · Traceroute）")}</h2>
             </div>
             <div className="hig-card space-y-3 rounded-2xl p-4 text-[12px]">
               <div className="flex flex-wrap items-center gap-2">
                 <input
                   value={reconHost}
                   onChange={(e) => setReconHost(e.target.value)}
-                  placeholder="输入域名或 IP，例如 claude.ai / github.com / 1.1.1.1"
+                  placeholder={tr("输入域名或 IP，例如 claude.ai / github.com / 1.1.1.1")}
                   className="hig-input mono min-w-0 flex-1 rounded-xl px-3 py-1.5 text-[12px]"
                 />
                 <button
@@ -1387,7 +1388,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                   className="hig-bezel inline-flex h-8 items-center gap-1.5 rounded-xl px-3 text-[11.5px] font-medium disabled:opacity-50"
                 >
                   <Globe className="h-3.5 w-3.5 text-[var(--ds-accent)]" />
-                  {loading.dns ? "比对中..." : "DNS 污染比对"}
+                  {loading.dns ? tr("比对中...") : tr("DNS 污染比对")}
                 </button>
                 <button
                   type="button"
@@ -1396,7 +1397,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                   className="hig-bezel inline-flex h-8 items-center gap-1.5 rounded-xl px-3 text-[11.5px] font-medium disabled:opacity-50"
                 >
                   <ShieldAlert className="h-3.5 w-3.5 text-[var(--ds-green)]" />
-                  {loading.tls ? "审计中..." : "TLS 证书透视"}
+                  {loading.tls ? tr("审计中...") : tr("TLS 证书透视")}
                 </button>
                 <button
                   type="button"
@@ -1405,14 +1406,14 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                   className="hig-bezel inline-flex h-8 items-center gap-1.5 rounded-xl px-3 text-[11.5px] font-medium disabled:opacity-50"
                 >
                   <Route className="h-3.5 w-3.5 text-[var(--ds-amber)]" />
-                  {loading.trace ? "追踪中..." : "Traceroute"}
+                  {loading.trace ? tr("追踪中...") : "Traceroute"}
                 </button>
               </div>
 
               {dnsReport && (
                 <div className="rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-surface)]/75 p-3">
                   <div className="flex items-center justify-between">
-                    <span className="font-semibold">多源 DNS 解析比对：{dnsReport.domain}</span>
+                    <span className="font-semibold">{tr("多源 DNS 解析比对：")}{dnsReport.domain}</span>
                     <span
                       className={`text-[11px] font-medium ${
                         dnsReport.consistent ? "text-[var(--ds-green)]" : "text-[var(--ds-amber)]"
@@ -1432,7 +1433,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                           <span className="mono text-[10px] text-[var(--ds-text-secondary)]">{e.latency_ms} ms</span>
                         </div>
                         <div className="mono mt-1 break-all text-[10.5px] text-[var(--ds-text-secondary)]">
-                          {e.ok ? e.ips.join(", ") || "无 A 记录" : e.error ?? "失败"}
+                          {e.ok ? e.ips.join(", ") || tr("无 A 记录") : e.error ?? tr("失败")}
                         </div>
                       </div>
                     ))}
@@ -1444,7 +1445,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                 <div className="rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-surface)]/75 p-3">
                   <div className="flex items-center justify-between">
                     <span className="font-semibold">
-                      TLS 证书审计：{tlsReport.host}:{tlsReport.port}
+                      {tr("TLS 证书审计：")}{tlsReport.host}:{tlsReport.port}
                     </span>
                     <span
                       className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
@@ -1453,16 +1454,16 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                           : "bg-[var(--ds-red)]/14 text-[var(--ds-red)]"
                       }`}
                     >
-                      {tlsReport.verify_ok ? "证书链校验通过" : tlsReport.verify_message}
+                      {tlsReport.verify_ok ? tr("证书链校验通过") : tlsReport.verify_message}
                     </span>
                   </div>
                   <div className="mono mt-2 grid grid-cols-1 gap-1 text-[11px] text-[var(--ds-text-secondary)] sm:grid-cols-2">
-                    <div>协议 / 套件：{tlsReport.tls_version ?? "-"} · {tlsReport.cipher ?? "-"}</div>
-                    <div>握手耗时：{tlsReport.latency_ms} ms</div>
-                    <div className="truncate">主体：{tlsReport.subject ?? "-"}</div>
-                    <div className="truncate">颁发机构：{tlsReport.issuer ?? "-"}</div>
-                    <div>生效时间：{tlsReport.not_before ?? "-"}</div>
-                    <div>到期时间：{tlsReport.not_after ?? "-"}</div>
+                    <div>{tr("协议 / 套件：")}{tlsReport.tls_version ?? "-"} · {tlsReport.cipher ?? "-"}</div>
+                    <div>{tr("握手耗时：")}{tlsReport.latency_ms} ms</div>
+                    <div className="truncate">{tr("主体：")}{tlsReport.subject ?? "-"}</div>
+                    <div className="truncate">{tr("颁发机构：")}{tlsReport.issuer ?? "-"}</div>
+                    <div>{tr("生效时间：")}{tlsReport.not_before ?? "-"}</div>
+                    <div>{tr("到期时间：")}{tlsReport.not_after ?? "-"}</div>
                   </div>
                   {tlsReport.san_domains.length > 0 && (
                     <div className="mono mt-1.5 truncate text-[10.5px] text-[var(--ds-text-secondary)]">
@@ -1475,9 +1476,9 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
               {traceReport && (
                 <div className="rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-surface)]/75 p-3">
                   <div className="mb-2 flex items-center justify-between">
-                    <span className="font-semibold">Traceroute 路由路径：{traceReport.target}</span>
+                    <span className="font-semibold">{tr("Traceroute 路由路径：")}{traceReport.target}</span>
                     <span className="mono text-[10.5px] text-[var(--ds-text-secondary)]">
-                      共 {traceReport.hops.length} 跳
+                      {tr("共 ")}{traceReport.hops.length}{tr(" 跳")}
                     </span>
                   </div>
                   {traceReport.raw_error && (
@@ -1489,7 +1490,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                         <span>
                           <span className="inline-block w-6 text-[var(--ds-text-secondary)]">#{h.hop}</span>
                           {h.timed_out ? (
-                            <span className="text-[var(--ds-text-secondary)]">* * (路由未响应)</span>
+                            <span className="text-[var(--ds-text-secondary)]">{tr("* * (路由未响应)")}</span>
                           ) : (
                             <span>{maskIp(h.ip, hideIp)}</span>
                           )}

@@ -1,3 +1,4 @@
+import { tr, useLanguage } from "../interface";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
@@ -35,18 +36,18 @@ const MODE_OPTIONS: {
 }[] = [
   {
     id: "balanced",
-    label: "均衡标准",
-    desc: "兼顾住宅 IP 纯净度、WAF 门禁与跨境链路延迟",
+    get label() { return tr("均衡标准"); },
+    get desc() { return tr("兼顾住宅 IP 纯净度、WAF 门禁与跨境链路延迟"); },
   },
   {
     id: "ai_risk_first",
-    label: "AI 风控优先",
-    desc: "强化 IP 纯净度、机房识别与 Cloudflare WAF 扣分，弱化延迟权重（保号推荐）",
+    get label() { return tr("AI 风控优先"); },
+    get desc() { return tr("强化 IP 纯净度、机房识别与 Cloudflare WAF 扣分，弱化延迟权重（保号推荐）"); },
   },
   {
     id: "low_latency_dev",
-    label: "低延迟开发",
-    desc: "强化 RTT 延迟、抖动与端点连通性权重，适度放宽机房 IP 惩罚（API/IDE 提速）",
+    get label() { return tr("低延迟开发"); },
+    get desc() { return tr("强化 RTT 延迟、抖动与端点连通性权重，适度放宽机房 IP 惩罚（API/IDE 提速）"); },
   },
 ];
 
@@ -58,9 +59,9 @@ function scoreTone(score: number): string {
 }
 
 function sourceLabel(src: string): string {
-  if (src === "remote_updated") return "远程热更新";
-  if (src === "local_custom") return "本地自定义";
-  return "内置默认";
+  if (src === "remote_updated") return tr("远程热更新");
+  if (src === "local_custom") return tr("本地自定义");
+  return tr("内置默认");
 }
 
 const TrendChart: React.FC<{
@@ -68,10 +69,11 @@ const TrendChart: React.FC<{
   threshold: number;
   hideIp: boolean;
 }> = React.memo(({ points: recent, threshold, hideIp }) => {
+  useLanguage();
   if (recent.length === 0) {
     return (
       <div className="py-6 text-center text-[11.5px] text-[var(--ds-text-secondary)]">
-        持续运行自动评估后，将在此绘制过去 24 小时的网络与四大核心 AI 评分趋势曲线。
+        {tr("持续运行自动评估后，将在此绘制过去 24 小时的网络与四大核心 AI 评分趋势曲线。")}
       </div>
     );
   }
@@ -105,9 +107,9 @@ const TrendChart: React.FC<{
     const sample = recent[i];
     const node = sample.active_ai_node;
     return [
-      labels[i], `AI 均值 ${aiSeries[i]}`, `网络 ${sample.network_score}`,
+      labels[i], tr("AI 均值 {0}", aiSeries[i]), tr("网络 {0}", sample.network_score),
       node && node === sample.exit_ip ? maskIp(node, hideIp) : node,
-      sample.cf_challenged && "WAF 挑战",
+      sample.cf_challenged && tr("WAF 挑战"),
     ].filter(Boolean).join(" · ");
   };
 
@@ -117,7 +119,7 @@ const TrendChart: React.FC<{
         viewBox={`0 0 ${W} ${H}`}
         className="h-[116px] w-full overflow-visible"
         role="img"
-        aria-label="24 小时网络与核心 AI 评分趋势图"
+        aria-label={tr("24 小时网络与核心 AI 评分趋势图")}
       >
         {/* Subtle horizontal reference gridlines */}
         {[100, 75, 50, 25].map((tick) => {
@@ -200,19 +202,19 @@ const TrendChart: React.FC<{
         <div className="flex flex-wrap items-center gap-3">
           <span className="inline-flex items-center gap-1.5">
             <span className="h-2 w-2 rounded-full bg-[var(--ds-green)]" />
-            四大核心 AI 均值
+            {tr("四大核心 AI 均值")}
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="h-2 w-2 rounded-full bg-[var(--ds-accent)]" />
-            出口网络综合
+            {tr("出口网络综合")}
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="h-0.5 w-3 border-t border-dashed border-[var(--ds-amber)]" />
-            单项守护阈值 ({threshold})
+            {tr("单项守护阈值 (")}{threshold})
           </span>
         </div>
         <div className="mono tabular-nums">
-          {labels[0]}{recent.length > 1 && ` – ${labels[labels.length - 1]}`} · {recent.length} 次采样
+          {labels[0]}{recent.length > 1 && ` – ${labels[labels.length - 1]}`} · {recent.length}{tr(" 次采样")}
         </div>
       </div>
     </div>
@@ -220,6 +222,7 @@ const TrendChart: React.FC<{
 });
 
 export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify }) => {
+  useLanguage();
   const {
     engineVersion,
     profileMode,
@@ -268,7 +271,7 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
       const doc = await api.updateScoringPolicyJson(policyJsonDraft);
       setPolicyDoc(doc);
       setPolicyJsonDraft(JSON.stringify(doc.policy, null, 2));
-      onNotify(`已热更新评分策略包 (${doc.policy.version})，正在自动复测`);
+      onNotify(tr("已热更新评分策略包 ({0})，正在自动复测", doc.policy.version));
       setPolicySheetOpen(false);
     } catch (e) {
       onNotify(formatError(e));
@@ -280,7 +283,7 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
   const handleFetchRemotePolicy = async () => {
     const url = remoteUrl.trim();
     if (!url) {
-      onNotify("请输入 https:// 开头的 scoring-policy.json 策略包地址");
+      onNotify(tr("请输入 https:// 开头的 scoring-policy.json 策略包地址"));
       return;
     }
     setPolicyBusy(true);
@@ -288,7 +291,7 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
       const doc = await api.updateScoringPolicyFromUrl(url, remoteUseProxy);
       setPolicyDoc(doc);
       setPolicyJsonDraft(JSON.stringify(doc.policy, null, 2));
-      onNotify(`已从远程拉取并热加载策略包 (${doc.policy.version})`);
+      onNotify(tr("已从远程拉取并热加载策略包 ({0})", doc.policy.version));
       setPolicySheetOpen(false);
     } catch (e) {
       onNotify(formatError(e));
@@ -303,7 +306,7 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
       const doc = await api.resetScoringPolicy();
       setPolicyDoc(doc);
       setPolicyJsonDraft(JSON.stringify(doc.policy, null, 2));
-      onNotify(`已恢复内置默认评分策略 (${doc.policy.version})`);
+      onNotify(tr("已恢复内置默认评分策略 ({0})", doc.policy.version));
     } catch (e) {
       onNotify(formatError(e));
     } finally {
@@ -316,7 +319,7 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
       const empty = await api.clearEvalHistory();
       historyRequest.current++;
       setHistory(empty);
-      onNotify("已清空 24 小时评估趋势与节点统计记录");
+      onNotify(tr("已清空 24 小时评估趋势与节点统计记录"));
     } catch (e) {
       onNotify(formatError(e));
     }
@@ -338,7 +341,7 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
             </div>
             <div>
               <div className="flex items-center gap-2 text-[13px] font-semibold tracking-[-0.01em]">
-                场景化评分权重模式
+                {tr("场景化评分权重模式")}
                 <span className="mono rounded-full bg-black/6 px-2 py-0.5 text-[10px] font-medium text-[var(--ds-text-secondary)] dark:bg-white/10">
                   Engine {engineVersion}
                 </span>
@@ -351,7 +354,7 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
 
           <div
             role="radiogroup"
-            aria-label="评分权重模式"
+            aria-label={tr("评分权重模式")}
             className="inline-flex rounded-lg bg-black/6 p-0.5 text-[11.5px] dark:bg-white/8"
           >
             {MODE_OPTIONS.map((opt) => (
@@ -379,17 +382,17 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Activity className="h-4 w-4 text-[var(--ds-green)]" />
-            <span className="text-[13px] font-semibold">近 24 小时评估趋势</span>
+            <span className="text-[13px] font-semibold">{tr("近 24 小时评估趋势")}</span>
           </div>
           {history.points.length > 0 && (
             <button
               type="button"
               onClick={handleClearHistory}
               className="inline-flex items-center gap-1 text-[11px] text-[var(--ds-text-secondary)] hover:text-[var(--ds-red)]"
-              title="清空本地 24h 历史记录"
+              title={tr("清空本地 24h 历史记录")}
             >
               <Trash2 className="h-3 w-3" />
-              清空记录
+              {tr("清空记录")}
             </button>
           )}
         </div>
@@ -399,7 +402,7 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
         {history.node_stats.length > 0 && (
           <div className="mt-4 border-t border-[var(--ds-separator)] pt-3">
             <div className="mb-2 text-[11px] font-medium text-[var(--ds-text-secondary)]">
-              按 AI 均分排序 · 未识别节点时按出口 IP 统计
+              {tr("按 AI 均分排序 · 未识别节点时按出口 IP 统计")}
             </div>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
               {history.node_stats.slice(0, 6).map((st) => (
@@ -412,7 +415,7 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
                       {st.node_name === st.exit_ip ? maskIp(st.exit_ip, hideIp) : st.node_name}
                     </div>
                     <div className="mt-0.5 text-[10.5px] tabular-nums text-[var(--ds-text-secondary)]">
-                      {st.sample_count} 次采样 · WAF 挑战 {Math.round(st.waf_trigger_rate * 100)}%
+                      {st.sample_count}{tr(" 次采样 · WAF 挑战 ")}{Math.round(st.waf_trigger_rate * 100)}%
                     </div>
                     {st.exit_ip && st.exit_ip !== st.node_name && (
                       <div className="mono mt-0.5 truncate text-[10px] text-[var(--ds-text-secondary)]">
@@ -425,7 +428,7 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
                       {st.avg_ai_score}
                     </div>
                     <div className="mono text-[9.5px] text-[var(--ds-text-secondary)]">
-                      网络 {st.avg_network_score}
+                      {tr("网络 ")}{st.avg_network_score}
                     </div>
                   </div>
                 </div>
@@ -451,22 +454,22 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
             </div>
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2 text-[13px] font-medium">
-                <span>四大核心 AI 智能守护预警</span>
+                <span>{tr("四大核心 AI 智能守护预警")}</span>
                 {consecutiveBreaches > 0 && guard.enabled && (
                   <span className="rounded-full bg-[var(--ds-amber)]/15 px-2 py-0.5 text-[10px] font-medium text-[var(--ds-amber)]">
-                    已连续跌破 {consecutiveBreaches}/{guard.consecutive_breaches} 次
+                    {tr("已连续跌破 ")}{consecutiveBreaches}/{guard.consecutive_breaches}{tr(" 次")}
                   </span>
                 )}
               </div>
               <p className="mt-0.5 text-[11px] text-[var(--ds-text-secondary)]">
-                当 Claude / GPT / Gemini / Antigravity 任一评分连续低于阈值时主动弹窗告警
+                {tr("当 Claude / GPT / Gemini / Antigravity 任一评分连续低于阈值时主动弹窗告警")}
               </p>
             </div>
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
             <select
-              aria-label="守护分数阈值"
+              aria-label={tr("守护分数阈值")}
               value={guard.threshold}
               disabled={!guard.enabled}
               onChange={(e) =>
@@ -474,13 +477,13 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
               }
               className="hig-bezel h-6 rounded-md px-2 text-[11px] text-[var(--ds-text-secondary)] disabled:opacity-45"
             >
-              <option value={50}>&lt; 50 分</option>
-              <option value={60}>&lt; 60 分</option>
-              <option value={70}>&lt; 70 分</option>
-              <option value={75}>&lt; 75 分</option>
+              <option value={50}>{tr("< 50 分")}</option>
+              <option value={60}>{tr("< 60 分")}</option>
+              <option value={70}>{tr("< 70 分")}</option>
+              <option value={75}>{tr("< 75 分")}</option>
             </select>
             <select
-              aria-label="连续跌破次数"
+              aria-label={tr("连续跌破次数")}
               value={guard.consecutive_breaches}
               disabled={!guard.enabled}
               onChange={(e) =>
@@ -491,15 +494,15 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
               }
               className="hig-bezel h-6 rounded-md px-2 text-[11px] text-[var(--ds-text-secondary)] disabled:opacity-45"
             >
-              <option value={1}>连续 1 次</option>
-              <option value={2}>连续 2 次</option>
-              <option value={3}>连续 3 次</option>
+              <option value={1}>{tr("连续 1 次")}</option>
+              <option value={2}>{tr("连续 2 次")}</option>
+              <option value={3}>{tr("连续 3 次")}</option>
             </select>
             <button
               type="button"
               role="switch"
               aria-checked={guard.enabled}
-              aria-label="开启智能守护预警"
+              aria-label={tr("开启智能守护预警")}
               onClick={() => void setGlobalAiGuard({ ...guard, enabled: !guard.enabled })}
               className="hig-switch"
             >
@@ -523,9 +526,9 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
               <Sparkles className="h-4 w-4" />
             </div>
             <div className="min-w-0">
-              <div className="text-[13px] font-medium">跌破阈值时自动切换健康节点（闭环自愈）</div>
+              <div className="text-[13px] font-medium">{tr("跌破阈值时自动切换健康节点（闭环自愈）")}</div>
               <p className="mt-0.5 text-[11px] text-[var(--ds-text-secondary)]">
-                自动将 AI-Exit / 主策略组切换至近 24h 评分最高的健康节点（无历史时选最快节点，内置 3 分钟防抖冷却）
+                {tr("自动将 AI-Exit / 主策略组切换至近 24h 评分最高的健康节点（无历史时选最快节点，内置 3 分钟防抖冷却）")}
               </p>
             </div>
           </div>
@@ -535,7 +538,7 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
             role="switch"
             disabled={!guard.enabled}
             aria-checked={guard.enabled && guard.auto_switch}
-            aria-label="开启自动切换健康节点"
+            aria-label={tr("开启自动切换健康节点")}
             onClick={() => void setGlobalAiGuard({ ...guard, auto_switch: !guard.auto_switch })}
             className="hig-switch"
           >
@@ -563,13 +566,13 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
             </div>
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2 text-[13px] font-medium">
-                <span>评分策略包热更新</span>
+                <span>{tr("评分策略包热更新")}</span>
                 <span className="mono rounded-full bg-[var(--ds-accent)]/12 px-2 py-0.5 text-[10px] font-medium text-[var(--ds-accent)]">
                   {engineVersion} · {sourceLabel(policySource)}
                 </span>
               </div>
               <p className="mt-0.5 text-[11px] text-[var(--ds-text-secondary)]">
-                支持免重启热更新 AI 探测端点、受限地区表、机房 ASN 关键词与评分扣分权重（scoring-policy.json）
+                {tr("支持免重启热更新 AI 探测端点、受限地区表、机房 ASN 关键词与评分扣分权重（scoring-policy.json）")}
               </p>
             </div>
           </div>
@@ -580,7 +583,7 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
             className="hig-bezel inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg px-3 text-[11.5px] font-medium"
           >
             <CloudDownload className="h-3.5 w-3.5 text-[var(--ds-accent)]" />
-            编辑 / 热更新策略
+            {tr("编辑 / 热更新策略")}
           </button>
         </div>
       </div>
@@ -588,8 +591,8 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
       {/* Native Apple Sheet for Policy Hot-Update & JSON Editor */}
       <AppleSheet
         open={policySheetOpen}
-        title="评分策略包热更新 (scoring-policy.json)"
-        subtitle="修改或拉取远程 JSON 后即时生效并触发复测，无需重启应用"
+        title={tr("评分策略包热更新 (scoring-policy.json)")}
+        subtitle={tr("修改或拉取远程 JSON 后即时生效并触发复测，无需重启应用")}
         maxWidthClass="w-[min(620px,calc(100vw-2rem))]"
         onClose={() => setPolicySheetOpen(false)}
         footer={
@@ -601,14 +604,14 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
               className="hig-bezel mr-auto inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-[12px] font-medium text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)] disabled:opacity-45"
             >
               <RotateCcw className="h-3.5 w-3.5" />
-              恢复内置默认
+              {tr("恢复内置默认")}
             </button>
             <button
               type="button"
               onClick={() => setPolicySheetOpen(false)}
               className="hig-bezel h-8 rounded-lg px-3.5 text-[12px] font-medium"
             >
-              取消
+              {tr("取消")}
             </button>
             <button
               type="button"
@@ -616,7 +619,7 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
               onClick={handleSavePolicyJson}
               className="inline-flex h-8 items-center rounded-lg bg-[var(--ds-accent)] px-4 text-[12px] font-medium text-[var(--ds-on-accent)] transition hover:opacity-90 disabled:opacity-45"
             >
-              {policyBusy ? "校验中..." : "校验并热生效"}
+              {policyBusy ? tr("校验中...") : tr("校验并热生效")}
             </button>
           </>
         }
@@ -624,7 +627,7 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
         <div className="space-y-4">
           {/* Remote URL Fetch Bar */}
           <div className="rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-surface)]/75 p-3">
-            <div className="text-[11.5px] font-medium">从远程 HTTPS 地址热更新策略包</div>
+            <div className="text-[11.5px] font-medium">{tr("从远程 HTTPS 地址热更新策略包")}</div>
             <div className="mt-2 flex flex-wrap items-center gap-2">
               <input
                 value={remoteUrl}
@@ -638,7 +641,7 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
                   checked={remoteUseProxy}
                   onChange={(e) => setRemoteUseProxy(e.target.checked)}
                 />
-                经代理拉取
+                {tr("经代理拉取")}
               </label>
               <button
                 type="button"
@@ -647,12 +650,12 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
                 className="hig-bezel inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-[11.5px] font-medium disabled:opacity-45"
               >
                 <CloudDownload className="h-3.5 w-3.5 text-[var(--ds-accent)]" />
-                拉取更新
+                {tr("拉取更新")}
               </button>
             </div>
             {policyDoc?.updated_at && (
               <div className="mt-1.5 text-[10.5px] text-[var(--ds-text-secondary)]">
-                当前来源：{sourceLabel(policyDoc.source)} · 更新于{" "}
+                {tr("当前来源：")}{sourceLabel(policyDoc.source)}{tr(" · 更新于")}{" "}
                 {formatRelativeTime(policyDoc.updated_at)}
               </div>
             )}
@@ -661,9 +664,9 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
           {/* Direct JSON Editor */}
           <div>
             <div className="mb-1.5 flex items-center justify-between text-[11.5px]">
-              <span className="font-medium">策略 JSON 内容（支持自定义端点、受限国家、机房词库与扣分权重）</span>
+              <span className="font-medium">{tr("策略 JSON 内容（支持自定义端点、受限国家、机房词库与扣分权重）")}</span>
               <span className="mono text-[10.5px] text-[var(--ds-text-secondary)]">
-                仅允许 https:// 端点
+                {tr("仅允许 https:// 端点")}
               </span>
             </div>
             <textarea

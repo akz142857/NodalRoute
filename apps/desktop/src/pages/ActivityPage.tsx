@@ -1,3 +1,4 @@
+import { tr, useLanguage } from "../interface";
 import { memo, useEffect, useRef, useState } from "react";
 import type {
   ConnectionsSnapshot, LogEntry, ProfileMeta, RuleLabInput, RuntimeSnapshot,
@@ -38,6 +39,7 @@ export const ActivityPage = memo(function ActivityPage({
   visible, session, conns, logs, profiles, activeProfileId, hideIp, onToggleHideIp, onSnapshotUpdate,
   requestedSubtab, requestedProbeSection, navNonce, onRefresh, onClearLogs, onPanicReset, onNotify,
 }: Props) {
+  useLanguage();
   const [tab, setTab] = useState<ActivitySubtab>(requestedSubtab ?? "connections");
   const [probe, setProbe] = useState<{ section: ProbeSection; query?: string; nonce: number }>(
     { section: requestedProbeSection ?? "exit", nonce: 0 },
@@ -83,7 +85,7 @@ export const ActivityPage = memo(function ActivityPage({
   }
   return (
     <div className="activity" ref={root}>
-      <div className="act-tabs" role="group" aria-label="网络活动视图">
+      <div className="act-tabs" role="group" aria-label={tr("网络活动视图")}>
         {sections.map(([id, label], index) => (
           <button key={id} aria-pressed={tab === id} tabIndex={tab === id ? 0 : -1}
             onClick={() => setTab(id)}
@@ -95,7 +97,7 @@ export const ActivityPage = memo(function ActivityPage({
               e.preventDefault();
               setTab(sections[next][0]);
               e.currentTarget.parentElement?.querySelectorAll("button")[next].focus();
-            }}>{label}</button>
+            }}>{tr(label)}</button>
         ))}
       </div>
       {tab === "connections" && (

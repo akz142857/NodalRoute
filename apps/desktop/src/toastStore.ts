@@ -52,15 +52,15 @@ function classifyTone(raw: string): ToastTone {
   const s = raw.trim();
   if (
     /^\[[^\]]+\]/.test(s) ||
-    /(失败|错误|无法|拒绝|崩溃|超时|冲突|异常|error|failed)/i.test(s)
+    /(失败|错误|无法|拒绝|崩溃|超时|冲突|异常|error|failed|could not|cannot|unable to|timed out|denied)/i.test(s)
   ) {
     return "error";
   }
-  if (/(未启动|尚未|警告|注意|回滚|受限|风险|取消|暂未|没有远程)/.test(s)) {
+  if (/(未启动|尚未|警告|注意|回滚|受限|风险|取消|暂未|没有远程|rolled back|restricted|unavailable|warning|no remote)/i.test(s)) {
     return "warning";
   }
   if (
-    /(成功|已复制|已刷新|已保存|已导入|已更新|已启用|已开启|已关闭|已切换|已还原|已完成|通过|已删除|已安装|已下载|已应用|已停止|已启动|已重置|已恢复)/.test(
+    /(成功|已复制|已刷新|已保存|已导入|已更新|已启用|已开启|已关闭|已切换|已还原|已完成|通过|已删除|已安装|已下载|已应用|已停止|已启动|已重置|已恢复|copied|updated|saved|enabled|disabled|imported|started|stopped|restored|downloaded|deleted|switched)/i.test(
       s,
     )
   ) {

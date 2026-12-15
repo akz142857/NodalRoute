@@ -1,3 +1,4 @@
+import { tr } from "../interface";
 import React, { useEffect, useRef, useState } from "react";
 import { AlertCircle, AlertTriangle, Bell, CheckCircle2, Info, Trash2, X } from "lucide-react";
 import {
@@ -91,7 +92,7 @@ export const ToastViewport: React.FC = () => {
         ref={popoverRef}
         {...({ popover: "manual" } as Record<string, string>)}
         role="region"
-        aria-label="系统通知"
+        aria-label={tr("系统通知")}
         className={`hig-toast-viewport ${active.length === 0 ? "pointer-events-none" : ""}`}
       >
         <div className="flex flex-col gap-2">
@@ -138,7 +139,7 @@ export const ToastViewport: React.FC = () => {
                   <button
                     id={`toast-close-${item.id}`}
                     type="button"
-                    aria-label="关闭通知"
+                    aria-label={tr("关闭通知")}
                     onClick={() => handleDismiss(item.id, idx)}
                     className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[var(--ds-text-secondary)]/75 transition hover:bg-black/8 hover:text-[var(--ds-text-primary)] dark:hover:bg-white/12"
                   >
@@ -211,8 +212,8 @@ export const NotificationHistoryButton: React.FC = () => {
         type="button"
         onClick={toggle}
         aria-expanded={open}
-        aria-label="通知记录"
-        title="查看近期通知记录"
+        aria-label={tr("通知记录")}
+        title={tr("查看近期通知记录")}
         className="hig-toolbar-btn relative"
       >
         <Bell aria-hidden="true" className="h-[15px] w-[15px]" />
@@ -229,7 +230,7 @@ export const NotificationHistoryButton: React.FC = () => {
       {open && (
         <div className="hig-glass absolute right-0 top-full z-50 mt-2 w-80 overflow-hidden rounded-2xl border border-[var(--ds-separator)] shadow-2xl">
           <div className="flex items-center justify-between border-b border-[var(--ds-separator)] px-3.5 py-2.5">
-            <span className="text-[12px] font-semibold">近期通知 ({history.length})</span>
+            <span className="text-[12px] font-semibold">{tr("近期通知 (")}{history.length})</span>
             {history.length > 0 && (
               <button
                 type="button"
@@ -237,7 +238,7 @@ export const NotificationHistoryButton: React.FC = () => {
                 className="inline-flex items-center gap-1 text-[11px] text-[var(--ds-text-secondary)] hover:text-[var(--ds-red)]"
               >
                 <Trash2 className="h-3 w-3" />
-                清空
+                {tr("清空")}
               </button>
             )}
           </div>
@@ -271,7 +272,7 @@ export const NotificationHistoryButton: React.FC = () => {
               })
             ) : (
               <div className="py-8 text-center text-[11.5px] text-[var(--ds-text-secondary)]">
-                暂无历史通知
+                {tr("暂无历史通知")}
               </div>
             )}
           </div>

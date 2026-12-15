@@ -1,3 +1,4 @@
+import { tr, useLanguage } from "../interface";
 import React from "react";
 
 interface Props {
@@ -6,6 +7,7 @@ interface Props {
 }
 
 export const Sparkline: React.FC<Props> = React.memo(({ upHistory, downHistory }) => {
+  useLanguage();
   const width = 220;
   const height = 44;
   const maxVal = Math.max(1024, ...upHistory, ...downHistory);
@@ -29,9 +31,9 @@ export const Sparkline: React.FC<Props> = React.memo(({ upHistory, downHistory }
       className="overflow-visible"
       preserveAspectRatio="none"
       role="img"
-      aria-label="实时速率，绿色为下载，蓝色为上传"
+      aria-label={tr("实时速率，绿色为下载，蓝色为上传")}
     >
-      <title>实时速率 · 绿色下载，蓝色上传</title>
+      <title>{tr("实时速率 · 绿色下载，蓝色上传")}</title>
       <polyline
         fill="none"
         stroke="var(--ds-accent)"

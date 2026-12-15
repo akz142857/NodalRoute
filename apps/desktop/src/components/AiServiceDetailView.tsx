@@ -1,3 +1,4 @@
+import { statusLabel, tr, useLanguage } from "../interface";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
@@ -55,28 +56,28 @@ const SERVICE_META: Record<
   claude: {
     short: "Claude",
     title: "Claude · Claude Code",
-    subtitle: "检测 Claude 出口 IP 纯净度、Cloudflare WAF、DNS/UDP 泄露、BGP 上游与一键修复",
+    get subtitle() { return tr("检测 Claude 出口 IP 纯净度、Cloudflare WAF、DNS/UDP 泄露、BGP 上游与一键修复"); },
     icon: <Bot className="h-4 w-4 text-[var(--ds-indigo)]" />,
     accentClass: "text-[var(--ds-indigo)]",
   },
   openai: {
     short: "GPT",
     title: "ChatGPT · Codex",
-    subtitle: "检测 OpenAI 出口 IP 纯净度、API 地区门禁、DNS/UDP 泄露、BGP 上游与一键修复",
+    get subtitle() { return tr("检测 OpenAI 出口 IP 纯净度、API 地区门禁、DNS/UDP 泄露、BGP 上游与一键修复"); },
     icon: <Sparkles className="h-4 w-4 text-[var(--ds-green)]" />,
     accentClass: "text-[var(--ds-green)]",
   },
   gemini: {
     short: "Gemini",
     title: "Google Gemini",
-    subtitle: "检测 Gemini 出口 IP 纯净度、地区门禁、DNS/UDP 泄露、BGP 上游与一键修复",
+    get subtitle() { return tr("检测 Gemini 出口 IP 纯净度、地区门禁、DNS/UDP 泄露、BGP 上游与一键修复"); },
     icon: <Sparkles className="h-4 w-4 text-[var(--ds-accent)]" />,
     accentClass: "text-[var(--ds-accent)]",
   },
   antigravity: {
     short: "Antigravity",
     title: "Antigravity · AGY",
-    subtitle: "检测 Antigravity / Cloud Code 出口 IP 纯净度、OAuth2 连通、BGP 上游与一键修复",
+    get subtitle() { return tr("检测 Antigravity / Cloud Code 出口 IP 纯净度、OAuth2 连通、BGP 上游与一键修复"); },
     icon: <ShieldCheck className="h-4 w-4 text-[var(--ds-teal)]" />,
     accentClass: "text-[var(--ds-teal)]",
   },
@@ -102,10 +103,10 @@ function scoreTone(score: number): string {
 }
 
 function scoreTierShort(score: number): { label: string; cls: string } {
-  if (score >= 85) return { label: "优秀", cls: "bg-[var(--ds-green)]/15 text-[var(--ds-green)]" };
-  if (score >= 70) return { label: "良好", cls: "bg-[var(--ds-accent)]/15 text-[var(--ds-accent)]" };
-  if (score >= 50) return { label: "一般", cls: "bg-[var(--ds-amber)]/15 text-[var(--ds-amber)]" };
-  return { label: "高风险", cls: "bg-[var(--ds-red)]/15 text-[var(--ds-red)]" };
+  if (score >= 85) return { label: tr("优秀"), cls: "bg-[var(--ds-green)]/15 text-[var(--ds-green)]" };
+  if (score >= 70) return { label: tr("良好"), cls: "bg-[var(--ds-accent)]/15 text-[var(--ds-accent)]" };
+  if (score >= 50) return { label: tr("一般"), cls: "bg-[var(--ds-amber)]/15 text-[var(--ds-amber)]" };
+  return { label: tr("高风险"), cls: "bg-[var(--ds-red)]/15 text-[var(--ds-red)]" };
 }
 
 function fnv1aHex(str: string): string {
@@ -186,6 +187,7 @@ function collectLocalClientEnv(): {
 
 /** Lightweight Apple-styled SVG BGP Upstream Topology Graph (real RIPEstat RIS data). */
 const BgpTopologyGraph: React.FC<{ topology: BgpTopologyReport }> = React.memo(({ topology }) => {
+  useLanguage();
   const upstreams = topology.upstreams.slice(0, 6);
   const rowH = 44;
   const padY = 16;
@@ -203,15 +205,15 @@ const BgpTopologyGraph: React.FC<{ topology: BgpTopologyReport }> = React.memo((
     <div className="space-y-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="font-semibold">BGP 上游路由拓扑</span>
+          <span className="font-semibold">{tr("BGP 上游路由拓扑")}</span>
           {topology.prefix && (
             <span className="mono rounded-md bg-black/6 px-2 py-0.5 text-[10.5px] text-[var(--ds-text-secondary)] dark:bg-white/10">
               {topology.prefix}
             </span>
           )}
           <span className="mono text-[10.5px] text-[var(--ds-text-secondary)]">
-            {topology.observed_paths > 0 ? `${topology.observed_paths} 条观测路径` : ""}
-            {topology.peers_count > 0 ? ` · ${topology.peers_count} 邻居` : ""}
+            {topology.observed_paths > 0 ? tr("{0} 条观测路径", topology.observed_paths) : ""}
+            {topology.peers_count > 0 ? tr(" · {0} 邻居", topology.peers_count) : ""}
           </span>
         </div>
         <span
@@ -229,7 +231,7 @@ const BgpTopologyGraph: React.FC<{ topology: BgpTopologyReport }> = React.memo((
 
       {upstreams.length === 0 ? (
         <div className="rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-surface)]/60 p-4 text-center text-[11.5px] text-[var(--ds-text-secondary)]">
-          RIPEstat 未返回 AS{topology.source_asn} 的显著上游 Transit 邻居（可能为直连骨干或大型 Tier-1 自自治网）
+          {tr("RIPEstat 未返回 AS")}{topology.source_asn}{tr(" 的显著上游 Transit 邻居（可能为直连骨干或大型 Tier-1 自自治网）")}
         </div>
       ) : (
         <div className="overflow-x-auto">
@@ -237,14 +239,14 @@ const BgpTopologyGraph: React.FC<{ topology: BgpTopologyReport }> = React.memo((
             viewBox={`0 0 ${W} ${H}`}
             className="min-w-[540px] w-full"
             role="img"
-            aria-label={`AS${topology.source_asn} BGP 上游路由拓扑`}
+            aria-label={tr("AS{0} BGP 上游路由拓扑", topology.source_asn)}
           >
             {/* Column headings */}
             <text x={srcX} y={11} className="fill-[var(--ds-text-secondary)] text-[10px]">
-              源 AS
+              {tr("源 AS")}
             </text>
             <text x={dstX} y={11} className="fill-[var(--ds-text-secondary)] text-[10px]">
-              直接上游 Transit · 蓝框 = Tier-1 全球骨干
+              {tr("直接上游 Transit · 蓝框 = Tier-1 全球骨干")}
             </text>
 
             {/* Curved paths from Source AS to each Upstream */}
@@ -359,7 +361,7 @@ const BgpTopologyGraph: React.FC<{ topology: BgpTopologyReport }> = React.memo((
       )}
 
       <div className="text-[10.5px] text-[var(--ds-text-secondary)]">
-        数据来源：RIPEstat 公开 RIS BGP 路由观测库与 RPKI 验证（实测非估算）；连线粗细反映上游观测占比。
+        {tr("数据来源：RIPEstat 公开 RIS BGP 路由观测库与 RPKI 验证（实测非估算）；连线粗细反映上游观测占比。")}
       </div>
     </div>
   );
@@ -378,6 +380,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
     onSnapshotUpdate,
     onNotify,
   }) => {
+    const language = useLanguage();
     const { report: aiReport, running: evalRunning } = useEvalState();
     const [detail, setDetail] = useState<AiServiceDetailReport | null>(null);
     const [detailLoading, setDetailLoading] = useState(false);
@@ -441,17 +444,17 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
         items.push({
           id: "proxy-stopped",
           severity: "error",
-          title: "代理内核未运行（当前仅检测本机直连网络）",
-          reason: "请先在概览或节点页启动 sing-box 代理，才能使用分流节点访问海外大模型服务。",
+          title: tr("代理内核未运行（当前仅检测本机直连网络）"),
+          reason: tr("请先在概览或节点页启动 sing-box 代理，才能使用分流节点访问海外大模型服务。"),
           actions: [
             {
-              label: "一键初始化 AI 开发网络",
+              label: tr("一键初始化 AI 开发网络"),
               primary: true,
               onClick: () =>
                 void runRepair("init-ai", async () => {
                   const snap = await api.applyNetworkInitPreset("ai_dev");
                   onSnapshotUpdate?.(snap);
-                  onNotify("已完成 AI 开发网络初始化与 DNS 刷新");
+                  onNotify(tr("已完成 AI 开发网络初始化与 DNS 刷新"));
                 }),
             },
           ],
@@ -462,11 +465,11 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
         items.push({
           id: "region-blocked",
           severity: "error",
-          title: `当前出口地区 (${svc.exit_country_code ?? "受限"}) 不受 ${meta.short} 支持`,
-          reason: "继续访问极易触发 HTTP 403 地区拒绝甚至账号封禁，必须切换至美/日/新/欧等支持区域。",
+          title: tr("当前出口地区 ({0}) 不受 {1} 支持", svc.exit_country_code ?? tr("受限"), meta.short),
+          reason: tr("继续访问极易触发 HTTP 403 地区拒绝甚至账号封禁，必须切换至美/日/新/欧等支持区域。"),
           actions: [
             {
-              label: "一键切换至最纯净节点",
+              label: tr("一键切换至最纯净节点"),
               primary: true,
               onClick: () =>
                 void runRepair("switch-best", async () => {
@@ -475,12 +478,12 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                 }),
             },
             {
-              label: "锁定四大 AI 核心分流",
+              label: tr("锁定四大 AI 核心分流"),
               onClick: () =>
                 void runRepair("init-ai-region", async () => {
                   const snap = await api.applyNetworkInitPreset("ai_dev");
                   onSnapshotUpdate?.(snap);
-                  onNotify("已锁定 Claude / GPT / Gemini / Antigravity 走 AI 专用出站");
+                  onNotify(tr("已锁定 Claude / GPT / Gemini / Antigravity 走 AI 专用出站"));
                 }),
             },
           ],
@@ -492,14 +495,14 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
           id: "waf-hosting",
           severity: svc.cf_challenged ? "error" : "warning",
           title: svc.cf_challenged
-            ? `触发 Cloudflare WAF 拦截，且出口为${svc.ip_type}`
-            : `出口 IP 为${svc.ip_type}（非纯净住宅宽带）`,
+            ? tr("触发 Cloudflare WAF 拦截，且出口为{0}", statusLabel(svc.ip_type))
+            : tr("出口 IP 为{0}（非纯净住宅宽带）", statusLabel(svc.ip_type)),
           reason: svc.cf_challenged
-            ? "实测网页端返回 cf-mitigated: challenge（常见于共享机房/VPS 段），建议使用住宅落地或切换低风险节点。"
-            : "共享数据中心 IP 容易在高峰期触发人机验证；可通过链式代理将高速中转与住宅落地叠加。",
+            ? tr("实测网页端返回 cf-mitigated: challenge（常见于共享机房/VPS 段），建议使用住宅落地或切换低风险节点。")
+            : tr("共享数据中心 IP 容易在高峰期触发人机验证；可通过链式代理将高速中转与住宅落地叠加。"),
           actions: [
             {
-              label: "一键切换 AI-Exit 至最纯净节点",
+              label: tr("一键切换 AI-Exit 至最纯净节点"),
               primary: true,
               onClick: () =>
                 void runRepair("switch-best-waf", async () => {
@@ -508,7 +511,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                 }),
             },
             {
-              label: "配置链式住宅落地",
+              label: tr("配置链式住宅落地"),
               onClick: onJumpToChainHardening,
             },
           ],
@@ -519,11 +522,11 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
         items.push({
           id: "dns-leak",
           severity: "warning",
-          title: "检测到 DNS 解析泄露风险",
+          title: tr("检测到 DNS 解析泄露风险"),
           reason: detail.leaks.dns_summary,
           actions: [
             {
-              label: "一键开启托管 DoH + 关闭 IPv6",
+              label: tr("一键开启托管 DoH + 关闭 IPv6"),
               primary: true,
               onClick: () =>
                 void runRepair("fix-dns", async () => {
@@ -532,7 +535,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                     disableIpv6: true,
                   });
                   onSnapshotUpdate?.(snap);
-                  onNotify("已启用托管 DoH 防泄漏并关闭 IPv6，正在复测");
+                  onNotify(tr("已启用托管 DoH 防泄漏并关闭 IPv6，正在复测"));
                   void loadDetail(true);
                 }),
             },
@@ -552,13 +555,13 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
           id: "latency-quic",
           severity: hasUnreachable ? "error" : "warning",
           title: hasUnreachable
-            ? `${meta.short} 存在核心端点连接超时`
-            : `${meta.short} 链路延迟/抖动偏高（均值 ${avgEpMs ?? aiReport?.avg_latency_ms ?? "-"} ms）`,
+            ? tr("{0} 存在核心端点连接超时", meta.short)
+            : tr("{0} 链路延迟/抖动偏高（均值 {1} ms）", meta.short, avgEpMs ?? aiReport?.avg_latency_ms ?? "-"),
           reason:
-            "跨境线路常对 UDP/443 QUIC 限速丢包，导致浏览器/客户端偶发卡顿与握手超时；阻断 QUIC 回落稳定 TLS/TCP 通常可明显改善。",
+            tr("跨境线路常对 UDP/443 QUIC 限速丢包，导致浏览器/客户端偶发卡顿与握手超时；阻断 QUIC 回落稳定 TLS/TCP 通常可明显改善。"),
           actions: [
             {
-              label: "一键阻断 QUIC + 开启 TCP Fast Open",
+              label: tr("一键阻断 QUIC + 开启 TCP Fast Open"),
               primary: true,
               onClick: () =>
                 void runRepair("fix-quic", async () => {
@@ -567,7 +570,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                     enableTcpFastOpen: true,
                   });
                   onSnapshotUpdate?.(snap);
-                  onNotify("已阻断 UDP/443 QUIC 并开启 TCP Fast Open");
+                  onNotify(tr("已阻断 UDP/443 QUIC 并开启 TCP Fast Open"));
                 }),
             },
           ],
@@ -578,14 +581,14 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
         items.push({
           id: "tz-mismatch",
           severity: "info",
-          title: "本机时区与出口 IP 时区不一致",
-          reason: `本机 ${aiReport.env_consistency.local_timezone ?? "-"} vs 出口 ${aiReport.env_consistency.exit_timezone ?? "-"}。API / CLI 编程调用无影响；如进行高敏网页注册/绑卡，建议选择相近时区（日本/新加坡/台湾）节点。`,
+          title: tr("本机时区与出口 IP 时区不一致"),
+          reason: tr("本机 {0} vs 出口 {1}。API / CLI 编程调用无影响；如进行高敏网页注册/绑卡，建议选择相近时区（日本/新加坡/台湾）节点。", aiReport.env_consistency.local_timezone ?? "-", aiReport.env_consistency.exit_timezone ?? "-"),
           actions: [],
         });
       }
 
       return items;
-    }, [aiReport, svc, detail, meta.short, onJumpToChainHardening, onSnapshotUpdate, onNotify, loadDetail]);
+    }, [language, aiReport, svc, detail, meta.short, onJumpToChainHardening, onSnapshotUpdate, onNotify, loadDetail]);
 
     const dnsblCategories = useMemo(() => {
       const counts: Record<string, number> = {};
@@ -652,12 +655,12 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
               className="hig-bezel inline-flex h-7 items-center gap-1 rounded-lg px-2.5 text-[11.5px] font-medium text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
             >
               <ArrowLeft className="h-3.5 w-3.5" />
-              返回
+              {tr("返回")}
             </button>
             <div className="flex items-center gap-2">
               {meta.icon}
               <h2 className="text-[16px] font-semibold tracking-[-0.015em]">
-                {meta.title} 风险与修复详情
+                {meta.title}{tr(" 风险与修复详情")}
               </h2>
             </div>
           </div>
@@ -665,7 +668,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
           <div className="flex flex-wrap items-center gap-2">
             <div
               role="tablist"
-              aria-label="切换大模型"
+              aria-label={tr("切换大模型")}
               className="inline-flex rounded-lg bg-black/6 p-0.5 text-[11.5px] dark:bg-white/8"
             >
               {SERVICE_IDS.map((id) => (
@@ -692,7 +695,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
               className="hig-bezel inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-[11px] font-medium text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
             >
               {hideIp ? <EyeOff className="h-3.5 w-3.5 text-[var(--ds-accent)]" /> : <Eye className="h-3.5 w-3.5" />}
-              {hideIp ? "IP 已脱敏" : "隐藏 IP"}
+              {hideIp ? tr("IP 已脱敏") : tr("隐藏 IP")}
             </button>
 
             <button
@@ -704,7 +707,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
               <RefreshCw
                 className={`h-3.5 w-3.5 ${evalRunning || detailLoading ? "animate-spin" : ""}`}
               />
-              {evalRunning || detailLoading ? "深度检测中..." : "重新检测"}
+              {evalRunning || detailLoading ? tr("深度检测中...") : tr("重新检测")}
             </button>
           </div>
         </div>
@@ -716,7 +719,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
           <div className="hig-card rounded-2xl p-4">
             <div className="flex items-center gap-1.5 text-[10.5px] font-semibold uppercase tracking-wide text-[var(--ds-text-secondary)]">
               <Globe className="h-3.5 w-3.5" />
-              本机直连出口 (Direct)
+              {tr("本机直连出口 (Direct)")}
             </div>
             <div className="mono mt-2 flex items-center gap-2 text-[16px] font-bold tracking-tight">
               <span>{countryFlag(aiReport?.direct_exit?.country_code)}</span>
@@ -725,7 +728,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
             <div className="mt-1 truncate text-[11px] text-[var(--ds-text-secondary)]">
               {[aiReport?.direct_exit?.country, aiReport?.direct_exit?.city, aiReport?.direct_exit?.org]
                 .filter(Boolean)
-                .join(" · ") || "未检测到直连归属"}
+                .join(" · ") || tr("未检测到直连归属")}
             </div>
           </div>
 
@@ -733,7 +736,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
             <div className="flex items-center justify-between gap-2 text-[10.5px] font-semibold uppercase tracking-wide text-[var(--ds-text-secondary)]">
               <span className="flex items-center gap-1.5">
                 <Cloud className="h-3.5 w-3.5 text-[var(--ds-amber)]" />
-                Cloudflare 边缘出口
+                {tr("Cloudflare 边缘出口")}
               </span>
               {aiReport?.cloudflare_colo && (
                 <span className="mono text-[10px] text-[var(--ds-accent)]">
@@ -748,7 +751,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
             <div className="mt-1 truncate text-[11px] text-[var(--ds-text-secondary)]">
               {[aiReport?.exit_geo?.country, aiReport?.exit_geo?.city, aiReport?.exit_geo?.org]
                 .filter(Boolean)
-                .join(" · ") || "未探测到边缘出口"}
+                .join(" · ") || tr("未探测到边缘出口")}
             </div>
           </div>
 
@@ -756,7 +759,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
             <div className="flex items-center justify-between gap-2 text-[10.5px] font-semibold uppercase tracking-wide text-[var(--ds-text-secondary)]">
               <span className="flex items-center gap-1.5">
                 {meta.icon}
-                {meta.short} 实测出口 IP
+                {meta.short}{tr(" 实测出口 IP")}
               </span>
               {exitIp && aiReport?.direct_exit?.ip && (
                 <span
@@ -766,7 +769,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                       : "bg-[var(--ds-amber)]/15 text-[var(--ds-amber)]"
                   }`}
                 >
-                  {exitIp !== aiReport.direct_exit.ip ? "已走代理" : "与直连相同"}
+                  {exitIp !== aiReport.direct_exit.ip ? tr("已走代理") : tr("与直连相同")}
                 </span>
               )}
             </div>
@@ -777,7 +780,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                 disabled={!exitIp}
                 onClick={() => exitIp && onJumpToIpIntel(exitIp)}
                 className="truncate text-left hover:text-[var(--ds-accent)]"
-                title="点击前往 IP 情报页深入查询"
+                title={tr("点击前往 IP 情报页深入查询")}
               >
                 {maskIp(exitIp, hideIp)}
               </button>
@@ -800,7 +803,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
           <div className="hig-card flex flex-col justify-between rounded-2xl p-4">
             <div>
               <div className="text-[10.5px] font-semibold uppercase tracking-wide text-[var(--ds-text-secondary)]">
-                {meta.short} 信任评分 (Trust Score)
+                {meta.short}{tr(" 信任评分 (Trust Score)")}
               </div>
               <div className="mt-3 flex items-center justify-center gap-2.5">
                 <span className={`mono text-4xl font-bold tracking-tight ${scoreTone(score)}`}>
@@ -813,7 +816,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                 )}
               </div>
               <div className="mt-1 text-center text-[11px] text-[var(--ds-text-secondary)]">
-                {svc?.score_label ?? "等待实证检测完成..."}
+                {statusLabel(svc?.score_label ?? tr("等待实证检测完成..."))}
               </div>
 
               {/* Rainbow Risk Gradient Gauge */}
@@ -825,11 +828,11 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                   />
                 </div>
                 <div className="mono mt-1.5 flex justify-between text-[9.5px] text-[var(--ds-text-secondary)]">
-                  <span>0 高危</span>
+                  <span>{tr("0 高危")}</span>
                   <span>25</span>
                   <span>50</span>
                   <span>75</span>
-                  <span>100 可信</span>
+                  <span>{tr("100 可信")}</span>
                 </div>
               </div>
 
@@ -840,10 +843,10 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                     IP {svc.breakdown.ip_purity_score}
                   </span>
                   <span className="mono rounded-md bg-black/5 px-1.5 py-0.5 text-[var(--ds-text-secondary)] dark:bg-white/8">
-                    门禁 {svc.breakdown.gate_waf_score}
+                    {tr("门禁 ")}{svc.breakdown.gate_waf_score}
                   </span>
                   <span className="mono rounded-md bg-black/5 px-1.5 py-0.5 text-[var(--ds-text-secondary)] dark:bg-white/8">
-                    链路 {svc.breakdown.link_quality_score}
+                    {tr("链路 ")}{svc.breakdown.link_quality_score}
                   </span>
                 </div>
               )}
@@ -851,7 +854,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
 
             <div className="mt-3 space-y-1.5 border-t border-[var(--ds-separator)] pt-3">
               <div className="flex items-center justify-between text-[11.5px]">
-                <span className="text-[var(--ds-text-secondary)]">{meta.short} 支持地区</span>
+                <span className="text-[var(--ds-text-secondary)]">{meta.short}{tr(" 支持地区")}</span>
                 <span
                   className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
                     svc?.region_supported === true
@@ -862,10 +865,10 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                   }`}
                 >
                   {svc?.region_supported === true
-                    ? "正常支持"
+                    ? tr("正常支持")
                     : svc?.region_supported === false
-                      ? "地区受限"
-                      : "待确认"}
+                      ? tr("地区受限")
+                      : tr("待确认")}
                 </span>
               </div>
               {svc?.breakdown && svc.breakdown.deductions.length > 0 && (
@@ -886,11 +889,11 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
           {/* IP Attributes & Native/Broadcast Card */}
           <div className="hig-card rounded-2xl p-4 text-[12px]">
             <div className="text-[10.5px] font-semibold uppercase tracking-wide text-[var(--ds-text-secondary)]">
-              {meta.short} 出口 IP 属性
+              {meta.short}{tr(" 出口 IP 属性")}
             </div>
             <div className="mt-2.5 divide-y divide-[var(--ds-separator)] text-[11.5px]">
               <div className="flex items-center justify-between gap-2 py-1.5">
-                <span className="text-[var(--ds-text-secondary)]">地区 / 城市</span>
+                <span className="text-[var(--ds-text-secondary)]">{tr("地区 / 城市")}</span>
                 <span className="truncate font-medium">
                   {[aiReport?.exit_geo?.country ?? exitCountryCode, aiReport?.exit_geo?.city]
                     .filter(Boolean)
@@ -898,23 +901,23 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2 py-1.5">
-                <span className="text-[var(--ds-text-secondary)]">IP 原生性</span>
+                <span className="text-[var(--ds-text-secondary)]">{tr("IP 原生性")}</span>
                 {detail?.ip_native === true ? (
                   <span className="rounded-full bg-[var(--ds-green)]/14 px-2 py-0.5 text-[10.5px] font-medium text-[var(--ds-green)]">
-                    原生 IP ({detail.rdap_country})
+                    {tr("原生 IP (")}{detail.rdap_country})
                   </span>
                 ) : detail?.ip_native === false ? (
                   <span className="rounded-full bg-[var(--ds-amber)]/15 px-2 py-0.5 text-[10.5px] font-medium text-[var(--ds-amber)]">
-                    广播 IP (注册国 {detail.rdap_country})
+                    {tr("广播 IP (注册国 ")}{detail.rdap_country})
                   </span>
                 ) : (
                   <span className="text-[var(--ds-text-secondary)]">
-                    {detailLoading ? "校验中..." : "待确认"}
+                    {detailLoading ? tr("校验中...") : tr("待确认")}
                   </span>
                 )}
               </div>
               <div className="flex items-center justify-between gap-2 py-1.5">
-                <span className="text-[var(--ds-text-secondary)]">IP 属性</span>
+                <span className="text-[var(--ds-text-secondary)]">{tr("IP 属性")}</span>
                 <span
                   className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
                     svc?.ip_type.includes("住宅")
@@ -924,7 +927,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                         : "bg-black/6 text-[var(--ds-text-secondary)] dark:bg-white/10"
                   }`}
                 >
-                  {svc?.ip_type ?? "-"}
+                  {statusLabel(svc?.ip_type ?? "-")}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2 py-1.5">
@@ -935,7 +938,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2 py-1.5">
-                <span className="shrink-0 text-[var(--ds-text-secondary)]">运营商</span>
+                <span className="shrink-0 text-[var(--ds-text-secondary)]">{tr("运营商")}</span>
                 <span className="truncate font-medium" title={aiReport?.exit_geo?.org ?? undefined}>
                   {aiReport?.exit_geo?.org ?? detail?.rdap_name ?? "-"}
                 </span>
@@ -953,11 +956,11 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
           {/* Security Risk Card */}
           <div className="hig-card rounded-2xl p-4 text-[12px]">
             <div className="text-[10.5px] font-semibold uppercase tracking-wide text-[var(--ds-text-secondary)]">
-              {meta.short} 出口 IP 安全检测
+              {meta.short}{tr(" 出口 IP 安全检测")}
             </div>
             <div className="mt-2.5 divide-y divide-[var(--ds-separator)] text-[11.5px]">
               <div className="flex items-center justify-between py-1.5">
-                <span className="text-[var(--ds-text-secondary)]">VPN / 公开代理</span>
+                <span className="text-[var(--ds-text-secondary)]">{tr("VPN / 公开代理")}</span>
                 <span
                   className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
                     svc?.ip_type.includes("代理") || svc?.ip_type.includes("VPN")
@@ -965,11 +968,11 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                       : "bg-[var(--ds-green)]/14 text-[var(--ds-green)]"
                   }`}
                 >
-                  {svc?.ip_type.includes("代理") || svc?.ip_type.includes("VPN") ? "已检出" : "未检测到"}
+                  {svc?.ip_type.includes("代理") || svc?.ip_type.includes("VPN") ? tr("已检出") : tr("未检测到")}
                 </span>
               </div>
               <div className="flex items-center justify-between py-1.5">
-                <span className="text-[var(--ds-text-secondary)]">Tor 退出节点</span>
+                <span className="text-[var(--ds-text-secondary)]">{tr("Tor 退出节点")}</span>
                 <span
                   className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
                     svc?.tor_exit
@@ -977,7 +980,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                       : "bg-[var(--ds-green)]/14 text-[var(--ds-green)]"
                   }`}
                 >
-                  {svc?.tor_exit ? "命中 Tor" : "未检测到"}
+                  {svc?.tor_exit ? tr("命中 Tor") : tr("未检测到")}
                 </span>
               </div>
               <div className="flex items-center justify-between py-1.5">
@@ -989,11 +992,11 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                       : "bg-[var(--ds-green)]/14 text-[var(--ds-green)]"
                   }`}
                 >
-                  {svc?.cf_challenged ? "触发人机挑战" : "直接放行"}
+                  {svc?.cf_challenged ? tr("触发人机挑战") : tr("直接放行")}
                 </span>
               </div>
               <div className="flex items-center justify-between py-1.5">
-                <span className="text-[var(--ds-text-secondary)]">ProxyCheck 风险分</span>
+                <span className="text-[var(--ds-text-secondary)]">{tr("ProxyCheck 风险分")}</span>
                 <span
                   className={`mono rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
                     (svc?.risk_source_score ?? 0) >= 66
@@ -1004,12 +1007,12 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                   }`}
                 >
                   {svc?.risk_source_score !== null && svc?.risk_source_score !== undefined
-                    ? `Risk ${svc.risk_source_score}/100${svc.subnet_devices ? ` · 邻居 ${svc.subnet_devices}` : ""}`
-                    : "未返回"}
+                    ? `Risk ${svc.risk_source_score}/100${svc.subnet_devices ? tr(" · 邻居 {0}", svc.subnet_devices) : ""}`
+                    : tr("未返回")}
                 </span>
               </div>
               <div className="flex items-center justify-between py-1.5">
-                <span className="text-[var(--ds-text-secondary)]">全球黑名单 (DNSBL)</span>
+                <span className="text-[var(--ds-text-secondary)]">{tr("全球黑名单 (DNSBL)")}</span>
                 <span
                   className={`mono rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
                     (detail?.dnsbl_listed_count ?? svc?.dnsbl_hits ?? 0) > 0
@@ -1018,12 +1021,12 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                   }`}
                 >
                   {(detail?.dnsbl_listed_count ?? svc?.dnsbl_hits ?? 0) > 0
-                    ? `命中 ${detail?.dnsbl_listed_count ?? svc?.dnsbl_hits} 项`
-                    : `0/${detail?.dnsbl_total_count || svc?.dnsbl_total || 13} 纯净`}
+                    ? tr("命中 {0} 项", detail?.dnsbl_listed_count ?? svc?.dnsbl_hits)
+                    : tr("0/{0} 纯净", detail?.dnsbl_total_count || svc?.dnsbl_total || 13)}
                 </span>
               </div>
               <div className="flex items-center justify-between py-1.5">
-                <span className="text-[var(--ds-text-secondary)]">滥用记录 (BYOK)</span>
+                <span className="text-[var(--ds-text-secondary)]">{tr("滥用记录 (BYOK)")}</span>
                 <span
                   className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
                     aiReport?.ipapi_abuser || (aiReport?.abuseipdb_confidence ?? 0) >= 15
@@ -1032,11 +1035,11 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                   }`}
                 >
                   {aiReport?.ipapi_abuser
-                    ? "ipapi 滥用标记"
+                    ? tr("ipapi 滥用标记")
                     : aiReport?.abuseipdb_confidence !== null &&
                         aiReport?.abuseipdb_confidence !== undefined
                       ? `AbuseIPDB ${aiReport.abuseipdb_confidence}%`
-                      : "无记录"}
+                      : tr("无记录")}
                 </span>
               </div>
             </div>
@@ -1048,12 +1051,12 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
           <div className="flex items-center justify-between border-b border-[var(--ds-separator)] px-4 py-3">
             <div className="flex items-center gap-2">
               <Wrench className="h-4 w-4 text-[var(--ds-accent)]" />
-              <span className="text-[13px] font-semibold">根因诊断与一键修复方案</span>
+              <span className="text-[13px] font-semibold">{tr("根因诊断与一键修复方案")}</span>
             </div>
             <span className="text-[11px] text-[var(--ds-text-secondary)]">
               {repairItems.length > 0
-                ? `发现 ${repairItems.length} 项可优化点`
-                : "当前环境健康"}
+                ? tr("发现 {0} 项可优化点", repairItems.length)
+                : tr("当前环境健康")}
             </span>
           </div>
 
@@ -1061,7 +1064,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
             <div className="flex items-center gap-2.5 px-4 py-4 text-[12px] text-[var(--ds-green)]">
               <CheckCircle2 className="h-4 w-4 shrink-0" />
               <span>
-                当前 {meta.short} 出口纯净、无 WAF 挑战且无 DNS/UDP 泄露，暂无需额外修复操作。
+                {tr("当前 ")}{meta.short}{tr(" 出口纯净、无 WAF 挑战且无 DNS/UDP 泄露，暂无需额外修复操作。")}
               </span>
             </div>
           ) : (
@@ -1118,7 +1121,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
           <div className="hig-card rounded-2xl p-4 text-[12px]">
             <div className="flex items-center justify-between">
               <span className="text-[10.5px] font-semibold uppercase tracking-wide text-[var(--ds-text-secondary)]">
-                {meta.short} 可用性检测
+                {meta.short}{tr(" 可用性检测")}
               </span>
               <button
                 type="button"
@@ -1126,20 +1129,20 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                 onClick={() => void triggerGlobalEval()}
                 className="hig-bezel rounded-md px-2 py-0.5 text-[10.5px] font-medium disabled:opacity-45"
               >
-                刷新
+                {tr("刷新")}
               </button>
             </div>
             <div className="mt-2.5 divide-y divide-[var(--ds-separator)] text-[11.5px]">
               {(svc?.endpoints ?? []).map((ep) => {
                 const badge = !ep.reachable
-                  ? { txt: "超时", cls: "bg-[var(--ds-red)]/14 text-[var(--ds-red)]" }
+                  ? { txt: tr("超时"), cls: "bg-[var(--ds-red)]/14 text-[var(--ds-red)]" }
                   : ep.cf_mitigated
                     ? { txt: "WAF", cls: "bg-[var(--ds-amber)]/15 text-[var(--ds-amber)]" }
                     : ep.geo_blocked
-                      ? { txt: "拒访", cls: "bg-[var(--ds-red)]/14 text-[var(--ds-red)]" }
+                      ? { txt: tr("拒访"), cls: "bg-[var(--ds-red)]/14 text-[var(--ds-red)]" }
                       : (ep.latency_ms ?? 0) > 800
-                        ? { txt: "较慢", cls: "bg-[var(--ds-amber)]/15 text-[var(--ds-amber)]" }
-                        : { txt: "正常", cls: "bg-[var(--ds-green)]/14 text-[var(--ds-green)]" };
+                        ? { txt: tr("较慢"), cls: "bg-[var(--ds-amber)]/15 text-[var(--ds-amber)]" }
+                        : { txt: tr("正常"), cls: "bg-[var(--ds-green)]/14 text-[var(--ds-green)]" };
                 return (
                   <div key={ep.host} className="flex items-center justify-between gap-2 py-1.5">
                     <span className="mono truncate text-[11px]" title={`${ep.name} (${ep.host})`}>
@@ -1157,7 +1160,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                 );
               })}
               <div className="flex items-center justify-between gap-2 py-1.5">
-                <span className="text-[var(--ds-text-secondary)]">官方服务状态</span>
+                <span className="text-[var(--ds-text-secondary)]">{tr("官方服务状态")}</span>
                 <span
                   className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
                     !svc?.official_indicator || svc.official_indicator === "none"
@@ -1165,7 +1168,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                       : "bg-[var(--ds-amber)]/15 text-[var(--ds-amber)]"
                   }`}
                 >
-                  {svc?.official_status ?? "全部服务正常"}
+                  {svc?.official_status ?? tr("全部服务正常")}
                 </span>
               </div>
             </div>
@@ -1175,19 +1178,19 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
           <div className="hig-card rounded-2xl p-4 text-[12px]">
             <div className="flex items-center justify-between">
               <span className="text-[10.5px] font-semibold uppercase tracking-wide text-[var(--ds-text-secondary)]">
-                DNS 泄露检测
+                {tr("DNS 泄露检测")}
               </span>
               <button
                 type="button"
                 onClick={onJumpToLeaksTab}
                 className="hig-bezel rounded-md px-2 py-0.5 text-[10.5px] font-medium"
               >
-                详细排查
+                {tr("详细排查")}
               </button>
             </div>
             <div className="mt-2.5 divide-y divide-[var(--ds-separator)] text-[11.5px]">
               <div className="flex items-center justify-between py-1.5">
-                <span className="text-[var(--ds-text-secondary)]">状态</span>
+                <span className="text-[var(--ds-text-secondary)]">{tr("状态")}</span>
                 <span
                   className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
                     detail?.leaks?.dns_verdict === "ok"
@@ -1199,21 +1202,21 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                 >
                   {detail?.leaks
                     ? detail.leaks.dns_verdict === "ok"
-                      ? "未检测到泄露"
-                      : "存在泄露隐患"
+                      ? tr("未检测到泄露")
+                      : tr("存在泄露隐患")
                     : detailLoading
-                      ? "探测中..."
-                      : "待测"}
+                      ? tr("探测中...")
+                      : tr("待测")}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2 py-1.5">
-                <span className="text-[var(--ds-text-secondary)]">DNS 出口</span>
+                <span className="text-[var(--ds-text-secondary)]">{tr("DNS 出口")}</span>
                 <span className="mono truncate font-medium">
                   {dnsObs ? maskIp(dnsObs.resolver_ip, hideIp) : "-"}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2 py-1.5">
-                <span className="shrink-0 text-[var(--ds-text-secondary)]">解析商</span>
+                <span className="shrink-0 text-[var(--ds-text-secondary)]">{tr("解析商")}</span>
                 <span className="truncate text-[var(--ds-text-secondary)]">
                   {dnsObs?.geo ?? detail?.leaks?.system_dns_servers[0] ?? "-"}
                 </span>
@@ -1225,19 +1228,19 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
           <div className="hig-card rounded-2xl p-4 text-[12px]">
             <div className="flex items-center justify-between">
               <span className="text-[10.5px] font-semibold uppercase tracking-wide text-[var(--ds-text-secondary)]">
-                UDP / STUN 泄露检测
+                {tr("UDP / STUN 泄露检测")}
               </span>
               <button
                 type="button"
                 onClick={onJumpToLeaksTab}
                 className="hig-bezel rounded-md px-2 py-0.5 text-[10.5px] font-medium"
               >
-                深度查询
+                {tr("深度查询")}
               </button>
             </div>
             <div className="mt-2.5 divide-y divide-[var(--ds-separator)] text-[11.5px]">
               <div className="flex items-center justify-between py-1.5">
-                <span className="text-[var(--ds-text-secondary)]">状态</span>
+                <span className="text-[var(--ds-text-secondary)]">{tr("状态")}</span>
                 <span
                   className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
                     detail?.leaks?.udp_verdict === "ok"
@@ -1249,21 +1252,21 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                 >
                   {detail?.leaks
                     ? detail.leaks.udp_verdict === "ok"
-                      ? "未检测到泄露"
-                      : "需注意 UDP"
+                      ? tr("未检测到泄露")
+                      : tr("需注意 UDP")
                     : detailLoading
-                      ? "探测中..."
-                      : "待测"}
+                      ? tr("探测中...")
+                      : tr("待测")}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2 py-1.5">
-                <span className="text-[var(--ds-text-secondary)]">UDP 映射出口</span>
+                <span className="text-[var(--ds-text-secondary)]">{tr("UDP 映射出口")}</span>
                 <span className="mono truncate font-medium">
                   {stunObs?.mapped_ip ? maskIp(stunObs.mapped_ip, hideIp) : "-"}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2 py-1.5">
-                <span className="shrink-0 text-[var(--ds-text-secondary)]">STUN 通道</span>
+                <span className="shrink-0 text-[var(--ds-text-secondary)]">{tr("STUN 通道")}</span>
                 <span className="mono truncate text-[var(--ds-text-secondary)]">
                   {stunObs?.ok
                     ? `${stunObs.server}${stunObs.latency_ms ? ` · ${stunObs.latency_ms}ms` : ""}`
@@ -1286,7 +1289,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
           <div className="hig-card rounded-2xl p-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <div className="text-[13px] font-semibold">全球威胁与垃圾邮件黑名单 (DNSBL)</div>
+                <div className="text-[13px] font-semibold">{tr("全球威胁与垃圾邮件黑名单 (DNSBL)")}</div>
                 <div className="mt-1.5 flex flex-wrap gap-1.5">
                   <button
                     type="button"
@@ -1297,7 +1300,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                         : "bg-black/5 text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)] dark:bg-white/8"
                     }`}
                   >
-                    全部 ({detail.dnsbl.length})
+                    {tr("全部 (")}{detail.dnsbl.length})
                   </button>
                   {dnsblCategories.map(([cat, count]) => (
                     <button
@@ -1310,7 +1313,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                           : "bg-black/5 text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)] dark:bg-white/8"
                       }`}
                     >
-                      {cat} ({count})
+                      {statusLabel(cat)} ({count})
                     </button>
                   ))}
                 </div>
@@ -1319,13 +1322,13 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
               <div className="flex items-center gap-2 text-center">
                 <div className="rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-surface)]/75 px-3 py-1.5">
                   <div className="mono text-[14px] font-bold">{detail.dnsbl_total_count}</div>
-                  <div className="text-[9.5px] text-[var(--ds-text-secondary)]">检测源</div>
+                  <div className="text-[9.5px] text-[var(--ds-text-secondary)]">{tr("检测源")}</div>
                 </div>
                 <div className="rounded-xl border border-[var(--ds-green)]/30 bg-[var(--ds-green)]/10 px-3 py-1.5">
                   <div className="mono text-[14px] font-bold text-[var(--ds-green)]">
                     {detail.dnsbl_total_count - detail.dnsbl_listed_count}
                   </div>
-                  <div className="text-[9.5px] text-[var(--ds-green)]">纯净</div>
+                  <div className="text-[9.5px] text-[var(--ds-green)]">{tr("纯净")}</div>
                 </div>
                 <div className="rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-surface)]/75 px-3 py-1.5">
                   <div
@@ -1335,7 +1338,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                   >
                     {detail.dnsbl_listed_count}
                   </div>
-                  <div className="text-[9.5px] text-[var(--ds-text-secondary)]">黑名单</div>
+                  <div className="text-[9.5px] text-[var(--ds-text-secondary)]">{tr("黑名单")}</div>
                 </div>
               </div>
             </div>
@@ -1357,7 +1360,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                             : "bg-[var(--ds-green)]/14 text-[var(--ds-green)]"
                       }`}
                     >
-                      {entry.listed ? "命中" : entry.error ? "超时" : "纯净"}
+                      {entry.listed ? tr("命中") : entry.error ? tr("超时") : tr("纯净")}
                     </span>
                   </div>
                   <div className="mono mt-0.5 truncate text-[10px] text-[var(--ds-text-secondary)]">
@@ -1365,7 +1368,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                   </div>
                   <div className="mt-1.5 flex items-center justify-between text-[10px] text-[var(--ds-text-secondary)]">
                     <span className="rounded bg-black/5 px-1.5 py-0.5 dark:bg-white/8">
-                      {entry.category}
+                      {statusLabel(entry.category)}
                     </span>
                     <span className="mono">{entry.latency_ms} ms</span>
                   </div>
@@ -1380,7 +1383,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
           <div className="hig-card rounded-2xl p-4">
             <div className="mb-2.5 flex items-center gap-2 text-[13px] font-semibold">
               <Network className="h-4 w-4 text-[var(--ds-accent)]" />
-              地理位置与归属（多源实证对比）
+              {tr("地理位置与归属（多源实证对比）")}
             </div>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
               {detail.geo_sources.map((gs) => (
@@ -1412,11 +1415,11 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
           <div className="hig-card rounded-2xl p-4 text-[12px]">
             <div className="text-[10.5px] font-semibold uppercase tracking-wide text-[var(--ds-text-secondary)]">
-              {meta.short} 用户设备与环境一致性
+              {meta.short}{tr(" 用户设备与环境一致性")}
             </div>
             <div className="mt-2.5 divide-y divide-[var(--ds-separator)] text-[11.5px]">
               <div className="flex items-center justify-between gap-2 py-1.5">
-                <span className="text-[var(--ds-text-secondary)]">时区</span>
+                <span className="text-[var(--ds-text-secondary)]">{tr("时区")}</span>
                 <div className="flex items-center gap-1.5">
                   {aiReport?.env_consistency.timezone_match !== null &&
                     aiReport?.env_consistency.timezone_match !== undefined && (
@@ -1427,34 +1430,34 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                             : "bg-[var(--ds-amber)]/15 text-[var(--ds-amber)]"
                         }`}
                       >
-                        {aiReport.env_consistency.timezone_match ? "时区一致" : "时区不一致"}
+                        {aiReport.env_consistency.timezone_match ? tr("时区一致") : tr("时区不一致")}
                       </span>
                     )}
                   <span className="mono">{aiReport?.env_consistency.local_timezone ?? "-"}</span>
                 </div>
               </div>
               <div className="flex items-center justify-between gap-2 py-1.5">
-                <span className="text-[var(--ds-text-secondary)]">系统 Locale / 语言</span>
+                <span className="text-[var(--ds-text-secondary)]">{tr("系统 Locale / 语言")}</span>
                 <span className="mono truncate">
                   {aiReport?.env_consistency.local_locale ?? clientEnv.languages}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2 py-1.5">
-                <span className="text-[var(--ds-text-secondary)]">运行平台 / Cookie</span>
+                <span className="text-[var(--ds-text-secondary)]">{tr("运行平台 / Cookie")}</span>
                 <span className="mono">
-                  {clientEnv.platform} · {clientEnv.cookieEnabled ? "Cookie 已启用" : "禁用"}
+                  {clientEnv.platform} · {clientEnv.cookieEnabled ? tr("Cookie 已启用") : tr("禁用")}
                 </span>
               </div>
               {clientEnv.webglRenderer && (
                 <div className="flex items-center justify-between gap-2 py-1.5">
-                  <span className="shrink-0 text-[var(--ds-text-secondary)]">WebGL 渲染器</span>
+                  <span className="shrink-0 text-[var(--ds-text-secondary)]">{tr("WebGL 渲染器")}</span>
                   <span className="mono truncate text-[10.5px]" title={clientEnv.webglRenderer}>
                     {clientEnv.webglRenderer}
                   </span>
                 </div>
               )}
               <div className="flex items-center justify-between gap-2 py-1.5">
-                <span className="text-[var(--ds-text-secondary)]">Canvas / WebGL 指纹</span>
+                <span className="text-[var(--ds-text-secondary)]">{tr("Canvas / WebGL 指纹")}</span>
                 <span className="mono text-[10.5px]">
                   {clientEnv.canvasHash ?? "-"} / {clientEnv.webglHash ?? "-"}
                 </span>
@@ -1466,10 +1469,10 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
             <div className="flex items-center justify-between">
               <div>
                 <div className="text-[10.5px] font-semibold uppercase tracking-wide text-[var(--ds-text-secondary)]">
-                  {meta.short} 出口 IP 历史记录
+                  {meta.short}{tr(" 出口 IP 历史记录")}
                 </div>
                 <div className="mt-0.5 text-[10.5px] text-[var(--ds-text-secondary)]">
-                  100% 本地隐私存储，自动记录近 24 小时每次实测出口与得分
+                  {tr("100% 本地隐私存储，自动记录近 24 小时每次实测出口与得分")}
                 </div>
               </div>
               {serviceHistoryRows.length > 0 && (
@@ -1480,14 +1483,14 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                       .clearEvalHistory()
                       .then((empty) => {
                         setHistory(empty);
-                        onNotify("已清除本地出口 IP 历史记录");
+                        onNotify(tr("已清除本地出口 IP 历史记录"));
                       })
                       .catch((e) => onNotify(formatError(e)))
                   }
                   className="hig-bezel inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10.5px] text-[var(--ds-text-secondary)] hover:text-[var(--ds-red)]"
                 >
                   <Trash2 className="h-3 w-3" />
-                  清除
+                  {tr("清除")}
                 </button>
               )}
             </div>
@@ -1495,7 +1498,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
             <div className="mt-2.5 divide-y divide-[var(--ds-separator)] text-[11.5px]">
               {serviceHistoryRows.length === 0 ? (
                 <div className="py-6 text-center text-[11.5px] text-[var(--ds-text-secondary)]">
-                  暂无历史记录，等待首次自动评估完成。
+                  {tr("暂无历史记录，等待首次自动评估完成。")}
                 </div>
               ) : (
                 serviceHistoryRows.map((row, idx) => (

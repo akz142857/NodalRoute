@@ -1,3 +1,4 @@
+import { tr, useLanguage } from "../interface";
 import { ConfirmSheet } from "../components/ConfirmSheet";
 import React, { useState } from "react";
 import {
@@ -63,6 +64,7 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
   onInspectProfile,
   onNotify,
 }) => {
+  useLanguage();
   const [deleting, setDeleting] = useState<ProfileMeta | null>(null);
   const [urlInput, setUrlInput] = useState("");
   const [useProxy, setUseProxy] = useState(false);
@@ -92,7 +94,7 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
       const text = await navigator.clipboard.readText();
       if (text) setUrlInput(text.trim());
     } catch {
-      onNotify("无法读取剪贴板，请直接粘贴");
+      onNotify(tr("无法读取剪贴板，请直接粘贴"));
     }
   };
 
@@ -110,7 +112,7 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
       await api.importProfileUrl(hostLabel, u, useProxy);
       setUrlInput("");
       await onRefreshData();
-      onNotify("订阅导入并编译校验通过");
+      onNotify(tr("订阅导入并编译校验通过"));
     } catch (e) {
       onNotify(formatError(e));
     } finally {
@@ -123,7 +125,7 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
     setRefreshingId(id);
     try {
       const out = await api.refreshSubscription(id, useProxy);
-      onNotify(`订阅已刷新并通过校验（${out.diff_from_previous.length} 项变更）`);
+      onNotify(tr("订阅已刷新并通过校验（{0} 项变更）", out.diff_from_previous.length));
     } catch (e) {
       onNotify(formatError(e));
     } finally {
@@ -135,7 +137,7 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
   const handleRefreshAll = async () => {
     const remotes = profiles.filter((p) => p.has_remote_url);
     if (remotes.length === 0) {
-      onNotify("当前没有远程订阅可刷新");
+      onNotify(tr("当前没有远程订阅可刷新"));
       return;
     }
     setRefreshingAll(true);
@@ -145,12 +147,12 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
         await api.refreshSubscription(p.id, useProxy);
         ok++;
       } catch (e) {
-        onNotify(`${p.name} 刷新失败：${formatError(e)}`);
+        onNotify(tr("{0} 刷新失败：{1}", p.name, formatError(e)));
       }
     }
     await onRefreshData();
     setRefreshingAll(false);
-    onNotify(`已刷新 ${ok}/${remotes.length} 个远程订阅`);
+    onNotify(tr("已刷新 {0}/{1} 个远程订阅", ok, remotes.length));
   };
 
   const handleImportText = async () => {
@@ -161,7 +163,7 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
       setNewText("");
       setCreateOpen(false);
       await onRefreshData();
-      onNotify("本地配置导入成功");
+      onNotify(tr("本地配置导入成功"));
     } catch (e) {
       onNotify(formatError(e));
     } finally {
@@ -173,7 +175,7 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
     try {
       await api.importProfileText("Demo Clash YAML", SAMPLE_YAML);
       await onRefreshData();
-      onNotify("已导入示例 Clash YAML（自动转译为 sing-box JSON）");
+      onNotify(tr("已导入示例 Clash YAML（自动转译为 sing-box JSON）"));
     } catch (e) {
       onNotify(formatError(e));
     }
@@ -183,12 +185,12 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
     const items: ContextMenuItem[] = [
       {
         id: "activate",
-        label: "启用此配置",
+        label: tr("启用此配置"),
         onSelect: () => { if (!busy) onStartProfile(p.id); },
       },
       {
         id: "edit-info",
-        label: "编辑信息与自动刷新",
+        label: tr("编辑信息与自动刷新"),
         onSelect: () => {
           setEditInfoTarget(p);
           setEditName(p.name);
@@ -198,7 +200,7 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
       },
       {
         id: "edit-raw",
-        label: "编辑源码",
+        label: tr("编辑源码"),
         onSelect: async () => {
           try {
             const raw = await api.getProfileRaw(p.id);
@@ -211,17 +213,17 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
       },
       {
         id: "inspect",
-        label: "在覆写中心预览编译",
+        label: tr("在覆写中心预览编译"),
         onSelect: () => onInspectProfile(p.id),
       },
       {
         id: "delete",
-        label: "删除配置",
+        label: tr("删除配置"),
         danger: true,
         separatorBefore: true,
         onSelect: () => {
           if (inUse && p.id === activeProfileId) {
-            onNotify("此配置正在使用，请先停止内核或 TUN，或切换到其他配置");
+            onNotify(tr("此配置正在使用，请先停止内核或 TUN，或切换到其他配置"));
             return;
           }
           setDeleting(p);
@@ -236,9 +238,9 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
       {/* Apple HIG Page Header */}
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-[20px] font-semibold tracking-tight">订阅管理</h1>
+          <h1 className="text-[20px] font-semibold tracking-tight">{tr("订阅管理")}</h1>
           <p className="mt-0.5 text-[12px] text-[var(--ds-text-secondary)]">
-            支持 Clash YAML、sing-box JSON 与节点链接；更新前先通过 sing-box 预检再安全切换
+            {tr("支持 Clash YAML、sing-box JSON 与节点链接；更新前先通过 sing-box 预检再安全切换")}
           </p>
         </div>
 
@@ -249,26 +251,26 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
             className="hig-bezel inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-[11.5px] font-medium text-[var(--ds-accent)]"
           >
             <Sparkles className="h-3.5 w-3.5" />
-            示例配置
+            {tr("示例配置")}
           </button>
           <button
             type="button"
             disabled={refreshingAll || !!refreshingId || !profiles.some(p => p.has_remote_url)}
             onClick={handleRefreshAll}
             className="hig-bezel inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-[11.5px] font-medium disabled:opacity-45"
-            title="刷新全部远程订阅"
+            title={tr("刷新全部远程订阅")}
           >
             <RefreshCw className={`h-3.5 w-3.5 text-[var(--ds-accent)] ${refreshingAll ? "animate-spin" : ""}`} />
-            刷新全部
+            {tr("刷新全部")}
           </button>
           <button
             type="button"
             onClick={() => setCreateOpen(true)}
             className="hig-bezel inline-flex h-7 items-center gap-1 rounded-lg px-2.5 text-[11.5px] font-medium"
-            title="粘贴文本新建本地配置"
+            title={tr("粘贴文本新建本地配置")}
           >
             <Plus className="h-3.5 w-3.5" />
-            手动新建
+            {tr("手动新建")}
           </button>
         </div>
       </div>
@@ -277,20 +279,20 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
       <section aria-labelledby="sec-sub-import">
         <div className="mb-2 px-1">
           <h2 id="sec-sub-import" className="hig-section-header">
-            导入远程订阅
+            {tr("导入远程订阅")}
           </h2>
         </div>
         <div className="hig-card flex flex-wrap items-center gap-2 rounded-2xl p-2 pl-3.5">
           <Link2 className="h-4 w-4 shrink-0 text-[var(--ds-accent)]" />
           <input
-            aria-label="订阅网址" spellCheck={false} autoComplete="off" disabled={importing}
+            aria-label={tr("订阅网址")} spellCheck={false} autoComplete="off" disabled={importing}
             value={urlInput}
             onChange={(e) => setUrlInput(e.target.value)}
             onKeyDown={(e) => {
               if (e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (e.key === "Enter") handleImportUrl();
             }}
-            placeholder="输入订阅网址（HTTP 或 HTTPS）"
+            placeholder={tr("输入订阅网址（HTTP 或 HTTPS）")}
             className="min-w-0 flex-1 bg-transparent py-1.5 text-[13px] placeholder:text-[var(--ds-text-secondary)]/70 focus:outline-none"
           />
 
@@ -299,7 +301,7 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
               type="button"
               onClick={handlePasteUrl}
               className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--ds-text-secondary)] hover:bg-[var(--ds-control-bg)] hover:text-[var(--ds-text-primary)]"
-              title="从剪贴板粘贴"
+              title={tr("从剪贴板粘贴")}
             >
               <ClipboardPaste className="h-3.5 w-3.5" />
             </button>
@@ -314,14 +316,14 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
                   ? "border-[var(--ds-accent)]/40 bg-[var(--ds-accent)]/12 text-[var(--ds-accent)]"
                   : "border-[var(--ds-separator)] bg-[var(--ds-control-bg)] text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
               }`}
-              title="通过当前本地代理拉取订阅链接"
+              title={tr("通过当前本地代理拉取订阅链接")}
             >
               <span
                 className={`h-1.5 w-1.5 rounded-full ${
                   useProxy ? "bg-[var(--ds-accent)]" : "bg-[var(--ds-text-secondary)]/45"
                 }`}
               />
-              经代理拉取
+              {tr("经代理拉取")}
             </button>
 
             <button
@@ -330,7 +332,7 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
               onClick={handleImportUrl}
               className="inline-flex h-7 items-center rounded-full bg-[var(--ds-accent)] px-4 text-[12px] font-medium text-[var(--ds-on-accent)] transition hover:opacity-90 disabled:opacity-40"
             >
-              {importing ? "拉取中..." : "导入订阅"}
+              {importing ? tr("拉取中...") : tr("导入订阅")}
             </button>
           </div>
         </div>
@@ -340,11 +342,11 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
       <section aria-labelledby="sec-sub-list">
         <div className="mb-2 flex items-center justify-between px-1">
           <h2 id="sec-sub-list" className="hig-section-header tabular-nums">
-            已导入配置 ({profiles.length})
+            {tr("已导入配置 (")}{profiles.length})
           </h2>
           {profiles.length > 0 && (
             <span className="text-[11px] text-[var(--ds-text-secondary)]">
-              点击卡片立即切换 · 右键查看更多操作
+              {tr("点击卡片立即切换 · 右键查看更多操作")}
             </span>
           )}
         </div>
@@ -357,7 +359,7 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
               const used = ui ? ui.upload_bytes + ui.download_bytes : 0;
               const pct = ui && ui.total_bytes > 0 ? Math.min(100, (used / ui.total_bytes) * 100) : 0;
               const expireText = ui?.expire_timestamp
-                ? new Date(ui.expire_timestamp * 1000).toLocaleDateString("zh-CN")
+                ? new Date(ui.expire_timestamp * 1000).toLocaleDateString(document.documentElement.lang)
                 : null;
               const barColor =
                 pct >= 95
@@ -400,7 +402,7 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
                       <div className="min-w-0">
                         <div className="flex items-center gap-2">
                           <h3 className="min-w-0 truncate text-[14.5px] font-semibold tracking-[-0.01em]">
-                            <button type="button" disabled={busy} aria-label={`启用配置 ${p.name}`}
+                            <button type="button" disabled={busy} aria-label={tr("启用配置 {0}", p.name)}
                               title={p.name} onClick={() => onStartProfile(p.id)}
                               className="block max-w-full truncate text-left after:absolute after:inset-0 after:rounded-2xl focus-visible:after:ring-2 focus-visible:after:ring-[var(--ds-accent)]">
                               {p.name}
@@ -408,24 +410,24 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
                           </h3>
                           {isActive && (
                             <span className="shrink-0 rounded-full bg-[var(--ds-accent)]/14 px-2 py-0.5 text-[10px] font-medium text-[var(--ds-accent)]">
-                              {inUse ? "当前使用" : "已选中"}
+                              {inUse ? tr("当前使用") : tr("已选中")}
                             </span>
                           )}
                         </div>
 
                         <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] text-[var(--ds-text-secondary)] tabular-nums">
-                          <span>{p.has_remote_url ? "远程订阅" : "本地配置"}</span>
+                          <span>{p.has_remote_url ? tr("远程订阅") : tr("本地配置")}</span>
                           <span>·</span>
                           <span>
                             {p.source_kind === "clash_yaml"
                               ? "Clash YAML"
                               : p.source_kind === "sing_box_json"
                                 ? "sing-box JSON"
-                                : "节点链接"}
+                                : tr("节点链接")}
                           </span>
                           <span>·</span>
                           <span>
-                            {p.proxy_count} 节点 · {p.rule_count} 规则
+                            {p.proxy_count}{tr(" 节点 · ")}{p.rule_count}{tr(" 规则")}
                           </span>
                         </div>
 
@@ -433,8 +435,8 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
                           <div className="mt-1.5 inline-flex items-center gap-1 rounded-md bg-black/5 px-1.5 py-0.5 text-[10.5px] text-[var(--ds-text-secondary)] dark:bg-white/8">
                             <Clock className="h-3 w-3" />
                             {p.update_interval_secs
-                              ? `订阅每 ${p.update_interval_secs % 3600 === 0 ? `${p.update_interval_secs / 3600} 小时` : `${Math.round(p.update_interval_secs / 60)} 分钟`}刷新`
-                              : "订阅仅手动刷新"}
+                              ? tr("订阅每 {0}刷新", p.update_interval_secs % 3600 === 0 ? tr("{0} 小时", p.update_interval_secs / 3600) : tr("{0} 分钟", Math.round(p.update_interval_secs / 60)))
+                              : tr("订阅仅手动刷新")}
                           </div>
                         )}
                       </div>
@@ -449,7 +451,7 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
                           disabled={!!refreshingId || refreshingAll}
                           onClick={() => handleRefreshOne(p.id)}
                           className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--ds-text-secondary)] hover:bg-[var(--ds-control-bg)] hover:text-[var(--ds-text-primary)] disabled:opacity-45"
-                          title="刷新订阅"
+                          title={tr("刷新订阅")}
                         >
                           <RefreshCw
                             className={`h-3.5 w-3.5 ${refreshingId === p.id ? "animate-spin text-[var(--ds-accent)]" : ""}`}
@@ -459,13 +461,13 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
                       <button
                         type="button"
                         aria-haspopup="menu"
-                        aria-label={`${p.name}的更多操作`}
+                        aria-label={tr("{0}的更多操作", p.name)}
                         onClick={(event) => {
                           const button = event.currentTarget.getBoundingClientRect();
                           openMenuForProfile(p, button.left, button.bottom + 4);
                         }}
                         className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--ds-text-secondary)] hover:bg-[var(--ds-control-bg)] hover:text-[var(--ds-text-primary)]"
-                        title="更多操作"
+                        title={tr("更多操作")}
                       >
                         <MoreHorizontal className="h-4 w-4" />
                       </button>
@@ -479,7 +481,7 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
                           {formatBytes(used)} / {formatBytes(ui.total_bytes)}
                         </span>
                         <span className="tabular-nums">
-                          {expireText ? `到期 ${expireText}` : `${Math.round(pct)}% 已用`}
+                          {expireText ? tr("到期 {0}", expireText) : tr("{0}% 已用", Math.round(pct))}
                         </span>
                       </div>
                       <div className="mt-1.5 h-[5px] overflow-hidden rounded-full bg-black/8 dark:bg-white/10">
@@ -499,9 +501,9 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
             <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-[var(--ds-accent)]/12 text-[var(--ds-accent)]">
               <Link2 className="h-5 w-5" />
             </div>
-            <div className="mt-3 text-[13.5px] font-semibold">暂无订阅配置</div>
+            <div className="mt-3 text-[13.5px] font-semibold">{tr("暂无订阅配置")}</div>
             <p className="mt-1 text-[12px] text-[var(--ds-text-secondary)]">
-              在上方粘贴订阅链接导入，或点击右上角「示例配置」「手动新建」。
+              {tr("在上方粘贴订阅链接导入，或点击右上角「示例配置」「手动新建」。")}
             </p>
           </div>
         )}
@@ -510,13 +512,13 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
       {menu && <ContextMenu x={menu.x} y={menu.y} items={menu.items} onClose={() => setMenu(null)} />}
 
       {deleting && (
-        <ConfirmSheet title="删除配置？" action="删除配置"
-          message={`将删除「${deleting.name}」的本地源码、编译记录和订阅链接。此操作无法撤销。`}
+        <ConfirmSheet title={tr("删除配置？")} action={tr("删除配置")}
+          message={tr("将删除「{0}」的本地源码、编译记录和订阅链接。此操作无法撤销。", deleting.name)}
           onCancel={() => setDeleting(null)}
           onConfirm={async () => {
             try {
               await api.deleteProfile(deleting.id);
-              onNotify(`已删除 ${deleting.name}`);
+              onNotify(tr("已删除 {0}", deleting.name));
             } finally {
               await onRefreshData();
             }
@@ -527,8 +529,8 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
       {/* Native macOS Sheet: Create Local Profile */}
       <AppleSheet
         open={createOpen}
-        title="新建本地配置"
-        subtitle="支持直接粘贴 Clash YAML、sing-box JSON 或多行节点链接"
+        title={tr("新建本地配置")}
+        subtitle={tr("支持直接粘贴 Clash YAML、sing-box JSON 或多行节点链接")}
         onClose={() => setCreateOpen(false)}
         footer={
           <>
@@ -537,7 +539,7 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
               onClick={() => setCreateOpen(false)}
               className="hig-bezel rounded-lg px-3.5 py-1.5 text-[12px] font-medium"
             >
-              取消
+              {tr("取消")}
             </button>
             <button
               type="button"
@@ -545,29 +547,29 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
               onClick={handleImportText}
               className="rounded-lg bg-[var(--ds-accent)] px-4 py-1.5 text-[12px] font-medium text-[var(--ds-on-accent)] disabled:opacity-40"
             >
-              保存并导入
+              {tr("保存并导入")}
             </button>
           </>
         }
       >
         <div className="space-y-3">
           <label className="block space-y-1.5 text-[12px]">
-            <span className="font-medium text-[var(--ds-text-secondary)]">配置名称</span>
+            <span className="font-medium text-[var(--ds-text-secondary)]">{tr("配置名称")}</span>
             <input
               autoFocus
               value={newName}
               onChange={(e) => setNewName(e.target.value)}
-              placeholder="例如：公司专线 / 备用节点"
+              placeholder={tr("例如：公司专线 / 备用节点")}
               className="hig-input w-full rounded-xl px-3 py-2 text-[12.5px]"
             />
           </label>
           <label className="block space-y-1.5 text-[12px]">
-            <span className="font-medium text-[var(--ds-text-secondary)]">配置内容</span>
+            <span className="font-medium text-[var(--ds-text-secondary)]">{tr("配置内容")}</span>
             <textarea
               rows={9}
               value={newText}
               onChange={(e) => setNewText(e.target.value)}
-              placeholder="粘贴 Clash YAML / sing-box JSON / vless:// / hysteria2:// 链接..."
+              placeholder={tr("粘贴 Clash YAML / sing-box JSON / vless:// / hysteria2:// 链接...")}
               className="hig-input mono w-full rounded-xl p-3 text-[11.5px]"
             />
           </label>
@@ -577,7 +579,7 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
       {/* Native macOS Sheet: Edit Profile Info */}
       <AppleSheet
         open={!!editInfoTarget}
-        title="编辑订阅信息"
+        title={tr("编辑订阅信息")}
         subtitle={editInfoTarget?.name}
         maxWidthClass="w-[min(460px,calc(100vw-2rem))]"
         onClose={() => setEditInfoTarget(null)}
@@ -588,7 +590,7 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
               onClick={() => setEditInfoTarget(null)}
               className="hig-bezel rounded-lg px-3.5 py-1.5 text-[12px] font-medium"
             >
-              取消
+              {tr("取消")}
             </button>
             <button
               type="button"
@@ -606,21 +608,21 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
                   );
                   setEditInfoTarget(null);
                   await onRefreshData();
-                  onNotify("订阅信息已更新");
+                  onNotify(tr("订阅信息已更新"));
                 } catch (e) {
                   onNotify(formatError(e));
                 }
               }}
               className="rounded-lg bg-[var(--ds-accent)] px-4 py-1.5 text-[12px] font-medium text-[var(--ds-on-accent)]"
             >
-              保存更改
+              {tr("保存更改")}
             </button>
           </>
         }
       >
         <div className="space-y-3.5">
           <label className="block space-y-1.5 text-[12px]">
-            <span className="font-medium text-[var(--ds-text-secondary)]">名称</span>
+            <span className="font-medium text-[var(--ds-text-secondary)]">{tr("名称")}</span>
             <input
               autoFocus
               value={editName}
@@ -630,7 +632,7 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
           </label>
           <label className="block space-y-1.5 text-[12px]">
             <span className="font-medium text-[var(--ds-text-secondary)]">
-              更新订阅链接（留空保持原链接不变）
+              {tr("更新订阅链接（留空保持原链接不变）")}
             </span>
             <input
               value={editUrl}
@@ -640,17 +642,17 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
             />
           </label>
           <label className="block space-y-1.5 text-[12px]">
-            <span className="font-medium text-[var(--ds-text-secondary)]">定时自动刷新</span>
+            <span className="font-medium text-[var(--ds-text-secondary)]">{tr("定时自动刷新")}</span>
             <select
               value={editInterval}
               onChange={(e) => setEditInterval(e.target.value)}
               className="hig-input w-full rounded-xl px-3 py-2 text-[12.5px]"
             >
-              <option value="">关闭（仅手动刷新）</option>
-              <option value="3600">每 1 小时</option>
-              <option value="21600">每 6 小时</option>
-              <option value="43200">每 12 小时</option>
-              <option value="86400">每 24 小时</option>
+              <option value="">{tr("关闭（仅手动刷新）")}</option>
+              <option value="3600">{tr("每 1 小时")}</option>
+              <option value="21600">{tr("每 6 小时")}</option>
+              <option value="43200">{tr("每 12 小时")}</option>
+              <option value="86400">{tr("每 24 小时")}</option>
             </select>
           </label>
         </div>
@@ -659,8 +661,8 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
       {/* Native macOS Sheet: Edit Raw Source */}
       <AppleSheet
         open={!!editRawTarget}
-        title={`编辑订阅源码 · ${editRawTarget?.name ?? ""}`}
-        subtitle="保存后可在覆写页检查编译警告，重启内核后生效"
+        title={tr("编辑订阅源码 · {0}", editRawTarget?.name ?? "")}
+        subtitle={tr("保存后可在覆写页检查编译警告，重启内核后生效")}
         maxWidthClass="w-[min(680px,calc(100vw-2rem))]"
         onClose={() => setEditRawTarget(null)}
         footer={
@@ -670,7 +672,7 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
               onClick={() => setEditRawTarget(null)}
               className="hig-bezel rounded-lg px-3.5 py-1.5 text-[12px] font-medium"
             >
-              取消
+              {tr("取消")}
             </button>
             <button
               type="button"
@@ -680,14 +682,14 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
                   await api.saveProfileRaw(editRawTarget.id, rawContent);
                   setEditRawTarget(null);
                   await onRefreshData();
-                  onNotify("源码已保存并重新编译校验通过");
+                  onNotify(tr("源码已保存并重新编译校验通过"));
                 } catch (e) {
                   onNotify(formatError(e));
                 }
               }}
               className="rounded-lg bg-[var(--ds-accent)] px-4 py-1.5 text-[12px] font-medium text-[var(--ds-on-accent)]"
             >
-              校验并保存
+              {tr("校验并保存")}
             </button>
           </>
         }

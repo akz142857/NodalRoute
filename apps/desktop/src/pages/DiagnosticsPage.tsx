@@ -1,3 +1,4 @@
+import { tr, useLanguage } from "../interface";
 import React from "react";
 import type { RuntimeSnapshot } from "../types";
 import { NetworkProbePanel, type ProbeSection } from "../components/NetworkProbePanel";
@@ -24,12 +25,13 @@ export const DiagnosticsPage: React.FC<Props> = React.memo(({
   onSnapshotUpdate,
   onNotify,
 }) => {
+  useLanguage();
   return (
     <div className="hig-bento-scope mx-auto max-w-4xl space-y-5 pb-4">
       <div>
-        <h1 className="text-[20px] font-semibold tracking-tight">网络与 AI 环境检测中心</h1>
+        <h1 className="text-[20px] font-semibold tracking-tight">{tr("网络与 AI 环境检测中心")}</h1>
         <p className="mt-0.5 text-[12px] text-[var(--ds-text-secondary)]">
-          5 层实证持续监测：WAF 挑战、商业 IP 风险库、DoH 反解、13 源黑名单/Tor、BGP 拓扑与一键加固
+          {tr("5 层实证持续监测：WAF 挑战、商业 IP 风险库、DoH 反解、13 源黑名单/Tor、BGP 拓扑与一键加固")}
         </p>
       </div>
 

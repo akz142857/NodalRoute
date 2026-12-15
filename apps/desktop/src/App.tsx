@@ -1,3 +1,4 @@
+import { tr, useLanguage } from "./interface";
 import { proxyChangeSummary, recoveryMessage, runningSession, useIpPrivacy, useRuntimeSnapshot } from "./runtime";
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -69,6 +70,7 @@ const ActivityPage = lazy(() =>
 const SettingsPage = lazy(() => import("./pages/SettingsPage"));
 
 const HeaderTelemetryPill: React.FC = React.memo(() => {
+  useLanguage();
   const { downPerSec, upPerSec, memoryBytes } = useTelemetry();
   return (
     <span className="mono pointer-events-none text-[11px] text-[var(--ds-text-secondary)]">
@@ -79,6 +81,7 @@ const HeaderTelemetryPill: React.FC = React.memo(() => {
 });
 
 const SidebarMemoryPill: React.FC = React.memo(() => {
+  useLanguage();
   const { memoryBytes } = useTelemetry();
   if (memoryBytes <= 0) return null;
   return (
@@ -88,9 +91,9 @@ const SidebarMemoryPill: React.FC = React.memo(() => {
   );
 });
 
-const PageLoadingFallback = (
+const PageLoadingFallback = () => (
   <div className="flex h-40 items-center justify-center text-xs text-[var(--ds-text-secondary)]">
-    加载工作区中...
+    {tr("加载工作区中...")}
   </div>
 );
 
@@ -109,6 +112,7 @@ type NavKey = typeof navItems[number]["key"];
 const MAX_LOGS = 400;
 
 export default function App() {
+  const language = useLanguage();
   const [nav, setNav] = useState<NavKey>("overview");
   const [visitedTabs, setVisitedTabs] = useState<Record<NavKey, boolean>>({
     overview: true,
@@ -289,7 +293,7 @@ export default function App() {
     api
       .onNavigate((tab) => {
         if (!disposed && tab === "login-error") {
-          notify("无法更改登录项，请检查「系统设置」中的登录项与扩展。");
+          notify(tr("无法更改登录项，请检查「系统设置」中的登录项与扩展。"));
           return;
         }
         if (disposed || document.querySelector("dialog:modal")) return;
@@ -465,20 +469,20 @@ export default function App() {
             snap = await api.enableSystemProxy([]);
             setSnapshot(snap);
             await refreshData();
-            notify("sing-box 已启动并自动接管 macOS 系统代理");
+            notify(tr("sing-box 已启动并自动接管 macOS 系统代理"));
             return;
           } catch (proxyErr) {
             await refreshData();
             notify(
-              `sing-box 内核已启动，但接管系统代理未完成：${formatError(proxyErr)}（可手动开启系统代理或 TUN）`,
+              tr("sing-box 内核已启动，但接管系统代理未完成：{0}（可手动开启系统代理或 TUN）", formatError(proxyErr)),
             );
             return;
           }
         }
         await refreshData();
-        notify(snap.traffic_routed ? "内核已启动" : snap.system_proxy.status === "conflict"
-          ? "内核已启动。要切换系统代理，请在「流量接管」中打开「代理选项」。"
-          : "内核已启动，请检查系统代理状态");
+        notify(snap.traffic_routed ? tr("内核已启动") : snap.system_proxy.status === "conflict"
+          ? tr("内核已启动。要切换系统代理，请在「流量接管」中打开「代理选项」。")
+          : tr("内核已启动，请检查系统代理状态"));
       } catch (e) {
         notify(formatError(e));
         await refreshData();
@@ -494,7 +498,7 @@ export default function App() {
     try {
       const snap = await api.stopKernel();
       setSnapshot(snap);
-      notify(`内核已停止，${recoveryMessage(snap)}`);
+      notify(tr("内核已停止，{0}", recoveryMessage(snap)));
     } catch (e) {
       notify(formatError(e));
     } finally {
@@ -507,7 +511,7 @@ export default function App() {
     try {
       setSnapshot(await api.restartKernel());
       await refreshData();
-      notify("sing-box 内核已重启并重新编译最新设置");
+      notify(tr("sing-box 内核已重启并重新编译最新设置"));
     } catch (e) {
       notify(formatError(e));
       await refreshData();
@@ -529,7 +533,7 @@ export default function App() {
         notify(recoveryMessage(snap));
       } else {
         setSnapshot(await api.enableSystemProxy([]));
-        notify("macOS 系统代理已接管");
+        notify(tr("macOS 系统代理已接管"));
       }
     } catch (e) {
       notify(formatError(e));
@@ -544,10 +548,10 @@ export default function App() {
     try {
       if (snapshotRef.current.tun.status === "active") {
         setSnapshot(await api.disableTun());
-        notify("TUN 已停止");
+        notify(tr("TUN 已停止"));
       } else {
         setSnapshot(await api.enableTun());
-        notify("TUN 已激活");
+        notify(tr("TUN 已激活"));
       }
     } catch (e) {
       notify(formatError(e));
@@ -576,7 +580,7 @@ export default function App() {
       setPanicOpen(false);
       afterResetRef.current?.();
       afterResetRef.current = undefined;
-      notify("已还原系统网络");
+      notify(tr("已还原系统网络"));
     } catch (error) {
       setResetError(formatError(error));
     } finally {
@@ -590,16 +594,16 @@ export default function App() {
     const snap = keep ? await api.abandonSystemProxyConflict() : await api.enableSystemProxy([]);
     setSnapshot(snap);
     setProxyOptionsOpen(false);
-    notify(keep ? "已保留当前系统代理设置" : "NodalRoute 已接管系统代理");
+    notify(keep ? tr("已保留当前系统代理设置") : tr("NodalRoute 已接管系统代理"));
   };
 
   const handleDownloadKernel = useCallback(async () => {
     setDownloadingKernel(true);
-    notify("正在从 GitHub 下载官方 sing-box 内核，请稍候...");
+    notify(tr("正在从 GitHub 下载官方 sing-box 内核，请稍候..."));
     try {
       const rec = await api.downloadLatestKernel(snapshotRef.current.kernel_ready);
       await refreshData();
-      notify(`官方 sing-box v${rec.version} 下载并校验完成，已自动激活`);
+      notify(tr("官方 sing-box v{0} 下载并校验完成，已自动激活", rec.version));
     } catch (e) {
       notify(formatError(e));
     } finally {
@@ -667,7 +671,7 @@ export default function App() {
                 >
                   <span className="flex items-center gap-2.5">
                     {item.icon}
-                    {item.label}
+                    {tr(item.label)}
                   </span>
                   <span
                     className={`mono text-[10px] transition-opacity ${
@@ -695,7 +699,7 @@ export default function App() {
                   />
                   {snapshot.kernel.status === "running"
                     ? `v${snapshot.kernel.kernel_version.replace(/^sing-box\s+/i, "").replace(/^v/i, "")}`
-                    : "待机"}
+                    : tr("待机")}
                 </span>
                 <SidebarMemoryPill />
               </div>
@@ -707,7 +711,7 @@ export default function App() {
                       : "bg-black/5 text-[var(--ds-text-secondary)] dark:bg-white/8"
                   }`}
                 >
-                  系统代理
+                  {tr("系统代理")}
                 </span>
                 <span
                   className={`rounded px-1.5 py-0.5 ${
@@ -729,7 +733,7 @@ export default function App() {
             >
               <span className="flex items-center gap-2.5">
                 <Settings className="h-4 w-4" />
-                偏好设置
+                {tr("偏好设置")}
               </span>
               <span className={`mono text-[10px] ${showKeycaps ? "opacity-80" : "opacity-0"}`}>
                 ⌘,
@@ -747,7 +751,7 @@ export default function App() {
         >
           <div data-tauri-drag-region className="flex min-w-0 items-center gap-2.5">
             <span className="pointer-events-none truncate text-[13.5px] font-semibold tracking-[-0.01em] text-[var(--ds-text-primary)]/90">
-              {activeNavMeta.label}
+              {tr(activeNavMeta.label)}
             </span>
             {snapshot.kernel_ready && (
               <>
@@ -765,21 +769,21 @@ export default function App() {
           <div
             ref={toolbarRef}
             role="toolbar"
-            aria-label="窗口工具栏"
+            aria-label={tr("窗口工具栏")}
             {...({ focusgroup: "toolbar wrap" } as Record<string, string>)}
             onKeyDown={handleToolbarKeyDown}
             className="flex shrink-0 items-center gap-1"
           >
-            <div role="group" aria-label="快捷工具" className="flex items-center gap-1">
+            <div role="group" aria-label={tr("快捷工具")} className="flex items-center gap-1">
               <button
                 type="button"
                 onClick={() => setCmdOpen(true)}
                 aria-keyshortcuts="Meta+K"
-                title="打开命令面板 (⌘K)"
+                title={tr("打开命令面板 (⌘K)")}
                 className="hig-toolbar-search mr-1"
               >
                 <Search aria-hidden="true" className="h-[13px] w-[13px] opacity-80" />
-                <span>搜索</span>
+                <span>{tr("搜索")}</span>
                 <kbd className="mono ml-1 rounded bg-black/6 px-1 py-0.5 text-[10px] leading-none text-[var(--ds-text-secondary)] dark:bg-white/10">
                   ⌘K
                 </kbd>
@@ -789,8 +793,8 @@ export default function App() {
                 type="button"
                 onClick={toggleHideIp}
                 aria-pressed={hideIp}
-                aria-label="隐藏公网 IP"
-                title={hideIp ? "公网 IP 已脱敏（点击恢复显示）" : "隐藏公网 IP（截图保护）"}
+                aria-label={tr("隐藏公网 IP")}
+                title={hideIp ? tr("公网 IP 已脱敏（点击恢复显示）") : tr("隐藏公网 IP（截图保护）")}
                 className="hig-toolbar-btn"
               >
                 {hideIp ? (
@@ -805,16 +809,16 @@ export default function App() {
 
             <span role="separator" aria-orientation="vertical" className="hig-toolbar-sep" />
 
-            <div role="group" aria-label="紧急恢复" className="flex items-center">
+            <div role="group" aria-label={tr("紧急恢复")} className="flex items-center">
               <button
                 type="button"
                 onClick={() => requestPanicReset()}
-                aria-label="还原系统网络"
-                title="Panic Reset：紧急还原系统代理并清理异常状态"
+                aria-label={tr("还原系统网络")}
+                title={tr("Panic Reset：紧急还原系统代理并清理异常状态")}
                 className="hig-toolbar-btn hig-toolbar-btn-danger"
               >
                 <RotateCcw aria-hidden="true" className="h-[14px] w-[14px]" />
-                <span className="text-[11.5px]">还原网络</span>
+                <span className="text-[11.5px]">{tr("还原网络")}</span>
               </button>
             </div>
           </div>
@@ -848,7 +852,7 @@ export default function App() {
             />
           </div>
 
-          <Suspense fallback={PageLoadingFallback}>
+          <Suspense fallback={<PageLoadingFallback />}>
             {visitedTabs.proxies && (
               <div className={nav === "proxies" ? pageScrollClass : "hidden"}>
                 <ProxiesPage
@@ -948,7 +952,7 @@ export default function App() {
       </div>
 
       {settingsEntry && (
-        <Suspense fallback={PageLoadingFallback}>
+        <Suspense fallback={<PageLoadingFallback />}>
           <SettingsPage
             entry={settingsEntry}
             activeProfileId={snapshot.active_profile_id}
@@ -973,8 +977,8 @@ export default function App() {
           () => [
             ...navItems.map((item) => ({
               id: `nav-${item.key}`,
-              section: "页面导航",
-              label: `前往 ${item.label}`,
+              section: tr("页面导航"),
+              label: tr("前往 {0}", tr(item.label)),
               keywords: item.key,
               shortcut: item.kbd,
               icon: item.icon,
@@ -982,84 +986,84 @@ export default function App() {
             })),
             {
               id: "mode-rule",
-              section: "VPN 快捷控制",
-              label: "切换分流模式：规则分流 (Rule)",
-              keywords: "vpn mode rule 分流",
+              section: tr("VPN 快捷控制"),
+              label: tr("切换分流模式：规则分流 (Rule)"),
+              keywords: tr("vpn mode rule 分流"),
               run: () => handleMode("rule"),
             },
             {
               id: "mode-global",
-              section: "VPN 快捷控制",
-              label: "切换分流模式：全局代理 (Global)",
-              keywords: "vpn mode global 全局",
+              section: tr("VPN 快捷控制"),
+              label: tr("切换分流模式：全局代理 (Global)"),
+              keywords: tr("vpn mode global 全局"),
               run: () => handleMode("global"),
             },
             {
               id: "mode-direct",
-              section: "VPN 快捷控制",
-              label: "切换分流模式：全局直连 (Direct)",
-              keywords: "vpn mode direct 直连",
+              section: tr("VPN 快捷控制"),
+              label: tr("切换分流模式：全局直连 (Direct)"),
+              keywords: tr("vpn mode direct 直连"),
               run: () => handleMode("direct"),
             },
             {
               id: "toggle-sysproxy",
-              section: "VPN 快捷控制",
-              label: "切换 macOS 系统代理",
-              keywords: "system proxy sysproxy 系统代理",
+              section: tr("VPN 快捷控制"),
+              label: tr("切换 macOS 系统代理"),
+              keywords: tr("system proxy sysproxy 系统代理"),
               run: () => handleToggleSystemProxy(),
             },
             {
               id: "toggle-tun",
-              section: "VPN 快捷控制",
-              label: "切换 TUN 虚拟网卡增强",
-              keywords: "tun utun 虚拟网卡",
+              section: tr("VPN 快捷控制"),
+              label: tr("切换 TUN 虚拟网卡增强"),
+              keywords: tr("tun utun 虚拟网卡"),
               run: () => handleToggleTun(),
             },
             {
               id: "copy-proxy-env",
-              section: "VPN 快捷控制",
-              label: "复制终端代理环境变量 (export https_proxy / all_proxy)",
-              keywords: "env export proxy clipboard 环境变量 复制",
+              section: tr("VPN 快捷控制"),
+              label: tr("复制终端代理环境变量 (export https_proxy / all_proxy)"),
+              keywords: tr("env export proxy clipboard 环境变量 复制"),
               run: () => {
                 api
                   .copyProxyEnvVars()
-                  .then((cmd) => notify(`已复制终端代理环境变量：\n${cmd}`))
+                  .then((cmd) => notify(tr("已复制终端代理环境变量：\n{0}", cmd)))
                   .catch((e) => notify(formatError(e)));
               },
             },
             {
               id: "local-tailscale",
-              section: "本地网络与 Tailscale",
-              label: "打开 Tailscale 组网与 Exit Node 控制",
+              section: tr("本地网络与 Tailscale"),
+              label: tr("打开 Tailscale 组网与 Exit Node 控制"),
               keywords: "tailscale tailnet magicdns exit node",
               run: () => openLocalNetwork("tailscale"),
             },
             {
               id: "local-sockets",
-              section: "本地网络与 Tailscale",
-              label: "查看本机监听端口与进程防火墙",
-              keywords: "port lsof socket process firewall 端口 进程",
+              section: tr("本地网络与 Tailscale"),
+              label: tr("查看本机监听端口与进程防火墙"),
+              keywords: tr("port lsof socket process firewall 端口 进程"),
               run: () => openLocalNetwork("sockets"),
             },
             {
               id: "local-radar",
-              section: "本地网络与 Tailscale",
-              label: "扫描局域网设备雷达 (ARP / Bonjour)",
-              keywords: "lan arp bonjour mdns radar 局域网",
+              section: tr("本地网络与 Tailscale"),
+              label: tr("扫描局域网设备雷达 (ARP / Bonjour)"),
+              keywords: tr("lan arp bonjour mdns radar 局域网"),
               run: () => openLocalNetwork("radar"),
             },
             {
               id: "local-stealth",
-              section: "本地网络与 Tailscale",
-              label: "本机隐身体检与链路侦查箱 (TLS / DNS / Traceroute)",
-              keywords: "stealth firewall tls dns traceroute 防火墙 隐身",
+              section: tr("本地网络与 Tailscale"),
+              label: tr("本机隐身体检与链路侦查箱 (TLS / DNS / Traceroute)"),
+              keywords: tr("stealth firewall tls dns traceroute 防火墙 隐身"),
               run: () => openLocalNetwork("stealth"),
             },
             {
               id: "cmd-flush-dns",
-              section: "本地网络与 Tailscale",
-              label: "刷新系统 DNS 解析缓存 (Flush DNS)",
-              keywords: "flush dns cache dscacheutil ipconfig 刷新缓存",
+              section: tr("本地网络与 Tailscale"),
+              label: tr("刷新系统 DNS 解析缓存 (Flush DNS)"),
+              keywords: tr("flush dns cache dscacheutil ipconfig 刷新缓存"),
               run: () => {
                 api
                   .flushSystemDnsCache()
@@ -1069,72 +1073,73 @@ export default function App() {
             },
             {
               id: "cmd-init-ai-dev",
-              section: "本地网络与 Tailscale",
-              label: "一键初始化网络：AI 隐私开发栈 (Claude/GPT/Gemini/Antigravity)",
-              keywords: "init preset ai dev network claude gpt gemini antigravity 初始化",
+              section: tr("本地网络与 Tailscale"),
+              label: tr("一键初始化网络：AI 隐私开发栈 (Claude/GPT/Gemini/Antigravity)"),
+              keywords: tr("init preset ai dev network claude gpt gemini antigravity 初始化"),
               run: () => {
                 api
                   .applyNetworkInitPreset("ai_dev")
                   .then((snap) => {
                     setSnapshot(snap);
-                    notify("已完成「AI 隐私开发栈」网络初始化（含 Claude/GPT/Gemini/Antigravity 核心稳固）并刷新 DNS 缓存");
+                    notify(tr("已完成「AI 隐私开发栈」网络初始化（含 Claude/GPT/Gemini/Antigravity 核心稳固）并刷新 DNS 缓存"));
                   })
                   .catch((e) => notify(formatError(e)));
               },
             },
             {
               id: "diag-ai",
-              section: "出口与 AI 实证体检",
-              label: "查看网络 · Claude · GPT · Gemini · Antigravity 5 层实证评分",
-              keywords: "claude gpt openai gemini antigravity agy ai score 评分",
+              section: tr("出口与 AI 实证体检"),
+              label: tr("查看网络 · Claude · GPT · Gemini · Antigravity 5 层实证评分"),
+              keywords: tr("claude gpt openai gemini antigravity agy ai score 评分"),
               run: () => openDiagnostics("ai"),
             },
             {
               id: "diag-exit",
-              section: "出口与 AI 实证体检",
-              label: "出口 IP 与分流验证",
-              keywords: "exit ip split tunnel 出口",
+              section: tr("出口与 AI 实证体检"),
+              label: tr("出口 IP 与分流验证"),
+              keywords: tr("exit ip split tunnel 出口"),
               run: () => openDiagnostics("exit"),
             },
             {
               id: "diag-cf",
-              section: "出口与 AI 实证体检",
-              label: "Cloudflare 边缘节点与带宽测速",
-              keywords: "cloudflare speedtest 测速",
+              section: tr("出口与 AI 实证体检"),
+              label: tr("Cloudflare 边缘节点与带宽测速"),
+              keywords: tr("cloudflare speedtest 测速"),
               run: () => openDiagnostics("cloudflare"),
             },
             {
               id: "diag-leaks",
-              section: "出口与 AI 实证体检",
-              label: "DNS 与 UDP/STUN 泄露检测",
-              keywords: "dns udp stun leak 泄露",
+              section: tr("出口与 AI 实证体检"),
+              label: tr("DNS 与 UDP/STUN 泄露检测"),
+              keywords: tr("dns udp stun leak 泄露"),
               run: () => openDiagnostics("leaks"),
             },
             {
               id: "open-settings",
-              section: "系统与应急",
-              label: "打开偏好设置",
-              keywords: "settings preferences 设置",
+              section: tr("系统与应急"),
+              label: tr("打开偏好设置"),
+              keywords: tr("settings preferences 设置"),
               shortcut: "⌘,",
               run: openSettings,
             },
             {
               id: "toggle-hide-ip",
-              section: "系统与应急",
-              label: hideIp ? "显示公网 IP 地址" : "隐私脱敏：隐藏公网 IP",
-              keywords: "privacy mask hide ip 隐藏",
+              section: tr("系统与应急"),
+              label: hideIp ? tr("显示公网 IP 地址") : tr("隐私脱敏：隐藏公网 IP"),
+              keywords: tr("privacy mask hide ip 隐藏"),
               run: toggleHideIp,
             },
             {
               id: "panic-reset",
-              section: "系统与应急",
-              label: "执行 Panic Reset（强力还原系统网络）",
-              keywords: "panic reset restore 还原",
+              section: tr("系统与应急"),
+              label: tr("执行 Panic Reset（强力还原系统网络）"),
+              keywords: tr("panic reset restore 还原"),
               danger: true,
               run: () => requestPanicReset(),
             },
           ],
           [
+            language,
             handleMode,
             requestPanicReset,
             handleToggleSystemProxy,
@@ -1159,23 +1164,23 @@ export default function App() {
 
       <AppleSheet
         open={panicOpen}
-        title="还原系统网络？"
+        title={tr("还原系统网络？")}
         dismissOnBackdrop={false}
         onClose={() => { if (!resettingNetwork) setPanicOpen(false); }}
         footer={
           <>
             <button type="button" disabled={resettingNetwork} onClick={() => setPanicOpen(false)}
               className="rounded-lg border hig-hairline px-3.5 py-1.5 text-xs font-medium">
-              取消
+              {tr("取消")}
             </button>
             <button type="button" disabled={resettingNetwork} onClick={handlePanic}
               className="rounded-lg bg-[var(--ds-red)] px-3.5 py-1.5 text-xs font-medium text-white disabled:opacity-50">
-              {resettingNetwork ? "正在还原…" : "还原网络"}
+              {resettingNetwork ? tr("正在还原…") : tr("还原网络")}
             </button>
           </>
         }
       >
-        <p className="text-[13px]">关闭 macOS 系统代理并停止 NodalRoute 的 TUN。其他工具配置的系统代理也可能被关闭。</p>
+        <p className="text-[13px]">{tr("关闭 macOS 系统代理并停止 NodalRoute 的 TUN。其他工具配置的系统代理也可能被关闭。")}</p>
         {resetError && <p role="alert" className="mt-3 text-[13px] text-[var(--ds-red)]">{resetError}</p>}
       </AppleSheet>
 

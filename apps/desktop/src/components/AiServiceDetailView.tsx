@@ -1509,7 +1509,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                       </span>
                       <span>{countryFlag(row.country)}</span>
                       <span className="mono truncate font-medium">{maskIp(row.ip, hideIp)}</span>
-                      {row.node && (
+                      {row.node && row.node !== row.ip && (
                         <span className="truncate text-[10.5px] text-[var(--ds-text-secondary)]">
                           · {row.node}
                         </span>

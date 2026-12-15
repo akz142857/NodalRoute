@@ -1,91 +1,83 @@
-# NodalRoute 形式化不变量与深度 Review 报告
+# NodalRoute 深度审查与不变量
 
-本文档记录 NodalRoute 的 **7 条核心系统不变量（I1 – I7）**、通过静态与动态审计构造出的真实反例（Counterexamples）、对应的工程化修复与回归验证证据。
+本轮以 `3ded582` 加工作区已有改动为基线。请先看[本轮审查、形式化检查和实测](REVIEW-2026-12-15.md)。下方保留上一轮结果，便于核对不同基线。
 
----
+上一轮审查基线为 `3ded582`。范围覆盖 Tauri 主窗口和菜单栏、IPC、编排与进程生命周期、编译与 Rule Lab、订阅和覆写、macOS 系统代理恢复、TUN 权限边界及本地网络操作。以下结论区分代码可推出的性质、自动化反例和仍需要真机验收的行为。
 
-## 一、核心形式化不变量（I1 – I7）
+## 上一轮修复与复验
 
-### I1 · 编译产物引用完整性与 UTF-8 安全性（Referential Integrity & Panic-Free Diff）
-- **定义**：对任意编译生成的 `sing-box` JSON 文档 $C$：
-  1. $\forall r \in C.\text{route.rules}$：若存在 $r.\text{outbound}$，则 $r.\text{outbound} \in \{o.\text{tag} \mid o \in C.\text{outbounds}\}$；且 $C.\text{route.final} \in \{o.\text{tag}\}$。
-  2. $\forall g \in C.\text{outbounds}$ 若为分组（`selector`/`urltest`），$\forall m \in g.\text{outbounds}$：$m \in \{o.\text{tag}\}$ 且 $m \neq g.\text{tag}$。
-  3. $\forall r \in C.\text{route.rules} \cup C.\text{dns.rules}$：若引用 `rule_set` $t$，则 $t \in \{s.\text{tag}\}$；$\forall s \in C.\text{dns.servers}$：$s.\text{tag}$ 唯一，且若存在 $s.\text{detour}$，则 $s.\text{detour} \in \{o.\text{tag}\}$。
-  4. 语义差异摘要与 OUI 厂商解析对任意合法 UTF-8（含中文/Emoji 节点名）均不得发生字节边界 Panic。
-- **发现的反例**：
-  - 机场 YAML 存在重名节点、Mihomo `.mrs` 规则集或缺失 DNS server `detour` 目标。
-  - **UTF-8 运行时 Panic 反例**：`diff_and_guard::summarize` 原实现使用 `&s[..93]` 字节切片，当订阅差异中含中文/Emoji（如 `🇺🇸 美国住宅节点`）且字节 93 落在多字节字符内部时会直接 Panic 崩溃；`local-net::lookup_oui_vendor` 对非 ASCII 异常输入同样存在 `&norm[..8]` 切片风险。
-- **修复与验证**：
-  - [diff_and_guard.rs](../../crates/singbox-compiler/src/diff_and_guard.rs) 改用 `s.chars().take(93)`，补全 `dns.servers[*].tag` 唯一性与 `dns.servers[*].detour` 引用检查；
-  - [local-net/src/lib.rs](../../crates/local-net/src/lib.rs) 增加 `norm.is_ascii()` 守卫；
-  - 单测 `enforces_i6_detour_dag_prevents_multi_hop_cycles_utf8_diff_and_rule_lab_detour`、`normalizes_macos_short_mac_and_detects_laa_and_oui` 通过。
+| 优先级 | 反例 | 修复与证据 |
+| --- | --- | --- |
+| P0 | 无符号 IPC PID 能越出系统有符号 PID 的范围，原转换无法保证只向单一进程发送信号。 | 先检查保护集合和有符号范围，再发送信号。保护集合的读取与发送在同一编排锁内。见 [PID 校验](../crates/local-net/src/sockets.rs)和[编排入口](../crates/orchestrator/src/local_ops.rs)。 |
+| P0 | 接管写入后的回读失败直接退出。回滚本身失败也可能删除账本。切换目标服务覆盖其他服务的记录，同名重建的网络服务还可能被误认。 | 回读按服务 ID 校验启用协议、主机、端口及 Bypass。仅在回滚已验证后替换或删除账本，原子写入权限为 `0600`。故障注入覆盖回读失败、持续不可读、切换服务及同名重建。见 [系统代理事务](../crates/macos-net/src/lib.rs)与[恢复账本](../crates/macos-net/src/ledger.rs)。 |
+| P1 | 流式订阅原先整包缓冲后才检查大小。请求错误可能携带订阅 URL。正常的大 JS 输出可能填满管道，导致执行超时。 | 读取订阅时逐块执行 16 MiB 限制，请求与响应读取错误移除 URL。JS 子进程同步排空管道、限制输出与诊断大小，从 VM 内反序列化配置。回归用例覆盖始终未传 EOF 的超限订阅、300 KB JS 输出和非法配置根节点。见 [订阅读取](../crates/orchestrator/src/subscription.rs)、[JS 覆写](../crates/singbox-compiler/src/js_sandbox.rs)。 |
+| P1 | 快照读会参与内核崩溃恢复。此前读取到的退出事件等到获得操作锁时，目标子进程可能已经更换。广播接收出现 `Lagged` 时，桌面转发会永久退出。 | 快照读取仅访问已发布状态。退出观测与处理处于同一个操作锁。桌面以 `watch` 消费状态，遥测广播在缓冲溢出后继续转发。环回集成用例覆盖转发、回滚和内核退出。见[编排](../crates/orchestrator/src/lib.rs)与[桌面事件桥接](../apps/desktop/src-tauri/src/main.rs)。 |
+| P1 | 设置和命令面板打开时，窗口级快捷键仍可改变背景页面。菜单无方向键焦点管理。工具栏和托盘的还原操作可一次点击即执行。 | 统一使用模态 `dialog`，处理焦点进入、退出、IME、键盘导航和失败反馈。窗口、活动页、命令面板和原生菜单统一走还原确认。见[窗口](../apps/desktop/src/App.tsx)、[对话框](../apps/desktop/src/components/AppleSheet.tsx)和[菜单](../apps/desktop/src/components/ContextMenu.tsx)。符合 Apple Sheet 对父窗口隔离的指导。[Apple HIG](https://developer.apple.com/design/human-interface-guidelines/sheets) |
+| P1 | 引用检查遗漏标量 `rule_set`、逻辑规则内部引用和空 DNS 索引。Rule Lab 把目标匹配字段及端口匹配字段各自错误地当成全 AND。 | 递归核对规则引用。Rule Lab 在各组内取 OR，组间取 AND，支持嵌套逻辑规则和反转。单测同时覆盖匹配与不匹配。见[引用检查](../crates/singbox-compiler/src/diff_and_guard.rs)与[Rule Lab](../crates/singbox-compiler/src/rule_lab.rs)。[sing-box Route Rule](https://sing-box.sagernet.org/configuration/route/rule/) |
+| P2 | 每条链式代理规则线性检索落地节点。预览缓存漏掉解析类型和覆写显示名。连接轮询可能重叠，旧内核响应可能覆盖新内核列表。 | 建立节点索引，保留重复 tag 时的首次匹配行为。缓存指纹包含编译及溯源输入。连接查询按 PID 与启动时间单飞，过期结果被丢弃。见[编译器](../crates/singbox-compiler/src/lib.rs)、[缓存](../crates/orchestrator/src/lib.rs)与[连接轮询](../apps/desktop/src/App.tsx)。 |
 
-### I2 · 控制面安全隔离、最小权限与敏感落盘保护（Control-Plane & Storage Isolation）
-- **定义**：运行时注入的 `experimental.clash_api.external_controller` 必须绑定 `127.0.0.1:<ephemeral>`，`secret` 长度 $\ge 64$ 位随机十六进制；所有 vault 状态与本地基线文件（`gateway_baselines.json`、`known_lan_devices.json`）均使用 `0o600` 原子写入且在 `0o700` 目录内；停止内核后立即清理 `*.runtime.json` / `*.tun.json`；特权 TUN 必须基于私有目录暂存、严格 XML/Shell 转义并在提权前校验二进制 SHA-256。
-- **发现的反例**：
-  - 初版 `compiled.json` 泄露一次性 `secret`，`tun-provider` 使用 `/tmp` 固定路径，且 `local-net` 基线文件曾使用非原子 `std::fs::write`。
-- **修复与验证**：
-  - [local-net/src/lib.rs](../../crates/local-net/src/lib.rs) 新增 `write_json_atomic_0600` 统一用于 `gateway_baselines.json` 与 `known_lan_devices.json`；
-  - [tun-provider/src/lib.rs](../../crates/tun-provider/src/lib.rs) 私有 `run_dir` 暂存 + `xml_escape` / `shell_single_quote`；
-  - [sync-backup/src/lib.rs](../../crates/sync-backup/src/lib.rs) 使用 `LazyLock<Regex>` 脱敏 + PBKDF2-HMAC-SHA256 / AES-256-GCM 加密。
+## 不变量与推导
 
-### I3 · 系统代理归属权、幂等性与实时 Bypass 收敛（Ownership, Idempotency & Live Bypass Convergence）
-- **定义**：
-  1. 修改任何 macOS `NetworkService` 前必须先 `fsync` 持久化 `RecoveryLedger`。
-  2. 再次启用/变更端口或 Bypass 域名时若 `current == written`，**必须保留真实的 `original`**，绝不能把 `127.0.0.1:<old_port>` 当成原值覆盖进去。
-  3. 写入后必须校验 **全部 4 个协议维度**（HTTP、HTTPS、SOCKS、PAC 关闭）；任一不匹配必须用 `force_rollback_records` 回滚。
-  4. **实时收敛扩展**：当系统代理处于 `Active` 状态且 `settings.system_proxy_bypass` 发生变更（如启用「Tailscale 一键零冲突共存」注入 `*.ts.net` / `100.64.0.0/10` 或在设置页修改忽略列表），必须立即将差量同步至活跃 macOS `networksetup`。
-- **发现的反例**：
-  - `apply_tailscale_coexistence` 与 `update_settings` 更新 `system_proxy_bypass` 后仅写入设置 JSON，未对已激活的 macOS 系统代理下发新的 Bypass 列表，导致浏览器访问 `*.ts.net` 仍误走代理直到手动重启系统代理。
-- **修复与验证**：
-  - [orchestrator/src/lib.rs](../../crates/orchestrator/src/lib.rs) 新增 `reconcile_active_system_proxy_bypass()`，在 `apply_tailscale_coexistence` 与 `update_settings` 变更 Bypass 时立即通过 `SystemProxyController` 安全差量同步；
-  - [macos-net/src/lib.rs](../../crates/macos-net/src/lib.rs) 8 项单测全部通过。
+1. **配置引用完整性 I1**
+   引用检查先建立出站、DNS server 和 rule-set 的 tag 集合，再检查本地支持字段。对规则树的叶子，标量与数组归一到同一序列后逐项测集合成员资格。对逻辑规则，每个子树递归满足同一断言。因此检查成功蕴含这些已覆盖字段无悬空引用。编译预览把检查结果作为警告。启动还依赖真实内核预检，完整 sing-box schema 与运行语义超出本地检查器范围。
 
-### I4 · 无阻塞读快照、单写者一致性与模拟语义等价（Wait-Free Reads & Semantic Fidelity）
-- **定义**：
-  1. `get_snapshot()` 通过 `watch::Receiver::borrow()` 在 $O(1)$ 无阻塞完成；写操作由 `op_lock` 串行化；后台自动评估由单飞锁 `eval_inflight` 去重。
-  2. `Rule Lab` 模拟器对 `sing-box 1.11+` 现代规则 `{ "action": "route", "outbound": X }` 与链式落地 `detour` 的推演结果必须与 `sing-box` 运行时一致。
-- **发现的反例**：
-  - `rule_lab.rs` 原实现先判断 `rule.get("action")` 再判断 `outbound`，导致 Tailscale CGNAT（`100.64.0.0/10`）与 `AppRouteRule` 被误输出为 `action:route` 而非 `direct`/`Proxy`；且 `resolve_outbound_chain` 未追踪 `detour` 链式落地跳点。
-- **修复与验证**：
-  - [rule_lab.rs](../../crates/singbox-compiler/src/rule_lab.rs) 修复 `action == "route"` 的目标解析并补全 `detour` 链追踪；单测 `enforces_i6_detour_dag_prevents_multi_hop_cycles_utf8_diff_and_rule_lab_detour` 验证通过。
+2. **控制面与持久化 I2**
+   普通内核的运行时参数来自编排层分配的环回地址和每次生成的随机 secret。恢复账本临时文件以 `create_new` 和 `0600` 建立，写入、同步、重命名并同步父目录成功后才触碰系统代理。逻辑错误退出与真实断电持久性分开验收。TUN 提权链的剩余信任假设见下文。
 
-### I5 · JS 覆写沙箱收敛性（Containment & Bounded Termination）
-- **定义**：JS `main(config)` 覆写必须在 `env_clear` + 无 `require`/`process`/`codeGeneration` 的隔离 V8 `vm` 上下文中运行，死循环在 1.5s 内被硬终止。
-- **验证**：`js_sandbox_blocks_env_and_infinite_loops` 与 `js_sandbox_blocks_filesystem_access` 通过。
+3. **代理恢复归属 I3**
+   设记录为 `(service_id, original, written)`。恢复只匹配相同 ID，按启用状态下的协议值及规范化 Bypass 比对。当前完整值等于 `written` 时恢复 `original`，等于 `original` 时清除已完成记录，其余状态保留冲突记录。如果系统回读成功且各项匹配，才可宣告事务回滚或恢复成功。证明假设两次系统调用之间没有不可观测的外部改写。发生过部分接管且回滚无法完成时，账本保留供对账。
 
-### I6 · 出站 Detour 有向无环图（Outbound Detour Acyclicity — DAG）
-- **定义**：定义出站依赖有向图 $G = (V, E)$，其中 $V = \{o.\text{tag} \mid o \in C.\text{outbounds}\}$，$(u, v) \in E \iff u.\text{detour} = v$。则 $G$ 必须满足：
-  1. $\forall (u, v) \in E: v \in V \land u \neq v$（无悬空、无自环）；
-  2. $G$ 中不存在任意长度 $k \ge 2$ 的有向环 $v_0 \to v_1 \to \dots \to v_{k-1} \to v_0$。
-- **发现的反例**：
-  - `apply_chain_proxies_and_transport` 原实现仅在循环前快照一次 `existing_detours` 且只检查 2 跳环，当用户配置 2 条互指规则或 3 跳闭环（`Node-A → Node-B`, `Node-B → Node-C`, `Node-C → Node-A`）时会产出无限死循环配置导致 `sing-box` 崩溃。
-- **修复与验证**：
-  - [singbox-compiler/src/lib.rs](../../crates/singbox-compiler/src/lib.rs) 维护动态 `detour_graph` 并在每条规则插入前执行可达性环检测 `would_create_cycle`；
-  - [diff_and_guard.rs](../../crates/singbox-compiler/src/diff_and_guard.rs) 在 `verify_referential_integrity` 中加入全图 DFS 任意长度环路检测；
-  - 单测 `enforces_i6_detour_dag_prevents_multi_hop_cycles_utf8_diff_and_rule_lab_detour` 实测证明 3 跳闭环被编译器自动拒收且校验器可精准检出任意手工注入的环路。
+4. **快照和内核实例一致性 I4**
+   读取已发布快照不获取操作锁，也不执行进程或系统 I/O。克隆成本与快照大小有关。退出检查在持有操作锁时观察并清理同一子进程，其他由该锁保护的启停在两步间无法替换内核。桌面状态可合并中间值，忙时仍能读取最新已提交快照。
 
-### I7 · 受保护进程终止安全边界（Protected Process Termination Safety）
-- **定义**：本地端口释放（`kill_local_process(pid)`）必须严格满足：
-  $$\text{pid} \notin \{0, 1, \text{self\_pid}, \text{active\_singbox\_pid}, \text{active\_tun\_pid}\}$$
-  且前端必须提供显式二次确认（带自动超时重置），防止误杀自身代理内核或关键系统进程。
-- **发现的反例**：
-  - 原实现未将 NodalRoute 托管的 `sing-box` 与 TUN 守护进程 PID 纳入保护集合，且前端点击「释放端口」立即触发 `SIGTERM` 无二次确认。
-- **修复与验证**：
-  - [local-net/src/sockets.rs](../../crates/local-net/src/sockets.rs) 与 [orchestrator/src/lib.rs](../../crates/orchestrator/src/lib.rs) 强制拦截 `0`/`1`/自身/内核/TUN PID；单测 `enforces_i7_refuses_protected_pids` 通过；
-  - [LocalNetworkPage.tsx](../../apps/desktop/src/pages/LocalNetworkPage.tsx) 升级为内联「确认终止 / 取消」4 秒自动复位交互。
+5. **订阅与 JS 资源边界 I5**
+   设已缓冲订阅字节数为 `b`，初始 `b = 0`。下一块长度为 `c`，仅在 `0 ≤ c ≤ 16 MiB − b` 时追加，因此归纳得 `0 ≤ b ≤ 16 MiB`。HTTP 库自身的传输缓冲在此证明范围之外。JS 的输出上限为 32 MiB，旧生代堆参数为 256 MiB，V8 脚本超时为 500 ms，Rust 监控截止为约 1.5 秒并尝试终止回收子进程。进程调度与内存总量在这些参数的证明范围之外。VM 用于限制脚本运行能力。脚本来源仍须可信。[Node.js VM](https://nodejs.org/api/vm.html)
 
----
+6. **链式代理有向无环 I6**
+   假设当前 detour 图是 DAG。把 `u` 的出边替换为 `u → v` 只能创建包含新边的环。该环存在当且仅当 `v` 原先可达 `u`。编译器依配置顺序检查可达性后再替换，保持这一归纳条件。跳转缓存的证明及穷举范围见[本轮报告](REVIEW-2026-12-15.md)。末端守卫还检查输入已经存在的 detour 环。证明覆盖 detour 边。混合 selector 成员和 detour 的组合、外部规则集与引擎实际选择仍需真实内核验证。
 
-## 二、性能优化汇总（实测架构级提速）
+7. **单进程信号 I7**
+   只有范围在 `[2, i32::MAX]`、不等于自身且不在托管 PID 集合中的整数才可到达信号调用。正数保证系统调用寻址单进程。PID 的观察和发送之间由操作锁保护托管状态。普通外部进程的 PID 复用需要身份校验才可进一步消除。
 
-| 路径 | 优化前 | 优化后 | 收益 |
-| --- | --- | --- | --- |
-| 启动本地网络态势初始化 | 3 次并行 IPC，内部重复执行 2 遍全量网卡/ARP/Tailscale + `lsof`（~25 个子进程） | 单趟 `get_local_overview_bundle` + 5s TTL 缓存，切入 `本地网络 ⌘6` 命中缓存 `<1ms` | **>100x 切页响应 / 减少 >60% 启动子进程** |
-| `local-net::inspect_local_network` | 7 个 macOS 系统命令串行执行（~320ms） | `std::thread::scope` 并发执行 7 个探测（~55ms） | **5–6x 提速** |
-| `local-net::inspect_tls_cert` | 串行执行 2 次 `openssl s_client` 完整 TLS 握手 | 单次 `openssl s_client` 同时提取协议/套件/校验码与 PEM 证书 | **2x 提速 / 减半网络往返** |
-| `local-net::scan_lan_devices` | 先扫 `/24` → 再跑 `dns-sd` → 每设备串行探 6 端口（~2.6s） | `/24` ARP 探测与 Bonjour 并发 + 全局信号量并发端口探测（~1.0s） | **2.5–3x 提速** |
-| 前端 1 秒遥测流量更新 | 每秒触发 `App` 及全部 7 个保活页 + `SettingsModal`（5,500+ 行组件）全量重渲染 | 全量 7 页面 + `SettingsModal` `React.memo` + `useCallback` + `snapshotRef` 稳定回调，后台页 0 重渲染 | **10–50x 减少 React 帧开销** |
-| `get_snapshot()` 读取 | 可能被持锁的 `sing-box check`/启动阻塞数秒 | `watch::Receiver::borrow()`，$O(1)$ 无阻塞 | **无限降延迟** |
-| `preview_compile` / `Rule Lab` | 每次重解析 YAML + 冷启动 Node | 内容寻址 SHA-256 内存缓存命中（$O(1)$） | **>100x 提速** |
-| 节点批量测速 | N 次串行 IPC | Rust 内 10 并发 + HTTP Keep-Alive 连接池 (`test_proxies_batch`) | **5–10x 提速** |
+8. **界面任务隔离与状态有效期 I8**
+   当 `dialog:modal` 存在时，背景元素由浏览器置为惰性，窗口快捷键也提前返回。紧急还原的界面入口打开确认，只有确认按钮发 IPC。每个运行内核的连接查询有一个活动请求，同一身份的调用共享请求，提交结果前再次核对身份。IME 合成期间，命令面板忽略 Enter 和方向键。
+
+## 上一轮性能实测
+
+Apple Silicon macOS，Rust `--release`，每组 7 次取中位数。使用合成 SOCKS 配置，每个节点有独立落地规则，并共享同一个直接可达的上游节点。前后使用相同输入。整条编译计时包含 JSON 解析、规则注入、检查、序列化和摘要。三组前后输出 SHA-256 相同。独立阶段基准在计时外复制输入，并做 JSON 结构相等断言。
+
+| 输入 | 完整编译前 | 完整编译后 | 加速 |
+| --- | ---: | ---: | ---: |
+| 1,000 条链式规则 | 10.60 ms | 2.64 ms | 4.0× |
+| 10,000 条链式规则 | 705.36 ms | 11.02 ms | 64.0× |
+| 20,000 条链式规则 | 2,806.50 ms | 21.77 ms | 128.9× |
+
+独立阶段 10,000 条规则从 1,149.18 ms 降至 3.05 ms，约 376×。对 `N` 个节点与 `R` 条规则，查找成本由 `O(NR)` 降至期望 `O(N+R)`。完整处理仍包含每条规则的图可达性检查。长 detour 链、前端启动和线上转发延迟需要各自独立基准。
+
+## 上一轮验收记录
+
+- Rust 工作区 65 项测试通过，包含流式订阅、账本恢复故障注入、编译与 Rule Lab、环回转发及内核异常退出。严格 Clippy、TypeScript 校验与 Vite production build 通过。
+- Chromium 在 880 × 600 窗口使用模拟 IPC 验证弹窗焦点、IME Enter、方向键、搜索、上下文菜单、还原确认及失败反馈。
+- 用独立空 vault 启动 macOS 原生 Tauri 窗口。通过实际 WebView 检查设置加载、快捷键、命令面板方向键选择和还原确认的取消路径。
+
+## 上一轮记录的边界
+
+- 特权 TUN 的二进制与配置仍依赖用户拥有的存储路径。提权前校验摘要只能证明读取时的内容，无法证明 launchd 后续打开同一路径时的内容。完整收敛需要根用户拥有的制品与配置、可验证的升级和回滚，以及真机授权与卸载验收。
+- 订阅同步涉及多个独立原子文件。跨文件提交在断电或中途写入失败时尚无事务级保证。真实内核预检失败及进程异常退出由现有集成测试覆盖一部分，端到端断电恢复仍待验收。
+- Rule Lab 对远程 rule-set、运行时策略组选中项、嗅探和解析结果只作有限模拟。DNS、TUN 的真实授权、休眠唤醒与切网仍须对照 macOS 和 sing-box 的实际状态。现有集成测试使用可控内核替身，仓库未附带真实 sing-box。
+- 当前恢复账本按应用实例的操作锁串行。多个独立进程同时打开同一个 vault，以及其他工具在系统调用间抢写，尚无跨应用排他保证。
+
+## 2026-12-16 网络偏好实机复验
+
+macOS 27.3，Apple Silicon，sing-box 1.14.9。使用独立的临时 launchd 服务、校验过的内核副本和本地测试端点。只将保留测试网段交给 TUN，关闭本次测试的原生 DNS 配置，未接管默认路由。
+
+| 检查 | 观察 |
+| --- | --- |
+| TUN 与排除网段 | 首次运行时网卡已创建，UDP 正常，TCP DNS 和 HTTP 超时。修复后 `172.19.0.2` 和 `192.0.2.165` 经测试网卡，`172.19.0.4`、排除的 `192.0.2.166` 和默认路由仍经物理接口。MTU 1440，mixed 栈，收发错误计数均为 0。 |
+| DNS 与嗅探 | UDP 和 TCP 查同一自定义 Hosts 记录都返回 `127.0.0.42`。向 IP 发送 HTTP 请求，内核嗅探出测试域名，按域名规则转到本地服务并收到 200。另有关闭嗅探的反向用例。 |
+| 代理绕过 | 实际 Wi-Fi 服务上通过原有恢复账本更新规则。CFNetwork 对精确域名的 HTTP 和 HTTPS 均选直连，添加通配符后子域名也选直连，未匹配的对照域名仍走原代理。恢复后原代理设置和账本字节一致。 |
+| 链式代理 | 两个独立的本地 HTTP CONNECT 监听器依次转发到目标端点，校验请求和返回数据。 |
+
+网段不变量为 `实际排除集合 = 用户及共存规则排除集合 ∖ 网卡自身网段`。CIDR 相交时必有一方包含另一方。每次将包含网卡的父网段平分，保留不含网卡的一半并继续拆分另一半，直至到达网卡前缀。所有保留段互不重叠，与网卡网段重聚合后等于原父网段。对应 IPv4 和 IPv6 回归见 `tun_exclusions_preserve_peer_routes_and_all_other_lan_addresses`。
+
+退出后已核对原代理、DNS、默认路由、网卡列表及 IPv4/IPv6 网络路由，测试服务和临时网卡均已移除。实测不覆盖全机默认路由切换、公网订阅、休眠唤醒或持久安装生命周期。取消授权以模拟启动错误配合真实 SOCKS 连接验证。

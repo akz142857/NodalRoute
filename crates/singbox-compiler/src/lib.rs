@@ -1,15 +1,20 @@
+mod chain;
 pub mod clash_translator;
 pub mod diff_and_guard;
+mod internal_dns;
+pub use internal_dns::validate_internal_dns;
 pub mod js_sandbox;
 pub mod override_engine;
 pub mod rule_lab;
 pub mod uri_parser;
 
+use core_model::profile::{TUN_IPV4, TUN_IPV6};
 use core_model::{
     AppRouteAction, AppSettings, CompilationOutput, DnsMode, DnsOverrideSettings, FailureStage,
     OverrideKind, OverrideLayer, OverrideScope, ProvenanceOrigin, RouteError, RouteResult,
     RoutingMode, SniffSettings, SourceKind,
 };
+use ipnet::IpNet;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -31,7 +36,9 @@ pub fn detect_source_kind(raw: &str) -> SourceKind {
     if trimmed.starts_with('{') {
         return SourceKind::SingBoxJson;
     }
-    if trimmed.contains("proxies:") || trimmed.contains("proxy-groups:") || trimmed.contains("rules:")
+    if trimmed.contains("proxies:")
+        || trimmed.contains("proxy-groups:")
+        || trimmed.contains("rules:")
     {
         return SourceKind::ClashYaml;
     }
@@ -73,6 +80,12 @@ pub fn compile_profile(
                 RouteError::new(FailureStage::ParseSource, "Invalid sing-box JSON profile")
                     .with_detail(e.to_string())
             })?;
+            if !val.is_object() {
+                return Err(RouteError::new(
+                    FailureStage::ParseSource,
+                    "sing-box JSON profile must be an object",
+                ));
+            }
             (
                 val,
                 ProvenanceOrigin::RawProfile {
@@ -104,8 +117,24 @@ pub fn compile_profile(
 
     let mut injected_rules: Vec<(String, ProvenanceOrigin)> = Vec::new();
 
+    // Native profiles may legally omit route or route.rules. Give injected rules
+    // a home without silently repairing malformed user-supplied objects.
+    if (settings.sniff.enabled
+        || settings.dns_override.enabled
+        || runtime.is_some_and(|rt| rt.enable_tun))
+        && let Some(route) = doc
+            .as_object_mut()
+            .unwrap()
+            .entry("route")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+    {
+        route.entry("rules").or_insert_with(|| json!([]));
+    }
+
     // Apply structured settings (log level, DNS override/FakeIP/Hosts, Sniff exclusions)
     apply_structured_settings(&mut doc, settings, &mut injected_rules);
+    internal_dns::apply(&mut doc, &settings.dns_override.internal)?;
 
     // Apply enabled overrides in deterministic order: Global first, then Profile-specific.
     let mut ordered: Vec<&OverrideLayer> = overrides.iter().filter(|o| o.enabled).collect();
@@ -148,12 +177,34 @@ pub fn compile_profile(
 
     // Apply runtime safety & local inbound/API constraints
     if let Some(rt) = runtime {
+        if doc.get("inbounds").is_some_and(|v| !v.is_array())
+            || doc.get("experimental").is_some_and(|v| !v.is_object())
+            || doc
+                .pointer("/experimental/clash_api")
+                .is_some_and(|v| !v.is_object())
+            || !rt
+                .clash_api_addr
+                .parse::<std::net::SocketAddr>()
+                .is_ok_and(|addr| {
+                    addr.ip().is_loopback() && addr.port() != 0 && addr.port() != rt.mixed_port
+                })
+            || rt.clash_api_secret.is_empty()
+            || rt.mixed_port == 0
+        {
+            return Err(RouteError::new(
+                FailureStage::SchemaGuard,
+                "Invalid runtime inbound or Clash API settings",
+            ));
+        }
         inject_runtime_settings(&mut doc, rt, settings, &mut injected_rules);
     } else {
         // Still apply configured mixed_port safely when previewing
         inject_preview_ports(&mut doc, settings);
     }
 
+    // A missing node, a cycle or a later override can invalidate a configured chain.
+    // Check the final graph rather than reporting the user's intent as applied.
+    chain::check_result(&doc, &settings.chain_proxies, &mut warnings);
     warnings.extend(diff_and_guard::run_schema_guards(&doc));
 
     let provenance = diff_and_guard::build_rule_provenance(&doc, &default_origin, &injected_rules);
@@ -236,30 +287,29 @@ fn apply_structured_settings(
     // 3. Sniff control & Apple Push / Telegram exclusions
     apply_sniff_settings(doc, &settings.sniff, injected_rules);
 
-    // 4. Optional QUIC (UDP/443) rejection to force reliable HTTP/2 over TLS/TCP
-    if settings.block_quic {
-        apply_block_quic(doc, injected_rules);
-    }
-
-    // 4b. Optional zero-latency Ad & Background Telemetry Tracker domain shield
-    if settings.block_ads_telemetry {
-        apply_ads_telemetry_shield(doc, injected_rules);
-    }
-
-    // 5. Visual Chain-Proxy Landing Rules (`landing_tag.detour = transit_tag`) & TCP Fast Open
+    // 4. Visual Chain-Proxy Landing Rules (`landing_tag.detour = transit_tag`) & TCP Fast Open
     apply_chain_proxies_and_transport(doc, settings);
 
-    // 6. Inject real `clash_mode` rules (route + DNS) so Rule / Global / Direct all genuinely work in sing-box
+    // 5. Inject real `clash_mode` rules (route + DNS) so Rule / Global / Direct all genuinely work in sing-box
     ensure_clash_mode_rules(doc, injected_rules);
 
-    // 7. Per-process outbound firewall & routing rules (`process_name` -> Proxy / Direct / Block)
+    // 6. Per-process outbound firewall & routing rules (`process_name` -> Proxy / Direct / Block)
     apply_app_route_rules(doc, settings, injected_rules);
 
-    // 7b. Tier-0 Core AI Stability Guard (Anthropic / OpenAI / Google Gemini / Google Antigravity)
+    // 7. Tier-0 Core AI Stability Guard (Anthropic / OpenAI / Google Gemini / Google Antigravity)
     apply_ai_core_stability(doc, settings, injected_rules);
 
     // 8. Priority Tailscale Coexistence (CGNAT 100.64.0.0/10 direct bypass + MagicDNS 100.100.100.100 routing)
     apply_tailscale_coexistence(doc, settings, injected_rules);
+
+    // Insert opt-in rejects last, directly after DNS and sniffing. Inserting
+    // them earlier hides the LAN exception from the mode-placement pass.
+    if settings.block_quic {
+        apply_block_quic(doc, injected_rules);
+    }
+    if settings.block_ads_telemetry {
+        apply_ads_telemetry_shield(doc, injected_rules);
+    }
 }
 
 const CORE_AI_DOMAINS: &[&str] = &[
@@ -286,6 +336,20 @@ const CORE_AI_DOMAINS: &[&str] = &[
     "autopush-cloudcode-pa.googleapis.com",
     "oauth2.googleapis.com",
 ];
+
+// All injected routing policies must agree on where the mode switches live.
+// Otherwise a private-address exception can make a later pass insert its
+// own rule *before* both switches.
+fn is_route_preamble(rule: &Value) -> bool {
+    matches!(
+        rule.get("action").and_then(Value::as_str),
+        Some("sniff" | "hijack-dns")
+    ) || rule.get("protocol").and_then(Value::as_str) == Some("dns")
+}
+
+fn precedes_mode(rule: &Value) -> bool {
+    is_route_preamble(rule) || rule.get("ip_is_private").and_then(Value::as_bool) == Some(true)
+}
 
 fn apply_ai_core_stability(
     doc: &mut Value,
@@ -325,7 +389,9 @@ fn apply_ai_core_stability(
 
     // 1. Pin all 4 core AI ecosystems to the AI/Proxy outbound group (after clash_mode:direct & per-app rules)
     if let Some(target_tag) = ai_target_tag
-        && let Some(rules) = doc.pointer_mut("/route/rules").and_then(|v| v.as_array_mut())
+        && let Some(rules) = doc
+            .pointer_mut("/route/rules")
+            .and_then(|v| v.as_array_mut())
     {
         let already = rules.iter().any(|r| {
             r.get("domain_suffix")
@@ -333,20 +399,15 @@ fn apply_ai_core_stability(
                 .is_some_and(|arr| arr.iter().any(|d| d.as_str() == Some("antigravity.google")))
         });
         if !already {
-            let mut insert_idx = 0usize;
-            while insert_idx < rules.len() {
-                let r = &rules[insert_idx];
-                let is_preamble = r.get("action").and_then(|v| v.as_str()) == Some("sniff")
-                    || r.get("protocol").and_then(|v| v.as_str()) == Some("dns")
-                    || r.get("protocol").and_then(|v| v.as_str()) == Some("quic")
-                    || r.get("clash_mode").is_some()
-                    || r.get("process_name").is_some();
-                if is_preamble {
-                    insert_idx += 1;
-                } else {
-                    break;
-                }
-            }
+            let insert_idx = rules
+                .iter()
+                .take_while(|r| {
+                    precedes_mode(r)
+                        || r.get("protocol").and_then(Value::as_str) == Some("quic")
+                        || r.get("clash_mode").is_some()
+                        || r.get("process_name").is_some()
+                })
+                .count();
             let ai_rule = json!({
                 "domain_suffix": CORE_AI_DOMAINS,
                 "action": "route",
@@ -431,23 +492,22 @@ fn apply_app_route_rules(
         })
         .unwrap_or_else(|| "direct".to_string());
 
-    let Some(rules) = doc.pointer_mut("/route/rules").and_then(|v| v.as_array_mut()) else {
+    let Some(rules) = doc
+        .pointer_mut("/route/rules")
+        .and_then(|v| v.as_array_mut())
+    else {
         return;
     };
 
-    // Insert right after protocol:dns / sniff / clash_mode:direct so per-app rules work in Rule & Global modes
-    let mut insert_idx = 0usize;
-    while insert_idx < rules.len() {
-        let r = &rules[insert_idx];
-        let is_preamble = r.get("action").and_then(|v| v.as_str()) == Some("sniff")
-            || r.get("protocol").and_then(|v| v.as_str()) == Some("dns")
-            || r.get("clash_mode").and_then(|v| v.as_str()) == Some("direct");
-        if is_preamble {
-            insert_idx += 1;
-        } else {
-            break;
-        }
-    }
+    // Explicit process blocks still apply to LAN and direct traffic. Routing
+    // preferences apply in Rule and Global mode, after the Direct switch.
+    let block_idx = rules.iter().take_while(|r| is_route_preamble(r)).count();
+    let mut route_idx = rules
+        .iter()
+        .take_while(|r| {
+            precedes_mode(r) || r.get("clash_mode").and_then(Value::as_str) == Some("direct")
+        })
+        .count();
 
     for rule in enabled_rules.into_iter().rev() {
         let pname = rule.process_name.trim().to_string();
@@ -468,7 +528,12 @@ fn apply_app_route_rules(
             }),
         };
         injected_rules.push((val.to_string(), ProvenanceOrigin::RuntimeInjected));
-        rules.insert(insert_idx, val);
+        if matches!(rule.action, AppRouteAction::Block) {
+            rules.insert(block_idx, val);
+            route_idx += 1;
+        } else {
+            rules.insert(route_idx, val);
+        }
     }
 }
 
@@ -483,7 +548,9 @@ fn apply_tailscale_coexistence(
 
     // 1. Bypass Tailscale CGNAT (100.64.0.0/10 & fd7a:115c:a1e0::/48) BEFORE clash_mode:global
     if settings.tailscale.bypass_cgnat
-        && let Some(rules) = doc.pointer_mut("/route/rules").and_then(|v| v.as_array_mut())
+        && let Some(rules) = doc
+            .pointer_mut("/route/rules")
+            .and_then(|v| v.as_array_mut())
     {
         let already = rules.iter().any(|r| {
             r.get("ip_cidr")
@@ -491,17 +558,14 @@ fn apply_tailscale_coexistence(
                 .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("100.64.0.0/10")))
         });
         if !already {
-            let mut insert_idx = 0usize;
-            while insert_idx < rules.len() {
-                let r = &rules[insert_idx];
-                let is_preamble = r.get("action").and_then(|v| v.as_str()) == Some("sniff")
-                    || r.get("protocol").and_then(|v| v.as_str()) == Some("dns");
-                if is_preamble {
-                    insert_idx += 1;
-                } else {
-                    break;
-                }
-            }
+            let insert_idx = rules
+                .iter()
+                .take_while(|r| {
+                    is_route_preamble(r)
+                        || (r.get("process_name").is_some()
+                            && r.get("action").and_then(Value::as_str) == Some("reject"))
+                })
+                .count();
             let ts_rule = json!({
                 "ip_cidr": ["100.64.0.0/10", "fd7a:115c:a1e0::/48"],
                 "action": "route",
@@ -572,7 +636,10 @@ fn apply_ads_telemetry_shield(
     doc: &mut Value,
     injected_rules: &mut Vec<(String, ProvenanceOrigin)>,
 ) {
-    let Some(rules) = doc.pointer_mut("/route/rules").and_then(|v| v.as_array_mut()) else {
+    let Some(rules) = doc
+        .pointer_mut("/route/rules")
+        .and_then(|v| v.as_array_mut())
+    else {
         return;
     };
     let tracker_domains = [
@@ -603,15 +670,7 @@ fn apply_ads_telemetry_shield(
     if already {
         return;
     }
-    let mut insert_idx = 0usize;
-    while insert_idx < rules.len() {
-        let action = rules[insert_idx].get("action").and_then(|v| v.as_str());
-        if matches!(action, Some("sniff" | "hijack-dns")) {
-            insert_idx += 1;
-        } else {
-            break;
-        }
-    }
+    let insert_idx = rules.iter().take_while(|r| is_route_preamble(r)).count();
     let shield_rule = json!({
         "domain_suffix": tracker_domains,
         "action": "reject"
@@ -620,11 +679,11 @@ fn apply_ads_telemetry_shield(
     rules.insert(insert_idx, shield_rule);
 }
 
-fn apply_block_quic(
-    doc: &mut Value,
-    injected_rules: &mut Vec<(String, ProvenanceOrigin)>,
-) {
-    let Some(rules) = doc.pointer_mut("/route/rules").and_then(|v| v.as_array_mut()) else {
+fn apply_block_quic(doc: &mut Value, injected_rules: &mut Vec<(String, ProvenanceOrigin)>) {
+    let Some(rules) = doc
+        .pointer_mut("/route/rules")
+        .and_then(|v| v.as_array_mut())
+    else {
         return;
     };
     let already = rules.iter().any(|r| {
@@ -634,15 +693,7 @@ fn apply_block_quic(
     if already {
         return;
     }
-    let mut insert_idx = 0usize;
-    while insert_idx < rules.len() {
-        let action = rules[insert_idx].get("action").and_then(|v| v.as_str());
-        if matches!(action, Some("sniff" | "hijack-dns")) {
-            insert_idx += 1;
-        } else {
-            break;
-        }
-    }
+    let insert_idx = rules.iter().take_while(|r| is_route_preamble(r)).count();
     let quic_rule = json!({ "protocol": "quic", "action": "reject" });
     injected_rules.push((quic_rule.to_string(), ProvenanceOrigin::RuntimeInjected));
     rules.insert(insert_idx, quic_rule);
@@ -653,65 +704,8 @@ fn apply_chain_proxies_and_transport(doc: &mut Value, settings: &AppSettings) {
         return;
     };
 
-    // Snapshot valid tags and live detour graph to enforce Invariant I1 & I6 (strict DAG, zero cycles of any length)
-    let valid_tags: std::collections::HashSet<String> = outbounds
-        .iter()
-        .filter_map(|o| o.get("tag").and_then(|v| v.as_str()).map(|s| s.to_string()))
-        .collect();
-    let mut detour_graph: std::collections::HashMap<String, String> = outbounds
-        .iter()
-        .filter_map(|o| {
-            let tag = o.get("tag")?.as_str()?.to_string();
-            let det = o.get("detour")?.as_str()?.to_string();
-            Some((tag, det))
-        })
-        .collect();
-
-    let would_create_cycle =
-        |from: &str, to: &str, graph: &std::collections::HashMap<String, String>| -> bool {
-            let mut cur = to;
-            let mut hops = 0usize;
-            while let Some(next) = graph.get(cur) {
-                if next == from {
-                    return true;
-                }
-                cur = next.as_str();
-                hops += 1;
-                if hops > graph.len() + 1 {
-                    return true;
-                }
-            }
-            false
-        };
-
-    for rule in &settings.chain_proxies {
-        if !rule.enabled {
-            continue;
-        }
-        let landing = rule.landing_tag.trim();
-        let transit = rule.transit_tag.trim();
-        if landing.is_empty()
-            || transit.is_empty()
-            || landing == transit
-            || transit == "direct"
-            || !valid_tags.contains(landing)
-            || !valid_tags.contains(transit)
-        {
-            continue;
-        }
-        // Formal I6 guard: reject any edge that creates a cycle of length k >= 2 (A->B->...->A)
-        if would_create_cycle(landing, transit, &detour_graph) {
-            continue;
-        }
-        if let Some(target_ob) = outbounds
-            .iter_mut()
-            .find(|o| o.get("tag").and_then(|v| v.as_str()) == Some(landing))
-            && let Some(ty) = target_ob.get("type").and_then(|v| v.as_str())
-            && !matches!(ty, "selector" | "urltest" | "direct" | "block" | "dns")
-        {
-            target_ob["detour"] = Value::String(transit.to_string());
-            detour_graph.insert(landing.to_string(), transit.to_string());
-        }
+    if settings.chain_proxies.iter().any(|rule| rule.enabled) {
+        chain::apply(outbounds, &settings.chain_proxies);
     }
 
     if settings.tcp_fast_open {
@@ -727,10 +721,7 @@ fn apply_chain_proxies_and_transport(doc: &mut Value, settings: &AppSettings) {
     }
 }
 
-fn ensure_clash_mode_rules(
-    doc: &mut Value,
-    injected_rules: &mut Vec<(String, ProvenanceOrigin)>,
-) {
+fn ensure_clash_mode_rules(doc: &mut Value, injected_rules: &mut Vec<(String, ProvenanceOrigin)>) {
     let global_target = doc
         .get("outbounds")
         .and_then(|v| v.as_array())
@@ -765,21 +756,13 @@ fn ensure_clash_mode_rules(
                 .any(|o| o.get("tag").and_then(|t| t.as_str()) == Some("direct"))
         });
 
-    if let Some(rules) = doc.pointer_mut("/route/rules").and_then(|v| v.as_array_mut()) {
+    if let Some(rules) = doc
+        .pointer_mut("/route/rules")
+        .and_then(|v| v.as_array_mut())
+    {
         let has_clash_mode = rules.iter().any(|r| r.get("clash_mode").is_some());
         if !has_clash_mode {
-            // Place right after sniff, hijack-dns, and ip_is_private so LAN/Tailscale stays reachable in Global mode
-            let mut insert_idx = 0usize;
-            while insert_idx < rules.len() {
-                let r = &rules[insert_idx];
-                let action = r.get("action").and_then(|v| v.as_str());
-                let is_private = r.get("ip_is_private").and_then(|v| v.as_bool()) == Some(true);
-                if matches!(action, Some("sniff" | "hijack-dns")) || is_private {
-                    insert_idx += 1;
-                } else {
-                    break;
-                }
-            }
+            let insert_idx = rules.iter().take_while(|r| precedes_mode(r)).count();
             if let Some(ref target) = global_target
                 && target != "direct"
             {
@@ -838,13 +821,16 @@ fn apply_sniff_settings(
     sniff: &SniffSettings,
     injected_rules: &mut Vec<(String, ProvenanceOrigin)>,
 ) {
-    let Some(rules) = doc.pointer_mut("/route/rules").and_then(|v| v.as_array_mut()) else {
+    let Some(rules) = doc
+        .pointer_mut("/route/rules")
+        .and_then(|v| v.as_array_mut())
+    else {
         return;
     };
 
     rules.retain(|r| {
-        !(r.get("action").and_then(|v| v.as_str()) == Some("sniff")
-            && r.as_object().is_some_and(|m| m.len() <= 2))
+        r.get("action").and_then(|v| v.as_str()) != Some("sniff")
+            || (sniff.enabled && r.as_object().is_some_and(|m| m.len() > 2))
     });
 
     if !sniff.enabled {
@@ -886,7 +872,11 @@ fn apply_sniff_settings(
 
     let mut sniff_rule = Map::new();
     if sub_rules.len() == 1 {
-        if let Some(obj) = sub_rules.into_iter().next().and_then(|v| v.as_object().cloned()) {
+        if let Some(obj) = sub_rules
+            .into_iter()
+            .next()
+            .and_then(|v| v.as_object().cloned())
+        {
             for (k, v) in obj {
                 sniff_rule.insert(k, v);
             }
@@ -1001,7 +991,8 @@ fn apply_dns_override(doc: &mut Value, dns_cfg: &DnsOverrideSettings, enable_ipv
             }
         });
         if enable_ipv6 && !dns_cfg.fakeip_inet6_range.trim().is_empty() {
-            fakeip_srv["inet6_range"] = Value::String(dns_cfg.fakeip_inet6_range.trim().to_string());
+            fakeip_srv["inet6_range"] =
+                Value::String(dns_cfg.fakeip_inet6_range.trim().to_string());
         }
         servers.push(fakeip_srv);
 
@@ -1015,9 +1006,8 @@ fn apply_dns_override(doc: &mut Value, dns_cfg: &DnsOverrideSettings, enable_ipv
             if trimmed.is_empty() {
                 continue;
             }
-            let is_suffix = trimmed.starts_with("+.")
-                || trimmed.starts_with("*.")
-                || trimmed.starts_with('.');
+            let is_suffix =
+                trimmed.starts_with("+.") || trimmed.starts_with("*.") || trimmed.starts_with('.');
             let clean = trimmed
                 .trim_start_matches("+.")
                 .trim_start_matches("*.")
@@ -1061,7 +1051,10 @@ fn apply_dns_override(doc: &mut Value, dns_cfg: &DnsOverrideSettings, enable_ipv
             if !remote_suffix.is_empty() {
                 r.insert("domain_suffix".to_string(), Value::Array(remote_suffix));
             }
-            r.insert("server".to_string(), Value::String("remote-dns".to_string()));
+            r.insert(
+                "server".to_string(),
+                Value::String("remote-dns".to_string()),
+            );
             rules.push(Value::Object(r));
         }
 
@@ -1176,6 +1169,44 @@ fn inject_preview_ports(doc: &mut Value, settings: &AppSettings) {
     }
 }
 
+/// sing-tun subtracts exclusions *after* adding the Darwin interface routes.
+/// Splitting only the branch that contains the interface keeps the rest of
+/// each LAN exclusion intact, even for the default 172.16/12 and fc00::/7.
+fn tun_exclusions(items: &[String], ipv6: bool) -> Vec<String> {
+    let v4 = TUN_IPV4.parse::<IpNet>().unwrap().trunc();
+    let v6 = TUN_IPV6.parse::<IpNet>().unwrap().trunc();
+    let mut out = Vec::new();
+    for item in items {
+        if !ipv6 && item.contains(':') {
+            continue;
+        }
+        let Ok(net) = item.parse::<IpNet>() else {
+            // Leave invalid input visible to the kernel's preflight check.
+            out.push(item.clone());
+            continue;
+        };
+        let link = if net.addr().is_ipv4() { v4 } else { v6 };
+        if link.contains(&net) {
+            continue;
+        }
+        if !net.contains(&link) {
+            out.push(item.clone());
+            continue;
+        }
+        let mut branch = net.trunc();
+        while branch.prefix_len() < link.prefix_len() {
+            for half in branch.subnets(branch.prefix_len() + 1).unwrap() {
+                if half.contains(&link) {
+                    branch = half;
+                } else {
+                    out.push(half.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
 fn inject_runtime_settings(
     doc: &mut Value,
     rt: &RuntimeInjection,
@@ -1183,6 +1214,16 @@ fn inject_runtime_settings(
     injected_rules: &mut Vec<(String, ProvenanceOrigin)>,
 ) {
     let listen = if rt.allow_lan { "0.0.0.0" } else { "127.0.0.1" };
+
+    // A native profile may not have pinned an outbound interface. Don't let
+    // its own connections follow the new default route back into the TUN.
+    if rt.enable_tun
+        && settings.tun.auto_route
+        && let Some(route) = doc.get_mut("route").and_then(Value::as_object_mut)
+        && !route.contains_key("default_interface")
+    {
+        route.entry("auto_detect_interface").or_insert(json!(true));
+    }
 
     // Ensure mixed inbound exists and uses controlled loopback/port
     let inbounds = doc
@@ -1213,6 +1254,25 @@ fn inject_runtime_settings(
             );
         }
 
+        for inbound in arr.iter_mut().filter_map(Value::as_object_mut) {
+            // Only the recovery-ledger controller may change the OS proxy.
+            inbound.remove("set_system_proxy");
+            if !rt.allow_lan
+                && inbound
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|ty| matches!(ty, "mixed" | "socks" | "http"))
+            {
+                let loopback = inbound
+                    .get("listen")
+                    .and_then(Value::as_str)
+                    .and_then(|host| host.parse::<std::net::IpAddr>().ok())
+                    .is_some_and(|ip| ip.is_loopback());
+                if !loopback {
+                    inbound.insert("listen".into(), json!("127.0.0.1"));
+                }
+            }
+        }
         if rt.enable_tun {
             let tun_cfg = &settings.tun;
             let stack = if tun_cfg.stack.trim().is_empty() {
@@ -1221,9 +1281,9 @@ fn inject_runtime_settings(
                 tun_cfg.stack.trim()
             };
             let addresses = if settings.enable_ipv6 {
-                json!(["172.19.0.1/30", "fd00::1/126"])
+                json!([TUN_IPV4, TUN_IPV6])
             } else {
-                json!(["172.19.0.1/30"])
+                json!([TUN_IPV4])
             };
             let mut tun_obj = json!({
                 "type": "tun",
@@ -1249,19 +1309,14 @@ fn inject_runtime_settings(
                 if !exclude_list.iter().any(|s| s == "100.64.0.0/10") {
                     exclude_list.push("100.64.0.0/10".to_string());
                 }
-                if settings.enable_ipv6
-                    && !exclude_list.iter().any(|s| s == "fd7a:115c:a1e0::/48")
+                if settings.enable_ipv6 && !exclude_list.iter().any(|s| s == "fd7a:115c:a1e0::/48")
                 {
                     exclude_list.push("fd7a:115c:a1e0::/48".to_string());
                 }
             }
-            let excludes: Vec<Value> = exclude_list
-                .into_iter()
-                .filter(|s| settings.enable_ipv6 || !s.contains(':'))
-                .map(Value::String)
-                .collect();
+            let excludes = tun_exclusions(&exclude_list, settings.enable_ipv6);
             if !excludes.is_empty() {
-                tun_obj["route_exclude_address"] = Value::Array(excludes);
+                tun_obj["route_exclude_address"] = json!(excludes);
             }
             arr.push(tun_obj);
         }
@@ -1274,9 +1329,7 @@ fn inject_runtime_settings(
         .entry("experimental")
         .or_insert_with(|| json!({}));
     if let Some(exp_obj) = exp.as_object_mut() {
-        let clash_api = exp_obj
-            .entry("clash_api")
-            .or_insert_with(|| json!({}));
+        let clash_api = exp_obj.entry("clash_api").or_insert_with(|| json!({}));
         if let Some(api_obj) = clash_api.as_object_mut() {
             api_obj.insert(
                 "external_controller".to_string(),
@@ -1309,7 +1362,8 @@ fn inject_runtime_settings(
         }
     }
 
-    // Ensure hijack-dns exists at head if absent
+    // Protocol matching needs a preceding sniff action. Standard TUN DNS must
+    // also work when sniffing is disabled, restricted to HTTP/TLS or excluded.
     if let Some(rules) = doc
         .pointer_mut("/route/rules")
         .and_then(|v| v.as_array_mut())
@@ -1320,7 +1374,13 @@ fn inject_runtime_settings(
         if !has_hijack {
             let hijack = json!({ "protocol": "dns", "action": "hijack-dns" });
             injected_rules.push((hijack.to_string(), ProvenanceOrigin::RuntimeInjected));
-            rules.insert(0, hijack);
+            let at = rules.iter().take_while(|r| r["action"] == "sniff").count();
+            rules.insert(at, hijack);
+        }
+        if rt.enable_tun && settings.dns_override.enabled {
+            let dns = json!({"inbound": "tun-in", "port": 53, "action": "hijack-dns"});
+            injected_rules.push((dns.to_string(), ProvenanceOrigin::RuntimeInjected));
+            rules.insert(0, dns);
         }
     }
 }
@@ -1382,6 +1442,21 @@ rules:
 "#;
 
     #[test]
+    fn rejects_non_object_json_profile() {
+        let error = compile_profile(
+            "profile",
+            "[]",
+            SourceKind::SingBoxJson,
+            &[],
+            &AppSettings::default(),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error.stage, FailureStage::ParseSource);
+    }
+
+    #[test]
     fn compiles_clash_yaml_with_clash_party_overrides_and_provenance() {
         let global_override = OverrideLayer {
             id: "ov-global".into(),
@@ -1436,7 +1511,10 @@ log!:
 
         assert_eq!(out.compiled_json["log"]["level"], "debug");
         assert_eq!(out.compiled_json["log"]["timestamp"], false);
-        assert_eq!(out.compiled_json["route"]["rules"][0]["domain_suffix"][0], "ads.example.com");
+        assert_eq!(
+            out.compiled_json["route"]["rules"][0]["domain_suffix"][0],
+            "ads.example.com"
+        );
         assert_eq!(
             out.compiled_json["route"]["rules"]
                 .as_array()
@@ -1496,10 +1574,11 @@ log!:
         )
         .unwrap();
 
-        assert!(out2
-            .diff_from_previous
-            .iter()
-            .any(|d| d.path.contains("listen_port")));
+        assert!(
+            out2.diff_from_previous
+                .iter()
+                .any(|d| d.path.contains("listen_port"))
+        );
     }
 
     #[test]
@@ -1533,7 +1612,10 @@ function main(config) {
             None,
         )
         .expect("js override should compile");
-        assert_eq!(out.compiled_json["route"]["rules"][0]["domain"][0], "js-test.example");
+        assert_eq!(
+            out.compiled_json["route"]["rules"][0]["domain"][0],
+            "js-test.example"
+        );
     }
 
     #[test]
@@ -1580,7 +1662,8 @@ function main(config) {
             kind: OverrideKind::JsScript,
             enabled: true,
             order: 1,
-            content: "function main(config) { config.env = process.env.HOME; return config; }".into(),
+            content: "function main(config) { config.env = process.env.HOME; return config; }"
+                .into(),
             remote_url: None,
             updated_at: chrono::Utc::now(),
         };
@@ -1833,8 +1916,8 @@ rule-providers:
     url: https://example.com/list.mrs
   good-srs:
     type: http
-    format: srs
-    url: https://example.com/list.srs
+    interval: 86400
+    url: https://example.com/list.srs?v=2
 rules:
   - RULE-SET,bad-mrs,Proxy
   - RULE-SET,good-srs,Proxy
@@ -1856,6 +1939,10 @@ rules:
         let rs = out.compiled_json["route"]["rule_set"].as_array().unwrap();
         assert_eq!(rs.len(), 1);
         assert_eq!(rs[0]["tag"], "good-srs");
+        assert_eq!(rs[0]["url"], "https://example.com/list.srs?v=2");
+        assert_eq!(rs[0]["update_interval"], "86400s");
+        let status = diff_and_guard::inspect_rule_sets(&out.compiled_json);
+        assert_eq!(status[0].update_interval.as_deref(), Some("86400s"));
 
         // Verify I1 catches duplicate tags, self-references, and dangling DNS references
         let broken = json!({
@@ -1881,6 +1968,243 @@ rules:
         assert!(errs.iter().any(|e| e.contains("ghost-dns")));
         assert!(errs.iter().any(|e| e.contains("ghost-rs")));
         assert!(errs.iter().any(|e| e.contains("ghost-ob")));
+    }
+
+    #[test]
+    fn runtime_requires_a_private_controller_and_owns_all_proxy_listeners() {
+        let rt = RuntimeInjection {
+            mixed_port: 7890,
+            allow_lan: false,
+            clash_api_addr: "127.0.0.1:9090".into(),
+            clash_api_secret: "test".into(),
+            cache_file_path: None,
+            enable_tun: false,
+            tun_stack: "mixed".into(),
+            routing_mode: RoutingMode::Rule,
+        };
+        let compile = |value: Value, runtime: &RuntimeInjection| {
+            compile_profile(
+                "p",
+                &value.to_string(),
+                SourceKind::SingBoxJson,
+                &[],
+                &AppSettings::default(),
+                Some(runtime),
+                None,
+            )
+        };
+        for invalid in [
+            json!({"experimental":true}),
+            json!({"experimental":{"clash_api":[]}}),
+            json!({"inbounds":{}}),
+        ] {
+            assert_eq!(
+                compile(invalid, &rt).unwrap_err().stage,
+                FailureStage::SchemaGuard
+            );
+        }
+        for addr in ["0.0.0.0:9090", "127.0.0.1:7890", "127.0.0.1:0", "[::]:9090"] {
+            assert!(
+                compile(
+                    json!({}),
+                    &RuntimeInjection {
+                        clash_api_addr: addr.into(),
+                        ..rt.clone()
+                    }
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            compile(
+                json!({}),
+                &RuntimeInjection {
+                    clash_api_secret: String::new(),
+                    ..rt.clone()
+                }
+            )
+            .is_err()
+        );
+        let result = compile(
+            json!({"inbounds":[
+                {"type":"mixed","listen":"::","set_system_proxy":true},
+                {"type":"http","listen":"0.0.0.0","set_system_proxy":true},
+                {"type":"socks","listen":"192.168.0.1"},
+                {"type":"mixed","listen":"::"}
+            ]}),
+            &rt,
+        )
+        .unwrap();
+        let listeners = result.compiled_json["inbounds"].as_array().unwrap();
+        assert_eq!(listeners.len(), 4);
+        for item in listeners {
+            assert_eq!(item["listen"], "127.0.0.1");
+            assert!(item.get("set_system_proxy").is_none());
+        }
+    }
+
+    #[test]
+    fn tun_exclusions_preserve_peer_routes_and_all_other_lan_addresses() {
+        for (lan, link) in [("172.16.0.0/12", TUN_IPV4), ("fc00::/7", TUN_IPV6)] {
+            let parent = lan.parse::<IpNet>().unwrap();
+            let link = link.parse::<IpNet>().unwrap().trunc();
+            let pieces: Vec<IpNet> = tun_exclusions(&[lan.into()], true)
+                .iter()
+                .map(|s| s.parse().unwrap())
+                .collect();
+            for p in &pieces {
+                assert!(parent.contains(p));
+                assert!(!p.contains(&link) && !link.contains(p));
+            }
+            let mut union = pieces;
+            union.push(link);
+            assert_eq!(IpNet::aggregate(&union), [parent]);
+        }
+        let custom = ["172.19.0.2/32", "fd00::2/128", "10.0.0.0/8", "not-a-cidr"].map(String::from);
+        assert_eq!(tun_exclusions(&custom, true), ["10.0.0.0/8", "not-a-cidr"]);
+    }
+
+    #[test]
+    fn network_preferences_work_without_a_route_section_and_follow_tun_lifecycle() {
+        let mut s = AppSettings::default();
+        s.dns_override.enabled = true;
+        s.tun.mtu = 1440;
+        s.tun.stack = "system".into();
+        s.tun.interface_name = Some("utun77".into());
+        s.tun.route_exclude_address = vec!["192.0.2.0/24".into()];
+        s.tun.strict_route = true;
+        s.chain_proxies.push(core_model::ChainProxyRule {
+            id: "missing".into(),
+            enabled: true,
+            landing_tag: "unknown".into(),
+            transit_tag: "other".into(),
+        });
+        let compile = |s: &AppSettings, tun| {
+            let rt = RuntimeInjection {
+                mixed_port: 7890,
+                allow_lan: false,
+                clash_api_addr: "127.0.0.1:9090".into(),
+                clash_api_secret: "test".into(),
+                cache_file_path: None,
+                enable_tun: tun,
+                tun_stack: "mixed".into(),
+                routing_mode: RoutingMode::Rule,
+            };
+            compile_profile(
+                "test",
+                r#"{"outbounds":[{"type":"direct","tag":"direct"}]}"#,
+                SourceKind::SingBoxJson,
+                &[],
+                s,
+                Some(&rt),
+                None,
+            )
+            .unwrap()
+        };
+        let normal = compile(&s, false);
+        assert!(
+            normal.compiled_json["route"]
+                .get("auto_detect_interface")
+                .is_none()
+        );
+        assert!(
+            normal
+                .warnings
+                .iter()
+                .any(|w| w.contains("unknown → other"))
+        );
+        assert_eq!(
+            normal.compiled_json["route"]["default_domain_resolver"],
+            "bootstrap-dns"
+        );
+        let rules = normal.compiled_json["route"]["rules"].as_array().unwrap();
+        assert_eq!(rules[0]["action"], "sniff");
+        assert_eq!(rules[1]["action"], "hijack-dns");
+        assert!(
+            !normal.compiled_json["inbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|x| x["type"] == "tun")
+        );
+        s.sniff.enabled = false;
+        let active = compile(&s, true).compiled_json;
+        assert_eq!(active["route"]["auto_detect_interface"], true);
+        let rules = active["route"]["rules"].as_array().unwrap();
+        assert!(!rules.iter().any(|r| r["action"] == "sniff"));
+        assert_eq!(
+            rules[0],
+            json!({"inbound":"tun-in","port":53,"action":"hijack-dns"})
+        );
+        let tun = active["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["type"] == "tun")
+            .unwrap();
+        assert_eq!(tun["mtu"], 1440);
+        assert_eq!(tun["stack"], "system");
+        assert_eq!(tun["interface_name"], "utun77");
+        assert_eq!(tun["strict_route"], true);
+        assert_eq!(tun["auto_route"], true);
+        assert!(
+            tun["route_exclude_address"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("192.0.2.0/24"))
+        );
+    }
+
+    #[test]
+    fn generated_mode_order_holds_with_optional_route_guards() {
+        for flags in 0..16 {
+            let mut settings = AppSettings::default();
+            settings.sniff.enabled = flags & 1 != 0;
+            settings.block_quic = flags & 2 != 0;
+            settings.block_ads_telemetry = flags & 4 != 0;
+            settings.tailscale.enabled = flags & 8 != 0;
+            settings.app_route_rules = [AppRouteAction::Proxy, AppRouteAction::Block]
+                .into_iter()
+                .enumerate()
+                .map(|(i, action)| core_model::AppRouteRule {
+                    id: i.to_string(),
+                    enabled: true,
+                    process_name: format!("app{i}"),
+                    action,
+                    note: None,
+                })
+                .collect();
+            let out = compile_profile(
+                "order",
+                SAMPLE_CLASH_YAML,
+                SourceKind::ClashYaml,
+                &[],
+                &settings,
+                None,
+                None,
+            )
+            .unwrap();
+            let rules = out.compiled_json["route"]["rules"].as_array().unwrap();
+            let index = |test: fn(&Value) -> bool| rules.iter().position(test).unwrap();
+            let positions = [
+                index(|r| r["action"] == "hijack-dns"),
+                index(|r| r["process_name"][0] == "app1"),
+                index(|r| r["ip_is_private"] == true),
+                index(|r| r["clash_mode"] == "direct"),
+                index(|r| r["process_name"][0] == "app0"),
+                index(|r| r["clash_mode"] == "global"),
+                index(|r| {
+                    r["domain_suffix"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|s| s == "antigravity.google"))
+                }),
+                index(|r| r["domain"][0] == "claude.ai" || r["domain"] == "claude.ai"),
+            ];
+            assert!(
+                positions.windows(2).all(|w| w[0] < w[1]),
+                "flags={flags}, {positions:?}"
+            );
+        }
     }
 
     #[test]
@@ -2061,9 +2385,14 @@ rules:
 
         // If the real bundled sing-box binary is present, validate the compiled JSON with `sing-box check -c`!
         let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let singbox_bin = manifest_dir.join("../../apps/desktop/src-tauri/resources/cores/sing-box");
-        if singbox_bin.exists() {
-            let tmp_cfg = std::env::temp_dir().join("nodalroute_singbox_check_test.json");
+        let singbox_bin = std::env::var_os("NODAL_ROUTE_TEST_SING_BOX")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                manifest_dir.join("../../apps/desktop/src-tauri/resources/cores/sing-box")
+            });
+        if singbox_bin.exists() || std::env::var_os("NODAL_ROUTE_TEST_SING_BOX").is_some() {
+            let dir = tempfile::tempdir().unwrap();
+            let tmp_cfg = dir.path().join("check.json");
             std::fs::write(
                 &tmp_cfg,
                 serde_json::to_string_pretty(&out.compiled_json).unwrap(),
@@ -2074,7 +2403,7 @@ rules:
                 .arg(&tmp_cfg)
                 .output()
                 .expect("failed to execute sing-box check");
-            let _ = std::fs::remove_file(&tmp_cfg);
+
             assert!(
                 check.status.success(),
                 "real sing-box check -c failed!\nstdout: {}\nstderr: {}\nconfig:\n{}",
@@ -2193,7 +2522,8 @@ rules:
             None,
             None,
         )
-        .expect("compiler must silently reject cycle-closing edge and emit valid DAG");
+        .expect("compiler should reject cycle-closing edge and emit a valid DAG");
+        assert!(out.warnings.iter().any(|w| w.contains("Node-C → Node-A")));
         diff_and_guard::verify_referential_integrity(&out.compiled_json)
             .expect("I1 & I6 must hold after multi-hop cycle attempt");
 
@@ -2203,7 +2533,10 @@ rules:
             .iter()
             .find(|o| o["tag"] == "Node-C")
             .unwrap();
-        assert!(node_c.get("detour").is_none(), "cycle-closing edge Node-C -> Node-A must be rejected");
+        assert!(
+            node_c.get("detour").is_none(),
+            "cycle-closing edge Node-C -> Node-A must be rejected"
+        );
 
         // Verify I6 checker catches explicit 3-node cycle & dangling DNS detour in raw JSON
         let bad_doc = json!({
@@ -2219,8 +2552,16 @@ rules:
             ]
         });
         let violations = diff_and_guard::verify_referential_integrity(&bad_doc).unwrap_err();
-        assert!(violations.iter().any(|v| v.contains("Detour DAG violation (I6)")));
-        assert!(violations.iter().any(|v| v.contains("DNS server 'bad-dns' detour")));
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("Detour DAG violation (I6)"))
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("DNS server 'bad-dns' detour"))
+        );
 
         // Verify UTF-8 multi-byte CJK/Emoji semantic diff never panics at byte index 93
         let prev = json!({ "note": "🇺🇸 香港节点测试".repeat(12) });
@@ -2239,7 +2580,10 @@ rules:
                 process_name: None,
             },
         );
-        assert_eq!(trace.final_outbound, "direct", "Tailscale CGNAT rule must resolve to 'direct', not 'action:route'");
+        assert_eq!(
+            trace.final_outbound, "direct",
+            "Tailscale CGNAT rule must resolve to 'direct', not 'action:route'"
+        );
 
         let chain_trace = rule_lab::simulate_rule_lab(
             &out.compiled_json,

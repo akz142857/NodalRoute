@@ -1,4 +1,6 @@
+mod backup;
 pub mod eval_engine;
+mod lifecycle;
 pub mod local_ops;
 pub mod subscription;
 pub mod vault;
@@ -80,10 +82,103 @@ struct OrchestratorData {
     local_cache: LocalTelemetryCache,
 }
 
+impl OrchestratorData {
+    fn profile(&self, id: &str) -> RouteResult<&ProfileMeta> {
+        let profile = self
+            .state
+            .profiles
+            .iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| RouteError::new(FailureStage::ParseSource, "Profile not found"))?;
+        self.paths.validate_profile(id)?;
+        Ok(profile)
+    }
+
+    fn subscription_proxy(&self, requested: bool) -> RouteResult<Option<String>> {
+        if !requested {
+            return Ok(None);
+        }
+        if let KernelState::Running { mixed_port, .. } = self.snapshot.kernel
+            && self.snapshot.kernel_ready
+        {
+            return Ok(Some(format!("127.0.0.1:{mixed_port}")));
+        }
+        Err(RouteError::new(
+            FailureStage::SubscriptionFetch,
+            "请先启动内核，或关闭「经代理拉取」后重试",
+        ))
+    }
+
+    fn commit_kernels(&mut self, kernels: Vec<KernelVersionRecord>) -> RouteResult<()> {
+        vault::save_json_atomic(&self.paths.kernels_index, &kernels)?;
+        let active = kernels.first().map(|item| item.id.clone());
+        if self.state.active_kernel_id != active {
+            self.state.previous_kernel_id = self.state.active_kernel_id.take();
+        }
+        self.state.previous_kernel_id = self
+            .state
+            .previous_kernel_id
+            .take()
+            .filter(|id| kernels.iter().any(|k| k.id == *id));
+        self.state.kernels = kernels;
+        self.state.active_kernel_id = active.clone();
+        self.snapshot.active_kernel_id = active;
+        Ok(())
+    }
+
+    fn select_kernel(&mut self, id: &str) -> RouteResult<()> {
+        let mut kernels = self.state.kernels.clone();
+        let index = kernels
+            .iter()
+            .position(|item| item.id == id)
+            .ok_or_else(|| RouteError::new(FailureStage::KernelPreflight, "Kernel not found"))?;
+        kernels[..=index].rotate_right(1);
+        self.commit_kernels(kernels)
+    }
+
+    fn edit_settings(
+        &mut self,
+        edit: impl FnOnce(&mut AppSettings),
+    ) -> RouteResult<Option<String>> {
+        let mut settings = self.state.settings.clone();
+        edit(&mut settings);
+        vault::save_json_atomic(&self.paths.settings_file, &settings)?;
+        self.state.settings = settings;
+        self.compile_cache.clear();
+        self.local_cache = LocalTelemetryCache::default();
+        Ok(self.active_kernel.as_ref().map(|k| k.profile_id.clone()))
+    }
+
+    fn edit_profile(
+        &mut self,
+        id: &str,
+        edit: impl FnOnce(&mut ProfileMeta),
+    ) -> RouteResult<ProfileMeta> {
+        let mut profiles = self.state.profiles.clone();
+        let entry = profiles
+            .iter_mut()
+            .find(|p| p.id == id)
+            .ok_or_else(|| RouteError::new(FailureStage::ParseSource, "Profile not found"))?;
+        self.paths.validate_profile(id)?;
+        edit(entry);
+        let updated = entry.clone();
+        vault::save_json_atomic(&self.paths.profiles_index, &profiles)?;
+        self.state.profiles = profiles;
+        Ok(updated)
+    }
+
+    fn save_overrides(&mut self, layers: Vec<OverrideLayer>) -> RouteResult<()> {
+        vault::save_json_atomic(&self.paths.overrides_index, &layers)?;
+        self.state.overrides = layers;
+        self.compile_cache.clear();
+        Ok(())
+    }
+}
+
 /// Thread-safe, non-blocking-read, single-writer application orchestrator.
-/// - `snapshot_rx` provides O(1) wait-free reads of `RuntimeSnapshot` (never blocked by kernel/OS IO).
+/// - `snapshot_rx` reads the last published snapshot independently of kernel and OS I/O.
 /// - `op_lock` strictly serializes write mutations (Invariant I4).
-/// - `compile_cache` memoizes compilation outputs by content hash (>100x faster previews & Rule Lab).
+/// - `compile_cache` shares preview and Rule Lab compilation outputs by content hash.
 #[derive(Clone)]
 pub struct Orchestrator {
     op_lock: Arc<Mutex<()>>,
@@ -105,7 +200,21 @@ impl Orchestrator {
     }
 
     pub fn open_with_paths(paths: VaultPaths) -> RouteResult<Self> {
-        let profiles: Vec<ProfileMeta> = vault::load_json_or_default(&paths.profiles_index)?;
+        let mut profiles: Vec<ProfileMeta> = vault::load_json_or_default(&paths.profiles_index)?;
+        let mut ids = std::collections::HashSet::new();
+        for profile in &mut profiles {
+            paths.validate_profile(&profile.id)?;
+            if !ids.insert(profile.id.to_ascii_lowercase()) {
+                return Err(RouteError::new(
+                    FailureStage::StorageIo,
+                    "Duplicate profile identifier",
+                ));
+            }
+            profile.remote_url_display = profile
+                .remote_url_display
+                .as_deref()
+                .map(subscription::mask_url);
+        }
         let overrides: Vec<OverrideLayer> = vault::load_json_or_default(&paths.overrides_index)?;
         let kernels: Vec<KernelVersionRecord> = vault::load_json_or_default(&paths.kernels_index)?;
         let settings: AppSettings = vault::load_json_or_default(&paths.settings_file)?;
@@ -187,6 +296,10 @@ impl Orchestrator {
         self.events.subscribe()
     }
 
+    pub fn watch_snapshots(&self) -> watch::Receiver<RuntimeSnapshot> {
+        self.snapshot_tx.subscribe()
+    }
+
     pub fn subscribe_telemetry(&self) -> broadcast::Receiver<TelemetryEvent> {
         self.telemetry_tx.subscribe()
     }
@@ -215,25 +328,8 @@ impl Orchestrator {
         self.data.read().await.cached_ai_report.clone()
     }
 
-    /// Wait-free O(1) snapshot read (never blocked by kernel startup or networksetup).
+    /// Reads the last published snapshot without acquiring the operation lock or performing I/O.
     pub async fn get_snapshot(&self) -> RuntimeSnapshot {
-        // Also perform a quick non-blocking try_write check only if kernel is active
-        let maybe_crashed = {
-            if let Ok(mut guard) = self.data.try_write() {
-                if let Some(ref mut proc_handle) = guard.active_kernel {
-                    proc_handle.try_wait_exit().ok().flatten()
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-
-        if let Some(status) = maybe_crashed {
-            self.handle_unexpected_kernel_exit(status, false).await;
-        }
-
         self.snapshot_rx.borrow().clone()
     }
 
@@ -242,85 +338,52 @@ impl Orchestrator {
     }
 
     pub async fn effective_mixed_port(&self) -> u16 {
-        let snap = self.snapshot_rx.borrow().clone();
-        if let KernelState::Running { mixed_port, .. } = snap.kernel {
-            return mixed_port;
+        if let Some(port) = self.active_mixed_port_nonblocking() {
+            return port;
         }
         self.data.read().await.state.settings.mixed_port
     }
 
-    async fn handle_unexpected_kernel_exit(
-        &self,
-        status: std::process::ExitStatus,
-        from_watchdog: bool,
-    ) {
-        let _op = self.op_lock.lock().await;
-        let ledger_path = {
+    /// Checks for and handles an exit under the same operation lock used for replacing the child.
+    /// Returns true when this watchdog no longer has a child to monitor.
+    async fn check_unexpected_kernel_exit(&self) -> bool {
+        let Ok(_op) = self.op_lock.try_lock() else {
+            return false;
+        };
+        {
             let mut guard = self.data.write().await;
-            let Some(ref proc_handle) = guard.active_kernel else {
-                return;
+            let Some(handle) = guard.active_kernel.as_mut() else {
+                return true;
             };
-            let tail = proc_handle.recent_logs_text(10);
-            for h in guard.telemetry_tasks.drain(..) {
-                h.abort();
-            }
-            if let Some(w) = guard.watchdog_task.take()
-                && !from_watchdog
-            {
-                w.abort();
-            }
-            guard.active_kernel = None;
+            let Some(status) = handle.try_wait_exit().ok().flatten() else {
+                return false;
+            };
+            let tail = sync_backup::redact_diagnostic_text(&handle.recent_logs_text(10));
+            guard.watchdog_task.take(); // do not abort this task
+            guard.detach_kernel();
+            guard.paths.purge_kernel_configs();
             guard.snapshot.kernel = KernelState::Error {
                 stage: "kernel_runtime".into(),
                 message: format!("sing-box exited unexpectedly ({status}): {tail}"),
             };
-            guard.snapshot.kernel_ready = false;
-            guard.paths.recovery_ledger.clone()
-        };
-
-        if ledger_path.exists()
-            && let Ok(Ok(report)) = tokio::task::spawn_blocking(move || {
-                SystemProxyController::new(MacOsSystemProxyBackend)
-                    .restore_from_ledger(&ledger_path)
-            })
-            .await
-        {
-            let mut guard = self.data.write().await;
-            guard.snapshot.system_proxy = if report.conflicts.is_empty() {
-                SystemProxyState::Disabled
-            } else {
-                SystemProxyState::Conflict {
-                    conflicts: report.conflicts,
-                }
-            };
-            self.publish_locked(&mut guard);
-        } else {
-            let mut guard = self.data.write().await;
-            self.publish_locked(&mut guard);
         }
+        let restore = self.restore_proxy_locked().await;
+        let mut guard = self.data.write().await;
+        guard.snapshot.last_error = restore.err();
+        self.publish_locked(&mut guard);
+        true
     }
 
     fn spawn_kernel_watchdog(&self) -> tokio::task::JoinHandle<()> {
         let orch = self.clone();
         tokio::spawn(async move {
             let start = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
-            let mut interval = tokio::time::interval_at(start, std::time::Duration::from_millis(500));
+            let mut interval =
+                tokio::time::interval_at(start, std::time::Duration::from_millis(500));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
-                let exited = {
-                    if let Ok(mut guard) = orch.data.try_write() {
-                        if let Some(ref mut proc_handle) = guard.active_kernel {
-                            proc_handle.try_wait_exit().ok().flatten()
-                        } else {
-                            break;
-                        }
-                    } else {
-                        None
-                    }
-                };
-                if let Some(status) = exited {
-                    orch.handle_unexpected_kernel_exit(status, true).await;
+                if orch.check_unexpected_kernel_exit().await {
                     break;
                 }
             }
@@ -409,16 +472,38 @@ impl Orchestrator {
         tokio::spawn(async move {
             // Brief settling delay so initialize_and_reconcile / auto-start kernel finish first
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            if orch.data.read().await.state.settings.auto_eval_interval_mins > 0 {
+            if orch
+                .data
+                .read()
+                .await
+                .state
+                .settings
+                .auto_eval_interval_mins
+                > 0
+            {
                 let _ = orch.probe_ai_readiness().await;
             }
             loop {
-                let interval_mins = orch.data.read().await.state.settings.auto_eval_interval_mins;
+                let interval_mins = orch
+                    .data
+                    .read()
+                    .await
+                    .state
+                    .settings
+                    .auto_eval_interval_mins;
                 if interval_mins == 0 {
                     // Auto-evaluation paused; wait until settings re-enable it
                     orch.eval_trigger.notified().await;
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                    if orch.data.read().await.state.settings.auto_eval_interval_mins > 0 {
+                    if orch
+                        .data
+                        .read()
+                        .await
+                        .state
+                        .settings
+                        .auto_eval_interval_mins
+                        > 0
+                    {
                         let _ = orch.probe_ai_readiness().await;
                     }
                     continue;
@@ -446,13 +531,12 @@ impl Orchestrator {
     /// discovers bundled/managed/system kernels, and checks live TUN status.
     pub async fn initialize_and_reconcile(&self) -> RouteResult<RuntimeSnapshot> {
         let _op = self.op_lock.lock().await;
-        let (ledger_path, cores_dir, kernels_empty, kernels_index, tun_stack) = {
+        let (ledger_path, cores_dir, kernels_empty, tun_stack) = {
             let guard = self.data.read().await;
             (
                 guard.paths.recovery_ledger.clone(),
                 guard.paths.cores_dir.clone(),
                 guard.state.kernels.is_empty(),
-                guard.paths.kernels_index.clone(),
                 guard.state.settings.tun_stack.clone(),
             )
         };
@@ -564,30 +648,53 @@ impl Orchestrator {
                 }
             }
 
-            if let Some(rec) = discovered_kernel {
-                guard.state.active_kernel_id = Some(rec.id.clone());
-                guard.snapshot.active_kernel_id = Some(rec.id.clone());
-                guard.state.kernels.push(rec);
-                let _ = vault::save_json_atomic(&kernels_index, &guard.state.kernels);
+            if let Some(rec) = discovered_kernel
+                && let Err(error) = guard.commit_kernels(vec![rec])
+            {
+                guard.snapshot.last_error = Some(error);
             }
 
             if let Some(ts) = tun_status
-                && let Some(pid) = ts.running_pid {
-                    guard.snapshot.tun = TunState::Active {
-                        interface_name: ts
-                            .active_utun
-                            .into_iter()
-                            .next()
-                            .unwrap_or_else(|| "utun".to_string()),
-                        stack: tun_stack,
-                        provider: ts.provider,
-                        pid: Some(pid),
-                    };
-                }
+                && let Some(pid) = ts.running_pid
+            {
+                guard.snapshot.tun = match ts.active_utun.into_iter().next() {
+                    Some(interface_name) => {
+                        let saved = guard.state.active_profile_id.as_ref().and_then(|id| {
+                            guard.paths.validate_profile(id).ok()?;
+                            let config = guard.paths.run_dir.join(format!("{id}.tun.json"));
+                            vault::load_json_or_default::<Value>(&config).ok()
+                        });
+                        let inbound = |kind: &str| {
+                            saved
+                                .as_ref()?
+                                .get("inbounds")?
+                                .as_array()?
+                                .iter()
+                                .find(|entry| entry["type"] == kind)
+                        };
+                        TunState::Active {
+                            interface_name,
+                            stack: inbound("tun")
+                                .and_then(|v| v["stack"].as_str())
+                                .map(str::to_owned)
+                                .unwrap_or(tun_stack),
+                            provider: ts.provider,
+                            pid: Some(pid),
+                            mixed_port: inbound("mixed")
+                                .and_then(|v| v["listen_port"].as_u64())
+                                .and_then(|p| u16::try_from(p).ok())
+                                .filter(|&p| p != 0),
+                        }
+                    }
+                    None => TunState::ResidualDetected {
+                        detail: "TUN 服务正在运行，但没有找到对应的虚拟网卡。".into(),
+                    },
+                };
+            }
 
             let auto_profile = if guard.state.settings.auto_start_kernel
                 && guard.state.active_kernel_id.is_some()
-                && !matches!(guard.snapshot.tun, TunState::Active { .. })
+                && matches!(guard.snapshot.tun, TunState::Disabled)
             {
                 guard.state.active_profile_id.clone()
             } else {
@@ -624,21 +731,23 @@ impl Orchestrator {
     }
 
     pub async fn update_settings(&self, settings: AppSettings) -> RouteResult<AppSettings> {
+        let _op = self.op_lock.lock().await;
+        self.update_settings_locked(settings).await
+    }
+
+    async fn update_settings_locked(&self, settings: AppSettings) -> RouteResult<AppSettings> {
+        singbox_compiler::validate_internal_dns(&settings.dns_override.internal)?;
         let (interval_changed, bypass_changed) = {
-            let _op = self.op_lock.lock().await;
             let mut guard = self.data.write().await;
             let iv_changed =
                 guard.state.settings.auto_eval_interval_mins != settings.auto_eval_interval_mins;
             let bp_changed =
                 guard.state.settings.system_proxy_bypass != settings.system_proxy_bypass;
-            vault::save_json_atomic(&guard.paths.settings_file, &settings)?;
-            guard.state.settings = settings.clone();
-            guard.compile_cache.clear();
-            guard.local_cache = LocalTelemetryCache::default();
+            guard.edit_settings(|current| current.clone_from(&settings))?;
             (iv_changed, bp_changed)
         };
         if bypass_changed {
-            self.reconcile_active_system_proxy_bypass().await;
+            self.reconcile_active_system_proxy_bypass().await?;
         }
         if interval_changed {
             let state = self.get_eval_state().await;
@@ -651,30 +760,14 @@ impl Orchestrator {
     /// Formal Invariant I3 Extension: When macOS System Proxy is already active and
     /// `system_proxy_bypass` changes (e.g. Tailscale coexistence or Settings edit), immediately
     /// push the diff to live macOS services while preserving `true_original` in RecoveryLedger.
-    pub(crate) async fn reconcile_active_system_proxy_bypass(&self) {
-        let target = {
-            let guard = self.data.read().await;
-            match &guard.snapshot.system_proxy {
-                SystemProxyState::Active {
-                    services,
-                    mixed_port,
-                    ..
-                } => Some((
-                    guard.paths.recovery_ledger.clone(),
-                    services.clone(),
-                    *mixed_port,
-                    guard.state.settings.system_proxy_bypass.clone(),
-                )),
-                _ => None,
-            }
-        };
-        if let Some((ledger_path, services, port, bypass)) = target {
-            let _ = tokio::task::spawn_blocking(move || {
-                SystemProxyController::new(MacOsSystemProxyBackend)
-                    .enable_system_proxy_with_bypass(&ledger_path, &services, port, &bypass)
-            })
-            .await;
+    pub(crate) async fn reconcile_active_system_proxy_bypass(&self) -> RouteResult<()> {
+        let result = self.update_owned_proxy_locked(None).await;
+        let mut guard = self.data.write().await;
+        if let Err(err) = &result {
+            guard.snapshot.last_error = Some(err.clone());
         }
+        self.publish_locked(&mut guard);
+        result
     }
 
     pub async fn register_kernel(
@@ -692,13 +785,9 @@ impl Orchestrator {
         .map_err(|e| RouteError::new(FailureStage::KernelPreflight, e.to_string()))??;
 
         let mut guard = self.data.write().await;
-        if let Some(prev) = guard.state.active_kernel_id.take() {
-            guard.state.previous_kernel_id = Some(prev);
-        }
-        guard.state.active_kernel_id = Some(record.id.clone());
-        guard.snapshot.active_kernel_id = Some(record.id.clone());
-        guard.state.kernels.push(record.clone());
-        vault::save_json_atomic(&guard.paths.kernels_index, &guard.state.kernels)?;
+        let mut kernels = guard.state.kernels.clone();
+        kernels.insert(0, record.clone());
+        guard.commit_kernels(kernels)?;
         self.publish_locked(&mut guard);
         Ok(record)
     }
@@ -706,15 +795,7 @@ impl Orchestrator {
     pub async fn switch_kernel(&self, kernel_id: &str) -> RouteResult<()> {
         let _op = self.op_lock.lock().await;
         let mut guard = self.data.write().await;
-        if !guard.state.kernels.iter().any(|k| k.id == kernel_id) {
-            return Err(RouteError::new(
-                FailureStage::KernelPreflight,
-                format!("Kernel '{kernel_id}' not found"),
-            ));
-        }
-        guard.state.previous_kernel_id = guard.state.active_kernel_id.clone();
-        guard.state.active_kernel_id = Some(kernel_id.to_string());
-        guard.snapshot.active_kernel_id = Some(kernel_id.to_string());
+        guard.select_kernel(kernel_id)?;
         self.publish_locked(&mut guard);
         Ok(())
     }
@@ -728,9 +809,7 @@ impl Orchestrator {
                 "No previous kernel version recorded to roll back to",
             )
         })?;
-        guard.state.previous_kernel_id = guard.state.active_kernel_id.clone();
-        guard.state.active_kernel_id = Some(prev.clone());
-        guard.snapshot.active_kernel_id = Some(prev.clone());
+        guard.select_kernel(&prev)?;
         self.publish_locked(&mut guard);
         Ok(prev)
     }
@@ -738,16 +817,9 @@ impl Orchestrator {
     pub async fn delete_kernel(&self, kernel_id: &str) -> RouteResult<Vec<KernelVersionRecord>> {
         let _op = self.op_lock.lock().await;
         let mut guard = self.data.write().await;
-        guard.state.kernels.retain(|k| k.id != kernel_id);
-        if guard.state.active_kernel_id.as_deref() == Some(kernel_id) {
-            let next = guard.state.kernels.first().map(|k| k.id.clone());
-            guard.state.active_kernel_id = next.clone();
-            guard.snapshot.active_kernel_id = next;
-        }
-        if guard.state.previous_kernel_id.as_deref() == Some(kernel_id) {
-            guard.state.previous_kernel_id = None;
-        }
-        vault::save_json_atomic(&guard.paths.kernels_index, &guard.state.kernels)?;
+        let mut kernels = guard.state.kernels.clone();
+        kernels.retain(|k| k.id != kernel_id);
+        guard.commit_kernels(kernels)?;
         self.publish_locked(&mut guard);
         Ok(guard.state.kernels.clone())
     }
@@ -779,55 +851,36 @@ impl Orchestrator {
         &self,
         use_local_proxy: bool,
     ) -> RouteResult<KernelVersionRecord> {
-        let _op = self.op_lock.lock().await;
-        let (cores_dir, proxy_addr) = {
+        let (cores_dir, proxy_addr, selected) = {
             let guard = self.data.read().await;
-            let proxy = if use_local_proxy && guard.snapshot.kernel_ready {
-                match &guard.snapshot.kernel {
-                    KernelState::Running { mixed_port, .. } => {
-                        Some(format!("127.0.0.1:{mixed_port}"))
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            (guard.paths.cores_dir.clone(), proxy)
+            (
+                guard.paths.cores_dir.clone(),
+                guard.subscription_proxy(use_local_proxy)?,
+                guard.state.active_kernel_id.clone(),
+            )
         };
-
+        // Do not starve the watchdog or prevent Stop while waiting for the network.
         let record = download_and_install_singbox(&cores_dir, proxy_addr.as_deref()).await?;
-
+        let _op = self.op_lock.lock().await;
         let reload_profile_id = {
             let mut guard = self.data.write().await;
-            if let Some(prev) = guard.state.active_kernel_id.clone()
-                && prev != record.id
-            {
-                guard.state.previous_kernel_id = Some(prev);
+            if guard.state.active_kernel_id != selected {
+                return Err(RouteError::new(
+                    FailureStage::KernelPreflight,
+                    "下载期间已切换内核，已取消自动激活",
+                ));
             }
-            if let Some(existing) = guard
-                .state
-                .kernels
-                .iter_mut()
-                .find(|k| k.id == record.id || k.sha256 == record.sha256)
-            {
-                *existing = record.clone();
-            } else {
-                guard.state.kernels.push(record.clone());
-            }
-            guard.state.active_kernel_id = Some(record.id.clone());
-            guard.snapshot.active_kernel_id = Some(record.id.clone());
-            vault::save_json_atomic(&guard.paths.kernels_index, &guard.state.kernels)?;
+            let mut kernels = guard.state.kernels.clone();
+            kernels.retain(|k| k.id != record.id);
+            kernels.insert(0, record.clone());
+            guard.commit_kernels(kernels)?;
             self.publish_locked(&mut guard);
 
-            guard
-                .active_kernel
-                .as_ref()
-                .map(|k| k.profile_id.clone())
+            guard.active_kernel.as_ref().map(|k| k.profile_id.clone())
         };
 
-        drop(_op);
         if let Some(pid) = reload_profile_id {
-            let _ = self.start_or_reload_profile(&pid).await;
+            self.start_profile_locked(&pid).await?;
         }
         Ok(record)
     }
@@ -838,10 +891,18 @@ impl Orchestrator {
         raw_content: String,
         remote_url: Option<String>,
     ) -> RouteResult<ProfileMeta> {
-        let _op = self.op_lock.lock().await;
-        let id = format!("prof-{}", uuid::Uuid::new_v4());
-        let source_kind = singbox_compiler::detect_source_kind(&raw_content);
+        self.import_profile(name, raw_content, remote_url, None)
+            .await
+    }
 
+    async fn import_profile(
+        &self,
+        name: String,
+        raw_content: String,
+        remote_url: Option<String>,
+        userinfo: Option<core_model::SubscriptionUserInfo>,
+    ) -> RouteResult<ProfileMeta> {
+        let _op = self.op_lock.lock().await;
         let (overrides, settings, paths) = {
             let guard = self.data.read().await;
             (
@@ -851,6 +912,45 @@ impl Orchestrator {
             )
         };
 
+        let profile = backup::StoredProfile {
+            id: None,
+            name,
+            raw: raw_content,
+            remote_url,
+            update_interval_secs: None,
+        };
+        let mut meta = Self::stage_profile(&paths, profile, overrides, settings).await?;
+        meta.subscription_userinfo = userinfo;
+        let id = meta.id.clone();
+        let mut guard = self.data.write().await;
+        let mut profiles = guard.state.profiles.clone();
+        profiles.push(meta.clone());
+        vault::save_json_atomic(&guard.paths.profiles_index, &profiles)?;
+        guard.state.profiles = profiles;
+        if guard.state.active_profile_id.is_none() {
+            guard.state.active_profile_id = Some(id.clone());
+            guard.snapshot.active_profile_id = Some(id);
+        }
+        self.publish_locked(&mut guard);
+        Ok(meta)
+    }
+
+    // No index publication until all inputs compile and the private files exist.
+    async fn stage_profile(
+        paths: &VaultPaths,
+        profile: backup::StoredProfile,
+        overrides: Vec<OverrideLayer>,
+        settings: AppSettings,
+    ) -> RouteResult<ProfileMeta> {
+        let backup::StoredProfile {
+            id,
+            name,
+            raw: raw_content,
+            remote_url,
+            update_interval_secs,
+        } = profile;
+        let id = id.unwrap_or_else(|| format!("prof-{}", uuid::Uuid::new_v4()));
+        let source_kind = singbox_compiler::detect_source_kind(&raw_content);
         let raw_clone = raw_content.clone();
         let id_clone = id.clone();
         let compilation = tokio::task::spawn_blocking(move || {
@@ -867,6 +967,7 @@ impl Orchestrator {
         .await
         .map_err(|e| RouteError::new(FailureStage::CompileOverride, e.to_string()))??;
 
+        paths.validate_profile(&id)?;
         vault::write_bytes_atomic(&paths.profile_raw_path(&id), raw_content.as_bytes())?;
         vault::write_bytes_atomic(
             &paths.profile_compiled_path(&id),
@@ -893,7 +994,7 @@ impl Orchestrator {
             source_kind,
             has_remote_url,
             remote_url_display,
-            update_interval_secs: None,
+            update_interval_secs: update_interval_secs.filter(|&s| s >= 300),
             subscription_userinfo: None,
             last_updated_at: Some(Utc::now()),
             last_compiled_hash: Some(compilation.sha256.clone()),
@@ -902,14 +1003,6 @@ impl Orchestrator {
             rule_count,
         };
 
-        let mut guard = self.data.write().await;
-        guard.state.profiles.push(meta.clone());
-        if guard.state.active_profile_id.is_none() {
-            guard.state.active_profile_id = Some(id.clone());
-            guard.snapshot.active_profile_id = Some(id);
-        }
-        vault::save_json_atomic(&guard.paths.profiles_index, &guard.state.profiles)?;
-        self.publish_locked(&mut guard);
         Ok(meta)
     }
 
@@ -919,28 +1012,10 @@ impl Orchestrator {
         url: String,
         use_local_proxy: bool,
     ) -> RouteResult<ProfileMeta> {
-        let proxy_addr = {
-            let guard = self.data.read().await;
-            if use_local_proxy && guard.snapshot.kernel_ready {
-                Some(format!("127.0.0.1:{}", guard.state.settings.mixed_port))
-            } else {
-                None
-            }
-        };
+        let proxy_addr = self.data.read().await.subscription_proxy(use_local_proxy)?;
         let fetched = crate::subscription::fetch_subscription(&url, proxy_addr.as_deref()).await?;
-        let mut meta = self
-            .import_profile_text(name, fetched.body, Some(url))
-            .await?;
-
-        if let Some(info) = fetched.userinfo {
-            let mut guard = self.data.write().await;
-            if let Some(p) = guard.state.profiles.iter_mut().find(|p| p.id == meta.id) {
-                p.subscription_userinfo = Some(info);
-                meta = p.clone();
-            }
-            vault::save_json_atomic(&guard.paths.profiles_index, &guard.state.profiles)?;
-        }
-        Ok(meta)
+        self.import_profile(name, fetched.body, Some(url), fetched.userinfo)
+            .await
     }
 
     pub async fn refresh_subscription(
@@ -948,19 +1023,37 @@ impl Orchestrator {
         profile_id: &str,
         use_local_proxy: bool,
     ) -> RouteResult<CompilationOutput> {
-        let _op = self.op_lock.lock().await;
-        let (url, prev_compiled, overrides, settings, paths, kernel_bin, kernel_ready) = {
+        let account = format!("sub-url-{profile_id}");
+        let (url, proxy_addr, timestamp) = {
             let guard = self.data.read().await;
-            let url = sync_backup::load_secret(&guard.paths.root, &format!("sub-url-{profile_id}"))?
-                .ok_or_else(|| {
-                    RouteError::new(
-                        FailureStage::SubscriptionFetch,
-                        "Profile has no stored remote subscription URL",
-                    )
-                })?;
-            let prev_compiled = std::fs::read_to_string(guard.paths.profile_compiled_path(profile_id))
-                .ok()
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+            let profile = guard.profile(profile_id)?;
+            let proxy = guard.subscription_proxy(use_local_proxy)?;
+            let url = sync_backup::load_secret(&guard.paths.root, &account)?.ok_or_else(|| {
+                RouteError::new(
+                    FailureStage::SubscriptionFetch,
+                    "Profile has no stored remote subscription URL",
+                )
+            })?;
+            (url, proxy, profile.last_updated_at)
+        };
+        let fetched = crate::subscription::fetch_subscription(&url, proxy_addr.as_deref()).await?;
+        let _op = self.op_lock.lock().await;
+        let (prev_compiled, overrides, settings, paths, kernel_bin) = {
+            let guard = self.data.read().await;
+            let profile = guard.profile(profile_id)?;
+            if profile.last_updated_at != timestamp
+                || sync_backup::load_secret(&guard.paths.root, &account)?.as_deref()
+                    != Some(url.as_str())
+            {
+                return Err(RouteError::new(
+                    FailureStage::SubscriptionFetch,
+                    "拉取期间订阅已修改，已放弃本次更新",
+                ));
+            }
+            let prev_compiled =
+                std::fs::read_to_string(guard.paths.profile_compiled_path(profile_id))
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok());
             let kernel_bin = guard
                 .state
                 .active_kernel_id
@@ -968,23 +1061,14 @@ impl Orchestrator {
                 .and_then(|id| guard.state.kernels.iter().find(|k| &k.id == id))
                 .map(|k| PathBuf::from(&k.path));
             (
-                url,
                 prev_compiled,
                 guard.state.overrides.clone(),
                 guard.state.settings.clone(),
                 guard.paths.clone(),
                 kernel_bin,
-                guard.snapshot.kernel_ready,
             )
         };
 
-        let proxy_addr = if use_local_proxy && kernel_ready {
-            Some(format!("127.0.0.1:{}", settings.mixed_port))
-        } else {
-            None
-        };
-
-        let fetched = crate::subscription::fetch_subscription(&url, proxy_addr.as_deref()).await?;
         let source_kind = singbox_compiler::detect_source_kind(&fetched.body);
         let pid_owned = profile_id.to_string();
         let body_clone = fetched.body.clone();
@@ -1003,11 +1087,9 @@ impl Orchestrator {
         .await
         .map_err(|e| RouteError::new(FailureStage::CompileOverride, e.to_string()))??;
 
-        let candidate_path = paths.profile_candidate_path(profile_id);
-        vault::write_bytes_atomic(&candidate_path, output.compiled_pretty.as_bytes())?;
-
         if let Some(bin) = kernel_bin {
-            preflight_check_config(&bin, &candidate_path).await?;
+            let candidate = vault::stage_json(&paths.run_dir, output.compiled_pretty.as_bytes())?;
+            preflight_check_config(&bin, candidate.path()).await?;
         }
 
         vault::write_bytes_atomic(&paths.profile_raw_path(profile_id), fetched.body.as_bytes())?;
@@ -1026,7 +1108,7 @@ impl Orchestrator {
         let should_hot_reload = {
             let mut guard = self.data.write().await;
             guard.compile_cache.clear();
-            if let Some(p) = guard.state.profiles.iter_mut().find(|p| p.id == profile_id) {
+            guard.edit_profile(profile_id, |p| {
                 p.source_kind = source_kind;
                 p.last_updated_at = Some(Utc::now());
                 p.last_compiled_hash = Some(output.sha256.clone());
@@ -1035,17 +1117,15 @@ impl Orchestrator {
                 }
                 p.proxy_count = proxy_count;
                 p.rule_count = output.provenance.len();
-            }
-            vault::save_json_atomic(&guard.paths.profiles_index, &guard.state.profiles)?;
+            })?;
             guard
                 .active_kernel
                 .as_ref()
                 .is_some_and(|k| k.profile_id == profile_id)
         };
 
-        drop(_op);
         if should_hot_reload {
-            let _ = self.start_or_reload_profile(profile_id).await;
+            self.start_profile_locked(profile_id).await?;
         }
         Ok(output)
     }
@@ -1057,34 +1137,55 @@ impl Orchestrator {
     ) -> RouteResult<ProfileMeta> {
         let _op = self.op_lock.lock().await;
         let mut guard = self.data.write().await;
-        let mut updated = None;
-        if let Some(p) = guard.state.profiles.iter_mut().find(|p| p.id == profile_id) {
+        guard.edit_profile(profile_id, |p| {
             p.update_interval_secs = interval_secs.filter(|&s| s >= 300);
-            updated = Some(p.clone());
-        }
-        vault::save_json_atomic(&guard.paths.profiles_index, &guard.state.profiles)?;
-        updated.ok_or_else(|| RouteError::new(FailureStage::ParseSource, "Profile not found"))
+        })
     }
 
     pub async fn save_override(&self, layer: OverrideLayer) -> RouteResult<Vec<OverrideLayer>> {
         let _op = self.op_lock.lock().await;
         let mut guard = self.data.write().await;
-        if let Some(existing) = guard.state.overrides.iter_mut().find(|o| o.id == layer.id) {
+        let mut layers = guard.state.overrides.clone();
+        if let Some(existing) = layers.iter_mut().find(|o| o.id == layer.id) {
             *existing = layer;
         } else {
-            guard.state.overrides.push(layer);
+            layers.push(layer);
         }
-        guard.compile_cache.clear();
-        vault::save_json_atomic(&guard.paths.overrides_index, &guard.state.overrides)?;
+        guard.save_overrides(layers)?;
         Ok(guard.state.overrides.clone())
+    }
+
+    /// Reorder only if the list is still what the UI saw. Content stays server-owned.
+    pub async fn reorder_overrides(&self, ids: Vec<String>) -> RouteResult<()> {
+        let _op = self.op_lock.lock().await;
+        let mut guard = self.data.write().await;
+        let positions: HashMap<_, _> = ids.iter().enumerate().map(|(i, id)| (id, i)).collect();
+        if positions.len() != ids.len()
+            || ids.len() != guard.state.overrides.len()
+            || guard
+                .state
+                .overrides
+                .iter()
+                .any(|ov| !positions.contains_key(&ov.id))
+        {
+            return Err(RouteError::new(
+                FailureStage::StorageIo,
+                "覆写列表已变化，请刷新后重试",
+            ));
+        }
+        let mut layers = guard.state.overrides.clone();
+        for layer in &mut layers {
+            layer.order = (positions[&layer.id] + 1) as i32;
+        }
+        guard.save_overrides(layers)
     }
 
     pub async fn delete_override(&self, id: &str) -> RouteResult<Vec<OverrideLayer>> {
         let _op = self.op_lock.lock().await;
         let mut guard = self.data.write().await;
-        guard.state.overrides.retain(|o| o.id != id);
-        guard.compile_cache.clear();
-        vault::save_json_atomic(&guard.paths.overrides_index, &guard.state.overrides)?;
+        let mut layers = guard.state.overrides.clone();
+        layers.retain(|o| o.id != id);
+        guard.save_overrides(layers)?;
         Ok(guard.state.overrides.clone())
     }
 
@@ -1105,20 +1206,7 @@ impl Orchestrator {
             ));
         }
 
-        let proxy_addr = {
-            let guard = self.data.read().await;
-            if use_local_proxy && guard.snapshot.kernel_ready {
-                match &guard.snapshot.kernel {
-                    KernelState::Running { mixed_port, .. } => {
-                        Some(format!("127.0.0.1:{mixed_port}"))
-                    }
-                    _ => Some(format!("127.0.0.1:{}", guard.state.settings.mixed_port)),
-                }
-            } else {
-                None
-            }
-        };
-
+        let proxy_addr = self.data.read().await.subscription_proxy(use_local_proxy)?;
         let fetched =
             crate::subscription::fetch_subscription(&trimmed_url, proxy_addr.as_deref()).await?;
         let kind = detect_override_kind(&trimmed_url, &fetched.body);
@@ -1137,22 +1225,22 @@ impl Orchestrator {
             .map(|o| o.order)
             .max()
             .unwrap_or(0)
-            + 1;
+            .saturating_add(1);
         let layer = OverrideLayer {
             id: format!("ov-{}", uuid::Uuid::new_v4()),
             name: display_name,
             scope,
             profile_id,
             kind,
-            enabled: true,
+            enabled: kind != OverrideKind::JsScript,
             order: next_order,
             content: fetched.body,
             remote_url: Some(trimmed_url),
             updated_at: Utc::now(),
         };
-        guard.state.overrides.push(layer.clone());
-        guard.compile_cache.clear();
-        vault::save_json_atomic(&guard.paths.overrides_index, &guard.state.overrides)?;
+        let mut layers = guard.state.overrides.clone();
+        layers.push(layer.clone());
+        guard.save_overrides(layers)?;
         Ok(layer)
     }
 
@@ -1162,7 +1250,7 @@ impl Orchestrator {
         id: &str,
         use_local_proxy: bool,
     ) -> RouteResult<OverrideLayer> {
-        let (url, proxy_addr) = {
+        let (url, proxy_addr, previous) = {
             let guard = self.data.read().await;
             let ov = guard
                 .state
@@ -1180,17 +1268,7 @@ impl Orchestrator {
                         "This override has no remote URL to refresh",
                     )
                 })?;
-            let proxy = if use_local_proxy && guard.snapshot.kernel_ready {
-                match &guard.snapshot.kernel {
-                    KernelState::Running { mixed_port, .. } => {
-                        Some(format!("127.0.0.1:{mixed_port}"))
-                    }
-                    _ => Some(format!("127.0.0.1:{}", guard.state.settings.mixed_port)),
-                }
-            } else {
-                None
-            };
-            (url, proxy)
+            (url, guard.subscription_proxy(use_local_proxy)?, ov.clone())
         };
 
         let fetched = crate::subscription::fetch_subscription(&url, proxy_addr.as_deref()).await?;
@@ -1198,39 +1276,48 @@ impl Orchestrator {
 
         let _op = self.op_lock.lock().await;
         let mut guard = self.data.write().await;
-        let mut updated = None;
-        if let Some(ov) = guard.state.overrides.iter_mut().find(|o| o.id == id) {
-            ov.content = fetched.body;
-            ov.kind = detected_kind;
-            ov.updated_at = Utc::now();
-            updated = Some(ov.clone());
+        let mut layers = guard.state.overrides.clone();
+        let ov = layers
+            .iter_mut()
+            .find(|o| o.id == id)
+            .filter(|o| **o == previous)
+            .ok_or_else(|| {
+                RouteError::new(
+                    FailureStage::SubscriptionFetch,
+                    "拉取期间覆写已修改或删除，已放弃本次更新",
+                )
+            })?;
+        if detected_kind == OverrideKind::JsScript
+            && (ov.kind != detected_kind || ov.content != fetched.body)
+        {
+            ov.enabled = false;
         }
-        guard.compile_cache.clear();
-        vault::save_json_atomic(&guard.paths.overrides_index, &guard.state.overrides)?;
-        updated.ok_or_else(|| RouteError::new(FailureStage::ParseSource, "Override not found"))
+        ov.content = fetched.body;
+        ov.kind = detected_kind;
+        ov.updated_at = Utc::now();
+        let updated = ov.clone();
+        guard.save_overrides(layers)?;
+        Ok(updated)
     }
 
-    /// Memoized preview compilation (>100x faster when switching tabs or running multiple Rule Lab queries).
+    /// Memoized preview compilation.
     pub async fn preview_compile(&self, profile_id: &str) -> RouteResult<CompilationOutput> {
         let arc = self.preview_compile_cached(profile_id).await?;
         Ok((*arc).clone())
     }
 
-    async fn preview_compile_cached(&self, profile_id: &str) -> RouteResult<Arc<CompilationOutput>> {
+    async fn preview_compile_cached(
+        &self,
+        profile_id: &str,
+    ) -> RouteResult<Arc<CompilationOutput>> {
         let (source_kind, raw, prev_path, overrides, settings) = {
             let guard = self.data.read().await;
-            let profile = guard
-                .state
-                .profiles
-                .iter()
-                .find(|p| p.id == profile_id)
-                .ok_or_else(|| RouteError::new(FailureStage::ParseSource, "Profile not found"))?;
-            let raw = std::fs::read_to_string(guard.paths.profile_raw_path(profile_id)).map_err(
-                |e| {
+            let profile = guard.profile(profile_id)?;
+            let raw =
+                std::fs::read_to_string(guard.paths.profile_raw_path(profile_id)).map_err(|e| {
                     RouteError::new(FailureStage::StorageIo, "Failed reading raw profile")
                         .with_detail(e.to_string())
-                },
-            )?;
+                })?;
             (
                 profile.source_kind,
                 raw,
@@ -1254,7 +1341,14 @@ impl Orchestrator {
             })
             .unwrap_or((0, 0));
 
-        let cache_key = compute_compile_cache_key(profile_id, &raw, &overrides, &settings, lkg_stamp);
+        let cache_key = compute_compile_cache_key(
+            profile_id,
+            source_kind,
+            &raw,
+            &overrides,
+            &settings,
+            lkg_stamp,
+        )?;
         {
             let guard = self.data.read().await;
             if let Some(hit) = guard.compile_cache.get(&cache_key) {
@@ -1282,7 +1376,7 @@ impl Orchestrator {
 
         let arc = Arc::new(compiled);
         let mut guard = self.data.write().await;
-        if guard.compile_cache.len() > 16 {
+        if guard.compile_cache.len() >= 16 {
             guard.compile_cache.clear();
         }
         guard.compile_cache.insert(cache_key, Arc::clone(&arc));
@@ -1291,6 +1385,7 @@ impl Orchestrator {
 
     pub async fn get_profile_raw(&self, profile_id: &str) -> RouteResult<String> {
         let guard = self.data.read().await;
+        guard.profile(profile_id)?;
         std::fs::read_to_string(guard.paths.profile_raw_path(profile_id)).map_err(|e| {
             RouteError::new(FailureStage::StorageIo, "Failed reading profile source")
                 .with_detail(e.to_string())
@@ -1306,12 +1401,7 @@ impl Orchestrator {
         let source_kind = singbox_compiler::detect_source_kind(&raw_content);
         let (overrides, settings, paths) = {
             let guard = self.data.read().await;
-            if !guard.state.profiles.iter().any(|p| p.id == profile_id) {
-                return Err(RouteError::new(
-                    FailureStage::ParseSource,
-                    "Profile not found",
-                ));
-            }
+            guard.profile(profile_id)?;
             (
                 guard.state.overrides.clone(),
                 guard.state.settings.clone(),
@@ -1350,17 +1440,13 @@ impl Orchestrator {
 
         let mut guard = self.data.write().await;
         guard.compile_cache.clear();
-        let mut updated_meta = None;
-        if let Some(p) = guard.state.profiles.iter_mut().find(|p| p.id == profile_id) {
+        guard.edit_profile(profile_id, |p| {
             p.source_kind = source_kind;
             p.last_updated_at = Some(Utc::now());
             p.last_compiled_hash = Some(compiled.sha256);
             p.proxy_count = proxy_count;
             p.rule_count = compiled.provenance.len();
-            updated_meta = Some(p.clone());
-        }
-        vault::save_json_atomic(&guard.paths.profiles_index, &guard.state.profiles)?;
-        updated_meta.ok_or_else(|| RouteError::new(FailureStage::ParseSource, "Profile not found"))
+        })
     }
 
     pub async fn update_profile_info(
@@ -1371,500 +1457,83 @@ impl Orchestrator {
     ) -> RouteResult<ProfileMeta> {
         let _op = self.op_lock.lock().await;
         let mut guard = self.data.write().await;
+        guard.profile(profile_id)?;
         let root = guard.paths.root.clone();
 
-        if let Some(ref url) = remote_url {
-            let trimmed = url.trim();
-            if !trimmed.is_empty() {
-                sync_backup::store_secret(&root, &format!("sub-url-{profile_id}"), trimmed)?;
-            }
-        }
-
-        let mut updated = None;
-        if let Some(p) = guard.state.profiles.iter_mut().find(|p| p.id == profile_id) {
+        let account = format!("sub-url-{profile_id}");
+        let changed = remote_url.as_deref().map(str::trim);
+        let previous = if let Some(url) = changed.filter(|url| !url.is_empty()) {
+            let old = sync_backup::load_secret(&root, &account)?;
+            sync_backup::store_secret(&root, &account, url)?;
+            Some(old)
+        } else {
+            None
+        };
+        let saved = guard.edit_profile(profile_id, |p| {
             if !name.trim().is_empty() {
                 p.name = name.trim().to_string();
             }
-            if let Some(ref url) = remote_url {
-                let trimmed = url.trim();
-                if trimmed.is_empty() {
-                    p.has_remote_url = false;
-                    p.remote_url_display = None;
-                    sync_backup::delete_secret(&root, &format!("sub-url-{profile_id}"));
-                } else {
-                    p.has_remote_url = true;
-                    p.remote_url_display = Some(crate::subscription::mask_url(trimmed));
-                }
+            if let Some(url) = changed {
+                p.has_remote_url = !url.is_empty();
+                p.remote_url_display = p.has_remote_url.then(|| subscription::mask_url(url));
             }
-            updated = Some(p.clone());
+        });
+        if saved.is_err() {
+            match previous {
+                Some(Some(old)) => sync_backup::store_secret(&root, &account, &old)?,
+                Some(None) => sync_backup::delete_secret(&root, &account),
+                None => {}
+            }
+        } else if changed == Some("") {
+            sync_backup::delete_secret(&root, &account);
         }
-        vault::save_json_atomic(&guard.paths.profiles_index, &guard.state.profiles)?;
-        updated.ok_or_else(|| RouteError::new(FailureStage::ParseSource, "Profile not found"))
+        saved
     }
 
     pub async fn delete_profile(&self, profile_id: &str) -> RouteResult<()> {
         let _op = self.op_lock.lock().await;
         let mut guard = self.data.write().await;
-        guard.state.profiles.retain(|p| p.id != profile_id);
-        guard.compile_cache.clear();
-
-        let p_dir = guard.paths.profile_dir(profile_id);
-        if p_dir.exists() {
-            let _ = std::fs::remove_dir_all(&p_dir);
+        guard.profile(profile_id)?;
+        if guard
+            .active_kernel
+            .as_ref()
+            .is_some_and(|k| k.profile_id == profile_id)
+            || (guard.state.active_profile_id.as_deref() == Some(profile_id)
+                && matches!(
+                    guard.snapshot.tun,
+                    TunState::Active { .. } | TunState::Installing
+                ))
+        {
+            return Err(RouteError::new(
+                FailureStage::StorageIo,
+                "此配置正在使用，请先停止内核或 TUN，或切换到其他配置",
+            ));
         }
-        sync_backup::delete_secret(&guard.paths.root, &format!("sub-url-{profile_id}"));
-
+        let mut profiles = guard.state.profiles.clone();
+        profiles.retain(|p| p.id != profile_id);
+        // Never destroy backing files before committing a new index.
+        vault::save_json_atomic(&guard.paths.profiles_index, &profiles)?;
+        guard.state.profiles = profiles;
+        guard.compile_cache.clear();
         if guard.state.active_profile_id.as_deref() == Some(profile_id) {
             let next_id = guard.state.profiles.first().map(|p| p.id.clone());
             guard.state.active_profile_id = next_id.clone();
             guard.snapshot.active_profile_id = next_id;
         }
-        vault::save_json_atomic(&guard.paths.profiles_index, &guard.state.profiles)?;
         self.publish_locked(&mut guard);
-        Ok(())
-    }
-
-    /// Compiles candidate config, runs `sing-box check`, spawns runtime with ephemeral loopback
-    /// clash_api + random secret, rolls back on failure, and reconciles active system proxy port.
-    pub async fn start_or_reload_profile(&self, profile_id: &str) -> RouteResult<RuntimeSnapshot> {
-        let _op = self.op_lock.lock().await;
-
-        let (kernel_rec, source_kind, raw, overrides, settings, paths, current_mode) = {
-            let mut guard = self.data.write().await;
-            let kernel_rec = guard
-                .state
-                .active_kernel_id
-                .as_ref()
-                .and_then(|kid| guard.state.kernels.iter().find(|k| &k.id == kid))
-                .cloned()
-                .ok_or_else(|| {
-                    RouteError::new(
-                        FailureStage::KernelPreflight,
-                        "No sing-box kernel configured. Register a sing-box binary path first.",
-                    )
-                })?;
-
-            let profile = guard
-                .state
-                .profiles
-                .iter()
-                .find(|p| p.id == profile_id)
-                .cloned()
-                .ok_or_else(|| RouteError::new(FailureStage::ParseSource, "Profile not found"))?;
-
-            let raw = std::fs::read_to_string(guard.paths.profile_raw_path(profile_id)).map_err(
-                |e| {
-                    RouteError::new(FailureStage::StorageIo, "Failed reading raw profile")
-                        .with_detail(e.to_string())
-                },
-            )?;
-
-            guard.snapshot.kernel = KernelState::Validating {
-                profile_id: profile_id.to_string(),
-            };
-            let current_mode = guard.snapshot.routing_mode;
-            self.publish_locked(&mut guard);
-
-            (
-                kernel_rec,
-                profile.source_kind,
-                raw,
-                guard.state.overrides.clone(),
-                guard.state.settings.clone(),
-                guard.paths.clone(),
-                current_mode,
-            )
-        };
-
-        let api_port = allocate_loopback_port()?;
-        let api_addr = format!("127.0.0.1:{api_port}");
-        let secret = generate_session_secret();
-        let active_mixed_port = resolve_adaptive_mixed_port(settings.mixed_port, settings.allow_lan)?;
-
-        let runtime_inj = RuntimeInjection {
-            mixed_port: active_mixed_port,
-            allow_lan: settings.allow_lan,
-            clash_api_addr: api_addr.clone(),
-            clash_api_secret: secret.clone(),
-            cache_file_path: Some(paths.cache_db.to_string_lossy().to_string()),
-            enable_tun: false,
-            tun_stack: settings.tun_stack.clone(),
-            routing_mode: current_mode,
-        };
-
-        let pid_owned = profile_id.to_string();
-        let settings_clone = settings.clone();
-        let compiled = tokio::task::spawn_blocking(move || {
-            singbox_compiler::compile_profile(
-                &pid_owned,
-                &raw,
-                source_kind,
-                &overrides,
-                &settings_clone,
-                Some(&runtime_inj),
-                None,
-            )
-        })
-        .await
-        .map_err(|e| RouteError::new(FailureStage::CompileOverride, e.to_string()))??;
-
-        let candidate_path = paths.profile_candidate_path(profile_id);
-        vault::write_bytes_atomic(&candidate_path, compiled.compiled_pretty.as_bytes())?;
-
-        let bin_path = PathBuf::from(&kernel_rec.path);
-        if let Err(err) = preflight_check_config(&bin_path, &candidate_path).await {
-            let mut guard = self.data.write().await;
-            guard.snapshot.last_error = Some(err.clone());
-            if let Some(ref proc_handle) = guard.active_kernel {
-                guard.snapshot.kernel = KernelState::Running {
-                    profile_id: proc_handle.profile_id.clone(),
-                    kernel_version: proc_handle.kernel_version.clone(),
-                    pid: proc_handle.pid().unwrap_or(0),
-                    mixed_port: proc_handle.mixed_port,
-                    api_addr: proc_handle.api_addr.clone(),
-                    started_at: Utc::now(),
-                };
-            } else {
-                guard.snapshot.kernel = KernelState::Error {
-                    stage: format!("{:?}", err.stage),
-                    message: err.to_string(),
-                };
-            }
-            self.publish_locked(&mut guard);
-            return Err(err);
-        }
-
-        // Extract and shutdown previous instance outside long read-blocking
-        let (prev_lkg_path, prev_profile_id, old_kernel) = {
-            let mut guard = self.data.write().await;
-            for h in guard.telemetry_tasks.drain(..) {
-                h.abort();
-            }
-            if let Some(w) = guard.watchdog_task.take() {
-                w.abort();
-            }
-            let prev_lkg = guard
-                .active_kernel
-                .as_ref()
-                .map(|k| guard.paths.profile_lkg_path(&k.profile_id));
-            let prev_pid = guard.active_kernel.as_ref().map(|k| k.profile_id.clone());
-            let old = guard.active_kernel.take();
-            guard.snapshot.kernel = KernelState::Starting {
-                profile_id: profile_id.to_string(),
-            };
-            self.publish_locked(&mut guard);
-            (prev_lkg, prev_pid, old)
-        };
-
-        if let Some(mut old) = old_kernel {
-            let _ = old.shutdown().await;
-        }
-
-        let runtime_path = paths.profile_runtime_path(profile_id);
-        vault::write_bytes_atomic(&runtime_path, compiled.compiled_pretty.as_bytes())?;
-
-        match ManagedKernelProcess::spawn_and_probe(
-            profile_id.to_string(),
-            bin_path.clone(),
-            runtime_path,
-            paths.run_dir.clone(),
-            api_addr.clone(),
-            secret,
-            active_mixed_port,
-        )
-        .await
+        let paths = guard.paths.clone();
+        drop(guard);
+        sync_backup::delete_secret(&paths.root, &format!("sub-url-{profile_id}"));
+        if let Err(error) = std::fs::remove_dir_all(paths.profile_dir(profile_id))
+            && error.kind() != std::io::ErrorKind::NotFound
         {
-            Ok(proc_handle) => {
-                // Invariant I2: strip one-time clash_api secret before persisting compiled/LKG configs
-                let mut sanitized_val = compiled.compiled_json.clone();
-                if let Some(clash_api) = sanitized_val.pointer_mut("/experimental/clash_api")
-                    && let Some(obj) = clash_api.as_object_mut()
-                {
-                    obj.remove("secret");
-                }
-                let sanitized_pretty =
-                    serde_json::to_string_pretty(&sanitized_val).unwrap_or_default();
-                let _ = vault::write_bytes_atomic(
-                    &paths.profile_lkg_path(profile_id),
-                    sanitized_pretty.as_bytes(),
-                );
-                let _ = vault::write_bytes_atomic(
-                    &paths.profile_compiled_path(profile_id),
-                    sanitized_pretty.as_bytes(),
-                );
-
-                // Invariant I4: if system proxy was active on an older port, reconcile to new port
-                let active_proxy_services = {
-                    let guard = self.data.read().await;
-                    match &guard.snapshot.system_proxy {
-                        SystemProxyState::Active {
-                            services,
-                            mixed_port: old_port,
-                            ..
-                        } if *old_port != active_mixed_port => Some(services.clone()),
-                        _ => None,
-                    }
-                };
-                if let Some(services) = active_proxy_services {
-                    let ledger_path = paths.recovery_ledger.clone();
-                    let bypass = settings.system_proxy_bypass.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        SystemProxyController::new(MacOsSystemProxyBackend)
-                            .enable_system_proxy_with_bypass(
-                                &ledger_path,
-                                &services,
-                                active_mixed_port,
-                                &bypass,
-                            )
-                    })
-                    .await;
-                }
-
-                let ws_tasks = spawn_ws_telemetry(&proc_handle.api_client, self.telemetry_tx.clone());
-
-                let mut guard = self.data.write().await;
-                guard.telemetry_tasks = ws_tasks;
-                guard.state.active_profile_id = Some(profile_id.to_string());
-                guard.snapshot.active_profile_id = Some(profile_id.to_string());
-                guard.snapshot.kernel = KernelState::Running {
-                    profile_id: profile_id.to_string(),
-                    kernel_version: proc_handle.kernel_version.clone(),
-                    pid: proc_handle.pid().unwrap_or(0),
-                    mixed_port: active_mixed_port,
-                    api_addr,
-                    started_at: Utc::now(),
-                };
-                if let SystemProxyState::Active {
-                    services,
-                    verified_at,
-                    ..
-                } = &guard.snapshot.system_proxy
-                {
-                    guard.snapshot.system_proxy = SystemProxyState::Active {
-                        services: services.clone(),
-                        mixed_port: active_mixed_port,
-                        verified_at: *verified_at,
-                    };
-                }
-                if let Some(p) = guard.state.profiles.iter_mut().find(|p| p.id == profile_id) {
-                    p.last_known_good_hash = Some(compiled.sha256.clone());
-                    let _ = vault::save_json_atomic(&guard.paths.profiles_index, &guard.state.profiles);
-                }
-                guard.snapshot.kernel_ready = true;
-                guard.snapshot.last_error = None;
-                guard.active_kernel = Some(proc_handle);
-                guard.watchdog_task = Some(self.spawn_kernel_watchdog());
-                let snap = self.publish_locked(&mut guard);
-                drop(guard);
-                self.eval_trigger.notify_one();
-                Ok(snap)
-            }
-            Err(spawn_err) => {
-                let mut rolled_back = false;
-                if let (Some(lkg_path), Some(prev_id)) = (prev_lkg_path, prev_profile_id)
-                    && lkg_path.exists()
-                {
-                    {
-                        let mut guard = self.data.write().await;
-                        guard.snapshot.kernel = KernelState::RollingBack {
-                            from_profile_id: profile_id.to_string(),
-                            reason: spawn_err.to_string(),
-                        };
-                        self.publish_locked(&mut guard);
-                    }
-                    if let Ok(raw_lkg) = std::fs::read_to_string(&lkg_path)
-                        && let Ok(mut lkg_json) = serde_json::from_str::<Value>(&raw_lkg)
-                    {
-                        let rb_port = allocate_loopback_port().unwrap_or(api_port);
-                        let rb_addr = format!("127.0.0.1:{rb_port}");
-                        let rb_secret = generate_session_secret();
-                        let rb_mixed_port = resolve_adaptive_mixed_port(
-                            settings.mixed_port,
-                            settings.allow_lan,
-                        )
-                        .unwrap_or(settings.mixed_port);
-
-                        // Synchronize mixed inbound listen_port with the adaptive rollback port
-                        if let Some(inbounds) =
-                            lkg_json.get_mut("inbounds").and_then(|v| v.as_array_mut())
-                            && let Some(mixed) = inbounds
-                                .iter_mut()
-                                .find(|i| i.get("type").and_then(|v| v.as_str()) == Some("mixed"))
-                        {
-                            mixed["listen_port"] = serde_json::json!(rb_mixed_port);
-                        }
-                        if let Some(api) = lkg_json
-                            .pointer_mut("/experimental/clash_api")
-                            .and_then(|v| v.as_object_mut())
-                        {
-                            api.insert(
-                                "external_controller".into(),
-                                Value::String(rb_addr.clone()),
-                            );
-                            api.insert("secret".into(), Value::String(rb_secret.clone()));
-                        }
-                        let rb_path = paths.profile_runtime_path(&prev_id);
-                        if vault::write_bytes_atomic(
-                            &rb_path,
-                            serde_json::to_string_pretty(&lkg_json)
-                                .unwrap_or_default()
-                                .as_bytes(),
-                        )
-                        .is_ok()
-                            && let Ok(rb_proc) = ManagedKernelProcess::spawn_and_probe(
-                                prev_id.clone(),
-                                bin_path,
-                                rb_path,
-                                paths.run_dir.clone(),
-                                rb_addr.clone(),
-                                rb_secret,
-                                rb_mixed_port,
-                            )
-                            .await
-                        {
-                            // Reconcile active system proxy port on rollback too
-                            let active_proxy_services = {
-                                let guard = self.data.read().await;
-                                match &guard.snapshot.system_proxy {
-                                    SystemProxyState::Active {
-                                        services,
-                                        mixed_port: old_port,
-                                        ..
-                                    } if *old_port != rb_mixed_port => Some(services.clone()),
-                                    _ => None,
-                                }
-                            };
-                            if let Some(services) = active_proxy_services {
-                                let ledger_path = paths.recovery_ledger.clone();
-                                let bypass = settings.system_proxy_bypass.clone();
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    SystemProxyController::new(MacOsSystemProxyBackend)
-                                        .enable_system_proxy_with_bypass(
-                                            &ledger_path,
-                                            &services,
-                                            rb_mixed_port,
-                                            &bypass,
-                                        )
-                                })
-                                .await;
-                            }
-
-                            let ws_tasks =
-                                spawn_ws_telemetry(&rb_proc.api_client, self.telemetry_tx.clone());
-
-                            let mut guard = self.data.write().await;
-                            guard.telemetry_tasks = ws_tasks;
-                            guard.state.active_profile_id = Some(prev_id.clone());
-                            guard.snapshot.active_profile_id = Some(prev_id.clone());
-                            guard.snapshot.kernel = KernelState::Running {
-                                profile_id: prev_id,
-                                kernel_version: rb_proc.kernel_version.clone(),
-                                pid: rb_proc.pid().unwrap_or(0),
-                                mixed_port: rb_mixed_port,
-                                api_addr: rb_addr,
-                                started_at: Utc::now(),
-                            };
-                            if let SystemProxyState::Active {
-                                services,
-                                verified_at,
-                                ..
-                            } = &guard.snapshot.system_proxy
-                            {
-                                guard.snapshot.system_proxy = SystemProxyState::Active {
-                                    services: services.clone(),
-                                    mixed_port: rb_mixed_port,
-                                    verified_at: *verified_at,
-                                };
-                            }
-                            guard.snapshot.kernel_ready = true;
-                            guard.active_kernel = Some(rb_proc);
-                            guard.watchdog_task = Some(self.spawn_kernel_watchdog());
-                            rolled_back = true;
-                        }
-                    }
-                }
-
-                let mut guard = self.data.write().await;
-                if !rolled_back {
-                    guard.snapshot.kernel = KernelState::Error {
-                        stage: format!("{:?}", spawn_err.stage),
-                        message: spawn_err.to_string(),
-                    };
-                    guard.snapshot.kernel_ready = false;
-                }
-                let final_err = spawn_err.with_rolled_back(rolled_back);
-                guard.snapshot.last_error = Some(final_err.clone());
-                self.publish_locked(&mut guard);
-                Err(final_err)
-            }
+            return Err(RouteError::new(
+                FailureStage::StorageIo,
+                "配置已从列表移除，本地文件清理失败",
+            )
+            .with_detail(error.to_string()));
         }
-    }
-
-    pub async fn restart_kernel(&self) -> RouteResult<RuntimeSnapshot> {
-        let pid = {
-            let guard = self.data.read().await;
-            guard
-                .active_kernel
-                .as_ref()
-                .map(|k| k.profile_id.clone())
-                .or_else(|| guard.state.active_profile_id.clone())
-                .ok_or_else(|| {
-                    RouteError::new(
-                        FailureStage::ParseSource,
-                        "No active profile selected to restart kernel",
-                    )
-                })?
-        };
-        self.start_or_reload_profile(&pid).await
-    }
-
-    pub async fn stop_kernel(&self) -> RouteResult<RuntimeSnapshot> {
-        let _op = self.op_lock.lock().await;
-        let (should_restore, ledger_path, proc_handle) = {
-            let mut guard = self.data.write().await;
-            for h in guard.telemetry_tasks.drain(..) {
-                h.abort();
-            }
-            if let Some(w) = guard.watchdog_task.take() {
-                w.abort();
-            }
-            let should_restore =
-                matches!(guard.snapshot.system_proxy, SystemProxyState::Active { .. });
-            let lp = guard.paths.recovery_ledger.clone();
-            let proc_handle = guard.active_kernel.take();
-            (should_restore, lp, proc_handle)
-        };
-
-        let restore_report = if should_restore {
-            tokio::task::spawn_blocking(move || {
-                SystemProxyController::new(MacOsSystemProxyBackend)
-                    .restore_from_ledger(&ledger_path)
-            })
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-        } else {
-            None
-        };
-
-        if let Some(mut handle) = proc_handle {
-            handle.shutdown().await?;
-        }
-
-        let mut guard = self.data.write().await;
-        guard.paths.purge_runtime_configs();
-        if let Some(report) = restore_report {
-            guard.snapshot.system_proxy = if report.conflicts.is_empty() {
-                SystemProxyState::Disabled
-            } else {
-                SystemProxyState::Conflict {
-                    conflicts: report.conflicts,
-                }
-            };
-        }
-        guard.snapshot.kernel = KernelState::Stopped;
-        guard.snapshot.kernel_ready = false;
-        Ok(self.publish_locked(&mut guard))
+        Ok(())
     }
 
     /// Graceful application-exit cleanup honoring `AppSettings.auto_restore_on_exit`
@@ -1883,18 +1552,12 @@ impl Orchestrator {
             let _op = self.op_lock.lock().await;
             let proc_handle = {
                 let mut guard = self.data.write().await;
-                for h in guard.telemetry_tasks.drain(..) {
-                    h.abort();
-                }
-                if let Some(w) = guard.watchdog_task.take() {
-                    w.abort();
-                }
-                guard.active_kernel.take()
+                guard.detach_kernel()
             };
             if let Some(mut h) = proc_handle {
                 let _ = h.shutdown().await;
             }
-            self.data.read().await.paths.purge_runtime_configs();
+            self.data.read().await.paths.purge_kernel_configs();
         }
         if tun_active {
             let _ = self.disable_tun().await;
@@ -1965,23 +1628,11 @@ impl Orchestrator {
 
     pub async fn disable_system_proxy(&self) -> RouteResult<(RuntimeSnapshot, RecoveryReport)> {
         let _op = self.op_lock.lock().await;
-        let ledger_path = self.data.read().await.paths.recovery_ledger.clone();
-        let report = tokio::task::spawn_blocking(move || {
-            SystemProxyController::new(MacOsSystemProxyBackend).restore_from_ledger(&ledger_path)
-        })
-        .await
-        .map_err(|e| RouteError::new(FailureStage::SystemProxyRestore, e.to_string()))??;
-
+        let result = self.restore_proxy_locked().await;
         let mut guard = self.data.write().await;
-        guard.snapshot.system_proxy = if report.conflicts.is_empty() {
-            SystemProxyState::Disabled
-        } else {
-            SystemProxyState::Conflict {
-                conflicts: report.conflicts.clone(),
-            }
-        };
+        guard.snapshot.last_error = result.as_ref().err().cloned();
         let snap = self.publish_locked(&mut guard);
-        Ok((snap, report))
+        result.map(|report| (snap, report))
     }
 
     pub async fn abandon_system_proxy_conflict(&self) -> RouteResult<RuntimeSnapshot> {
@@ -2002,19 +1653,33 @@ impl Orchestrator {
     pub async fn panic_reset(&self) -> RouteResult<RuntimeSnapshot> {
         let _op = self.op_lock.lock().await;
         let ledger_path = self.data.read().await.paths.recovery_ledger.clone();
-        tokio::task::spawn_blocking(move || {
-            let _ = SystemProxyController::new(MacOsSystemProxyBackend).panic_reset(&ledger_path)?;
-            let _ = LaunchdTunProvider.stop();
-            Ok::<_, RouteError>(())
+        let tun_active = matches!(self.snapshot_rx.borrow().tun, TunState::Active { .. });
+        let tun_result = tokio::task::spawn_blocking(move || {
+            SystemProxyController::new(MacOsSystemProxyBackend).panic_reset(&ledger_path)?;
+            Ok::<_, RouteError>(if tun_active || LaunchdTunProvider.status().installed {
+                LaunchdTunProvider.stop()
+            } else {
+                Ok(())
+            })
         })
         .await
         .map_err(|e| RouteError::new(FailureStage::SystemProxyRestore, e.to_string()))??;
 
         let mut guard = self.data.write().await;
         guard.snapshot.system_proxy = SystemProxyState::Disabled;
-        guard.snapshot.tun = TunState::Disabled;
-        guard.snapshot.last_error = None;
-        Ok(self.publish_locked(&mut guard))
+        match tun_result {
+            Ok(()) => {
+                guard.paths.purge_tun_configs();
+                guard.snapshot.tun = TunState::Disabled;
+                guard.snapshot.last_error = None;
+                Ok(self.publish_locked(&mut guard))
+            }
+            Err(error) => {
+                guard.snapshot.last_error = Some(error.clone());
+                self.publish_locked(&mut guard);
+                Err(error)
+            }
+        }
     }
 
     pub async fn list_network_services(&self) -> RouteResult<Vec<NetworkServiceProxy>> {
@@ -2030,8 +1695,60 @@ impl Orchestrator {
     }
 
     pub async fn enable_tun(&self) -> RouteResult<RuntimeSnapshot> {
+        self.enable_tun_with(|bin, config, run| LaunchdTunProvider.start(bin, config, run))
+            .await
+    }
+
+    async fn enable_tun_with(
+        &self,
+        launch: fn(&Path, &Path, &Path) -> RouteResult<TunState>,
+    ) -> RouteResult<RuntimeSnapshot> {
         let _op = self.op_lock.lock().await;
-        let (profile_id, kernel_rec, raw, source_kind, overrides, settings, paths, old_kernel) = {
+        if matches!(self.snapshot_rx.borrow().tun, TunState::Active { .. }) {
+            return Ok(self.get_snapshot().await);
+        }
+        let result = self.start_tun_locked(launch).await;
+        let mut guard = self.data.write().await;
+        match result {
+            Ok(mut tun) => {
+                if let TunState::Active { stack, .. } = &mut tun {
+                    let configured = &guard.state.settings.tun.stack;
+                    *stack = if configured.trim().is_empty() {
+                        guard.state.settings.tun_stack.clone()
+                    } else {
+                        configured.trim().to_owned()
+                    };
+                }
+                guard.snapshot.tun = tun;
+                guard.snapshot.last_error = None;
+                drop(guard);
+                // Only retire the old path once the authorized daemon is ready.
+                // On a cleanup error keep the live TUN visible and stoppable.
+                let cleanup = self.retire_kernel_for_tun().await;
+                let mut guard = self.data.write().await;
+                if let Err(err) = cleanup {
+                    guard.snapshot.last_error = Some(err.clone());
+                    self.publish_locked(&mut guard);
+                    return Err(err);
+                }
+                Ok(self.publish_locked(&mut guard))
+            }
+            Err(err) => {
+                guard.snapshot.tun = TunState::Error {
+                    message: err.to_string(),
+                };
+                guard.snapshot.last_error = Some(err.clone());
+                self.publish_locked(&mut guard);
+                Err(err)
+            }
+        }
+    }
+
+    async fn start_tun_locked(
+        &self,
+        launch: fn(&Path, &Path, &Path) -> RouteResult<TunState>,
+    ) -> RouteResult<TunState> {
+        let (profile_id, kernel_rec, raw, source_kind, overrides, settings, paths) = {
             let mut guard = self.data.write().await;
             let profile_id = guard.state.active_profile_id.clone().ok_or_else(|| {
                 RouteError::new(FailureStage::TunStart, "No active profile selected")
@@ -2046,32 +1763,13 @@ impl Orchestrator {
                     RouteError::new(FailureStage::TunStart, "No sing-box kernel configured")
                 })?;
 
+            let source_kind = guard.profile(&profile_id)?.source_kind;
             let raw = std::fs::read_to_string(guard.paths.profile_raw_path(&profile_id)).map_err(
                 |e| {
                     RouteError::new(FailureStage::StorageIo, "Failed reading raw profile")
                         .with_detail(e.to_string())
                 },
             )?;
-            let source_kind = guard
-                .state
-                .profiles
-                .iter()
-                .find(|p| p.id == profile_id)
-                .map(|p| p.source_kind)
-                .unwrap_or(SourceKind::ClashYaml);
-
-            // Prevent mixed_port & cache.db contention with user-mode sing-box
-            for h in guard.telemetry_tasks.drain(..) {
-                h.abort();
-            }
-            if let Some(w) = guard.watchdog_task.take() {
-                w.abort();
-            }
-            let old_kernel = guard.active_kernel.take();
-            if old_kernel.is_some() {
-                guard.snapshot.kernel = KernelState::Stopped;
-                guard.snapshot.kernel_ready = false;
-            }
             guard.snapshot.tun = TunState::Installing;
             self.publish_locked(&mut guard);
 
@@ -2083,13 +1781,8 @@ impl Orchestrator {
                 guard.state.overrides.clone(),
                 guard.state.settings.clone(),
                 guard.paths.clone(),
-                old_kernel,
             )
         };
-
-        if let Some(mut old) = old_kernel {
-            let _ = old.shutdown().await;
-        }
 
         // Verify sing-box binary integrity against registered SHA-256 before passing to root launchd
         let bin_path = PathBuf::from(&kernel_rec.path);
@@ -2097,11 +1790,14 @@ impl Orchestrator {
         let bin_check = bin_path.clone();
         tokio::task::spawn_blocking(move || {
             let bytes = std::fs::read(&bin_check).map_err(|e| {
-                RouteError::new(FailureStage::TunStart, "Failed reading sing-box binary for integrity check")
-                    .with_detail(e.to_string())
+                RouteError::new(
+                    FailureStage::TunStart,
+                    "Failed reading sing-box binary for integrity check",
+                )
+                .with_detail(e.to_string())
             })?;
             let actual_sha = hex::encode(Sha256::digest(&bytes));
-            if !expected_sha.is_empty() && actual_sha != expected_sha {
+            if actual_sha != expected_sha {
                 return Err(RouteError::new(
                     FailureStage::TunStart,
                     "sing-box binary SHA-256 mismatch; refusing privileged TUN launch",
@@ -2113,10 +1809,11 @@ impl Orchestrator {
         .await
         .map_err(|e| RouteError::new(FailureStage::TunStart, e.to_string()))??;
 
-        let api_port = allocate_loopback_port()?;
+        let mixed_port = resolve_adaptive_mixed_port(settings.mixed_port, settings.allow_lan)?;
+        let api_port = lifecycle::separate_api_port(mixed_port)?;
         let current_mode = self.data.read().await.snapshot.routing_mode;
         let rt_inj = RuntimeInjection {
-            mixed_port: settings.mixed_port,
+            mixed_port,
             allow_lan: settings.allow_lan,
             clash_api_addr: format!("127.0.0.1:{api_port}"),
             clash_api_secret: generate_session_secret(),
@@ -2142,32 +1839,49 @@ impl Orchestrator {
         .map_err(|e| RouteError::new(FailureStage::CompileOverride, e.to_string()))??;
 
         let tun_cfg_path = paths.run_dir.join(format!("{profile_id}.tun.json"));
-        vault::write_bytes_atomic(&tun_cfg_path, compiled.compiled_pretty.as_bytes())?;
+        let candidate = vault::stage_json(&paths.run_dir, compiled.compiled_pretty.as_bytes())?;
+        preflight_check_config(&bin_path, candidate.path()).await?;
 
-        preflight_check_config(&bin_path, &tun_cfg_path).await?;
-
+        vault::commit_file(candidate, &tun_cfg_path)?;
         let run_dir = paths.run_dir.clone();
-        let res = tokio::task::spawn_blocking(move || {
-            LaunchdTunProvider.start(&bin_path, &tun_cfg_path, &run_dir)
+        let mut tun = tokio::task::spawn_blocking(move || {
+            let result = launch(&bin_path, &tun_cfg_path, &run_dir);
+            if result.is_err() {
+                let _ = std::fs::remove_file(&tun_cfg_path);
+            }
+            result
         })
         .await
-        .map_err(|e| RouteError::new(FailureStage::TunStart, e.to_string()))?;
-
-        let mut guard = self.data.write().await;
-        match res {
-            Ok(tun_state) => {
-                guard.snapshot.tun = tun_state;
-                Ok(self.publish_locked(&mut guard))
-            }
-            Err(err) => {
-                guard.snapshot.tun = TunState::Error {
-                    message: err.to_string(),
-                };
-                guard.snapshot.last_error = Some(err.clone());
-                self.publish_locked(&mut guard);
-                Err(err)
-            }
+        .map_err(|e| RouteError::new(FailureStage::TunStart, e.to_string()))??;
+        if let TunState::Active {
+            mixed_port: port, ..
+        } = &mut tun
+        {
+            *port = Some(mixed_port);
         }
+        Ok(tun)
+    }
+
+    async fn retire_kernel_for_tun(&self) -> RouteResult<()> {
+        if matches!(
+            self.snapshot_rx.borrow().system_proxy,
+            SystemProxyState::Active { .. }
+        ) {
+            self.restore_proxy_locked().await?;
+        }
+        let (old_kernel, paths) = {
+            let mut guard = self.data.write().await;
+            let old = guard.detach_kernel();
+            guard.snapshot.kernel = KernelState::Stopped;
+            self.publish_locked(&mut guard);
+            (old, guard.paths.clone())
+        };
+        if let Some(mut old) = old_kernel {
+            old.shutdown().await?;
+            paths.purge_kernel_configs();
+        }
+
+        Ok(())
     }
 
     pub async fn disable_tun(&self) -> RouteResult<RuntimeSnapshot> {
@@ -2176,7 +1890,7 @@ impl Orchestrator {
             .await
             .map_err(|e| RouteError::new(FailureStage::TunStop, e.to_string()))??;
         let mut guard = self.data.write().await;
-        guard.paths.purge_runtime_configs();
+        guard.paths.purge_tun_configs();
         guard.snapshot.tun = TunState::Disabled;
         Ok(self.publish_locked(&mut guard))
     }
@@ -2187,7 +1901,7 @@ impl Orchestrator {
             .await
             .map_err(|e| RouteError::new(FailureStage::TunUninstall, e.to_string()))??;
         let mut guard = self.data.write().await;
-        guard.paths.purge_runtime_configs();
+        guard.paths.purge_tun_configs();
         guard.snapshot.tun = TunState::Disabled;
         Ok(self.publish_locked(&mut guard))
     }
@@ -2294,6 +2008,7 @@ impl Orchestrator {
     /// WebDAV backup bundle.
     pub async fn upload_encrypted_backup(&self, passphrase: &str) -> RouteResult<()> {
         let (url, username, password, bundle) = {
+            let _op = self.op_lock.lock().await;
             let guard = self.data.read().await;
             let url = guard
                 .state
@@ -2310,18 +2025,33 @@ impl Orchestrator {
                 .webdav_username
                 .clone()
                 .unwrap_or_default();
-            let password = sync_backup::load_secret(&guard.paths.root, "webdav-password")?
-                .unwrap_or_default();
+            let password =
+                sync_backup::load_secret(&guard.paths.root, "webdav-password")?.unwrap_or_default();
 
             let mut profiles_payload = Vec::new();
             for p in &guard.state.profiles {
-                let raw = std::fs::read_to_string(guard.paths.profile_raw_path(&p.id))
-                    .unwrap_or_default();
-                let remote_url =
-                    sync_backup::load_secret(&guard.paths.root, &format!("sub-url-{}", p.id))
-                        .ok()
-                        .flatten();
+                guard.paths.validate_profile(&p.id)?;
+                let raw = std::fs::read_to_string(guard.paths.profile_raw_path(&p.id)).map_err(
+                    |err| {
+                        RouteError::new(FailureStage::BackupSync, "无法读取订阅，已取消上传备份")
+                            .with_detail(err.to_string())
+                    },
+                )?;
+                let remote_url = if p.has_remote_url {
+                    Some(
+                        sync_backup::load_secret(&guard.paths.root, &format!("sub-url-{}", p.id))?
+                            .ok_or_else(|| {
+                                RouteError::new(
+                                    FailureStage::BackupSync,
+                                    "无法读取订阅链接，已取消上传备份",
+                                )
+                            })?,
+                    )
+                } else {
+                    None
+                };
                 profiles_payload.push(serde_json::json!({
+                    "id": p.id,
                     "name": p.name,
                     "raw": raw,
                     "remote_url": remote_url,
@@ -2363,8 +2093,8 @@ impl Orchestrator {
                 .webdav_username
                 .clone()
                 .unwrap_or_default();
-            let password = sync_backup::load_secret(&guard.paths.root, "webdav-password")?
-                .unwrap_or_default();
+            let password =
+                sync_backup::load_secret(&guard.paths.root, "webdav-password")?.unwrap_or_default();
             (url, username, password)
         };
 
@@ -2372,51 +2102,13 @@ impl Orchestrator {
             sync_backup::download_webdav_encrypted_backup(&url, &username, &password, passphrase)
                 .await?;
 
-        if let Ok(settings) = serde_json::from_value::<AppSettings>(bundle.settings) {
-            self.update_settings(settings).await?;
-        }
-
-        let mut ov_count = 0usize;
-        if let Ok(overrides) = serde_json::from_value::<Vec<OverrideLayer>>(bundle.overrides) {
-            for ov in overrides {
-                self.save_override(ov).await?;
-                ov_count += 1;
-            }
-        }
-
-        let mut prof_count = 0usize;
-        if let Some(arr) = bundle.profiles.as_array() {
-            for item in arr {
-                let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                let Some(raw) = item.get("raw").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                let remote_url = item
-                    .get("remote_url")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                if let Ok(meta) = self
-                    .import_profile_text(name.to_string(), raw.to_string(), remote_url)
-                    .await
-                {
-                    if let Some(iv) = item.get("update_interval_secs").and_then(|v| v.as_u64()) {
-                        let _ = self.set_profile_update_interval(&meta.id, Some(iv)).await;
-                    }
-                    prof_count += 1;
-                }
-            }
-        }
-
-        Ok((prof_count, ov_count))
+        self.restore_bundle(bundle).await
     }
 
     pub async fn set_routing_mode(&self, mode: RoutingMode) -> RouteResult<RuntimeSnapshot> {
         let _op = self.op_lock.lock().await;
         let client_opt = {
-            let mut guard = self.data.write().await;
-            guard.snapshot.routing_mode = mode;
+            let guard = self.data.read().await;
             guard.active_kernel.as_ref().map(|k| k.api_client.clone())
         };
         if let Some(client) = client_opt {
@@ -2425,6 +2117,7 @@ impl Orchestrator {
             let _ = client.close_all_connections().await;
         }
         let mut guard = self.data.write().await;
+        guard.snapshot.routing_mode = mode;
         let snap = self.publish_locked(&mut guard);
         drop(guard);
         self.eval_trigger.notify_one();
@@ -2475,7 +2168,10 @@ impl Orchestrator {
         let snap = self.snapshot_tx.borrow();
         match &snap.kernel {
             KernelState::Running { mixed_port, .. } => Some(*mixed_port),
-            _ => None,
+            _ => match snap.tun {
+                TunState::Active { mixed_port, .. } => mixed_port,
+                _ => None,
+            },
         }
     }
 
@@ -2634,42 +2330,36 @@ impl Orchestrator {
         } else {
             None
         };
-        let reload_pid = {
-            let _op = self.op_lock.lock().await;
-            let mut guard = self.data.write().await;
+        let _op = self.op_lock.lock().await;
+        let reload_pid = self.data.write().await.edit_settings(|s| {
             if let Some(v) = enable_dns_override {
-                guard.state.settings.dns_override.enabled = v;
+                s.dns_override.enabled = v;
             }
             if let Some(v) = enable_block_quic {
-                guard.state.settings.block_quic = v;
+                s.block_quic = v;
             }
             if let Some(v) = enable_tcp_fast_open {
-                guard.state.settings.tcp_fast_open = v;
+                s.tcp_fast_open = v;
             }
             if let Some(true) = disable_ipv6 {
-                guard.state.settings.enable_ipv6 = false;
+                s.enable_ipv6 = false;
             }
             if let Some(rule) = chain_rule {
                 // Upsert by landing_tag so binding a residential landing node replaces its previous transit cleanly
-                if let Some(existing) = guard
-                    .state
-                    .settings
+                if let Some(existing) = s
                     .chain_proxies
                     .iter_mut()
                     .find(|r| r.landing_tag == rule.landing_tag)
                 {
                     *existing = rule;
                 } else {
-                    guard.state.settings.chain_proxies.push(rule);
+                    s.chain_proxies.push(rule);
                 }
             }
-            vault::save_json_atomic(&guard.paths.settings_file, &guard.state.settings)?;
-            guard.compile_cache.clear();
-            guard.active_kernel.as_ref().map(|k| k.profile_id.clone())
-        };
+        })?;
 
         let snap = if let Some(pid) = reload_pid {
-            self.start_or_reload_profile(&pid).await?
+            self.start_profile_locked(&pid).await?
         } else {
             self.get_snapshot().await
         };
@@ -2715,8 +2405,8 @@ impl Orchestrator {
     }
 
     pub async fn export_redacted_diagnostics(&self) -> RouteResult<DiagnosticBundle> {
-        let doctor = self.run_doctor().await?;
-        let (snap, compiled_path, raw_logs) = {
+        let mut doctor = self.run_doctor().await?;
+        let (mut snap, compiled_path, raw_logs) = {
             let guard = self.data.read().await;
             let compiled_path = guard
                 .state
@@ -2732,6 +2422,42 @@ impl Orchestrator {
         };
 
         tokio::task::spawn_blocking(move || {
+            // Errors may include arbitrary kernel stderr and source excerpts.
+            if let Some(error) = &mut snap.last_error {
+                error.message = "[REDACTED]".into();
+                error.detail = None;
+            }
+            match &mut snap.kernel {
+                KernelState::Error { message, .. } => *message = "[REDACTED]".into(),
+                KernelState::RollingBack { reason, .. } => *reason = "[REDACTED]".into(),
+                _ => {}
+            }
+            match &mut snap.system_proxy {
+                SystemProxyState::Conflict { conflicts } => {
+                    for conflict in conflicts {
+                        conflict.current_value = "[REDACTED]".into();
+                        conflict.written_value = "[REDACTED]".into();
+                        conflict.original_value = "[REDACTED]".into();
+                    }
+                }
+                SystemProxyState::AuthCancelled { message }
+                | SystemProxyState::Error { message } => *message = "[REDACTED]".into(),
+                _ => {}
+            }
+            match &mut snap.tun {
+                TunState::Error { message } | TunState::ResidualDetected { detail: message } => {
+                    *message = "[REDACTED]".into()
+                }
+                _ => {}
+            }
+            for check in &mut doctor.checks {
+                check.actual = sync_backup::redact_diagnostic_text(&check.actual);
+                check.expected = sync_backup::redact_diagnostic_text(&check.expected);
+                check.fix_hint = check
+                    .fix_hint
+                    .as_deref()
+                    .map(sync_backup::redact_diagnostic_text);
+            }
             let compiled_config_redacted = compiled_path.and_then(|p| {
                 std::fs::read_to_string(p)
                     .ok()
@@ -2780,6 +2506,7 @@ impl Orchestrator {
     pub async fn handle_network_change(&self, event: NetworkChangeEvent) {
         match event {
             NetworkChangeEvent::ProxiesChanged(_) => {
+                let _op = self.op_lock.lock().await;
                 let (is_active, ledger_path) = {
                     let guard = self.data.read().await;
                     (
@@ -2853,16 +2580,25 @@ impl Orchestrator {
             .active_kernel
             .as_ref()
             .map(|k| k.api_client.clone())
-            .ok_or_else(|| RouteError::new(FailureStage::ApiProbe, "sing-box kernel is not running"))
+            .ok_or_else(|| {
+                RouteError::new(FailureStage::ApiProbe, "sing-box kernel is not running")
+            })
     }
 
     fn publish_locked(&self, guard: &mut OrchestratorData) -> RuntimeSnapshot {
-        let sys_active = matches!(guard.snapshot.system_proxy, SystemProxyState::Active { .. });
+        guard.snapshot.revision += 1;
+        guard.snapshot.kernel_ready = matches!(guard.snapshot.kernel, KernelState::Running { .. })
+            && guard.active_kernel.is_some();
+        let sys_active = matches!(
+            (&guard.snapshot.system_proxy, &guard.snapshot.kernel),
+            (SystemProxyState::Active { mixed_port: proxy, .. }, KernelState::Running { mixed_port, .. })
+                if proxy == mixed_port && guard.snapshot.kernel_ready
+        );
         let tun_active = matches!(guard.snapshot.tun, TunState::Active { .. });
         guard.snapshot.traffic_routed = sys_active || tun_active;
         guard.snapshot.updated_at = Utc::now();
         let snap = guard.snapshot.clone();
-        let _ = self.snapshot_tx.send(snap.clone());
+        self.snapshot_tx.send_replace(snap.clone());
         let _ = self.events.send(snap.clone());
         snap
     }
@@ -2887,11 +2623,6 @@ fn detect_override_kind(url: &str, body: &str) -> OverrideKind {
 }
 
 fn infer_override_name_from_url(url: &str) -> String {
-    let path = url.split('?').next().unwrap_or(url);
-    let last = path.rsplit('/').next().unwrap_or("").trim();
-    if !last.is_empty() && last.len() <= 64 {
-        return last.to_string();
-    }
     url::Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_string()))
@@ -2900,43 +2631,46 @@ fn infer_override_name_from_url(url: &str) -> String {
 
 fn compute_compile_cache_key(
     profile_id: &str,
+    source_kind: SourceKind,
     raw: &str,
     overrides: &[OverrideLayer],
     settings: &AppSettings,
     lkg_stamp: (u64, u128),
-) -> String {
+) -> RouteResult<String> {
     let mut hasher = Sha256::new();
-    hasher.update(profile_id.as_bytes());
-    hasher.update(b"|");
-    hasher.update(raw.as_bytes());
-    hasher.update(b"|");
-    if let Ok(settings_bytes) = serde_json::to_vec(settings) {
-        hasher.update(&settings_bytes);
-    } else {
-        hasher.update(settings.mixed_port.to_le_bytes());
-        hasher.update([u8::from(settings.allow_lan)]);
+    let mut hash_bytes = |bytes: &[u8]| {
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    };
+
+    let settings_key =
+        serde_json::to_vec(&(source_kind, settings, lkg_stamp)).map_err(|error| {
+            RouteError::new(
+                FailureStage::CompileOverride,
+                "Failed fingerprinting compiler settings",
+            )
+            .with_detail(error.to_string())
+        })?;
+    hash_bytes(profile_id.as_bytes());
+    hash_bytes(raw.as_bytes());
+    hash_bytes(&settings_key);
+
+    for layer in overrides.iter().filter(|layer| {
+        layer.enabled
+            && (layer.scope == core_model::OverrideScope::Global
+                || layer.profile_id.as_deref() == Some(profile_id))
+    }) {
+        let layer_key =
+            serde_json::to_vec(&(&layer.id, &layer.name, layer.scope, layer.kind, layer.order))
+                .map_err(|error| {
+                    RouteError::new(
+                        FailureStage::CompileOverride,
+                        "Failed fingerprinting config override",
+                    )
+                    .with_detail(error.to_string())
+                })?;
+        hash_bytes(&layer_key);
+        hash_bytes(layer.content.as_bytes());
     }
-    hasher.update(lkg_stamp.0.to_le_bytes());
-    hasher.update(lkg_stamp.1.to_le_bytes());
-    for ov in overrides {
-        if ov.enabled {
-            hasher.update(ov.id.as_bytes());
-            hasher.update([match ov.scope {
-                core_model::OverrideScope::Global => 0u8,
-                core_model::OverrideScope::Profile => 1u8,
-            }]);
-            if let Some(ref pid) = ov.profile_id {
-                hasher.update(pid.as_bytes());
-            }
-            hasher.update([match ov.kind {
-                core_model::OverrideKind::YamlPatch => 0u8,
-                core_model::OverrideKind::JsonPatch => 1u8,
-                core_model::OverrideKind::JsScript => 2u8,
-            }]);
-            hasher.update(ov.order.to_le_bytes());
-            hasher.update(ov.content.as_bytes());
-            hasher.update(b"\x1f");
-        }
-    }
-    hex::encode(hasher.finalize())
+    Ok(hex::encode(hasher.finalize()))
 }

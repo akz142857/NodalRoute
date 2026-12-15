@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use base64::Engine;
 use core_model::{FailureStage, RouteError, RouteResult};
@@ -12,6 +12,7 @@ pub fn parse_uri_subscription(raw: &str) -> RouteResult<(Value, Vec<String>)> {
     let decoded = maybe_decode_base64(raw);
     let mut outbounds = Vec::new();
     let mut tags = Vec::new();
+    let mut used_tags = HashSet::new();
     let mut tag_counts: HashMap<String, usize> = HashMap::new();
     let mut warnings = Vec::new();
 
@@ -35,16 +36,22 @@ pub fn parse_uri_subscription(raw: &str) -> RouteResult<(Value, Vec<String>)> {
                         raw_tag
                     };
                     let count = tag_counts.entry(base.clone()).or_insert(0);
-                    *count += 1;
-                    let unique = if *count == 1 {
-                        base
-                    } else {
-                        let renamed = format!("{base} #{count}");
-                        warnings.push(format!(
-                            "Duplicate URI node tag renamed to '{renamed}' to preserve uniqueness"
-                        ));
-                        renamed
+                    let unique = loop {
+                        *count += 1;
+                        let name = if *count == 1 {
+                            base.clone()
+                        } else {
+                            format!("{base} #{count}")
+                        };
+                        if used_tags.insert(name.clone()) {
+                            break name;
+                        }
                     };
+                    if unique != base {
+                        warnings.push(format!(
+                            "Duplicate URI node tag renamed to '{unique}' to preserve uniqueness"
+                        ));
+                    }
                     ob["tag"] = Value::String(unique.clone());
                     tags.push(unique);
                 }
@@ -303,34 +310,34 @@ fn parse_ss_uri(rest: &str, index: usize) -> Result<Value, String> {
     };
     let (main_part, _query) = without_frag.split_once('?').unwrap_or((without_frag, ""));
 
-    let (method, password, host, port) = if let Some((userinfo, hostport)) = main_part.split_once('@')
-    {
-        let decoded_user = if userinfo.contains(':') {
-            percent_decode(userinfo)
+    let (method, password, host, port) =
+        if let Some((userinfo, hostport)) = main_part.split_once('@') {
+            let decoded_user = if userinfo.contains(':') {
+                percent_decode(userinfo)
+            } else {
+                decode_base64_flexible(userinfo)
+                    .ok_or_else(|| format!("Line {index}: invalid base64 userinfo in ss://"))?
+            };
+            let (m, pw) = decoded_user
+                .split_once(':')
+                .ok_or_else(|| format!("Line {index}: ss:// userinfo missing method:password"))?;
+            let (h, p) = split_host_port(hostport)
+                .ok_or_else(|| format!("Line {index}: invalid ss:// host:port"))?;
+            (m.to_string(), pw.to_string(), h, p)
         } else {
-            decode_base64_flexible(userinfo)
-                .ok_or_else(|| format!("Line {index}: invalid base64 userinfo in ss://"))?
+            // Legacy format: ss://BASE64(method:password@host:port)
+            let decoded = decode_base64_flexible(main_part)
+                .ok_or_else(|| format!("Line {index}: invalid legacy base64 ss:// URI"))?;
+            let (userinfo, hostport) = decoded
+                .rsplit_once('@')
+                .ok_or_else(|| format!("Line {index}: legacy ss:// missing '@'"))?;
+            let (m, pw) = userinfo
+                .split_once(':')
+                .ok_or_else(|| format!("Line {index}: legacy ss:// missing method:password"))?;
+            let (h, p) = split_host_port(hostport)
+                .ok_or_else(|| format!("Line {index}: invalid legacy ss:// host:port"))?;
+            (m.to_string(), pw.to_string(), h, p)
         };
-        let (m, pw) = decoded_user
-            .split_once(':')
-            .ok_or_else(|| format!("Line {index}: ss:// userinfo missing method:password"))?;
-        let (h, p) = split_host_port(hostport)
-            .ok_or_else(|| format!("Line {index}: invalid ss:// host:port"))?;
-        (m.to_string(), pw.to_string(), h, p)
-    } else {
-        // Legacy format: ss://BASE64(method:password@host:port)
-        let decoded = decode_base64_flexible(main_part)
-            .ok_or_else(|| format!("Line {index}: invalid legacy base64 ss:// URI"))?;
-        let (userinfo, hostport) = decoded
-            .rsplit_once('@')
-            .ok_or_else(|| format!("Line {index}: legacy ss:// missing '@'"))?;
-        let (m, pw) = userinfo
-            .split_once(':')
-            .ok_or_else(|| format!("Line {index}: legacy ss:// missing method:password"))?;
-        let (h, p) = split_host_port(hostport)
-            .ok_or_else(|| format!("Line {index}: invalid legacy ss:// host:port"))?;
-        (m.to_string(), pw.to_string(), h, p)
-    };
 
     let tag = frag
         .filter(|s| !s.is_empty())
@@ -405,7 +412,11 @@ fn parse_vmess_uri(rest: &str, index: usize) -> Result<Value, String> {
             .get("sni")
             .and_then(|x| x.as_str())
             .filter(|s| !s.is_empty())
-            .or_else(|| v.get("host").and_then(|x| x.as_str()).filter(|s| !s.is_empty()))
+            .or_else(|| {
+                v.get("host")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+            })
         {
             tls["server_name"] = Value::String(sni.to_string());
         }
@@ -416,18 +427,28 @@ fn parse_vmess_uri(rest: &str, index: usize) -> Result<Value, String> {
         match net.to_lowercase().as_str() {
             "ws" => {
                 let mut ws = json!({ "type": "ws" });
-                if let Some(path) = v.get("path").and_then(|x| x.as_str()).filter(|s| !s.is_empty())
+                if let Some(path) = v
+                    .get("path")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
                 {
                     ws["path"] = Value::String(path.to_string());
                 }
-                if let Some(h) = v.get("host").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                if let Some(h) = v
+                    .get("host")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                {
                     ws["headers"] = json!({ "Host": h });
                 }
                 ob["transport"] = ws;
             }
             "grpc" => {
                 let mut grpc = json!({ "type": "grpc" });
-                if let Some(path) = v.get("path").and_then(|x| x.as_str()).filter(|s| !s.is_empty())
+                if let Some(path) = v
+                    .get("path")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
                 {
                     grpc["service_name"] = Value::String(path.to_string());
                 }
@@ -519,5 +540,23 @@ fn hex_val(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literal_numbered_names_cannot_collide_with_generated_suffixes() {
+        let raw = ["A", "A%20%232", "A", "A%20%233"]
+            .map(|name| format!("socks5://127.0.0.1:8000#{name}"))
+            .join("\n");
+        let (doc, _) = parse_uri_subscription(&raw).unwrap();
+        crate::diff_and_guard::verify_referential_integrity(&doc).unwrap();
+        assert_eq!(
+            doc["outbounds"][0]["outbounds"].as_array().unwrap().len(),
+            4
+        );
     }
 }

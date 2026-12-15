@@ -1,16 +1,16 @@
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use core_model::{FailureStage, RouteError, RouteResult};
 use serde_json::Value;
 
-/// Executes a Clash Party-compatible JS override (`function main(config) { ... return config; }`)
-/// inside Node's `--permission` + `vm.runInNewContext` sandbox:
-/// - Cleared environment (`env_clear`) so host env vars / tokens cannot leak
-/// - Zero filesystem / child_process / worker permissions
-/// - Isolated V8 context with `require` / `process` absent and `codeGeneration` disabled
-/// - Hard 500ms CPU execution timeout against `while (true) {}` DoS
+const MAX_OUTPUT_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_DIAGNOSTIC_BYTES: u64 = 16 * 1024;
+
+/// Runs local JS overrides in a time-bounded Node subprocess with a cleared environment.
+/// The VM limits available globals and dynamic code generation. Node's permission model
+/// adds defense in depth. Overrides should come from a source the user trusts.
 pub fn run_js_override(script: &str, config: &Value) -> RouteResult<Value> {
     let payload = serde_json::json!({
         "config": config,
@@ -30,13 +30,15 @@ const vm = require('vm');
 const raw = fs.readFileSync(0, 'utf8');
 const { config, script } = JSON.parse(raw);
 const sandbox = Object.create(null);
-sandbox.config = config;
+sandbox.config = JSON.stringify(config);
 const ctx = vm.createContext(sandbox, {
   name: 'nodalroute-js-override',
+  microtaskMode: 'afterEvaluate',
   codeGeneration: { strings: false, wasm: false }
 });
+vm.runInContext('config = JSON.parse(config)', ctx, { timeout: 500 });
 const wrapped = '"use strict";\n' + script + '\nif (typeof main !== "function") { throw new Error("JS override must define function main(config)"); }\nJSON.stringify(main(config));';
-const outJson = vm.runInContext(wrapped, ctx, { timeout: 500, microtaskMode: 'afterEvaluate' });
+const outJson = vm.runInContext(wrapped, ctx, { timeout: 500 });
 if (typeof outJson !== 'string') { throw new Error('main(config) must return a serializable config object'); }
 process.stdout.write(outJson);
 "#;
@@ -45,7 +47,7 @@ process.stdout.write(outJson);
 
     let mut child = Command::new(node_bin)
         .env_clear()
-        .args(["--permission", "-e", runner])
+        .args(["--permission", "--max-old-space-size=256", "-e", runner])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -58,52 +60,69 @@ process.stdout.write(outJson);
             .with_detail(e.to_string())
         })?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(&payload_bytes).map_err(|e| {
-            RouteError::new(
-                FailureStage::CompileOverride,
-                "Failed sending config to JS override sandbox",
-            )
-            .with_detail(e.to_string())
-        })?;
-    }
+    let mut stdin = child.stdin.take().expect("configured piped stdin");
+    let stdout = child.stdout.take().expect("configured piped stdout");
+    let stderr = child.stderr.take().expect("configured piped stderr");
 
-    // Extra wall-clock guard in Rust in case child hangs before V8 timeout fires
-    let deadline = std::time::Instant::now() + Duration::from_millis(1500);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
+    let (status, sent, stdout, stderr) = std::thread::scope(|scope| {
+        // Drain output while the child is alive. Waiting first deadlocks on an ordinary
+        // config larger than the OS pipe buffer.
+        let input = scope.spawn(move || stdin.write_all(&payload_bytes));
+        let output = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            stdout.take(MAX_OUTPUT_BYTES + 1).read_to_end(&mut bytes)?;
+            std::io::Result::Ok(bytes)
+        });
+        let diagnostic = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            let mut stderr = stderr;
+            stderr
+                .by_ref()
+                .take(MAX_DIAGNOSTIC_BYTES)
+                .read_to_end(&mut bytes)?;
+            std::io::copy(&mut stderr, &mut std::io::sink())?;
+            std::io::Result::Ok(bytes)
+        });
+
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                result => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(RouteError::new(
-                        FailureStage::CompileOverride,
-                        "JS override execution timed out (>500ms CPU limit)",
-                    ));
+                    let error = match result {
+                        Err(error) => io_error("Failed waiting for JS override sandbox", error),
+                        _ => RouteError::new(
+                            FailureStage::CompileOverride,
+                            "JS override exceeded the 1.5s subprocess limit",
+                        ),
+                    };
+                    break Err(error);
                 }
-                std::thread::sleep(Duration::from_millis(10));
             }
-            Err(e) => {
-                return Err(RouteError::new(
-                    FailureStage::CompileOverride,
-                    "Failed waiting for JS override sandbox",
-                )
-                .with_detail(e.to_string()));
-            }
-        }
+        };
+        let sent = input.join().expect("JS input thread");
+        let stdout = output.join().expect("JS output thread");
+        let stderr = diagnostic.join().expect("JS diagnostic thread");
+        (status, sent, stdout, stderr)
+    });
+
+    let status = status?;
+    let stdout = stdout.map_err(|e| io_error("Failed reading JS override output", e))?;
+    if stdout.len() as u64 > MAX_OUTPUT_BYTES {
+        return Err(RouteError::new(
+            FailureStage::CompileOverride,
+            "JS override output exceeds 32 MiB",
+        ));
     }
 
-    let output = child.wait_with_output().map_err(|e| {
-        RouteError::new(
-            FailureStage::CompileOverride,
-            "JS override sandbox execution failed",
-        )
-        .with_detail(e.to_string())
-    })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !status.success() {
+        let stderr = stderr.map_err(|e| io_error("Failed reading JS override diagnostics", e))?;
+        let stderr = String::from_utf8_lossy(&stderr).trim().to_string();
         return Err(RouteError::new(
             FailureStage::CompileOverride,
             "JS override script returned an error",
@@ -111,13 +130,25 @@ process.stdout.write(outJson);
         .with_detail(stderr));
     }
 
-    serde_json::from_slice::<Value>(&output.stdout).map_err(|e| {
+    sent.map_err(|e| io_error("Failed sending config to JS override sandbox", e))?;
+    let config = serde_json::from_slice::<Value>(&stdout).map_err(|e| {
         RouteError::new(
             FailureStage::CompileOverride,
             "JS override returned invalid JSON",
         )
         .with_detail(e.to_string())
-    })
+    })?;
+    if !config.is_object() {
+        return Err(RouteError::new(
+            FailureStage::CompileOverride,
+            "JS override must return a configuration object",
+        ));
+    }
+    Ok(config)
+}
+
+fn io_error(message: &str, error: std::io::Error) -> RouteError {
+    RouteError::new(FailureStage::CompileOverride, message).with_detail(error.to_string())
 }
 
 fn resolve_node_binary() -> RouteResult<std::path::PathBuf> {
@@ -143,4 +174,28 @@ fn resolve_node_binary() -> RouteResult<std::path::PathBuf> {
         FailureStage::CompileOverride,
         "Node.js runtime not found for JS override sandbox",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn js_override_round_trips_a_config_larger_than_the_pipe_buffer() {
+        let config = serde_json::json!({"data": "中".repeat(100_000)});
+        let output = run_js_override(
+            "function main(config) { config.changed = true; return config; }",
+            &config,
+        )
+        .unwrap();
+        assert_eq!(output["data"], config["data"]);
+        assert_eq!(output["changed"], true);
+    }
+    #[test]
+    fn rejects_non_object_result_before_runtime_injection() {
+        let error = run_js_override("function main() { return []; }", &serde_json::json!({}))
+            .unwrap_err();
+        assert_eq!(error.stage, FailureStage::CompileOverride);
+    }
+
 }

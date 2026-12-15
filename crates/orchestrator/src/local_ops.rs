@@ -8,7 +8,7 @@ use core_model::{
     TracerouteReport, TunState,
 };
 
-use crate::{LOCAL_CACHE_TTL, LocalOverviewBundle, LocalTelemetryCache, Orchestrator, vault};
+use crate::{LOCAL_CACHE_TTL, LocalOverviewBundle, Orchestrator, vault};
 
 const LAUNCH_AGENT_LABEL: &str = "com.claycosmos.nodalroute";
 
@@ -51,6 +51,29 @@ pub fn render_launch_agent_plist(exe_path: &str) -> String {
     )
 }
 
+fn write_login_item(path: &std::path::Path, enabled: bool) -> RouteResult<bool> {
+    if enabled {
+        let exe = std::env::current_exe().map_err(|e| {
+            RouteError::new(
+                FailureStage::StorageIo,
+                "Failed resolving current executable",
+            )
+            .with_detail(e.to_string())
+        })?;
+        let plist = render_launch_agent_plist(&exe.to_string_lossy());
+        vault::write_bytes_atomic(path, plist.as_bytes())?;
+        Ok(true)
+    } else {
+        if path.exists() {
+            std::fs::remove_file(path).map_err(|e| {
+                RouteError::new(FailureStage::StorageIo, "Failed removing LaunchAgent plist")
+                    .with_detail(e.to_string())
+            })?;
+        }
+        Ok(false)
+    }
+}
+
 impl Orchestrator {
     /// Returns whether user-level macOS login auto-start (`~/Library/LaunchAgents`) is enabled.
     pub fn get_launch_at_login(&self) -> bool {
@@ -65,23 +88,7 @@ impl Orchestrator {
                 "Unable to resolve macOS ~/Library/LaunchAgents directory",
             )
         })?;
-        if enabled {
-            let exe = std::env::current_exe().map_err(|e| {
-                RouteError::new(FailureStage::StorageIo, "Failed resolving current executable")
-                    .with_detail(e.to_string())
-            })?;
-            let plist = render_launch_agent_plist(&exe.to_string_lossy());
-            vault::write_bytes_atomic(&path, plist.as_bytes())?;
-            Ok(true)
-        } else {
-            if path.exists() {
-                std::fs::remove_file(&path).map_err(|e| {
-                    RouteError::new(FailureStage::StorageIo, "Failed removing LaunchAgent plist")
-                        .with_detail(e.to_string())
-                })?;
-            }
-            Ok(false)
-        }
+        write_login_item(&path, enabled)
     }
 
     /// Single-pass startup bundle: inspects local_net, sockets, and tailscale ONCE concurrently
@@ -150,7 +157,13 @@ impl Orchestrator {
                 return Ok(cached.clone());
             }
         }
-        let baseline = self.data.read().await.paths.root.join("gateway_baselines.json");
+        let baseline = self
+            .data
+            .read()
+            .await
+            .paths
+            .root
+            .join("gateway_baselines.json");
         let snap = tokio::task::spawn_blocking(move || {
             local_net::interfaces::inspect_local_network(Some(&baseline))
         })
@@ -179,8 +192,8 @@ impl Orchestrator {
     }
 
     pub async fn kill_local_process(&self, pid: u32) -> RouteResult<()> {
-        // Formal Invariant I7: Collect managed child PIDs (sing-box kernel & TUN daemon) so
-        // NodalRoute can never assassinate its own proxy infrastructure.
+        // Keep managed process transitions serialized through PID validation and SIGTERM.
+        let _op = self.op_lock.lock().await;
         let protected: Vec<u32> = {
             let guard = self.data.read().await;
             let mut pids = Vec::new();
@@ -189,22 +202,28 @@ impl Orchestrator {
             {
                 pids.push(kpid);
             }
-            if let TunState::Active { pid: Some(tpid), .. } = guard.snapshot.tun
+            if let TunState::Active {
+                pid: Some(tpid), ..
+            } = guard.snapshot.tun
                 && tpid > 0
             {
                 pids.push(tpid);
             }
             pids
         };
-        tokio::task::spawn_blocking(move || local_net::sockets::kill_local_process(pid, &protected))
-            .await
-            .map_err(|e| RouteError::new(FailureStage::NetProbe, e.to_string()))??;
+        local_net::sockets::kill_local_process(pid, &protected)?;
         self.data.write().await.local_cache.sockets = None;
         Ok(())
     }
 
     pub async fn scan_lan_devices(&self) -> RouteResult<LanRadarReport> {
-        let known_path = self.data.read().await.paths.root.join("known_lan_devices.json");
+        let known_path = self
+            .data
+            .read()
+            .await
+            .paths
+            .root
+            .join("known_lan_devices.json");
         Ok(local_net::lan_radar::scan_lan_devices(Some(&known_path)).await)
     }
 
@@ -268,10 +287,8 @@ impl Orchestrator {
         &self,
         magic_dns_suffix: Option<String>,
     ) -> RouteResult<RuntimeSnapshot> {
-        let reload_pid = {
-            let _op = self.op_lock.lock().await;
-            let mut guard = self.data.write().await;
-            let s = &mut guard.state.settings;
+        let _op = self.op_lock.lock().await;
+        let reload_pid = self.data.write().await.edit_settings(|s| {
             s.tailscale.enabled = true;
             s.tailscale.bypass_cgnat = true;
             s.tailscale.route_magic_dns = true;
@@ -280,8 +297,15 @@ impl Orchestrator {
             {
                 s.tailscale.magic_dns_suffix = Some(suf.trim().trim_matches('.').to_string());
             }
-            if !s.tun.route_exclude_address.iter().any(|c| c == "100.64.0.0/10") {
-                s.tun.route_exclude_address.push("100.64.0.0/10".to_string());
+            if !s
+                .tun
+                .route_exclude_address
+                .iter()
+                .any(|c| c == "100.64.0.0/10")
+            {
+                s.tun
+                    .route_exclude_address
+                    .push("100.64.0.0/10".to_string());
             }
             if !s.system_proxy_bypass.iter().any(|b| b == "100.64.0.0/10") {
                 s.system_proxy_bypass.push("100.64.0.0/10".to_string());
@@ -299,15 +323,11 @@ impl Orchestrator {
                     .fakeip_exclude_domains
                     .push("+.ts.net".to_string());
             }
-            vault::save_json_atomic(&guard.paths.settings_file, &guard.state.settings)?;
-            guard.compile_cache.clear();
-            guard.local_cache = LocalTelemetryCache::default();
-            guard.active_kernel.as_ref().map(|k| k.profile_id.clone())
-        };
+        })?;
         // Immediately sync updated bypass domains (`*.ts.net`, `100.64.0.0/10`) to live macOS proxy
-        self.reconcile_active_system_proxy_bypass().await;
+        self.reconcile_active_system_proxy_bypass().await?;
         if let Some(pid) = reload_pid {
-            return self.start_or_reload_profile(&pid).await;
+            return self.start_profile_locked(&pid).await;
         }
         Ok(self.get_snapshot().await)
     }
@@ -355,40 +375,29 @@ impl Orchestrator {
     /// Public Wi-Fi one-click hardening preset: disables LAN proxy sharing & IPv6 leak,
     /// enables Managed DoH DNS, blocks UDP/443 QUIC + ads/telemetry, enables TFO, and hot-reloads kernel.
     pub async fn apply_public_wifi_shield(&self) -> RouteResult<RuntimeSnapshot> {
-        let reload_pid = {
-            let _op = self.op_lock.lock().await;
-            let mut guard = self.data.write().await;
-            let s = &mut guard.state.settings;
+        let _op = self.op_lock.lock().await;
+        let reload_pid = self.data.write().await.edit_settings(|s| {
             s.allow_lan = false;
             s.enable_ipv6 = false;
             s.dns_override.enabled = true;
             s.block_quic = true;
             s.tcp_fast_open = true;
             s.block_ads_telemetry = true;
-            vault::save_json_atomic(&guard.paths.settings_file, &guard.state.settings)?;
-            guard.compile_cache.clear();
-            guard.local_cache = LocalTelemetryCache::default();
-            guard.active_kernel.as_ref().map(|k| k.profile_id.clone())
-        };
+        })?;
         if let Some(pid) = reload_pid {
-            return self.start_or_reload_profile(&pid).await;
+            return self.start_profile_locked(&pid).await;
         }
         Ok(self.get_snapshot().await)
     }
 
     /// Enables or disables zero-latency native Ad & Telemetry domain blocking and hot-reloads kernel.
     pub async fn set_ads_telemetry_shield(&self, enabled: bool) -> RouteResult<RuntimeSnapshot> {
-        let reload_pid = {
-            let _op = self.op_lock.lock().await;
-            let mut guard = self.data.write().await;
-            guard.state.settings.block_ads_telemetry = enabled;
-            vault::save_json_atomic(&guard.paths.settings_file, &guard.state.settings)?;
-            guard.compile_cache.clear();
-            guard.local_cache = LocalTelemetryCache::default();
-            guard.active_kernel.as_ref().map(|k| k.profile_id.clone())
-        };
+        let _op = self.op_lock.lock().await;
+        let reload_pid = self.data.write().await.edit_settings(|s| {
+            s.block_ads_telemetry = enabled;
+        })?;
         if let Some(pid) = reload_pid {
-            return self.start_or_reload_profile(&pid).await;
+            return self.start_profile_locked(&pid).await;
         }
         Ok(self.get_snapshot().await)
     }
@@ -396,11 +405,10 @@ impl Orchestrator {
     /// One-click preset: routes core AI desktop apps & CLIs (Claude, ChatGPT, Codex, Gemini,
     /// Antigravity, Cursor) explicitly through the active VPN proxy group and hot-reloads kernel.
     pub async fn apply_ai_apps_proxy_preset(&self) -> RouteResult<RuntimeSnapshot> {
-        let reload_pid = {
-            let _op = self.op_lock.lock().await;
-            let mut guard = self.data.write().await;
-            guard.state.settings.ai_core_stability = true;
-            let rules = &mut guard.state.settings.app_route_rules;
+        let _op = self.op_lock.lock().await;
+        let reload_pid = self.data.write().await.edit_settings(|s| {
+            s.ai_core_stability = true;
+            let rules = &mut s.app_route_rules;
             for pname in [
                 "Claude",
                 "claude",
@@ -420,7 +428,10 @@ impl Orchestrator {
                     existing.action = AppRouteAction::Proxy;
                 } else {
                     rules.push(AppRouteRule {
-                        id: format!("app-preset-{}", pname.to_ascii_lowercase().replace(' ', "-")),
+                        id: format!(
+                            "app-preset-{}",
+                            pname.to_ascii_lowercase().replace(' ', "-")
+                        ),
                         enabled: true,
                         process_name: pname.to_string(),
                         action: AppRouteAction::Proxy,
@@ -428,12 +439,9 @@ impl Orchestrator {
                     });
                 }
             }
-            vault::save_json_atomic(&guard.paths.settings_file, &guard.state.settings)?;
-            guard.compile_cache.clear();
-            guard.active_kernel.as_ref().map(|k| k.profile_id.clone())
-        };
+        })?;
         if let Some(pid) = reload_pid {
-            return self.start_or_reload_profile(&pid).await;
+            return self.start_profile_locked(&pid).await;
         }
         Ok(self.get_snapshot().await)
     }
@@ -451,10 +459,9 @@ impl Orchestrator {
                 "进程名不能为空",
             ));
         }
-        let reload_pid = {
-            let _op = self.op_lock.lock().await;
-            let mut guard = self.data.write().await;
-            let rules = &mut guard.state.settings.app_route_rules;
+        let _op = self.op_lock.lock().await;
+        let reload_pid = self.data.write().await.edit_settings(|s| {
+            let rules = &mut s.app_route_rules;
             if let Some(existing) = rules
                 .iter_mut()
                 .find(|r| r.process_name.eq_ignore_ascii_case(&clean))
@@ -471,31 +478,20 @@ impl Orchestrator {
                     note,
                 });
             }
-            vault::save_json_atomic(&guard.paths.settings_file, &guard.state.settings)?;
-            guard.compile_cache.clear();
-            guard.active_kernel.as_ref().map(|k| k.profile_id.clone())
-        };
+        })?;
         if let Some(pid) = reload_pid {
-            return self.start_or_reload_profile(&pid).await;
+            return self.start_profile_locked(&pid).await;
         }
         Ok(self.get_snapshot().await)
     }
 
     pub async fn delete_app_route_rule(&self, rule_id: String) -> RouteResult<RuntimeSnapshot> {
-        let reload_pid = {
-            let _op = self.op_lock.lock().await;
-            let mut guard = self.data.write().await;
-            guard
-                .state
-                .settings
-                .app_route_rules
-                .retain(|r| r.id != rule_id);
-            vault::save_json_atomic(&guard.paths.settings_file, &guard.state.settings)?;
-            guard.compile_cache.clear();
-            guard.active_kernel.as_ref().map(|k| k.profile_id.clone())
-        };
+        let _op = self.op_lock.lock().await;
+        let reload_pid = self.data.write().await.edit_settings(|s| {
+            s.app_route_rules.retain(|r| r.id != rule_id);
+        })?;
         if let Some(pid) = reload_pid {
-            return self.start_or_reload_profile(&pid).await;
+            return self.start_profile_locked(&pid).await;
         }
         Ok(self.get_snapshot().await)
     }
@@ -535,11 +531,8 @@ impl Orchestrator {
         &self,
         preset: NetworkInitPreset,
     ) -> RouteResult<RuntimeSnapshot> {
-        let reload_pid = {
-            let _op = self.op_lock.lock().await;
-            let mut guard = self.data.write().await;
-            let s = &mut guard.state.settings;
-
+        let _op = self.op_lock.lock().await;
+        let reload_pid = self.data.write().await.edit_settings(|s| {
             // Common clean baseline across all presets
             s.dns_override.enabled = true;
             s.block_quic = true;
@@ -547,8 +540,15 @@ impl Orchestrator {
             s.tailscale.enabled = true;
             s.tailscale.bypass_cgnat = true;
             s.tailscale.route_magic_dns = true;
-            if !s.tun.route_exclude_address.iter().any(|c| c == "100.64.0.0/10") {
-                s.tun.route_exclude_address.push("100.64.0.0/10".to_string());
+            if !s
+                .tun
+                .route_exclude_address
+                .iter()
+                .any(|c| c == "100.64.0.0/10")
+            {
+                s.tun
+                    .route_exclude_address
+                    .push("100.64.0.0/10".to_string());
             }
             if !s.system_proxy_bypass.iter().any(|b| b == "100.64.0.0/10") {
                 s.system_proxy_bypass.push("100.64.0.0/10".to_string());
@@ -604,18 +604,13 @@ impl Orchestrator {
                     s.block_ads_telemetry = true;
                 }
             }
+        })?;
 
-            vault::save_json_atomic(&guard.paths.settings_file, &guard.state.settings)?;
-            guard.compile_cache.clear();
-            guard.local_cache = LocalTelemetryCache::default();
-            guard.active_kernel.as_ref().map(|k| k.profile_id.clone())
-        };
-
-        self.reconcile_active_system_proxy_bypass().await;
+        self.reconcile_active_system_proxy_bypass().await?;
         let _ = self.flush_system_dns_cache().await;
 
         if let Some(pid) = reload_pid {
-            return self.start_or_reload_profile(&pid).await;
+            return self.start_profile_locked(&pid).await;
         }
         Ok(self.get_snapshot().await)
     }
@@ -626,8 +621,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn login_item_round_trip_uses_a_private_fixture() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("LaunchAgents/test.plist");
+        assert!(write_login_item(&path, true).unwrap());
+        let actual = std::fs::read_to_string(&path).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(actual, render_launch_agent_plist(&exe.to_string_lossy()));
+        #[cfg(target_os = "macos")]
+        assert!(
+            std::process::Command::new("/usr/bin/plutil")
+                .arg("-lint")
+                .arg(&path)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(!write_login_item(&path, false).unwrap());
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn renders_valid_xml_escaped_launch_agent_plist() {
-        let plist = render_launch_agent_plist("/Applications/NodalRoute & Dev.app/Contents/MacOS/NodalRoute");
+        let plist = render_launch_agent_plist(
+            "/Applications/NodalRoute & Dev.app/Contents/MacOS/NodalRoute",
+        );
         assert!(plist.contains("com.claycosmos.nodalroute"));
         assert!(plist.contains("NodalRoute &amp; Dev.app"));
         assert!(plist.contains("<key>RunAtLoad</key>"));

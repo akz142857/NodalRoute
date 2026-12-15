@@ -41,6 +41,7 @@ export type TunState =
       stack: string;
       provider: string;
       pid: number | null;
+      mixed_port?: number | null;
     }
   | { status: "residual_detected"; detail: string }
   | { status: "error"; message: string };
@@ -54,6 +55,7 @@ export interface RouteError {
 }
 
 export interface RuntimeSnapshot {
+  revision: number;
   kernel: KernelState;
   system_proxy: SystemProxyState;
   tun: TunState;
@@ -147,6 +149,7 @@ export interface KernelUpdateInfo {
   release_tag: string;
   download_url: string;
   asset_name: string;
+  asset_digest: string | null;
   has_update: boolean;
   published_at: string | null;
 }
@@ -203,6 +206,7 @@ export interface RuleSetStatus {
   source_type: string;
   format: string;
   url: string | null;
+  update_interval: string | null;
   download_detour: string | null;
   cached_size_bytes: number | null;
   potential_loop_risk: boolean;
@@ -302,6 +306,7 @@ export interface DnsOverrideSettings {
   fakeip_inet6_range: string;
   fakeip_exclude_domains: string[];
   custom_hosts: HostEntry[];
+  internal: { enabled: boolean; server: string; suffixes: string };
 }
 
 export interface ChainProxyRule {

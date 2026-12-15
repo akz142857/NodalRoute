@@ -91,7 +91,9 @@ pub fn read_primary_dns_via_sc() -> Option<String> {
 pub fn read_macos_services_via_sc() -> RouteResult<Vec<NetworkServiceProxy>> {
     let app_name = CFString::new("NodalRoute");
     let prefs = SCPreferences::default(&app_name);
-    let store = SCDynamicStoreBuilder::new("NodalRoute-read").build();
+    let store = SCDynamicStoreBuilder::new("NodalRoute-read").build().ok_or_else(|| {
+        RouteError::new(FailureStage::SystemProxyRead, "Failed opening macOS SystemConfiguration store")
+    })?;
     let sc_services = SCNetworkService::get_services(&prefs);
 
     let mut results = Vec::new();
@@ -134,7 +136,7 @@ pub fn read_macos_services_via_sc() -> RouteResult<Vec<NetworkServiceProxy>> {
             ..Default::default()
         };
 
-        if let Some(plist) = store.as_ref().and_then(|s| s.get(CFString::new(&setup_key)))
+        if let Some(plist) = store.get(CFString::new(&setup_key))
             && let Some(dict) = plist.downcast::<CFDictionary>() {
                 populate_from_cf_dict(&dict, &mut entry);
             }

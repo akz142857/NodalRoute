@@ -27,8 +27,11 @@ export const Sparkline: React.FC<Props> = React.memo(({ upHistory, downHistory }
       height={height}
       viewBox={`0 0 ${width} ${height}`}
       className="overflow-visible"
-      aria-label="Live throughput sparkline"
+      preserveAspectRatio="none"
+      role="img"
+      aria-label="实时速率，绿色为下载，蓝色为上传"
     >
+      <title>实时速率 · 绿色下载，蓝色上传</title>
       <polyline
         fill="none"
         stroke="var(--ds-accent)"

@@ -46,6 +46,28 @@ impl<B: SystemProxyBackend> SystemProxyController<B> {
         mixed_port: u16,
         custom_bypass: &[String],
     ) -> RouteResult<Vec<String>> {
+        self.apply_proxy(ledger_path, target_service_names, mixed_port, custom_bypass, false)
+    }
+
+    /// Automatic port/bypass changes must not silently take over another client's proxy.
+    pub fn update_owned_proxy(
+        &self,
+        ledger_path: &Path,
+        services: &[String],
+        mixed_port: u16,
+        bypass: &[String],
+    ) -> RouteResult<Vec<String>> {
+        self.apply_proxy(ledger_path, services, mixed_port, bypass, true)
+    }
+
+    fn apply_proxy(
+        &self,
+        ledger_path: &Path,
+        target_service_names: &[String],
+        mixed_port: u16,
+        custom_bypass: &[String],
+        require_ownership: bool,
+    ) -> RouteResult<Vec<String>> {
         let existing_ledger = ledger::load_ledger(ledger_path)?;
         let all_services = self.backend.list_services()?;
         let primary_iface = crate::sysproxy::read_primary_interface_via_sc();
@@ -81,6 +103,25 @@ impl<B: SystemProxyBackend> SystemProxyController<B> {
             ));
         }
 
+        if require_ownership
+            && (target_service_names.is_empty()
+                || target_service_names.iter().any(|name| {
+                    !selected.iter().any(|service| &service.service_name == name)
+                })
+                || selected.iter().any(|service| {
+                    !existing_ledger.as_ref().is_some_and(|ledger| {
+                        ledger.services.iter().any(|record| {
+                            record.service_id == service.service_id
+                                && ledger::proxy_settings_match(&record.written, service)
+                        })
+                    })
+                }))
+        {
+            return Err(RouteError::new(
+                FailureStage::SystemProxyWrite,
+                "网络服务或代理已被外部修改，已取消自动更新",
+            ));
+        }
         let mut records = Vec::with_capacity(selected.len());
         let mut pairs: Vec<(NetworkServiceProxy, NetworkServiceProxy)> =
             Vec::with_capacity(selected.len());
@@ -113,7 +154,8 @@ impl<B: SystemProxyBackend> SystemProxyController<B> {
                 current.clone()
             };
 
-            let target = build_managed_proxy_target(&true_original, mixed_port, custom_bypass);
+            let mut target = build_managed_proxy_target(&true_original, mixed_port, custom_bypass);
+            target.service_name.clone_from(&current.service_name);
             records.push(ServiceRecoveryRecord {
                 service_id: current.service_id.clone(),
                 service_name: current.service_name.clone(),
@@ -123,54 +165,118 @@ impl<B: SystemProxyBackend> SystemProxyController<B> {
             pairs.push((current.clone(), target));
         }
 
-        // Write-ahead persistence with fsync BEFORE mutating SystemConfiguration
+        // A change to the selected services must keep ownership records for the other services.
+        if let Some(previous) = &existing_ledger {
+            records.extend(
+                previous
+                    .services
+                    .iter()
+                    .filter(|record| {
+                        !selected
+                            .iter()
+                            .any(|service| service.service_id == record.service_id)
+                    })
+                    .cloned(),
+            );
+        }
         let ledger = ledger::new_ledger(records);
         ledger::write_ledger_atomic(ledger_path, &ledger)?;
 
-        for (current, target) in &pairs {
-            if let Err(err) = self.backend.apply_service_proxy(Some(current), target) {
-                self.force_rollback_records(ledger_path, &ledger.services);
-                return Err(err);
+        let mut attempted = 0;
+        let result = (|| {
+            for (current, target) in &pairs {
+                attempted += 1;
+                self.backend.apply_service_proxy(Some(current), target)?;
             }
+
+            let after = self.backend.list_services()?;
+            for (_, target) in &pairs {
+                if !after.iter().any(|live| {
+                    live.service_id == target.service_id
+                        && ledger::proxy_settings_match(target, live)
+                }) {
+                    return Err(RouteError::new(
+                        FailureStage::SystemProxyWrite,
+                        format!(
+                            "Post-write proxy verification failed for '{}'",
+                            target.service_name
+                        ),
+                    ));
+                }
+            }
+
+            Ok(())
+        })();
+
+        if let Err(err) = result {
+            return match self.rollback_attempt(
+                ledger_path,
+                &pairs[..attempted],
+                existing_ledger.as_ref(),
+            ) {
+                Ok(()) => Err(err.with_rolled_back(true)),
+                Err(rollback) => {
+                    let detail = [
+                        err.detail.as_deref(),
+                        Some(rollback.message.as_str()),
+                        rollback.detail.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                    Err(err.with_detail(detail))
+                }
+            };
         }
 
-        // Invariant I3: Post-write verification checks ALL 4 protocols (HTTP, HTTPS, SOCKS, PAC=off)
-        let after = self.backend.list_services()?;
-        for (_, target) in &pairs {
-            let verified = after.iter().find(|s| s.service_name == target.service_name);
-            let ok = verified.is_some_and(|v| {
-                v.http_enabled
-                    && v.http_port == Some(mixed_port)
-                    && v.https_enabled
-                    && v.https_port == Some(mixed_port)
-                    && v.socks_enabled
-                    && v.socks_port == Some(mixed_port)
-                    && !v.pac_enabled
-            });
-            if !ok {
-                self.force_rollback_records(ledger_path, &ledger.services);
-                return Err(RouteError::new(
-                    FailureStage::SystemProxyWrite,
-                    format!(
-                        "Post-write 4-protocol verification failed for '{}'; rolled back",
-                        target.service_name
-                    ),
-                ));
-            }
-        }
-
-        Ok(pairs.into_iter().map(|(_, t)| t.service_name).collect())
+        Ok(pairs
+            .into_iter()
+            .map(|(_, target)| target.service_name)
+            .collect())
     }
 
-    /// Used ONLY when `enable_system_proxy` itself fails mid-transaction / post-write check,
-    /// restoring pre-NodalRoute originals regardless of partial-write mismatch.
-    fn force_rollback_records(&self, ledger_path: &Path, records: &[ServiceRecoveryRecord]) {
-        let current = self.backend.list_services().unwrap_or_default();
-        for rec in records {
-            let cur = current.iter().find(|s| s.service_id == rec.service_id);
-            let _ = self.backend.apply_service_proxy(cur, &rec.original);
+    /// Roll back to the pre-attempt settings. Keep the write-ahead ledger until rollback verifies.
+    fn rollback_attempt(
+        &self,
+        ledger_path: &Path,
+        attempted: &[(NetworkServiceProxy, NetworkServiceProxy)],
+        previous: Option<&RecoveryLedger>,
+    ) -> RouteResult<()> {
+        let current = self.backend.list_services()?;
+        for (before, _) in attempted.iter().rev() {
+            let live = current
+                .iter()
+                .find(|s| s.service_id == before.service_id)
+                .ok_or_else(|| {
+                    RouteError::new(
+                        FailureStage::Rollback,
+                        "Network service disappeared during rollback",
+                    )
+                })?;
+            if !ledger::proxy_settings_match(before, live) {
+                let mut target = before.clone();
+                target.service_name.clone_from(&live.service_name);
+                self.backend.apply_service_proxy(Some(live), &target)?;
+            }
         }
-        let _ = ledger::remove_ledger(ledger_path);
+
+        let verified = self.backend.list_services()?;
+        if attempted.iter().any(|(before, _)| {
+            !verified.iter().any(|live| {
+                live.service_id == before.service_id && ledger::proxy_settings_match(before, live)
+            })
+        }) {
+            return Err(RouteError::new(
+                FailureStage::Rollback,
+                "System proxy rollback could not be verified",
+            ));
+        }
+
+        match previous {
+            Some(ledger) => ledger::write_ledger_atomic(ledger_path, ledger),
+            None => ledger::remove_ledger(ledger_path),
+        }
     }
 
     /// Restores only fields still owned by NodalRoute; surfaces conflicts without overwriting external tools.
@@ -191,6 +297,21 @@ impl<B: SystemProxyBackend> SystemProxyController<B> {
             let cur = current.iter().find(|s| s.service_id == orig.service_id);
             self.backend.apply_service_proxy(cur, orig)?;
             restored_services.push(orig.service_name.clone());
+        }
+
+        if !plan.to_restore.is_empty() {
+            let verified = self.backend.list_services()?;
+            if plan.to_restore.iter().any(|original| {
+                !verified.iter().any(|live| {
+                    live.service_id == original.service_id
+                        && ledger::proxy_settings_match(original, live)
+                })
+            }) {
+                return Err(RouteError::new(
+                    FailureStage::SystemProxyRestore,
+                    "Restored system proxy settings could not be verified",
+                ));
+            }
         }
 
         let remaining_ledger = if plan.remaining_records.is_empty() {
@@ -222,6 +343,7 @@ impl<B: SystemProxyBackend> SystemProxyController<B> {
     pub fn panic_reset(&self, ledger_path: &Path) -> RouteResult<Vec<String>> {
         let services = self.backend.list_services()?;
         let mut reset_names = Vec::new();
+        let mut first_error = None;
         for svc in services {
             if is_primary_desktop_service(&svc.service_name)
                 || svc.http_enabled
@@ -234,9 +356,26 @@ impl<B: SystemProxyBackend> SystemProxyController<B> {
                 cleared.https_enabled = false;
                 cleared.socks_enabled = false;
                 cleared.pac_enabled = false;
-                let _ = self.backend.apply_service_proxy(Some(&svc), &cleared);
-                reset_names.push(svc.service_name);
+                match self.backend.apply_service_proxy(Some(&svc), &cleared) {
+                    Ok(()) => reset_names.push(svc.service_name),
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
+                }
             }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        let after = self.backend.list_services()?;
+        if after
+            .iter()
+            .any(|s| reset_names.contains(&s.service_name) && has_any_proxy_enabled(s))
+        {
+            return Err(RouteError::new(
+                FailureStage::SystemProxyRestore,
+                "System proxy reset could not be verified",
+            ));
         }
         ledger::remove_ledger(ledger_path)?;
         Ok(reset_names)
@@ -470,6 +609,17 @@ mod tests {
         let live = backend.list_services().unwrap();
         assert_eq!(live[0].bypass_domains, custom);
 
+        let updated = vec!["*.new.example".into(), "localhost".into()];
+        ctrl.update_owned_proxy(&ledger_path, &["Wi-Fi".into()], 7890, &updated)
+            .unwrap();
+        assert_eq!(backend.list_services().unwrap()[0].bypass_domains, updated);
+        ctrl.update_owned_proxy(&ledger_path, &["Wi-Fi".into()], 7890, &[])
+            .unwrap();
+        assert_eq!(
+            backend.list_services().unwrap()[0].bypass_domains,
+            vec!["*.corp.internal"]
+        );
+
         ctrl.restore_from_ledger(&ledger_path).unwrap();
         let restored = backend.list_services().unwrap();
         assert_eq!(restored[0].bypass_domains, vec!["*.corp.internal"]);
@@ -543,4 +693,142 @@ mod tests {
         assert!(report.conflicts.is_empty());
         assert!(!ledger_path.exists());
     }
+    #[test]
+    fn records_remain_owned_when_enabling_another_service() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("recovery.json");
+        let wifi = sample_wifi_with_pac();
+        let mut ethernet = wifi.clone();
+        ethernet.service_id = "ETHERNET-UUID".into();
+        ethernet.service_name = "Ethernet".into();
+        let controller = SystemProxyController::new(MockBackend {
+            services: Arc::new(Mutex::new(vec![wifi, ethernet])),
+            drop_socks_on_write: false,
+        });
+        controller
+            .enable_system_proxy(&path, &["Wi-Fi".into()], 7890)
+            .unwrap();
+        controller
+            .enable_system_proxy(&path, &["Ethernet".into()], 7891)
+            .unwrap();
+        let report = controller.restore_from_ledger(&path).unwrap();
+        assert_eq!(report.restored_services.len(), 2);
+        assert!(
+            controller
+                .backend()
+                .list_services()
+                .unwrap()
+                .iter()
+                .all(|s| s.pac_enabled)
+        );
+    }
+
+    #[test]
+    fn verification_read_failure_rolls_back_or_keeps_the_ledger() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ReadFailureBackend {
+            inner: MockBackend,
+            reads: AtomicUsize,
+            still_unavailable: bool,
+        }
+
+        impl SystemProxyBackend for ReadFailureBackend {
+            fn list_services(&self) -> RouteResult<Vec<NetworkServiceProxy>> {
+                let read = self.reads.fetch_add(1, Ordering::Relaxed);
+                if read == 1 || (read > 1 && self.still_unavailable) {
+                    return Err(RouteError::new(
+                        FailureStage::SystemProxyRead,
+                        "Injected read failure",
+                    ));
+                }
+                self.inner.list_services()
+            }
+
+            fn apply_service_proxy(
+                &self,
+                current: Option<&NetworkServiceProxy>,
+                target: &NetworkServiceProxy,
+            ) -> RouteResult<()> {
+                self.inner.apply_service_proxy(current, target)
+            }
+        }
+
+        for still_unavailable in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("recovery.json");
+            let controller = SystemProxyController::new(ReadFailureBackend {
+                inner: MockBackend {
+                    services: Arc::new(Mutex::new(vec![sample_wifi_with_pac()])),
+                    drop_socks_on_write: false,
+                },
+                reads: AtomicUsize::new(0),
+                still_unavailable,
+            });
+            let error = controller
+                .enable_system_proxy(&path, &["Wi-Fi".into()], 7890)
+                .unwrap_err();
+            let live = controller.backend().inner.list_services().unwrap();
+            assert_eq!(error.rolled_back, !still_unavailable);
+            assert_eq!(live[0].pac_enabled, !still_unavailable);
+            let ledger = ledger::load_ledger(&path).unwrap();
+            assert_eq!(ledger.is_some(), still_unavailable);
+            #[cfg(unix)]
+            if still_unavailable {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_does_not_take_over_recreated_service_with_same_name() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("recovery.json");
+        let backend = MockBackend {
+            services: Arc::new(Mutex::new(vec![sample_wifi_with_pac()])),
+            drop_socks_on_write: false,
+        };
+        let controller = SystemProxyController::new(backend.clone());
+        controller
+            .enable_system_proxy(&path, &["Wi-Fi".into()], 7890)
+            .unwrap();
+        backend.services.lock().unwrap()[0].service_id = "RECREATED-UUID".into();
+        let report = controller.restore_from_ledger(&path).unwrap();
+        assert!(report.restored_services.is_empty());
+        assert_eq!(report.conflicts[0].field, "network_service");
+        assert_eq!(backend.list_services().unwrap()[0].http_port, Some(7890));
+    }
+    #[test]
+    fn automatic_proxy_updates_require_unchanged_service_identity_and_value() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("ledger.json");
+        let backend = MockBackend {
+            services: Arc::new(Mutex::new(vec![sample_wifi_with_pac()])),
+            drop_socks_on_write: false,
+        };
+        let ctrl = SystemProxyController::new(backend.clone());
+        let names = ["Wi-Fi".to_string()];
+        assert!(ctrl.update_owned_proxy(&path, &names, 7891, &[]).is_err());
+        ctrl.enable_system_proxy(&path, &names, 7890).unwrap();
+        ctrl.update_owned_proxy(&path, &names, 7891, &[]).unwrap();
+        let original_ledger = std::fs::read(&path).unwrap();
+        for replace_id in [false, true] {
+            {
+                let mut services = backend.services.lock().unwrap();
+                services[0].http_port = Some(if replace_id { 7891 } else { 7777 });
+                if replace_id {
+                    services[0].service_id = "different".into();
+                }
+            }
+            let before = backend.list_services().unwrap();
+            assert!(ctrl.update_owned_proxy(&path, &names, 7892, &[]).is_err());
+            assert_eq!(backend.list_services().unwrap(), before);
+            assert_eq!(std::fs::read(&path).unwrap(), original_ledger);
+        }
+    }
+
 }

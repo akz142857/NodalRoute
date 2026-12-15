@@ -207,7 +207,9 @@ pub fn kill_local_process(pid: u32, protected_pids: &[u32]) -> RouteResult<()> {
             format!("拒绝终止受保护的系统或 NodalRoute 托管进程 (PID {pid})"),
         ));
     }
-    let nix_pid = nix::unistd::Pid::from_raw(pid as i32);
+    let raw_pid = i32::try_from(pid)
+        .map_err(|_| RouteError::new(FailureStage::NetProbe, "PID 超出系统进程 ID 范围"))?;
+    let nix_pid = nix::unistd::Pid::from_raw(raw_pid);
     nix::sys::signal::kill(nix_pid, nix::sys::signal::Signal::SIGTERM).map_err(|e| {
         RouteError::new(
             FailureStage::NetProbe,
@@ -246,5 +248,6 @@ curl      42112  ziy    5u  IPv4 0x1234567890abcde1      0t0  TCP 192.168.1.10:5
         assert!(kill_local_process(1, &[]).is_err());
         assert!(kill_local_process(std::process::id(), &[]).is_err());
         assert!(kill_local_process(54321, &[54321]).is_err());
+        assert!(kill_local_process(i32::MAX as u32 + 1, &[]).is_err());
     }
 }

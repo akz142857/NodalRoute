@@ -91,22 +91,35 @@ impl LaunchdTunProvider {
         }
         let plist = Self::render_plist(singbox_bin, config_path, work_dir);
         let staged = work_dir.join(format!("tun-staging-{}.plist", Uuid::new_v4()));
-        std::fs::write(&staged, plist).map_err(|e| {
-            RouteError::new(stage, "Failed staging TUN plist inside private run directory")
-                .with_detail(e.to_string())
-        })?;
-        #[cfg(unix)]
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let io_error = |e: std::io::Error| {
+            RouteError::new(
+                stage,
+                "Failed staging TUN plist inside private run directory",
+            )
+            .with_detail(e.to_string())
+        };
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&staged)
+            .map_err(io_error)?;
+        if let Err(err) = file
+            .write_all(plist.as_bytes())
+            .and_then(|_| file.sync_all())
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600));
+            let _ = std::fs::remove_file(&staged);
+            return Err(io_error(err));
         }
         Ok(staged)
     }
 
-    fn run_privileged_shell(script: &str, stage: FailureStage) -> RouteResult<()> {
+    fn run_privileged_shell(script: &str, stage: FailureStage) -> RouteResult<String> {
         let escaped = script.replace('\\', "\\\\").replace('"', "\\\"");
         let apple_script = format!("do shell script \"{escaped}\" with administrator privileges");
-        let out = Command::new("osascript")
+        let out = Command::new("/usr/bin/osascript")
             .args(["-e", &apple_script])
             .output()
             .map_err(|e| {
@@ -126,14 +139,42 @@ impl LaunchdTunProvider {
             )
             .with_detail(stderr));
         }
-        Ok(())
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
+    fn start_script(staged_q: &str, dest_q: &str) -> String {
+        // Keep installation errors fatal. Only unload an existing service.
+        // kickstart -p reports the process ID in the targeted system domain.
+        format!(
+            "set -e; /usr/bin/install -o root -g wheel -m 644 {staged_q} {dest_q}; \
+            if /bin/launchctl print system/{TUN_LABEL} >/dev/null 2>&1; then /bin/launchctl bootout system/{TUN_LABEL}; fi; \
+            /bin/launchctl bootstrap system {dest_q}; /bin/launchctl kickstart -kp system/{TUN_LABEL}"
+        )
+    }
+
+    fn kickstart_pid(output: &str) -> RouteResult<u32> {
+        output
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|pid| (2..=i32::MAX as u32).contains(pid))
+            .ok_or_else(|| {
+                RouteError::new(
+                    FailureStage::TunStart,
+                    "launchd did not return a valid TUN process ID",
+                )
+            })
     }
 
     pub fn active_utuns() -> Vec<String> {
-        let Ok(out) = Command::new("ifconfig").output() else {
+        let Ok(out) = Command::new("/sbin/ifconfig").output() else {
             return Vec::new();
         };
-        let text = String::from_utf8_lossy(&out.stdout);
+        Self::utuns_from_ifconfig(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    fn utuns_from_ifconfig(text: &str) -> Vec<String> {
+        let address = core_model::profile::TUN_IPV4.split('/').next().unwrap();
         let mut utuns = Vec::new();
         let mut current: Option<String> = None;
         for line in text.lines() {
@@ -144,7 +185,7 @@ impl LaunchdTunProvider {
                     None
                 };
             } else if let Some(ref u) = current
-                && line.trim_start().starts_with("inet 172.19.")
+                && line.split_whitespace().take(2).eq(["inet", address])
             {
                 utuns.push(u.clone());
             }
@@ -153,25 +194,25 @@ impl LaunchdTunProvider {
     }
 
     fn query_launchd_pid() -> Option<u32> {
-        let out = Command::new("launchctl")
-            .args(["list", TUN_LABEL])
+        // The GUI client runs in the user's domain. The daemon is in system/.
+        let out = Command::new("/bin/launchctl")
+            .args(["print", &format!("system/{TUN_LABEL}")])
             .output()
             .ok()?;
         if !out.status.success() {
             return None;
         }
-        let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            if line.contains("\"PID\"") {
-                let digits: String = line.chars().filter(|c| c.is_ascii_digit()).collect();
-                if let Ok(pid) = digits.parse::<u32>()
-                    && pid > 0
-                {
-                    return Some(pid);
-                }
-            }
+        Self::running_pid(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    fn running_pid(text: &str) -> Option<u32> {
+        // Ignore nested records, historical exit codes and non-running jobs.
+        let mut lines = text.lines().filter_map(|line| line.strip_prefix('\t'));
+        if !lines.clone().any(|line| line == "state = running") {
+            return None;
         }
-        None
+        let pid = lines.find_map(|line| line.strip_prefix("pid = "))?;
+        Self::kickstart_pid(pid).ok()
     }
 }
 
@@ -189,8 +230,12 @@ impl TunProvider for LaunchdTunProvider {
     }
 
     fn install(&self, singbox_bin: &Path, config_path: &Path, work_dir: &Path) -> RouteResult<()> {
-        let staged =
-            Self::stage_plist_in_private_dir(singbox_bin, config_path, work_dir, FailureStage::TunInstall)?;
+        let staged = Self::stage_plist_in_private_dir(
+            singbox_bin,
+            config_path,
+            work_dir,
+            FailureStage::TunInstall,
+        )?;
         let staged_q = shell_single_quote(&staged.to_string_lossy());
         let dest_q = shell_single_quote(TUN_PLIST_PATH);
 
@@ -199,7 +244,7 @@ impl TunProvider for LaunchdTunProvider {
         );
         let res = Self::run_privileged_shell(&script, FailureStage::TunInstall);
         let _ = std::fs::remove_file(&staged);
-        res
+        res.map(|_| ())
     }
 
     fn start(
@@ -208,41 +253,49 @@ impl TunProvider for LaunchdTunProvider {
         config_path: &Path,
         work_dir: &Path,
     ) -> RouteResult<TunState> {
-        let staged =
-            Self::stage_plist_in_private_dir(singbox_bin, config_path, work_dir, FailureStage::TunStart)?;
+        let staged = Self::stage_plist_in_private_dir(
+            singbox_bin,
+            config_path,
+            work_dir,
+            FailureStage::TunStart,
+        )?;
         let staged_q = shell_single_quote(&staged.to_string_lossy());
         let dest_q = shell_single_quote(TUN_PLIST_PATH);
 
-        let script = if !Path::new(TUN_PLIST_PATH).exists() {
-            format!(
-                "install -o root -g wheel -m 644 {staged_q} {dest_q} && launchctl bootstrap system {dest_q} && launchctl kickstart -k system/{TUN_LABEL}"
-            )
-        } else {
-            format!(
-                "install -o root -g wheel -m 644 {staged_q} {dest_q} && launchctl bootout system/{TUN_LABEL} 2>/dev/null || true; launchctl bootstrap system {dest_q} && launchctl kickstart -k system/{TUN_LABEL}"
-            )
-        };
+        let script = Self::start_script(&staged_q, &dest_q);
         let res = Self::run_privileged_shell(&script, FailureStage::TunStart);
         let _ = std::fs::remove_file(&staged);
-        res?;
-
-        let pid = Self::query_launchd_pid();
-        let iface = Self::active_utuns()
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| "utun".to_string());
-
-        Ok(TunState::Active {
-            interface_name: iface,
-            stack: "mixed".to_string(),
-            provider: "launchd-singbox-tun".to_string(),
-            pid,
-        })
+        let pid = Self::kickstart_pid(&res?)?;
+        // A successful kickstart only means a process was spawned. Wait for
+        // both the right device and the same live service before publishing.
+        for _ in 0..30 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if let Some(interface_name) = Self::active_utuns().into_iter().next()
+                && Self::query_launchd_pid() == Some(pid)
+            {
+                return Ok(TunState::Active {
+                    interface_name,
+                    stack: "mixed".to_string(),
+                    provider: "launchd-singbox-tun".to_string(),
+                    pid: Some(pid),
+                    mixed_port: None,
+                });
+            }
+        }
+        if Self::query_launchd_pid() == Some(pid) {
+            self.stop()?;
+        }
+        Err(RouteError::new(
+            FailureStage::TunStart,
+            "TUN 未能创建可用的虚拟网卡，请检查网卡名称和地址冲突。",
+        ))
     }
 
     fn stop(&self) -> RouteResult<()> {
-        let script = format!("launchctl kill SIGTERM system/{TUN_LABEL} 2>/dev/null || true");
-        Self::run_privileged_shell(&script, FailureStage::TunStop)
+        let script = format!(
+            "if /bin/launchctl print system/{TUN_LABEL} >/dev/null 2>&1; then /bin/launchctl bootout system/{TUN_LABEL}; fi"
+        );
+        Self::run_privileged_shell(&script, FailureStage::TunStop).map(|_| ())
     }
 
     fn uninstall(&self) -> RouteResult<()> {
@@ -251,7 +304,7 @@ impl TunProvider for LaunchdTunProvider {
         let script = format!(
             "launchctl bootout system {dest_q} 2>/dev/null || true; rm -f {dest_q}; launchctl bootout system {legacy_q} 2>/dev/null || true; rm -f {legacy_q}"
         );
-        Self::run_privileged_shell(&script, FailureStage::TunUninstall)
+        Self::run_privileged_shell(&script, FailureStage::TunUninstall).map(|_| ())
     }
 }
 
@@ -277,6 +330,44 @@ pub fn shell_single_quote(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognizes_only_the_running_system_job_and_the_managed_tun_address() {
+        let running = "system/test = {\n\tstate = running\n\tpid = 68473\n\t\tpid = 456\n}";
+        assert_eq!(LaunchdTunProvider::running_pid(running), Some(68473));
+        assert_eq!(
+            LaunchdTunProvider::running_pid(&running.replace("running", "exited")),
+            None
+        );
+        assert_eq!(
+            LaunchdTunProvider::running_pid("\tstate = running\n\t\tpid = 456"),
+            None
+        );
+        let ifaces = "utun3: flags=8051\n\tinet 172.19.5.1\nutun77: flags=8051\n\tinet 172.19.0.1 --> 172.19.0.1 netmask 0xfffffffc\n";
+        assert_eq!(LaunchdTunProvider::utuns_from_ifconfig(ifaces), ["utun77"]);
+    }
+
+    #[test]
+    fn failed_install_cannot_continue_to_bootstrap() {
+        // Replace both system commands. No administrator or launchd interaction.
+        let simulated = LaunchdTunProvider::start_script("staged", "destination")
+            .replace("/usr/bin/install", "false")
+            .replace("/bin/launchctl", "echo");
+        let output = Command::new("/bin/sh")
+            .args(["-c", &simulated])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+    }
+
+    #[test]
+    fn never_reports_active_without_a_valid_launchd_pid() {
+        assert_eq!(LaunchdTunProvider::kickstart_pid(" 1234\n").unwrap(), 1234);
+        for output in ["", "0", "1", "-12", "4294967295", "failure 123"] {
+            assert!(LaunchdTunProvider::kickstart_pid(output).is_err());
+        }
+    }
 
     #[test]
     fn renders_valid_xml_escaped_launchd_plist() {

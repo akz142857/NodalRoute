@@ -47,21 +47,7 @@ impl VaultPaths {
         let cores_dir = root.join("cores");
 
         for dir in [&root, &profiles_dir, &run_dir, &cores_dir] {
-            fs::create_dir_all(dir).map_err(|e| {
-                RouteError::new(
-                    FailureStage::StorageIo,
-                    format!("Failed creating vault directory {}", dir.display()),
-                )
-                .with_detail(e.to_string())
-            })?;
-        }
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            for dir in [&root, &profiles_dir, &run_dir, &cores_dir] {
-                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-            }
+            private_dir(dir)?;
         }
 
         Ok(Self {
@@ -108,67 +94,113 @@ impl VaultPaths {
         self.run_dir.join("tun-cache.db")
     }
 
-    /// Securely removes temporary runtime configs (`*.runtime.json` / `*.tun.json`) that
-    /// carried per-session Clash API secrets so credentials do not linger on disk when idle.
-    pub fn purge_runtime_configs(&self) {
+    // User-mode and launchd lifetimes are independent.
+    pub(crate) fn purge_kernel_configs(&self) {
+        self.purge_configs(".runtime.json");
+    }
+
+    pub(crate) fn purge_tun_configs(&self) {
+        self.purge_configs(".tun.json");
+    }
+
+    fn purge_configs(&self, suffix: &str) {
         if let Ok(entries) = fs::read_dir(&self.run_dir) {
             for entry in entries.flatten() {
-                let p = entry.path();
-                if let Some(name) = p.file_name().and_then(|n| n.to_str())
-                    && (name.ends_with(".runtime.json") || name.ends_with(".tun.json"))
-                {
-                    let _ = fs::remove_file(&p);
+                if entry.file_name().to_string_lossy().ends_with(suffix) {
+                    let _ = fs::remove_file(entry.path());
                 }
             }
         }
     }
+
+    pub(crate) fn validate_profile(&self, id: &str) -> RouteResult<()> {
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+        {
+            return Err(RouteError::new(
+                FailureStage::StorageIo,
+                "Invalid profile identifier",
+            ));
+        }
+        for path in [
+            self.profiles_dir.clone(),
+            self.profile_dir(id),
+            self.profile_raw_path(id),
+            self.profile_compiled_path(id),
+            self.profile_lkg_path(id),
+        ] {
+            reject_symlink(&path)?;
+        }
+        Ok(())
+    }
 }
 
-pub fn write_bytes_atomic(path: &Path, data: &[u8]) -> RouteResult<()> {
+fn io_error(error: std::io::Error) -> RouteError {
+    RouteError::new(FailureStage::StorageIo, "Private vault operation failed")
+        .with_detail(error.to_string())
+}
+
+fn reject_symlink(path: &Path) -> RouteResult<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_symlink() => Err(RouteError::new(
+            FailureStage::StorageIo,
+            "Unexpected symbolic link in private vault",
+        )),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io_error(e)),
+        _ => Ok(()),
+    }
+}
+
+fn private_dir(dir: &Path) -> RouteResult<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    reject_symlink(dir)?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(io_error)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(io_error)
+}
+
+/// Same-directory staging keeps rename atomic. A failed check drops the private file.
+pub(crate) fn stage_json(dir: &Path, data: &[u8]) -> RouteResult<tempfile::NamedTempFile> {
     use std::io::Write;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| {
-            RouteError::new(FailureStage::StorageIo, "Failed creating parent dir")
-                .with_detail(e.to_string())
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-        }
-    }
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("vault");
-    let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4()));
-    let mut file = fs::File::create(&tmp).map_err(|e| {
-        RouteError::new(FailureStage::StorageIo, "Failed creating temp file")
-            .with_detail(e.to_string())
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
-    }
-    file.write_all(data).map_err(|e| {
-        RouteError::new(FailureStage::StorageIo, "Failed writing temp file")
-            .with_detail(e.to_string())
-    })?;
-    file.sync_all().map_err(|e| {
-        RouteError::new(FailureStage::StorageIo, "Failed fsyncing temp file")
-            .with_detail(e.to_string())
-    })?;
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        RouteError::new(FailureStage::StorageIo, "Failed committing atomic file")
-            .with_detail(e.to_string())
-    })?;
+    use std::os::unix::fs::DirBuilderExt;
+    reject_symlink(dir)?;
+    // The LaunchAgent writer also uses this helper. Never chmod an existing shared parent.
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(io_error)?;
+    let mut file = tempfile::Builder::new()
+        .prefix(".staged-")
+        .suffix(".json")
+        .tempfile_in(dir)
+        .map_err(io_error)?;
+    file.write_all(data).map_err(io_error)?;
+    file.as_file().sync_all().map_err(io_error)?;
+    Ok(file)
+}
+
+pub(crate) fn commit_file(file: tempfile::NamedTempFile, path: &Path) -> RouteResult<()> {
+    file.persist(path).map_err(|e| io_error(e.error))?;
     Ok(())
 }
 
+pub fn write_bytes_atomic(path: &Path, data: &[u8]) -> RouteResult<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| RouteError::new(FailureStage::StorageIo, "Missing vault directory"))?;
+    commit_file(stage_json(parent, data)?, path)
+}
+
 pub fn load_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> RouteResult<T> {
-    if !path.exists() {
+    reject_symlink(path)?;
+    if !path.try_exists().map_err(io_error)? {
         return Ok(T::default());
     }
     let bytes = fs::read(path).map_err(|e| {
@@ -232,59 +264,66 @@ pub fn scan_clash_party_directory(dir: &Path) -> RouteResult<ClashPartyImport> {
 
     let profiles_sub = dir.join("profiles");
     if profiles_sub.is_dir()
-        && let Ok(entries) = fs::read_dir(&profiles_sub) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if matches!(
-                    p.extension().and_then(|e| e.to_str()),
-                    Some("yaml" | "yml" | "json")
-                )
-                    && let Ok(content) = fs::read_to_string(&p) {
-                        let name = p
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("Imported")
-                            .to_string();
-                        let kind = singbox_compiler::detect_source_kind(&content);
-                        profiles.push(ImportedProfileEntry { name, content, kind });
-                    }
+        && let Ok(entries) = fs::read_dir(&profiles_sub)
+    {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if matches!(
+                p.extension().and_then(|e| e.to_str()),
+                Some("yaml" | "yml" | "json")
+            ) && let Ok(content) = fs::read_to_string(&p)
+            {
+                let name = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Imported")
+                    .to_string();
+                let kind = singbox_compiler::detect_source_kind(&content);
+                profiles.push(ImportedProfileEntry {
+                    name,
+                    content,
+                    kind,
+                });
             }
         }
+    }
 
     let override_sub = dir.join("override");
     if override_sub.is_dir()
-        && let Ok(entries) = fs::read_dir(&override_sub) {
-            for (idx, entry) in entries.flatten().enumerate() {
-                let p = entry.path();
-                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
-                let kind = match ext {
-                    "yaml" | "yml" => Some(OverrideKind::YamlPatch),
-                    "json" => Some(OverrideKind::JsonPatch),
-                    "js" => Some(OverrideKind::JsScript),
-                    _ => None,
-                };
-                if let Some(ov_kind) = kind
-                    && let Ok(content) = fs::read_to_string(&p) {
-                        let name = p
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("Clash Party Override")
-                            .to_string();
-                        overrides.push(OverrideLayer {
-                            id: format!("cp-ov-{}", uuid::Uuid::new_v4()),
-                            name,
-                            scope: OverrideScope::Global,
-                            profile_id: None,
-                            kind: ov_kind,
-                            enabled: false,
-                            order: idx as i32,
-                            content,
-                            remote_url: None,
-                            updated_at: Utc::now(),
-                        });
-                    }
+        && let Ok(entries) = fs::read_dir(&override_sub)
+    {
+        for (idx, entry) in entries.flatten().enumerate() {
+            let p = entry.path();
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+            let kind = match ext {
+                "yaml" | "yml" => Some(OverrideKind::YamlPatch),
+                "json" => Some(OverrideKind::JsonPatch),
+                "js" => Some(OverrideKind::JsScript),
+                _ => None,
+            };
+            if let Some(ov_kind) = kind
+                && let Ok(content) = fs::read_to_string(&p)
+            {
+                let name = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Clash Party Override")
+                    .to_string();
+                overrides.push(OverrideLayer {
+                    id: format!("cp-ov-{}", uuid::Uuid::new_v4()),
+                    name,
+                    scope: OverrideScope::Global,
+                    profile_id: None,
+                    kind: ov_kind,
+                    enabled: false,
+                    order: idx as i32,
+                    content,
+                    remote_url: None,
+                    updated_at: Utc::now(),
+                });
             }
         }
+    }
 
     Ok(ClashPartyImport {
         profiles,

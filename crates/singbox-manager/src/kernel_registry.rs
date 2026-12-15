@@ -59,7 +59,14 @@ pub fn inspect_kernel_binary(
         .lines()
         .find(|l| l.contains("sing-box version"))
         .map(|l| l.replace("sing-box version", "").trim().to_string())
-        .unwrap_or_else(|| stdout.lines().next().unwrap_or("unknown").trim().to_string());
+        .unwrap_or_else(|| {
+            stdout
+                .lines()
+                .next()
+                .unwrap_or("unknown")
+                .trim()
+                .to_string()
+        });
 
     Ok(KernelVersionRecord {
         id: id.into(),
@@ -81,11 +88,76 @@ pub fn current_macos_arch_suffix() -> &'static str {
     }
 }
 
-/// Queries GitHub Releases for the latest official `SagerNet/sing-box` release matching this Mac.
+struct ReleaseCache {
+    proxy: Option<String>,
+    expires: i64,
+    result: RouteResult<KernelUpdateInfo>,
+}
+
+impl ReleaseCache {
+    fn lookup(
+        &self,
+        proxy: Option<&str>,
+        current: Option<&str>,
+        now: i64,
+    ) -> Option<RouteResult<KernelUpdateInfo>> {
+        if now >= self.expires || proxy != self.proxy.as_deref() {
+            return None;
+        }
+        Some(self.result.clone().map(|mut info| {
+            info.current_version = current.map(str::to_owned);
+            info.has_update = current.is_none_or(|v| is_newer_version(v, &info.latest_version));
+            info
+        }))
+    }
+}
+
+fn rate_limit_until(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    now: i64,
+) -> Option<i64> {
+    let delay = headers
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok()?.parse::<i64>().ok());
+    let exhausted = headers
+        .get("x-ratelimit-remaining")
+        .is_some_and(|v| v == "0");
+    if status != reqwest::StatusCode::TOO_MANY_REQUESTS
+        && !(status == reqwest::StatusCode::FORBIDDEN && (exhausted || delay.is_some()))
+    {
+        return None;
+    }
+    let reset = headers
+        .get("x-ratelimit-reset")
+        .and_then(|v| v.to_str().ok()?.parse::<i64>().ok())
+        .filter(|&t| exhausted && t > now);
+    Some(
+        delay
+            .filter(|&s| s > 0)
+            .map(|s| now.saturating_add(s))
+            .into_iter()
+            .chain(reset)
+            .max()
+            .unwrap_or(now + 60)
+            .min(now + 86400),
+    )
+}
+
+/// Share the release lookup between background checks, manual checks and downloads.
+/// Only metadata is cached. Every archive must still pass the digest check.
 pub async fn check_latest_singbox_release(
     current_version: Option<&str>,
     proxy_addr: Option<&str>,
 ) -> RouteResult<KernelUpdateInfo> {
+    static CACHE: tokio::sync::Mutex<Option<ReleaseCache>> = tokio::sync::Mutex::const_new(None);
+    let mut cache = CACHE.lock().await;
+    if let Some(hit) = cache
+        .as_ref()
+        .and_then(|c| c.lookup(proxy_addr, current_version, Utc::now().timestamp()))
+    {
+        return hit;
+    }
     let client = build_download_client(proxy_addr, 20)?;
     let resp = client
         .get(SINGBOX_LATEST_RELEASE_API)
@@ -100,6 +172,31 @@ pub async fn check_latest_singbox_release(
             .with_detail(e.to_string())
         })?;
 
+    let now = Utc::now().timestamp();
+    if let Some(expires) = rate_limit_until(resp.status(), resp.headers(), now) {
+        let retry = chrono::DateTime::from_timestamp(expires, 0)
+            .unwrap()
+            .with_timezone(&chrono::Local);
+        let error = RouteError::new(
+            FailureStage::KernelPreflight,
+            format!(
+                "GitHub 暂时限制了更新请求。请在本地时间 {} 后重试。",
+                retry.format("%H:%M:%S")
+            ),
+        );
+        *cache = Some(ReleaseCache {
+            proxy: proxy_addr.map(str::to_owned),
+            expires,
+            result: Err(error.clone()),
+        });
+        return Err(error);
+    }
+    if resp.status() == reqwest::StatusCode::FORBIDDEN {
+        return Err(RouteError::new(
+            FailureStage::KernelPreflight,
+            "GitHub 拒绝了更新请求（403）。请检查网络或稍后重试。",
+        ));
+    }
     if !resp.status().is_success() {
         return Err(RouteError::new(
             FailureStage::KernelPreflight,
@@ -116,7 +213,13 @@ pub async fn check_latest_singbox_release(
     })?;
 
     let suffix = current_macos_arch_suffix();
-    parse_release_info(&release, current_version, suffix)
+    let info = parse_release_info(&release, current_version, suffix)?;
+    *cache = Some(ReleaseCache {
+        proxy: proxy_addr.map(str::to_owned),
+        expires: now + 300,
+        result: Ok(info.clone()),
+    });
+    Ok(info)
 }
 
 /// Downloads the latest official `sing-box` release tarball, extracts the verified binary into
@@ -129,17 +232,13 @@ pub async fn download_and_install_singbox(
     let info = check_latest_singbox_release(None, proxy_addr).await?;
     let client = build_download_client(proxy_addr, 120)?;
 
-    let resp = client
-        .get(&info.download_url)
-        .send()
-        .await
-        .map_err(|e| {
-            RouteError::new(
-                FailureStage::KernelPreflight,
-                format!("Failed downloading {}", info.asset_name),
-            )
-            .with_detail(e.to_string())
-        })?;
+    let mut resp = client.get(&info.download_url).send().await.map_err(|e| {
+        RouteError::new(
+            FailureStage::KernelPreflight,
+            format!("Failed downloading {}", info.asset_name),
+        )
+        .with_detail(e.to_string())
+    })?;
 
     if !resp.status().is_success() {
         return Err(RouteError::new(
@@ -152,13 +251,24 @@ pub async fn download_and_install_singbox(
         ));
     }
 
-    let archive_bytes = resp.bytes().await.map_err(|e| {
+    const MAX_ARCHIVE: usize = 128 * 1024 * 1024;
+    let mut archive_bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|err| {
         RouteError::new(
             FailureStage::KernelPreflight,
-            "Failed reading sing-box archive bytes",
+            "Failed reading sing-box archive",
         )
-        .with_detail(e.to_string())
-    })?;
+        .with_detail(err.without_url().to_string())
+    })? {
+        if chunk.len() > MAX_ARCHIVE - archive_bytes.len() {
+            return Err(RouteError::new(
+                FailureStage::KernelPreflight,
+                "Archive exceeds 128 MiB",
+            ));
+        }
+        archive_bytes.extend_from_slice(&chunk);
+    }
+    verify_archive(&archive_bytes, info.asset_digest.as_deref())?;
 
     let cores_owned = cores_dir.to_path_buf();
     let version = info.latest_version.clone();
@@ -169,6 +279,17 @@ pub async fn download_and_install_singbox(
     })
     .await
     .map_err(|e| RouteError::new(FailureStage::KernelPreflight, e.to_string()))?
+}
+
+fn verify_archive(bytes: &[u8], digest: Option<&str>) -> RouteResult<()> {
+    let actual = format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
+    if digest != Some(actual.as_str()) {
+        return Err(RouteError::new(
+            FailureStage::KernelPreflight,
+            "Missing or mismatched GitHub release SHA-256. Installation cancelled.",
+        ));
+    }
+    Ok(())
 }
 
 fn extract_and_verify_archive(
@@ -225,15 +346,8 @@ fn extract_and_verify_archive(
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&extracted_bin, std::fs::Permissions::from_mode(0o755));
-        }
-
-        #[cfg(target_os = "macos")]
-        {
-            let _ = Command::new("/usr/bin/xattr")
-                .args(["-d", "com.apple.quarantine"])
-                .arg(&extracted_bin)
-                .output();
+            let _ =
+                std::fs::set_permissions(&extracted_bin, std::fs::Permissions::from_mode(0o755));
         }
 
         let safe_ver: String = version
@@ -247,21 +361,23 @@ fn extract_and_verify_archive(
             })
             .collect();
         let versioned_path = cores_dir.join(format!("sing-box-{safe_ver}"));
-        let tmp_final = cores_dir.join(format!(".sing-box-{safe_ver}.{}.tmp", uuid::Uuid::new_v4()));
-        std::fs::copy(&extracted_bin, &tmp_final).map_err(|e| {
-            RouteError::new(FailureStage::StorageIo, "Failed staging sing-box binary")
-                .with_detail(e.to_string())
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp_final, std::fs::Permissions::from_mode(0o755));
+        let mut record = inspect_kernel_binary(
+            format!("core-official-{safe_ver}"),
+            format!("sing-box (Official v{safe_ver})"),
+            &extracted_bin,
+            KernelSource::ManagedDownload,
+        )?;
+        if record.version != version {
+            return Err(RouteError::new(
+                FailureStage::KernelPreflight,
+                "Downloaded kernel version differs from release",
+            ));
         }
-        std::fs::rename(&tmp_final, &versioned_path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp_final);
+        std::fs::rename(&extracted_bin, &versioned_path).map_err(|e| {
             RouteError::new(FailureStage::StorageIo, "Failed committing sing-box binary")
                 .with_detail(e.to_string())
         })?;
+        record.path = versioned_path.to_string_lossy().into_owned();
 
         // Keep `cores/sing-box` pointing to the latest downloaded binary for quick discovery
         let canonical = cores_dir.join("sing-box");
@@ -276,12 +392,7 @@ fn extract_and_verify_archive(
             let _ = std::fs::rename(&tmp_canon, &canonical);
         }
 
-        inspect_kernel_binary(
-            format!("core-official-{safe_ver}"),
-            format!("sing-box (Official v{safe_ver})"),
-            &versioned_path,
-            KernelSource::ManagedDownload,
-        )
+        Ok(record)
     })();
 
     let _ = std::fs::remove_dir_all(&stage_dir);
@@ -292,10 +403,11 @@ fn find_singbox_binary(root: &Path) -> Option<PathBuf> {
     let entries = std::fs::read_dir(root).ok()?;
     for entry in entries.flatten() {
         let p = entry.path();
-        if p.is_file() && p.file_name().and_then(|n| n.to_str()) == Some("sing-box") {
+        let kind = entry.file_type().ok()?;
+        if kind.is_file() && p.file_name().and_then(|n| n.to_str()) == Some("sing-box") {
             return Some(p);
         }
-        if p.is_dir()
+        if kind.is_dir()
             && let Some(found) = find_singbox_binary(&p)
         {
             return Some(found);
@@ -391,6 +503,20 @@ pub fn parse_release_info(
         })?
         .to_string();
 
+    if asset_name != format!("sing-box-{latest_version}-{arch_suffix}")
+        || !asset_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        || download_url
+            != format!(
+                "https://github.com/SagerNet/sing-box/releases/download/{release_tag}/{asset_name}"
+            )
+    {
+        return Err(RouteError::new(
+            FailureStage::KernelPreflight,
+            "Unexpected release asset name or URL",
+        ));
+    }
     let has_update = match current_version {
         Some(curr) => is_newer_version(curr, &latest_version),
         None => true,
@@ -402,6 +528,10 @@ pub fn parse_release_info(
         release_tag,
         download_url,
         asset_name,
+        asset_digest: asset
+            .get("digest")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         has_update,
         published_at,
     })
@@ -436,12 +566,48 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn release_cooldown_distinguishes_access_denied_and_exhausted_quota() {
+        use reqwest::{StatusCode, header::HeaderMap};
+        let mut headers = HeaderMap::new();
+        assert_eq!(rate_limit_until(StatusCode::FORBIDDEN, &headers, 100), None);
+        headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
+        headers.insert("x-ratelimit-reset", "240".parse().unwrap());
+        assert_eq!(rate_limit_until(StatusCode::OK, &headers, 100), None);
+        assert_eq!(
+            rate_limit_until(StatusCode::FORBIDDEN, &headers, 100),
+            Some(240)
+        );
+        headers.clear();
+        headers.insert("retry-after", "35".parse().unwrap());
+        assert_eq!(
+            rate_limit_until(StatusCode::TOO_MANY_REQUESTS, &headers, 100),
+            Some(135)
+        );
+        let cache = ReleaseCache {
+            proxy: None,
+            expires: 135,
+            result: Err(RouteError::new(FailureStage::KernelPreflight, "限流")),
+        };
+        assert!(cache.lookup(None, None, 134).unwrap().is_err());
+        assert!(cache.lookup(None, None, 135).is_none());
+        assert!(cache.lookup(Some("127.0.0.1:7890"), None, 101).is_none());
+    }
+
+    #[test]
     fn compares_semver_versions_accurately() {
         assert!(is_newer_version("1.11.4", "1.12.0"));
         assert!(is_newer_version("1.12.9", "1.12.14"));
         assert!(!is_newer_version("1.13.14", "1.13.14"));
         assert!(!is_newer_version("1.13.14", "1.12.9"));
         assert!(is_newer_version("v1.11.0", "v1.12.1"));
+    }
+
+    #[test]
+    fn checks_archive_digest_before_extraction() {
+        let digest = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert!(verify_archive(b"abc", Some(digest)).is_ok());
+        assert!(verify_archive(b"abd", Some(digest)).is_err());
+        assert!(verify_archive(b"abc", None).is_err());
     }
 
     #[test]
@@ -456,13 +622,16 @@ mod tests {
                 },
                 {
                     "name": "sing-box-1.13.14-darwin-arm64.tar.gz",
-                    "browser_download_url": "https://example.com/arm64.tar.gz"
+                    "browser_download_url": "https://github.com/SagerNet/sing-box/releases/download/v1.13.14/sing-box-1.13.14-darwin-arm64.tar.gz"
                 }
             ]
         });
         let info = parse_release_info(&release, Some("1.12.0"), "darwin-arm64.tar.gz").unwrap();
         assert!(info.has_update);
         assert_eq!(info.latest_version, "1.13.14");
-        assert_eq!(info.download_url, "https://example.com/arm64.tar.gz");
+        assert_eq!(
+            info.download_url,
+            "https://github.com/SagerNet/sing-box/releases/download/v1.13.14/sing-box-1.13.14-darwin-arm64.tar.gz"
+        );
     }
 }

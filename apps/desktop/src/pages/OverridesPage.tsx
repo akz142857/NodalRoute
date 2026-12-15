@@ -1,3 +1,5 @@
+import { RuleList } from "../components/RuleList";
+import { ConfirmSheet } from "../components/ConfirmSheet";
 import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
@@ -26,10 +28,27 @@ import type { CompilationOutput, OverrideLayer, ProfileMeta, RuleSetStatus } fro
 import { api, formatError } from "../api";
 import { AppleSheet } from "../components/AppleSheet";
 
+function ruleSetLabel(rs: RuleSetStatus) {
+  if (rs.source_type === "local") return "本地文件";
+  if (rs.source_type !== "remote") return "内嵌规则";
+  const interval = rs.update_interval;
+  if (!interval || interval === "0s") return "远程 · 默认每 24 小时检查";
+  const seconds = /^(\d+)s$/.test(interval) ? Number.parseInt(interval, 10) : 0;
+  const period = seconds && seconds % 3600 === 0 ? `${seconds / 3600} 小时` :
+    seconds && seconds % 60 === 0 ? `${seconds / 60} 分钟` : interval;
+  return `远程 · 每 ${period}检查`;
+}
+
+function ruleSetHost(url: string) {
+  // Paths, user info and query strings can contain subscription secrets.
+  try { return new URL(url).hostname; } catch { return "自定义来源"; }
+}
+
 interface Props {
+  visible: boolean;
   profiles: ProfileMeta[];
   activeProfileId: string | null;
-  inspectTargetId: string | null;
+  inspectTarget: { id: string } | null;
   overrides: OverrideLayer[];
   onRefreshData: () => Promise<void>;
   onNotify: (msg: string) => void;
@@ -195,13 +214,17 @@ function tryParseYamlToVisualRule(content: string): VisualRuleDraft | null {
       ? "direct"
       : "proxy";
 
-  return {
+  const draft: VisualRuleDraft = {
     matchField: fieldMatch[1] as MatchField,
     valuesText: (parsedVals as string[]).join(", "),
     action,
     proxyGroup: action === "proxy" ? outbound : "",
     position,
   };
+  // A lossy edit would drop unrecognised conditions or comments. Only edit
+  // canonical, round-trippable documents visually.
+  const values = sanitizeVisualValues(draft.matchField, draft.valuesText);
+  return compileVisualRuleToYaml(draft, values) === trimmed ? draft : null;
 }
 
 function summarizeLayer(ov: OverrideLayer): {
@@ -246,15 +269,16 @@ function summarizeLayer(ov: OverrideLayer): {
 }
 
 export const OverridesPage: React.FC<Props> = React.memo(({
+  visible,
   profiles,
   activeProfileId,
-  inspectTargetId,
+  inspectTarget,
   overrides,
   onRefreshData,
   onNotify,
 }) => {
   const [selectedPid, setSelectedPid] = useState(
-    inspectTargetId ?? activeProfileId ?? profiles[0]?.id ?? "",
+    inspectTarget?.id ?? activeProfileId ?? profiles[0]?.id ?? "",
   );
   const [builderMode, setBuilderMode] = useState<"visual" | "code">("visual");
   const [editingOvId, setEditingOvId] = useState<string | null>(null);
@@ -292,7 +316,12 @@ export const OverridesPage: React.FC<Props> = React.memo(({
   const [refreshingId, setRefreshingId] = useState<string | null>(null);
   const [copiedJson, setCopiedJson] = useState(false);
 
-  const effectivePid = selectedPid || activeProfileId || profiles[0]?.id || "";
+  const [confirmation, setConfirmation] = useState<{layer: OverrideLayer; action: "delete" | "enable"} | null>(null);
+  const effectivePid = profiles.some(p => p.id === selectedPid) ? selectedPid
+    : profiles.find(p => p.id === activeProfileId)?.id ?? profiles[0]?.id ?? "";
+  const previewRequest = React.useRef(0);
+  const currentPid = React.useRef(effectivePid);
+  currentPid.current = effectivePid;
 
   const availableGroups = useMemo(
     () => extractAvailableProxyGroups(preview?.compiled_json),
@@ -324,24 +353,41 @@ export const OverridesPage: React.FC<Props> = React.memo(({
   }, [sanitizedValues, visualAction, effectiveProxyGroup]);
 
   const runPreview = async (pid: string) => {
-    if (!pid) return;
+    if (!pid || pid !== currentPid.current) return;
+    const request = ++previewRequest.current;
     try {
-      const [out, rs] = await Promise.all([api.previewCompile(pid), api.inspectRuleSets(pid)]);
+      const out = await api.previewCompile(pid);
+      if (request !== previewRequest.current || pid !== currentPid.current) return;
       setPreview(out);
-      setRuleSets(rs);
+      // The rule-set lookup reuses the compile cache after the first call.
+      const rs = await api.inspectRuleSets(pid);
+      if (request === previewRequest.current && pid === currentPid.current) setRuleSets(rs);
     } catch (e) {
-      onNotify(formatError(e));
+      if (request === previewRequest.current && pid === currentPid.current) {
+        setRuleSets([]);
+        onNotify(formatError(e));
+      }
     }
   };
 
   useEffect(() => {
-    if (inspectTargetId) {
-      setSelectedPid(inspectTargetId);
-      runPreview(inspectTargetId);
-    } else if (effectivePid && !preview) {
-      runPreview(effectivePid);
-    }
-  }, [inspectTargetId, profiles.length]);
+    if (inspectTarget) setSelectedPid(inspectTarget.id);
+  }, [inspectTarget]);
+
+  useEffect(() => {
+    if (!visible) return;
+    setPreview(null);
+    setRuleSets([]);
+    void runPreview(effectivePid);
+    return () => { previewRequest.current++; };
+  }, [visible, effectivePid, profiles, overrides]);
+
+  const targetProfile = (scope: "profile" | "global", existing?: OverrideLayer) => {
+    if (scope === "global") return null;
+    const id = existing?.scope === "profile" && existing.profile_id ? existing.profile_id : effectivePid;
+    if (!id || !profiles.some(p => p.id === id)) throw new Error("请先选择有效的订阅");
+    return id;
+  };
 
   const resetVisualForm = () => {
     setEditingOvId(null);
@@ -371,21 +417,20 @@ export const OverridesPage: React.FC<Props> = React.memo(({
         id: editingOvId ?? `ov-${Date.now()}`,
         name: finalName,
         scope: visualScope,
-        profile_id: visualScope === "profile" ? effectivePid || null : null,
+        profile_id: targetProfile(visualScope, existing),
         kind: "yaml_patch",
         enabled: existing?.enabled ?? true,
         order: existing?.order ?? overrides.length + 1,
         content,
-        remote_url: null,
+        remote_url: existing?.remote_url ?? null,
         updated_at: new Date().toISOString(),
       });
       resetVisualForm();
       await onRefreshData();
-      if (effectivePid) await runPreview(effectivePid);
       onNotify(
         editingOvId
-          ? `规则「${finalName}」已更新并重新编译校验通过`
-          : `规则「${finalName}」已添加（刷新订阅永不丢失）`,
+          ? `规则「${finalName}」已保存，请检查编译预览`
+          : `规则「${finalName}」已保存`,
       );
     } catch (e) {
       onNotify(formatError(e));
@@ -399,7 +444,7 @@ export const OverridesPage: React.FC<Props> = React.memo(({
         id: editingOvId ?? `ov-${Date.now()}`,
         name: ovName.trim() || "高级覆写层",
         scope: ovScope,
-        profile_id: ovScope === "profile" ? effectivePid || null : null,
+        profile_id: targetProfile(ovScope, existing),
         kind: ovKind,
         enabled: existing?.enabled ?? true,
         order: existing?.order ?? overrides.length + 1,
@@ -409,8 +454,7 @@ export const OverridesPage: React.FC<Props> = React.memo(({
       });
       setEditingOvId(null);
       await onRefreshData();
-      if (effectivePid) await runPreview(effectivePid);
-      onNotify(editingOvId ? "覆写脚本已更新并重编译" : "高级覆写层已添加");
+      onNotify(editingOvId ? "覆写脚本已保存" : "高级覆写层已添加");
     } catch (e) {
       onNotify(formatError(e));
     }
@@ -448,21 +492,20 @@ export const OverridesPage: React.FC<Props> = React.memo(({
 
   const handleImportRemoteOverride = async () => {
     const trimmed = remoteUrl.trim();
-    if (!trimmed) return;
+    if (!trimmed || importingUrl) return;
     setImportingUrl(true);
     try {
       const layer = await api.importOverrideUrl(
         "",
         trimmed,
         ovScope,
-        ovScope === "profile" ? effectivePid || null : null,
+        targetProfile(ovScope),
         remoteUseProxy,
       );
       setRemoteUrl("");
       setRemoteOpen(false);
       await onRefreshData();
-      if (effectivePid) await runPreview(effectivePid);
-      onNotify(`已导入远程覆写「${layer.name}」`);
+      onNotify(layer.enabled ? `已导入远程覆写「${layer.name}」` : "JS 脚本已停用，请检查源码后手动启用");
     } catch (e) {
       onNotify(formatError(e));
     } finally {
@@ -473,10 +516,9 @@ export const OverridesPage: React.FC<Props> = React.memo(({
   const handleRefreshRemoteOverride = async (ov: OverrideLayer) => {
     setRefreshingId(ov.id);
     try {
-      await api.refreshOverride(ov.id, remoteUseProxy);
+      const layer = await api.refreshOverride(ov.id, remoteUseProxy);
       await onRefreshData();
-      if (effectivePid) await runPreview(effectivePid);
-      onNotify(`远程覆写「${ov.name}」已刷新并重编译`);
+      onNotify(layer.kind === "js_script" && !layer.enabled ? "JS 脚本已更新并停用，请检查源码后重新启用" : `远程覆写「${ov.name}」已刷新`);
     } catch (e) {
       onNotify(formatError(e));
     } finally {
@@ -485,6 +527,7 @@ export const OverridesPage: React.FC<Props> = React.memo(({
   };
 
   const handleEditOverride = (ov: OverrideLayer) => {
+    if (ov.scope === "profile" && ov.profile_id) setSelectedPid(ov.profile_id);
     setEditingOvId(ov.id);
     const parsed = ov.kind === "yaml_patch" ? tryParseYamlToVisualRule(ov.content) : null;
     if (parsed) {
@@ -506,28 +549,34 @@ export const OverridesPage: React.FC<Props> = React.memo(({
   };
 
   const handleToggleOverride = async (ov: OverrideLayer) => {
+    if (!ov.enabled && ov.scope === "profile" && !profiles.some(p => p.id === ov.profile_id)) {
+      onNotify("此规则未绑定有效订阅，请编辑后再启用");
+      return;
+    }
+    if (!ov.enabled && ov.kind === "js_script") {
+      setConfirmation({layer: ov, action: "enable"});
+      return;
+    }
     try {
       await api.saveOverride({ ...ov, enabled: !ov.enabled, updated_at: new Date().toISOString() });
       await onRefreshData();
-      if (effectivePid) await runPreview(effectivePid);
     } catch (e) {
       onNotify(formatError(e));
     }
   };
 
-  const sortedOverrides = [...overrides].sort((a, b) => a.order - b.order);
+  const sortedOverrides = [...overrides].sort((a, b) =>
+    a.scope === b.scope ? a.order - b.order : a.scope === "global" ? -1 : 1);
+  const profileNames = new Map(profiles.map(p => [p.id, p.name]));
 
   const handleMoveOverride = async (idx: number, delta: -1 | 1) => {
     const targetIdx = idx + delta;
-    if (targetIdx < 0 || targetIdx >= sortedOverrides.length) return;
-    const curr = sortedOverrides[idx];
-    const swap = sortedOverrides[targetIdx];
-    const now = new Date().toISOString();
+    if (sortedOverrides[targetIdx]?.scope !== sortedOverrides[idx].scope) return;
+    const ids = sortedOverrides.map(layer => layer.id);
+    [ids[idx], ids[targetIdx]] = [ids[targetIdx], ids[idx]];
     try {
-      await api.saveOverride({ ...curr, order: swap.order, updated_at: now });
-      await api.saveOverride({ ...swap, order: curr.order, updated_at: now });
+      await api.reorderOverrides(ids);
       await onRefreshData();
-      if (effectivePid) await runPreview(effectivePid);
     } catch (e) {
       onNotify(formatError(e));
     }
@@ -598,7 +647,6 @@ export const OverridesPage: React.FC<Props> = React.memo(({
               value={effectivePid}
               onChange={(e) => {
                 setSelectedPid(e.target.value);
-                runPreview(e.target.value);
               }}
               className="hig-bezel h-7 rounded-lg px-2.5 text-[11.5px] font-medium"
             >
@@ -643,6 +691,7 @@ export const OverridesPage: React.FC<Props> = React.memo(({
               <div className="inline-flex rounded-lg bg-black/6 p-0.5 text-[11px] dark:bg-white/8">
                 <button
                   type="button"
+                  disabled={!!editingOvId && builderMode !== "visual"}
                   onClick={() => setBuilderMode("visual")}
                   className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition ${
                     builderMode === "visual"
@@ -655,6 +704,7 @@ export const OverridesPage: React.FC<Props> = React.memo(({
                 </button>
                 <button
                   type="button"
+                  disabled={!!editingOvId && builderMode !== "code"}
                   onClick={() => setBuilderMode("code")}
                   className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition ${
                     builderMode === "code"
@@ -886,7 +936,7 @@ export const OverridesPage: React.FC<Props> = React.memo(({
                     className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-[var(--ds-accent)] py-2 text-[12.5px] font-medium text-[var(--ds-on-accent)] transition hover:opacity-90 disabled:opacity-40"
                   >
                     <Plus className="h-3.5 w-3.5" />
-                    {editingOvId ? "保存规则修改" : "保存规则并生效"}
+                    {editingOvId ? "保存规则修改" : "保存规则"}
                   </button>
                 </div>
               </div>
@@ -1025,7 +1075,7 @@ export const OverridesPage: React.FC<Props> = React.memo(({
                                 <span className="text-[var(--ds-accent)]">远程脚本</span>
                               )}
                               <span className="text-[var(--ds-text-secondary)]">
-                                {ov.scope === "global" ? "全部订阅" : "仅当前订阅"}
+                                {ov.scope === "global" ? "全部订阅" : profileNames.get(ov.profile_id ?? "") ?? "未绑定订阅"}
                               </span>
                             </div>
                           </div>
@@ -1047,7 +1097,7 @@ export const OverridesPage: React.FC<Props> = React.memo(({
                           )}
                           <button
                             type="button"
-                            disabled={idx === 0}
+                            disabled={sortedOverrides[idx - 1]?.scope !== ov.scope}
                             onClick={() => handleMoveOverride(idx, -1)}
                             className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--ds-text-secondary)] hover:bg-[var(--ds-control-bg)] hover:text-[var(--ds-text-primary)] disabled:opacity-25"
                             title="上移优先级"
@@ -1056,7 +1106,7 @@ export const OverridesPage: React.FC<Props> = React.memo(({
                           </button>
                           <button
                             type="button"
-                            disabled={idx === sortedOverrides.length - 1}
+                            disabled={sortedOverrides[idx + 1]?.scope !== ov.scope}
                             onClick={() => handleMoveOverride(idx, 1)}
                             className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--ds-text-secondary)] hover:bg-[var(--ds-control-bg)] hover:text-[var(--ds-text-primary)] disabled:opacity-25"
                             title="下移优先级"
@@ -1073,12 +1123,7 @@ export const OverridesPage: React.FC<Props> = React.memo(({
                           </button>
                           <button
                             type="button"
-                            onClick={async () => {
-                              await api.deleteOverride(ov.id);
-                              await onRefreshData();
-                              if (effectivePid) await runPreview(effectivePid);
-                              onNotify(`已删除规则「${ov.name}」`);
-                            }}
+                            onClick={() => setConfirmation({layer: ov, action: "delete"})}
                             className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--ds-text-secondary)] hover:bg-[var(--ds-red)]/12 hover:text-[var(--ds-red)]"
                             title="删除规则"
                           >
@@ -1168,7 +1213,7 @@ export const OverridesPage: React.FC<Props> = React.memo(({
                     ))}
                   </div>
                   <span className="mono text-[10.5px] text-[var(--ds-text-secondary)]">
-                    sing-box 校验就绪
+                    编译预览
                   </span>
                 </div>
 
@@ -1188,25 +1233,7 @@ export const OverridesPage: React.FC<Props> = React.memo(({
 
                 <div className="flex-1 overflow-auto bg-[var(--ds-surface)]/55 p-3.5">
                   {previewTab === "provenance" && (
-                    <div className="max-h-[36rem] divide-y divide-[var(--ds-separator)] overflow-auto rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-card-cell)] text-[11.5px]">
-                      {preview.provenance.map((r) => (
-                        <div
-                          key={r.index}
-                          className="flex items-center justify-between gap-3 px-3.5 py-2"
-                        >
-                          <div className="flex min-w-0 items-center gap-2">
-                            <span className="mono w-8 shrink-0 text-[10.5px] text-[var(--ds-text-secondary)]">
-                              #{r.index}
-                            </span>
-                            <span className="mono truncate">{r.summary}</span>
-                          </div>
-                          <span className="shrink-0 rounded-full bg-[var(--ds-accent)]/12 px-2 py-0.5 text-[10.5px] font-medium text-[var(--ds-accent)]">
-                            {r.origin.origin}
-                            {"name" in r.origin ? ` · ${r.origin.name}` : ""}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
+                    <RuleList key={effectivePid} rules={preview.provenance} />
                   )}
 
                   {previewTab === "diff" && (
@@ -1233,6 +1260,11 @@ export const OverridesPage: React.FC<Props> = React.memo(({
 
                   {previewTab === "ruleset" && (
                     <div className="max-h-[36rem] divide-y divide-[var(--ds-separator)] overflow-auto rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-card-cell)] text-[11.5px]">
+                      {ruleSets.some(rs => rs.source_type === "remote") && (
+                        <p className="px-3.5 py-2.5 text-[var(--ds-text-secondary)]">
+                          内核运行时会独立检查远程规则集。这里显示更新计划，订阅刷新在「订阅服务」中设置。
+                        </p>
+                      )}
                       {ruleSets.map((rs) => (
                         <div
                           key={rs.tag}
@@ -1242,16 +1274,16 @@ export const OverridesPage: React.FC<Props> = React.memo(({
                             <div className="font-medium">
                               {rs.tag}{" "}
                               <span className="text-[11px] font-normal text-[var(--ds-text-secondary)]">
-                                · {rs.source_type} · {rs.format}
+                                · {ruleSetLabel(rs)}
                               </span>
                             </div>
                             {rs.url && (
                               <div className="mono mt-0.5 truncate text-[10.5px] text-[var(--ds-text-secondary)]">
-                                {rs.url}
+                                {ruleSetHost(rs.url)}
                               </div>
                             )}
                           </div>
-                          <span
+                          {rs.source_type === "remote" && <span
                             className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10.5px] font-medium ${
                               rs.potential_loop_risk
                                 ? "bg-[var(--ds-amber)]/15 text-[var(--ds-amber)]"
@@ -1260,13 +1292,13 @@ export const OverridesPage: React.FC<Props> = React.memo(({
                           >
                             {rs.potential_loop_risk
                               ? "冷启动回环风险"
-                              : `detour: ${rs.download_detour ?? "default"}`}
-                          </span>
+                              : `下载出口 · ${rs.download_detour ?? "默认"}`}
+                          </span>}
                         </div>
                       ))}
                       {ruleSets.length === 0 && (
                         <div className="py-10 text-center text-[12px] text-[var(--ds-text-secondary)]">
-                          当前配置未引用外部 .srs 规则集
+                          当前配置未引用规则集，域名和 IP 等单条规则可在「规则清单」中查看。
                         </div>
                       )}
                     </div>
@@ -1295,10 +1327,31 @@ export const OverridesPage: React.FC<Props> = React.memo(({
       </div>
 
       {/* Native macOS Sheet: Remote Override Script URL */}
+      {confirmation && (
+        <ConfirmSheet
+          title={confirmation.action === "delete" ? "删除覆写？" : "启用 JS 脚本？"}
+          action={confirmation.action === "delete" ? "删除覆写" : "信任并启用"}
+          destructive={confirmation.action === "delete"}
+          message={confirmation.action === "delete"
+            ? `将删除「${confirmation.layer.name}」。此操作无法撤销。`
+            : `「${confirmation.layer.name}」可读取和修改完整配置，包括节点凭据。请仅启用已检查且可信的脚本。`}
+          onCancel={() => setConfirmation(null)}
+          onConfirm={async () => {
+            const { layer, action } = confirmation;
+            if (action === "delete") {
+              await api.deleteOverride(layer.id);
+              if (editingOvId === layer.id) setEditingOvId(null);
+            } else {
+              await api.saveOverride({ ...layer, enabled: true, updated_at: new Date().toISOString() });
+            }
+            await onRefreshData();
+          }}
+        />
+      )}
       <AppleSheet
         open={remoteOpen}
         title="导入远程覆写脚本"
-        subtitle="支持社区维护的 YAML / JSON / JS 覆写链接，导入后可一键刷新同步"
+        subtitle="支持 YAML、JSON 和 JS 链接。新导入或内容有变化的 JS 需检查后手动启用。"
         maxWidthClass="w-[min(500px,calc(100vw-2rem))]"
         onClose={() => setRemoteOpen(false)}
         footer={
@@ -1395,7 +1448,7 @@ export const OverridesPage: React.FC<Props> = React.memo(({
             value={cpDir}
             onChange={(e) => setCpDir(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter") handleImportClashParty();
+              if (!e.nativeEvent.isComposing && e.keyCode !== 229 && !e.repeat && e.key === "Enter") handleImportClashParty();
             }}
             placeholder="~/Library/Application Support/mihomo-party"
             className="hig-input mono w-full rounded-xl px-3 py-2 text-[12px]"

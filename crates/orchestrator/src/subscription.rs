@@ -50,12 +50,12 @@ pub async fn fetch_subscription(url: &str, use_proxy_addr: Option<&str>) -> Rout
         .with_detail(e.to_string())
     })?;
 
-    let resp = client.get(url).send().await.map_err(|e| {
+    let mut resp = client.get(parsed).send().await.map_err(|e| {
         RouteError::new(
             FailureStage::SubscriptionFetch,
             "Failed downloading subscription URL",
         )
-        .with_detail(e.to_string())
+        .with_detail(e.without_url().to_string())
     })?;
 
     if !resp.status().is_success() {
@@ -66,7 +66,7 @@ pub async fn fetch_subscription(url: &str, use_proxy_addr: Option<&str>) -> Rout
     }
 
     if let Some(len) = resp.content_length()
-        && len as usize > MAX_SUBSCRIPTION_BYTES
+        && len > MAX_SUBSCRIPTION_BYTES as u64
     {
         return Err(RouteError::new(
             FailureStage::SubscriptionFetch,
@@ -80,18 +80,21 @@ pub async fn fetch_subscription(url: &str, use_proxy_addr: Option<&str>) -> Rout
         .and_then(|v| v.to_str().ok())
         .and_then(parse_subscription_userinfo);
 
-    let bytes = resp.bytes().await.map_err(|e| {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
         RouteError::new(
             FailureStage::SubscriptionFetch,
             "Failed reading subscription response body",
         )
-        .with_detail(e.to_string())
-    })?;
-    if bytes.len() > MAX_SUBSCRIPTION_BYTES {
-        return Err(RouteError::new(
-            FailureStage::SubscriptionFetch,
-            format!("Subscription payload exceeds 16 MiB safety limit ({} bytes)", bytes.len()),
-        ));
+        .with_detail(e.without_url().to_string())
+    })? {
+        if chunk.len() > MAX_SUBSCRIPTION_BYTES - bytes.len() {
+            return Err(RouteError::new(
+                FailureStage::SubscriptionFetch,
+                "Subscription payload exceeds 16 MiB safety limit",
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
     }
     let body = String::from_utf8_lossy(&bytes).into_owned();
 
@@ -131,16 +134,65 @@ pub fn parse_subscription_userinfo(header: &str) -> Option<SubscriptionUserInfo>
 }
 
 pub fn mask_url(url: &str) -> String {
-    if let Ok(mut parsed) = url::Url::parse(url) {
-        if parsed.query().is_some() {
-            parsed.set_query(Some("***"));
-        }
-        let path = parsed.path().to_string();
-        if let Some((prefix, _)) = path.rsplit_once('/')
-            && !prefix.is_empty() {
-                parsed.set_path(&format!("{prefix}/***"));
-            }
-        return parsed.to_string();
+    if let Ok(parsed) = url::Url::parse(url)
+        && matches!(parsed.scheme(), "http" | "https")
+        && parsed.has_host()
+    {
+        return format!("{}/***", parsed.origin().ascii_serialization());
     }
     "***".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn display_contains_only_origin_even_for_single_path_or_userinfo() {
+        for url in [
+            "https://example.org:9443/key",
+            "https://user:pass@example.org:9443/secret/nested?key=value#frag",
+        ] {
+            assert_eq!(mask_url(url), "https://example.org:9443/***");
+        }
+        assert_eq!(mask_url("bad"), "***");
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_chunked_subscription_before_response_ends() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .await;
+            let chunk = [b'a'; 64 * 1024];
+            for _ in 0..=MAX_SUBSCRIPTION_BYTES / chunk.len() {
+                if stream.write_all(b"10000\r\n").await.is_err()
+                    || stream.write_all(&chunk).await.is_err()
+                    || stream.write_all(b"\r\n").await.is_err()
+                {
+                    return;
+                }
+            }
+            // A server that has already exceeded the limit keeps the response open.
+            std::future::pending::<()>().await;
+        });
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            fetch_subscription(&format!("http://{address}"), None),
+        )
+        .await;
+        server.abort();
+        let err = result
+            .expect("client must stop reading before EOF")
+            .unwrap_err();
+        assert!(err.message.contains("16 MiB"));
+    }
 }

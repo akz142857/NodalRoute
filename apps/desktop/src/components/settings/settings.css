@@ -1,0 +1,106 @@
+.preferences {
+  font-size: 13px;
+  line-height: 1.5;
+}
+/* Keep notifications clear of the pending changes and save buttons. */
+.preferences ~ .hig-toast-viewport {
+  inset: 16px 16px auto auto;
+}
+.pref-nav-item {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 11px;
+  height: 33px;
+  padding-inline: 11px;
+  border-radius: 9px;
+  text-align: left;
+}
+.pref-nav-item:hover {
+  background: var(--ds-row-hover);
+}
+.pref-nav-item[aria-current="page"] {
+  background: var(--ds-control-hover);
+  font-weight: 550;
+}
+.pref-group h2 {
+  font-weight: 600;
+  margin: 0 0 8px 3px;
+}
+.pref-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 50px;
+  padding: 13px 16px;
+  overflow-wrap: anywhere;
+}
+.pref-group .hig-card > * + *, .pref-list li + li {
+  border-top: 1px solid var(--ds-separator);
+}
+.pref-hint, .pref-note {
+  margin-top: 3px;
+  color: var(--ds-text-secondary);
+  font-size: 12px;
+  line-height: 1.48;
+  font-weight: normal;
+}
+.pref-note {
+  margin: 7px 4px 0;
+}
+.pref-commands {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 12px 16px;
+}
+.pref-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 14px 7px 16px;
+  font-size: 12px;
+}
+.pref-button, .pref-field {
+  min-width: 0;
+  min-height: 29px;
+  padding: 5px 10px;
+  border: 1px solid var(--ds-separator);
+  border-radius: 8px;
+  color: var(--ds-text-primary);
+  background: var(--ds-control-bg);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.pref-field {
+  user-select: text;
+  -webkit-user-select: text;
+}
+.pref-row > .pref-field { max-width: 55%; }
+.pref-field:focus {
+  outline: 2px solid var(--ds-accent);
+  outline-offset: 1px;
+}
+.pref-button {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 6px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.pref-button:enabled:hover { background: var(--ds-control-hover); }
+.pref-button:disabled, .pref-field:disabled { opacity: .5; }
+.pref-button.pref-primary {
+  color: var(--ds-on-accent);
+  background: var(--ds-accent-fill);
+  border-color: transparent;
+  padding-inline: 14px;
+}
+.pref-button.pref-primary:enabled:hover { background: var(--ds-accent-fill); filter: brightness(1.08); }
+.pref-button.pref-danger { color: var(--ds-red); }

@@ -122,10 +122,12 @@ export const EvalControlBar: React.FC<EvalControlBarProps> = React.memo(
             {version}
             {modeTag ? ` · ${modeTag}` : ""}
           </span>
-          {intervalMins > 0 && (
+          {(intervalMins > 0 || report?.generated_at) && (
             <span className="inline-flex items-center gap-1.5 text-[11px] text-[var(--ds-text-secondary)]">
-              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--ds-green)]" />
-              <span>自动监测</span>
+              {intervalMins > 0 ? <>
+                <span className="h-1.5 w-1.5 rounded-full bg-[var(--ds-green)]" />
+                自动监测
+              </> : "上次检测"}
               {report?.generated_at && (
                 <span className="tabular-nums opacity-80">
                   · {formatRelativeTime(report.generated_at, nowMs)}

@@ -1,5 +1,75 @@
-import React, { useEffect, useId, useRef } from "react";
+import React, { useId, useLayoutEffect, useRef } from "react";
 import { X } from "lucide-react";
+
+interface ModalDialogProps {
+  open: boolean;
+  label: { titleId: string } | { text: string };
+  onClose: () => void;
+  className: string;
+  dismissOnBackdrop?: boolean;
+  children: React.ReactNode;
+}
+
+export const ModalDialog: React.FC<ModalDialogProps> = ({
+  open,
+  label,
+  onClose,
+  className,
+  dismissOnBackdrop = true,
+  children,
+}) => {
+  const ref = useRef<HTMLDialogElement>(null);
+  const outsidePointer = useRef<number | null>(null);
+
+  useLayoutEffect(() => {
+    const dialog = ref.current;
+    if (!open || !dialog) return;
+    const previous = document.activeElement;
+    dialog.showModal();
+    return () => {
+      outsidePointer.current = null;
+      dialog.close();
+      if (previous instanceof HTMLElement && previous.isConnected
+        && !document.querySelector("dialog:modal") && document.activeElement === document.body) {
+        previous.focus({ preventScroll: true });
+      }
+    };
+  }, [open]);
+
+  if (!open) return null;
+
+  const isOutside = (e: React.PointerEvent<HTMLDialogElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    return e.clientX < rect.left || e.clientX > rect.right ||
+      e.clientY < rect.top || e.clientY > rect.bottom;
+  };
+
+  return (
+    <dialog
+      ref={ref}
+      aria-labelledby={"titleId" in label ? label.titleId : undefined}
+      aria-label={"text" in label ? label.text : undefined}
+      onCancel={(event) => {
+        event.preventDefault();
+        onClose();
+      }}
+      onPointerDown={(event) => {
+        outsidePointer.current = dismissOnBackdrop && event.button === 0 && isOutside(event)
+          ? event.pointerId
+          : null;
+      }}
+      onPointerUp={(event) => {
+        const dismiss = outsidePointer.current === event.pointerId && isOutside(event);
+        outsidePointer.current = null;
+        if (dismiss) onClose();
+      }}
+      onPointerCancel={() => { outsidePointer.current = null; }}
+      className={className}
+    >
+      {children}
+    </dialog>
+  );
+};
 
 interface AppleSheetProps {
   open: boolean;
@@ -7,64 +77,28 @@ interface AppleSheetProps {
   subtitle?: string;
   maxWidthClass?: string;
   onClose: () => void;
+  dismissOnBackdrop?: boolean;
   children: React.ReactNode;
   footer?: React.ReactNode;
 }
 
-/**
- * Native macOS Sheet built on HTML <dialog> with showModal(), native top-layer
- * focus management, Esc dismissal, and progressive click-outside fallback.
- */
 export const AppleSheet: React.FC<AppleSheetProps> = ({
   open,
   title,
   subtitle,
   maxWidthClass = "w-[min(520px,calc(100vw-2rem))]",
   onClose,
+  dismissOnBackdrop,
   children,
   footer,
 }) => {
-  const ref = useRef<HTMLDialogElement>(null);
   const titleId = useId();
-  const pressedOutsideRef = useRef(false);
-
-  useEffect(() => {
-    const dialog = ref.current;
-    if (!dialog) return;
-    if (open && !dialog.open) {
-      dialog.showModal();
-    } else if (!open && dialog.open) {
-      dialog.close();
-    }
-  }, [open]);
-
-  if (!open) return null;
-
-  const isOutside = (e: React.PointerEvent<HTMLDialogElement>) => {
-    const dialog = ref.current;
-    if (!dialog) return false;
-    const r = dialog.getBoundingClientRect();
-    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-  };
-
   return (
-    <dialog
-      ref={ref}
-      aria-labelledby={titleId}
-      {...({ closedby: "any" } as Record<string, string>)}
-      onClose={() => {
-        if (ref.current) ref.current.returnValue = "";
-        onClose();
-      }}
-      onPointerDown={(e) => {
-        pressedOutsideRef.current = isOutside(e);
-      }}
-      onPointerUp={(e) => {
-        if (pressedOutsideRef.current && isOutside(e)) {
-          ref.current?.close();
-        }
-        pressedOutsideRef.current = false;
-      }}
+    <ModalDialog
+      open={open}
+      label={{ titleId }}
+      onClose={onClose}
+      dismissOnBackdrop={dismissOnBackdrop}
       className={`hig-sheet ${maxWidthClass}`}
     >
       <div className="flex max-h-[calc(100vh-2.5rem)] flex-col overflow-hidden rounded-2xl">
@@ -80,7 +114,7 @@ export const AppleSheet: React.FC<AppleSheetProps> = ({
           <button
             type="button"
             aria-label="关闭窗口"
-            onClick={() => ref.current?.close()}
+            onClick={onClose}
             className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-black/6 text-[var(--ds-text-secondary)] hover:bg-black/12 hover:text-[var(--ds-text-primary)] dark:bg-white/10 dark:hover:bg-white/16"
           >
             <X className="h-3.5 w-3.5" />
@@ -95,6 +129,6 @@ export const AppleSheet: React.FC<AppleSheetProps> = ({
           </div>
         )}
       </div>
-    </dialog>
+    </ModalDialog>
   );
 };

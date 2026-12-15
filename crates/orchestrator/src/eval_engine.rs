@@ -52,7 +52,7 @@ pub(crate) fn prune_history(hist: &mut StoredEvalHistory, now: DateTime<Utc>) {
     let cutoff = now - chrono::Duration::hours(HISTORY_WINDOW_HOURS);
     hist.points.retain(|p| {
         DateTime::parse_from_rfc3339(&p.timestamp)
-            .map(|dt| dt.with_timezone(&Utc) >= cutoff)
+            .map(|dt| dt >= cutoff && dt <= now)
             .unwrap_or(false)
     });
     if hist.points.len() > MAX_HISTORY_POINTS {
@@ -62,7 +62,7 @@ pub(crate) fn prune_history(hist: &mut StoredEvalHistory, now: DateTime<Utc>) {
 
     hist.guard_events.retain(|e| {
         DateTime::parse_from_rfc3339(&e.timestamp)
-            .map(|dt| dt.with_timezone(&Utc) >= cutoff)
+            .map(|dt| dt >= cutoff && dt <= now)
             .unwrap_or(false)
     });
     if hist.guard_events.len() > MAX_GUARD_EVENTS {
@@ -398,12 +398,14 @@ impl Orchestrator {
     }
 
     pub async fn get_eval_history(&self) -> EvalHistorySnapshot {
-        let guard = self.data.read().await;
-        let node_stats = compute_node_eval_stats(&guard.eval_history.points);
+        // Manual mode can leave the last sample in memory for longer than a day.
+        let mut history = self.data.read().await.eval_history.clone();
+        prune_history(&mut history, Utc::now());
+        let node_stats = compute_node_eval_stats(&history.points);
         EvalHistorySnapshot {
-            points: guard.eval_history.points.clone(),
+            points: history.points,
             node_stats,
-            guard_events: guard.eval_history.guard_events.clone(),
+            guard_events: history.guard_events,
         }
     }
 
@@ -726,8 +728,11 @@ mod tests {
             guard_events: Vec::new(),
         };
 
+        let mut future = hist.points[0].clone();
+        future.timestamp = (now + chrono::Duration::minutes(1)).to_rfc3339();
+        hist.points.push(future);
         prune_history(&mut hist, now);
-        assert_eq!(hist.points.len(), 2, "30h old point must be pruned");
+        assert_eq!(hist.points.len(), 2, "only samples in the last 24h are valid");
 
         let stats = compute_node_eval_stats(&hist.points);
         assert_eq!(stats.len(), 2);

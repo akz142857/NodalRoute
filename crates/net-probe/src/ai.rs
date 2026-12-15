@@ -168,7 +168,7 @@ async fn fetch_cf_trace(client: &reqwest::Client, url: &str) -> Option<CfTraceIn
     None
 }
 
-/// Runs 3 sequential probes to measure true edge RTT + jitter (max - min of warm samples).
+/// Warm up the client, then measure the difference between two HTTP HEAD timings.
 async fn fetch_cf_trace_with_jitter(client: &reqwest::Client, url: &str) -> Option<CfTraceInfo> {
     let mut first = fetch_cf_trace(client, url).await?;
     let mut warm_samples = Vec::with_capacity(2);
@@ -897,10 +897,10 @@ fn evaluate_network_score(
 
     if let Some(ms) = avg_latency_ms {
         let j_str = jitter_ms
-            .map(|j| format!(" · 抖动 {j} ms"))
+            .map(|j| format!(" · 边缘波动 {j} ms"))
             .unwrap_or_default();
         evidence.push(EvidenceItem {
-            label: "实测链路延迟与抖动".to_string(),
+            label: "响应耗时与边缘波动".to_string(),
             value: format!("{ms} ms{j_str}"),
             status: if ms > 1500 || jitter_ms.is_some_and(|j| j > 150) {
                 CheckStatus::Error
@@ -909,7 +909,11 @@ fn evaluate_network_score(
             } else {
                 CheckStatus::Ok
             },
-            source: "3-sample RTT".to_string(),
+            source: if services.iter().flat_map(|s| &s.endpoints).any(|e| e.reachable && e.latency_ms.is_some()) {
+                "AI 端点平均耗时 · Cloudflare 请求耗时差"
+            } else {
+                "Cloudflare HTTP 探测"
+            }.to_string(),
         });
     }
 

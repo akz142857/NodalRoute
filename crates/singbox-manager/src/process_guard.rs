@@ -42,8 +42,10 @@ pub fn resolve_adaptive_mixed_port(preferred: u16, allow_lan: bool) -> RouteResu
     let bind_host = if allow_lan { "0.0.0.0" } else { "127.0.0.1" };
     for candidate in preferred..=preferred.saturating_add(30) {
         if let Ok(listener) = TcpListener::bind((bind_host, candidate)) {
-            drop(listener);
-            return Ok(candidate);
+            return listener
+                .local_addr()
+                .map(|addr| addr.port())
+                .map_err(|error| RouteError::new(FailureStage::KernelSpawn, error.to_string()));
         }
     }
     allocate_loopback_port()
@@ -61,6 +63,7 @@ pub async fn preflight_check_config(binary_path: &Path, config_path: &Path) -> R
     let output = tokio::time::timeout(
         Duration::from_secs(10),
         Command::new(binary_path)
+            .kill_on_drop(true)
             .args(["check", "--disable-color", "-c"])
             .arg(config_path)
             .output(),

@@ -1,4 +1,4 @@
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 
@@ -19,48 +19,39 @@ pub struct RecoveryPlan {
 
 /// Atomically persists the RecoveryLedger to disk with `fsync` before mutating SystemConfiguration.
 pub fn write_ledger_atomic(path: &Path, ledger: &RecoveryLedger) -> RouteResult<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| {
-            RouteError::new(
-                FailureStage::StorageIo,
-                "Failed creating recovery ledger directory",
-            )
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let storage_error = |e: std::io::Error| {
+        RouteError::new(FailureStage::StorageIo, "Failed committing recovery ledger")
             .with_detail(e.to_string())
-        })?;
-    }
+    };
+    fs::create_dir_all(parent).map_err(storage_error)?;
 
-    let tmp_path = path.with_extension("json.tmp");
     let data = serde_json::to_vec_pretty(ledger).map_err(|e| {
         RouteError::new(FailureStage::StorageIo, "Failed serializing recovery ledger")
             .with_detail(e.to_string())
     })?;
-
-    let mut file = File::create(&tmp_path).map_err(|e| {
-        RouteError::new(
-            FailureStage::StorageIo,
-            "Failed creating temporary recovery ledger file",
-        )
-        .with_detail(e.to_string())
-    })?;
-    file.write_all(&data).map_err(|e| {
-        RouteError::new(
-            FailureStage::StorageIo,
-            "Failed writing recovery ledger bytes",
-        )
-        .with_detail(e.to_string())
-    })?;
-    file.sync_all().map_err(|e| {
-        RouteError::new(FailureStage::StorageIo, "Failed fsyncing recovery ledger")
-            .with_detail(e.to_string())
-    })?;
-
-    fs::rename(&tmp_path, path).map_err(|e| {
-        RouteError::new(
-            FailureStage::StorageIo,
-            "Failed committing recovery ledger atomically",
-        )
-        .with_detail(e.to_string())
-    })?;
+    let tmp_path = parent.join(format!(".recovery-{}.tmp", Uuid::new_v4()));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp_path).map_err(storage_error)?;
+    let result = (|| {
+        file.write_all(&data)?;
+        file.sync_all()?;
+        fs::rename(&tmp_path, path)?;
+        File::open(parent)?.sync_all()
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    result.map_err(storage_error)?;
     Ok(())
 }
 
@@ -111,7 +102,7 @@ pub fn compute_recovery_plan(
     for record in &ledger.services {
         let Some(current) = current_services
             .iter()
-            .find(|s| s.service_id == record.service_id || s.service_name == record.service_name)
+            .find(|s| s.service_id == record.service_id)
         else {
             conflicts.push(ProxyConflict {
                 service_id: record.service_id.clone(),
@@ -127,8 +118,10 @@ pub fn compute_recovery_plan(
 
         let svc_conflicts = detect_service_conflicts(record, current);
         if svc_conflicts.is_empty() {
-            to_restore.push(record.original.clone());
-        } else if endpoints_match(&record.original, current) {
+            let mut original = record.original.clone();
+            original.service_name.clone_from(&current.service_name);
+            to_restore.push(original);
+        } else if proxy_settings_match(&record.original, current) {
             // Live state already matches pre-NodalRoute original (e.g. external tool turned proxy off);
             // no restoration write needed and no conflict to keep in the ledger.
         } else {
@@ -201,6 +194,11 @@ pub fn detect_service_conflicts(
     }
 
     conflicts
+}
+
+pub(crate) fn proxy_settings_match(a: &NetworkServiceProxy, b: &NetworkServiceProxy) -> bool {
+    endpoints_match(a, b)
+        && normalized_bypass(&a.bypass_domains) == normalized_bypass(&b.bypass_domains)
 }
 
 pub fn endpoints_match(a: &NetworkServiceProxy, b: &NetworkServiceProxy) -> bool {

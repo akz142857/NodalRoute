@@ -1,0 +1,639 @@
+"""Run after pnpm --dir apps/desktop build. Requires Python Playwright and Chromium.
+
+All network requests are fulfilled from dist or denied. IPC uses synthetic fixtures.
+Pass a directory to retain screenshots for manual review. Set BROWSER=webkit for WebKit.
+"""
+import os
+from pathlib import Path
+import re
+import sys
+from urllib.parse import urlsplit
+
+from playwright.sync_api import expect, sync_playwright
+from activity_smoke import ACTIVITY, check_activity
+
+DIST = (Path(__file__).resolve().parents[1] / "apps/desktop/dist").resolve()
+MOCK = r"""
+const profiles = Array.from({length: 12}, (_, i) => ({
+  id: "p"+i, name: i ? "线路 "+i : "日常网络 · 上海 / Singapore · Long profile name for a small window",
+  has_remote_url: i === 0, source_kind: "clash_yaml", proxy_count: 18, rule_count: 8,
+}));
+const overrides = [{
+  id:"a", name:"自定义", enabled:true, kind:"yaml_patch", scope:"global", order:1,
+  content:'route:\n  +rules:\n    - domain: ["test.example"]\n      port: 443\n      outbound: "direct"'
+}, {id:"b", name:"远程 JS", kind:"js_script", enabled:false, scope:"global", order:2,
+  content:"function main(config) {return config;}" }];
+window.snap = {revision: 1, kernel: {status: "stopped"}, system_proxy:{status:"disabled"},
+  tun:{status:"disabled"}, active_profile_id:"p0", kernel_ready:false, traffic_routed:false,
+  routing_mode:"rule", active_kernel_id:null, last_error:null, updated_at:new Date().toISOString()};
+if (location.search === "?setup") snap.active_profile_id = null;
+window.calls = [];
+window.settings = {
+  mixed_port:7890, allow_lan:false, auto_start_kernel:false, auto_restore_on_exit:true,
+  auto_update_kernel:true, enable_ipv6:false, block_quic:false, tcp_fast_open:false,
+  block_ads_telemetry:false, ai_core_stability:true, store_fakeip:true, log_level:"info",
+  default_test_url:"https://www.gstatic.com/generate_204", test_timeout_ms:5000, auto_eval_interval_mins:5,
+  tun_stack:"mixed", tun:{stack:"mixed", mtu:1500, interface_name:null, auto_route:true, strict_route:true,
+    route_exclude_address:["10.0.0.0/8","100.64.0.0/10","192.168.0.0/16"]},
+  dns_override:{enabled:true, mode:"real_ip", bootstrap_dns:"223.5.5.5",
+    internal:{enabled:false,server:"",suffixes:""},
+    direct_dns:"https://dns.alidns.com/dns-query", remote_dns:"https://1.1.1.1/dns-query",
+    fakeip_inet4_range:"198.18.0.0/15", fakeip_inet6_range:"fc00::/18", fakeip_exclude_domains:[], custom_hosts:[]},
+  sniff:{enabled:true, override_destination:false, exclude_cidrs:[], exclude_domains:["push.apple.com"]},
+  system_proxy_bypass:["localhost","*.local","127.0.0.1","192.168.0.0/16"], chain_proxies:[],
+  app_route_rules:[], context_rules:[], webdav_url:null, webdav_username:null, tailscale:{enabled:false}
+};
+window.addEventListener("contextmenu", e => window.pageMenuBlocked = e.defaultPrevented);
+window.proxyConflict = {status:"conflict",conflicts:[
+  {service_name:"Wi-Fi",field:"http_proxy",current_value:"on:127.0.0.1:7890",written_value:"on:127.0.0.1:7891",original_value:"off"},
+  {service_name:"Wi-Fi",field:"bypass_domains",current_value:"private.example",written_value:"localhost",original_value:""},
+]};
+const listeners = {};
+window.publish = (name, payload) => listeners["nodalroute://"+name]?.({payload});
+const callbacks = [];
+window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+  unregisterListener(event, id) {
+    if (listeners[event] === callbacks[id]) delete listeners[event];
+    callbacks[id] = null;
+  }
+};
+window.loginListening = () => !!listeners["nodalroute://launch-at-login"];
+window.__TAURI_INTERNALS__ = {
+  transformCallback(fn) { return callbacks.push(fn)-1; },
+  unregisterCallback() {},
+  async invoke(cmd, arg) {
+    window.calls.push(cmd);
+    switch(cmd) {
+      case "plugin:event|listen": listeners[arg.event] = callbacks[arg.handler]; return arg.handler;
+      case "plugin:event|unlisten": return;
+      case "get_snapshot": return window.snap;
+      case "get_settings":
+        if (window.failLoad) throw {message:"模拟读取失败"};
+        return structuredClone(window.settings);
+      case "update_settings":
+        if (window.failSave) throw {message:"模拟保存失败"};
+        window.settings = structuredClone(arg.settings);
+        return arg.settings;
+      case "tun_status": return {installed:false};
+      case "get_launch_at_login": return !!window.login;
+      case "set_launch_at_login": return window.login = arg.enabled;
+      case "check_kernel_update": throw {stage:"KernelPreflight", message:"GitHub 暂时限制了更新请求。请在本地时间 09:10:11 后重试。"};
+      case "get_intel_api_keys_status": return {has_ipapi_is_key:false, has_abuseipdb_key:false};
+      case "set_intel_api_keys": return {has_ipapi_is_key:!!arg.ipapiIsKey, has_abuseipdb_key:!!arg.abuseipdbKey};
+      case "set_webdav_password": return;
+      case "get_eval_state": return {running:false, interval_mins:0};
+      case "probe_service_statuses": return {degraded_count:0, services:[]};
+      case "get_eval_history": return window.historyFixture || {points:[], node_stats:[], guard_events:[]};
+      case "list_profiles": return snap.active_profile_id ? [...profiles] : [];
+      case "import_profile_text":
+        snap = {...snap, revision:snap.revision+1, active_profile_id:profiles[0].id};
+        return profiles[0];
+      case "download_latest_kernel":
+        await new Promise((resolve, reject) => {
+          window.failDownload = () => reject({message:"模拟下载失败"});
+          window.finishDownload = resolve;
+        });
+        snap = {...snap, revision:snap.revision+1, active_kernel_id:"official"};
+        return {id:"official",version:"1.14.9"};
+      case "list_overrides": return [...overrides];
+      case "list_kernels": case "get_recent_logs": return [];
+      case "inspect_rule_sets": return [
+        {tag:"geoip-cn",source_type:"remote",url:"https://example.org/private-path/list.srs?token=hidden"},
+        {tag:"geosite-cn",source_type:"remote",update_interval:"21600s",download_detour:"Manual-Exit"}
+      ];
+      case "get_local_overview_bundle": return {};
+      case "preview_compile": {
+        if (arg.profileId === "p0" && window.delayFirst) {
+          await new Promise(resolve => window.finishFirst = resolve);
+        }
+        return {compiled_json:{outbounds:[]}, compiled_pretty:"{}", warnings:[], diff_from_previous:[],
+          provenance:Array.from({length:window.largeList ? 10000 : 1}, (_,i) =>
+            ({index:i,section:"route.rules",summary:i ? "item-"+i : "rule-"+arg.profileId,origin:{origin:"raw_profile"}}))};
+      }
+      case "get_connections": return {connections:[], upload_total:0, download_total:0};
+      case "get_proxies": return {groups:[], nodes:{}};
+      case "stop_kernel": throw {message:"模拟停止失败 " + "x".repeat(400)};
+      case "show_main_window": window.openedTab=arg.tab; return;
+      case "abandon_system_proxy_conflict":
+        if (window.failKeep) throw {message:"failed",detail:"private.example"};
+        return {...snap, revision:snap.revision+1, system_proxy:{status:"disabled"}};
+      case "enable_system_proxy":
+        return {...snap, revision:snap.revision+1, traffic_routed:true,
+          system_proxy:{status:"active",services:["Wi-Fi"],mixed_port:7891}};
+      case "delete_profile": {
+        if (window.failDelete) throw {message:"无法写入索引"};
+        profiles.splice(profiles.findIndex(p => p.id===arg.profileId),1);
+        return;
+      }
+      case "panic_reset": throw {message:"模拟恢复失败"};
+      default: throw new Error("Unavailable mock: "+cmd);
+    }
+  }
+};
+"""
+
+def serve(route):
+    url = urlsplit(route.request.url)
+    path = (DIST / (url.path.lstrip("/") or "index.html")).resolve()
+    if url.hostname == "app.test" and path.is_relative_to(DIST) and path.is_file():
+        route.fulfill(path=path)
+    else:
+        route.abort()
+
+
+def check_scroll(page, panel, *, expect_scroll=True):
+    expect(panel).to_have_css("overflow-x", "hidden")
+    expect(panel).to_have_css("overscroll-behavior-x", "none")
+    expect(page.locator("html")).to_have_css("overscroll-behavior-x", "none")
+    assert panel.evaluate("el => el.scrollWidth === el.clientWidth")
+    if not expect_scroll:
+        assert panel.evaluate("el => el.scrollHeight === el.clientHeight")
+    box = panel.bounding_box()
+    page.mouse.move(box["x"] + 10, box["y"] + 20)
+    for dx, dy in [(300, 0), (-200, 120)]:
+        page.mouse.wheel(dx, dy)
+        page.evaluate("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+        assert panel.evaluate("el => !el.scrollLeft && !window.scrollX && !window.scrollY")
+    if not expect_scroll:
+        assert panel.evaluate("el => !el.scrollTop")
+    else:
+        page.wait_for_function("el => el.scrollTop > 0", arg=panel.element_handle())
+        panel.evaluate("el => el.scrollTop = 0")
+
+
+def smoke(page):
+    def capture(name):
+        if len(sys.argv) > 1:
+            # Let WebKit composite the new theme, dimensions and selection first.
+            page.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+            page.screenshot(path=Path(sys.argv[1]) / (name + ".png"))
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+    def count(cmd):
+        return page.evaluate("cmd => calls.filter(s => s === cmd).length", cmd)
+
+    def nav(key):
+        page.keyboard.press("Meta+" + key)
+
+    check_activity(page, capture)
+    page.set_viewport_size({"width": 880, "height": 600})
+    page.emulate_media(color_scheme="light", reduced_motion="no-preference")
+
+    download = page.get_by_role("button", name="下载官方内核", exact=True)
+    importing = page.get_by_role("button", name="导入配置", exact=True)
+    start = page.get_by_role("button", name="启动代理", exact=True)
+    page.goto("https://app.test/?setup")
+    expect(download).to_be_enabled()
+    expect(importing).to_be_enabled()
+    expect(start).to_be_disabled()
+    capture("setup")
+    page.get_by_text("NodalRoute 待机中", exact=True).click(button="right")
+    assert page.evaluate("pageMenuBlocked")
+    page.set_viewport_size({"width": 1060, "height": 720})
+    page.emulate_media(color_scheme="dark", reduced_motion="reduce")
+    capture("setup-dark")
+    download.click()
+    expect(page.get_by_role("button", name="正在下载…")).to_be_disabled()
+    expect(importing).to_be_enabled()
+    page.evaluate("window.failDownload()")
+    expect(download).to_be_enabled()
+    download.click()
+    page.evaluate("window.finishDownload()")
+    expect(download).to_have_count(0)
+    expect(importing).to_be_enabled()
+    expect(start).to_be_disabled()
+    importing.click()
+    page.get_by_role("button", name="示例配置", exact=True).click()
+    expect(page.get_by_role("button", name="线路 1的更多操作")).to_be_visible()
+    nav("1")
+    expect(start).to_be_enabled()
+    expect(download).to_have_count(0)
+    expect(importing).to_have_count(0)
+    assert count("download_latest_kernel") == 2 and count("start_profile") == 0
+
+    page.set_viewport_size({"width": 880, "height": 600})
+    page.emulate_media(color_scheme="light", reduced_motion="no-preference")
+    page.goto("https://app.test/")
+    expect(page.get_by_text("NodalRoute 待机中", exact=True)).to_be_visible()
+    expect(page.get_by_text("sing-box 自适配模式", exact=False)).to_have_count(0)
+    expect(page.get_by_role("button", name=re.compile("^高级设置"))).to_have_count(0)
+    expect(download).to_be_visible()
+    expect(importing).to_have_count(0)
+    expect(start).to_be_disabled()
+    privacy = page.get_by_role("button", name="隐藏公网 IP")
+    privacy.click()
+    expect(privacy).to_have_attribute("aria-pressed", "true")
+    assert page.evaluate("localStorage.getItem('nodalroute_hide_ip')") == "1"
+    page.evaluate("localStorage.setItem('nodalroute_hide_ip','0'); dispatchEvent(new StorageEvent('storage'))")
+    expect(privacy).to_have_attribute("aria-pressed", "false")
+    capture("overview")
+    check_scroll(page, page.locator("main > div.overflow-y-auto:visible"), expect_scroll=False)
+    # Automatic kernel selection arrives before the installed-kernel list.
+    page.evaluate("publish('snapshot', {...snap, revision:2, active_kernel_id:'background'})")
+    expect(download).to_have_count(0)
+    expect(start).to_be_enabled()
+    nav("3")
+    url = page.get_by_role("textbox", name="订阅网址")
+    url.fill("https://example.org/demo")
+    url.dispatch_event("contextmenu", {"cancelable": True, "bubbles": True})
+    assert page.evaluate("pageMenuBlocked === false")
+    page.get_by_text("线路 1", exact=True).click(button="right")
+    expect(page.get_by_role("menuitem", name="删除配置")).to_be_visible()
+    page.keyboard.press("Escape")
+    url.dispatch_event("keydown", {"key": "Enter", "isComposing": True, "bubbles": True})
+    assert count("import_profile_url") == 0
+    capture("profiles")
+    more = page.get_by_role("button", name="线路 1的更多操作")
+    more.focus()
+    page.keyboard.press("Enter")
+    page.keyboard.press("End")
+    expect(page.get_by_role("menuitem", name="删除配置")).to_be_focused()
+    page.keyboard.press("Enter")
+    dialog = page.get_by_role("dialog")
+    expect(dialog).to_be_visible()
+    capture("delete")
+    nav("7")
+    page.keyboard.press("Escape")
+    expect(dialog).to_have_count(0)
+    expect(more).to_be_visible()
+    assert count("delete_profile") == count("start_profile") == 0
+    more.click()
+    page.get_by_role("menuitem", name="删除配置").click()
+    page.evaluate("window.failDelete = true")
+    dialog.get_by_role("button", name="删除配置").click()
+    expect(dialog.get_by_role("alert")).to_contain_text("无法写入索引")
+    page.evaluate("window.failDelete = false")
+    dialog.get_by_role("button", name="删除配置").click()
+    expect(more).to_have_count(0)
+    assert count("delete_profile") == 2
+    page.evaluate("window.delayFirst = true")
+    nav("4")
+    page.wait_for_function("!!window.finishFirst")
+    page.get_by_label("选择生效预览配置").select_option("p2")
+    expect(page.get_by_text("rule-p2", exact=True)).to_be_visible()
+    page.get_by_role("button", name="规则集 (2)", exact=True).click()
+    expect(page.get_by_text("默认每 24 小时检查", exact=False)).to_be_visible()
+    expect(page.get_by_text("每 6 小时检查", exact=False)).to_be_visible()
+    expect(page.get_by_text("example.org", exact=True)).to_be_visible()
+    expect(page.get_by_text("private-path", exact=False)).to_have_count(0)
+    capture("rules-sources")
+    page.get_by_role("button", name=re.compile("^规则清单")).click()
+    page.evaluate("window.finishFirst(); window.delayFirst=false")
+    page.get_by_title("编辑规则", exact=True).first.click()
+    expect(page.locator("textarea:visible").first).to_have_value(re.compile("port: 443"))
+    expect(page.get_by_text("rule-p2", exact=True)).to_be_visible()
+    page.get_by_role("switch", name="启用 远程 JS").click()
+    expect(dialog).to_contain_text("节点凭据")
+    page.keyboard.press("Escape")
+    assert count("save_override") == 0
+    nav("7")
+    page.get_by_role("button", name="配置规则").click()
+    expect(page.get_by_text("rule-p0", exact=True)).to_have_count(1)
+    expect(page.get_by_role("button", name="重新编译刷新")).to_have_count(1)
+    expect(page.locator('[title="原始配置"]:visible')).to_be_visible()
+    capture("rules")
+    page.evaluate("window.largeList=true")
+    page.get_by_role("button", name="重新编译刷新").click()
+    expect(page.locator('[title="原始配置"]:visible')).to_have_count(100)
+    page.get_by_role("button", name="下一页").click()
+    expect(page.get_by_text("item-100", exact=True)).to_be_visible()
+    expect(page.get_by_text("item-200", exact=True)).to_have_count(0)
+    page.evaluate("window.largeList=false")
+    nav("k")
+    search = page.get_by_label("搜索命令")
+    search.fill("订阅")
+    expect(dialog.get_by_text("前往 订阅服务", exact=True)).to_be_visible()
+    search.dispatch_event("keydown", {"key": "Enter", "isComposing": True, "bubbles": True})
+    expect(dialog).to_be_visible()
+    page.keyboard.press("Enter")
+    expect(url).to_have_value("https://example.org/demo")
+    page.get_by_role("button", name="还原系统网络").click()
+    expect(dialog).to_be_visible()
+    assert count("panic_reset") == 0
+    dialog.get_by_role("button", name="还原网络").click()
+    expect(dialog).to_contain_text("模拟恢复失败")
+    page.keyboard.press("Escape")
+    nav("1")
+    page.evaluate("""publish("snapshot",{...snap,revision:3,kernel:{status:"running",pid:6,
+        started_at:"t",kernel_version:"1.13",mixed_port:7891},kernel_ready:true});
+        publish("snapshot",{...snap,revision:2})""")
+    expect(page.get_by_text("内核已就绪（尚未接管系统流量）", exact=True)).to_be_visible()
+    page.emulate_media(color_scheme="dark", reduced_motion="reduce")
+    page.evaluate("""Promise.all(document.getAnimations()
+      .filter(a=>a.effect?.getTiming().iterations !== Infinity).map(a=>a.finished.catch(()=>{})))""")
+    capture("running-dark")
+    page.evaluate("""() => {
+      publish("snapshot", {...snap,revision:4,kernel:{status:"running",pid:6,
+        started_at:"t",kernel_version:"1.14.9",mixed_port:7891},kernel_ready:true,
+        routing_mode:"global",traffic_routed:true,system_proxy:{status:"active",services:["Wi-Fi"]}});
+      publish("telemetry",{kind:"traffic",up:11542,down:51200});
+      publish("eval-state", {running:false,interval_mins:5,report:{
+        generated_at:new Date().toISOString(), network_score:85, claude_score:52, via_proxy:true,
+        gpt_score:66, gemini_score:73, antigravity_score:76, avg_latency_ms:777, jitter_ms:214,
+        cloudflare_colo:"SIN", proxycheck_risk:33,
+        exit_geo:{ip:"203.0.113.99",country_code:"SG",org:"Example Network Holdings, LLC"},
+        services:["claude","openai","gemini","antigravity"].map((id,i)=>({
+          id, region_supported:i===1?null:true, cf_challenged:i===0, exit_country_code:"SG",
+          ip_type:"机房 / Hosting", endpoints:[{host:["api.anthropic.com","api.openai.com",
+            "generativelanguage.googleapis.com","antigravity.google"][i], reachable:i!==2,
+            status_code:[403,401,null,429][i], latency_ms:777}]
+        }))}});
+    }""")
+    expect(page.get_by_text("需要验证", exact=True)).to_be_visible()
+    expect(page.get_by_text("有响应", exact=True)).to_be_visible()
+    expect(page.get_by_text("无响应", exact=True)).to_be_visible()
+    expect(page.get_by_text("请求受限", exact=True)).to_be_visible()
+    expect(page.get_by_text("本次 3/4 个 AI 端点", exact=False)).to_be_visible()
+    expect(page.get_by_role("button", name="全局代理", pressed=True)).to_be_visible()
+    expect(page.get_by_text("边缘响应波动较大", exact=False)).to_be_visible()
+    page.get_by_role("button", name="关闭通知", exact=True).evaluate_all("buttons => buttons.forEach(el => el.click())")
+    page.mouse.move(0, 0)
+    for w, h in [(1080,920), (1060,720), (1024,680), (880,600)]:
+        page.set_viewport_size({"width":w,"height":h})
+        capture(f"overview-{w}")
+        bounds = page.locator(".overview-scroll").evaluate("""el => [
+          el.scrollWidth-el.clientWidth, el.scrollHeight-el.clientHeight]""")
+        assert bounds == [0, 0], (w, h, bounds)
+    page.set_viewport_size({"width":880,"height":600})
+    page.goto("https://app.test/")
+    expect(start).to_be_visible()
+    page.evaluate("""snap={...snap, revision:2, active_kernel_id:"installed", system_proxy:proxyConflict};
+        publish("snapshot",snap)""")
+    options = page.get_by_role("button", name="代理选项…", exact=True)
+    expect(options).to_be_enabled()
+    expect(page.locator("#proxy-status")).to_contain_text("Wi-Fi 已切换到其他代理")
+    expect(page.get_by_text(re.compile("private.example|http_proxy|bypass_domains|写入="))).to_have_count(0)
+    expect(page.get_by_role("button", name="强制还原网络")).to_have_count(0)
+    expect(dialog).to_have_count(0)
+    capture("proxy-compact")
+    page.set_viewport_size({"width": 1060, "height": 720})
+    capture("proxy-dark")
+    options.focus()
+    page.keyboard.press("Enter")
+    keep = dialog.get_by_role("radio", name=re.compile("保留当前设置"))
+    takeover = dialog.get_by_role("radio", name=re.compile("改用 NodalRoute"))
+    expect(keep).to_be_checked()
+    expect(takeover).to_be_disabled()
+    expect(dialog).not_to_contain_text("private.example")
+    capture("proxy-options")
+    page.keyboard.press("Escape")
+    expect(options).to_be_focused()
+    assert count("enable_system_proxy") == count("abandon_system_proxy_conflict") == count("panic_reset") == 0
+    page.emulate_media(color_scheme="light", reduced_motion="reduce")
+    page.evaluate("""snap={...snap,revision:3,system_proxy:{status:"conflict",conflicts:[proxyConflict.conflicts[1]]}};
+        publish("snapshot",snap)""")
+    expect(page.locator("#proxy-status")).not_to_contain_text("其他代理")
+    capture("proxy-light")
+    page.evaluate('publish("navigate","proxy-options"); window.failKeep=true')
+    dialog.get_by_role("button", name="保留设置").click()
+    expect(dialog.get_by_role("alert")).to_contain_text("请重试")
+    expect(dialog).not_to_contain_text("private.example")
+    page.evaluate("window.failKeep=false")
+    dialog.get_by_role("button", name="保留设置").click()
+    expect(dialog).to_have_count(0)
+    expect(options).to_have_count(0)
+    assert count("abandon_system_proxy_conflict") == 2 and count("enable_system_proxy") == 0
+    page.evaluate("""snap={...snap,revision:5,system_proxy:proxyConflict,kernel_ready:true,
+        kernel:{status:"running",pid:6,started_at:"t",kernel_version:"1.14",mixed_port:7891}};
+        publish("snapshot",snap)""")
+    page.get_by_role("button", name="接管系统代理", exact=True).click()
+    takeover.check()
+    expect(dialog).to_contain_text("连接可能会中断")
+    assert count("enable_system_proxy") == 0
+    dialog.get_by_role("button", name="切换代理").click()
+    expect(dialog).to_have_count(0)
+    expect(page.get_by_role("switch", name="接管 macOS 系统代理")).to_be_checked()
+    assert count("enable_system_proxy") == 1 and count("panic_reset") == 0
+    page.evaluate("""() => {
+      const ip = '203.0.113.99';
+      const report = {services:[], network_reasons:[], env_consistency:{notes:[]},
+        generated_at:new Date().toISOString(), network_score:66, claude_score:66,
+        gpt_score:81, gemini_score:84, antigravity_score:84};
+      window.historyFixture = {guard_events:[], node_stats:[{node_name:ip,exit_ip:ip,
+        sample_count:55,avg_ai_score:78,avg_network_score:66,waf_trigger_rate:0}],
+        points:Array.from({length:55},(_,i)=>({...report,exit_ip:ip,active_ai_node:null,
+          timestamp:new Date(Date.now()-(i===0 ? 120 : 54-i)*60000).toISOString()}))};
+      publish("eval-state", {running:false,interval_mins:0,report});
+    }""")
+    nav("5")
+    chart = page.get_by_role("img", name="24 小时网络与核心 AI 评分趋势图")
+    dots = chart.locator("circle")
+    expect(dots).to_have_count(55)
+    expect(dots.first.locator("title")).to_contain_text("AI 均值 78")
+    xs = dots.evaluate_all("dots => dots.map(dot => +dot.getAttribute('cx'))")
+    assert xs[1] - xs[0] > (xs[-1] - xs[0]) / 2
+    expect(page.get_by_text("203.0.113.99", exact=True)).to_be_visible()
+    privacy.click()
+    expect(page.get_by_text("203.0.*.*", exact=True)).to_be_visible()
+    expect(page.get_by_text("203.0.113.99", exact=True)).to_have_count(0)
+    chart.evaluate("el => el.scrollIntoView({block:'center'})")
+    capture("trend")
+    privacy.click()
+    page.emulate_media(color_scheme="dark", reduced_motion="reduce")
+    page.set_viewport_size({"width": 1060, "height": 720})
+    page.goto("https://app.test/")
+    expect(start).to_be_visible()
+    nav("3")
+    url.fill("https://example.org/unsaved")
+    page.get_by_role("button", name=re.compile("^偏好设置")).click()
+    sidebar = page.get_by_role("navigation", name="偏好设置")
+    settings = page.get_by_role("main", name="偏好设置内容")
+    search = page.get_by_role("searchbox", name="搜索设置")
+    back = page.get_by_role("button", name="返回应用")
+    panel = settings.locator("> div.overflow-y-auto")
+    login = settings.get_by_role("switch", name="登录时打开 NodalRoute")
+    expect(login).to_be_enabled()
+    for value in [True, False]:
+        page.evaluate("v => {window.login=v; publish('launch-at-login',v)}", value)
+        expect(login).to_have_attribute("aria-checked", str(value).lower())
+        expect(settings.get_by_role("button", name="保存设置")).to_have_count(0)
+    expect(dialog).to_have_count(0)
+    expect(url).to_be_hidden()
+    assert count("tun_status") == 0
+    capture("settings-dark")
+    page.set_viewport_size({"width": 880, "height": 600})
+    page.emulate_media(color_scheme="light", reduced_motion="reduce")
+    expect(settings.get_by_role("heading", level=1)).to_have_css("color", "rgb(29, 29, 31)")
+    expect(settings.get_by_text("登录时打开 NodalRoute", exact=True)).to_have_css("color", "rgb(29, 29, 31)")
+    capture("settings-light")
+    expect(sidebar.get_by_role("button")).to_have_count(11)
+    assert sidebar.evaluate("el => el.scrollHeight === el.clientHeight")
+    for name in sidebar.get_by_role("button").all_text_contents():
+        sidebar.get_by_role("button", name=name, exact=True).click()
+        expect(settings.get_by_role("heading", level=1)).to_have_text(name)
+        expect(settings.get_by_role("heading", level=2).first).to_be_visible()
+        assert panel.evaluate("el => el.scrollWidth === el.clientWidth && !el.scrollTop"), name
+        if name == "DNS 设置":
+            capture("settings-dns")
+            internal = settings.get_by_role("switch", name="内网域名分流")
+            expect(internal).to_have_attribute("aria-checked", "false")
+            internal.click()
+            settings.get_by_role("button", name="保存设置").click()
+            expect(settings.get_by_text("请填写内网 DNS 地址", exact=False)).to_be_visible()
+            settings.get_by_label("内网 DNS 地址").fill("10.0.0.53")
+            settings.get_by_label("域名后缀").fill("corp.example")
+            capture("settings-internal")
+            settings.get_by_label("DNS 解析模式").select_option("fake_ip")
+            check_scroll(page, panel)
+            settings.get_by_role("button", name="撤销更改").click()
+            expect(settings.get_by_label("DNS 解析模式")).to_have_value("real_ip")
+            expect(internal).to_have_attribute("aria-checked", "false")
+    nav("f")
+    expect(search).to_be_focused()
+    search.fill("找不到这个设置")
+    expect(settings.get_by_text("没有找到匹配的设置")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(search).to_have_value("")
+    search.fill("混合端口")
+    expect(sidebar.get_by_role("button")).to_have_count(1)
+    page.keyboard.press("Enter")
+    port = settings.get_by_role("spinbutton", name="混合端口")
+    port.fill("65536")
+    sidebar.get_by_role("button", name="虚拟网卡 TUN").click()
+    settings.get_by_label("TUN 协议栈").select_option("system")
+    nav("s")
+    expect(settings.get_by_role("alert")).to_contain_text("混合端口")
+    expect(port).to_have_value("65536")
+    port.fill("7893")
+    capture("settings-connection")
+    search.fill("webdav")
+    settings.get_by_label("WebDAV 密码").fill("test-draft")
+    sidebar.get_by_role("button", name="同步与备份").click()
+    sidebar.get_by_role("button", name="通用").click()
+    login.click()
+    back.click()
+    expect(dialog).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(dialog).to_have_count(0)
+    page.evaluate("window.failSave=true; window.settings.auto_eval_interval_mins=15")
+    nav("s")
+    expect(settings.get_by_role("alert")).to_contain_text("模拟保存失败")
+    assert count("set_webdav_password") == count("set_launch_at_login") == 0
+    page.evaluate("window.failSave=false")
+    back.click()
+    dialog.get_by_role("button", name="保存并返回").click()
+    expect(url).to_have_value("https://example.org/unsaved")
+    expect(url).to_be_visible()
+    assert page.evaluate("""settings.mixed_port === 7893 && settings.tun.stack === 'system'
+        && settings.tun_stack === 'system' && settings.auto_eval_interval_mins === 15
+        && !JSON.stringify(settings).includes('test-draft') && window.login""")
+    assert count("set_webdav_password") == count("set_launch_at_login") == 1
+    page.get_by_role("button", name="关闭通知").first.click()
+    page.evaluate("window.failLoad=true")
+    url.focus()
+    nav(",")
+    expect(settings.get_by_role("alert")).to_contain_text("模拟读取失败")
+    page.evaluate("window.failLoad=false")
+    settings.get_by_role("button", name="重试").click()
+    expect(login).to_have_attribute("aria-checked", "true")
+    login.click()
+    page.keyboard.press("Escape")
+    dialog.get_by_role("button", name="放弃更改").click()
+    expect(url).to_be_focused()
+    page.wait_for_function("!window.loginListening()")
+    assert count("set_launch_at_login") == 1
+    nav("2")
+    page.get_by_role("button", name="手动指定").click()
+    expect(settings.get_by_label("内核路径")).to_be_visible()
+    settings.get_by_label("内核路径").fill("/tmp/example/sing-box")
+    sidebar.get_by_role("button", name="通用").click()
+    sidebar.get_by_role("button", name="内核管理").click()
+    expect(settings.get_by_label("内核路径")).to_have_value("/tmp/example/sing-box")
+    back.click()
+    page.evaluate('publish("navigate","kernel-settings")')
+    expect(settings.get_by_role("heading", level=1)).to_have_text("内核管理")
+    expect(settings.get_by_role("button", name="注册本地内核")).to_have_attribute("aria-expanded", "false")
+    settings.get_by_role("button", name="检查更新").click()
+    expect(settings.get_by_role("alert")).to_have_text("GitHub 暂时限制了更新请求。请在本地时间 09:10:11 后重试。")
+    capture("settings-kernel")
+    sidebar.get_by_role("button", name="链式代理").click()
+    settings.get_by_label("中转节点").fill("SG-02")
+    settings.get_by_label("落地节点").fill("missing")
+    settings.get_by_role("button", name="添加", exact=True).click()
+    expect(settings.get_by_text("保存后检查")).to_be_visible()
+    nav("s")
+    expect(settings.get_by_text("当前配置中缺少节点，请核对名称")).to_be_visible()
+    back.click()
+    page.wait_for_function("!window.loginListening()")
+    names = ["全局概览", "代理节点", "订阅服务", "分流覆写", "网络检测", "本地网络", "网络活动"]
+    for i, name in enumerate(names, 1):
+        nav(str(i))
+        current = page.locator('aside nav button[aria-current="page"]')
+        expect(current).to_contain_text(name)
+        expect(current).to_have_attribute("aria-keyshortcuts", f"Meta+{i}")
+        expect(page.locator("header[data-tauri-drag-region]").get_by_text(name, exact=True)).to_be_visible()
+    tray = (DIST.parent / "src-tauri/src/tray.rs").read_text()
+    page.set_viewport_size({
+        axis.lower(): int(re.search(rf"POPOVER_{axis}_LOGICAL: f64 = (\d+)\.0;", tray)[1])
+        for axis in ("WIDTH", "HEIGHT")
+    })
+    page.goto("https://app.test/index.html?window=tray")
+    expect(page.get_by_text("NodalRoute 待机", exact=True)).to_be_visible()
+    page.get_by_role("button", name="设置内核").click()
+    page.wait_for_function("window.openedTab === 'kernel-settings'")
+    page.get_by_text("NodalRoute 待机", exact=True).click(button="right")
+    assert page.evaluate("pageMenuBlocked")
+    panel = page.locator("#root > div > .overflow-y-auto")
+    check_scroll(page, panel, expect_scroll=False)
+    page.evaluate('publish("snapshot",{...snap,revision:7,system_proxy:proxyConflict})')
+    page.get_by_role("button", name="系统代理 查看选项…").click()
+    assert page.evaluate("openedTab") == "proxy-options" and count("enable_system_proxy") == 0
+    page.evaluate("""publish("snapshot",{...snap,revision:8,kernel:{status:"running",pid:7,
+      started_at:"tray",kernel_version:"1.14",mixed_port:7892},kernel_ready:true});
+      publish("snapshot",{...snap,revision:4})""")
+    expect(page.get_by_text("内核就绪 · 未接管", exact=True)).to_be_visible()
+    expect(page.get_by_role("button", name="停止", exact=True)).to_be_visible()
+    page.evaluate("""publish("snapshot",{...snap,revision:9,kernel:{status:"running",pid:7,
+      started_at:"tray",kernel_version:"1.14",mixed_port:7891},kernel_ready:true,
+      routing_mode:"global",traffic_routed:true,system_proxy:{status:"active"}});
+      publish("telemetry",{kind:"traffic",up:11542,down:51200});
+      publish("eval-state",{running:false,interval_mins:5,report:{
+        network_score:80,gpt_score:65,claude_score:50,antigravity_score:75,gemini_score:72,
+        exit_geo:{ip:"203.0.113.12",country_code:"SG"},cloudflare_colo:"SIN",
+        services:["claude","openai","gemini","antigravity"].map(id=>({
+          id,region_supported:true,cf_challenged:id==="claude",endpoints:[{reachable:true,status_code:200}]
+        }))}})""")
+    expect(page.get_by_role("button", name="系统代理 已接管")).to_be_visible()
+    expect(page.get_by_text("↑ 11.3 KB/s", exact=True)).to_be_visible()
+    expect(page.get_by_text("80分", exact=True)).to_be_visible()
+    expect(page.get_by_text("快捷切换节点")).to_have_count(0)
+    expect(page.locator("select")).to_have_count(0)
+    assert count("get_proxies") == 0
+    footer = page.get_by_role("button", name="打开主窗口", exact=True).last
+    expect(footer).to_be_in_viewport(ratio=1)
+    check_scroll(page, panel, expect_scroll=False)
+    capture("tray")
+    page.evaluate('publish("telemetry", {kind:"traffic", up:1073641824, down:1073641824})')
+    speed = page.get_by_text("↑ 1023.9 MB/s", exact=True)
+    expect(speed).to_be_visible()
+    assert speed.evaluate("""el => {
+        const strip = el.closest('.truncate');
+        return strip.scrollWidth === strip.clientWidth &&
+            el.getBoundingClientRect().right <= strip.getBoundingClientRect().right;
+    }""")
+    page.get_by_role("button", name="停止", exact=True).click()
+    expect(page.get_by_role("alert")).to_contain_text("模拟停止失败")
+    assert panel.evaluate("el => el.scrollWidth === el.clientWidth")
+    expect(footer).to_be_in_viewport(ratio=1)
+
+
+if __name__ == "__main__":
+    assert (DIST / "index.html").is_file()
+    if len(sys.argv) > 1:
+        Path(sys.argv[1]).mkdir(exist_ok=True, parents=True)
+    with sync_playwright() as pw:
+        browser = pw[os.environ.get("BROWSER", "chromium")].launch()
+        page = browser.new_page(viewport={"width": 880, "height": 600})
+        page.set_default_timeout(4500)
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.route("**/*", serve)
+        page.add_init_script(MOCK + ACTIVITY)
+        try:
+            smoke(page)
+            assert not errors, errors
+            print("Desktop smoke passed with mocked IPC")
+        finally:
+            if errors:
+                print(errors)
+            browser.close()

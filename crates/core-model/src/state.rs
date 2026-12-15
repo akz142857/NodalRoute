@@ -77,6 +77,8 @@ pub enum TunState {
         stack: String,
         provider: String,
         pid: Option<u32>,
+        #[serde(default)]
+        mixed_port: Option<u16>,
     },
     ResidualDetected {
         detail: String,
@@ -89,6 +91,9 @@ pub enum TunState {
 /// Single authoritative snapshot pushed from Rust orchestrator to Tauri UI & CLI.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeSnapshot {
+    /// Monotonic within this orchestrator instance. IPC replies may overtake events.
+    #[serde(default)]
+    pub revision: u64,
     pub kernel: KernelState,
     pub system_proxy: SystemProxyState,
     pub tun: TunState,
@@ -106,6 +111,7 @@ pub struct RuntimeSnapshot {
 impl Default for RuntimeSnapshot {
     fn default() -> Self {
         Self {
+            revision: 0,
             kernel: KernelState::Stopped,
             system_proxy: SystemProxyState::Disabled,
             tun: TunState::Disabled,

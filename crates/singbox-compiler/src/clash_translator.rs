@@ -159,8 +159,8 @@ pub fn translate_clash_yaml(yaml_text: &str) -> RouteResult<(Value, ClashTransla
                     let format = get_str(rp, "format")
                         .unwrap_or_else(|| "yaml".to_string())
                         .to_lowercase();
-                    let url_lower = url.to_lowercase();
-                    if format == "srs" || url_lower.ends_with(".srs") {
+                    let path = url.split(['?', '#']).next().unwrap_or_default().to_ascii_lowercase();
+                    if format == "srs" || path.ends_with(".srs") {
                         let mut rs = json!({
                             "tag": tag,
                             "type": "remote",
@@ -170,8 +170,18 @@ pub fn translate_clash_yaml(yaml_text: &str) -> RouteResult<(Value, ClashTransla
                         if default_proxy_tag != "direct" {
                             rs["http_client"] = json!({ "detour": default_proxy_tag });
                         }
+                        // Clash uses seconds. Keep the same 5-minute minimum as
+                        // subscription refresh and reject overflowing durations.
+                        if let Some(raw) = get_str(rp, "interval") {
+                            match raw.trim().parse::<u32>() {
+                                Ok(secs) if secs >= 300 => rs["update_interval"] = json!(format!("{secs}s")),
+                                _ => report.warnings.push(format!(
+                                    "规则集 {tag} 的刷新间隔无效或短于 5 分钟，使用内核默认间隔"
+                                )),
+                            }
+                        }
                         rule_sets.entry(tag.to_string()).or_insert(rs);
-                    } else if format == "mrs" || url_lower.ends_with(".mrs") {
+                    } else if format == "mrs" || path.ends_with(".mrs") {
                         report.warnings.push(format!(
                             "rule-provider '{tag}' uses Mihomo binary .mrs format, which is incompatible with sing-box .srs and was skipped"
                         ));

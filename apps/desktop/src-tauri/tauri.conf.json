@@ -13,15 +13,18 @@
     "windows": [
       {
         "title": "NodalRoute",
-        "width": 1060,
-        "height": 720,
+        "devtools": false,
+        "width": 1080,
+        "height": 920,
+        "center": true,
+        "preventOverflow": { "width": 32, "height": 32 },
         "minWidth": 880,
         "minHeight": 600,
         "titleBarStyle": "Overlay",
         "hiddenTitle": true,
         "trafficLightPosition": {
           "x": 16,
-          "y": 24
+          "y": 26
         }
       }
     ],

@@ -44,6 +44,8 @@ import type {
 export type ProbeSection = "exit" | "matrix" | "ai" | "cloudflare" | "leaks" | "intel";
 
 interface Props {
+  embedded?: boolean;
+  visible?: boolean;
   hideIp: boolean;
   onToggleHideIp: () => void;
   activeProfileId?: string | null;
@@ -65,6 +67,8 @@ const SECTION_TABS: { id: ProbeSection; label: string; icon: React.ReactNode }[]
 ];
 
 export const NetworkProbePanel: React.FC<Props> = ({
+  embedded = false,
+  visible = true,
   hideIp,
   onToggleHideIp,
   activeProfileId,
@@ -80,6 +84,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
     initialServiceId ?? null,
   );
   const [loading, setLoading] = useState<Record<string, boolean>>({});
+  const chainSection = useRef<HTMLDivElement>(null);
 
   // Unified global evaluation state (shared with Overview & Tray Popover)
   const {
@@ -113,12 +118,17 @@ export const NetworkProbePanel: React.FC<Props> = ({
   const [autoSelectLanding, setAutoSelectLanding] = useState<boolean>(true);
   const [hardeningBusy, setHardeningBusy] = useState<boolean>(false);
 
-  const loadHardeningContext = () => {
-    api.getSettings().then(setSettings).catch(() => {});
+  const needsHardeningContext = visible && (!embedded || section === "ai");
+  useEffect(() => {
+    if (!needsHardeningContext) return;
+    let cancelled = false;
+    setProxyTags([]);
+    api.getSettings().then(result => { if (!cancelled) setSettings(result); }).catch(() => {});
     if (activeProfileId) {
       api
         .previewCompile(activeProfileId)
         .then((compiled) => {
+          if (cancelled) return;
           const cfg = compiled.compiled_json as {
             outbounds?: Array<{ tag?: string; type?: string }>;
           };
@@ -142,11 +152,8 @@ export const NetworkProbePanel: React.FC<Props> = ({
         })
         .catch(() => {});
     }
-  };
-
-  useEffect(() => {
-    loadHardeningContext();
-  }, [activeProfileId]);
+    return () => { cancelled = true; };
+  }, [activeProfileId, needsHardeningContext]);
 
   const applyHardeningAction = async (
     opts: Parameters<typeof api.applyNetworkHardening>[0],
@@ -185,15 +192,21 @@ export const NetworkProbePanel: React.FC<Props> = ({
     }
   };
 
+  const requests = useRef(new Map<string, symbol>());
   const runTask = async <T,>(key: string, fn: () => Promise<T>, onOk: (v: T) => void) => {
+    const request = Symbol();
+    requests.current.set(key, request);
     setLoading((prev) => ({ ...prev, [key]: true }));
     try {
       const res = await fn();
-      onOk(res);
+      if (requests.current.get(key) === request) onOk(res);
     } catch (e) {
-      onNotify(formatError(e));
+      if (requests.current.get(key) === request) onNotify(formatError(e));
     } finally {
-      setLoading((prev) => ({ ...prev, [key]: false }));
+      if (requests.current.get(key) === request) {
+        requests.current.delete(key);
+        setLoading((prev) => ({ ...prev, [key]: false }));
+      }
     }
   };
 
@@ -212,6 +225,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
   const runIpIntel = (q?: string) => {
     const target = (q ?? intelQuery).trim();
     setIntelMode("ip");
+    setIntelReport(null);
     runTask("intel", () => api.probeIpIntel(target || null), setIntelReport);
   };
   const runRdap = (q?: string) => {
@@ -221,6 +235,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
       return;
     }
     setIntelMode("rdap");
+    setRdapReport(null);
     setShowRawRdap(false);
     runTask("rdap", () => api.probeRdap(target), setRdapReport);
   };
@@ -236,15 +251,15 @@ export const NetworkProbePanel: React.FC<Props> = ({
 
   // Auto-load Statuspage board once AI report is populated
   useEffect(() => {
-    if (aiReport && !statusBoard && !autoProbedRef.current.has("status")) {
+    if (visible && (!embedded || section === "ai") && aiReport && !statusBoard && !autoProbedRef.current.has("status")) {
       autoProbedRef.current.add("status");
       runTask("status", () => api.probeServiceStatuses(), setStatusBoard);
     }
-  }, [aiReport, statusBoard]);
+  }, [aiReport, statusBoard, visible, embedded, section]);
 
   // Auto-probe lightweight diagnostic tabs on first visit instead of showing empty boxes
   useEffect(() => {
-    if (autoProbedRef.current.has(section)) return;
+    if (!visible || autoProbedRef.current.has(section)) return;
     if (section === "exit" && !exitReport && !loading.exit) {
       autoProbedRef.current.add("exit");
       runExit();
@@ -258,7 +273,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
       autoProbedRef.current.add("leaks");
       runLeaks();
     }
-  }, [section]);
+  }, [section, visible]);
 
   useEffect(() => {
     if (initialSection) setSection(initialSection);
@@ -270,9 +285,13 @@ export const NetworkProbePanel: React.FC<Props> = ({
     }
   }, [initialSection, initialServiceId, initialIntelQuery, navNonce]);
 
-  const copyText = (text: string, label: string) => {
-    navigator.clipboard.writeText(text);
-    onNotify(`已复制 ${label}`);
+  const copyText = async (text: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      onNotify(`已复制 ${label}`);
+    } catch {
+      onNotify("无法访问剪贴板，请手动复制");
+    }
   };
 
   const renderLatencyBars = (tier: LatencyTier, ms: number | null) => {
@@ -334,10 +353,20 @@ export const NetworkProbePanel: React.FC<Props> = ({
           : "bg-[var(--ds-red)]";
 
   return (
-    <div className="space-y-5">
+    <div className={embedded ? (visible ? "act-probe" : "hidden") : "space-y-5"}>
       {/* Apple macOS Segmented Navigation Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div
+      <div className={embedded ? "act-tools" : "flex flex-wrap items-center justify-between gap-2"}>
+        {embedded ? (
+          <label className="flex items-center gap-2">
+            检测项目
+            <select className="act-field" value={section} onChange={e => {
+              setSelectedAiService(null);
+              setSection(e.target.value as ProbeSection);
+            }}>
+              {SECTION_TABS.map(t => <option key={t.id} value={t.id}>{t.label}</option>)}
+            </select>
+          </label>
+        ) : <div
           role="tablist"
           aria-label="检测模块"
           className="inline-flex flex-wrap gap-0.5 rounded-xl bg-black/6 p-1 dark:bg-white/8"
@@ -364,24 +393,27 @@ export const NetworkProbePanel: React.FC<Props> = ({
               {t.label}
             </button>
           ))}
-        </div>
-        <button
+        </div>}
+        {!(embedded && section === "ai" && selectedAiService) && <button
           type="button"
           onClick={onToggleHideIp}
+          aria-pressed={hideIp}
           className="hig-bezel inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-[11px] font-medium text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
           title="截图分享前一键隐藏公网 IP 地址"
         >
           {hideIp ? <EyeOff className="h-3.5 w-3.5 text-[var(--ds-accent)]" /> : <Eye className="h-3.5 w-3.5" />}
           {hideIp ? "IP 已脱敏" : "隐藏 IP"}
-        </button>
+        </button>}
       </div>
 
+      <div key={section === "ai" && selectedAiService ? selectedAiService : section}
+        className={embedded ? "act-scroll act-probe-body" : ""}>
       {/* SECTION 1: Exit IP & Split-Tunneling */}
       {section === "exit" && (
         <div className="space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
             <div className="text-[12px] text-[var(--ds-text-secondary)]">
-              同时对比本机直连与 sing-box 代理出口，验证国内、Cloudflare、AI 与国际真实分流落地
+              对比直连与代理出口，查看各站点的实际路径。
             </div>
             <button
               type="button"
@@ -490,7 +522,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
                   <h2 className="hig-section-header">分流目标实测明细</h2>
                 </div>
                 <div className="hig-card overflow-auto rounded-2xl">
-                  <table className="w-full text-left text-[12px]">
+                  <table className="w-full text-left text-[12px]" aria-label="分流目标实测明细">
                     <thead className="border-b border-[var(--ds-separator)] text-[11px] text-[var(--ds-text-secondary)]">
                       <tr>
                         <th className="px-4 py-2.5 font-medium">探测目标</th>
@@ -535,7 +567,9 @@ export const NetworkProbePanel: React.FC<Props> = ({
                             )}
                           </td>
                           <td className="px-4 py-2.5 text-[var(--ds-text-secondary)]">
-                            {[row.country ?? row.country_code, row.org].filter(Boolean).join(" · ") || "-"}
+                            <span className="line-clamp-2" title={row.org ?? undefined}>
+                              {[row.country ?? row.country_code, row.org].filter(Boolean).join(" · ") || "-"}
+                            </span>
                           </td>
                           <td className="mono px-4 py-2.5 text-right text-[var(--ds-text-secondary)]">
                             {row.latency_ms !== null ? `${row.latency_ms} ms` : "-"}
@@ -556,7 +590,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
         <div className="space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
             <div className="text-[12px] text-[var(--ds-text-secondary)]">
-              并发探测 24 个国内、AI、开发与国际常用站点（自动跟随当前代理或直连路径）
+              按当前网络路径检测常用站点的连通性与响应时间。
             </div>
             <button
               type="button"
@@ -605,15 +639,15 @@ export const NetworkProbePanel: React.FC<Props> = ({
                       {grp.items.map((item) => (
                         <div
                           key={item.id}
-                          className="flex items-center justify-between px-4 py-2 text-[12px]"
+                          className="flex items-center justify-between gap-2 px-4 py-2 text-[12px]"
                         >
-                          <div className="flex items-center gap-2">
+                          <div className="flex min-w-0 items-center gap-2">
                             <span
-                              className={`h-1.5 w-1.5 rounded-full ${
+                              className={`h-1.5 w-1.5 shrink-0 rounded-full ${
                                 item.reachable ? "bg-[var(--ds-green)]" : "bg-[var(--ds-red)]"
                               }`}
                             />
-                            <span className="font-medium">{item.name}</span>
+                            <span className="truncate font-medium" title={item.name}>{item.name}</span>
                             {item.status_code && (
                               <span className="mono text-[10px] text-[var(--ds-text-secondary)]">
                                 {item.status_code}
@@ -643,9 +677,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
           onJumpToChainHardening={() => {
             setSelectedAiService(null);
             window.setTimeout(() => {
-              document
-                .getElementById("hardening-chain-section")
-                ?.scrollIntoView({ behavior: "smooth", block: "center" });
+              chainSection.current?.scrollIntoView({ behavior: "smooth", block: "center" });
             }, 80);
           }}
           onJumpToLeaksTab={() => {
@@ -753,7 +785,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
                     <div className="mono flex justify-between text-[10.5px] text-[var(--ds-text-secondary)]">
                       <span>
                         {aiReport.avg_latency_ms !== null
-                          ? `${aiReport.avg_latency_ms}ms${aiReport.jitter_ms !== null ? ` ±${aiReport.jitter_ms}` : ""}`
+                          ? `${aiReport.avg_latency_ms} ms${aiReport.jitter_ms != null ? ` · 波动 ${aiReport.jitter_ms} ms` : ""}`
                           : "--"}
                       </span>
                       <span>
@@ -808,7 +840,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
                             <ChevronRight className="h-3.5 w-3.5 text-[var(--ds-text-secondary)]/55 transition-transform group-hover:translate-x-0.5 group-hover:text-[var(--ds-accent)]" />
                           </div>
                           <div className="mono mt-0.5 truncate text-[11px] text-[var(--ds-text-secondary)]">
-                            {card.svc ? `${card.svc.exit_country_code ?? "-"} · ${card.svc.ip_type}` : "-"}
+                            {card.svc ? [card.svc.exit_country_code, card.svc.ip_type].filter(Boolean).join(" · ") || "—" : "—"}
                           </div>
                         </div>
                         <div className="flex shrink-0 items-baseline gap-1">
@@ -913,10 +945,10 @@ export const NetworkProbePanel: React.FC<Props> = ({
                       <span className="mono">{aiReport.env_consistency.local_locale ?? "-"}</span>
                     </div>
                     <div className="flex justify-between py-1.5">
-                      <span className="text-[var(--ds-text-secondary)]">延迟 / 抖动</span>
+                      <span className="text-[var(--ds-text-secondary)]">响应 / 边缘波动</span>
                       <span className="mono">
                         {aiReport.avg_latency_ms !== null
-                          ? `${aiReport.avg_latency_ms}ms${aiReport.jitter_ms !== null ? ` ±${aiReport.jitter_ms}` : ""}`
+                          ? `${aiReport.avg_latency_ms} ms${aiReport.jitter_ms != null ? ` · 波动 ${aiReport.jitter_ms} ms` : ""}`
                           : "-"}
                       </span>
                     </div>
@@ -1225,7 +1257,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
                   <div className="h-px bg-[var(--ds-separator)]" />
 
                   {/* Visual Residential Chain-Proxy Builder */}
-                  <div id="hardening-chain-section" className="p-4">
+                  <div ref={chainSection} className="p-4">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2 text-[13px] font-medium">
                         <span className="flex h-6 w-6 items-center justify-center rounded-[7px] bg-[var(--ds-indigo)]/14 text-[var(--ds-indigo)]">
@@ -1559,7 +1591,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
         <div className="space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
             <div className="text-[12px] text-[var(--ds-text-secondary)]">
-              主动检测实际递归 DNS 解析器出口与 Direct / SOCKS5 UDP STUN 映射，排查 DNS 与 WebRTC 泄露
+              检查 DNS 解析器出口和 UDP 地址映射。
             </div>
             <button
               type="button"
@@ -1615,7 +1647,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
                 </div>
                 {leakReport.system_dns_servers.length > 0 && (
                   <div className="mono border-t border-[var(--ds-separator)] pt-2.5 text-[11px] text-[var(--ds-text-secondary)]">
-                    系统 DNS：{leakReport.system_dns_servers.join(", ")}
+                    系统 DNS：{leakReport.system_dns_servers.map(ip => maskIp(ip, hideIp)).join(", ")}
                   </div>
                 )}
               </div>
@@ -1679,7 +1711,8 @@ export const NetworkProbePanel: React.FC<Props> = ({
                     else runIpIntel();
                   }
                 }}
-                placeholder="输入 IP / 域名 / ASN（留空查当前出口 IP，如 1.1.1.1、claude.ai、AS15169）"
+                aria-label="查询 IP、域名或 ASN"
+                placeholder="IP、域名或 ASN，留空查当前出口"
                 className="min-w-0 flex-1 bg-transparent py-1 text-[12.5px] focus:outline-none"
               />
               <button
@@ -1720,8 +1753,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
 
           {intelMode === "ip" && intelReport && (
             <div className="space-y-5">
-              {/* Engine v2.0 + v3.0: Scenario Weights, 24h Trends, Smart Guard & Hot-Updatable Policy */}
-              <EvalEngineV3Panel hideIp={hideIp} onNotify={onNotify} />
+              {!embedded && <EvalEngineV3Panel hideIp={hideIp} onNotify={onNotify} />}
 
               <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
                 <div className="hig-card rounded-2xl p-4 md:col-span-2">
@@ -2000,6 +2032,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
           )}
         </div>
       )}
+      </div>
     </div>
   );
 };

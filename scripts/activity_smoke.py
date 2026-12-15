@@ -1,0 +1,222 @@
+"""Network Activity fixtures and layout checks used by desktop-smoke.py."""
+from playwright.sync_api import expect
+
+ACTIVITY = r"""
+if (location.search === "?activity") {
+  const invoke = window.__TAURI_INTERNALS__.invoke;
+  const now = Date.now();
+  const stamp = i => new Date(now - (400-i)*1000).toISOString();
+  const ip = "2001:db8:abcd:aaaa:bbbb:cccc:dddd:eeee";
+  const long = "network".repeat(30);
+  const suffixes = ["example.org", "example.net", long + ".test"];
+  const route = JSON.stringify({domain_suffix:suffixes,action:"route",outbound:"AI-Exit"});
+  const dns = JSON.stringify({domain_suffix:suffixes,server:"remote-dns"});
+  const origin = {origin:"runtime_injected"};
+  const geo = {ip, country:"新加坡", country_code:"SG", org:"Example Network"};
+  snap.kernel = {status:"running", pid:7, started_at:"t", kernel_version:"1.14.9", mixed_port:7891};
+  snap.kernel_ready = true;
+  const fixtures = {
+    get_connections: {connections:Array.from({length:32}, (_,i)=>({
+      id:"c"+i, host:["mail.example.net", ip, "api.example.org","files.example.net","sync.example.org",long+".test"][i%6],
+      destination_ip:ip, destination_port:"443", network:i%3?"tcp":"udp",
+      process:["Mail", "Safari", "Terminal", null, long][i%5],
+      rule:i%2?"clash_mode=global => route(Manual-Exit)":"domain_suffix=[example.org example.net...] => route(AI-Exit)",
+      rule_payload:"", chains:[i===5?long:"SG-02", i%2?"Manual-Exit":"AI-Exit"],
+      upload:1052451+i*43, download:17004+i*670, start:stamp(i)
+    })),upload_total:0,download_total:0},
+    get_recent_logs:Array.from({length:400},(_,i)=>({
+      timestamp:stamp(i),level:i%11===0?"warn":i%7===0?"error":"info",
+      message:"["+i+"] outbound/mixed[SG-02] "+(i===398?long:"connection to api.example.org:443")
+    })),
+    preview_compile:{compiled_json:{outbounds:[]},provenance:Array.from({length:116},(_,i)=>({
+      index:i, section:"route.rules", summary:[route, '{"clash_mode":"global","outbound":"Manual-Exit"}',
+        '{"ip_is_private":true,"outbound":"direct"}','{"action":"hijack-dns","protocol":"dns"}'][i%4],
+      origin:i===1?{origin:"profile_override",name:long}:origin
+    }))},
+    run_doctor:{overall:"warning",checks:[
+      {id:"core", title:"内核运行状态", status:"ok", expected:"运行中", actual:"运行中"},
+      {id:"dns",title:"DNS 设置", status:"warning", expected:"使用系统 DNS",actual:long,fix_hint:"请检查当前网络设置。"}
+    ]},
+    list_network_services:[{service_id:"wifi",service_name:"Wi-Fi",interface_name:"en0",is_active:true,
+      http_enabled:true,http_host:"127.0.0.1",http_port:7891,https_enabled:true,https_host:ip,https_port:7891,
+      socks_enabled:false,pac_enabled:true,pac_url:"https://network.example.org/pac?secret=hidden"}],
+    probe_exit_summary:{proxy_running:true,mixed_port:7891,direct_exit:geo,proxy_exit:{...geo,ip:"203.0.113.9"},
+      unique_exit_ips:[ip],split_checks:[{id:"1",label:"示例站点",path:"proxy",exit_ip:ip,country:"SG",org:long,latency_ms:155,ok:true}]},
+    probe_connectivity_matrix:{total_tested:1,total_reachable:1,via_proxy:true,groups:[{
+      group:"常用站点",total:1,reachable:1,avg_latency_ms:129,items:[{id:"1",name:long,url:long,reachable:true,tier:"good",latency_ms:129}]
+    }]},
+    probe_cloudflare_diagnostics:{primary_ip:ip,primary_colo:"SIN",tiers:[{label:"示例站点",ip,colo:"SIN",
+      http_version:"HTTP/2",tls_version:"TLS 1.3",ok:true,latency_ms:60}]},
+    probe_leaks:{system_dns_servers:[ip],dns_observations:[],dns_verdict:"ok",dns_summary:"DNS 检查完成",
+      stun_observations:[],udp_verdict:"warning",udp_summary:"暂无 UDP 响应"},
+    probe_ip_intel:{resolved_ip:ip,trust_score:72,geo,trust_label:"示例",dnsbl:[],dnsbl_total_count:0,dnsbl_listed_count:0},
+    probe_rdap:{name:"example.org",kind:"domain",nameservers:[long],statuses:[],raw_json:JSON.stringify({test:long})},
+    probe_ai_service_detail:{dnsbl:[],exit_ip:ip,geo_sources:[]},
+    verify_rule_lab_live:{direct_reachable:false,direct_error:long,proxy_running:true,proxy_reachable:true,proxy_latency_ms:120,proxy_status_code:200},
+    get_eval_state:{running:false,interval_mins:5,report:{
+      generated_at:stamp(400),network_score:85,claude_score:52,gpt_score:66,gemini_score:73,antigravity_score:76,
+      avg_latency_ms:777,jitter_ms:214,cloudflare_colo:"SIN",proxycheck_risk:33,exit_geo:geo,
+      network_breakdown:{},network_reasons:[],env_consistency:{notes:[]},
+      services:["claude","openai","gemini","antigravity"].map(id=>({id,ip_type:"示例网络",exit_country_code:"SG",
+        breakdown:{ip_purity_score:66,gate_waf_score:74,link_quality_score:78,deductions:[]},score_reasons:[],endpoints:[]}))
+    }}
+  };
+  window.__TAURI_INTERNALS__.invoke = async (cmd, arg) => {
+    if (cmd === "simulate_rule_lab") {
+      window.simulation = arg;
+      if (window.deferSimulation) await new Promise(resolve => window.finishSimulation = resolve);
+      return {query:arg.input,matched_dns_rule:dns,matched_route_rule:route,dns_server:"remote-dns",
+        final_outbound:"AI-Exit",resolution_chain:["AI-Exit","SG-02"],rule_origin:origin,notes:[]};
+    }
+    if (cmd === "list_network_services" && window.failServices) throw {message:"服务读取失败"};
+    if (!(cmd in fixtures)) return invoke(cmd,arg);
+    calls.push(cmd);
+    return fixtures[cmd];
+  };
+}
+"""
+
+
+def check_activity(page, capture):
+    page.set_viewport_size({"width": 880, "height": 600})
+    page.emulate_media(color_scheme="dark", reduced_motion="reduce")
+    page.goto("https://app.test/?activity")
+    expect(page.get_by_text("全局概览", exact=True).first).to_be_visible()
+    page.keyboard.press("Meta+7")
+    root = page.locator(".activity")
+    tabs = root.get_by_role("group", name="网络活动视图")
+
+    def tab(name):
+        tabs.get_by_role("button", name=name).click()
+
+    def check(name):
+        page.mouse.move(0, 0)
+        for width, height in [(880, 600), (1080, 920), (1480, 820)]:
+            page.emulate_media(color_scheme="light" if width > 1080 else "dark")
+            page.set_viewport_size({"width": width, "height": height})
+            # WebKit updates inherited label and button colors after the parent surface.
+            page.wait_for_function("""dark => {
+              const root = document.querySelector(".activity");
+              const color = dark ? "rgb(245, 245, 247)" : "rgb(29, 29, 31)";
+              const items = [root,...root.querySelectorAll(".act-raw,.act-rule,.act-log,.act-card,.act-target,.act-probe-body,.act-probe-body .hig-grid-cell button.mono")];
+              return items.every(el=>!el.clientWidth || getComputedStyle(el).color === color);
+            }""",arg=width<=1080)
+            # Wait only for transitions on visible controls. A hidden panel can have
+            # a suspended animation whose finished promise will never resolve.
+            page.wait_for_function("""() => !document.getAnimations().some(a =>
+              a instanceof CSSTransition && a.playState === "running" &&
+              a.effect?.target?.getClientRects().length)""")
+            capture("activity-" + name + "-" + str(width))
+            errors = root.evaluate("""root => {
+              const items = [root,...root.querySelectorAll('.act-tabs,.act-tools,.act-scroll,.act-card,.act-pair > div,.act-log,.act-rule,.act-field:not(input),.hig-card,pre,table')];
+              return items.filter(el=>el.clientWidth && el.scrollWidth > el.clientWidth+1)
+                .map(el=>[el.className,el.clientWidth,el.scrollWidth]).slice(0,4)
+            }""")
+            assert not errors, (width, name, errors)
+            assert root.evaluate("el => el.scrollHeight <= el.clientHeight+1"), name
+            scroller = root.locator(".act-scroll:visible")
+            expect(scroller).to_have_count(1)
+            assert scroller.evaluate("el=>Math.abs(el.getBoundingClientRect().bottom-innerHeight+16)<3"), name
+
+    expect(root.locator("tbody tr")).to_have_count(32)
+    check("connections")
+    target = root.locator(".act-target").first
+    target.click(button="right")
+    menu = root.get_by_role("menu")
+    expect(menu).to_be_in_viewport(ratio=1)
+    expect(menu.get_by_role("menuitem", name="查看连接详情")).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(menu).to_have_count(0)
+    root.locator(".act-target").first.click()
+    dialog = page.get_by_role("dialog")
+    expect(dialog).to_contain_text("domain_suffix")
+    page.keyboard.press("Escape")
+    page.keyboard.press("Meta+f")
+    search = root.get_by_label("搜索目标、进程或规则")
+    expect(search).to_be_focused()
+    search.fill("no-such-process")
+    expect(root.get_by_text("没有匹配的连接", exact=True)).to_be_in_viewport()
+    expect(root.locator(".act-empty-table")).to_be_in_viewport(ratio=1)
+    search.fill("Safari")
+    expect(root.locator("tbody tr")).to_have_count(7)
+    root.get_by_role("button", name="全部断开").click()
+    expect(dialog).to_contain_text("被筛选隐藏")
+    page.keyboard.press("Escape")
+    assert not page.evaluate("calls.includes('close_all_connections')")
+    tab("配置规则")
+    expect(root.locator(".act-rule")).to_have_count(100)
+    root.locator(".act-rule summary").first.click()
+    expect(root.locator(".act-rule pre")).to_contain_text("domain_suffix")
+    check("rules")
+    root.get_by_label("搜索规则或来源").fill("全局代理")
+    expect(root.locator(".act-rule")).to_have_count(29)
+    tab("内核日志")
+    expect(root.locator(".act-log")).to_have_count(400)
+    check("logs")
+    root.locator(".act-logs").evaluate("el=>el.scrollTop=0")
+    expect(root.get_by_role("button",name="继续")).to_be_visible()
+    page.evaluate('publish("telemetry",{kind:"log",entry:{level:"error",timestamp:new Date().toISOString(),message:"fresh-event"}})')
+    root.get_by_role("button",name="继续").click()
+    expect(root.get_by_text("fresh-event")).to_be_in_viewport()
+    root.get_by_label("日志级别").select_option("warn")
+    expect(root.get_by_text("fresh-event")).to_have_count(0)
+    tab("实时连接")
+    expect(search).to_have_value("Safari")
+    root.get_by_role("button", name="在分流推演中调试").first.click()
+    expect(root.get_by_text("推演结果")).to_be_visible()
+    assert page.evaluate("simulation.profileId==='p0' && simulation.input.process_name==='Safari'")
+    root.get_by_label("目标域名或 IP").fill("api.example.org")
+    root.get_by_role("button",name="推演分流与 DNS").click()
+    expect(root.get_by_text("推演结果")).to_be_visible()
+    capture("activity-lab-summary")
+    root.locator(".act-disclosure summary").first.click()
+    check("lab")
+    port = root.get_by_label("端口", exact=True)
+    port.fill("65536")
+    expect(root.get_by_role("button", name="推演分流与 DNS")).to_be_disabled()
+    port.fill("443")
+    page.evaluate("window.deferSimulation=true")
+    root.get_by_role("button", name="推演分流与 DNS").click()
+    page.wait_for_function("!!window.finishSimulation")
+    port.fill("80")
+    page.evaluate("finishSimulation()")
+    root.get_by_role("button",name="实测直连与代理").click()
+    expect(root.get_by_text("HTTP 实测结果")).to_be_visible()
+    expect(root.get_by_text("推演结果")).to_have_count(0)
+    check("live")
+    tab("网络医生")
+    root.locator(".act-service summary").click()
+    expect(root.get_by_text("HTTPS",exact=True)).to_be_visible()
+    expect(root.get_by_text("[2001:db8:abcd:aaaa:bbbb:cccc:dddd:eeee]:7891",exact=True)).to_be_visible()
+    expect(root.get_by_text("secret=hidden",exact=False)).to_have_count(0)
+    check("doctor")
+    page.evaluate("window.failServices=true")
+    root.get_by_role("button",name="重新检查").click()
+    expect(root.get_by_role("alert")).to_contain_text("服务读取失败")
+    expect(root.get_by_text("检查结果",exact=True)).to_be_visible()
+    tab("网络体检")
+    picker = root.get_by_label("检测项目")
+    expect(root.locator(".act-probe table")).to_be_visible()
+    for section in ["exit","cloudflare","matrix","ai","intel","leaks"]:
+        picker.select_option(section)
+        if section=="intel":
+            root.get_by_role("button",name="IP 情报 + DNSBL").click()
+        check("probe-" + section)
+        if section=="ai":
+            root.get_by_title("点击查看 Claude · Code 风险详情与一键修复").click()
+            expect(root.get_by_role("button",name="返回",exact=True)).to_be_visible()
+            check("ai-detail")
+        if section=="intel":
+            root.get_by_label("查询 IP、域名或 ASN").fill("example.org")
+            root.get_by_role("button",name="RDAP / WHOIS").click()
+            root.get_by_role("button",name="查看原始 JSON").click()
+            check("rdap")
+    tab("实时连接")
+    root.get_by_role("button", name="查询目标 IP 情报").first.click()
+    expect(picker).to_have_value("intel")
+    tab("网络医生")
+    root.get_by_role("button", name="检测 DNS 与 UDP").click()
+    expect(picker).to_have_value("leaks")
+    tabs.get_by_role("button",name="网络体检").focus()
+    page.keyboard.press("Home")
+    expect(tabs.get_by_role("button",name="实时连接")).to_be_focused()

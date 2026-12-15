@@ -98,34 +98,39 @@ pub fn run_schema_guards(doc: &Value) -> Vec<String> {
     if let Some(ctrl) = doc
         .pointer("/experimental/clash_api/external_controller")
         .and_then(|v| v.as_str())
-        && !ctrl.starts_with("127.0.0.1:") && !ctrl.starts_with("[::1]:") {
-            warnings.push(format!(
+        && !ctrl.starts_with("127.0.0.1:")
+        && !ctrl.starts_with("[::1]:")
+    {
+        warnings.push(format!(
                 "Security: clash_api.external_controller '{ctrl}' is non-loopback; runtime injection will pin it to 127.0.0.1"
             ));
-        }
+    }
 
     if let Some(dns) = doc.get("dns").and_then(|v| v.as_object())
-        && let Some(servers) = dns.get("servers").and_then(|v| v.as_array()) {
-            for (i, srv) in servers.iter().enumerate() {
-                if srv.get("address").is_some() && srv.get("type").is_none() {
-                    warnings.push(format!(
+        && let Some(servers) = dns.get("servers").and_then(|v| v.as_array())
+    {
+        for (i, srv) in servers.iter().enumerate() {
+            if srv.get("address").is_some() && srv.get("type").is_none() {
+                warnings.push(format!(
                         "dns.servers[{i}] uses legacy 'address' field; sing-box 1.12+ prefers typed servers"
                     ));
-                }
             }
         }
+    }
 
     if let Some(route) = doc.get("route").and_then(|v| v.as_object())
-        && let Some(rules) = route.get("rules").and_then(|v| v.as_array()) {
-            for (i, rule) in rules.iter().enumerate() {
-                if let Some(ob) = rule.get("outbound").and_then(|v| v.as_str())
-                    && (ob.eq_ignore_ascii_case("dns-out") || ob.eq_ignore_ascii_case("block")) {
-                        warnings.push(format!(
+        && let Some(rules) = route.get("rules").and_then(|v| v.as_array())
+    {
+        for (i, rule) in rules.iter().enumerate() {
+            if let Some(ob) = rule.get("outbound").and_then(|v| v.as_str())
+                && (ob.eq_ignore_ascii_case("dns-out") || ob.eq_ignore_ascii_case("block"))
+            {
+                warnings.push(format!(
                             "route.rules[{i}] uses legacy outbound '{ob}'; sing-box 1.11+ prefers rule actions ('hijack-dns' / 'reject')"
                         ));
-                    }
             }
         }
+    }
 
     for rs in inspect_rule_sets(doc) {
         if rs.potential_loop_risk {
@@ -217,6 +222,18 @@ pub fn verify_referential_integrity(doc: &Value) -> Result<(), Vec<String>> {
                         ));
                     }
                 }
+                if let Some(default) = ob
+                    .get("default")
+                    .and_then(Value::as_str)
+                    .filter(|tag| !tag.is_empty())
+                    && !members
+                        .iter()
+                        .any(|member| member.as_str() == Some(default))
+                {
+                    violations.push(format!(
+                        "Referential integrity violation: group '{tag}' default '{default}' is not a member"
+                    ));
+                }
             }
             if let Some(detour) = ob.get("detour").and_then(|v| v.as_str()) {
                 if detour == tag {
@@ -271,29 +288,8 @@ pub fn verify_referential_integrity(doc: &Value) -> Result<(), Vec<String>> {
         ));
     }
 
-    if let Some(rules) = doc.pointer("/route/rules").and_then(|v| v.as_array()) {
-        for (i, r) in rules.iter().enumerate() {
-            if let Some(ob) = r.get("outbound").and_then(|v| v.as_str())
-                && !outbound_tags.contains(ob)
-            {
-                violations.push(format!(
-                    "Referential integrity violation: route.rules[{i}] references missing outbound '{ob}'"
-                ));
-            }
-            if let Some(rs_arr) = r.get("rule_set").and_then(|v| v.as_array()) {
-                for rs in rs_arr.iter().filter_map(|v| v.as_str()) {
-                    if !rule_set_tags.contains(rs) {
-                        violations.push(format!(
-                            "Referential integrity violation: route.rules[{i}] references missing rule_set '{rs}'"
-                        ));
-                    }
-                }
-            }
-        }
-    }
-
-    if !dns_server_tags.is_empty()
-        && let Some(final_dns) = doc.pointer("/dns/final").and_then(|v| v.as_str())
+    if let Some(final_dns) = doc.pointer("/dns/final").and_then(Value::as_str)
+        && !final_dns.is_empty()
         && !dns_server_tags.contains(final_dns)
     {
         violations.push(format!(
@@ -301,25 +297,23 @@ pub fn verify_referential_integrity(doc: &Value) -> Result<(), Vec<String>> {
         ));
     }
 
-    if let Some(dns_rules) = doc.pointer("/dns/rules").and_then(|v| v.as_array()) {
-        for (i, r) in dns_rules.iter().enumerate() {
-            if !dns_server_tags.is_empty()
-                && let Some(srv) = r.get("server").and_then(|v| v.as_str())
-                && !dns_server_tags.contains(srv)
-            {
-                violations.push(format!(
-                    "Referential integrity violation: dns.rules[{i}] references missing DNS server '{srv}'"
-                ));
-            }
-            if let Some(rs_arr) = r.get("rule_set").and_then(|v| v.as_array()) {
-                for rs in rs_arr.iter().filter_map(|v| v.as_str()) {
-                    if !rule_set_tags.contains(rs) {
-                        violations.push(format!(
-                            "Referential integrity violation: dns.rules[{i}] references missing rule_set '{rs}'"
-                        ));
-                    }
-                }
-            }
+    for (section, target_key, tags) in [
+        ("route", "outbound", &outbound_tags),
+        ("dns", "server", &dns_server_tags),
+    ] {
+        if let Some(rules) = doc
+            .get(section)
+            .and_then(|v| v.get("rules"))
+            .and_then(Value::as_array)
+        {
+            verify_rule_references(
+                rules,
+                &format!("{section}.rules"),
+                target_key,
+                tags,
+                &rule_set_tags,
+                &mut violations,
+            );
         }
     }
 
@@ -330,11 +324,52 @@ pub fn verify_referential_integrity(doc: &Value) -> Result<(), Vec<String>> {
     }
 }
 
+fn verify_rule_references(
+    rules: &[Value],
+    path: &str,
+    target_key: &str,
+    target_tags: &HashSet<&str>,
+    rule_set_tags: &HashSet<&str>,
+    violations: &mut Vec<String>,
+) {
+    for (index, rule) in rules.iter().enumerate() {
+        if let Some(target) = rule.get(target_key).and_then(Value::as_str)
+            && !target.is_empty()
+            && !target_tags.contains(target)
+        {
+            violations.push(format!(
+                "Referential integrity violation: {path}[{index}] references missing {target_key} '{target}'"
+            ));
+        }
+
+        if let Some(reference) = rule.get("rule_set") {
+            let references = reference
+                .as_array()
+                .map_or(std::slice::from_ref(reference), Vec::as_slice);
+            for tag in references.iter().filter_map(Value::as_str) {
+                if !rule_set_tags.contains(tag) {
+                    violations.push(format!(
+                        "Referential integrity violation: {path}[{index}] references missing rule_set '{tag}'"
+                    ));
+                }
+            }
+        }
+
+        if let Some(nested) = rule.get("rules").and_then(Value::as_array) {
+            verify_rule_references(
+                nested,
+                &format!("{path}[{index}].rules"),
+                target_key,
+                target_tags,
+                rule_set_tags,
+                violations,
+            );
+        }
+    }
+}
+
 pub fn inspect_rule_sets(doc: &Value) -> Vec<RuleSetStatus> {
-    let Some(arr) = doc
-        .pointer("/route/rule_set")
-        .and_then(|v| v.as_array())
-    else {
+    let Some(arr) = doc.pointer("/route/rule_set").and_then(|v| v.as_array()) else {
         return Vec::new();
     };
 
@@ -344,14 +379,17 @@ pub fn inspect_rule_sets(doc: &Value) -> Vec<RuleSetStatus> {
             let source_type = item
                 .get("type")
                 .and_then(|v| v.as_str())
-                .unwrap_or("remote")
+                .unwrap_or("inline")
                 .to_string();
             let format = item
                 .get("format")
                 .and_then(|v| v.as_str())
                 .unwrap_or("binary")
                 .to_string();
-            let url = item.get("url").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let url = item
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
             let download_detour = item
                 .get("download_detour")
                 .or_else(|| item.pointer("/http_client/detour"))
@@ -367,6 +405,10 @@ pub fn inspect_rule_sets(doc: &Value) -> Vec<RuleSetStatus> {
                 source_type,
                 format,
                 url,
+                update_interval: item
+                    .get("update_interval")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
                 download_detour,
                 cached_size_bytes: None,
                 potential_loop_risk,
@@ -385,8 +427,7 @@ pub fn build_rule_provenance(
         return Vec::new();
     };
 
-    let mut lookup: HashMap<&str, &ProvenanceOrigin> =
-        HashMap::with_capacity(injected_rules.len());
+    let mut lookup: HashMap<&str, &ProvenanceOrigin> = HashMap::with_capacity(injected_rules.len());
     for (sig, origin) in injected_rules {
         lookup.insert(sig.as_str(), origin);
     }
@@ -406,4 +447,29 @@ pub fn build_rule_provenance(
         });
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn checks_nested_scalar_rule_sets_and_empty_dns_server_index() {
+        let config = json!({
+            "route": {
+                "rules": [{"type":"logical", "mode":"or", "rules":[{"rule_set":"missing-set"}]}]
+            },
+            "dns": {
+                "servers":[],
+                "final":"missing-dns",
+                "rules":[{"server":"missing-dns"}]
+            }
+        });
+        let errors = verify_referential_integrity(&config).unwrap_err();
+        assert_eq!(errors.len(), 3);
+        assert!(errors.iter().any(
+            |error| error.contains("route.rules[0].rules[0]") && error.contains("missing-set")
+        ));
+    }
 }

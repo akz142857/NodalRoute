@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { routingModes, runtimeTitle, serviceStatus, useIpPrivacy, useRuntimeSnapshot } from "./runtime";
+import React, { useCallback, useEffect, useState } from "react";
 import {
   Play,
   Square,
@@ -11,7 +12,6 @@ import {
   FolderOpen,
   Radar,
   ExternalLink,
-  SlidersHorizontal,
 } from "lucide-react";
 import { api, formatBytes, maskIp } from "./api";
 import { pushTrafficSample, useTelemetry } from "./telemetryStore";
@@ -22,25 +22,7 @@ import {
   triggerGlobalEval,
   useEvalState,
 } from "./evalStore";
-import type {
-  ProfileMeta,
-  ProxiesSnapshot,
-  RoutingMode,
-  RuntimeSnapshot,
-} from "./types";
-
-const initialSnapshot: RuntimeSnapshot = {
-  kernel: { status: "stopped" },
-  system_proxy: { status: "disabled" },
-  tun: { status: "disabled" },
-  routing_mode: "rule",
-  active_profile_id: null,
-  active_kernel_id: null,
-  kernel_ready: false,
-  traffic_routed: false,
-  last_error: null,
-  updated_at: "",
-};
+import type { ProfileMeta, RoutingMode } from "./types";
 
 function scoreColor(score: number | null): string {
   if (score === null) return "var(--ds-text-secondary)";
@@ -50,50 +32,38 @@ function scoreColor(score: number | null): string {
   return "var(--ds-red)";
 }
 
-const PopoverSpeedStrip: React.FC<{ port: number }> = React.memo(({ port }) => {
+const PopoverSpeedStrip = React.memo(function PopoverSpeedStrip() {
   const { downPerSec, upPerSec } = useTelemetry();
   return (
-    <span className="mono text-[11px] text-[var(--ds-text-secondary)]">
-      :{port} · ↓ {formatBytes(downPerSec)}/s · ↑ {formatBytes(upPerSec)}/s
+    <span className="inline-flex gap-2 whitespace-nowrap text-[11px] tabular-nums text-[var(--ds-text-secondary)]">
+      <span>↓ {formatBytes(downPerSec)}/s</span>
+      <span>↑ {formatBytes(upPerSec)}/s</span>
     </span>
   );
 });
 
 export const TrayPopover: React.FC = () => {
-  const [snapshot, setSnapshot] = useState<RuntimeSnapshot>(initialSnapshot);
+  const [snapshot, setSnapshot] = useRuntimeSnapshot();
   const [profiles, setProfiles] = useState<ProfileMeta[]>([]);
-  const [proxies, setProxies] = useState<ProxiesSnapshot | null>(null);
   const { report: evalReport, running: evaluating } = useEvalState();
   const [defaultPort, setDefaultPort] = useState<number>(7890);
   const [busy, setBusy] = useState(false);
   const [copiedEnv, setCopiedEnv] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const hideIp = useMemo(() => {
-    try {
-      return localStorage.getItem("nodalroute.hide_ip") === "1";
-    } catch {
-      return false;
-    }
-  }, []);
-
+  const [hideIp] = useIpPrivacy();
+  const refreshVersion = React.useRef(0);
   const refreshAll = useCallback(async () => {
+    const version = ++refreshVersion.current;
     const [sRes, pRes, cfgRes] = await Promise.allSettled([
       api.getSnapshot(),
       api.listProfiles(),
       api.getSettings(),
     ]);
+    if (version !== refreshVersion.current) return;
     void refreshEvalStateFromBackend();
     if (sRes.status === "fulfilled") {
       setSnapshot(sRes.value);
-      if (sRes.value.kernel_ready) {
-        api
-          .getProxies()
-          .then(setProxies)
-          .catch(() => {});
-      } else {
-        setProxies(null);
-      }
     }
     if (pRes.status === "fulfilled") setProfiles(pRes.value);
     if (cfgRes.status === "fulfilled") setDefaultPort(cfgRes.value.mixed_port || 7890);
@@ -102,56 +72,57 @@ export const TrayPopover: React.FC = () => {
   useEffect(() => {
     initEvalStore();
     refreshAll();
+    let disposed = false;
     let unSnap: (() => void) | undefined;
     let unTel: (() => void) | undefined;
     let unOpen: (() => void) | undefined;
 
     api
       .onSnapshot((snap) => {
+        if (disposed) return;
         setSnapshot(snap);
-        if (snap.kernel_ready) {
-          api
-            .getProxies()
-            .then(setProxies)
-            .catch(() => {});
-        } else {
-          setProxies(null);
-        }
       })
       .then((fn) => {
-        unSnap = fn;
+        if (disposed) fn();
+        else unSnap = fn;
       })
       .catch(() => {});
 
     api
       .onTelemetry((evt) => {
+        if (disposed) return;
         if (evt.kind === "traffic") {
           pushTrafficSample(evt.up, evt.down);
         }
       })
       .then((fn) => {
-        unTel = fn;
+        if (disposed) fn();
+        else unTel = fn;
       })
       .catch(() => {});
 
     api
       .onTrayOpened(() => {
+        if (disposed) return;
         setErrorMsg(null);
         refreshAll();
       })
       .then((fn) => {
-        unOpen = fn;
+        if (disposed) fn();
+        else unOpen = fn;
       })
       .catch(() => {});
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (!e.isComposing && e.keyCode !== 229 && e.key === "Escape") {
         api.hideTrayPopover().catch(() => {});
       }
     };
     window.addEventListener("keydown", onKeyDown);
 
     return () => {
+      disposed = true;
+      refreshVersion.current++;
       unSnap?.();
       unTel?.();
       unOpen?.();
@@ -160,29 +131,14 @@ export const TrayPopover: React.FC = () => {
     };
   }, [refreshAll]);
 
-  const activeProfile = profiles.find((p) => p.id === snapshot.active_profile_id) ?? profiles[0] ?? null;
+  const activeProfile = snapshot.active_profile_id
+    ? profiles.find(p => p.id === snapshot.active_profile_id)
+    : profiles[0];
   const sysProxyActive = snapshot.system_proxy.status === "active";
+  const proxyChanged = snapshot.system_proxy.status === "conflict";
   const tunActive = snapshot.tun.status === "active";
-  const effectivePort =
-    snapshot.kernel.status === "running" ? snapshot.kernel.mixed_port : defaultPort;
-
-  const topSelectors = useMemo(() => {
-    if (!proxies) return [];
-    const list = proxies.groups.filter(
-      (g) => g.type.toLowerCase() === "selector" && g.all.length > 0,
-    );
-    list.sort((a, b) => {
-      const rank = (name: string) => {
-        const low = name.toLowerCase();
-        if (low.includes("ai")) return 0;
-        if (low.includes("manual") || low.includes("proxy") || low.includes("节点")) return 1;
-        if (low === "global") return 2;
-        return 3;
-      };
-      return rank(a.name) - rank(b.name);
-    });
-    return list.slice(0, 2);
-  }, [proxies]);
+  const effectivePort = snapshot.kernel.status === "running" ? snapshot.kernel.mixed_port
+    : snapshot.tun.status === "active" ? snapshot.tun.mixed_port ?? defaultPort : defaultPort;
 
   const runAction = async (fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -203,6 +159,8 @@ export const TrayPopover: React.FC = () => {
         const snap = await api.stopKernel();
         setSnapshot(snap);
       });
+    } else if (activeProfile && !snapshot.active_kernel_id) {
+      api.showMainWindow("kernel-settings").catch(() => {});
     } else if (activeProfile) {
       runAction(async () => {
         const snap = await api.startProfile(activeProfile.id);
@@ -222,7 +180,9 @@ export const TrayPopover: React.FC = () => {
 
   const handleToggleSysProxy = () => {
     runAction(async () => {
-      if (sysProxyActive) {
+      if (proxyChanged) {
+        await api.showMainWindow("proxy-options");
+      } else if (sysProxyActive) {
         const [snap] = await api.disableSystemProxy();
         setSnapshot(snap);
       } else {
@@ -236,14 +196,6 @@ export const TrayPopover: React.FC = () => {
     runAction(async () => {
       const snap = tunActive ? await api.disableTun() : await api.enableTun();
       setSnapshot(snap);
-    });
-  };
-
-  const handleSelectNode = (group: string, node: string) => {
-    runAction(async () => {
-      await api.selectProxy(group, node);
-      const next = await api.getProxies();
-      setProxies(next);
     });
   };
 
@@ -270,14 +222,14 @@ export const TrayPopover: React.FC = () => {
   ] as const;
 
   return (
-    <div className="flex h-screen w-screen flex-col justify-between overflow-hidden bg-[var(--ds-surface)] p-3 text-[var(--ds-text-primary)] select-none">
-      <div className="space-y-2.5 overflow-y-auto">
+    <div className="flex size-full min-w-0 flex-col overflow-hidden overscroll-none bg-[var(--ds-surface)] p-3 text-[var(--ds-text-primary)] select-none">
+      <div className="min-h-0 flex-1 space-y-2.5 overflow-x-hidden overflow-y-auto overscroll-none">
         {/* Top Status Header */}
         <div className="hig-card flex items-center justify-between gap-2 rounded-2xl px-3.5 py-2.5">
           <div className="flex min-w-0 items-center gap-2.5">
             <span
               className={`h-2.5 w-2.5 shrink-0 rounded-full ${
-                snapshot.kernel_ready
+                snapshot.kernel_ready || tunActive
                   ? snapshot.traffic_routed
                     ? "bg-[var(--ds-green)] shadow-[0_0_8px_var(--ds-green)]"
                     : "bg-[var(--ds-amber)] shadow-[0_0_8px_var(--ds-amber)]"
@@ -286,15 +238,11 @@ export const TrayPopover: React.FC = () => {
             />
             <div className="min-w-0">
               <div className="truncate text-[13px] font-semibold tracking-[-0.01em]">
-                {snapshot.kernel_ready
-                  ? snapshot.traffic_routed
-                    ? "NodalRoute 保护中"
-                    : "内核就绪 · 未接管"
-                  : "NodalRoute 待机"}
+                {runtimeTitle(snapshot)}
               </div>
               <div className="truncate">
                 {snapshot.kernel.status === "running" ? (
-                  <PopoverSpeedStrip port={snapshot.kernel.mixed_port} />
+                  <PopoverSpeedStrip />
                 ) : (
                   <span className="text-[11px] text-[var(--ds-text-secondary)]">
                     {activeProfile ? activeProfile.name : "尚未导入订阅"}
@@ -323,7 +271,7 @@ export const TrayPopover: React.FC = () => {
               ) : (
                 <>
                   <Play className="h-2.5 w-2.5 fill-current" />
-                  启动
+                  {!activeProfile ? "导入配置" : !snapshot.active_kernel_id ? "设置内核" : "启动内核"}
                 </>
               )}
             </button>
@@ -338,17 +286,19 @@ export const TrayPopover: React.FC = () => {
           </div>
         </div>
 
+        {errorMsg && (
+          <div role="alert" className="max-h-20 overflow-y-auto rounded-xl border border-[var(--ds-red)]/35 bg-[var(--ds-red)]/10 px-3 py-1.5 text-[11px] wrap-anywhere text-[var(--ds-red)]">
+            {errorMsg}
+          </div>
+        )}
+
         {/* Apple Segmented Routing Mode */}
         <div className="grid grid-cols-3 rounded-xl bg-black/6 p-0.5 text-[11.5px] dark:bg-white/8">
-          {(
-            [
-              ["rule", "规则分流"],
-              ["global", "全局代理"],
-              ["direct", "全局直连"],
-            ] as const
-          ).map(([m, label]) => (
+          {routingModes.map(([m, label, hint]) => (
             <button
               key={m}
+              title={hint}
+              aria-pressed={snapshot.routing_mode === m}
               type="button"
               disabled={busy}
               onClick={() => handleMode(m)}
@@ -367,7 +317,8 @@ export const TrayPopover: React.FC = () => {
         <div className="grid grid-cols-2 gap-2">
           <button
             type="button"
-            disabled={busy || (!snapshot.kernel_ready && !sysProxyActive)}
+            disabled={busy || (!snapshot.kernel_ready && !sysProxyActive && !proxyChanged)}
+            aria-haspopup={proxyChanged ? "dialog" : undefined}
             onClick={handleToggleSysProxy}
             className="hig-card flex items-center gap-2.5 rounded-2xl px-3 py-2.5 text-left transition hover:bg-[var(--ds-row-hover)] disabled:opacity-45"
           >
@@ -383,7 +334,7 @@ export const TrayPopover: React.FC = () => {
             <div className="min-w-0">
               <div className="truncate text-[12px] font-semibold">系统代理</div>
               <div className="truncate text-[10.5px] text-[var(--ds-text-secondary)]">
-                {sysProxyActive ? "已接管" : "已关闭"}
+                {proxyChanged ? "查看选项…" : sysProxyActive ? "已接管" : "未接管"}
               </div>
             </div>
           </button>
@@ -469,13 +420,7 @@ export const TrayPopover: React.FC = () => {
                   <div className="min-w-0">
                     <div className="truncate text-[11.5px] font-medium">{p.label}</div>
                     <div className="truncate text-[10px] text-[var(--ds-text-secondary)]">
-                      {!svc
-                        ? "待检测"
-                        : !svc.region_supported
-                          ? "区域受限"
-                          : svc.cf_challenged
-                            ? "WAF 挑战"
-                            : "已放行"}
+                      {svc ? serviceStatus(svc).text : "待检测"}
                     </div>
                   </div>
                   <span
@@ -489,58 +434,10 @@ export const TrayPopover: React.FC = () => {
             })}
           </div>
         </div>
-
-        {/* Quick Node Selector (visible when kernel is running and selector groups exist) */}
-        {topSelectors.length > 0 && (
-          <div className="hig-card space-y-1.5 rounded-2xl px-3.5 py-2.5">
-            <div className="flex items-center justify-between text-[11px] font-semibold text-[var(--ds-text-secondary)]">
-              <span className="flex items-center gap-1.5">
-                <SlidersHorizontal className="h-3 w-3" />
-                快捷切换节点
-              </span>
-              <button
-                type="button"
-                onClick={() => api.showMainWindow("proxies")}
-                className="text-[var(--ds-accent)] hover:underline"
-              >
-                全部节点 ›
-              </button>
-            </div>
-            {topSelectors.map((grp) => (
-              <div key={grp.name} className="flex items-center justify-between gap-2 text-[11.5px]">
-                <span className="max-w-[105px] truncate font-medium text-[var(--ds-text-secondary)]">
-                  {grp.name}
-                </span>
-                <select
-                  aria-label={`切换 ${grp.name} 节点`}
-                  value={grp.now ?? ""}
-                  disabled={busy}
-                  onChange={(e) => handleSelectNode(grp.name, e.target.value)}
-                  className="hig-bezel h-6 min-w-0 flex-1 truncate rounded-md px-2 text-[11px]"
-                >
-                  {grp.all.map((node) => {
-                    const delay = proxies?.nodes[node]?.delay_ms;
-                    return (
-                      <option key={node} value={node}>
-                        {delay ? `${node} (${delay}ms)` : node}
-                      </option>
-                    );
-                  })}
-                </select>
-              </div>
-            ))}
-          </div>
-        )}
-
-        {errorMsg && (
-          <div className="rounded-xl border border-[var(--ds-red)]/35 bg-[var(--ds-red)]/10 px-3 py-1.5 text-[11px] text-[var(--ds-red)]">
-            {errorMsg}
-          </div>
-        )}
       </div>
 
       {/* Essential Footer: Copy Env Vars (Must-Have) + Quick Shortcuts */}
-      <div className="mt-2.5 space-y-2 border-t border-[var(--ds-separator)] pt-2.5">
+      <div className="mt-2.5 shrink-0 space-y-2 border-t border-[var(--ds-separator)] pt-2.5">
         <button
           type="button"
           onClick={handleCopyEnv}
@@ -550,9 +447,9 @@ export const TrayPopover: React.FC = () => {
               : "hig-bezel"
           }`}
         >
-          <span className="flex items-center gap-2">
+          <span className="flex min-w-0 items-center gap-1.5">
             {copiedEnv ? <Check className="h-3.5 w-3.5" /> : <Terminal className="h-3.5 w-3.5 text-[var(--ds-accent)]" />}
-            {copiedEnv ? "已复制终端代理环境变量" : "复制环境变量"}
+            {copiedEnv ? "已复制环境变量" : "复制环境变量"}
           </span>
           <span className="mono text-[10.5px] opacity-75">127.0.0.1:{effectivePort}</span>
         </button>

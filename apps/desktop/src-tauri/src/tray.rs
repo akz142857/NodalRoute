@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use core_model::{KernelState, RoutingMode, SystemProxyState, TunState};
 use orchestrator::Orchestrator;
@@ -17,10 +17,13 @@ pub const TRAY_ID: &str = "nodalroute-tray";
 pub const TRAY_POPOVER_LABEL: &str = "tray-popover";
 
 const POPOVER_WIDTH_LOGICAL: f64 = 342.0;
-const POPOVER_HEIGHT_LOGICAL: f64 = 532.0;
+const POPOVER_HEIGHT_LOGICAL: f64 = 452.0;
 
 #[derive(Default)]
 pub struct TrayMenuRegistry {
+    // One native check item shared by the startup menu and every subsequent rebuild.
+    login_item: OnceLock<CheckMenuItem<tauri::Wry>>,
+    login_write: tokio::sync::Mutex<()>,
     /// Menu ID ("psel_0", ...) -> (group_name, node_name)
     proxy_selections: Mutex<HashMap<String, (String, String)>>,
     /// Menu ID ("prof_0", ...) -> profile_id
@@ -28,6 +31,21 @@ pub struct TrayMenuRegistry {
 }
 
 impl TrayMenuRegistry {
+    pub async fn set_login(
+        &self,
+        orch: &Orchestrator,
+        requested: Option<bool>,
+    ) -> core_model::RouteResult<bool> {
+        let _write = self.login_write.lock().await;
+        let enabled = requested.unwrap_or_else(|| !orch.get_launch_at_login());
+        let result = orch.set_launch_at_login(enabled);
+        // macOS toggles check items before dispatching the menu event. Roll back on failure.
+        if let Some(item) = self.login_item.get() {
+            let _ = item.set_checked(orch.get_launch_at_login());
+        }
+        result
+    }
+
     pub fn replace_bindings(
         &self,
         proxies: HashMap<String, (String, String)>,
@@ -179,6 +197,34 @@ pub fn show_main_window(app: &AppHandle, tab: Option<&str>) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn round_popover_corners(win: &WebviewWindow) -> tauri::Result<()> {
+    use objc2_app_kit::{NSColor, NSWindow};
+    use objc2_quartz_core::kCACornerCurveContinuous;
+
+    // Keep the outer curve concentric with TrayPopover's 16 pt cards and 12 pt inset.
+    const CORNER_RADIUS: f64 = 16.0 + 12.0;
+    win.with_webview(|webview| {
+        // SAFETY: Tauri provides the live NSWindow on the main thread for this callback.
+        let Some(window) = (unsafe { webview.ns_window().cast::<NSWindow>().as_ref() }) else {
+            return;
+        };
+        let Some(content) = window.contentView() else {
+            return;
+        };
+        content.setWantsLayer(true);
+        if let Some(layer) = content.layer() {
+            window.setOpaque(false);
+            window.setBackgroundColor(Some(&NSColor::clearColor()));
+            // SAFETY: This Core Animation constant is available since macOS 10.15.
+            layer.setCornerCurve(unsafe { kCACornerCurveContinuous });
+            layer.setCornerRadius(CORNER_RADIUS);
+            layer.setMasksToBounds(true);
+            window.invalidateShadow();
+        }
+    })
+}
+
 pub fn ensure_tray_popover_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     if let Some(existing) = app.get_webview_window(TRAY_POPOVER_LABEL) {
         return Ok(existing);
@@ -190,6 +236,7 @@ pub fn ensure_tray_popover_window(app: &AppHandle) -> tauri::Result<WebviewWindo
         WebviewUrl::App("index.html?window=tray".into()),
     )
     .title("NodalRoute Control Center")
+    .devtools(false)
     .inner_size(POPOVER_WIDTH_LOGICAL, POPOVER_HEIGHT_LOGICAL)
     .resizable(false)
     .maximizable(false)
@@ -200,6 +247,9 @@ pub fn ensure_tray_popover_window(app: &AppHandle) -> tauri::Result<WebviewWindo
     .skip_taskbar(true)
     .visible(false)
     .build()?;
+
+    #[cfg(target_os = "macos")]
+    round_popover_corners(&win)?;
 
     let win_handle = win.clone();
     win.on_window_event(move |evt| {
@@ -320,11 +370,16 @@ pub async fn rebuild_tray_menu(
 
     // System proxy & TUN check items
     let sys_active = matches!(snap.system_proxy, SystemProxyState::Active { .. });
+    let proxy_changed = matches!(snap.system_proxy, SystemProxyState::Conflict { .. });
     let tun_active = matches!(snap.tun, TunState::Active { .. });
     let sys_enabled = snap.kernel_ready || sys_active;
     let tun_enabled = snap.active_profile_id.is_some() || tun_active;
 
-    if let Ok(item) = CheckMenuItem::with_id(
+    if proxy_changed {
+        if let Ok(item) = MenuItem::with_id(app, "proxy_options", "系统代理选项…", true, None::<&str>) {
+            let _ = menu.append(&item);
+        }
+    } else if let Ok(item) = CheckMenuItem::with_id(
         app,
         "toggle_sysproxy",
         "系统代理",
@@ -463,6 +518,9 @@ pub async fn rebuild_tray_menu(
         let _ = menu.append(&sep);
     }
 
+    if let Some(item) = reg.login_item.get() {
+        let _ = menu.append(item);
+    }
     if let Ok(item) = MenuItem::with_id(app, "quit", "退出 NodalRoute", true, Some("CmdOrCtrl+Q")) {
         let _ = menu.append(&item);
     }
@@ -481,6 +539,15 @@ pub fn setup_tray(
 
     let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
     let copy_env_item = MenuItem::with_id(app, "copy_env", "复制环境变量", true, None::<&str>)?;
+    let login_item = CheckMenuItem::with_id(
+        app,
+        "launch_at_login",
+        "登录时打开",
+        true,
+        orch.get_launch_at_login(),
+        None::<&str>,
+    )?;
+    let _ = reg.login_item.set(login_item.clone());
     let quit_item = MenuItem::with_id(app, "quit", "退出 NodalRoute", true, Some("CmdOrCtrl+Q"))?;
 
     let initial_menu = Menu::with_items(
@@ -490,6 +557,7 @@ pub fn setup_tray(
             &PredefinedMenuItem::separator(app)?,
             &copy_env_item,
             &PredefinedMenuItem::separator(app)?,
+            &login_item,
             &quit_item,
         ],
     )?;
@@ -520,6 +588,19 @@ pub fn setup_tray(
 
             match id.as_str() {
                 "show" => show_main_window(&handle, None),
+                "launch_at_login" => {
+                    tauri::async_runtime::spawn(async move {
+                        match reg_cb.set_login(&o, None).await {
+                            Ok(enabled) => {
+                                let _ = handle.emit("nodalroute://launch-at-login", enabled);
+                            }
+                            Err(error) => {
+                                tracing::warn!("Cannot change login item: {error}");
+                                show_main_window(&handle, Some("login-error"));
+                            }
+                        }
+                    });
+                }
                 "mode_rule" => {
                     tauri::async_runtime::spawn(async move {
                         let _ = o.set_routing_mode(RoutingMode::Rule).await;
@@ -538,10 +619,13 @@ pub fn setup_tray(
                         rebuild_tray_menu(&handle, &o, &reg_cb).await;
                     });
                 }
+                "proxy_options" => show_main_window(&handle, Some("proxy-options")),
                 "toggle_sysproxy" => {
                     tauri::async_runtime::spawn(async move {
                         let snap = o.get_snapshot().await;
-                        if matches!(snap.system_proxy, SystemProxyState::Active { .. }) {
+                        if matches!(snap.system_proxy, SystemProxyState::Conflict { .. }) {
+                            show_main_window(&handle, Some("proxy-options"));
+                        } else if matches!(snap.system_proxy, SystemProxyState::Active { .. }) {
                             let _ = o.disable_system_proxy().await;
                         } else {
                             let _ = o.enable_system_proxy(Vec::new()).await;
@@ -584,12 +668,7 @@ pub fn setup_tray(
                         rebuild_tray_menu(&handle, &o, &reg_cb).await;
                     });
                 }
-                "panic" => {
-                    tauri::async_runtime::spawn(async move {
-                        let _ = o.panic_reset().await;
-                        rebuild_tray_menu(&handle, &o, &reg_cb).await;
-                    });
-                }
+                "panic" => show_main_window(&handle, Some("panic-confirmation")),
                 "quit" => {
                     tauri::async_runtime::spawn(async move {
                         o.shutdown_on_exit().await;

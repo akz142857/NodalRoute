@@ -1,3 +1,4 @@
+import { proxyChangeSummary, recoveryMessage, runningSession, useIpPrivacy, useRuntimeSnapshot } from "./runtime";
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
@@ -27,6 +28,7 @@ import type {
   TailscaleStatusReport,
 } from "./types";
 import { OverviewPage } from "./pages/OverviewPage";
+import type { SettingsEntry } from "./pages/SettingsPage";
 import type { LocalNetTab } from "./pages/LocalNetworkPage";
 import type { ProbeSection } from "./components/NetworkProbePanel";
 import type { AiServiceId } from "./components/AiServiceDetailView";
@@ -40,6 +42,11 @@ import {
   resetTelemetryStore,
   useTelemetry,
 } from "./telemetryStore";
+
+import { AppleSheet } from "./components/AppleSheet";
+import { ProxyOptionsSheet } from "./components/ProxyOptionsSheet";
+
+const pageScrollClass = "h-full min-w-0 overflow-x-hidden overflow-y-auto overscroll-x-none px-6 pb-6 pt-2";
 
 const ProxiesPage = lazy(() =>
   import("./pages/ProxiesPage").then((m) => ({ default: m.ProxiesPage })),
@@ -59,9 +66,7 @@ const LocalNetworkPage = lazy(() =>
 const ActivityPage = lazy(() =>
   import("./pages/ActivityPage").then((m) => ({ default: m.ActivityPage })),
 );
-const SettingsModal = lazy(() =>
-  import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal })),
-);
+const SettingsPage = lazy(() => import("./pages/SettingsPage"));
 
 const HeaderTelemetryPill: React.FC = React.memo(() => {
   const { downPerSec, upPerSec, memoryBytes } = useTelemetry();
@@ -89,27 +94,17 @@ const PageLoadingFallback = (
   </div>
 );
 
-type NavKey =
-  | "overview"
-  | "proxies"
-  | "subscriptions"
-  | "overrides"
-  | "diagnostics"
-  | "local"
-  | "activity";
+const navItems = [
+  { key: "overview", label: "全局概览", kbd: "⌘1", icon: <LayoutDashboard className="h-4 w-4" /> },
+  { key: "proxies", label: "代理节点", kbd: "⌘2", icon: <Network className="h-4 w-4" /> },
+  { key: "subscriptions", label: "订阅服务", kbd: "⌘3", icon: <FileText className="h-4 w-4" /> },
+  { key: "overrides", label: "分流覆写", kbd: "⌘4", icon: <Layers className="h-4 w-4" /> },
+  { key: "diagnostics", label: "网络检测", kbd: "⌘5", icon: <ShieldCheck className="h-4 w-4" /> },
+  { key: "local", label: "本地网络", kbd: "⌘6", icon: <Radar className="h-4 w-4" /> },
+  { key: "activity", label: "网络活动", kbd: "⌘7", icon: <Activity className="h-4 w-4" /> },
+] as const;
 
-const DEFAULT_SNAPSHOT: RuntimeSnapshot = {
-  kernel: { status: "stopped" },
-  system_proxy: { status: "disabled" },
-  tun: { status: "disabled" },
-  routing_mode: "rule",
-  active_profile_id: null,
-  active_kernel_id: null,
-  kernel_ready: false,
-  traffic_routed: false,
-  last_error: null,
-  updated_at: "",
-};
+type NavKey = typeof navItems[number]["key"];
 
 const MAX_LOGS = 400;
 
@@ -128,31 +123,38 @@ export default function App() {
     setNav(next);
     setVisitedTabs((prev) => (prev[next] ? prev : { ...prev, [next]: true }));
   }, []);
-  const [snapshot, setSnapshot] = useState<RuntimeSnapshot>(DEFAULT_SNAPSHOT);
+  const [snapshot, setSnapshot] = useRuntimeSnapshot();
   const [profiles, setProfiles] = useState<ProfileMeta[]>([]);
   const [overrides, setOverrides] = useState<OverrideLayer[]>([]);
   const [kernels, setKernels] = useState<KernelVersionRecord[]>([]);
-  const [inspectTargetId, setInspectTargetId] = useState<string | null>(null);
+  const [inspectTarget, setInspectTarget] = useState<{ id: string } | null>(null);
 
   const [conns, setConns] = useState<ConnectionsSnapshot>({
     download_total: 0,
     upload_total: 0,
     connections: [],
   });
+  const logQueue = useRef<LogEntry[]>([]);
+  const logGeneration = useRef(0);
+  const historyLoaded = useRef(false);
   const [logs, setLogs] = useState<LogEntry[]>([]);
 
   const [busy, setBusy] = useState(false);
   const [downloadingKernel, setDownloadingKernel] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsEntry, setSettingsEntry] = useState<SettingsEntry | null>(null);
+  const settingsOpen = settingsEntry !== null;
+  const settingsOpenRef = useRef(false);
+  settingsOpenRef.current = settingsOpen;
+  const settingsButton = useRef<HTMLButtonElement>(null);
+  const returnFocus = useRef<HTMLElement | null>(null);
+  const [panicOpen, setPanicOpen] = useState(false);
+  const [proxyOptionsOpen, setProxyOptionsOpen] = useState(false);
+  const [resettingNetwork, setResettingNetwork] = useState(false);
+  const [resetError, setResetError] = useState<string | null>(null);
+  const afterResetRef = useRef<(() => void) | undefined>(undefined);
   const [showKeycaps, setShowKeycaps] = useState(false);
-  const [hideIp, setHideIp] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem("nodalroute_hide_ip") === "1";
-    } catch {
-      return false;
-    }
-  });
+  const [hideIp, toggleHideIp] = useIpPrivacy();
   const [probeSectionReq, setProbeSectionReq] = useState<ProbeSection | undefined>(undefined);
   const [probeServiceReq, setProbeServiceReq] = useState<AiServiceId | null>(null);
   const [localTabReq, setLocalTabReq] = useState<LocalNetTab | undefined>(undefined);
@@ -163,24 +165,16 @@ export default function App() {
   const [activityNavNonce, setActivityNavNonce] = useState(0);
   const [windowVisible, setWindowVisible] = useState<boolean>(() => !document.hidden);
   const windowVisibleRef = useRef<boolean>(!document.hidden);
+  const connectionSession = runningSession(snapshot);
+  const connectionSessionRef = useRef(connectionSession);
+  connectionSessionRef.current = connectionSession;
+  const pendingConnections = useRef<{ session: string; task: Promise<void> } | null>(null);
   const snapshotRef = useRef<RuntimeSnapshot>(snapshot);
   snapshotRef.current = snapshot;
   const cmdHoldTimer = useRef<number | null>(null);
 
   const notify = useCallback((msg: string) => {
     pushToast(msg);
-  }, []);
-
-  const toggleHideIp = useCallback(() => {
-    setHideIp((prev) => {
-      const next = !prev;
-      try {
-        localStorage.setItem("nodalroute_hide_ip", next ? "1" : "0");
-      } catch {
-        // ignore storage failures
-      }
-      return next;
-    });
   }, []);
 
   const openDiagnostics = useCallback(
@@ -202,20 +196,48 @@ export default function App() {
     [goTab],
   );
 
-  const openSettings = useCallback(() => setSettingsOpen(true), []);
-  const closeSettings = useCallback(() => setSettingsOpen(false), []);
+  const showSettings = useCallback((entry: SettingsEntry) => {
+    returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setShowKeycaps(false);
+    setSettingsEntry(entry);
+  }, []);
+  const openSettings = useCallback(() => showSettings("general"), [showSettings]);
+  const openManualKernel = useCallback(() => showSettings("manual"), [showSettings]);
+  const closeSettings = useCallback(() => setSettingsEntry(null), []);
+  React.useLayoutEffect(() => {
+    if (settingsOpen || !returnFocus.current) return;
+    const target = returnFocus.current;
+    returnFocus.current = null;
+    (target.isConnected && target.tabIndex >= 0 ? target : settingsButton.current)?.focus({ preventScroll: true });
+  }, [settingsOpen]);
   const closeCmd = useCallback(() => setCmdOpen(false), []);
+  const requestPanicReset = useCallback((afterReset?: () => void) => {
+    afterResetRef.current = afterReset;
+    setResetError(null);
+    setPanicOpen(true);
+  }, []);
+  const confirmPanicReset = useCallback(() => requestPanicReset(), [requestPanicReset]);
+  useEffect(() => {
+    if (snapshot.system_proxy.status !== "conflict") setProxyOptionsOpen(false);
+  }, [snapshot.system_proxy.status]);
   const goSubscriptions = useCallback(() => goTab("subscriptions"), [goTab]);
-  const clearLogs = useCallback(() => setLogs([]), []);
+  const clearLogs = useCallback(() => {
+    logGeneration.current++;
+    historyLoaded.current = true;
+    logQueue.current = [];
+    setLogs([]);
+  }, []);
   const inspectProfile = useCallback(
     (id: string) => {
-      setInspectTargetId(id);
+      setInspectTarget({ id });
       goTab("overrides");
     },
     [goTab],
   );
 
+  const refreshVersion = useRef(0);
   const refreshData = useCallback(async () => {
+    const version = ++refreshVersion.current;
     const [s, p, o, k] = await Promise.allSettled([
       api.getSnapshot(),
       api.listProfiles(),
@@ -223,14 +245,25 @@ export default function App() {
       api.listKernels(),
     ]);
     if (s.status === "fulfilled") setSnapshot(s.value);
+    if (version !== refreshVersion.current) return;
     if (p.status === "fulfilled") setProfiles(p.value);
     if (o.status === "fulfilled") setOverrides(o.value);
     if (k.status === "fulfilled") setKernels(k.value);
   }, []);
 
+  // Startup discovery and background updates can change the selection without a UI action.
+  const missingKernel = snapshot.active_kernel_id && !kernels.some(k => k.id === snapshot.active_kernel_id)
+    ? snapshot.active_kernel_id : null;
+  const missingProfile = snapshot.active_profile_id && !profiles.some(p => p.id === snapshot.active_profile_id)
+    ? snapshot.active_profile_id : null;
+  useEffect(() => {
+    if (missingKernel || missingProfile) void refreshData();
+  }, [missingKernel, missingProfile, refreshData]);
+
   useEffect(() => {
     refreshData();
     initEvalStore({ enableBootFallback: true });
+    let disposed = false;
     let unSnap: (() => void) | undefined;
     let unTel: (() => void) | undefined;
     let unNav: (() => void) | undefined;
@@ -246,29 +279,40 @@ export default function App() {
       .catch(() => {});
 
     api
-      .onSnapshot((snap) => setSnapshot(snap))
+      .onSnapshot((snap) => { if (!disposed) setSnapshot(snap); })
       .then((fn) => {
-        unSnap = fn;
+        if (disposed) fn();
+        else unSnap = fn;
       })
       .catch(() => {});
 
     api
       .onNavigate((tab) => {
-        const valid: NavKey[] = [
-          "overview",
-          "proxies",
-          "subscriptions",
-          "overrides",
-          "diagnostics",
-          "local",
-          "activity",
-        ];
-        if (valid.includes(tab as NavKey)) {
-          goTab(tab as NavKey);
+        if (!disposed && tab === "login-error") {
+          notify("无法更改登录项，请检查「系统设置」中的登录项与扩展。");
+          return;
         }
+        if (disposed || document.querySelector("dialog:modal")) return;
+        if (tab === "panic-confirmation") {
+          requestPanicReset();
+          return;
+        }
+        if (settingsOpenRef.current) return;
+        if (tab === "kernel-settings") {
+          showSettings("kernel");
+          return;
+        }
+        if (tab === "proxy-options") {
+          goTab("overview");
+          setProxyOptionsOpen(snapshotRef.current.system_proxy.status === "conflict");
+          return;
+        }
+        const target = navItems.find(item => item.key === tab);
+        if (target) goTab(target.key);
       })
       .then((fn) => {
-        unNav = fn;
+        if (disposed) fn();
+        else unNav = fn;
       })
       .catch(() => {});
 
@@ -281,6 +325,7 @@ export default function App() {
 
     api
       .onTelemetry((evt) => {
+        if (disposed) return;
         if (evt.kind === "traffic") {
           if (!windowVisibleRef.current) return;
           pushTrafficSample(evt.up, evt.down);
@@ -288,16 +333,20 @@ export default function App() {
           if (!windowVisibleRef.current) return;
           pushMemorySample(evt.inuse);
         } else if (evt.kind === "log") {
-          setLogs((prev) => [...prev.slice(-(MAX_LOGS - 1)), evt.entry]);
+          if (!connectionSessionRef.current) return;
+          const queue = logQueue.current;
+          queue.push(evt.entry);
+          if (queue.length >= MAX_LOGS * 2) queue.splice(0, MAX_LOGS);
         }
       })
       .then((fn) => {
-        unTel = fn;
+        if (disposed) fn();
+        else unTel = fn;
       })
       .catch(() => {});
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
+      if (settingsOpenRef.current || e.defaultPrevented || e.isComposing || e.keyCode === 229 || document.querySelector("dialog:modal")) return;
       if (e.key === "Escape") {
         setCmdOpen(false);
         return;
@@ -305,36 +354,19 @@ export default function App() {
       if (e.key === "Meta" && !cmdHoldTimer.current) {
         cmdHoldTimer.current = window.setTimeout(() => setShowKeycaps(true), 120);
       }
-      if (!e.metaKey) return;
+      if (!e.metaKey || e.repeat || e.altKey || e.ctrlKey || e.shiftKey) return;
 
       const lower = e.key.toLowerCase();
-      if (lower === "1") {
+      const target = navItems.find(item => item.kbd === `⌘${lower}`);
+      if (target) {
         e.preventDefault();
-        goTab("overview");
-      } else if (lower === "2") {
-        e.preventDefault();
-        goTab("proxies");
-      } else if (lower === "3") {
-        e.preventDefault();
-        goTab("subscriptions");
-      } else if (lower === "4") {
-        e.preventDefault();
-        goTab("overrides");
-      } else if (lower === "5") {
-        e.preventDefault();
-        goTab("diagnostics");
-      } else if (lower === "6") {
-        e.preventDefault();
-        goTab("local");
-      } else if (lower === "7") {
-        e.preventDefault();
-        goTab("activity");
+        goTab(target.key);
       } else if (lower === "k") {
         e.preventDefault();
         setCmdOpen((v) => !v);
       } else if (e.key === ",") {
         e.preventDefault();
-        setSettingsOpen((v) => !v);
+        openSettings();
       }
     };
 
@@ -354,6 +386,7 @@ export default function App() {
     window.addEventListener("keyup", onKeyUp);
     window.addEventListener("blur", clearKeycaps);
     return () => {
+      disposed = true;
       unSnap?.();
       unTel?.();
       unNav?.();
@@ -366,29 +399,60 @@ export default function App() {
     };
   }, []);
 
-  const pollConnections = useCallback(async () => {
-    if (!snapshotRef.current.kernel_ready) return;
-    const cRes = await api.getConnections().catch(() => null);
-    if (cRes) setConns(cRes);
+  const pollConnections = useCallback(() => {
+    const session = connectionSessionRef.current;
+    if (!session) return Promise.resolve();
+    if (pendingConnections.current?.session === session) return pendingConnections.current.task;
+
+    const task = api.getConnections()
+      .then((result) => {
+        if (connectionSessionRef.current === session) setConns(result);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (pendingConnections.current?.task === task) pendingConnections.current = null;
+      });
+    pendingConnections.current = { session, task };
+    return task;
   }, []);
 
   useEffect(() => {
-    if (!snapshot.kernel_ready) {
-      setConns({ download_total: 0, upload_total: 0, connections: [] });
-      resetTelemetryStore();
-      return;
-    }
-    // Pause background polling completely when window is hidden or user is on static config pages
-    if (!windowVisible) return;
-    if (nav !== "activity" && nav !== "overview") return;
+    clearLogs();
+    historyLoaded.current = false;
+    setConns({ download_total: 0, upload_total: 0, connections: [] });
+    resetTelemetryStore();
+  }, [connectionSession]);
 
-    pollConnections();
+  useEffect(() => {
+    if (settingsOpen || !connectionSession || !windowVisible || (nav !== "activity" && nav !== "overview")) return;
+
+    void pollConnections();
+    let cancelled = false;
+    let logTimer: number | undefined;
     if (nav === "activity") {
-      api.getRecentLogs().then(setLogs).catch(() => {});
+      const generation = logGeneration.current;
+      if (!historyLoaded.current) api.getRecentLogs().then((entries) => {
+        if (!cancelled && generation === logGeneration.current && connectionSessionRef.current === connectionSession) {
+          historyLoaded.current = true;
+          setLogs(prev => [...entries, ...prev].slice(-MAX_LOGS));
+        }
+      }).catch(() => {});
+      const flush = () => {
+        if (!logQueue.current.length) return;
+        const batch = logQueue.current;
+        logQueue.current = [];
+        setLogs(prev => [...prev, ...batch].slice(-MAX_LOGS));
+      };
+      flush();
+      logTimer = window.setInterval(flush, 150);
     }
     const id = setInterval(pollConnections, nav === "activity" ? 1500 : 4000);
-    return () => clearInterval(id);
-  }, [snapshot.kernel_ready, nav, windowVisible]);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+      clearInterval(logTimer);
+    };
+  }, [connectionSession, nav, settingsOpen, windowVisible, pollConnections]);
 
   const handleStartProfile = useCallback(
     async (id: string) => {
@@ -396,7 +460,7 @@ export default function App() {
       try {
         let snap = await api.startProfile(id);
         setSnapshot(snap);
-        if (snap.kernel_ready && !snap.traffic_routed) {
+        if (snap.kernel_ready && !snap.traffic_routed && snap.system_proxy.status === "disabled") {
           try {
             snap = await api.enableSystemProxy([]);
             setSnapshot(snap);
@@ -412,7 +476,9 @@ export default function App() {
           }
         }
         await refreshData();
-        notify("sing-box 已启动且自适配就绪");
+        notify(snap.traffic_routed ? "内核已启动" : snap.system_proxy.status === "conflict"
+          ? "内核已启动。要切换系统代理，请在「流量接管」中打开「代理选项」。"
+          : "内核已启动，请检查系统代理状态");
       } catch (e) {
         notify(formatError(e));
         await refreshData();
@@ -426,8 +492,9 @@ export default function App() {
   const handleStopKernel = useCallback(async () => {
     setBusy(true);
     try {
-      setSnapshot(await api.stopKernel());
-      notify("内核已停止，系统代理已自动恢复");
+      const snap = await api.stopKernel();
+      setSnapshot(snap);
+      notify(`内核已停止，${recoveryMessage(snap)}`);
     } catch (e) {
       notify(formatError(e));
     } finally {
@@ -450,12 +517,16 @@ export default function App() {
   }, [notify, refreshData]);
 
   const handleToggleSystemProxy = useCallback(async () => {
+    if (snapshotRef.current.system_proxy.status === "conflict") {
+      setProxyOptionsOpen(true);
+      return;
+    }
     setBusy(true);
     try {
       if (snapshotRef.current.system_proxy.status === "active") {
         const [snap] = await api.disableSystemProxy();
         setSnapshot(snap);
-        notify("系统代理已恢复原值");
+        notify(recoveryMessage(snap));
       } else {
         setSnapshot(await api.enableSystemProxy([]));
         notify("macOS 系统代理已接管");
@@ -496,23 +567,31 @@ export default function App() {
     [notify],
   );
 
-  const handlePanic = useCallback(async () => {
+  const handlePanic = async () => {
+    if (resettingNetwork) return;
+    setResettingNetwork(true);
+    setResetError(null);
     try {
       setSnapshot(await api.panicReset());
-      notify("已执行 Panic Reset，系统代理与 TUN 状态已清理");
-    } catch (e) {
-      notify(formatError(e));
+      setPanicOpen(false);
+      afterResetRef.current?.();
+      afterResetRef.current = undefined;
+      notify("已还原系统网络");
+    } catch (error) {
+      setResetError(formatError(error));
+    } finally {
+      setResettingNetwork(false);
     }
-  }, [notify]);
+  };
 
-  const handleAbandonConflict = useCallback(async () => {
-    try {
-      setSnapshot(await api.abandonSystemProxyConflict());
-      notify("已放弃代理接管，外部 VPN/代理设置保持不变");
-    } catch (e) {
-      notify(formatError(e));
-    }
-  }, [notify]);
+  const applyProxyChoice = async (choice: "keep" | "takeover") => {
+    if (snapshotRef.current.system_proxy.status !== "conflict") return;
+    const keep = choice === "keep";
+    const snap = keep ? await api.abandonSystemProxyConflict() : await api.enableSystemProxy([]);
+    setSnapshot(snap);
+    setProxyOptionsOpen(false);
+    notify(keep ? "已保留当前系统代理设置" : "NodalRoute 已接管系统代理");
+  };
 
   const handleDownloadKernel = useCallback(async () => {
     setDownloadingKernel(true);
@@ -527,16 +606,6 @@ export default function App() {
       setDownloadingKernel(false);
     }
   }, [notify, refreshData]);
-
-  const navItems: { key: NavKey; label: string; kbd: string; icon: React.ReactNode }[] = [
-    { key: "overview", label: "概览", kbd: "⌘1", icon: <LayoutDashboard className="h-4 w-4" /> },
-    { key: "proxies", label: "节点", kbd: "⌘2", icon: <Network className="h-4 w-4" /> },
-    { key: "subscriptions", label: "订阅", kbd: "⌘3", icon: <FileText className="h-4 w-4" /> },
-    { key: "overrides", label: "覆写", kbd: "⌘4", icon: <Layers className="h-4 w-4" /> },
-    { key: "diagnostics", label: "检测", kbd: "⌘5", icon: <ShieldCheck className="h-4 w-4" /> },
-    { key: "local", label: "本地网络", kbd: "⌘6", icon: <Radar className="h-4 w-4" /> },
-    { key: "activity", label: "活动", kbd: "⌘7", icon: <Activity className="h-4 w-4" /> },
-  ];
 
   const activeNavMeta = navItems.find((i) => i.key === nav) ?? navItems[0];
   const toolbarRef = useRef<HTMLDivElement>(null);
@@ -561,9 +630,10 @@ export default function App() {
   }, []);
 
   return (
-    <div className="flex h-screen select-none bg-[var(--ds-surface)] text-[var(--ds-text-primary)]">
+    <div className="flex size-full overflow-hidden select-none bg-[var(--ds-surface)] text-[var(--ds-text-primary)]">
+      {/* Keep the current workspace mounted across visits to preferences. */}
       {/* Full-Height Apple macOS Sequoia Frosted Sidebar (Continuous Vertical Divider, Zero Horizontal Cut) */}
-      <aside className="hig-sidebar flex w-[208px] shrink-0 flex-col border-r hig-hairline">
+      <aside className={settingsOpen ? "hidden" : "hig-sidebar flex w-[208px] shrink-0 flex-col border-r hig-hairline"}>
         <div
           data-tauri-drag-region
           className="flex h-[48px] shrink-0 items-center gap-2 pl-[84px] pr-3"
@@ -587,7 +657,8 @@ export default function App() {
                 <button
                   key={item.key}
                   onClick={() => goTab(item.key)}
-                  aria-keyshortcuts={item.kbd}
+                  aria-keyshortcuts={`Meta+${item.kbd.slice(1)}`}
+                  aria-current={active ? "page" : undefined}
                   className={`flex h-8 w-full items-center justify-between rounded-lg px-2.5 text-[13px] font-medium transition ${
                     active
                       ? "bg-[var(--ds-accent-fill)] text-[var(--ds-on-accent)]"
@@ -651,7 +722,8 @@ export default function App() {
             </div>
 
             <button
-              onClick={() => setSettingsOpen(true)}
+              ref={settingsButton}
+              onClick={openSettings}
               aria-keyshortcuts="Meta+,"
               className="flex h-8 w-full items-center justify-between rounded-lg px-2.5 text-[13px] font-medium text-[var(--ds-text-secondary)] hover:bg-black/5 hover:text-[var(--ds-text-primary)] dark:hover:bg-white/8"
             >
@@ -668,7 +740,7 @@ export default function App() {
       </aside>
 
       {/* Right Detail Canvas: Seamless Borderless Toolbar + Keep-Alive Workspaces */}
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div className={settingsOpen ? "hidden" : "flex min-w-0 flex-1 flex-col"}>
         <header
           data-tauri-drag-region
           className="flex h-[48px] shrink-0 items-center justify-between gap-4 px-6"
@@ -736,7 +808,7 @@ export default function App() {
             <div role="group" aria-label="紧急恢复" className="flex items-center">
               <button
                 type="button"
-                onClick={handlePanic}
+                onClick={() => requestPanicReset()}
                 aria-label="还原系统网络"
                 title="Panic Reset：紧急还原系统代理并清理异常状态"
                 className="hig-toolbar-btn hig-toolbar-btn-danger"
@@ -749,12 +821,11 @@ export default function App() {
         </header>
 
         {/* Keep-Alive Workspaces */}
-        <main className="flex-1 overflow-auto px-6 pb-6 pt-2 select-text">
-          <div className={nav === "overview" ? "block" : "hidden"}>
+        <main className="min-h-0 flex-1 overflow-hidden select-text">
+          <div className={nav === "overview" ? `overview-scroll ${pageScrollClass}` : "hidden"}>
             <OverviewPage
               snapshot={snapshot}
               profiles={profiles}
-              kernels={kernels}
               connCount={conns.connections.length}
               busy={busy}
               downloadingKernel={downloadingKernel}
@@ -766,10 +837,8 @@ export default function App() {
               onToggleSystemProxy={handleToggleSystemProxy}
               onToggleTun={handleToggleTun}
               onModeChange={handleMode}
-              onPanicReset={handlePanic}
-              onAbandonConflict={handleAbandonConflict}
+              onPanicReset={confirmPanicReset}
               onDownloadKernel={handleDownloadKernel}
-              onOpenSettings={openSettings}
               onGoProfiles={goSubscriptions}
               onGoDiagnostics={openDiagnostics}
               localNetSummary={localNetSummary}
@@ -781,9 +850,10 @@ export default function App() {
 
           <Suspense fallback={PageLoadingFallback}>
             {visitedTabs.proxies && (
-              <div className={nav === "proxies" ? "block" : "hidden"}>
+              <div className={nav === "proxies" ? pageScrollClass : "hidden"}>
                 <ProxiesPage
                   kernelReady={snapshot.kernel_ready}
+                  session={connectionSession}
                   routingMode={snapshot.routing_mode}
                   activeProfileId={snapshot.active_profile_id ?? profiles[0]?.id ?? null}
                   hasKernel={kernels.length > 0}
@@ -791,7 +861,7 @@ export default function App() {
                   downloadingKernel={downloadingKernel}
                   onStartProfile={handleStartProfile}
                   onDownloadKernel={handleDownloadKernel}
-                  onOpenSettings={openSettings}
+                  onOpenSettings={openManualKernel}
                   onGoSubscriptions={goSubscriptions}
                   onNotify={notify}
                 />
@@ -799,8 +869,10 @@ export default function App() {
             )}
 
             {visitedTabs.subscriptions && (
-              <div className={nav === "subscriptions" ? "block" : "hidden"}>
+              <div className={nav === "subscriptions" ? pageScrollClass : "hidden"}>
                 <SubscriptionsPage
+                  busy={busy}
+                  inUse={snapshot.kernel_ready || snapshot.tun.status === "active"}
                   profiles={profiles}
                   activeProfileId={snapshot.active_profile_id}
                   onRefreshData={refreshData}
@@ -812,11 +884,12 @@ export default function App() {
             )}
 
             {visitedTabs.overrides && (
-              <div className={nav === "overrides" ? "block" : "hidden"}>
+              <div className={nav === "overrides" ? pageScrollClass : "hidden"}>
                 <OverridesPage
+                  visible={nav === "overrides" && windowVisible}
                   profiles={profiles}
                   activeProfileId={snapshot.active_profile_id}
-                  inspectTargetId={inspectTargetId}
+                  inspectTarget={inspectTarget}
                   overrides={overrides}
                   onRefreshData={refreshData}
                   onNotify={notify}
@@ -825,7 +898,7 @@ export default function App() {
             )}
 
             {visitedTabs.diagnostics && (
-              <div className={nav === "diagnostics" ? "block" : "hidden"}>
+              <div className={nav === "diagnostics" ? pageScrollClass : "hidden"}>
                 <DiagnosticsPage
                   hideIp={hideIp}
                   onToggleHideIp={toggleHideIp}
@@ -840,7 +913,7 @@ export default function App() {
             )}
 
             {visitedTabs.local && (
-              <div className={nav === "local" ? "block" : "hidden"}>
+              <div className={nav === "local" ? pageScrollClass : "hidden"}>
                 <LocalNetworkPage
                   hideIp={hideIp}
                   initialTab={localTabReq}
@@ -852,8 +925,11 @@ export default function App() {
             )}
 
             {visitedTabs.activity && (
-              <div className={nav === "activity" ? "block" : "hidden"}>
+              <div className={nav === "activity" ? "h-full min-w-0 px-6 pt-2 pb-4" : "hidden"}>
                 <ActivityPage
+                  visible={nav === "activity" && windowVisible && !settingsOpen}
+                  session={connectionSession}
+                  onSnapshotUpdate={setSnapshot}
                   conns={conns}
                   logs={logs}
                   profiles={profiles}
@@ -862,7 +938,7 @@ export default function App() {
                   onToggleHideIp={toggleHideIp}
                   onRefresh={pollConnections}
                   onClearLogs={clearLogs}
-                  onRefreshSnapshot={refreshData}
+                  onPanicReset={requestPanicReset}
                   onNotify={notify}
                 />
               </div>
@@ -871,10 +947,13 @@ export default function App() {
         </main>
       </div>
 
-      {settingsOpen && (
-        <Suspense fallback={null}>
-          <SettingsModal
-            open={settingsOpen}
+      {settingsEntry && (
+        <Suspense fallback={PageLoadingFallback}>
+          <SettingsPage
+            entry={settingsEntry}
+            activeProfileId={snapshot.active_profile_id}
+            tunActive={snapshot.tun.status === "active"}
+            proxyActive={snapshot.system_proxy.status === "active"}
             kernels={kernels}
             profiles={profiles}
             activeKernelId={snapshot.active_kernel_id}
@@ -1052,12 +1131,12 @@ export default function App() {
               label: "执行 Panic Reset（强力还原系统网络）",
               keywords: "panic reset restore 还原",
               danger: true,
-              run: () => handlePanic(),
+              run: () => requestPanicReset(),
             },
           ],
           [
             handleMode,
-            handlePanic,
+            requestPanicReset,
             handleToggleSystemProxy,
             handleToggleTun,
             hideIp,
@@ -1068,6 +1147,37 @@ export default function App() {
           ],
         )}
       />
+
+      {proxyOptionsOpen && snapshot.system_proxy.status === "conflict" && (
+        <ProxyOptionsSheet
+          summary={proxyChangeSummary(snapshot.system_proxy.conflicts)}
+          kernelReady={snapshot.kernel_ready}
+          onClose={() => setProxyOptionsOpen(false)}
+          onApply={applyProxyChoice}
+        />
+      )}
+
+      <AppleSheet
+        open={panicOpen}
+        title="还原系统网络？"
+        dismissOnBackdrop={false}
+        onClose={() => { if (!resettingNetwork) setPanicOpen(false); }}
+        footer={
+          <>
+            <button type="button" disabled={resettingNetwork} onClick={() => setPanicOpen(false)}
+              className="rounded-lg border hig-hairline px-3.5 py-1.5 text-xs font-medium">
+              取消
+            </button>
+            <button type="button" disabled={resettingNetwork} onClick={handlePanic}
+              className="rounded-lg bg-[var(--ds-red)] px-3.5 py-1.5 text-xs font-medium text-white disabled:opacity-50">
+              {resettingNetwork ? "正在还原…" : "还原网络"}
+            </button>
+          </>
+        }
+      >
+        <p className="text-[13px]">关闭 macOS 系统代理并停止 NodalRoute 的 TUN。其他工具配置的系统代理也可能被关闭。</p>
+        {resetError && <p role="alert" className="mt-3 text-[13px] text-[var(--ds-red)]">{resetError}</p>}
+      </AppleSheet>
 
       <ToastViewport />
     </div>

@@ -288,7 +288,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                     </div>
                     <div className="mono mt-1 truncate text-[11px] text-[var(--ds-text-secondary)]">
                       {localSnap.wifi?.security ? `${localSnap.wifi.security} · ` : ""}
-                      {localSnap.interfaces.find((i) => i.is_primary)?.ipv4[0] ?? "无 IPv4"}
+                      {maskIp(localSnap.interfaces.find((i) => i.is_primary)?.ipv4[0], hideIp)}
                     </div>
                   </div>
 
@@ -300,10 +300,10 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                       </span>
                     </div>
                     <div className="mono mt-2 text-[14.5px] font-semibold tracking-tight">
-                      {localSnap.gateway?.ip ?? "未检测到网关"}
+                      {localSnap.gateway?.ip ? maskIp(localSnap.gateway.ip, hideIp) : "未检测到网关"}
                     </div>
                     <div className="mono mt-1 truncate text-[11px] text-[var(--ds-text-secondary)]">
-                      {localSnap.gateway?.mac_address ?? "-"}
+                      {hideIp ? "**:**:**:**:**:**" : localSnap.gateway?.mac_address ?? "-"}
                       {localSnap.gateway?.vendor ? ` · ${localSnap.gateway.vendor}` : ""}
                     </div>
                   </div>
@@ -386,10 +386,10 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                             {iface.display_name ?? iface.kind}
                           </td>
                           <td className="mono px-4 py-2.5">
-                            <div>{iface.ipv4.join(", ") || "-"}</div>
+                            <div>{iface.ipv4.map(ip => maskIp(ip, hideIp)).join(", ") || "-"}</div>
                             {iface.ipv6.length > 0 && (
                               <div className="truncate text-[10.5px] text-[var(--ds-text-secondary)]">
-                                {iface.ipv6[0]}
+                                {maskIp(iface.ipv6[0], hideIp)}
                               </div>
                             )}
                           </td>
@@ -429,7 +429,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                             className="transition-colors hover:bg-[var(--ds-row-hover)]"
                           >
                             <td className="px-4 py-1.5">{r.destination}</td>
-                            <td className="px-4 py-1.5 text-[var(--ds-text-secondary)]">{r.gateway}</td>
+                            <td className="px-4 py-1.5 text-[var(--ds-text-secondary)]">{maskIp(r.gateway, hideIp)}</td>
                             <td className="px-4 py-1.5 text-[var(--ds-text-secondary)]">{r.flags}</td>
                             <td className="px-4 py-1.5 font-medium text-[var(--ds-accent)]">{r.interface}</td>
                           </tr>
@@ -878,7 +878,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                         </td>
                         <td className="mono px-4 py-2.5">
                           <span className={s.exposed_lan ? "font-semibold text-[var(--ds-amber)]" : ""}>
-                            {s.local_addr}:{s.local_port}
+                            {maskIp(s.local_addr, hideIp)}:{s.local_port}
                           </span>
                         </td>
                         <td className="px-4 py-2.5 text-[11.5px]">

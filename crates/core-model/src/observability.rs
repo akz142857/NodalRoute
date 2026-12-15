@@ -70,6 +70,7 @@ pub struct RuleSetStatus {
     pub source_type: String,
     pub format: String,
     pub url: Option<String>,
+    pub update_interval: Option<String>,
     pub download_detour: Option<String>,
     pub cached_size_bytes: Option<u64>,
     pub potential_loop_risk: bool,

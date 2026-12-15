@@ -42,7 +42,9 @@ export function pushMemorySample(inuse: number) {
 }
 
 export function resetTelemetryStore() {
-  if (state.upPerSec === 0 && state.downPerSec === 0 && state.memoryBytes === 0) return;
+  if (state.memoryBytes === 0
+    && state.upHistory.every((sample) => sample === 0)
+    && state.downHistory.every((sample) => sample === 0)) return;
   state = {
     upPerSec: 0,
     downPerSec: 0,

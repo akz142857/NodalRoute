@@ -113,6 +113,11 @@ async fn save_override(
 }
 
 #[tauri::command]
+async fn reorder_overrides(state: State<'_, AppState>, ids: Vec<String>) -> CmdResult<()> {
+    state.orch.reorder_overrides(ids).await.map_err(Into::into)
+}
+
+#[tauri::command]
 async fn delete_override(state: State<'_, AppState>, id: String) -> CmdResult<Vec<OverrideLayer>> {
     state.orch.delete_override(&id).await.map_err(Into::into)
 }
@@ -755,7 +760,11 @@ async fn get_launch_at_login(state: State<'_, AppState>) -> CmdResult<bool> {
 
 #[tauri::command]
 async fn set_launch_at_login(state: State<'_, AppState>, enabled: bool) -> CmdResult<bool> {
-    state.orch.set_launch_at_login(enabled).map_err(Into::into)
+    state
+        .tray_reg
+        .set_login(&state.orch, Some(enabled))
+        .await
+        .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -1135,6 +1144,7 @@ fn main() {
             list_overrides,
             save_override,
             delete_override,
+            reorder_overrides,
             import_override_url,
             refresh_override,
             preview_compile,
@@ -1243,12 +1253,13 @@ fn main() {
             tray::setup_tray(&app_handle, orch_setup.clone(), tray_reg_setup.clone())?;
 
             // Forward runtime snapshot events to frontend + keep right-click tray menu in sync
-            let mut rx = o1.subscribe_snapshots();
+            let mut rx = o1.watch_snapshots();
             let emit_handle = app_handle.clone();
             let o_tray_sync = o1.clone();
             let reg_tray_sync = tray_reg_setup.clone();
             tauri::async_runtime::spawn(async move {
-                while let Ok(snap) = rx.recv().await {
+                while rx.changed().await.is_ok() {
+                    let snap = rx.borrow_and_update().clone();
                     let _ = emit_handle.emit("nodalroute://snapshot", snap);
                     tray::rebuild_tray_menu(&emit_handle, &o_tray_sync, &reg_tray_sync).await;
                 }
@@ -1258,7 +1269,12 @@ fn main() {
             let mut tel_rx = o1.subscribe_telemetry();
             let tel_handle = app_handle.clone();
             tauri::async_runtime::spawn(async move {
-                while let Ok(evt) = tel_rx.recv().await {
+                loop {
+                    let evt = match tel_rx.recv().await {
+                        Ok(value) => value,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    };
                     let _ = tel_handle.emit("nodalroute://telemetry", evt);
                 }
             });
@@ -1267,7 +1283,12 @@ fn main() {
             let mut eval_rx = o1.subscribe_eval_state();
             let eval_handle = app_handle.clone();
             tauri::async_runtime::spawn(async move {
-                while let Ok(state) = eval_rx.recv().await {
+                loop {
+                    let state = match eval_rx.recv().await {
+                        Ok(value) => value,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    };
                     if let Some(ref report) = state.report
                         && let Some(tray) = eval_handle.tray_by_id("nodalroute-tray")
                     {
@@ -1290,7 +1311,12 @@ fn main() {
             let mut ai_rx = o1.subscribe_ai_reports();
             let ai_handle = app_handle.clone();
             tauri::async_runtime::spawn(async move {
-                while let Ok(report) = ai_rx.recv().await {
+                loop {
+                    let report = match ai_rx.recv().await {
+                        Ok(value) => value,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    };
                     let _ = ai_handle.emit("nodalroute://ai-readiness", report);
                 }
             });

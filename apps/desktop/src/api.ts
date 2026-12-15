@@ -32,6 +32,7 @@ import type {
   OverrideLayer,
   ProfileMeta,
   ProxiesSnapshot,
+  ProvenanceOrigin,
   RdapLookupReport,
   RoutingMode,
   RuleLabInput,
@@ -79,6 +80,7 @@ export const api = {
   listOverrides: () => invoke<OverrideLayer[]>("list_overrides"),
   saveOverride: (layer: OverrideLayer) =>
     invoke<OverrideLayer[]>("save_override", { layer }),
+  reorderOverrides: (ids: string[]) => invoke<void>("reorder_overrides", { ids }),
   deleteOverride: (id: string) => invoke<OverrideLayer[]>("delete_override", { id }),
   importOverrideUrl: (
     name: string,
@@ -223,6 +225,8 @@ export const api = {
       autoSelectChainLanding: opts.autoSelectChainLanding ?? null,
     }),
   getLaunchAtLogin: () => invoke<boolean>("get_launch_at_login"),
+  onLaunchAtLogin: (cb: (enabled: boolean) => void) =>
+    listen<boolean>("nodalroute://launch-at-login", event => cb(event.payload)),
   setLaunchAtLogin: (enabled: boolean) =>
     invoke<boolean>("set_launch_at_login", { enabled }),
   setAdsTelemetryShield: (enabled: boolean) =>
@@ -329,9 +333,20 @@ export function formatRelativeTime(iso: string | null | undefined, nowMs = Date.
 export function formatError(err: unknown): string {
   if (typeof err === "object" && err !== null && "message" in err) {
     const e = err as { stage?: string; message: string; detail?: string; rolled_back?: boolean };
+    if (e.stage === "KernelPreflight" && !e.detail && !e.rolled_back) return e.message;
     const rb = e.rolled_back ? " (已自动回滚至上一可用版)" : "";
     const detail = e.detail ? `\n${e.detail}` : "";
     return `[${e.stage ?? "Error"}] ${e.message}${rb}${detail}`;
   }
   return String(err);
+}
+
+export function formatOrigin(origin: ProvenanceOrigin): string {
+  switch (origin.origin) {
+    case "raw_profile": return "原始配置";
+    case "translated_from_clash": return "Clash 转译";
+    case "global_override": return `全局覆写 · ${origin.name}`;
+    case "profile_override": return `订阅覆写 · ${origin.name}`;
+    case "runtime_injected": return "内置规则";
+  }
 }

@@ -5,8 +5,8 @@ use regex::Regex;
 use serde_json::Value;
 
 /// Pure-Rust simulator for `sing-box` `dns.rules` and `route.rules`.
-/// Follows `sing-box` rule semantics: multiple matcher keys inside a single rule object are
-/// evaluated with logical AND, and `invert: true` negates the combined predicate.
+/// Models the supported match fields. Destination alternatives and port alternatives
+/// are OR groups, combined with other matchers using AND.
 pub fn simulate_rule_lab(
     compiled: &Value,
     provenance: &[RuleProvenance],
@@ -127,6 +127,25 @@ fn rule_matches(
         return false;
     };
 
+    let inverted = map.get("invert").and_then(Value::as_bool) == Some(true);
+    if map.get("type").and_then(Value::as_str) == Some("logical") {
+        let Some(rules) = map
+            .get("rules")
+            .and_then(Value::as_array)
+            .filter(|rules| !rules.is_empty())
+        else {
+            return false;
+        };
+        let mut matches = rules
+            .iter()
+            .map(|rule| rule_matches(rule, target, target_ip, input, notes));
+        return match map.get("mode").and_then(Value::as_str) {
+            Some("and") => matches.all(|matched| matched) != inverted,
+            Some("or") => matches.any(|matched| matched) != inverted,
+            _ => false,
+        };
+    }
+
     let mut has_condition = false;
     let mut matched = true;
 
@@ -147,48 +166,58 @@ fn rule_matches(
             .any(|n| n.eq_ignore_ascii_case(&input.network));
     }
 
-    if matched && let Some(v) = map.get("domain") {
-        has_condition = true;
-        let domains = value_as_string_list(v);
-        matched &= domains.iter().any(|d| d.eq_ignore_ascii_case(target));
+    if matched {
+        let mut destination_fields = [
+            "domain",
+            "domain_suffix",
+            "domain_keyword",
+            "domain_regex",
+            "ip_cidr",
+            "ip_is_private",
+        ]
+        .into_iter()
+        .filter_map(|key| {
+            let value = map.get(key)?;
+            (key != "ip_is_private" || value.as_bool() == Some(true)).then_some((key, value))
+        })
+        .peekable();
+        if destination_fields.peek().is_some() {
+            has_condition = true;
+            matched = destination_fields.any(|(key, value)| match key {
+                "domain" => value_as_string_list(value)
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(target)),
+                "domain_suffix" => value_as_string_list(value)
+                    .iter()
+                    .any(|s| ends_with_domain_suffix(target, &s.to_ascii_lowercase())),
+                "domain_keyword" => value_as_string_list(value)
+                    .iter()
+                    .any(|k| target.contains(&k.to_ascii_lowercase())),
+                "domain_regex" => value_as_string_list(value)
+                    .iter()
+                    .any(|p| Regex::new(p).is_ok_and(|re| re.is_match(target))),
+                "ip_cidr" => target_ip.is_some_and(|ip| {
+                    value_as_string_list(value)
+                        .iter()
+                        .any(|c| cidr_contains(c, ip))
+                }),
+                _ => target_ip.is_some_and(is_private_ip),
+            });
+        }
     }
 
-    if matched && let Some(v) = map.get("domain_suffix") {
+    let port = map.get("port");
+    let range = map.get("port_range");
+    if matched && (port.is_some() || range.is_some()) {
         has_condition = true;
-        let suffixes = value_as_string_list(v);
-        matched &= suffixes
-            .iter()
-            .any(|s| ends_with_domain_suffix(target, &s.to_ascii_lowercase()));
-    }
-
-    if matched && let Some(v) = map.get("domain_keyword") {
-        has_condition = true;
-        let keywords = value_as_string_list(v);
-        matched &= keywords
-            .iter()
-            .any(|kw| target.contains(&kw.to_ascii_lowercase()));
-    }
-
-    if matched && let Some(v) = map.get("domain_regex") {
-        has_condition = true;
-        let patterns = value_as_string_list(v);
-        matched &= patterns
-            .iter()
-            .any(|pat| Regex::new(pat).is_ok_and(|re| re.is_match(target)));
-    }
-
-    if matched && let Some(v) = map.get("port") {
-        has_condition = true;
-        let ports = value_as_u16_list(v);
-        matched &= input.port.is_some_and(|qp| ports.contains(&qp));
-    }
-
-    if matched && let Some(v) = map.get("port_range") {
-        has_condition = true;
-        let ranges = value_as_string_list(v);
-        matched &= input
-            .port
-            .is_some_and(|qp| ranges.iter().any(|r| port_in_range(r, qp)));
+        matched = input.port.is_some_and(|candidate| {
+            port.is_some_and(|value| value_as_u16_list(value).contains(&candidate))
+                || range.is_some_and(|value| {
+                    value_as_string_list(value)
+                        .iter()
+                        .any(|r| port_in_range(r, candidate))
+                })
+        });
     }
 
     if matched && let Some(v) = map.get("process_name") {
@@ -211,17 +240,6 @@ fn rule_matches(
             .is_some_and(|qp| paths.iter().any(|p| p.eq_ignore_ascii_case(qp)));
     }
 
-    if matched && map.get("ip_is_private").and_then(|v| v.as_bool()) == Some(true) {
-        has_condition = true;
-        matched &= target_ip.is_some_and(is_private_ip);
-    }
-
-    if matched && let Some(v) = map.get("ip_cidr") {
-        has_condition = true;
-        let cidrs = value_as_string_list(v);
-        matched &= target_ip.is_some_and(|ip| cidrs.iter().any(|c| cidr_contains(c, ip)));
-    }
-
     if matched && let Some(v) = map.get("rule_set") {
         has_condition = true;
         let tags = value_as_string_list(v);
@@ -240,15 +258,7 @@ fn rule_matches(
         matched &= rs_hit;
     }
 
-    if !has_condition {
-        return false;
-    }
-
-    if map.get("invert").and_then(|v| v.as_bool()) == Some(true) {
-        !matched
-    } else {
-        matched
-    }
+    has_condition && (matched != inverted)
 }
 
 fn port_in_range(range: &str, port: u16) -> bool {
@@ -327,6 +337,7 @@ fn resolve_outbound_chain(compiled: &Value, start: &str) -> Vec<String> {
         let next = ob
             .get("default")
             .and_then(|v| v.as_str())
+            .filter(|tag| !tag.is_empty())
             .or_else(|| {
                 ob.get("outbounds")
                     .and_then(|v| v.as_array())
@@ -345,4 +356,44 @@ fn resolve_outbound_chain(compiled: &Value, start: &str) -> Vec<String> {
         }
     }
     chain
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn matches_alternatives_within_logical_rules() {
+        let config = json!({
+            "route": {
+                "final": "direct",
+                "rules": [{
+                    "type": "logical",
+                    "mode": "and",
+                    "rules": [
+                        {"domain": "another.example", "domain_suffix": "corp.example"},
+                        {"port": 443, "port_range": ["8000:8999"]}
+                    ],
+                    "action": "route",
+                    "outbound": "Proxy"
+                }]
+            }
+        });
+        let mut input = RuleLabInput {
+            target: "api.corp.example".into(),
+            port: Some(8443),
+            network: "tcp".into(),
+            process_name: None,
+        };
+        assert_eq!(
+            simulate_rule_lab(&config, &[], &input).final_outbound,
+            "Proxy"
+        );
+        input.port = Some(22);
+        assert_eq!(
+            simulate_rule_lab(&config, &[], &input).final_outbound,
+            "direct"
+        );
+    }
 }

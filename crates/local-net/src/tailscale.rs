@@ -550,6 +550,7 @@ mod tests {
                 interface_name: "utun9".into(),
                 stack: "mixed".into(),
                 pid: Some(1234),
+                mixed_port: None,
             },
             ..Default::default()
         };

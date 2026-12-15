@@ -50,7 +50,7 @@ pub enum OverrideKind {
     JsScript,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OverrideLayer {
     pub id: String,
     pub name: String,
@@ -126,6 +126,8 @@ pub struct KernelUpdateInfo {
     pub release_tag: String,
     pub download_url: String,
     pub asset_name: String,
+    #[serde(default)]
+    pub asset_digest: Option<String>,
     pub has_update: bool,
     pub published_at: Option<String>,
 }
@@ -168,6 +170,10 @@ pub struct TunSettings {
     pub strict_route: bool,
     pub route_exclude_address: Vec<String>,
 }
+
+/// macOS uses the next address of each prefix for return traffic on the TUN.
+pub const TUN_IPV4: &str = "172.19.0.1/30";
+pub const TUN_IPV6: &str = "fd00::1/126";
 
 impl Default for TunSettings {
     fn default() -> Self {
@@ -235,6 +241,13 @@ pub struct HostEntry {
     pub ips: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct InternalDnsSettings {
+    pub enabled: bool,
+    pub server: String,
+    pub suffixes: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DnsOverrideSettings {
     pub enabled: bool,
@@ -246,6 +259,8 @@ pub struct DnsOverrideSettings {
     pub direct_dns: String,
     pub remote_dns: String,
     pub custom_hosts: Vec<HostEntry>,
+    #[serde(default)]
+    pub internal: InternalDnsSettings,
 }
 
 impl Default for DnsOverrideSettings {
@@ -267,6 +282,7 @@ impl Default for DnsOverrideSettings {
             direct_dns: "https://dns.alidns.com/dns-query".to_string(),
             remote_dns: "https://1.1.1.1/dns-query".to_string(),
             custom_hosts: Vec::new(),
+            internal: InternalDnsSettings::default(),
         }
     }
 }

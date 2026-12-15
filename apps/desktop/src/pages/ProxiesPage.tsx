@@ -92,6 +92,7 @@ function formatProtocolLabel(raw?: string | null): string {
 }
 
 interface Props {
+  session: string | null;
   kernelReady: boolean;
   routingMode: RoutingMode;
   activeProfileId: string | null;
@@ -166,6 +167,7 @@ function modeLabel(mode: RoutingMode): string {
 }
 
 export const ProxiesPage: React.FC<Props> = React.memo(({
+  session,
   kernelReady,
   routingMode,
   activeProfileId,
@@ -276,6 +278,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
   }, []);
 
   const handleViewMenuKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     const group = viewMenuGroupRef.current;
     if (!group) return;
     if (e.key === "Escape") {
@@ -317,36 +320,41 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
     }
   };
 
+  const loadVersion = useRef(0);
+  const currentSession = useRef(session);
+  currentSession.current = session;
   const loadLive = async () => {
-    if (!kernelReady) return;
+    if (!session || currentSession.current !== session) return;
+    const version = ++loadVersion.current;
     try {
-      setData(await api.getProxies());
+      const result = await api.getProxies();
+      if (version === loadVersion.current && session === currentSession.current) setData(result);
     } catch (e) {
-      onNotify(formatError(e));
+      if (version === loadVersion.current) onNotify(formatError(e));
     }
   };
 
   const loadPreview = async () => {
-    if (!activeProfileId) {
-      setPreviewData(null);
-      return;
-    }
+    if (!activeProfileId) return;
+    const version = ++loadVersion.current;
     try {
       const out = await api.previewCompile(activeProfileId);
-      setPreviewData(extractStaticProxiesSnapshot(out.compiled_json));
-    } catch {
-      setPreviewData(null);
+      if (version === loadVersion.current) setPreviewData(extractStaticProxiesSnapshot(out.compiled_json));
+    } catch (e) {
+      if (version === loadVersion.current) onNotify(formatError(e));
     }
   };
 
   useEffect(() => {
-    if (kernelReady) {
-      loadLive();
-    } else {
-      setData(null);
-      loadPreview();
-    }
-  }, [kernelReady, activeProfileId]);
+    setData(null);
+    setPreviewData(null);
+    setTimedOutNodes({});
+    setMenu(null);
+    setTestingGroup(null);
+    if (session) void loadLive();
+    else void loadPreview();
+    return () => { loadVersion.current++; };
+  }, [session, activeProfileId]);
 
   const effectiveData = kernelReady ? data : previewData;
 
@@ -415,9 +423,11 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
     if (!ensureKernelForAction()) return;
     try {
       const ms = await api.testProxyDelay(nodeName);
+      if (currentSession.current !== session) return;
       setTimedOutNodes((prev) => ({ ...prev, [nodeName]: !(ms > 0) }));
       await loadLive();
     } catch (err) {
+      if (currentSession.current !== session) return;
       setTimedOutNodes((prev) => ({ ...prev, [nodeName]: true }));
       onNotify(formatError(err));
     }
@@ -429,6 +439,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
     const targets = members.filter((m) => m !== "direct" && m !== "REJECT");
     try {
       const results = await api.testProxiesBatch(targets);
+      if (currentSession.current !== session) return;
       setTimedOutNodes((prev) => {
         const next = { ...prev };
         for (const [name, delay] of Object.entries(results)) {
@@ -440,7 +451,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
     } catch (err) {
       onNotify(formatError(err));
     } finally {
-      setTestingGroup(null);
+      if (currentSession.current === session) setTestingGroup(null);
     }
   };
 
@@ -463,14 +474,14 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
           </div>
           <h2 className="mt-4 text-[15px] font-semibold tracking-tight">暂无可用配置</h2>
           <p className="mt-1 max-w-sm text-[12px] text-[var(--ds-text-secondary)]">
-            请先在「订阅管理」导入 Clash YAML、sing-box JSON 或节点链接，即可在此管理策略组与测速。
+            请先在「订阅服务」导入 Clash YAML、sing-box JSON 或节点链接，即可在此管理策略组与测速。
           </p>
           <button
             type="button"
             onClick={onGoSubscriptions}
             className="mt-5 rounded-full bg-[var(--ds-accent)] px-5 py-2 text-[12.5px] font-medium text-[var(--ds-on-accent)] transition hover:opacity-90"
           >
-            前往订阅管理
+            前往订阅服务
           </button>
         </div>
       </div>
@@ -526,6 +537,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
             title="显示与排序选项"
             onClick={toggleViewMenu}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (e.key === "ArrowDown" || e.key === "Enter" || e.key === " ") {
                 if (e.key === "ArrowDown") {
                   e.preventDefault();
@@ -996,6 +1008,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                             tabIndex={0}
                             onClick={() => handleSelect(group.name, nodeName)}
                             onKeyDown={(e) => {
+                              if (e.target !== e.currentTarget || e.nativeEvent.isComposing || e.keyCode === 229 || e.repeat) return;
                               if (e.key === "Enter" || e.key === " ") {
                                 e.preventDefault();
                                 handleSelect(group.name, nodeName);
@@ -1149,7 +1162,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
 
       {effectiveData && effectiveData.groups.length === 0 && (
         <div className="hig-card rounded-2xl p-10 text-center text-[12px] text-[var(--ds-text-secondary)]">
-          当前配置中未解析出可展示的策略组或代理节点，请前往「覆写」页检查编译后的 sing-box JSON 与告警。
+          当前配置中未解析出可展示的策略组或代理节点，请前往「分流覆写」页检查编译后的 sing-box JSON 与告警。
         </div>
       )}
 

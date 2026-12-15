@@ -1,0 +1,104 @@
+import { useEffect, useState } from "react";
+import { AlertTriangle, CheckCircle2, RefreshCw, ShieldAlert, XCircle } from "lucide-react";
+import { api, formatError } from "../../api";
+import type { DoctorReport, NetworkServiceProxy } from "../../types";
+import { Empty, endpoint } from "./common";
+
+const status = {
+  ok: { label: "正常", Icon: CheckCircle2 },
+  warning: { label: "需留意", Icon: AlertTriangle },
+  error: { label: "异常", Icon: XCircle },
+};
+
+function pacHost(url: string | null) {
+  try { return new URL(url || "").hostname || "已开启"; } catch { return "已开启"; }
+}
+
+function Service({ service: s, hideIp }: { service: NetworkServiceProxy; hideIp: boolean }) {
+  const active = [s.http_enabled && "HTTP", s.https_enabled && "HTTPS", s.socks_enabled && "SOCKS", s.pac_enabled && "PAC"].filter(Boolean);
+  return <details className="act-service">
+    <summary>
+      <strong>{s.service_name}{s.interface_name && " · " + s.interface_name}</strong>
+      <span className="act-muted">{s.is_active ? "使用中" : "未使用"} · {active.join("、") || "未启用代理"}</span>
+    </summary>
+    <dl className="act-facts">
+      {(["http", "https", "socks"] as const).map(key =>
+        <div key={key}><dt>{key.toUpperCase()}</dt><dd>{s[`${key}_enabled`]
+          ? endpoint(s[`${key}_host`], s[`${key}_port`], hideIp) : "关闭"}</dd></div>)}
+      <div><dt>PAC</dt><dd>{s.pac_enabled ? endpoint(pacHost(s.pac_url), null, hideIp) : "关闭"}</dd></div>
+    </dl>
+  </details>;
+}
+
+interface Props {
+  visible: boolean;
+  hideIp: boolean;
+  onLeaks: () => void;
+  onReset: (afterReset: () => void) => void;
+}
+
+export function Doctor({ visible, hideIp, onLeaks, onReset }: Props) {
+  const [refresh, setRefresh] = useState(0);
+  const [report, setReport] = useState<DoctorReport>();
+  const [services, setServices] = useState<NetworkServiceProxy[]>();
+  const [errors, setErrors] = useState<string[]>([]);
+  const [busy, setBusy] = useState(true);
+  const reload = () => setRefresh(n => n + 1);
+
+  useEffect(() => {
+    if (!visible) return;
+    let cancelled = false;
+    setBusy(true);
+    Promise.allSettled([api.runDoctor(), api.listNetworkServices()]).then(([doctor, network]) => {
+      if (cancelled) return;
+      setReport(doctor.status === "fulfilled" ? doctor.value : undefined);
+      setServices(network.status === "fulfilled" ? network.value : undefined);
+      setErrors([
+        doctor.status === "rejected" ? "检查失败 · " + formatError(doctor.reason) : "",
+        network.status === "rejected" ? "无法读取网络服务 · " + formatError(network.reason) : "",
+      ].filter(Boolean));
+      setBusy(false);
+    });
+    return () => { cancelled = true; };
+  }, [visible, refresh]);
+
+  return <>
+    <div className="act-tools">
+      <span className="act-count" role="status">{busy ? "检查中…" : report ?
+        report.checks.length + " 项检查 · " + status[report.overall].label : "检查未完成"}</span>
+      <button className="act-button hig-bezel" onClick={onLeaks}><ShieldAlert size={14} />检测 DNS 与 UDP</button>
+      <button className="act-button hig-bezel" disabled={busy} onClick={reload}><RefreshCw size={13} />重新检查</button>
+      <button className="act-button hig-bezel" onClick={() => onReset(reload)}>还原网络…</button>
+    </div>
+    {busy ? <Empty>正在检查系统代理与网络服务…</Empty> :
+      <div className="act-scroll">
+        <div className="act-stack">
+          {errors.map(error => <p key={error} className="act-danger" role="alert">{error}</p>)}
+          {report && <section className="act-card hig-card">
+            <h3>检查结果</h3>
+            {report.checks.map(c => {
+              const { label, Icon } = status[c.status];
+              return <div key={c.id} className="act-check">
+                <Icon size={16} className={"act-" + c.status} />
+                <div>
+                  <strong>{c.title}</strong>
+                  <dl className="act-facts">
+                    <div><dt>实际</dt><dd>{c.actual}</dd></div>
+                    <div><dt>预期</dt><dd>{c.expected}</dd></div>
+                  </dl>
+                  {c.fix_hint && <p className="mt-1">{c.fix_hint}</p>}
+                </div>
+                <span className="act-muted">{label}</span>
+              </div>;
+            })}
+            {!report.checks.length && <p>暂无检查结果</p>}
+          </section>}
+          {services && <section className="act-card hig-card">
+            <h3>macOS 网络服务</h3>
+            {services.map(s => <Service key={s.service_id} service={s} hideIp={hideIp} />)}
+            {!services.length && <p>未找到网络服务</p>}
+          </section>}
+        </div>
+      </div>}
+  </>;
+}

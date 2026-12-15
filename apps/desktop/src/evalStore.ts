@@ -47,6 +47,7 @@ let state: GlobalEvalState = {
 };
 
 let initialized = false;
+let generation = 0;
 let unlistenEval: (() => void) | null = null;
 let bootFallbackTimer: number | null = null;
 let lastNotifiedGuardEventId: string | null = null;
@@ -99,20 +100,26 @@ function applySnapshot(snap: EvalStateSnapshot, isInitialHydration = false) {
 export function initEvalStore(options?: { enableBootFallback?: boolean }) {
   if (initialized) return;
   initialized = true;
+  const current = ++generation;
+  let receivedEvent = false;
   enableGuardToasts = Boolean(options?.enableBootFallback);
 
   api
     .onEvalState((snap) => {
+      if (generation !== current) return;
+      receivedEvent = true;
       applySnapshot(snap, false);
     })
     .then((un) => {
-      unlistenEval = un;
+      if (generation !== current) un();
+      else unlistenEval = un;
     })
     .catch(() => {});
 
   api
     .getEvalState()
     .then((snap) => {
+      if (generation !== current || receivedEvent) return;
       applySnapshot(snap, true);
       if (
         options?.enableBootFallback &&
@@ -130,6 +137,7 @@ export function initEvalStore(options?: { enableBootFallback?: boolean }) {
       }
     })
     .catch(() => {
+      if (generation !== current || receivedEvent) return;
       state = { ...state, hydrated: true };
       emit();
     });
@@ -230,6 +238,7 @@ export async function setGlobalAiGuard(guard: AutoGuardConfig) {
 }
 
 export function disposeEvalStore() {
+  generation++;
   unlistenEval?.();
   unlistenEval = null;
   if (bootFallbackTimer !== null) {

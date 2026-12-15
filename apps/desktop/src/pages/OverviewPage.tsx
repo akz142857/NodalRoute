@@ -1,10 +1,12 @@
 import React from "react";
 import {
+  Download,
+  FileInput,
+  LoaderCircle,
   Play,
   Square,
   Globe,
   ShieldCheck,
-  AlertTriangle,
   Sparkles,
   RotateCcw,
   RotateCw,
@@ -15,7 +17,6 @@ import {
   Wifi,
 } from "lucide-react";
 import type {
-  KernelVersionRecord,
   LocalNetworkSnapshot,
   ProfileMeta,
   RoutingMode,
@@ -24,11 +25,19 @@ import type {
   TailscaleStatusReport,
 } from "../types";
 import { formatBytes, maskIp } from "../api";
+import { proxyChangeSummary, routingModes, serviceStatus } from "../runtime";
 import { useTelemetry } from "../telemetryStore";
 import { useEvalState } from "../evalStore";
 import { EvalControlBar } from "../components/EvalControlBar";
 import type { AiServiceId } from "../components/AiServiceDetailView";
 import { Sparkline } from "../components/Sparkline";
+
+const badgeTone = {
+  red: "bg-[var(--ds-red)]/14 text-[var(--ds-red)]",
+  amber: "bg-[var(--ds-amber)]/15 text-[var(--ds-amber)]",
+  green: "bg-[var(--ds-green)]/12 text-[var(--ds-green)]",
+  neutral: "text-[var(--ds-text-secondary)]",
+};
 
 const OverviewMemoryTag: React.FC = React.memo(() => {
   const { memoryBytes } = useTelemetry();
@@ -39,11 +48,12 @@ const OverviewMemoryTag: React.FC = React.memo(() => {
 const OverviewLiveTraffic: React.FC<{ connCount: number }> = React.memo(({ connCount }) => {
   const { upPerSec, downPerSec, upHistory, downHistory } = useTelemetry();
   return (
-    <div className="flex items-center gap-4">
+    <div className="overview-throughput flex min-w-0 flex-1 items-center justify-end gap-4">
       <Sparkline upHistory={upHistory} downHistory={downHistory} />
-      <div className="text-right">
+      <div className="shrink-0 text-right">
         <div className="mono text-[12px] font-medium">
-          ↓ {formatBytes(downPerSec)}/s · ↑ {formatBytes(upPerSec)}/s
+          <span className="text-[var(--ds-green)]">↓</span> {formatBytes(downPerSec)}/s ·{" "}
+          <span className="text-[var(--ds-accent)]">↑</span> {formatBytes(upPerSec)}/s
         </div>
         <div className="text-[11px] text-[var(--ds-text-secondary)]">
           {connCount} 个活跃连接
@@ -77,7 +87,8 @@ const ScoreRing: React.FC<{ score: number | null; size?: number; strokeWidth?: n
     <div
       className="relative flex shrink-0 items-center justify-center"
       style={{ width: size, height: size }}
-      aria-hidden="true"
+      role="img"
+      aria-label={score === null ? "暂无评分" : `${score} 分`}
     >
       <svg width={size} height={size} className="-rotate-90">
         <circle
@@ -118,7 +129,6 @@ const ScoreRing: React.FC<{ score: number | null; size?: number; strokeWidth?: n
 interface Props {
   snapshot: RuntimeSnapshot;
   profiles: ProfileMeta[];
-  kernels: KernelVersionRecord[];
   connCount: number;
   busy: boolean;
   downloadingKernel: boolean;
@@ -131,9 +141,7 @@ interface Props {
   onToggleTun: () => void;
   onModeChange: (m: RoutingMode) => void;
   onPanicReset: () => void;
-  onAbandonConflict: () => void;
   onDownloadKernel: () => void;
-  onOpenSettings: () => void;
   onGoProfiles: () => void;
   onGoDiagnostics: (
     section?: "ai" | "exit" | "leaks" | "intel" | "cloudflare" | "matrix",
@@ -148,7 +156,6 @@ interface Props {
 export const OverviewPage: React.FC<Props> = React.memo(({
   snapshot,
   profiles,
-  kernels,
   connCount,
   busy,
   downloadingKernel,
@@ -160,9 +167,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
   onToggleTun,
   onModeChange,
   onPanicReset,
-  onAbandonConflict,
   onDownloadKernel,
-  onOpenSettings,
   onGoProfiles,
   onGoDiagnostics,
   localNetSummary,
@@ -170,25 +175,40 @@ export const OverviewPage: React.FC<Props> = React.memo(({
   stealthSummary,
   onGoLocalNetwork,
 }) => {
-  const { report: evalReport, running: evaluating, intervalMins: autoEvalIntervalMins } = useEvalState();
-  const activeProfile = profiles.find((p) => p.id === snapshot.active_profile_id);
-  const activeKernel = kernels.find((k) => k.id === snapshot.active_kernel_id);
+  const { report: evalReport, running: evaluating, lastError } = useEvalState();
+  const endpoints = evalReport?.services.flatMap(s => s.endpoints) ?? [];
+  const responses = endpoints.filter(e => e.reachable).length;
+  const hasServiceTiming = endpoints.some(e => e.reachable && e.latency_ms != null);
+  const timingHint = (evalReport?.jitter_ms ?? 0) > 80
+    ? "边缘响应波动较大，建议复测。"
+    : (evalReport?.avg_latency_ms ?? 0) > 900
+      ? "响应较慢，可切换节点后对比。"
+      : "点击服务查看访问限制。";
+  const profileId = snapshot.active_profile_id;
+  const activeProfile = profiles.find((p) => p.id === profileId);
   const sysProxyActive = snapshot.system_proxy.status === "active";
+  const proxyChange = snapshot.system_proxy.status === "conflict"
+    ? proxyChangeSummary(snapshot.system_proxy.conflicts)
+    : null;
   const tunActive = snapshot.tun.status === "active";
+  // A background installation publishes the selected ID before the lists refresh.
+  const showSetup = !!snapshot.updated_at && !snapshot.kernel_ready && !tunActive;
+  const needsKernel = showSetup && !snapshot.active_kernel_id;
+  const needsProfile = showSetup && !profileId;
   const cleanVersion =
     snapshot.kernel.status === "running"
       ? snapshot.kernel.kernel_version.replace(/^sing-box\s+/i, "").replace(/^v/i, "")
       : "";
 
   return (
-    <div className="hig-bento-scope mx-auto max-w-3xl space-y-6 pb-4">
+    <div className="hig-bento-scope overview-content mx-auto max-w-3xl">
       {/* Hero Apple Status Card */}
-      <article className="hig-card rounded-2xl p-6">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-4">
+      <article className="hig-card overview-hero rounded-2xl px-6">
+        <div className="flex items-center justify-between gap-4">
+          <div className="flex min-w-0 flex-1 items-center gap-4">
             <div
-              className={`flex h-12 w-12 items-center justify-center rounded-2xl ${
-                snapshot.kernel_ready
+              className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl ${
+                snapshot.kernel_ready || tunActive
                   ? snapshot.traffic_routed
                     ? "bg-[var(--ds-green)]/15 text-[var(--ds-green)]"
                     : "bg-[var(--ds-amber)]/15 text-[var(--ds-amber)]"
@@ -197,7 +217,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
             >
               <span
                 className={`h-3.5 w-3.5 rounded-full ${
-                  snapshot.kernel_ready
+                  snapshot.kernel_ready || tunActive
                     ? snapshot.traffic_routed
                       ? "bg-[var(--ds-green)] shadow-[0_0_12px_var(--ds-green)]"
                       : "bg-[var(--ds-amber)] shadow-[0_0_10px_var(--ds-amber)]"
@@ -205,47 +225,64 @@ export const OverviewPage: React.FC<Props> = React.memo(({
                 }`}
               />
             </div>
-            <div>
+            <div className="min-w-0">
               <h1 className="text-[18px] font-semibold tracking-tight">
-                {snapshot.kernel_ready
+                {tunActive ? "TUN 已启动" : snapshot.kernel_ready
                   ? snapshot.traffic_routed
                     ? "NodalRoute 正在保护网络"
                     : "内核已就绪（尚未接管系统流量）"
                   : "NodalRoute 待机中"}
               </h1>
-              <p className="mt-0.5 text-[12px] text-[var(--ds-text-secondary)]">
-                {snapshot.kernel.status === "running" ? (
-                  <>
-                    sing-box v{cleanVersion} · 127.0.0.1:{snapshot.kernel.mixed_port}
-                    <OverviewMemoryTag />
-                  </>
-                ) : activeProfile ? (
-                  `当前配置：${activeProfile.name}`
-                ) : (
-                  "请先在「订阅」中导入配置或体验示例"
+              <div className="mt-0.5 flex items-center gap-3">
+                <p className="truncate text-[12px] text-[var(--ds-text-secondary)]" title={activeProfile?.name}>
+                  {snapshot.kernel.status === "running" ? (
+                    <>
+                      sing-box v{cleanVersion} · 127.0.0.1:{snapshot.kernel.mixed_port}
+                      <OverviewMemoryTag />
+                    </>
+                  ) : activeProfile ? (
+                    `当前配置：${activeProfile.name}`
+                  ) : !snapshot.updated_at ? (
+                    "正在读取配置…"
+                  ) : needsProfile ? (
+                    "请先在「订阅服务」中导入配置或体验示例"
+                  ) : (
+                    tunActive ? "TUN 正在运行" : "已选择配置"
+                  )}
+                </p>
+                {(needsKernel || needsProfile) && (
+                  <div className="flex shrink-0 items-center gap-2">
+                    {needsKernel && (
+                      <button
+                        type="button"
+                        disabled={downloadingKernel}
+                        aria-busy={downloadingKernel}
+                        onClick={onDownloadKernel}
+                        className="hig-bezel inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-medium disabled:opacity-70"
+                      >
+                        {downloadingKernel
+                          ? <LoaderCircle aria-hidden="true" className="h-3.5 w-3.5 motion-safe:animate-spin" />
+                          : <Download aria-hidden="true" className="h-3.5 w-3.5 text-[var(--ds-accent)]" />}
+                        {downloadingKernel ? "正在下载…" : "下载官方内核"}
+                      </button>
+                    )}
+                    {needsProfile && (
+                      <button
+                        type="button"
+                        onClick={onGoProfiles}
+                        className="hig-bezel inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-medium"
+                      >
+                        <FileInput aria-hidden="true" className="h-3.5 w-3.5 text-[var(--ds-accent)]" />
+                        导入配置
+                      </button>
+                    )}
+                  </div>
                 )}
-                {!activeKernel && (
-                  <button
-                    disabled={downloadingKernel}
-                    onClick={onDownloadKernel}
-                    className="ml-2 text-[var(--ds-accent)] hover:underline disabled:opacity-50"
-                  >
-                    {downloadingKernel ? "正在下载官方内核..." : "一键下载官方 sing-box →"}
-                  </button>
-                )}
-                {!activeProfile && (
-                  <button
-                    onClick={onGoProfiles}
-                    className="ml-2 text-[var(--ds-accent)] hover:underline"
-                  >
-                    导入配置 →
-                  </button>
-                )}
-              </p>
+              </div>
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex shrink-0 items-center gap-2.5">
             {snapshot.kernel_ready ? (
               <>
                 {!snapshot.traffic_routed && (
@@ -278,8 +315,8 @@ export const OverviewPage: React.FC<Props> = React.memo(({
               </>
             ) : (
               <button
-                disabled={busy || !activeProfile}
-                onClick={() => activeProfile && onStartProfile(activeProfile.id)}
+                disabled={busy || !profileId || !snapshot.active_kernel_id}
+                onClick={() => profileId && onStartProfile(profileId)}
                 className="flex items-center gap-2 rounded-full bg-[var(--ds-accent)] px-5 py-2 text-[13px] font-medium text-[var(--ds-on-accent)] transition hover:opacity-90 disabled:opacity-40"
               >
                 <Play className="h-3.5 w-3.5 fill-current" />
@@ -290,17 +327,13 @@ export const OverviewPage: React.FC<Props> = React.memo(({
         </div>
 
         {/* Apple Segmented Mode Control */}
-        <div className="mt-5 flex flex-wrap items-center justify-between gap-4 border-t hig-hairline pt-4">
+        <div className="overview-modes flex items-center justify-between gap-4 border-t hig-hairline">
           <div className="inline-flex rounded-lg bg-black/6 p-0.5 text-[12px] dark:bg-white/8">
-            {(
-              [
-                ["rule", "规则分流"],
-                ["global", "全局代理"],
-                ["direct", "全局直连"],
-              ] as const
-            ).map(([m, label]) => (
+            {routingModes.map(([m, label, hint]) => (
               <button
                 key={m}
+                title={hint}
+                aria-pressed={snapshot.routing_mode === m}
                 onClick={() => onModeChange(m)}
                 className={`rounded-md px-3.5 py-1 font-medium transition ${
                   snapshot.routing_mode === m
@@ -317,7 +350,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
         </div>
       </article>
 
-      {/* Contextual Error / Conflict Alerts (only visible when needed) */}
+      {/* Operation errors */}
       {snapshot.last_error && (
         <div className="rounded-xl border border-[var(--ds-amber)]/40 bg-[var(--ds-amber)]/10 p-4 text-[13px]">
           <div className="flex items-center justify-between">
@@ -341,40 +374,6 @@ export const OverviewPage: React.FC<Props> = React.memo(({
         </div>
       )}
 
-      {snapshot.system_proxy.status === "conflict" && (
-        <div className="rounded-xl border border-[var(--ds-red)]/40 bg-[var(--ds-red)]/10 p-4 text-[13px]">
-          <div className="flex items-center justify-between">
-            <span className="flex items-center gap-2 font-medium text-[var(--ds-red)]">
-              <AlertTriangle className="h-4 w-4" />
-              检测到外部工具修改了系统代理（已保留现场，绝不强行覆盖）
-            </span>
-            <div className="flex shrink-0 items-center gap-2">
-              <button
-                onClick={onAbandonConflict}
-                className="rounded-md border hig-hairline bg-[var(--ds-surface)] px-3 py-1 text-xs font-medium hover:opacity-85"
-                title="清除 NodalRoute 代理账本，保持外部 VPN/代理现状"
-              >
-                放弃接管（保留外部）
-              </button>
-              <button
-                onClick={onPanicReset}
-                className="rounded-md bg-[var(--ds-red)] px-3 py-1 text-xs font-medium text-white"
-              >
-                强制还原网络
-              </button>
-            </div>
-          </div>
-          <ul className="mt-2 space-y-1 text-[11px] text-[var(--ds-text-secondary)]">
-            {snapshot.system_proxy.conflicts.map((c, idx) => (
-              <li key={idx} className="mono">
-                {c.service_name} · {c.field}: 写入={c.written_value} | 当前={c.current_value} | 原值=
-                {c.original_value}
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
-
       {/* Section 1: Apple System Settings Grouped Takeover Controls */}
       <section aria-labelledby="sec-takeover">
         <div className="mb-2 flex items-center justify-between px-1">
@@ -395,7 +394,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
 
         <div className="hig-card overflow-hidden rounded-2xl">
           {/* Row 1: macOS System Proxy */}
-          <div className="flex items-center justify-between gap-4 px-4 py-3.5 transition-colors hover:bg-[var(--ds-row-hover)]">
+          <div className="flex items-center justify-between gap-4 overview-row px-4 transition-colors hover:bg-[var(--ds-row-hover)]">
             <div className="flex min-w-0 items-center gap-3.5">
               <div
                 className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] transition-colors ${
@@ -407,39 +406,58 @@ export const OverviewPage: React.FC<Props> = React.memo(({
                 <Globe className="h-4 w-4" />
               </div>
               <div className="min-w-0">
-                <div className="flex items-center gap-2 text-[13px] font-medium tracking-[-0.01em]">
+                <div className="flex flex-wrap items-center gap-2 text-[13px] font-medium tracking-[-0.01em]">
                   <span>接管 macOS 系统代理</span>
-                  {!snapshot.kernel_ready && !sysProxyActive && (
+                  {proxyChange ? (
+                    <span className="inline-flex items-center gap-1.5 text-[11px] font-normal text-[var(--ds-text-secondary)]">
+                      <span aria-hidden="true" className="size-1.5 rounded-full bg-[var(--ds-amber)]" />
+                      未接管
+                    </span>
+                  ) : !snapshot.kernel_ready && !sysProxyActive && (
                     <span className="rounded-md bg-black/5 px-1.5 py-0.5 text-[10px] font-normal text-[var(--ds-text-secondary)] dark:bg-white/8">
                       待内核启动
                     </span>
                   )}
                 </div>
-                <p className="mt-0.5 truncate text-[11.5px] text-[var(--ds-text-secondary)]">
-                  {sysProxyActive
-                    ? `已接管 ${snapshot.system_proxy.status === "active" ? snapshot.system_proxy.services.join("、") : "活跃接口"}，退出自动还原原 PAC 与 Bypass`
-                    : "自动追踪默认路由接口，写前持久化原值并在异常崩溃后自愈"}
+                <p id="proxy-status" role="status" className="mt-0.5 wrap-anywhere text-[11.5px] text-[var(--ds-text-secondary)]">
+                  {proxyChange ?? (snapshot.system_proxy.status === "active"
+                    ? `已接管 ${snapshot.system_proxy.services.join("、")}`
+                    : "让使用系统代理的应用通过 NodalRoute 连接网络。")}
                 </p>
               </div>
             </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={sysProxyActive}
-              aria-label="接管 macOS 系统代理"
-              disabled={busy || (!snapshot.kernel_ready && !sysProxyActive)}
-              onClick={onToggleSystemProxy}
-              className="hig-switch"
-            >
-              <span className="hig-switch-thumb" />
-            </button>
+            {proxyChange ? (
+              <button
+                type="button"
+                aria-haspopup="dialog"
+                aria-describedby="proxy-status"
+                disabled={busy}
+                onClick={onToggleSystemProxy}
+                className="hig-bezel h-7 shrink-0 rounded-lg px-3 text-xs font-medium disabled:opacity-50"
+              >
+                代理选项…
+              </button>
+            ) : (
+              <button
+                type="button"
+                role="switch"
+                aria-checked={sysProxyActive}
+                aria-label="接管 macOS 系统代理"
+                aria-describedby="proxy-status"
+                disabled={busy || (!snapshot.kernel_ready && !sysProxyActive)}
+                onClick={onToggleSystemProxy}
+                className="hig-switch"
+              >
+                <span className="hig-switch-thumb" />
+              </button>
+            )}
           </div>
 
           {/* Apple Inset Hairline Separator */}
           <div className="ml-[58px] h-px bg-[var(--ds-separator)]" />
 
           {/* Row 2: TUN Virtual Interface */}
-          <div className="flex items-center justify-between gap-4 px-4 py-3.5 transition-colors hover:bg-[var(--ds-row-hover)]">
+          <div className="flex items-center justify-between gap-4 overview-row px-4 transition-colors hover:bg-[var(--ds-row-hover)]">
             <div className="flex min-w-0 items-center gap-3.5">
               <div
                 className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] transition-colors ${
@@ -479,22 +497,6 @@ export const OverviewPage: React.FC<Props> = React.memo(({
             </button>
           </div>
         </div>
-
-        {/* Apple Inset Section Footnote */}
-        <div className="mt-2 flex flex-wrap items-center justify-between gap-2 px-1.5">
-          <p className="hig-footnote flex items-center gap-1.5">
-            <Sparkles className="h-3 w-3 shrink-0 text-[var(--ds-accent)]/80" />
-            <span>sing-box 自适配模式 · 自动避让端口冲突 · 四大核心 AI 稳定路由</span>
-          </p>
-          <button
-            type="button"
-            onClick={onOpenSettings}
-            className="inline-flex items-center gap-0.5 text-[11px] font-medium text-[var(--ds-accent)] hover:underline"
-          >
-            高级设置 ⌘,
-            <ChevronRight className="h-3 w-3" />
-          </button>
-        </div>
       </section>
 
       {/* Section 2: Apple Bento Network & 4-Core-AI Empirical Evaluation */}
@@ -509,7 +511,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
               onClick={() => onGoDiagnostics("ai")}
               className="inline-flex items-center gap-0.5 pl-1 text-[11px] font-medium text-[var(--ds-accent)] hover:underline"
             >
-              检测中心
+              网络检测
               <ChevronRight className="h-3 w-3" />
             </button>
           }
@@ -520,39 +522,28 @@ export const OverviewPage: React.FC<Props> = React.memo(({
           <button
             type="button"
             onClick={() => onGoDiagnostics("exit")}
-            className="hig-row-btn group flex w-full items-center justify-between gap-4 px-5 py-4 text-left"
+            className="hig-row-btn group flex w-full items-center justify-between gap-4 overview-row px-5 text-left"
           >
             <div className="flex min-w-0 items-center gap-3.5">
               <ScoreRing score={evalReport ? evalReport.network_score : null} size={46} strokeWidth={3.5} />
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
                   <span className="text-[13.5px] font-semibold tracking-[-0.01em]">出口网络综合</span>
-                  {evalReport?.network_label && (
-                    <span
-                      className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                        evalReport.network_score >= 85
-                          ? "bg-[var(--ds-green)]/14 text-[var(--ds-green)]"
-                          : evalReport.network_score >= 70
-                            ? "bg-[var(--ds-accent)]/14 text-[var(--ds-accent)]"
-                            : evalReport.network_score >= 50
-                              ? "bg-[var(--ds-amber)]/14 text-[var(--ds-amber)]"
-                              : "bg-[var(--ds-red)]/14 text-[var(--ds-red)]"
-                      }`}
-                    >
-                      {evalReport.network_label}
+                  {evalReport && (
+                    <span className="shrink-0 rounded-full bg-black/5 px-2 py-0.5 text-[10.5px] font-medium text-[var(--ds-text-secondary)] dark:bg-white/8"
+                      title="本次探测是否显式连接本地代理端口。最终出口取决于实际分流规则。">
+                      {evalReport.via_proxy ? "经代理端口" : "系统网络"}
                     </span>
                   )}
                 </div>
-                <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] text-[var(--ds-text-secondary)]">
-                  <span className="mono text-[var(--ds-text-primary)]/90">
+                <div className="mt-0.5 flex items-center gap-2 text-[11.5px] text-[var(--ds-text-secondary)]">
+                  <span className="mono truncate text-[var(--ds-text-primary)]/90">
                     {evalReport?.exit_geo
                       ? `${maskIp(evalReport.exit_geo.ip, hideIp)} · ${evalReport.exit_geo.country_code ?? "-"}`
-                      : evaluating || autoEvalIntervalMins > 0
-                        ? "正在实测双出口与 IP 纯净度..."
-                        : "点击右上角「刷新」开始 5 层实证评估"}
+                      : evalReport ? "未获取到出口地址" : evaluating ? "正在检测出口…" : "点击刷新开始检测"}
                   </span>
                   {evalReport?.exit_geo?.org && (
-                    <span className="truncate opacity-80">· {evalReport.exit_geo.org}</span>
+                    <span className="max-w-[45%] truncate opacity-80">· {evalReport.exit_geo.org}</span>
                   )}
                 </div>
               </div>
@@ -567,18 +558,21 @@ export const OverviewPage: React.FC<Props> = React.memo(({
                       <div className="mono text-[11.5px] font-medium">CF {evalReport.cloudflare_colo}</div>
                     </div>
                   )}
-                  {evalReport.avg_latency_ms !== null && (
-                    <div>
-                      <div className="text-[10px] text-[var(--ds-text-secondary)]">延迟抖动</div>
-                      <div className="mono text-[11.5px] font-medium">
-                        {evalReport.avg_latency_ms}ms
-                        {evalReport.jitter_ms !== null ? ` ±${evalReport.jitter_ms}` : ""}
-                      </div>
+                  {evalReport.avg_latency_ms != null && (
+                    <div title={hasServiceTiming ? "有响应的 AI 探测端点平均耗时，包含连接建立时间" : "没有可用的 AI 端点耗时，显示 Cloudflare 探测耗时"}>
+                      <div className="text-[10px] text-[var(--ds-text-secondary)]">{hasServiceTiming ? "平均响应" : "边缘响应"}</div>
+                      <div className="mono text-[11.5px] font-medium">{evalReport.avg_latency_ms} ms</div>
                     </div>
                   )}
-                  {evalReport.proxycheck_risk !== null && (
+                  {evalReport.jitter_ms != null && (
+                    <div title="预热后两次 Cloudflare 请求的耗时差，越小越稳定">
+                      <div className="text-[10px] text-[var(--ds-text-secondary)]">边缘波动</div>
+                      <div className="mono text-[11.5px] font-medium">{evalReport.jitter_ms} ms</div>
+                    </div>
+                  )}
+                  {evalReport.proxycheck_risk != null && (
                     <div>
-                      <div className="text-[10px] text-[var(--ds-text-secondary)]">商业风险</div>
+                      <div className="text-[10px] text-[var(--ds-text-secondary)]">IP 风险</div>
                       <div
                         className={`mono text-[11.5px] font-semibold ${
                           evalReport.proxycheck_risk >= 66
@@ -640,21 +634,14 @@ export const OverviewPage: React.FC<Props> = React.memo(({
               ] as const
             ).map((pillar) => {
               const svc = evalReport?.services.find((s) => s.id === pillar.id);
-              const apiEp = svc?.endpoints.find((e) => e.host.includes(pillar.apiHost));
-              const statusBadge = !svc
-                ? null
-                : !svc.region_supported
-                  ? { text: "区域受限", cls: "bg-[var(--ds-red)]/14 text-[var(--ds-red)]" }
-                  : svc.cf_challenged
-                    ? { text: "WAF 挑战", cls: "bg-[var(--ds-amber)]/15 text-[var(--ds-amber)]" }
-                    : { text: "已放行", cls: "bg-[var(--ds-green)]/12 text-[var(--ds-green)]" };
-
+              const apiEp = svc?.endpoints.find((e) => e.host === pillar.apiHost);
+              const statusBadge = svc && serviceStatus(svc);
               return (
                 <button
                   key={pillar.id}
                   type="button"
                   onClick={() => onGoDiagnostics("ai", pillar.id)}
-                  className="hig-grid-cell group flex items-center gap-3.5 px-4 py-3.5 text-left"
+                  className="hig-grid-cell group flex items-center gap-3.5 overview-row px-4 text-left"
                 >
                   <ScoreRing score={pillar.score} size={40} strokeWidth={3.5} />
                   <div className="min-w-0 flex-1">
@@ -667,7 +654,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
                       </div>
                       {statusBadge && (
                         <span
-                          className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium ${statusBadge.cls}`}
+                          className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium ${badgeTone[statusBadge.tone]}`}
                         >
                           {statusBadge.text}
                         </span>
@@ -690,9 +677,9 @@ export const OverviewPage: React.FC<Props> = React.memo(({
                         </>
                       ) : (
                         <span>
-                          {evaluating || autoEvalIntervalMins > 0
+                          {evaluating
                             ? `${pillar.vendor} · 正在实测端点...`
-                            : `${pillar.vendor} · 核心稳定保障`}
+                            : `${pillar.vendor} · 待检测`}
                         </span>
                       )}
                     </div>
@@ -705,7 +692,11 @@ export const OverviewPage: React.FC<Props> = React.memo(({
         </article>
 
         <p className="hig-footnote mt-2 px-1.5">
-          实测 WAF 挑战、商业 IP 风险、DNSBL 黑名单与延迟抖动；切换节点或分流模式时自动复测。
+          {lastError && !evaluating
+            ? evalReport ? "刷新失败，仍显示上次检测结果。请稍后重试。" : "检测失败，请检查网络后刷新。"
+            : endpoints.length
+              ? `本次 ${responses}/${endpoints.length} 个 AI 端点有响应（含需验证的请求）。${timingHint}`
+              : "点击服务查看响应时间、地区支持和访问限制。"}
         </p>
       </section>
 
@@ -732,7 +723,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
               <button
                 type="button"
                 onClick={() => onGoLocalNetwork("local")}
-                className="hig-grid-cell group flex flex-col justify-between p-4 text-left"
+                className="hig-grid-cell group flex flex-col justify-between overview-row px-4 text-left"
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="flex items-center gap-2 text-[11.5px] font-medium text-[var(--ds-text-secondary)]">
@@ -744,7 +735,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
                   <ChevronRight className="h-3.5 w-3.5 text-[var(--ds-text-secondary)]/40 transition-all group-hover:translate-x-0.5 group-hover:text-[var(--ds-text-secondary)]" />
                 </div>
                 <div className="mono mt-2.5 truncate text-[13px] font-semibold tracking-tight">
-                  {localNetSummary?.primary_interface ?? "--"} · {localNetSummary?.gateway?.ip ?? "无网关"}
+                  {localNetSummary?.primary_interface ?? "--"} · {localNetSummary?.gateway?.ip ? maskIp(localNetSummary.gateway.ip, hideIp) : localNetSummary ? "无网关" : "待检测"}
                 </div>
                 <div
                   className={`mt-1 truncate text-[11px] ${
@@ -769,7 +760,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
               <button
                 type="button"
                 onClick={() => onGoLocalNetwork("tailscale")}
-                className="hig-grid-cell group flex flex-col justify-between p-4 text-left"
+                className="hig-grid-cell group flex flex-col justify-between overview-row px-4 text-left"
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="flex items-center gap-2 text-[11.5px] font-medium text-[var(--ds-text-secondary)]">
@@ -789,15 +780,15 @@ export const OverviewPage: React.FC<Props> = React.memo(({
                       ? tailscaleSummary.running
                         ? `在线 · ${tailscaleSummary.online_peer_count} 节点`
                         : tailscaleSummary.backend_state
-                      : "未安装"}
+                      : tailscaleSummary ? "未安装" : "待检测"}
                   </span>
                 </div>
                 <div className="mt-1 truncate text-[11px] text-[var(--ds-text-secondary)]">
-                  {tailscaleSummary?.active_exit_node_name
-                    ? `Exit Node: ${tailscaleSummary.active_exit_node_name}`
-                    : tailscaleSummary?.installed && tailscaleSummary.running
-                      ? "与 sing-box 零冲突协同"
-                      : "支持优先原生组网接入"}
+                  {tailscaleSummary?.conflict_warnings.length
+                    ? `${tailscaleSummary.conflict_warnings.length} 条网络提示 · 查看详情`
+                    : tailscaleSummary?.active_exit_node_name
+                      ? `出口节点 · ${tailscaleSummary.active_exit_node_name}`
+                      : "查看组网与路由"}
                 </div>
               </button>
 
@@ -805,7 +796,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
               <button
                 type="button"
                 onClick={() => onGoLocalNetwork("stealth")}
-                className="hig-grid-cell group flex flex-col justify-between p-4 text-left"
+                className="hig-grid-cell group flex flex-col justify-between overview-row px-4 text-left"
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="flex items-center gap-2 text-[11.5px] font-medium text-[var(--ds-text-secondary)]">

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   CloudDownload,
@@ -66,8 +66,8 @@ function sourceLabel(src: string): string {
 const TrendChart: React.FC<{
   points: EvalHistorySnapshot["points"];
   threshold: number;
-}> = React.memo(({ points, threshold }) => {
-  const recent = points.slice(-48);
+  hideIp: boolean;
+}> = React.memo(({ points: recent, threshold, hideIp }) => {
   if (recent.length === 0) {
     return (
       <div className="py-6 text-center text-[11.5px] text-[var(--ds-text-secondary)]">
@@ -83,12 +83,15 @@ const TrendChart: React.FC<{
   const plotW = W - padX * 2;
   const plotH = H - padY * 2;
 
-  const toX = (idx: number) =>
-    recent.length === 1 ? padX + plotW / 2 : padX + (idx / (recent.length - 1)) * plotW;
+  const times = recent.map(p => Date.parse(p.timestamp));
+  const start = times[0];
+  const span = times[times.length - 1] - start;
+  const toX = (idx: number) => padX + plotW * (span > 0 ? (times[idx] - start) / span : 0.5);
   const toY = (score: number) => padY + ((100 - Math.max(0, Math.min(100, score))) / 100) * plotH;
 
+  // Match the integer mean used by compute_node_eval_stats in the orchestrator.
   const aiSeries = recent.map((p) =>
-    Math.round((p.claude_score + p.gpt_score + p.gemini_score + p.antigravity_score) / 4),
+    Math.floor((p.claude_score + p.gpt_score + p.gemini_score + p.antigravity_score) / 4),
   );
   const netSeries = recent.map((p) => p.network_score);
 
@@ -96,14 +99,17 @@ const TrendChart: React.FC<{
     vals.map((v, i) => `${i === 0 ? "M" : "L"}${toX(i).toFixed(1)},${toY(v).toFixed(1)}`).join(" ");
 
   const threshY = toY(threshold);
-  const firstTime = recent[0]?.timestamp ? new Date(recent[0].timestamp) : null;
-  const lastTime = recent[recent.length - 1]?.timestamp
-    ? new Date(recent[recent.length - 1].timestamp)
-    : null;
-  const fmtHM = (d: Date | null) =>
-    d && !Number.isNaN(d.getTime())
-      ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
-      : "";
+  const clock = new Intl.DateTimeFormat([], { hour: "2-digit", minute: "2-digit", hour12: false });
+  const labels = times.map(time => clock.format(time));
+  const sampleTitle = (i: number) => {
+    const sample = recent[i];
+    const node = sample.active_ai_node;
+    return [
+      labels[i], `AI 均值 ${aiSeries[i]}`, `网络 ${sample.network_score}`,
+      node && node === sample.exit_ip ? maskIp(node, hideIp) : node,
+      sample.cf_challenged && "WAF 挑战",
+    ].filter(Boolean).join(" · ");
+  };
 
   return (
     <div className="space-y-2">
@@ -182,12 +188,10 @@ const TrendChart: React.FC<{
             key={`${p.timestamp}-${i}`}
             cx={toX(i)}
             cy={toY(aiSeries[i])}
-            r={recent.length <= 20 || p.cf_challenged ? 3 : 2}
+            r={recent.length <= 20 ? 3 : recent.length <= 100 ? 2 : 1}
             fill={p.cf_challenged ? "var(--ds-amber)" : "var(--ds-green)"}
           >
-            <title>
-              {`${fmtHM(new Date(p.timestamp))} · AI 均值 ${aiSeries[i]} · 网络 ${p.network_score}${p.active_ai_node ? ` · ${p.active_ai_node}` : ""}${p.cf_challenged ? " (WAF 挑战)" : ""}`}
-            </title>
+            <title>{sampleTitle(i)}</title>
           </circle>
         ))}
       </svg>
@@ -204,11 +208,11 @@ const TrendChart: React.FC<{
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="h-0.5 w-3 border-t border-dashed border-[var(--ds-amber)]" />
-            守护阈值 ({threshold})
+            单项守护阈值 ({threshold})
           </span>
         </div>
         <div className="mono tabular-nums">
-          {fmtHM(firstTime)} — {fmtHM(lastTime)} · {points.length} 条采样
+          {labels[0]}{recent.length > 1 && ` – ${labels[labels.length - 1]}`} · {recent.length} 次采样
         </div>
       </div>
     </div>
@@ -238,16 +242,13 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
   const [remoteUseProxy, setRemoteUseProxy] = useState(true);
   const [policyBusy, setPolicyBusy] = useState(false);
 
-  const loadHistory = useCallback(() => {
-    api
-      .getEvalHistory()
-      .then(setHistory)
-      .catch(() => {});
-  }, []);
-
+  const historyRequest = useRef(0);
   useEffect(() => {
-    loadHistory();
-  }, [loadHistory, report?.generated_at, lastGuardEvent?.id]);
+    const request = ++historyRequest.current;
+    api.getEvalHistory().then(data => {
+      if (historyRequest.current === request) setHistory(data);
+    }).catch(() => {});
+  }, [report?.generated_at, lastGuardEvent?.id]);
 
   const openPolicySheet = async () => {
     setPolicySheetOpen(true);
@@ -313,6 +314,7 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
   const handleClearHistory = async () => {
     try {
       const empty = await api.clearEvalHistory();
+      historyRequest.current++;
       setHistory(empty);
       onNotify("已清空 24 小时评估趋势与节点统计记录");
     } catch (e) {
@@ -377,7 +379,7 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Activity className="h-4 w-4 text-[var(--ds-green)]" />
-            <span className="text-[13px] font-semibold">24 小时评估趋势与节点纯净榜</span>
+            <span className="text-[13px] font-semibold">近 24 小时评估趋势</span>
           </div>
           {history.points.length > 0 && (
             <button
@@ -392,12 +394,12 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
           )}
         </div>
 
-        <TrendChart points={history.points} threshold={guard.threshold} />
+        <TrendChart points={history.points} threshold={guard.threshold} hideIp={hideIp} />
 
         {history.node_stats.length > 0 && (
           <div className="mt-4 border-t border-[var(--ds-separator)] pt-3">
             <div className="mb-2 text-[11px] font-medium text-[var(--ds-text-secondary)]">
-              近 24 小时各节点实证统计（自动优先用于智能守护选路）
+              按 AI 均分排序 · 未识别节点时按出口 IP 统计
             </div>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
               {history.node_stats.slice(0, 6).map((st) => (
@@ -406,11 +408,17 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
                   className="flex items-center justify-between gap-2 rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-surface)]/75 px-3 py-2"
                 >
                   <div className="min-w-0">
-                    <div className="truncate text-[12px] font-semibold">{st.node_name}</div>
-                    <div className="mono mt-0.5 truncate text-[10px] text-[var(--ds-text-secondary)]">
-                      {st.exit_ip ? maskIp(st.exit_ip, hideIp) : "-"} · {st.sample_count} 次 · WAF{" "}
-                      {Math.round(st.waf_trigger_rate * 100)}%
+                    <div className="truncate text-[12px] font-semibold">
+                      {st.node_name === st.exit_ip ? maskIp(st.exit_ip, hideIp) : st.node_name}
                     </div>
+                    <div className="mt-0.5 text-[10.5px] tabular-nums text-[var(--ds-text-secondary)]">
+                      {st.sample_count} 次采样 · WAF 挑战 {Math.round(st.waf_trigger_rate * 100)}%
+                    </div>
+                    {st.exit_ip && st.exit_ip !== st.node_name && (
+                      <div className="mono mt-0.5 truncate text-[10px] text-[var(--ds-text-secondary)]">
+                        {maskIp(st.exit_ip, hideIp)}
+                      </div>
+                    )}
                   </div>
                   <div className="shrink-0 text-right">
                     <div className={`mono text-[15px] font-bold ${scoreTone(st.avg_ai_score)}`}>

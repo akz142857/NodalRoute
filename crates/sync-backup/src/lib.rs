@@ -16,8 +16,11 @@ static UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid uuid regex")
 });
 
+static URL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)[a-z][a-z0-9+.-]*://[^\s"'<>]+"#).expect("valid URL regex"));
+
 static TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(token|secret|password|bearer)[=:\s]+[^\s&,\x22]+")
+    Regex::new(r#"(?i)(token|secret|password|api[_-]?key|authorization|bearer|basic)["']?[=:\s]+["']?(?:(?:bearer|basic)\s+)?[^\s&,\x22']+"#)
         .expect("valid token regex")
 });
 
@@ -37,26 +40,54 @@ pub fn store_secret(vault_dir: &Path, account: &str, secret: &str) -> RouteResul
         return Ok(());
     }
 
-    let fallback_dir = vault_dir.join(".secrets");
-    std::fs::create_dir_all(&fallback_dir).map_err(|e| {
-        RouteError::new(FailureStage::KeychainIo, "Failed creating secret fallback dir")
-            .with_detail(e.to_string())
-    })?;
-    let path = fallback_dir.join(sanitize_filename(account));
-    std::fs::write(&path, secret.as_bytes()).map_err(|e| {
-        RouteError::new(FailureStage::KeychainIo, "Failed writing fallback secret")
-            .with_detail(e.to_string())
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    save_fallback_secret(vault_dir, account, secret)
+}
+
+fn secret_error(error: std::io::Error) -> RouteError {
+    RouteError::new(FailureStage::KeychainIo, "Private secret storage failed")
+        .with_detail(error.to_string())
+}
+
+fn fallback_path(vault: &Path, account: &str) -> RouteResult<std::path::PathBuf> {
+    let dir = vault.join(".secrets");
+    let path = dir.join(sanitize_filename(account));
+    for node in [&dir, &path] {
+        match std::fs::symlink_metadata(node) {
+            Ok(meta) if meta.is_symlink() => {
+                return Err(RouteError::new(
+                    FailureStage::KeychainIo,
+                    "Refusing symlink in private secret storage",
+                ));
+            }
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(secret_error(error));
+            }
+            _ => {}
+        }
     }
+    Ok(path)
+}
+
+fn save_fallback_secret(vault: &Path, account: &str, secret: &str) -> RouteResult<()> {
+    use std::io::Write;
+    use std::os::unix::fs::DirBuilderExt;
+    let path = fallback_path(vault, account)?;
+    let dir = vault.join(".secrets");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .map_err(secret_error)?;
+    let mut file = tempfile::NamedTempFile::new_in(&dir).map_err(secret_error)?;
+    file.write_all(secret.as_bytes()).map_err(secret_error)?;
+    file.as_file().sync_all().map_err(secret_error)?;
+    file.persist(path).map_err(|err| secret_error(err.error))?;
     Ok(())
 }
 
 pub fn load_secret(vault_dir: &Path, account: &str) -> RouteResult<Option<String>> {
-    if let Ok(bytes) = security_framework::passwords::get_generic_password(KEYCHAIN_SERVICE, account)
+    if let Ok(bytes) =
+        security_framework::passwords::get_generic_password(KEYCHAIN_SERVICE, account)
         && let Ok(s) = String::from_utf8(bytes.to_vec())
     {
         return Ok(Some(s));
@@ -75,8 +106,8 @@ pub fn load_secret(vault_dir: &Path, account: &str) -> RouteResult<Option<String
         return Ok(Some(s));
     }
 
-    let path = vault_dir.join(".secrets").join(sanitize_filename(account));
-    if !path.exists() {
+    let path = fallback_path(vault_dir, account)?;
+    if !path.try_exists().map_err(secret_error)? {
         return Ok(None);
     }
     let s = std::fs::read_to_string(&path).map_err(|e| {
@@ -88,14 +119,22 @@ pub fn load_secret(vault_dir: &Path, account: &str) -> RouteResult<Option<String
 
 pub fn delete_secret(vault_dir: &Path, account: &str) {
     let _ = security_framework::passwords::delete_generic_password(KEYCHAIN_SERVICE, account);
-    let _ = security_framework::passwords::delete_generic_password(LEGACY_KEYCHAIN_SERVICE, account);
-    let path = vault_dir.join(".secrets").join(sanitize_filename(account));
-    let _ = std::fs::remove_file(path);
+    let _ =
+        security_framework::passwords::delete_generic_password(LEGACY_KEYCHAIN_SERVICE, account);
+    if let Ok(path) = fallback_path(vault_dir, account) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 fn sanitize_filename(name: &str) -> String {
     name.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 
@@ -106,12 +145,21 @@ pub fn redact_config_json(val: &Value) -> Value {
         Value::Object(map) => {
             let mut out = serde_json::Map::new();
             for (k, v) in map {
-                let lower = k.to_lowercase();
+                let lower = k.to_ascii_lowercase().replace('-', "_");
                 if matches!(
                     lower.as_str(),
                     "secret"
                         | "password"
-                        | "obfs-password"
+                        | "key"
+                        | "cookie"
+                        | "authorization"
+                        | "proxy_authorization"
+                        | "api_key"
+                        | "auth"
+                        | "headers"
+                        | "url"
+                        | "username"
+                        | "access_token"
                         | "obfs_password"
                         | "uuid"
                         | "token"
@@ -129,16 +177,16 @@ pub fn redact_config_json(val: &Value) -> Value {
             Value::Object(out)
         }
         Value::Array(arr) => Value::Array(arr.iter().map(redact_config_json).collect()),
+        Value::String(text) => Value::String(redact_diagnostic_text(text)),
         other => other.clone(),
     }
 }
 
 /// Redacts Bearer tokens, UUIDs, and query token parameters from diagnostic logs using precompiled regexes.
 pub fn redact_diagnostic_text(input: &str) -> String {
-    let step1 = UUID_RE.replace_all(input, "[REDACTED-UUID]");
-    TOKEN_RE
-        .replace_all(&step1, "$1=[REDACTED]")
-        .into_owned()
+    let urls = URL_RE.replace_all(input, "[REDACTED-URL]");
+    let step1 = UUID_RE.replace_all(&urls, "[REDACTED-UUID]");
+    TOKEN_RE.replace_all(&step1, "$1=[REDACTED]").into_owned()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -161,6 +209,7 @@ pub struct EncryptedBackupEnvelope {
 }
 
 const BACKUP_FORMAT: &str = "nodalroute-e2e-v1";
+const BACKUP_KDF: &str = "pbkdf2-hmac-sha256";
 const BACKUP_KDF_ITERATIONS: u32 = 100_000;
 
 /// Encrypts a `BackupBundle` using PBKDF2-HMAC-SHA256 (100k iterations) + AES-256-GCM.
@@ -183,12 +232,10 @@ pub fn encrypt_backup_bundle(
     let rng = SystemRandom::new();
     let mut salt = [0u8; 16];
     let mut nonce_bytes = [0u8; NONCE_LEN];
-    rng.fill(&mut salt).map_err(|_| {
-        RouteError::new(FailureStage::BackupSync, "CSPRNG failed generating salt")
-    })?;
-    rng.fill(&mut nonce_bytes).map_err(|_| {
-        RouteError::new(FailureStage::BackupSync, "CSPRNG failed generating nonce")
-    })?;
+    rng.fill(&mut salt)
+        .map_err(|_| RouteError::new(FailureStage::BackupSync, "CSPRNG failed generating salt"))?;
+    rng.fill(&mut nonce_bytes)
+        .map_err(|_| RouteError::new(FailureStage::BackupSync, "CSPRNG failed generating nonce"))?;
 
     let mut key_bytes = [0u8; 32];
     pbkdf2::derive(
@@ -200,7 +247,10 @@ pub fn encrypt_backup_bundle(
     );
 
     let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes).map_err(|_| {
-        RouteError::new(FailureStage::BackupSync, "Failed initializing AES-256-GCM key")
+        RouteError::new(
+            FailureStage::BackupSync,
+            "Failed initializing AES-256-GCM key",
+        )
     })?;
     let key = LessSafeKey::new(unbound);
     let nonce = Nonce::assume_unique_for_key(nonce_bytes);
@@ -214,7 +264,7 @@ pub fn encrypt_backup_bundle(
     let b64 = base64::engine::general_purpose::STANDARD;
     Ok(EncryptedBackupEnvelope {
         format: BACKUP_FORMAT.to_string(),
-        kdf: "pbkdf2-hmac-sha256".to_string(),
+        kdf: BACKUP_KDF.to_string(),
         iterations: BACKUP_KDF_ITERATIONS,
         salt_b64: b64.encode(salt),
         nonce_b64: b64.encode(nonce_bytes),
@@ -227,6 +277,17 @@ pub fn decrypt_backup_bundle(
     envelope: &EncryptedBackupEnvelope,
     passphrase: &str,
 ) -> RouteResult<BackupBundle> {
+    if envelope.kdf != BACKUP_KDF
+        || envelope.iterations != BACKUP_KDF_ITERATIONS
+        || passphrase.is_empty()
+        || envelope.salt_b64.len() != 24
+        || envelope.nonce_b64.len() != 16
+    {
+        return Err(RouteError::new(
+            FailureStage::BackupSync,
+            "Invalid v1 backup parameters",
+        ));
+    }
     if envelope.format != BACKUP_FORMAT {
         return Err(RouteError::new(
             FailureStage::BackupSync,
@@ -241,13 +302,19 @@ pub fn decrypt_backup_bundle(
         RouteError::new(FailureStage::BackupSync, "Invalid backup salt base64")
             .with_detail(e.to_string())
     })?;
+    if salt.len() != 16 {
+        return Err(RouteError::new(
+            FailureStage::BackupSync,
+            "Invalid v1 salt length",
+        ));
+    }
     let nonce_vec = b64.decode(&envelope.nonce_b64).map_err(|e| {
         RouteError::new(FailureStage::BackupSync, "Invalid backup nonce base64")
             .with_detail(e.to_string())
     })?;
-    let nonce_arr: [u8; NONCE_LEN] = nonce_vec.try_into().map_err(|_| {
-        RouteError::new(FailureStage::BackupSync, "Invalid AES-GCM nonce length")
-    })?;
+    let nonce_arr: [u8; NONCE_LEN] = nonce_vec
+        .try_into()
+        .map_err(|_| RouteError::new(FailureStage::BackupSync, "Invalid AES-GCM nonce length"))?;
     let mut ciphertext = b64.decode(&envelope.ciphertext_b64).map_err(|e| {
         RouteError::new(FailureStage::BackupSync, "Invalid backup ciphertext base64")
             .with_detail(e.to_string())
@@ -263,7 +330,10 @@ pub fn decrypt_backup_bundle(
     );
 
     let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes).map_err(|_| {
-        RouteError::new(FailureStage::BackupSync, "Failed initializing AES-256-GCM key")
+        RouteError::new(
+            FailureStage::BackupSync,
+            "Failed initializing AES-256-GCM key",
+        )
     })?;
     let key = LessSafeKey::new(unbound);
     let nonce = Nonce::assume_unique_for_key(nonce_arr);
@@ -278,12 +348,91 @@ pub fn decrypt_backup_bundle(
         })?;
 
     serde_json::from_slice::<BackupBundle>(plaintext).map_err(|e| {
-        RouteError::new(FailureStage::BackupSync, "Decrypted backup JSON is malformed")
-            .with_detail(e.to_string())
+        RouteError::new(
+            FailureStage::BackupSync,
+            "Decrypted backup JSON is malformed",
+        )
+        .with_detail(e.to_string())
     })
 }
 
-/// Uploads an end-to-end encrypted backup envelope to a WebDAV endpoint using HTTP PUT + Basic Auth.
+// Limit the serialized document in both directions, including base64 and
+// metadata. Chunked HTTP responses need the same guard as Content-Length.
+const MAX_WEBDAV_BYTES: usize = 256 * 1024 * 1024;
+const ENCRYPTED: &str = "nodalroute-backup.enc.json";
+const LEGACY: &str = "nodalroute-backup.json";
+
+fn size_error() -> RouteError {
+    RouteError::new(FailureStage::BackupSync, "WebDAV 备份文件超过 256 MiB")
+}
+
+fn dav_error(err: reqwest::Error) -> RouteError {
+    RouteError::new(FailureStage::BackupSync, "WebDAV 请求失败")
+        .with_detail(err.without_url().to_string())
+}
+
+fn dav_request(
+    method: reqwest::Method,
+    base: &str,
+    name: &str,
+    user: &str,
+    password: &str,
+) -> RouteResult<reqwest::RequestBuilder> {
+    let url = format!("{}/{name}", base.trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(dav_error)?;
+    Ok(client.request(method, url).basic_auth(user, Some(password)))
+}
+
+async fn send(request: reqwest::RequestBuilder) -> RouteResult<reqwest::Response> {
+    let resp = request.send().await.map_err(dav_error)?;
+    if !resp.status().is_success() {
+        return Err(RouteError::new(
+            FailureStage::BackupSync,
+            format!("WebDAV server returned HTTP {}", resp.status()),
+        ));
+    }
+    Ok(resp)
+}
+
+async fn upload(request: reqwest::RequestBuilder, body: &impl Serialize) -> RouteResult<()> {
+    let bytes = serde_json::to_vec(body)
+        .map_err(|_| RouteError::new(FailureStage::BackupSync, "备份序列化失败"))?;
+    if bytes.len() > MAX_WEBDAV_BYTES {
+        return Err(size_error());
+    }
+    send(
+        request
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(bytes),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn download<T: serde::de::DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+) -> RouteResult<T> {
+    let mut resp = send(request).await?;
+    if resp
+        .content_length()
+        .is_some_and(|size| size > MAX_WEBDAV_BYTES as u64)
+    {
+        return Err(size_error());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(dav_error)? {
+        if chunk.len() > MAX_WEBDAV_BYTES - bytes.len() {
+            return Err(size_error());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|_| RouteError::new(FailureStage::BackupSync, "Invalid WebDAV backup JSON"))
+}
+
 pub async fn upload_webdav_encrypted_backup(
     webdav_url: &str,
     username: &str,
@@ -291,116 +440,41 @@ pub async fn upload_webdav_encrypted_backup(
     passphrase: &str,
     bundle: &BackupBundle,
 ) -> RouteResult<()> {
-    let envelope = encrypt_backup_bundle(bundle, passphrase)?;
-    let target_url = format!(
-        "{}/nodalroute-backup.enc.json",
-        webdav_url.trim_end_matches('/')
-    );
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| {
-            RouteError::new(FailureStage::BackupSync, "Failed creating WebDAV client")
-                .with_detail(e.to_string())
-        })?;
-
-    let resp = client
-        .put(&target_url)
-        .basic_auth(username, Some(password))
-        .json(&envelope)
-        .send()
-        .await
-        .map_err(|e| {
-            RouteError::new(FailureStage::BackupSync, "WebDAV upload request failed")
-                .with_detail(e.to_string())
-        })?;
-
-    if !resp.status().is_success() {
-        return Err(RouteError::new(
-            FailureStage::BackupSync,
-            format!("WebDAV server returned HTTP {}", resp.status()),
-        ));
-    }
-    Ok(())
+    let request = dav_request(
+        reqwest::Method::PUT,
+        webdav_url,
+        ENCRYPTED,
+        username,
+        password,
+    )?;
+    upload(request, &encrypt_backup_bundle(bundle, passphrase)?).await
 }
 
-/// Downloads and decrypts an end-to-end encrypted backup envelope from WebDAV.
 pub async fn download_webdav_encrypted_backup(
     webdav_url: &str,
     username: &str,
     password: &str,
     passphrase: &str,
 ) -> RouteResult<BackupBundle> {
-    let target_url = format!(
-        "{}/nodalroute-backup.enc.json",
-        webdav_url.trim_end_matches('/')
-    );
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| {
-            RouteError::new(FailureStage::BackupSync, "Failed creating WebDAV client")
-                .with_detail(e.to_string())
-        })?;
-
-    let resp = client
-        .get(&target_url)
-        .basic_auth(username, Some(password))
-        .send()
-        .await
-        .map_err(|e| {
-            RouteError::new(FailureStage::BackupSync, "WebDAV download request failed")
-                .with_detail(e.to_string())
-        })?;
-
-    if !resp.status().is_success() {
-        return Err(RouteError::new(
-            FailureStage::BackupSync,
-            format!("WebDAV server returned HTTP {}", resp.status()),
-        ));
-    }
-
-    let envelope = resp.json::<EncryptedBackupEnvelope>().await.map_err(|e| {
-        RouteError::new(FailureStage::BackupSync, "Invalid encrypted WebDAV envelope JSON")
-            .with_detail(e.to_string())
-    })?;
+    let request = dav_request(
+        reqwest::Method::GET,
+        webdav_url,
+        ENCRYPTED,
+        username,
+        password,
+    )?;
+    let envelope = download(request).await?;
     decrypt_backup_bundle(&envelope, passphrase)
 }
 
-/// Uploads a backup JSON bundle to a WebDAV endpoint using HTTP PUT + Basic Auth.
 pub async fn upload_webdav_backup(
     webdav_url: &str,
     username: &str,
     password: &str,
     bundle: &BackupBundle,
 ) -> RouteResult<()> {
-    let target_url = format!("{}/nodalroute-backup.json", webdav_url.trim_end_matches('/'));
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| {
-            RouteError::new(FailureStage::BackupSync, "Failed creating WebDAV client")
-                .with_detail(e.to_string())
-        })?;
-
-    let resp = client
-        .put(&target_url)
-        .basic_auth(username, Some(password))
-        .json(bundle)
-        .send()
-        .await
-        .map_err(|e| {
-            RouteError::new(FailureStage::BackupSync, "WebDAV upload request failed")
-                .with_detail(e.to_string())
-        })?;
-
-    if !resp.status().is_success() {
-        return Err(RouteError::new(
-            FailureStage::BackupSync,
-            format!("WebDAV server returned HTTP {}", resp.status()),
-        ));
-    }
-    Ok(())
+    let request = dav_request(reqwest::Method::PUT, webdav_url, LEGACY, username, password)?;
+    upload(request, bundle).await
 }
 
 pub async fn download_webdav_backup(
@@ -408,41 +482,65 @@ pub async fn download_webdav_backup(
     username: &str,
     password: &str,
 ) -> RouteResult<BackupBundle> {
-    let target_url = format!("{}/nodalroute-backup.json", webdav_url.trim_end_matches('/'));
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| {
-            RouteError::new(FailureStage::BackupSync, "Failed creating WebDAV client")
-                .with_detail(e.to_string())
-        })?;
-
-    let resp = client
-        .get(&target_url)
-        .basic_auth(username, Some(password))
-        .send()
-        .await
-        .map_err(|e| {
-            RouteError::new(FailureStage::BackupSync, "WebDAV download request failed")
-                .with_detail(e.to_string())
-        })?;
-
-    if !resp.status().is_success() {
-        return Err(RouteError::new(
-            FailureStage::BackupSync,
-            format!("WebDAV server returned HTTP {}", resp.status()),
-        ));
-    }
-
-    resp.json::<BackupBundle>().await.map_err(|e| {
-        RouteError::new(FailureStage::BackupSync, "Invalid WebDAV backup JSON")
-            .with_detail(e.to_string())
-    })
+    download(dav_request(
+        reqwest::Method::GET,
+        webdav_url,
+        LEGACY,
+        username,
+        password,
+    )?)
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_fallback_is_atomic_and_rejects_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let vault = tempfile::tempdir().unwrap();
+        let path = fallback_path(vault.path(), "account").unwrap();
+        save_fallback_secret(vault.path(), "account", "first").unwrap();
+        let old = std::fs::File::open(&path).unwrap();
+        save_fallback_secret(vault.path(), "account", "second").unwrap();
+        assert_eq!(old.metadata().unwrap().len(), 5);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        symlink(&path, path.with_file_name("alias")).unwrap();
+        assert!(save_fallback_secret(vault.path(), "alias", "no").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_webdav_header_before_waiting_for_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = server.accept().await.unwrap();
+            let mut request = [0; 2048];
+            let _ = stream.read(&mut request).await.unwrap();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                MAX_WEBDAV_BYTES + 1
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            download_webdav_encrypted_backup(&format!("http://{addr}"), "demo", "demo", "demo"),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(result.message, size_error().message);
+        task.abort();
+    }
 
     #[test]
     fn redacts_secrets_and_uuids_from_configs_and_logs() {
@@ -461,6 +559,16 @@ mod tests {
         let clean = redact_diagnostic_text(log);
         assert!(!clean.contains("11111111"));
         assert!(!clean.contains("mySecret123"));
+        let nested = serde_json::json!({
+            "http_client": {"headers": {"X-Custom": "sensitive"}},
+            "extra": ["https://host/sensitive", "Authorization: Basic sensitive", "api-key=sensitive"],
+            "private-key": "sensitive"
+        });
+        assert!(
+            !redact_config_json(&nested)
+                .to_string()
+                .contains("sensitive")
+        );
     }
 
     #[test]
@@ -482,5 +590,11 @@ mod tests {
 
         let wrong = decrypt_backup_bundle(&env, "wrong-passphrase");
         assert!(wrong.is_err());
+        let mut invalid = env;
+        invalid.kdf = "other".into();
+        assert!(decrypt_backup_bundle(&invalid, "correct-horse-battery").is_err());
+        invalid.kdf = BACKUP_KDF.into();
+        invalid.iterations = u32::MAX;
+        assert!(decrypt_backup_bundle(&invalid, "correct-horse-battery").is_err());
     }
 }

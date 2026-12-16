@@ -609,7 +609,7 @@ mod tests {
                 .to_string()
                 .contains("tskey-auth-")
         );
-        assert!(save_fallback_secret(tempfile::tempdir().unwrap().path(), "  ", "x").is_err());
+        assert!(store_secret(tempfile::tempdir().unwrap().path(), "  ", "x").is_err());
     }
 
     #[test]

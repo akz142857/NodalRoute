@@ -1,0 +1,67 @@
+"""Ephemeral loopback-only HTTPS server for the Rust managed rules test."""
+import http.server
+from pathlib import Path
+import ssl
+import time
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if path == "/redirect.srs":
+            self.send_response(302)
+            self.send_header("Location", "/unexpected.srs")
+        elif path == "/unexpected.srs":
+            Path("followed").touch()
+            self.send_response(200)
+        elif path == "/oversized.srs":
+            self.send_response(200)
+            self.send_header("Content-Length", str(2**24 + 1))
+        elif path == "/chunked.srs":
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            try:
+                for _ in range(257):
+                    self.wfile.write(b"10000\r\n" + b"x" * 65536 + b"\r\n")
+                self.wfile.write(b"0\r\n\r\n")
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # Expected after crossing the size limit.
+            return
+        elif path == "/truncated.srs":
+            self.send_response(200)
+            self.send_header("Content-Length", "200")
+        elif path == "/slow.srs":
+            time.sleep(1)
+            return
+        elif path == "/unrequested-304.srs":
+            self.send_response(304)
+        else:
+            if Path("hold").exists():
+                Path("seen").touch()
+                for _ in range(200):
+                    if not Path("hold").exists():
+                        break
+                    time.sleep(0.01)
+            if self.headers.get("If-None-Match") == '"sample"':
+                Path("matched-etag").touch()
+                self.send_response(304)
+            else:
+                self.send_response(200)
+                self.send_header("ETag", '"sample"')
+                self.send_header("Content-Length", str(Path("test.srs").stat().st_size))
+                self.end_headers()
+                self.wfile.write(Path("test.srs").read_bytes())
+                return
+        self.end_headers()
+
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+context.load_cert_chain("cert.pem", "key.pem")
+server.socket = context.wrap_socket(server.socket, server_side=True)
+print(server.server_port, flush=True)
+server.serve_forever()

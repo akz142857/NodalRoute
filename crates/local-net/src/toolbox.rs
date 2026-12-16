@@ -8,7 +8,7 @@ use core_model::{
 };
 use serde_json::Value;
 
-fn sanitize_host(raw: &str) -> RouteResult<String> {
+pub fn sanitize_host(raw: &str) -> RouteResult<String> {
     let trimmed = raw
         .trim()
         .trim_start_matches("https://")

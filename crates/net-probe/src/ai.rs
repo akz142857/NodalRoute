@@ -139,7 +139,7 @@ struct IpThreatBundle {
 async fn fetch_cf_trace_once(client: &reqwest::Client, url: &str) -> Option<CfTraceInfo> {
     let start = Instant::now();
     let resp = client.get(url).send().await.ok()?;
-    let body = resp.text().await.ok()?;
+    let body = crate::probe_text(resp).await.ok()?;
     let map = parse_cf_trace_body(&body);
     if !map.contains_key("ip") && !map.contains_key("colo") {
         return None;
@@ -195,7 +195,7 @@ async fn fetch_proxycheck(client: &reqwest::Client, ip: &str) -> Option<ProxyChe
     if !resp.status().is_success() {
         return None;
     }
-    let val: Value = resp.json().await.ok()?;
+    let val: Value = crate::probe_json(resp).await.ok()?;
     if val.get("status").and_then(|v| v.as_str()) != Some("ok") {
         return None;
     }
@@ -230,7 +230,7 @@ async fn fetch_ipapi_is(client: &reqwest::Client, ip: &str, key: &str) -> Option
     if !resp.status().is_success() {
         return None;
     }
-    let val: Value = resp.json().await.ok()?;
+    let val: Value = crate::probe_json(resp).await.ok()?;
     Some(IpApiIsInfo {
         is_datacenter: val.get("is_datacenter").and_then(|v| v.as_bool()),
         is_vpn: val.get("is_vpn").and_then(|v| v.as_bool()),
@@ -257,7 +257,7 @@ async fn fetch_abuseipdb(client: &reqwest::Client, ip: &str, key: &str) -> Optio
     if !resp.status().is_success() {
         return None;
     }
-    let val: Value = resp.json().await.ok()?;
+    let val: Value = crate::probe_json(resp).await.ok()?;
     val.pointer("/data/abuseConfidenceScore")
         .and_then(|v| v.as_u64())
         .map(|n| n.min(100) as u8)
@@ -1157,6 +1157,23 @@ fn build_ai_service(
 
 /// Probes an AI endpoint with bounded concurrency and a single silent retry on transient
 /// network/timeout errors, capturing REAL `cf-mitigated` headers and geo-block responses.
+// Retain the failure layer without storing URLs, issuers or upstream details.
+fn endpoint_error(error: &reqwest::Error) -> &'static str {
+    use std::error::Error;
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let message = cause.to_string().to_ascii_lowercase();
+        if ["certificate", "tls", "ssl"].iter().any(|s| message.contains(s)) {
+            return "TLS";
+        }
+        if ["dns error", "lookup address", "name resolution"].iter().any(|s| message.contains(s)) {
+            return "DNS";
+        }
+        source = cause.source();
+    }
+    if error.is_timeout() { "Timeout" } else if error.is_connect() { "Connect" } else { "Unknown" }
+}
+
 async fn probe_ai_endpoint(
     client: &reqwest::Client,
     sem: &Arc<Semaphore>,
@@ -1189,7 +1206,7 @@ async fn probe_ai_endpoint(
                 if is_api_endpoint
                     && matches!(status_u16, 400 | 403)
                     && cf_mitigated.is_none()
-                    && let Ok(body) = resp.text().await
+                    && let Ok(body) = crate::probe_text(resp).await
                 {
                     let lower = body.to_ascii_lowercase();
                     if lower.contains("unsupported_country")
@@ -1227,7 +1244,7 @@ async fn probe_ai_endpoint(
                     latency_ms: Some(start.elapsed().as_millis() as u64),
                     cf_mitigated: None,
                     geo_blocked: false,
-                    error: Some(short_reqwest_err(&e)),
+                    error: Some(endpoint_error(&e).into()),
                 };
             }
         }
@@ -1291,7 +1308,7 @@ async fn fetch_single_status(
     match client.get(src.summary_url).send().await {
         Ok(resp) if resp.status().is_success() => {
             let ms = start.elapsed().as_millis() as u64;
-            match resp.json::<Value>().await {
+            match crate::probe_json(resp).await {
                 Ok(val) => {
                     let indicator = val
                         .pointer("/status/indicator")

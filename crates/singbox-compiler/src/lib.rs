@@ -2,7 +2,11 @@ mod chain;
 pub mod clash_translator;
 pub mod diff_and_guard;
 mod internal_dns;
-pub use internal_dns::validate_internal_dns;
+mod managed_dns;
+pub use internal_dns::{
+    is_private_dns_name, is_protected_dns_name, protected_in_runtime, validate_internal_dns,
+};
+pub use managed_dns::validate_dns_settings;
 pub mod js_sandbox;
 pub mod override_engine;
 pub mod rule_lab;
@@ -10,7 +14,7 @@ pub mod uri_parser;
 
 use core_model::profile::{TUN_IPV4, TUN_IPV6};
 use core_model::{
-    AppRouteAction, AppSettings, CompilationOutput, DnsMode, DnsOverrideSettings, FailureStage,
+    AppRouteAction, AppSettings, CompilationOutput, DnsMode, FailureStage,
     OverrideKind, OverrideLayer, OverrideScope, ProvenanceOrigin, RouteError, RouteResult,
     RoutingMode, SniffSettings, SourceKind,
 };
@@ -133,8 +137,7 @@ pub fn compile_profile(
     }
 
     // Apply structured settings (log level, DNS override/FakeIP/Hosts, Sniff exclusions)
-    apply_structured_settings(&mut doc, settings, &mut injected_rules);
-    internal_dns::apply(&mut doc, &settings.dns_override.internal)?;
+    apply_structured_settings(&mut doc, settings, &mut injected_rules)?;
 
     // Apply enabled overrides in deterministic order: Global first, then Profile-specific.
     let mut ordered: Vec<&OverrideLayer> = overrides.iter().filter(|o| o.enabled).collect();
@@ -202,6 +205,9 @@ pub fn compile_profile(
         inject_preview_ports(&mut doc, settings);
     }
 
+    // Keep private domains ahead of public resolvers even after subscription overrides.
+    internal_dns::apply(&mut doc, &settings.dns_override.internal, &mut injected_rules)?;
+
     // A missing node, a cycle or a later override can invalidate a configured chain.
     // Check the final graph rather than reporting the user's intent as applied.
     chain::check_result(&doc, &settings.chain_proxies, &mut warnings);
@@ -252,7 +258,7 @@ fn apply_structured_settings(
     doc: &mut Value,
     settings: &AppSettings,
     injected_rules: &mut Vec<(String, ProvenanceOrigin)>,
-) {
+) -> RouteResult<()> {
     // 1. Log level
     let lvl = settings.log_level.trim();
     if matches!(lvl, "trace" | "debug" | "info" | "warn" | "error" | "fatal")
@@ -264,7 +270,7 @@ fn apply_structured_settings(
 
     // 2. DNS Override (FakeIP / RealIP, tiered DoH/UDP servers, custom Hosts) + high-capacity DNS cache
     if settings.dns_override.enabled {
-        apply_dns_override(doc, &settings.dns_override, settings.enable_ipv6);
+        apply_dns_override(doc, settings)?;
     } else if let Some(dns_obj) = doc.get_mut("dns").and_then(|v| v.as_object_mut()) {
         dns_obj.insert(
             "strategy".to_string(),
@@ -310,9 +316,10 @@ fn apply_structured_settings(
     if settings.block_ads_telemetry {
         apply_ads_telemetry_shield(doc, injected_rules);
     }
+    Ok(())
 }
 
-const CORE_AI_DOMAINS: &[&str] = &[
+pub const CORE_AI_DOMAINS: &[&str] = &[
     // Anthropic / Claude
     "anthropic.com",
     "claude.ai",
@@ -351,6 +358,28 @@ fn precedes_mode(rule: &Value) -> bool {
     is_route_preamble(rule) || rule.get("ip_is_private").and_then(Value::as_bool) == Some(true)
 }
 
+fn has_ai_label(name: &str) -> bool {
+    name.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|s| s.eq_ignore_ascii_case("ai") || s.eq_ignore_ascii_case("openai"))
+}
+
+#[test]
+fn ai_preference_uses_tokens_instead_of_substrings() {
+    for s in ["Taiwan", "Main", "Mail", "Spain", "Daily"] {
+        assert!(!has_ai_label(s));
+    }
+    for s in ["AI", "AI-Exit", "🤖 OpenAI", "ai_节点"] {
+        assert!(has_ai_label(s));
+    }
+    let mut doc = json!({"outbounds":[{"tag":"Main","type":"selector"},{"tag":"AI-Exit","type":"selector"}],"route":{"rules":[]}});
+    let cfg = AppSettings {
+        ai_core_stability: true,
+        ..Default::default()
+    };
+    apply_ai_core_stability(&mut doc, &cfg, &mut vec![]);
+    assert_eq!(doc["route"]["rules"][0]["outbound"], "AI-Exit");
+}
+
 fn apply_ai_core_stability(
     doc: &mut Value,
     settings: &AppSettings,
@@ -373,7 +402,7 @@ fn apply_ai_core_stability(
                     ) && o
                         .get("tag")
                         .and_then(|t| t.as_str())
-                        .is_some_and(|tag| tag.to_ascii_lowercase().contains("ai"))
+                        .is_some_and(has_ai_label)
                 })
                 .or_else(|| {
                     arr.iter().find(|o| {
@@ -897,7 +926,9 @@ fn apply_sniff_settings(
     rules.insert(0, val);
 }
 
-fn apply_dns_override(doc: &mut Value, dns_cfg: &DnsOverrideSettings, enable_ipv6: bool) {
+fn apply_dns_override(doc: &mut Value, settings: &AppSettings) -> RouteResult<()> {
+    let dns_cfg = &settings.dns_override;
+    let enable_ipv6 = settings.enable_ipv6;
     let default_proxy_tag = doc
         .get("outbounds")
         .and_then(|v| v.as_array())
@@ -912,48 +943,10 @@ fn apply_dns_override(doc: &mut Value, dns_cfg: &DnsOverrideSettings, enable_ipv
             })
         });
 
-    let bootstrap_ip = dns_cfg
-        .bootstrap_dns
-        .trim()
-        .parse::<std::net::IpAddr>()
-        .map(|ip| ip.to_string())
-        .unwrap_or_else(|_| "223.5.5.5".to_string());
-
-    let mut servers: Vec<Value> = vec![
-        json!({
-            "tag": "bootstrap-dns",
-            "type": "udp",
-            "server": bootstrap_ip
-        }),
-        build_typed_dns_server("local-dns", &dns_cfg.direct_dns, None, "bootstrap-dns"),
-        build_typed_dns_server(
-            "remote-dns",
-            &dns_cfg.remote_dns,
-            default_proxy_tag.as_deref(),
-            "bootstrap-dns",
-        ),
-    ];
-
+    let (mut servers, predefined) = managed_dns::servers(settings, default_proxy_tag.as_deref())?;
     let mut rules: Vec<Value> = Vec::new();
-
-    // Custom Hosts server (sing-box 1.12+ native `hosts` DNS server)
-    let mut predefined = Map::new();
-    let mut host_domains = Vec::new();
-    for entry in &dns_cfg.custom_hosts {
-        let dom = entry.domain.trim();
-        let ips: Vec<Value> = entry
-            .ips
-            .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(|s| Value::String(s.to_string()))
-            .collect();
-        if !dom.is_empty() && !ips.is_empty() {
-            predefined.insert(dom.to_string(), Value::Array(ips));
-            host_domains.push(Value::String(dom.to_string()));
-        }
-    }
     if !predefined.is_empty() {
+        let host_domains: Vec<_> = predefined.keys().cloned().collect();
         servers.push(json!({
             "tag": "hosts-dns",
             "type": "hosts",
@@ -1085,72 +1078,7 @@ fn apply_dns_override(doc: &mut Value, dns_cfg: &DnsOverrideSettings, enable_ipv
             Value::String("bootstrap-dns".to_string()),
         );
     }
-}
-
-fn build_typed_dns_server(
-    tag: &str,
-    raw_url: &str,
-    detour: Option<&str>,
-    resolver_tag: &str,
-) -> Value {
-    let trimmed = raw_url.trim().split('#').next().unwrap_or("").trim();
-    let mut obj = Map::new();
-    obj.insert("tag".to_string(), Value::String(tag.to_string()));
-
-    let server_host: String;
-    if let Ok(parsed) = url::Url::parse(trimmed) {
-        let host = parsed.host_str().unwrap_or("1.1.1.1").to_string();
-        server_host = host.clone();
-        match parsed.scheme() {
-            "https" => {
-                obj.insert("type".to_string(), Value::String("https".to_string()));
-                obj.insert("server".to_string(), Value::String(host));
-                if let Some(p) = parsed.port() {
-                    obj.insert("server_port".to_string(), json!(p));
-                }
-                let path = parsed.path();
-                if !path.is_empty() && path != "/" {
-                    obj.insert("path".to_string(), Value::String(path.to_string()));
-                }
-            }
-            "tls" => {
-                obj.insert("type".to_string(), Value::String("tls".to_string()));
-                obj.insert("server".to_string(), Value::String(host));
-                if let Some(p) = parsed.port() {
-                    obj.insert("server_port".to_string(), json!(p));
-                }
-            }
-            _ => {
-                obj.insert("type".to_string(), Value::String("udp".to_string()));
-                obj.insert("server".to_string(), Value::String(host));
-                if let Some(p) = parsed.port() {
-                    obj.insert("server_port".to_string(), json!(p));
-                }
-            }
-        }
-    } else {
-        let host = trimmed.split(':').next().unwrap_or("223.5.5.5").trim();
-        server_host = if host.is_empty() {
-            "223.5.5.5".to_string()
-        } else {
-            host.to_string()
-        };
-        obj.insert("type".to_string(), Value::String("udp".to_string()));
-        obj.insert("server".to_string(), Value::String(server_host.clone()));
-    }
-
-    if server_host.parse::<std::net::IpAddr>().is_err() {
-        obj.insert(
-            "domain_resolver".to_string(),
-            Value::String(resolver_tag.to_string()),
-        );
-    }
-    if let Some(d) = detour
-        && d != "direct"
-    {
-        obj.insert("detour".to_string(), Value::String(d.to_string()));
-    }
-    Value::Object(obj)
+    Ok(())
 }
 
 fn inject_preview_ports(doc: &mut Value, settings: &AppSettings) {
@@ -1377,7 +1305,7 @@ fn inject_runtime_settings(
             let at = rules.iter().take_while(|r| r["action"] == "sniff").count();
             rules.insert(at, hijack);
         }
-        if rt.enable_tun && settings.dns_override.enabled {
+        if rt.enable_tun && (settings.dns_override.enabled || settings.dns_override.internal.enabled) {
             let dns = json!({"inbound": "tun-in", "port": 53, "action": "hijack-dns"});
             injected_rules.push((dns.to_string(), ProvenanceOrigin::RuntimeInjected));
             rules.insert(0, dns);

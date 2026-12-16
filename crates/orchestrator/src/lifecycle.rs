@@ -38,7 +38,15 @@ impl Orchestrator {
         &self,
         profile_id: &str,
     ) -> RouteResult<RuntimeSnapshot> {
-        let result = self.switch_profile_locked(profile_id).await;
+        self.start_with_rules_locked(profile_id, None).await
+    }
+
+    pub(super) async fn start_with_rules_locked(
+        &self,
+        profile_id: &str,
+        proposed: Option<&managed_rules::Record>,
+    ) -> RouteResult<RuntimeSnapshot> {
+        let result = self.switch_profile_locked(profile_id, proposed).await;
         if let Err(err) = &result {
             let mut guard = self.data.write().await;
             if guard.active_kernel.is_none() {
@@ -53,7 +61,11 @@ impl Orchestrator {
         result
     }
 
-    async fn switch_profile_locked(&self, profile_id: &str) -> RouteResult<RuntimeSnapshot> {
+    async fn switch_profile_locked(
+        &self,
+        profile_id: &str,
+        proposed: Option<&managed_rules::Record>,
+    ) -> RouteResult<RuntimeSnapshot> {
         let (kernel_rec, source_kind, raw, overrides, settings, paths, current_mode) = {
             let mut guard = self.data.write().await;
             let kernel_rec = guard
@@ -127,8 +139,9 @@ impl Orchestrator {
         .await
         .map_err(|e| RouteError::new(FailureStage::CompileOverride, e.to_string()))??;
 
+        let compiled = managed_rules::resolve(&paths, profile_id, compiled, proposed)?;
         let bin_path = PathBuf::from(&kernel_rec.path);
-        let candidate = vault::stage_json(&paths.run_dir, compiled.compiled_pretty.as_bytes())?;
+        let candidate = retention::stage(&paths.run_dir, &compiled, retention::Sink::UserKernel)?;
         preflight_check_config(&bin_path, candidate.path()).await?;
         let runtime_path = paths.profile_runtime_path(profile_id);
         // Commit exactly the bytes checked, before taking down the previous instance.
@@ -262,6 +275,7 @@ impl Orchestrator {
             return Err(fail("Last known good configuration digest mismatch".into()));
         }
         let mut doc: Value = serde_json::from_slice(&bytes).map_err(|e| fail(e.to_string()))?;
+        managed_rules::verify_rollback(paths, id, &doc)?;
         let allow_lan = doc["inbounds"]
             .as_array()
             .and_then(|items| items.iter().find(|item| item["type"] == "mixed"))
@@ -285,6 +299,7 @@ impl Orchestrator {
             .and_then(|arr| arr.iter_mut().find(|i| i["type"] == "mixed"))
             .ok_or_else(|| fail("Missing mixed inbound".into()))?;
         mixed["listen_port"] = serde_json::json!(port);
+        retention::constrain(&paths.run_dir, &mut doc, retention::Sink::UserKernel)?;
         let path = paths.profile_runtime_path(id);
         vault::save_json_atomic(&path, &doc)?;
         let result = ManagedKernelProcess::spawn_and_probe(

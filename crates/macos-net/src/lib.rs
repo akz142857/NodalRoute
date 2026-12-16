@@ -46,7 +46,13 @@ impl<B: SystemProxyBackend> SystemProxyController<B> {
         mixed_port: u16,
         custom_bypass: &[String],
     ) -> RouteResult<Vec<String>> {
-        self.apply_proxy(ledger_path, target_service_names, mixed_port, custom_bypass, false)
+        self.apply_proxy(
+            ledger_path,
+            target_service_names,
+            mixed_port,
+            custom_bypass,
+            false,
+        )
     }
 
     /// Automatic port/bypass changes must not silently take over another client's proxy.
@@ -105,9 +111,9 @@ impl<B: SystemProxyBackend> SystemProxyController<B> {
 
         if require_ownership
             && (target_service_names.is_empty()
-                || target_service_names.iter().any(|name| {
-                    !selected.iter().any(|service| &service.service_name == name)
-                })
+                || target_service_names
+                    .iter()
+                    .any(|name| !selected.iter().any(|service| &service.service_name == name))
                 || selected.iter().any(|service| {
                     !existing_ledger.as_ref().is_some_and(|ledger| {
                         ledger.services.iter().any(|record| {
@@ -281,7 +287,35 @@ impl<B: SystemProxyBackend> SystemProxyController<B> {
 
     /// Restores only fields still owned by NodalRoute; surfaces conflicts without overwriting external tools.
     pub fn restore_from_ledger(&self, ledger_path: &Path) -> RouteResult<RecoveryReport> {
+        self.restore_checked(ledger_path, None)
+    }
+
+    /// Interactive recovery is all-or-nothing at admission, even if one service
+    /// could still be restored separately by normal crash recovery.
+    pub fn restore_if_unchanged(
+        &self,
+        path: &Path,
+        expected: &RecoveryLedger,
+        live: &[NetworkServiceProxy],
+    ) -> RouteResult<RecoveryReport> {
+        self.restore_checked(path, Some((expected, live)))
+    }
+
+    fn restore_checked(
+        &self,
+        ledger_path: &Path,
+        expected: Option<(&RecoveryLedger, &[NetworkServiceProxy])>,
+    ) -> RouteResult<RecoveryReport> {
+        let changed = || {
+            RouteError::new(
+                FailureStage::SystemProxyRestore,
+                "Recovery conditions changed. Run diagnostics again.",
+            )
+        };
         let Some(ledger) = ledger::load_ledger(ledger_path)? else {
+            if expected.is_some() {
+                return Err(changed());
+            }
             return Ok(RecoveryReport {
                 restored_services: Vec::new(),
                 conflicts: Vec::new(),
@@ -290,6 +324,11 @@ impl<B: SystemProxyBackend> SystemProxyController<B> {
         };
 
         let current = self.backend.list_services()?;
+        if let Some((prior, live)) = expected
+            && (prior != &ledger || live != current || !doctor::owned(&ledger, &current))
+        {
+            return Err(changed());
+        }
         let plan = ledger::compute_recovery_plan(&ledger, &current);
 
         let mut restored_services = Vec::new();
@@ -464,6 +503,67 @@ mod tests {
     }
 
     #[test]
+    fn interactive_recovery_rechecks_every_service_and_preserves_failed_readback() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("recovery.json");
+        let mut first = sample_wifi_with_pac();
+        first.socks_enabled = true;
+        first.socks_host = Some("localhost".into());
+        first.socks_port = Some(9080);
+        let mut second = first.clone();
+        second.service_id = "two".into();
+        second.service_name = "Ethernet".into();
+        let original = vec![first, second];
+        let backend = MockBackend {
+            services: Arc::new(Mutex::new(original.clone())),
+            drop_socks_on_write: false,
+        };
+        let ctrl = SystemProxyController::new(backend.clone());
+        ctrl.enable_system_proxy(&path, &["Wi-Fi".into(), "Ethernet".into()], 7890)
+            .unwrap();
+        let live = backend.list_services().unwrap();
+        let record = ledger::load_ledger(&path).unwrap().unwrap();
+        assert!(doctor::owned(&record, &live));
+        let mut wrong = record.clone();
+        wrong.session_id.push('x');
+        assert!(ctrl.restore_if_unchanged(&path, &wrong, &live).is_err());
+        for field in 0..4 {
+            let mut outside = live.clone();
+            match field {
+                0 => outside[1].bypass_domains.push("outside".into()),
+                1 => outside[1].pac_enabled = true,
+                2 => outside[1].https_port = Some(7891),
+                _ => outside[1].service_id = "changed".into(),
+            }
+            assert!(!doctor::owned(&record, &outside));
+            *backend.services.lock().unwrap() = outside.clone();
+            assert!(ctrl.restore_if_unchanged(&path, &record, &live).is_err());
+            assert_eq!(backend.list_services().unwrap(), outside);
+            assert_eq!(ledger::load_ledger(&path).unwrap().unwrap(), record);
+        }
+        *backend.services.lock().unwrap() = live.clone();
+        let broken = SystemProxyController::new(MockBackend {
+            drop_socks_on_write: true,
+            ..backend.clone()
+        });
+        assert!(broken.restore_if_unchanged(&path, &record, &live).is_err());
+        assert_eq!(ledger::load_ledger(&path).unwrap().unwrap(), record);
+        *backend.services.lock().unwrap() = live.clone();
+        ctrl.restore_if_unchanged(&path, &record, &live).unwrap();
+        assert_eq!(backend.list_services().unwrap(), original);
+        assert!(!path.exists());
+        assert!(ctrl.restore_if_unchanged(&path, &record, &live).is_err());
+    }
+
+    #[test]
+    fn unavailable_system_settings_are_not_a_clean_diagnosis() {
+        let report = doctor::inspect(&core_model::RuntimeSnapshot::default(), None, None);
+        let item = report.checks.iter().find(|c| c.id == "sysproxy").unwrap();
+        assert_eq!(item.status, core_model::CheckStatus::Warning);
+        assert_ne!(report.overall, core_model::CheckStatus::Ok);
+    }
+
+    #[test]
     fn enables_and_restores_original_pac_and_bypass_cleanly() {
         let dir = TempDir::new().unwrap();
         let ledger_path = dir.path().join("recovery_ledger.json");
@@ -603,7 +703,11 @@ mod tests {
         };
         let ctrl = SystemProxyController::new(backend.clone());
 
-        let custom = vec!["127.0.0.1".into(), "*.ts.net".into(), "100.64.0.0/10".into()];
+        let custom = vec![
+            "127.0.0.1".into(),
+            "*.ts.net".into(),
+            "100.64.0.0/10".into(),
+        ];
         ctrl.enable_system_proxy_with_bypass(&ledger_path, &["Wi-Fi".into()], 7890, &custom)
             .unwrap();
         let live = backend.list_services().unwrap();
@@ -830,5 +934,4 @@ mod tests {
             assert_eq!(std::fs::read(&path).unwrap(), original_ledger);
         }
     }
-
 }

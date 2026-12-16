@@ -1,7 +1,11 @@
+mod ai_guard;
 mod backup;
+pub mod diagnostics;
 pub mod eval_engine;
 mod lifecycle;
 pub mod local_ops;
+pub mod managed_rules;
+mod retention;
 pub mod subscription;
 pub mod vault;
 
@@ -25,7 +29,7 @@ use macos_net::watcher::NetworkChangeEvent;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use singbox_compiler::RuntimeInjection;
+use singbox_compiler::{RuntimeInjection, rule_lab::RuleLabPreview};
 use singbox_manager::{
     ClashApiClient, ManagedKernelProcess, TelemetryEvent, allocate_loopback_port,
     check_latest_singbox_release, download_and_install_singbox, generate_session_secret,
@@ -54,10 +58,20 @@ pub struct LocalOverviewBundle {
 
 #[derive(Default)]
 pub(crate) struct LocalTelemetryCache {
+    generation: u64,
     pub(crate) local_net: Option<(std::time::Instant, LocalNetworkSnapshot)>,
     pub(crate) sockets: Option<(std::time::Instant, SocketsSnapshot)>,
     pub(crate) tailscale: Option<(std::time::Instant, TailscaleStatusReport)>,
     pub(crate) stealth: Option<(std::time::Instant, StealthAuditReport)>,
+}
+
+impl LocalTelemetryCache {
+    fn invalidate(&mut self) {
+        *self = Self {
+            generation: self.generation.wrapping_add(1),
+            ..Default::default()
+        };
+    }
 }
 
 pub(crate) const LOCAL_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
@@ -69,14 +83,18 @@ struct OrchestratorData {
     active_kernel: Option<ManagedKernelProcess>,
     telemetry_tasks: Vec<tokio::task::JoinHandle<()>>,
     watchdog_task: Option<tokio::task::JoinHandle<()>>,
-    compile_cache: HashMap<String, Arc<CompilationOutput>>,
+    compile_cache: HashMap<String, Arc<RuleLabPreview>>,
     cached_ai_report: Option<core_model::AiReadinessReport>,
+    // A node switch can change the exit without changing the kernel PID or port.
+    eval_route: u64,
+    route_changed_at: chrono::DateTime<Utc>,
+    pending_repair: Option<diagnostics::PendingRepair>,
     eval_running: bool,
     last_eval_error: Option<String>,
     scoring_policy: core_model::ScoringPolicyDocument,
     eval_history: eval_engine::StoredEvalHistory,
     consecutive_guard_breaches: u8,
-    last_guard_action_at: Option<std::time::Instant>,
+    ai_guard: ai_guard::GuardState,
     last_guard_event: Option<core_model::AutoGuardEvent>,
     service_detail_cache: HashMap<String, (std::time::Instant, core_model::AiServiceDetailReport)>,
     local_cache: LocalTelemetryCache,
@@ -142,10 +160,13 @@ impl OrchestratorData {
     ) -> RouteResult<Option<String>> {
         let mut settings = self.state.settings.clone();
         edit(&mut settings);
+        if settings.dns_override.enabled && !self.state.settings.dns_override.enabled {
+            singbox_compiler::validate_dns_settings(&settings)?;
+        }
         vault::save_json_atomic(&self.paths.settings_file, &settings)?;
         self.state.settings = settings;
         self.compile_cache.clear();
-        self.local_cache = LocalTelemetryCache::default();
+        self.local_cache.invalidate();
         Ok(self.active_kernel.as_ref().map(|k| k.profile_id.clone()))
     }
 
@@ -182,6 +203,8 @@ impl OrchestratorData {
 #[derive(Clone)]
 pub struct Orchestrator {
     op_lock: Arc<Mutex<()>>,
+    rule_check: Arc<Mutex<()>>,
+    embedded_check: Arc<Mutex<()>>,
     data: Arc<RwLock<OrchestratorData>>,
     snapshot_tx: watch::Sender<RuntimeSnapshot>,
     snapshot_rx: watch::Receiver<RuntimeSnapshot>,
@@ -233,12 +256,14 @@ impl Orchestrator {
 
         let (snapshot_tx, snapshot_rx) = watch::channel(snapshot.clone());
         let (events, _) = broadcast::channel(64);
-        let (telemetry_tx, _) = broadcast::channel(256);
+        let (telemetry_tx, _) = broadcast::channel(32);
         let (ai_report_tx, _) = broadcast::channel(16);
         let (eval_state_tx, _) = broadcast::channel(32);
 
         Ok(Self {
             op_lock: Arc::new(Mutex::new(())),
+            rule_check: Arc::new(Mutex::new(())),
+            embedded_check: Arc::new(Mutex::new(())),
             data: Arc::new(RwLock::new(OrchestratorData {
                 paths,
                 state: VaultState {
@@ -256,12 +281,15 @@ impl Orchestrator {
                 watchdog_task: None,
                 compile_cache: HashMap::new(),
                 cached_ai_report: None,
+                eval_route: 0,
+                route_changed_at: Utc::now(),
+                pending_repair: None,
                 eval_running: false,
                 last_eval_error: None,
                 scoring_policy,
                 eval_history,
                 consecutive_guard_breaches: 0,
-                last_guard_action_at: None,
+                ai_guard: ai_guard::GuardState::default(),
                 last_guard_event,
                 service_detail_cache: HashMap::new(),
                 local_cache: LocalTelemetryCache::default(),
@@ -287,6 +315,7 @@ impl Orchestrator {
             guard: data.state.settings.ai_guard.clone(),
             consecutive_breaches: data.consecutive_guard_breaches,
             last_guard_event: data.last_guard_event.clone(),
+            guard_advice: data.ai_guard.advice.clone(),
             report: data.cached_ai_report.clone(),
             last_error: data.last_eval_error.clone(),
         }
@@ -390,8 +419,32 @@ impl Orchestrator {
         })
     }
 
-    /// Background scheduler that periodically refreshes remote subscriptions whose
-    /// `update_interval_secs` has elapsed.
+    /// Sweep even when automatic monitoring and subscriptions are disabled.
+    pub fn spawn_retention(&self) -> tokio::task::JoinHandle<()> {
+        let orch = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                // Serialize rotation with TUN preparation and manual history clearing.
+                let _op = orch.op_lock.lock().await;
+                let dir = {
+                    let mut data = orch.data.write().await;
+                    let now = Utc::now();
+                    if let Some(kernel) = &data.active_kernel {
+                        kernel.expire_logs(now - chrono::Duration::hours(24));
+                    }
+                    if let Err(error) = eval_engine::expire(&mut data, now) {
+                        tracing::warn!(%error,"Could not prune assessment history");
+                    }
+                    data.paths.run_dir.clone()
+                };
+                let _ = tokio::task::spawn_blocking(move || retention::sweep(&dir)).await;
+            }
+        })
+    }
+
     pub fn spawn_subscription_scheduler(&self) -> tokio::task::JoinHandle<()> {
         let orch = self.clone();
         tokio::spawn(async move {
@@ -430,6 +483,7 @@ impl Orchestrator {
                 for (pid, use_proxy) in due_ids {
                     let _ = orch.refresh_subscription(&pid, use_proxy).await;
                 }
+                orch.check_managed_rule_updates().await;
             }
         })
     }
@@ -730,20 +784,28 @@ impl Orchestrator {
         self.data.read().await.state.settings.clone()
     }
 
-    pub async fn update_settings(&self, settings: AppSettings) -> RouteResult<AppSettings> {
+    pub async fn update_settings(&self, mut settings: AppSettings) -> RouteResult<AppSettings> {
         let _op = self.op_lock.lock().await;
+        // This form has no guard approval. A stale settings view must not re-arm
+        // an automation paused by a manual choice or overwrite a newer decision.
+        settings.ai_guard = self.data.read().await.state.settings.ai_guard.clone();
         self.update_settings_locked(settings).await
     }
 
     async fn update_settings_locked(&self, settings: AppSettings) -> RouteResult<AppSettings> {
-        singbox_compiler::validate_internal_dns(&settings.dns_override.internal)?;
+        singbox_compiler::validate_dns_settings(&settings)?;
         let (interval_changed, bypass_changed) = {
             let mut guard = self.data.write().await;
             let iv_changed =
                 guard.state.settings.auto_eval_interval_mins != settings.auto_eval_interval_mins;
             let bp_changed =
                 guard.state.settings.system_proxy_bypass != settings.system_proxy_bypass;
+            let scoring_changed =
+                guard.state.settings.scoring_profile_mode != settings.scoring_profile_mode;
             guard.edit_settings(|current| current.clone_from(&settings))?;
+            if scoring_changed {
+                self.invalidate_eval_route(&mut guard);
+            }
             (iv_changed, bp_changed)
         };
         if bypass_changed {
@@ -1088,7 +1150,7 @@ impl Orchestrator {
         .map_err(|e| RouteError::new(FailureStage::CompileOverride, e.to_string()))??;
 
         if let Some(bin) = kernel_bin {
-            let candidate = vault::stage_json(&paths.run_dir, output.compiled_pretty.as_bytes())?;
+            let candidate = retention::stage(&paths.run_dir, &output, retention::Sink::Inherit)?;
             preflight_check_config(&bin, candidate.path()).await?;
         }
 
@@ -1303,13 +1365,10 @@ impl Orchestrator {
     /// Memoized preview compilation.
     pub async fn preview_compile(&self, profile_id: &str) -> RouteResult<CompilationOutput> {
         let arc = self.preview_compile_cached(profile_id).await?;
-        Ok((*arc).clone())
+        Ok(arc.output().clone())
     }
 
-    async fn preview_compile_cached(
-        &self,
-        profile_id: &str,
-    ) -> RouteResult<Arc<CompilationOutput>> {
+    async fn preview_compile_cached(&self, profile_id: &str) -> RouteResult<Arc<RuleLabPreview>> {
         let (source_kind, raw, prev_path, overrides, settings) = {
             let guard = self.data.read().await;
             let profile = guard.profile(profile_id)?;
@@ -1374,7 +1433,7 @@ impl Orchestrator {
         .await
         .map_err(|e| RouteError::new(FailureStage::CompileOverride, e.to_string()))??;
 
-        let arc = Arc::new(compiled);
+        let arc = Arc::new(RuleLabPreview::new(compiled));
         let mut guard = self.data.write().await;
         if guard.compile_cache.len() >= 16 {
             guard.compile_cache.clear();
@@ -1695,18 +1754,24 @@ impl Orchestrator {
     }
 
     pub async fn enable_tun(&self) -> RouteResult<RuntimeSnapshot> {
-        self.enable_tun_with(|bin, config, run| LaunchdTunProvider.start(bin, config, run))
-            .await
+        let _op = self.op_lock.lock().await;
+        if matches!(self.snapshot_rx.borrow().tun, TunState::Active { .. }) {
+            return Ok(self.get_snapshot().await);
+        }
+        // A cached report may predate an exit-node change in the external client.
+        // Reject before creating a snapshot, prompting for privileges or touching routes.
+        local_net::tailscale::check_tun_conflict(&self.inspect_tailscale(true).await?)?;
+        self.enable_tun_with(|bin, config, run| {
+            retention::prepare(run)?;
+            LaunchdTunProvider.start(bin, config, run)
+        })
+        .await
     }
 
     async fn enable_tun_with(
         &self,
         launch: fn(&Path, &Path, &Path) -> RouteResult<TunState>,
     ) -> RouteResult<RuntimeSnapshot> {
-        let _op = self.op_lock.lock().await;
-        if matches!(self.snapshot_rx.borrow().tun, TunState::Active { .. }) {
-            return Ok(self.get_snapshot().await);
-        }
         let result = self.start_tun_locked(launch).await;
         let mut guard = self.data.write().await;
         match result {
@@ -1789,14 +1854,14 @@ impl Orchestrator {
         let expected_sha = kernel_rec.sha256.clone();
         let bin_check = bin_path.clone();
         tokio::task::spawn_blocking(move || {
-            let bytes = std::fs::read(&bin_check).map_err(|e| {
-                RouteError::new(
-                    FailureStage::TunStart,
-                    "Failed reading sing-box binary for integrity check",
-                )
-                .with_detail(e.to_string())
-            })?;
-            let actual_sha = hex::encode(Sha256::digest(&bytes));
+            let actual_sha =
+                singbox_manager::kernel_registry::kernel_sha256(&bin_check).map_err(|e| {
+                    RouteError::new(
+                        FailureStage::TunStart,
+                        "Failed reading sing-box binary for integrity check",
+                    )
+                    .with_detail(e.to_string())
+                })?;
             if actual_sha != expected_sha {
                 return Err(RouteError::new(
                     FailureStage::TunStart,
@@ -1838,8 +1903,9 @@ impl Orchestrator {
         .await
         .map_err(|e| RouteError::new(FailureStage::CompileOverride, e.to_string()))??;
 
+        let compiled = managed_rules::resolve(&paths, &profile_id, compiled, None)?;
         let tun_cfg_path = paths.run_dir.join(format!("{profile_id}.tun.json"));
-        let candidate = vault::stage_json(&paths.run_dir, compiled.compiled_pretty.as_bytes())?;
+        let candidate = retention::stage(&paths.run_dir, &compiled, retention::Sink::Inherit)?;
         preflight_check_config(&bin_path, candidate.path()).await?;
 
         vault::commit_file(candidate, &tun_cfg_path)?;
@@ -1912,10 +1978,18 @@ impl Orchestrator {
     }
 
     pub async fn select_proxy(&self, group: &str, node: &str) -> RouteResult<()> {
+        let _op = self.op_lock.lock().await;
+        self.select_proxy_locked(group, node).await
+    }
+
+    async fn select_proxy_locked(&self, group: &str, node: &str) -> RouteResult<()> {
         let client = self.active_api_client().await?;
-        client.select_proxy(group, node).await?;
+        self.pause_manual_group(group).await?;
+        let result = client.select_proxy(group, node).await;
+        let mut guard = self.data.write().await;
+        self.invalidate_eval_route(&mut guard);
         self.eval_trigger.notify_one();
-        Ok(())
+        result
     }
 
     pub async fn test_proxy_delay(&self, name: &str) -> RouteResult<u64> {
@@ -1977,6 +2051,10 @@ impl Orchestrator {
             }
         }
         Ok(results)
+    }
+
+    pub async fn get_connection_count(&self) -> RouteResult<usize> {
+        self.active_api_client().await?.get_connection_count().await
     }
 
     pub async fn get_connections(&self) -> RouteResult<ConnectionsSnapshot> {
@@ -2136,7 +2214,7 @@ impl Orchestrator {
     pub async fn inspect_rule_sets(&self, profile_id: &str) -> RouteResult<Vec<RuleSetStatus>> {
         let out = self.preview_compile_cached(profile_id).await?;
         Ok(singbox_compiler::diff_and_guard::inspect_rule_sets(
-            &out.compiled_json,
+            &out.output().compiled_json,
         ))
     }
 
@@ -2146,21 +2224,14 @@ impl Orchestrator {
         input: RuleLabInput,
     ) -> RouteResult<RuleLabTrace> {
         let out = self.preview_compile_cached(profile_id).await?;
-        Ok(singbox_compiler::rule_lab::simulate_rule_lab(
-            &out.compiled_json,
-            &out.provenance,
-            &input,
-        ))
+        let mode = self.data.read().await.snapshot.routing_mode;
+        tokio::task::spawn_blocking(move || out.simulate(&input, mode))
+            .await
+            .map_err(|_| RouteError::new(FailureStage::ApiProbe, "Path evaluation failed"))
     }
 
     pub async fn run_doctor(&self) -> RouteResult<DoctorReport> {
-        let snap = self.snapshot_tx.borrow().clone();
-        tokio::task::spawn_blocking(move || {
-            let live_services = MacOsSystemProxyBackend.list_services().unwrap_or_default();
-            macos_net::doctor::run_network_doctor(&snap, &live_services)
-        })
-        .await
-        .map_err(|e| RouteError::new(FailureStage::SystemProxyRead, e.to_string()))
+        Ok(self.diagnose(false).await?.report)
     }
 
     /// Reads the active sing-box `mixed_port` without acquiring `op_lock` (Invariant I4).
@@ -2185,8 +2256,16 @@ impl Orchestrator {
         target: String,
         port: Option<u16>,
     ) -> RouteResult<core_model::RuleLabLiveProbe> {
-        let mixed_port = self.active_mixed_port_nonblocking();
-        net_probe::exit::verify_rule_lab_live(&target, port, mixed_port).await
+        let host = net_probe::exit::comparison_host(&target)?;
+        let (epoch, mixed_port) = self.public_probe_context(&host).await?;
+        let result = net_probe::exit::verify_rule_lab_live(&host, port, mixed_port).await?;
+        if epoch != self.data.read().await.eval_route {
+            return Err(RouteError::new(
+                FailureStage::NetProbe,
+                "Network changed during comparison. Run again.",
+            ));
+        }
+        Ok(result)
     }
 
     pub async fn probe_connectivity_matrix(
@@ -2216,8 +2295,7 @@ impl Orchestrator {
         // Single-flight lock so concurrent periodic ticks, node switches, and manual clicks
         // never stampede rate-limited upstream threat intelligence APIs simultaneously.
         let _inflight = self.eval_inflight.lock().await;
-        let port = self.active_mixed_port_nonblocking();
-        let (root, policy, mode) = {
+        let (root, policy, mode, port, route) = {
             let mut guard = self.data.write().await;
             guard.eval_running = true;
             guard.last_eval_error = None;
@@ -2227,6 +2305,8 @@ impl Orchestrator {
                 guard.paths.root.clone(),
                 guard.scoring_policy.policy.clone(),
                 guard.state.settings.scoring_profile_mode,
+                self.active_mixed_port_nonblocking(),
+                guard.eval_route,
             )
         };
         let keys = net_probe::ai::ThreatIntelKeys {
@@ -2239,34 +2319,56 @@ impl Orchestrator {
                 .flatten()
                 .filter(|s| !s.trim().is_empty()),
         };
-        match net_probe::ai::probe_ai_readiness_with_options(port, &keys, &policy, mode).await {
+        let mut path = self.guard_path(route).await;
+        let result = ai_guard::observe(
+            &mut path,
+            net_probe::ai::probe_ai_readiness_with_options(port, &keys, &policy, mode),
+        )
+        .await;
+        let mut guard = self.data.write().await;
+        if guard.eval_route != route {
+            // Never publish, persist or run Smart Guard on a different route's samples.
+            guard.eval_running = false;
+            let _ = self
+                .eval_state_tx
+                .send(Self::build_eval_state_locked(&guard));
+            return Err(RouteError::new(
+                FailureStage::NetProbe,
+                "Network route changed during evaluation",
+            ));
+        }
+        match result {
             Ok(mut report) => {
-                {
-                    let mut guard = self.data.write().await;
-                    if let Some(ref prev) = guard.cached_ai_report {
-                        let engine =
-                            net_probe::scoring::ScoringEngine::with_policy_and_mode(policy, mode);
-                        engine.stabilize_same_ip_report(prev, &mut report);
-                    }
-                    guard.cached_ai_report = Some(report.clone());
-                    guard.eval_running = false;
-                    guard.last_eval_error = None;
+                let samples = ai_guard::samples(&report, path.as_ref());
+                if let Some(ref prev) = guard.cached_ai_report {
+                    let engine =
+                        net_probe::scoring::ScoringEngine::with_policy_and_mode(policy, mode);
+                    engine.stabilize_same_ip_report(prev, &mut report);
                 }
+                guard.cached_ai_report = Some(report.clone());
+                guard.last_eval_error = None;
+                drop(guard);
                 // Engine v3.0: persist 24h trend sample & execute Smart Guard closed loop
-                let _ = self.record_history_and_run_guard(&report).await;
-                let eval_state = self.get_eval_state().await;
-                let _ = self.eval_state_tx.send(eval_state);
-                let _ = self.ai_report_tx.send(report.clone());
+                self.record_history_and_run_guard(&report, route, path, samples)
+                    .await;
+                let mut guard = self.data.write().await;
+                guard.eval_running = false;
+                let _ = self
+                    .eval_state_tx
+                    .send(Self::build_eval_state_locked(&guard));
+                if guard.eval_route == route {
+                    let _ = self.ai_report_tx.send(report.clone());
+                }
                 Ok(report)
             }
             Err(err) => {
-                let eval_state = {
-                    let mut guard = self.data.write().await;
-                    guard.eval_running = false;
-                    guard.last_eval_error = Some(err.message.clone());
-                    Self::build_eval_state_locked(&guard)
-                };
-                let _ = self.eval_state_tx.send(eval_state);
+                guard.eval_running = false;
+                guard.ai_guard.advice = None;
+                guard.consecutive_guard_breaches = 0;
+                guard.last_eval_error = Some(err.message.clone());
+                let _ = self
+                    .eval_state_tx
+                    .send(Self::build_eval_state_locked(&guard));
                 Err(err)
             }
         }
@@ -2372,7 +2474,7 @@ impl Orchestrator {
                 if grp.group_type.eq_ignore_ascii_case("selector")
                     && grp.all.iter().any(|c| c == &landing)
                 {
-                    let _ = self.select_proxy(&grp.name, &landing).await;
+                    let _ = self.select_proxy_locked(&grp.name, &landing).await;
                 }
             }
         }
@@ -2508,7 +2610,8 @@ impl Orchestrator {
             NetworkChangeEvent::ProxiesChanged(_) => {
                 let _op = self.op_lock.lock().await;
                 let (is_active, ledger_path) = {
-                    let guard = self.data.read().await;
+                    let mut guard = self.data.write().await;
+                    guard.pending_repair = None;
                     (
                         matches!(guard.snapshot.system_proxy, SystemProxyState::Active { .. }),
                         guard.paths.recovery_ledger.clone(),
@@ -2517,26 +2620,69 @@ impl Orchestrator {
                 if !is_active {
                     return;
                 }
-                if let Ok(Ok(Some(conflicts))) = tokio::task::spawn_blocking(move || {
+                let inspected = tokio::task::spawn_blocking(move || {
                     let Some(ledger) = macos_net::ledger::load_ledger(&ledger_path)? else {
                         return Ok::<_, RouteError>(None);
                     };
                     let live = MacOsSystemProxyBackend.list_services()?;
                     let plan = macos_net::ledger::compute_recovery_plan(&ledger, &live);
-                    if plan.conflicts.is_empty() {
-                        Ok(None)
-                    } else {
-                        Ok(Some(plan.conflicts))
+                    // Recovery may skip services already back at the original value.
+                    // They are no longer owned, even when another service still is.
+                    if plan.conflicts.is_empty()
+                        && !plan.to_restore.is_empty()
+                        && plan.to_restore.len() != ledger.services.len()
+                    {
+                        let mut partial = plan;
+                        for record in &ledger.services {
+                            if let Some(service) =
+                                live.iter().find(|s| s.service_id == record.service_id)
+                            {
+                                partial.conflicts.extend(
+                                    macos_net::ledger::detect_service_conflicts(record, service),
+                                );
+                            }
+                        }
+                        return Ok(Some(partial));
                     }
+                    Ok(Some(plan))
                 })
-                .await
-                {
-                    let mut guard = self.data.write().await;
-                    guard.snapshot.system_proxy = SystemProxyState::Conflict { conflicts };
-                    self.publish_locked(&mut guard);
-                }
+                .await;
+                let state = match inspected {
+                    Ok(Ok(Some(plan))) if !plan.conflicts.is_empty() => {
+                        SystemProxyState::Conflict {
+                            conflicts: plan.conflicts,
+                        }
+                    }
+                    Ok(Ok(Some(plan))) if plan.to_restore.is_empty() => SystemProxyState::Disabled,
+                    Ok(Ok(Some(_))) => return,
+                    _ => SystemProxyState::Error {
+                        message: "无法读取系统代理或恢复记录".into(),
+                    },
+                };
+                let mut guard = self.data.write().await;
+                guard.snapshot.system_proxy = state;
+                self.invalidate_eval_network(&mut guard);
+                self.publish_locked(&mut guard);
             }
-            NetworkChangeEvent::InterfaceOrWifiChanged(_) => {
+            NetworkChangeEvent::InterfaceOrWifiChanged(keys) => {
+                {
+                    let _op = self.op_lock.lock().await;
+                    let mut guard = self.data.write().await;
+                    self.invalidate_eval_network(&mut guard);
+                    guard.pending_repair = None;
+                    if !guard
+                        .state
+                        .settings
+                        .context_rules
+                        .iter()
+                        .any(|r| r.enabled && !r.ssid_pattern.trim().is_empty())
+                    {
+                        return;
+                    }
+                }
+                if !keys.is_empty() && keys.iter().all(|key| key.ends_with("/DNS")) {
+                    return;
+                }
                 let ssid_opt = tokio::task::spawn_blocking(macos_net::doctor::current_wifi_ssid)
                     .await
                     .ok()
@@ -2549,7 +2695,11 @@ impl Orchestrator {
                             .settings
                             .context_rules
                             .iter()
-                            .filter(|r| r.enabled && ssid.contains(&r.ssid_pattern))
+                            .filter(|r| {
+                                r.enabled
+                                    && !r.ssid_pattern.trim().is_empty()
+                                    && ssid.contains(&r.ssid_pattern)
+                            })
                             .map(|r| r.action.clone())
                             .collect()
                     };
@@ -2585,6 +2735,26 @@ impl Orchestrator {
             })
     }
 
+    fn invalidate_eval_network(&self, guard: &mut OrchestratorData) {
+        guard.local_cache.invalidate();
+        guard.ai_guard = ai_guard::GuardState::default();
+        self.invalidate_eval_route(guard);
+    }
+
+    fn invalidate_eval_route(&self, guard: &mut OrchestratorData) {
+        guard.pending_repair = None;
+        guard.eval_route = guard.eval_route.wrapping_add(1);
+        guard.route_changed_at = Utc::now();
+        guard.ai_guard.advice = None;
+        guard.consecutive_guard_breaches = 0;
+        guard.service_detail_cache.clear();
+        guard.cached_ai_report = None;
+        guard.last_eval_error = None;
+        let _ = self
+            .eval_state_tx
+            .send(Self::build_eval_state_locked(guard));
+    }
+
     fn publish_locked(&self, guard: &mut OrchestratorData) -> RuntimeSnapshot {
         guard.snapshot.revision += 1;
         guard.snapshot.kernel_ready = matches!(guard.snapshot.kernel, KernelState::Running { .. })
@@ -2596,6 +2766,20 @@ impl Orchestrator {
         );
         let tun_active = matches!(guard.snapshot.tun, TunState::Active { .. });
         guard.snapshot.traffic_routed = sys_active || tun_active;
+        let changed = {
+            let prev = self.snapshot_tx.borrow();
+            if prev.system_proxy != guard.snapshot.system_proxy || prev.tun != guard.snapshot.tun {
+                guard.local_cache.invalidate();
+            }
+            prev.routing_mode != guard.snapshot.routing_mode
+                || prev.kernel_ready != guard.snapshot.kernel_ready
+                || (prev.kernel_ready && prev.kernel != guard.snapshot.kernel)
+                || ((tun_active || matches!(prev.tun, TunState::Active { .. }))
+                    && prev.tun != guard.snapshot.tun)
+        };
+        if changed {
+            self.invalidate_eval_route(guard);
+        }
         guard.snapshot.updated_at = Utc::now();
         let snap = guard.snapshot.clone();
         self.snapshot_tx.send_replace(snap.clone());

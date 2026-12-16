@@ -26,12 +26,14 @@ import type {
   TailscaleStatusReport,
 } from "../types";
 import { formatBytes, maskIp } from "../api";
-import { proxyChangeSummary, routingModes, serviceStatus } from "../runtime";
-import { useTelemetry } from "../telemetryStore";
+import { proxyChangeSummary, routingModes, runningSession, serviceStatus } from "../runtime";
+import { summarizeLink } from "../quality";
+import { useMemoryBytes } from "../telemetryStore";
 import { useEvalState } from "../evalStore";
 import { EvalControlBar } from "../components/EvalControlBar";
 import type { AiServiceId } from "../components/AiServiceDetailView";
-import { Sparkline } from "../components/Sparkline";
+import { OverviewSignal } from "../components/OverviewSignal";
+import { OverviewTraffic } from "../components/OverviewTraffic";
 
 const badgeTone = {
   red: "bg-[var(--ds-red)]/14 text-[var(--ds-red)]",
@@ -42,28 +44,9 @@ const badgeTone = {
 
 const OverviewMemoryTag: React.FC = React.memo(() => {
   useLanguage();
-  const { memoryBytes } = useTelemetry();
+  const memoryBytes = useMemoryBytes();
   if (memoryBytes <= 0) return null;
   return <>{tr(" · 内存 ")}{formatBytes(memoryBytes)}</>;
-});
-
-const OverviewLiveTraffic: React.FC<{ connCount: number }> = React.memo(({ connCount }) => {
-  useLanguage();
-  const { upPerSec, downPerSec, upHistory, downHistory } = useTelemetry();
-  return (
-    <div className="overview-throughput flex min-w-0 flex-1 items-center justify-end gap-4">
-      <Sparkline upHistory={upHistory} downHistory={downHistory} />
-      <div className="shrink-0 text-right">
-        <div className="mono text-[12px] font-medium">
-          <span className="text-[var(--ds-green)]">↓</span> {formatBytes(downPerSec)}/s ·{" "}
-          <span className="text-[var(--ds-accent)]">↑</span> {formatBytes(upPerSec)}/s
-        </div>
-        <div className="text-[11px] text-[var(--ds-text-secondary)]">
-          {connCount}{tr(" 个活跃连接")}
-        </div>
-      </div>
-    </div>
-  );
 });
 
 const ScoreRing: React.FC<{ score: number | null; size?: number; strokeWidth?: number }> = ({
@@ -130,6 +113,7 @@ const ScoreRing: React.FC<{ score: number | null; size?: number; strokeWidth?: n
 };
 
 interface Props {
+  visible: boolean;
   snapshot: RuntimeSnapshot;
   profiles: ProfileMeta[];
   connCount: number;
@@ -157,6 +141,7 @@ interface Props {
 }
 
 export const OverviewPage: React.FC<Props> = React.memo(({
+  visible,
   snapshot,
   profiles,
   connCount,
@@ -179,10 +164,18 @@ export const OverviewPage: React.FC<Props> = React.memo(({
   onGoLocalNetwork,
 }) => {
   useLanguage();
-  const { report: evalReport, running: evaluating, lastError } = useEvalState();
-  const endpoints = evalReport?.services.flatMap(s => s.endpoints) ?? [];
-  const responses = endpoints.filter(e => e.reachable).length;
-  const hasServiceTiming = endpoints.some(e => e.reachable && e.latency_ms != null);
+  const { report: evalReport, running: evaluating, lastError, intervalMins } = useEvalState();
+  const hero = React.useRef<HTMLElement>(null);
+  const [inView, setInView] = React.useState(true);
+  React.useEffect(() => {
+    if (!visible || !hero.current) return;
+    const observer = new IntersectionObserver(([entry]) => setInView(entry.isIntersecting));
+    observer.observe(hero.current);
+    return () => observer.disconnect();
+  }, [visible]);
+  const animate = visible && inView;
+  const link = React.useMemo(() => summarizeLink(evalReport), [evalReport]);
+  const { endpoints, responses, hasServiceTiming } = link;
   const timingHint = (evalReport?.jitter_ms ?? 0) > 80
     ? tr("边缘响应波动较大，建议复测。")
     : (evalReport?.avg_latency_ms ?? 0) > 900
@@ -207,86 +200,58 @@ export const OverviewPage: React.FC<Props> = React.memo(({
   return (
     <div className="hig-bento-scope overview-content mx-auto max-w-3xl">
       {/* Hero Apple Status Card */}
-      <article className="hig-card overview-hero rounded-2xl px-6">
-        <div className="flex items-center justify-between gap-4">
-          <div className="flex min-w-0 flex-1 items-center gap-4">
-            <div
-              className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl ${
-                snapshot.kernel_ready || tunActive
-                  ? snapshot.traffic_routed
-                    ? "bg-[var(--ds-green)]/15 text-[var(--ds-green)]"
-                    : "bg-[var(--ds-amber)]/15 text-[var(--ds-amber)]"
-                  : "bg-black/5 text-[var(--ds-text-secondary)] dark:bg-white/10"
-              }`}
-            >
-              <span
-                className={`h-3.5 w-3.5 rounded-full ${
-                  snapshot.kernel_ready || tunActive
-                    ? snapshot.traffic_routed
-                      ? "bg-[var(--ds-green)] shadow-[0_0_12px_var(--ds-green)]"
-                      : "bg-[var(--ds-amber)] shadow-[0_0_10px_var(--ds-amber)]"
-                    : "bg-[var(--ds-text-secondary)]"
-                }`}
-              />
-            </div>
-            <div className="min-w-0">
-              <h1 className="text-[18px] font-semibold tracking-tight">
-                {tunActive ? tr("TUN 已启动") : snapshot.kernel_ready
-                  ? snapshot.traffic_routed
-                    ? tr("NodalRoute 正在保护网络")
-                    : tr("内核已就绪（尚未接管系统流量）")
-                  : tr("NodalRoute 待机中")}
-              </h1>
-              <div className="mt-0.5 flex items-center gap-3">
-                <p className="truncate text-[12px] text-[var(--ds-text-secondary)]" title={activeProfile?.name}>
-                  {snapshot.kernel.status === "running" ? (
-                    <>
-                      sing-box v{cleanVersion} · 127.0.0.1:{snapshot.kernel.mixed_port}
-                      <OverviewMemoryTag />
-                    </>
-                  ) : activeProfile ? (
-                    tr("当前配置：{0}", activeProfile.name)
-                  ) : !snapshot.updated_at ? (
-                    tr("正在读取配置…")
-                  ) : needsProfile ? (
-                    tr("请先在「订阅服务」中导入配置或体验示例")
-                  ) : (
-                    tunActive ? tr("TUN 正在运行") : tr("已选择配置")
-                  )}
-                </p>
-                {(needsKernel || needsProfile) && (
-                  <div className="flex shrink-0 items-center gap-2">
-                    {needsKernel && (
-                      <button
-                        type="button"
-                        disabled={downloadingKernel}
-                        aria-busy={downloadingKernel}
-                        onClick={onDownloadKernel}
-                        className="hig-bezel inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-medium disabled:opacity-70"
-                      >
-                        {downloadingKernel
-                          ? <LoaderCircle aria-hidden="true" className="h-3.5 w-3.5 motion-safe:animate-spin" />
-                          : <Download aria-hidden="true" className="h-3.5 w-3.5 text-[var(--ds-accent)]" />}
-                        {downloadingKernel ? tr("正在下载…") : tr("下载官方内核")}
-                      </button>
-                    )}
-                    {needsProfile && (
-                      <button
-                        type="button"
-                        onClick={onGoProfiles}
-                        className="hig-bezel inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-medium"
-                      >
-                        <FileInput aria-hidden="true" className="h-3.5 w-3.5 text-[var(--ds-accent)]" />
-                        {tr("导入配置")}
-                      </button>
-                    )}
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
+      <article ref={hero} className="hig-card overview-hero rounded-2xl px-6">
+        <div className={`flex items-center justify-between gap-4 ${needsKernel && needsProfile ? "overview-setup" : ""}`}>
+          <OverviewSignal snapshot={snapshot} visible={animate}
+            link={lastError ? null : link} intervalMins={intervalMins}
+            heading={tunActive ? tr("TUN 已启动") : snapshot.kernel_ready
+              ? snapshot.traffic_routed
+                ? tr("NodalRoute 正在保护网络")
+                : tr("内核就绪 · 未接管")
+              : tr("NodalRoute 待机中")}>
+            <p className="mt-0.5 truncate text-[12px] text-[var(--ds-text-secondary)]" title={activeProfile?.name}>
+              {snapshot.kernel.status === "running" ? (
+                <>
+                  sing-box v{cleanVersion} · 127.0.0.1:{snapshot.kernel.mixed_port}
+                  <OverviewMemoryTag />
+                </>
+              ) : activeProfile ? (
+                tr("当前配置：{0}", activeProfile.name)
+              ) : !snapshot.updated_at ? (
+                tr("正在读取配置…")
+              ) : needsProfile ? (
+                tr("请先在「订阅服务」中导入配置或体验示例")
+              ) : (
+                tunActive ? tr("TUN 正在运行") : tr("已选择配置")
+              )}
+            </p>
+          </OverviewSignal>
 
-          <div className="flex shrink-0 items-center gap-2.5">
+          <div className="overview-actions flex shrink-0 items-center gap-2.5">
+            {needsKernel && (
+              <button
+                type="button"
+                disabled={downloadingKernel}
+                aria-busy={downloadingKernel}
+                onClick={onDownloadKernel}
+                className="hig-bezel inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-medium disabled:opacity-70"
+              >
+                {downloadingKernel
+                  ? <LoaderCircle aria-hidden="true" className="h-3.5 w-3.5 motion-safe:animate-spin" />
+                  : <Download aria-hidden="true" className="h-3.5 w-3.5 text-[var(--ds-accent)]" />}
+                {downloadingKernel ? tr("正在下载…") : tr("下载官方内核")}
+              </button>
+            )}
+            {needsProfile && (
+              <button
+                type="button"
+                onClick={onGoProfiles}
+                className="hig-bezel inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-medium"
+              >
+                <FileInput aria-hidden="true" className="h-3.5 w-3.5 text-[var(--ds-accent)]" />
+                {tr("导入配置")}
+              </button>
+            )}
             {snapshot.kernel_ready ? (
               <>
                 {!snapshot.traffic_routed && (
@@ -302,11 +267,12 @@ export const OverviewPage: React.FC<Props> = React.memo(({
                 <button
                   disabled={busy}
                   onClick={onRestartKernel}
+                  aria-label={tr("重启内核")}
                   title={tr("重新编译配置并重启 sing-box 内核")}
                   className="flex items-center gap-1.5 rounded-full border hig-hairline bg-[var(--ds-surface)] px-4 py-2 text-[13px] font-medium text-[var(--ds-text-primary)] transition hover:border-[var(--ds-accent)] disabled:opacity-50"
                 >
                   <RotateCw className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} />
-                  {tr("重启内核")}
+                  <span className="restart-label">{tr("重启内核")}</span>
                 </button>
                 <button
                   disabled={busy}
@@ -350,7 +316,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
             ))}
           </div>
 
-          <OverviewLiveTraffic connCount={connCount} />
+          <OverviewTraffic visible={animate} connections={connCount} key={runningSession(snapshot)} />
         </div>
       </article>
 
@@ -698,8 +664,8 @@ export const OverviewPage: React.FC<Props> = React.memo(({
         <p className="hig-footnote mt-2 px-1.5">
           {lastError && !evaluating
             ? evalReport ? tr("刷新失败，仍显示上次检测结果。请稍后重试。") : tr("检测失败，请检查网络后刷新。")
-            : endpoints.length
-              ? tr("本次 {0}/{1} 个 AI 端点有响应（含需验证的请求）。{2}", responses, endpoints.length, timingHint)
+            : endpoints
+              ? tr("本次 {0}/{1} 个 AI 端点有响应（含需验证的请求）。{2}", responses, endpoints, timingHint)
               : tr("点击服务查看响应时间、地区支持和访问限制。")}
         </p>
       </section>

@@ -11,6 +11,22 @@ use sha2::{Digest, Sha256};
 const SINGBOX_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/SagerNet/sing-box/releases/latest";
 
+/// Stream large binaries without retaining an executable-sized allocation on the heap.
+pub fn kernel_sha256(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut hash = Sha256::new();
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => return Ok(hex::encode(hash.finalize())),
+            Ok(n) => hash.update(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Inspects a `sing-box` binary on disk, computes its SHA-256 hash, and queries `sing-box version`.
 pub fn inspect_kernel_binary(
     id: impl Into<String>,
@@ -25,17 +41,13 @@ pub fn inspect_kernel_binary(
         ));
     }
 
-    let bytes = std::fs::read(path).map_err(|e| {
+    let sha256 = kernel_sha256(path).map_err(|e| {
         RouteError::new(
             FailureStage::StorageIo,
             format!("Failed reading sing-box binary at {}", path.display()),
         )
         .with_detail(e.to_string())
     })?;
-
-    let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    let sha256 = hex::encode(hasher.finalize());
 
     let output = Command::new(path).arg("version").output().map_err(|e| {
         RouteError::new(
@@ -600,6 +612,16 @@ mod tests {
         assert!(!is_newer_version("1.13.14", "1.13.14"));
         assert!(!is_newer_version("1.13.14", "1.12.9"));
         assert!(is_newer_version("v1.11.0", "v1.12.1"));
+    }
+
+    #[test]
+    fn streaming_digest_matches_multiblock_file() {
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let bytes = vec![42u8; 131073];
+        std::fs::write(&path, &bytes).unwrap();
+        let hash = kernel_sha256(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(hash, hex::encode(Sha256::digest(&bytes)));
     }
 
     #[test]

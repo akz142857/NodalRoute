@@ -15,13 +15,54 @@ use serde_json::Value;
 
 pub const PROBE_USER_AGENT: &str = "NodalRoute-Probe/0.1 (macOS)";
 
+// These endpoints return small metadata documents, never throughput payloads.
+// Count actual decoded bytes even for chunked responses without Content-Length.
+async fn probe_body(mut resp: reqwest::Response, limit: usize) -> Result<Vec<u8>, &'static str> {
+    const TOO_LARGE: &str = "Probe response exceeds size limit";
+    if resp.content_length().is_some_and(|n| n > limit as u64) {
+        return Err(TOO_LARGE);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|_| "Unable to read probe response")?
+    {
+        if chunk.len() > limit - body.len() {
+            return Err(TOO_LARGE);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+async fn probe_text(resp: reqwest::Response) -> Result<String, &'static str> {
+    let bytes = probe_body(resp, 512 * 1024).await?;
+    Ok(String::from_utf8(bytes)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+
+async fn probe_json(resp: reqwest::Response) -> Result<Value, &'static str> {
+    serde_json::from_slice(&probe_body(resp, 4 * 1024 * 1024).await?)
+        .map_err(|_| "Invalid probe JSON")
+}
+
 /// Builds a reqwest HTTP client either bypassing system proxies (`None`) or explicitly routing
 /// through NodalRoute's active `sing-box` mixed inbound (`Some(port)`).
 pub fn build_http_client(
     proxy_port: Option<u16>,
     timeout_secs: u64,
 ) -> RouteResult<reqwest::Client> {
+    http_client(proxy_port, timeout_secs, reqwest::redirect::Policy::default())
+}
+
+fn http_client(
+    proxy_port: Option<u16>,
+    timeout_secs: u64,
+    redirect: reqwest::redirect::Policy,
+) -> RouteResult<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
+        .redirect(redirect)
         .timeout(Duration::from_secs(timeout_secs))
         .connect_timeout(Duration::from_secs(timeout_secs.min(8)))
         .user_agent(PROBE_USER_AGENT);
@@ -72,7 +113,7 @@ async fn fetch_from_ipwhois(client: &reqwest::Client, ip: Option<&str>) -> Optio
     if !resp.status().is_success() {
         return None;
     }
-    let val: Value = resp.json().await.ok()?;
+    let val: Value = crate::probe_json(resp).await.ok()?;
     if val.get("success").and_then(|v| v.as_bool()) == Some(false) {
         return None;
     }
@@ -134,7 +175,7 @@ async fn fetch_from_ipapi(client: &reqwest::Client, ip: Option<&str>) -> Option<
     if !resp.status().is_success() {
         return None;
     }
-    let val: Value = resp.json().await.ok()?;
+    let val: Value = crate::probe_json(resp).await.ok()?;
     if val.get("status").and_then(|v| v.as_str()) != Some("success") {
         return None;
     }
@@ -193,7 +234,7 @@ async fn fetch_from_ipinfo(client: &reqwest::Client, ip: Option<&str>) -> Option
     if !resp.status().is_success() {
         return None;
     }
-    let val: Value = resp.json().await.ok()?;
+    let val: Value = crate::probe_json(resp).await.ok()?;
     let ip_str = val.get("ip")?.as_str()?.to_string();
     let org_raw = val.get("org").and_then(|v| v.as_str()).unwrap_or_default();
     let (asn, org) = if let Some((a, rest)) = org_raw.split_once(' ') {

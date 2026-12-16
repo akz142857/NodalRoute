@@ -43,6 +43,9 @@ impl Orchestrator {
                 return Err(invalid());
             }
         }
+        // An imported policy cannot consent to changing a local selector.
+        settings.ai_guard.auto_switch = false;
+        settings.ai_guard.approve_advice = None;
         // Older bundles have no profile IDs. Never bind by name or position.
         for rule in &mut settings.context_rules {
             if let ContextAction::SwitchProfile { profile_id } = &mut rule.action {
@@ -110,6 +113,7 @@ mod tests {
     use serde_json::json;
     fn bundle() -> sync_backup::BackupBundle {
         let mut settings = serde_json::to_value(AppSettings::default()).unwrap();
+        settings["ai_guard"]["auto_switch"] = json!(true);
         settings["context_rules"] = json!([{"id":"r","name":"r","enabled":true,"ssid_pattern":"wifi",
             "action":{"type":"switch_profile","profile_id":"old"}}]);
         sync_backup::BackupBundle {
@@ -138,6 +142,7 @@ mod tests {
             let g = app.data.read().await;
             let state = &g.state;
             let a = state.profiles[0].id.clone();
+            assert!(!state.settings.ai_guard.auto_switch);
             assert_ne!(a, "old");
             assert_eq!(state.profiles[0].update_interval_secs, Some(600));
             assert!(

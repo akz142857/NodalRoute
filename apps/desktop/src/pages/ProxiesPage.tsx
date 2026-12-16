@@ -24,7 +24,7 @@ import {
   X,
 } from "lucide-react";
 import type { ProxiesSnapshot, ProxyGroupInfo, ProxyNodeInfo, RoutingMode } from "../types";
-import { api, formatError } from "../api";
+import { api, formatError, hasAiLabel } from "../api";
 import { ContextMenu, type ContextMenuItem } from "../components/ContextMenu";
 
 type ProxySortMode = "default" | "delay" | "name";
@@ -782,7 +782,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
               ? "delay"
               : viewPrefs.sortMode;
             const isSortedByDelay = groupSortMode === "delay";
-            const isAiGroup = group.name.toLowerCase().includes("ai");
+            const isAiGroup = hasAiLabel(group.name);
 
             const isNodeUnavailable = (nodeName: string) => {
               if (!kernelReady) return false;

@@ -56,8 +56,9 @@ import type {
 
 export type TelemetryEvent =
   | { kind: "traffic"; up: number; down: number }
-  | { kind: "memory"; inuse: number }
-  | { kind: "log"; entry: LogEntry };
+  | { kind: "memory"; inuse: number };
+
+type LogBatch = { kind: "logs"; api_addr: string; entries: LogEntry[] };
 
 export const api = {
   getSnapshot: () => invoke<RuntimeSnapshot>("get_snapshot"),
@@ -65,6 +66,8 @@ export const api = {
     listen<RuntimeSnapshot>("nodalroute://snapshot", (e) => cb(e.payload)),
   onTelemetry: (cb: (e: TelemetryEvent) => void): Promise<UnlistenFn> =>
     listen<TelemetryEvent>("nodalroute://telemetry", (e) => cb(e.payload)),
+  onCoreLogs: (cb: (e: LogBatch) => void): Promise<UnlistenFn> =>
+    listen<LogBatch>("nodalroute://core-logs", (e) => cb(e.payload), { target: "main" }),
   onAiReadiness: (cb: (r: AiReadinessReport) => void): Promise<UnlistenFn> =>
     listen<AiReadinessReport>("nodalroute://ai-readiness", (e) => cb(e.payload)),
   onEvalState: (cb: (s: EvalStateSnapshot) => void): Promise<UnlistenFn> =>
@@ -151,6 +154,7 @@ export const api = {
   testProxiesBatch: (names: string[]) =>
     invoke<Record<string, number | null>>("test_proxies_batch", { names }),
 
+  getConnectionCount: () => invoke<number>("get_connection_count"),
   getConnections: () => invoke<ConnectionsSnapshot>("get_connections"),
   closeConnection: (id: string) => invoke<void>("close_connection", { id }),
   closeAllConnections: () => invoke<void>("close_all_connections"),
@@ -164,6 +168,8 @@ export const api = {
     invoke<RuleLabTrace>("simulate_rule_lab", { profileId, input }),
 
   runDoctor: () => invoke<DoctorReport>("run_doctor"),
+  applyDoctorRepair: (id: string) => invoke<void>("apply_doctor_repair", { id }),
+  checkEmbeddedSupport: () => invoke<{ version: string; accepted: boolean }>("check_embedded_support"),
   exportDiagnostics: () => invoke<unknown>("export_redacted_diagnostics"),
   getSettings: () => invoke<AppSettings>("get_settings"),
   updateSettings: (settings: AppSettings) =>
@@ -205,7 +211,7 @@ export const api = {
   clearEvalHistory: () => invoke<EvalHistorySnapshot>("clear_eval_history"),
   probeAiServiceDetail: (serviceId: string, force = false) =>
     invoke<AiServiceDetailReport>("probe_ai_service_detail", { serviceId, force }),
-  switchAiGroupToBestNode: () => invoke<string>("switch_ai_group_to_best_node"),
+  switchAiGroupToBestNode: (expected: string) => invoke<string>("switch_ai_group_to_best_node", { expected }),
   getIntelApiKeysStatus: () => invoke<IntelApiKeysStatus>("get_intel_api_keys_status"),
   setIntelApiKeys: (ipapiIsKey: string | null, abuseipdbKey: string | null) =>
     invoke<IntelApiKeysStatus>("set_intel_api_keys", { ipapiIsKey, abuseipdbKey }),
@@ -296,6 +302,9 @@ export const api = {
   onNavigate: (cb: (tab: string) => void) =>
     listen<string>("nodalroute://navigate", (e) => cb(e.payload)),
 };
+
+// Display/quick-rule preference only. Automatic failover requires live path evidence.
+export const hasAiLabel = (name: string) => /(?:^|[^a-z0-9])(?:ai|openai)(?:$|[^a-z0-9])/i.test(name);
 
 export function maskIp(ip: string | null | undefined, hidden: boolean): string {
   if (!ip) return "-";

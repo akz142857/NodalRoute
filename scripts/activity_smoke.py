@@ -13,7 +13,7 @@ if (location.search === "?activity") {
   const dns = JSON.stringify({domain_suffix:suffixes,server:"remote-dns"});
   const origin = {origin:"runtime_injected"};
   const geo = {ip, country:"新加坡", country_code:"SG", org:"Example Network"};
-  snap.kernel = {status:"running", pid:7, started_at:"t", kernel_version:"1.14.9", mixed_port:7891};
+  snap.kernel = {status:"running", api_addr:"127.0.0.1:1", pid:7, started_at:"t", kernel_version:"1.14.9", mixed_port:7891};
   snap.kernel_ready = true;
   const fixtures = {
     get_connections: {connections:Array.from({length:32}, (_,i)=>({
@@ -24,17 +24,18 @@ if (location.search === "?activity") {
       rule_payload:"", chains:[i===5?long:"SG-02", i%2?"Manual-Exit":"AI-Exit"],
       upload:1052451+i*43, download:17004+i*670, start:stamp(i)
     })),upload_total:0,download_total:0},
-    get_recent_logs:Array.from({length:400},(_,i)=>({
+    get_recent_logs:[...Array.from({length:400},(_,i)=>({
       timestamp:stamp(i),level:i%11===0?"warn":i%7===0?"error":"info",
       message:"["+i+"] outbound/mixed[SG-02] "+(i===398?long:"connection to api.example.org:443")
-    })),
+    })),{timestamp:"2001-01-01T00:00:00Z",level:"info",message:"expired-log"}],
     preview_compile:{compiled_json:{outbounds:[]},provenance:Array.from({length:116},(_,i)=>({
       index:i, section:"route.rules", summary:[route, '{"clash_mode":"global","outbound":"Manual-Exit"}',
         '{"ip_is_private":true,"outbound":"direct"}','{"action":"hijack-dns","protocol":"dns"}'][i%4],
       origin:i===1?{origin:"profile_override",name:long}:origin
     }))},
-    run_doctor:{overall:"warning",checks:[
-      {id:"core", title:"内核运行状态", status:"ok", expected:"运行中", actual:"运行中"},
+    apply_doctor_repair:null,
+    run_doctor:{overall:"warning",repair:{id:"test-id",services:1,expires_at:"2099-01-01T00:00:00Z"},checks:[
+      {id:"core", title:"内核运行状态", status:"ok", expected:"内核待机", actual:"内核待机"},
       {id:"dns",title:"DNS 设置", status:"warning", expected:"使用系统 DNS",actual:long,fix_hint:"请检查当前网络设置。"}
     ]},
     list_network_services:[{service_id:"wifi",service_name:"Wi-Fi",interface_name:"en0",is_active:true,
@@ -66,7 +67,9 @@ if (location.search === "?activity") {
       window.simulation = arg;
       if (window.deferSimulation) await new Promise(resolve => window.finishSimulation = resolve);
       return {query:arg.input,matched_dns_rule:dns,matched_route_rule:route,dns_server:"remote-dns",
-        final_outbound:"AI-Exit",resolution_chain:["AI-Exit","SG-02"],rule_origin:origin,notes:[]};
+        final_outbound:"AI-Exit",resolution_chain:["AI-Exit","SG-02"],rule_origin:origin,notes:[],
+        evidence:{mode:"global",epoch:1,observed_at:new Date().toISOString(),started_at:null,
+          preview:"abc",applied:"def",status:"ambiguous",chains:[],managed_digest:null}};
     }
     if (cmd === "list_network_services" && window.failServices) throw {message:"服务读取失败"};
     if (!(cmd in fixtures)) return invoke(cmd,arg);
@@ -82,6 +85,8 @@ def check_activity(page, capture):
     page.emulate_media(color_scheme="dark", reduced_motion="reduce")
     page.goto("https://app.test/?activity")
     expect(page.get_by_text("全局概览", exact=True).first).to_be_visible()
+    page.wait_for_function("calls.includes('get_connection_count')")
+    assert not page.evaluate("calls.includes('get_connections')")
     page.keyboard.press("Meta+7")
     root = page.locator(".activity")
     tabs = root.get_by_role("group", name="网络活动视图")
@@ -150,16 +155,25 @@ def check_activity(page, capture):
     check("rules")
     root.get_by_label("搜索规则或来源").fill("全局代理")
     expect(root.locator(".act-rule")).to_have_count(29)
+    assert not page.evaluate("calls.includes('get_recent_logs')")
     tab("内核日志")
     expect(root.locator(".act-log")).to_have_count(400)
+    expect(root.get_by_text("expired-log")).to_have_count(0)
     check("logs")
     root.locator(".act-logs").evaluate("el=>el.scrollTop=0")
     expect(root.get_by_role("button",name="继续")).to_be_visible()
-    page.evaluate('publish("telemetry",{kind:"log",entry:{level:"error",timestamp:new Date().toISOString(),message:"fresh-event"}})')
+    page.evaluate('publish("core-logs",{kind:"logs",api_addr:snap.kernel.api_addr,entries:[{level:"error",timestamp:new Date().toISOString(),message:"fresh-event"}]})')
     root.get_by_role("button",name="继续").click()
     expect(root.get_by_text("fresh-event")).to_be_in_viewport()
     root.get_by_label("日志级别").select_option("warn")
     expect(root.get_by_text("fresh-event")).to_have_count(0)
+    root.get_by_role("button", name="清空", exact=True).click()
+    page.evaluate("""() => {
+      const send=(addr,stamp)=>publish("core-logs",{kind:"logs",api_addr:addr,entries:[{level:"warn",timestamp:stamp,message:"stale-entry"}]});
+      send("wrong-session",new Date().toISOString());
+      send(snap.kernel.api_addr,"2000-01-01T00:00:00Z");
+    }""")
+    expect(root.locator(".act-log")).to_have_count(0)
     tab("实时连接")
     expect(search).to_have_value("Safari")
     root.get_by_role("button", name="在分流推演中调试").first.click()
@@ -168,6 +182,8 @@ def check_activity(page, capture):
     root.get_by_label("目标域名或 IP").fill("api.example.org")
     root.get_by_role("button",name="推演分流与 DNS").click()
     expect(root.get_by_text("推演结果")).to_be_visible()
+    expect(root.get_by_text("多条连接匹配，无法唯一归因")).to_be_visible()
+    expect(root.get_by_text("预览与运行文件不同")).to_be_visible()
     capture("activity-lab-summary")
     root.locator(".act-disclosure summary").first.click()
     check("lab")
@@ -181,6 +197,14 @@ def check_activity(page, capture):
     port.fill("80")
     page.evaluate("finishSimulation()")
     root.get_by_role("button",name="实测直连与代理").click()
+    expect(root.get_by_text("HTTP 实测结果")).to_have_count(0)
+    modal = page.get_by_role("dialog")
+    expect(modal.get_by_role("button",name="取消",exact=True)).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(modal).to_have_count(0)
+    assert not page.evaluate("calls.includes('verify_rule_lab_live')")
+    root.get_by_role("button",name="实测直连与代理").click()
+    modal.get_by_role("button",name="确认实测").click()
     expect(root.get_by_text("HTTP 实测结果")).to_be_visible()
     expect(root.get_by_text("推演结果")).to_have_count(0)
     check("live")
@@ -190,9 +214,19 @@ def check_activity(page, capture):
     expect(root.get_by_text("[2001:db8:abcd:aaaa:bbbb:cccc:dddd:eeee]:7891",exact=True)).to_be_visible()
     expect(root.get_by_text("secret=hidden",exact=False)).to_have_count(0)
     check("doctor")
+    root.get_by_role("button",name="恢复原代理设置…").click()
+    expect(modal.get_by_role("button",name="取消",exact=True)).to_be_focused()
+    page.keyboard.press("Enter")
+    expect(modal).to_have_count(0)
+    assert not page.evaluate("calls.includes('apply_doctor_repair')")
+    root.get_by_role("button",name="恢复原代理设置…").click()
+    modal.get_by_role("button",name="确认恢复",exact=True).click()
+    expect(root.get_by_text("原代理设置已恢复并读回核对。")).to_be_visible()
+    assert page.evaluate("calls.filter(c => c === 'apply_doctor_repair').length") == 1
     page.evaluate("window.failServices=true")
     root.get_by_role("button",name="重新检查").click()
     expect(root.get_by_role("alert")).to_contain_text("服务读取失败")
+    expect(root.get_by_role("button",name="恢复原代理设置…")).to_have_count(0)
     expect(root.get_by_text("检查结果",exact=True)).to_be_visible()
     tab("网络体检")
     picker = root.get_by_label("检测项目")

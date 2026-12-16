@@ -1,5 +1,6 @@
 import { tr, useLanguage } from "../interface";
 import { RuleList } from "../components/RuleList";
+import { ManagedRules } from "../components/ManagedRules";
 import { ConfirmSheet } from "../components/ConfirmSheet";
 import React, { useEffect, useMemo, useState } from "react";
 import {
@@ -26,7 +27,7 @@ import {
   Zap,
 } from "lucide-react";
 import type { CompilationOutput, OverrideLayer, ProfileMeta, RuleSetStatus } from "../types";
-import { api, formatError } from "../api";
+import { api, formatError, hasAiLabel } from "../api";
 import { AppleSheet } from "../components/AppleSheet";
 
 function ruleSetLabel(rs: RuleSetStatus) {
@@ -124,7 +125,7 @@ function extractAvailableProxyGroups(compiledJson: unknown): string[] {
   groups.sort((a, b) => {
     const rank = (name: string) => {
       const low = name.toLowerCase();
-      if (low.includes("ai")) return 0;
+      if (hasAiLabel(name)) return 0;
       if (low.includes("manual") || low.includes("proxy") || low.includes("节点")) return 1;
       if (low === "global") return 2;
       return 3;
@@ -174,7 +175,7 @@ function compileVisualRuleToYaml(draft: VisualRuleDraft, values: string[]): stri
   if (draft.action === "reject") {
     return `route:\n  ${key}:\n    - ${draft.matchField}: ${serializedValues}\n      action: reject`;
   }
-  const outbound = draft.action === "direct" ? "direct" : draft.proxyGroup || "Proxy";
+  const outbound = draft.action === "direct" ? "direct" : draft.proxyGroup;
   return `route:\n  ${key}:\n    - ${draft.matchField}: ${serializedValues}\n      outbound: ${JSON.stringify(outbound)}`;
 }
 
@@ -290,7 +291,7 @@ export const OverridesPage: React.FC<Props> = React.memo(({
   const [visualField, setVisualField] = useState<MatchField>("domain_suffix");
   const [visualValues, setVisualValues] = useState("");
   const [visualAction, setVisualAction] = useState<RouteActionKind>("proxy");
-  const [visualProxyGroup, setVisualProxyGroup] = useState("");
+  const [visualProxyGroup, setVisualProxyGroup] = useState<string>();
   const [visualPosition, setVisualPosition] = useState<RulePosition>("prepend");
   const [visualScope, setVisualScope] = useState<"global" | "profile">("global");
 
@@ -330,16 +331,17 @@ export const OverridesPage: React.FC<Props> = React.memo(({
     [preview?.compiled_json],
   );
 
-  const effectiveProxyGroup = visualProxyGroup || availableGroups[0] || "Proxy";
+  const effectiveProxyGroup = visualProxyGroup ?? availableGroups[0] ?? "";
+  const missingGroup = visualAction === "proxy" && !availableGroups.includes(effectiveProxyGroup);
   const aiPreferredGroup =
-    availableGroups.find((g) => g.toLowerCase().includes("ai")) ?? availableGroups[0] ?? "Proxy";
+    availableGroups.find(hasAiLabel) ?? availableGroups[0] ?? "";
   const mainProxyGroup =
     availableGroups.find((g) => {
       const low = g.toLowerCase();
-      return low.includes("manual") || low.includes("proxy") || low.includes("节点");
+      return !hasAiLabel(g) && (low.includes("manual") || low.includes("proxy") || low.includes("节点"));
     }) ??
-    availableGroups[0] ??
-    "Proxy";
+    availableGroups.find(group => !hasAiLabel(group)) ??
+    "";
 
   const sanitizedValues = useMemo(
     () => sanitizeVisualValues(visualField, visualValues),
@@ -395,9 +397,11 @@ export const OverridesPage: React.FC<Props> = React.memo(({
     setEditingOvId(null);
     setVisualName("");
     setVisualValues("");
+    setVisualProxyGroup(undefined);
   };
 
   const handleSaveVisualRule = async () => {
+    if (missingGroup) return;
     if (sanitizedValues.length === 0) {
       onNotify(tr("请先输入至少一个域名、IP 或应用进程名"));
       return;
@@ -466,7 +470,7 @@ export const OverridesPage: React.FC<Props> = React.memo(({
     setBuilderMode("visual");
     setEditingOvId(null);
     setVisualPosition("prepend");
-    setVisualScope("global");
+    setVisualScope(scenario === "dev_boost" || scenario === "ai_route" ? "profile" : "global");
     if (scenario === "corp_direct") {
       setVisualName(tr("公司内网与私有网段直连"));
       setVisualField("ip_cidr");
@@ -484,9 +488,9 @@ export const OverridesPage: React.FC<Props> = React.memo(({
       setVisualValues("doubleclick.net, adservice.google.com, pagead2.googlesyndication.com");
       setVisualAction("reject");
     } else {
-      setVisualName(tr("GitHub 与开发依赖走 {0}", mainProxyGroup));
+      setVisualName(tr("开发依赖"));
       setVisualField("domain_suffix");
-      setVisualValues("github.com, githubusercontent.com, npmjs.org, pypi.org");
+      setVisualValues("github.com, githubusercontent.com, npmjs.org, pypi.org, pythonhosted.org, crates.io, rustup.rs, proxy.golang.org");
       setVisualAction("proxy");
       setVisualProxyGroup(mainProxyGroup);
     }
@@ -742,7 +746,7 @@ export const OverridesPage: React.FC<Props> = React.memo(({
                       className="hig-bezel flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-left text-[11.5px] font-medium"
                     >
                       <Zap className="h-3.5 w-3.5 shrink-0 text-[var(--ds-accent)]" />
-                      <span className="truncate">{tr("GitHub 加速")}</span>
+                      <span className="truncate">{tr("开发依赖")}</span>
                     </button>
                     <button
                       type="button"
@@ -861,7 +865,8 @@ export const OverridesPage: React.FC<Props> = React.memo(({
                         onChange={(e) => setVisualProxyGroup(e.target.value)}
                         className="hig-input h-7 max-w-[200px] flex-1 rounded-lg px-2.5 text-[11.5px] font-medium"
                       >
-                        {(availableGroups.length > 0 ? availableGroups : ["Proxy"]).map((g) => (
+                        {missingGroup && <option disabled value={effectiveProxyGroup}>{tr("请选择有效策略组")}</option>}
+                        {availableGroups.map((g) => (
                           <option key={g} value={g}>
                             {g}
                           </option>
@@ -901,9 +906,12 @@ export const OverridesPage: React.FC<Props> = React.memo(({
                 />
 
                 {/* Plain-Chinese Live Effect Preview */}
-                {sanitizedValues.length > 0 && (
+                {missingGroup && sanitizedValues.length > 0 && <p className="text-[12px] text-[var(--ds-red)]" role="alert">
+                  {tr("当前预览中没有对应的出口策略组，请先选择有效的策略组或切换订阅。")}
+                </p>}
+                {!missingGroup && sanitizedValues.length > 0 && (
                   <div className="rounded-xl bg-black/5 px-3 py-2 text-[11.5px] leading-relaxed text-[var(--ds-text-secondary)] dark:bg-white/6">
-                    <span className="font-medium text-[var(--ds-text-primary)]">{tr("生效效果：")}</span>
+                    <span className="font-medium text-[var(--ds-text-primary)]">{tr("预计效果")} · </span>
                     {tr("访问")}{" "}
                     <span className="mono text-[var(--ds-text-primary)]">
                       {sanitizedValues.slice(0, 2).join("、")}
@@ -931,7 +939,7 @@ export const OverridesPage: React.FC<Props> = React.memo(({
                   )}
                   <button
                     type="button"
-                    disabled={sanitizedValues.length === 0}
+                    disabled={missingGroup || sanitizedValues.length === 0}
                     onClick={handleSaveVisualRule}
                     className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-[var(--ds-accent)] py-2 text-[12.5px] font-medium text-[var(--ds-on-accent)] transition hover:opacity-90 disabled:opacity-40"
                   >
@@ -1260,42 +1268,39 @@ export const OverridesPage: React.FC<Props> = React.memo(({
 
                   {previewTab === "ruleset" && (
                     <div className="max-h-[36rem] divide-y divide-[var(--ds-separator)] overflow-auto rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-card-cell)] text-[11.5px]">
-                      {ruleSets.some(rs => rs.source_type === "remote") && (
-                        <p className="px-3.5 py-2.5 text-[var(--ds-text-secondary)]">
-                          {tr("内核运行时会独立检查远程规则集。这里显示更新计划，订阅刷新在「订阅服务」中设置。")}
-                        </p>
-                      )}
-                      {ruleSets.map((rs) => (
-                        <div
-                          key={rs.tag}
-                          className="flex items-center justify-between gap-3 px-3.5 py-2.5"
-                        >
-                          <div className="min-w-0">
-                            <div className="font-medium">
-                              {rs.tag}{" "}
-                              <span className="text-[11px] font-normal text-[var(--ds-text-secondary)]">
-                                · {ruleSetLabel(rs)}
-                              </span>
-                            </div>
-                            {rs.url && (
-                              <div className="mono mt-0.5 truncate text-[10.5px] text-[var(--ds-text-secondary)]">
-                                {ruleSetHost(rs.url)}
-                              </div>
-                            )}
-                          </div>
-                          {rs.source_type === "remote" && <span
-                            className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10.5px] font-medium ${
-                              rs.potential_loop_risk
-                                ? "bg-[var(--ds-amber)]/15 text-[var(--ds-amber)]"
-                                : "bg-[var(--ds-green)]/12 text-[var(--ds-green)]"
-                            }`}
+                      <ManagedRules key={effectivePid} profileId={effectivePid} sources={ruleSets}>
+                        {(managed) => ruleSets.map((rs) => (
+                          <div
+                            key={rs.tag}
+                            className="flex items-center justify-between gap-3 px-3.5 py-2.5"
                           >
-                            {rs.potential_loop_risk
-                              ? tr("冷启动回环风险")
-                              : tr("下载出口 · {0}", rs.download_detour ?? tr("默认"))}
-                          </span>}
-                        </div>
-                      ))}
+                            <div className="min-w-0">
+                              <div className="font-medium">
+                                {rs.tag}{" "}
+                                <span className="text-[11px] font-normal text-[var(--ds-text-secondary)]">
+                                  · {managed === rs.tag ? tr("托管 · 本地版本") : ruleSetLabel(rs)}
+                                </span>
+                              </div>
+                              {rs.url && (
+                                <div className="mono mt-0.5 truncate text-[10.5px] text-[var(--ds-text-secondary)]">
+                                  {ruleSetHost(rs.url)}
+                                </div>
+                              )}
+                            </div>
+                            {rs.source_type === "remote" && managed !== rs.tag && <span
+                              className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10.5px] font-medium ${
+                                rs.potential_loop_risk
+                                  ? "bg-[var(--ds-amber)]/15 text-[var(--ds-amber)]"
+                                  : "bg-[var(--ds-green)]/12 text-[var(--ds-green)]"
+                              }`}
+                            >
+                              {rs.potential_loop_risk
+                                ? tr("冷启动回环风险")
+                                : tr("下载出口 · {0}", rs.download_detour ?? tr("默认"))}
+                            </span>}
+                          </div>
+                        ))}
+                      </ManagedRules>
                       {ruleSets.length === 0 && (
                         <div className="py-10 text-center text-[12px] text-[var(--ds-text-secondary)]">
                           {tr("当前配置未引用规则集，域名和 IP 等单条规则可在「规则清单」中查看。")}

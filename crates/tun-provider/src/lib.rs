@@ -193,6 +193,10 @@ impl LaunchdTunProvider {
         utuns
     }
 
+    pub fn daemon_running() -> bool {
+        Self::query_launchd_pid().is_some()
+    }
+
     fn query_launchd_pid() -> Option<u32> {
         // The GUI client runs in the user's domain. The daemon is in system/.
         let out = Command::new("/bin/launchctl")

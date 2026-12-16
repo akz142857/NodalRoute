@@ -31,10 +31,17 @@ export function Connections({ records, running, query, change, hideIp, onRefresh
   const [confirm, setConfirm] = useState(false);
   const language = useLanguage();
   const term = query.trim().toLowerCase();
-  const shown = useMemo(() => !term ? records : records.filter(c => [
-    address(c, hideIp), maskIp(c.destination_ip, hideIp), c.network, c.process, rawRule(c),
-    connectionRule(rawRule(c)), ...c.chains,
-  ].some(v => v?.toLowerCase().includes(term))), [records, term, hideIp, language]);
+  // Keep the search index local to this snapshot. Never reuse unmasked
+  // values after changing privacy mode or language. Skip it for an empty query.
+  const searching = Boolean(term);
+  const fields = useMemo(() => searching ? records.map(c => {
+    const rule = rawRule(c);
+    return [address(c, hideIp), maskIp(c.destination_ip, hideIp), c.network, c.process, rule,
+      connectionRule(rule), ...c.chains].map(value => value?.toLowerCase());
+  }) : null, [records, searching, hideIp, language]);
+  const shown = useMemo(() => fields
+    ? records.filter((_, i) => fields[i].some(value => value?.includes(term)))
+    : records, [records, fields, term]);
 
   function inspect(c: ConnectionRecord) {
     onInspect({ target: c.host || c.destination_ip, port: Number(c.destination_port) || null,

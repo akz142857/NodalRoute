@@ -4,6 +4,7 @@ pub mod network;
 pub mod observability;
 pub mod probe;
 pub mod profile;
+pub mod redaction;
 pub mod state;
 
 pub use error::{FailureStage, RouteError, RouteResult};

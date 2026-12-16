@@ -21,16 +21,19 @@ pub fn spawn_network_watcher(tx: UnboundedSender<NetworkChangeEvent>) {
         .name("nodalroute-sc-watcher".to_string())
         .spawn(move || {
             let ctx = SCDynamicStoreCallBackContext {
-                callout: |_store, changed_keys, sender: &mut UnboundedSender<NetworkChangeEvent>| {
-                    let keys: Vec<String> = changed_keys.iter().map(|k| k.to_string()).collect();
-                    let is_proxy = keys.iter().any(|k| k.contains("Proxies"));
-                    let evt = if is_proxy {
-                        NetworkChangeEvent::ProxiesChanged(keys)
-                    } else {
-                        NetworkChangeEvent::InterfaceOrWifiChanged(keys)
-                    };
-                    let _ = sender.send(evt);
-                },
+                callout:
+                    |_store, changed_keys, sender: &mut UnboundedSender<NetworkChangeEvent>| {
+                        let keys: Vec<String> =
+                            changed_keys.iter().map(|k| k.to_string()).collect();
+                        let is_proxy = keys.iter().any(|k| k.contains("Proxies"));
+                        if keys.iter().any(|k| !k.contains("Proxies")) {
+                            let _ = sender
+                                .send(NetworkChangeEvent::InterfaceOrWifiChanged(keys.clone()));
+                        }
+                        if is_proxy {
+                            let _ = sender.send(NetworkChangeEvent::ProxiesChanged(keys));
+                        }
+                    },
                 info: tx,
             };
 
@@ -45,6 +48,8 @@ pub fn spawn_network_watcher(tx: UnboundedSender<NetworkChangeEvent>) {
             let keys = CFArray::from_CFTypes(&[
                 CFString::new("State:/Network/Global/Proxies"),
                 CFString::new("State:/Network/Global/IPv4"),
+                CFString::new("State:/Network/Global/IPv6"),
+                CFString::new("State:/Network/Global/DNS"),
             ]);
             let patterns = CFArray::from_CFTypes(&[
                 CFString::new("Setup:/Network/Service/.*/Proxies"),

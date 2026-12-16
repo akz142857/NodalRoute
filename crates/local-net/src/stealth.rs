@@ -281,7 +281,7 @@ pub fn audit_local_stealth(
     }
 
     // 7. Tailscale coexistence check (when Tailscale is installed)
-    if tailscale.installed {
+    if tailscale.installed && tailscale.running {
         if tailscale.conflict_warnings.is_empty() && tailscale.coexistence_ready {
             checks.push(SecurityCheckItem {
                 id: "tailscale_coexist".into(),
@@ -289,13 +289,15 @@ pub fn audit_local_stealth(
                 title: "Tailscale 共存与 MagicDNS".into(),
                 status: CheckStatus::Ok,
                 detail: format!(
-                    "已就绪（100.64.0.0/10 绕过 + MagicDNS 分流，当前状态 {}）",
+                    "兼容设置检查通过，实际服务尚未验证（{}）",
                     tailscale.backend_state
                 ),
                 action_hint: None,
             });
         } else {
-            score -= 8;
+            if !tailscale.conflict_warnings.is_empty() {
+                score -= 8;
+            }
             checks.push(SecurityCheckItem {
                 id: "tailscale_coexist".into(),
                 category: "Tailscale 协同".into(),
@@ -305,8 +307,8 @@ pub fn audit_local_stealth(
                     .conflict_warnings
                     .first()
                     .cloned()
-                    .unwrap_or_else(|| "建议启用一键 Tailscale 共存优化".into()),
-                action_hint: Some("在「Tailscale 组网」页点击「一键配置零冲突共存」".into()),
+                    .unwrap_or_else(|| "信息不足，尚未确认兼容性。".into()),
+                action_hint: Some("请打开「Tailscale 组网」刷新并查看详情。".into()),
             });
         }
     }

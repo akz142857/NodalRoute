@@ -141,7 +141,7 @@ async fn probe_cf_tier(client: &reqwest::Client, target: &CfTierTarget) -> Cloud
     match client.get(&url).send().await {
         Ok(resp) => {
             let ok_status = resp.status().is_success();
-            let body = resp.text().await.unwrap_or_default();
+            let body = crate::probe_text(resp).await.unwrap_or_default();
             let ms = start.elapsed().as_millis() as u64;
             let map = parse_cf_trace_body(&body);
             let colo = map.get("colo").cloned();
@@ -192,6 +192,34 @@ async fn probe_cf_tier(client: &reqwest::Client, target: &CfTierTarget) -> Cloud
             error: Some(short_reqwest_err(&e)),
         },
     }
+}
+
+async fn count_download(mut response: reqwest::Response, expected: u64) -> RouteResult<u64> {
+    let mut bytes = 0;
+    while let Some(chunk) = response.chunk().await.map_err(|e| {
+        RouteError::new(FailureStage::NetProbe, "读取下载测速数据失败").with_detail(e.to_string())
+    })? {
+        bytes += chunk.len() as u64;
+        if bytes > expected {
+            break;
+        }
+    }
+    if bytes != expected {
+        return Err(RouteError::new(
+            FailureStage::NetProbe,
+            "下载测速返回的数据量不符",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn upload_body(len: usize) -> reqwest::Body {
+    const CHUNK: usize = 64 * 1024;
+    let block = bytes::Bytes::from_static(&[0x61; CHUNK]);
+    let chunks = (0..len).step_by(CHUNK).map(move |offset| {
+        Ok::<_, std::convert::Infallible>(block.slice(..CHUNK.min(len - offset)))
+    });
+    reqwest::Body::wrap_stream(futures_util::stream::iter(chunks))
 }
 
 /// Runs a real bandwidth throughput + RTT + jitter speedtest against `speed.cloudflare.com`.
@@ -262,23 +290,17 @@ pub async fn run_cloudflare_speedtest(
             format!("Cloudflare 下载测速返回 HTTP {}", dl_resp.status()),
         ));
     }
-    let dl_bytes = dl_resp
-        .bytes()
-        .await
-        .map_err(|e| {
-            RouteError::new(FailureStage::NetProbe, "读取下载测速数据失败")
-                .with_detail(e.to_string())
-        })?
-        .len() as u64;
+    let dl_bytes = count_download(dl_resp, dl_bytes_req).await?;
     let dl_secs = dl_start.elapsed().as_secs_f64().max(0.001);
     let download_mbps = ((dl_bytes as f64) * 8.0 / dl_secs / 1_000_000.0 * 100.0).round() / 100.0;
 
     // 4. Upload throughput test
     let ul_bytes_req = (ul_mb as usize) * 1024 * 1024;
-    let payload = vec![0x61u8; ul_bytes_req];
+    let payload = upload_body(ul_bytes_req);
     let ul_start = Instant::now();
     let ul_resp = client
         .post("https://speed.cloudflare.com/__up")
+        .header(reqwest::header::CONTENT_LENGTH, ul_bytes_req)
         .body(payload)
         .send()
         .await
@@ -311,4 +333,30 @@ pub async fn run_cloudflare_speedtest(
         exit_ip: trace_info.ip,
         generated_at: Utc::now().to_rfc3339(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn response(len: usize) -> reqwest::Response {
+        // A real streaming body with unknown length, including a partial final block.
+        http::Response::new(upload_body(len)).into()
+    }
+
+    #[tokio::test]
+    async fn streams_exact_size_and_bounds_unknown_length_responses() {
+        let n = 131073;
+        assert_eq!(
+            count_download(response(n), n as u64).await.unwrap(),
+            n as u64
+        );
+        assert!(count_download(response(n), n as u64 - 1).await.is_err());
+        assert!(count_download(response(n), n as u64 + 1).await.is_err());
+        assert!(crate::probe_body(response(n), n - 1).await.is_err());
+        assert_eq!(
+            crate::probe_body(response(n), n).await.unwrap(),
+            vec![0x61; n]
+        );
+    }
 }

@@ -111,10 +111,7 @@ pub async fn probe_exit_summary(proxy_port: Option<u16>) -> RouteResult<ExitSumm
 
     let split_futs = SPLIT_TARGETS.iter().map(|t| {
         let client = if t.use_proxy_if_available {
-            proxy_client
-                .as_ref()
-                .unwrap_or(&direct_client)
-                .clone()
+            proxy_client.as_ref().unwrap_or(&direct_client).clone()
         } else {
             direct_client.clone()
         };
@@ -173,12 +170,13 @@ pub async fn probe_exit_summary(proxy_port: Option<u16>) -> RouteResult<ExitSumm
     let mut primary_cf_colo: Option<String> = None;
     for entry in &mut split_checks {
         if (entry.id == "cf-proxy" || (primary_cf_colo.is_none() && entry.id == "cf-direct"))
-            && let Some(ref c) = entry.colo {
-                let loc = lookup_cf_colo(c)
-                    .map(|l| format!("{c} ({l})"))
-                    .unwrap_or_else(|| c.clone());
-                primary_cf_colo = Some(loc);
-            }
+            && let Some(ref c) = entry.colo
+        {
+            let loc = lookup_cf_colo(c)
+                .map(|l| format!("{c} ({l})"))
+                .unwrap_or_else(|| c.clone());
+            primary_cf_colo = Some(loc);
+        }
         if let Some(ref ip) = entry.exit_ip {
             unique_set.insert(ip.clone());
             if let Some(g) = geo_cache.get(ip) {
@@ -219,7 +217,7 @@ async fn run_split_target(
     match res {
         Ok(resp) => {
             let status = resp.status();
-            match resp.text().await {
+            match crate::probe_text(resp).await {
                 Ok(body) => {
                     let (exit_ip, country_code, colo, country_hint) =
                         parse_target_body(target.kind, &body);
@@ -282,7 +280,12 @@ async fn run_split_target(
 fn parse_target_body(
     kind: TargetParseKind,
     body: &str,
-) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
     match kind {
         TargetParseKind::CfTrace => {
             let map = parse_cf_trace_body(body);
@@ -329,6 +332,101 @@ fn parse_target_body(
     }
 }
 
+/// Require an unambiguous host, never a URL, credentials, or a private address.
+pub fn comparison_host(target: &str) -> RouteResult<String> {
+    let invalid = || {
+        core_model::RouteError::new(
+            core_model::FailureStage::NetProbe,
+            "Use a public hostname or IP address without a URL or credentials",
+        )
+    };
+    let raw = target.trim();
+    if raw.len() > 255
+        || raw.contains('%')
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(invalid());
+    }
+    let host = match raw.parse::<std::net::Ipv6Addr>() {
+        Ok(ip) => url::Host::Ipv6(ip),
+        Err(_) => url::Host::parse(raw).map_err(|_| invalid())?,
+    };
+    let ip = match host {
+        url::Host::Domain(domain) => {
+            let d = domain.strip_suffix('.').unwrap_or(&domain);
+            if !d.contains('.')
+                || d.len() > 253
+                || d.split('.').any(|v| {
+                    v.is_empty()
+                        || v.len() > 63
+                        || v.starts_with('-')
+                        || v.ends_with('-')
+                        || !v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+                || [
+                    "local",
+                    "localhost",
+                    "ts.net",
+                    "lan",
+                    "internal",
+                    "home.arpa",
+                    "corp",
+                    "localdomain",
+                    "invalid",
+                    "test",
+                    "onion",
+                ]
+                .iter()
+                .any(|s| d == *s || d.strip_suffix(s).is_some_and(|base| base.ends_with('.')))
+            {
+                return Err(invalid());
+            }
+            return Ok(d.to_owned());
+        }
+        url::Host::Ipv4(ip) => std::net::IpAddr::V4(ip),
+        url::Host::Ipv6(ip)
+            if ip.segments()[0] & 0xe000 == 0x2000 && ip.segments()[..2] != [0x2001, 0xdb8] =>
+        {
+            std::net::IpAddr::V6(ip)
+        }
+        _ => return Err(invalid()),
+    };
+    if crate::is_bogon_ip(ip)
+        || matches!(ip,std::net::IpAddr::V4(addr) if matches!(addr.octets()[0],0|240..=255))
+    {
+        return Err(invalid());
+    }
+    Ok(host.to_string())
+}
+
+#[test]
+fn comparison_rejects_private_names_and_authority_confusion() {
+    for name in [
+        "a.b@localhost",
+        "example.org#x",
+        "example.org/path",
+        "127.1",
+        "0x7f000001",
+        "[::ffff:127.0.0.1]",
+        "::1",
+        "a.ts.net.",
+        "a%2elocal",
+        "100.64.0.1",
+        "iNTERnal",
+        "a.lan",
+        "user:pass@a.b",
+        "::",
+        "http://test.org",
+    ] {
+        assert!(comparison_host(name).is_err(), "{name}");
+    }
+    assert_eq!(comparison_host("EXAMPLE.ORG.").unwrap(), "example.org");
+    assert_eq!(
+        comparison_host("2606:4700:4700::1111").unwrap(),
+        "[2606:4700:4700::1111]"
+    );
+}
+
 /// Live comparison probe for Rule Lab: tests direct vs proxy HTTP/TLS reachability & latency
 /// for a given domain/host so users can verify static simulation against live network behavior.
 pub async fn verify_rule_lab_live(
@@ -336,16 +434,19 @@ pub async fn verify_rule_lab_live(
     port: Option<u16>,
     proxy_port: Option<u16>,
 ) -> RouteResult<RuleLabLiveProbe> {
-    let clean_host = target
-        .trim()
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .split('/')
-        .next()
-        .unwrap_or(target.trim())
-        .to_string();
+    let clean_host = comparison_host(target)?;
+    if port == Some(0) {
+        return Err(core_model::RouteError::new(
+            core_model::FailureStage::NetProbe,
+            "Invalid port",
+        ));
+    }
     let effective_port = port.unwrap_or(443);
-    let scheme = if effective_port == 80 { "http" } else { "https" };
+    let scheme = if effective_port == 80 {
+        "http"
+    } else {
+        "https"
+    };
     let url = if (scheme == "https" && effective_port == 443)
         || (scheme == "http" && effective_port == 80)
     {
@@ -354,9 +455,13 @@ pub async fn verify_rule_lab_live(
         format!("{scheme}://{clean_host}:{effective_port}/")
     };
 
-    let direct_client = build_http_client(None, 7)?;
+    let direct_client = crate::http_client(None, 7, reqwest::redirect::Policy::none())?;
     let proxy_client = match proxy_port {
-        Some(p) => Some(build_http_client(Some(p), 8)?),
+        Some(p) => Some(crate::http_client(
+            Some(p),
+            8,
+            reqwest::redirect::Policy::none(),
+        )?),
         None => None,
     };
 
@@ -367,15 +472,7 @@ pub async fn verify_rule_lab_live(
             None => None,
         }
     };
-    let proxy_geo_fut = async {
-        match &proxy_client {
-            Some(c) => fetch_ip_geo(c, None).await,
-            None => None,
-        }
-    };
-
-    let ((d_ok, d_code, d_ms, d_err), p_res, p_geo) =
-        tokio::join!(direct_fut, proxy_fut, proxy_geo_fut);
+    let ((d_ok, d_code, d_ms, d_err), p_res) = tokio::join!(direct_fut, proxy_fut);
 
     let (proxy_reachable, proxy_status_code, proxy_latency_ms, proxy_error) = match p_res {
         Some((ok, code, ms, err)) => (Some(ok), code, ms, err),
@@ -394,8 +491,8 @@ pub async fn verify_rule_lab_live(
         proxy_status_code,
         proxy_latency_ms,
         proxy_error,
-        proxy_exit_ip: p_geo.as_ref().map(|g| g.ip.clone()),
-        proxy_exit_country: p_geo.and_then(|g| g.country),
+        proxy_exit_ip: None,
+        proxy_exit_country: None,
         generated_at: Utc::now().to_rfc3339(),
     })
 }

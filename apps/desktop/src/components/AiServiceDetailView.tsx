@@ -454,7 +454,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                 void runRepair("init-ai", async () => {
                   const snap = await api.applyNetworkInitPreset("ai_dev");
                   onSnapshotUpdate?.(snap);
-                  onNotify(tr("已完成 AI 开发网络初始化与 DNS 刷新"));
+                  onNotify(tr("已保存「{0}」网络预设。", tr("AI 隐私开发栈")));
                 }),
             },
           ],
@@ -468,15 +468,6 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
           title: tr("当前出口地区 ({0}) 不受 {1} 支持", svc.exit_country_code ?? tr("受限"), meta.short),
           reason: tr("继续访问极易触发 HTTP 403 地区拒绝甚至账号封禁，必须切换至美/日/新/欧等支持区域。"),
           actions: [
-            {
-              label: tr("一键切换至最纯净节点"),
-              primary: true,
-              onClick: () =>
-                void runRepair("switch-best", async () => {
-                  const msg = await api.switchAiGroupToBestNode();
-                  onNotify(msg);
-                }),
-            },
             {
               label: tr("锁定四大 AI 核心分流"),
               onClick: () =>
@@ -501,15 +492,6 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
             ? tr("实测网页端返回 cf-mitigated: challenge（常见于共享机房/VPS 段），建议使用住宅落地或切换低风险节点。")
             : tr("共享数据中心 IP 容易在高峰期触发人机验证；可通过链式代理将高速中转与住宅落地叠加。"),
           actions: [
-            {
-              label: tr("一键切换 AI-Exit 至最纯净节点"),
-              primary: true,
-              onClick: () =>
-                void runRepair("switch-best-waf", async () => {
-                  const msg = await api.switchAiGroupToBestNode();
-                  onNotify(msg);
-                }),
-            },
             {
               label: tr("配置链式住宅落地"),
               onClick: onJumpToChainHardening,

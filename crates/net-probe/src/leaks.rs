@@ -129,7 +129,7 @@ async fn probe_edns_resolver(
     if !resp.status().is_success() {
         return None;
     }
-    let val: Value = resp.json().await.ok()?;
+    let val: Value = crate::probe_json(resp).await.ok()?;
     let dns_ip = val.pointer("/dns/ip")?.as_str()?.to_string();
     let dns_geo = val
         .pointer("/dns/geo")

@@ -74,7 +74,42 @@ fn write_login_item(path: &std::path::Path, enabled: bool) -> RouteResult<bool> 
     }
 }
 
+fn enable_tailscale_compatibility(s: &mut core_model::AppSettings) {
+    s.tailscale.enabled = true;
+    s.tailscale.bypass_cgnat = true;
+    s.tailscale.route_magic_dns = true;
+    // TUN exclusions and MagicDNS priority are generated at compile time.
+    // Never add inferred peer subnets to durable user lists.
+    for name in ["100.64.0.0/10", "*.ts.net", "fd7a:115c:a1e0::/48"] {
+        if name.contains(':') && !s.enable_ipv6 {
+            continue;
+        }
+        if !s
+            .system_proxy_bypass
+            .iter()
+            .any(|b| b.trim().eq_ignore_ascii_case(name))
+        {
+            s.system_proxy_bypass.push(name.to_owned());
+        }
+    }
+}
+
 impl Orchestrator {
+    // Reject stale results before publishing or returning them to the caller.
+    async fn current_local_cache(
+        &self,
+        generation: u64,
+    ) -> RouteResult<tokio::sync::RwLockWriteGuard<'_, crate::OrchestratorData>> {
+        let guard = self.data.write().await;
+        if guard.local_cache.generation != generation {
+            return Err(RouteError::new(
+                FailureStage::NetProbe,
+                "网络状态已变化，请刷新后重试。",
+            ));
+        }
+        Ok(guard)
+    }
+
     /// Returns whether user-level macOS login auto-start (`~/Library/LaunchAgents`) is enabled.
     pub fn get_launch_at_login(&self) -> bool {
         launch_agent_plist_path().is_some_and(|p| p.exists())
@@ -95,34 +130,38 @@ impl Orchestrator {
     /// (zero redundant subprocesses), derives stealth audit from those snapshots, and primes
     /// the 5-second TTL cache so switching to `LocalNetworkPage` is instant (<1ms).
     pub async fn get_local_overview_bundle(&self) -> RouteResult<LocalOverviewBundle> {
-        let (settings, snap, baseline) = {
+        let (settings, snap, baseline, generation) = {
             let guard = self.data.read().await;
             (
                 guard.state.settings.clone(),
                 guard.snapshot.clone(),
                 guard.paths.root.join("gateway_baselines.json"),
+                guard.local_cache.generation,
             )
         };
-        let settings_ts = settings.clone();
-        let snap_ts = snap.clone();
 
-        let (local_res, sock_res, ts_res) = tokio::join!(
+        let (local_res, sock_res, mut tailscale) = tokio::join!(
             tokio::task::spawn_blocking(move || {
                 local_net::interfaces::inspect_local_network(Some(&baseline))
             }),
             tokio::task::spawn_blocking(local_net::sockets::inspect_local_sockets),
-            tokio::task::spawn_blocking(move || {
-                local_net::tailscale::inspect_tailscale(&settings_ts, &snap_ts)
-            }),
+            local_net::tailscale::inspect_tailscale(&settings, &snap),
         );
 
         let local_net =
             local_res.map_err(|e| RouteError::new(FailureStage::NetProbe, e.to_string()))?;
         let sockets =
             sock_res.map_err(|e| RouteError::new(FailureStage::NetProbe, e.to_string()))?;
-        let tailscale =
-            ts_res.map_err(|e| RouteError::new(FailureStage::NetProbe, e.to_string()))?;
 
+        if tailscale.running {
+            let services = self.list_network_services().await.ok();
+            local_net::tailscale::assess_network(
+                &mut tailscale,
+                Some(&local_net),
+                services.as_deref(),
+                &settings,
+            );
+        }
         let local_c = local_net.clone();
         let sock_c = sockets.clone();
         let ts_c = tailscale.clone();
@@ -134,7 +173,7 @@ impl Orchestrator {
 
         let now = std::time::Instant::now();
         {
-            let mut guard = self.data.write().await;
+            let mut guard = self.current_local_cache(generation).await?;
             guard.local_cache.local_net = Some((now, local_net.clone()));
             guard.local_cache.sockets = Some((now, sockets));
             guard.local_cache.tailscale = Some((now, tailscale.clone()));
@@ -157,20 +196,22 @@ impl Orchestrator {
                 return Ok(cached.clone());
             }
         }
-        let baseline = self
-            .data
-            .read()
-            .await
-            .paths
-            .root
-            .join("gateway_baselines.json");
+        let (baseline, generation) = {
+            let guard = self.data.read().await;
+            (
+                guard.paths.root.join("gateway_baselines.json"),
+                guard.local_cache.generation,
+            )
+        };
         let snap = tokio::task::spawn_blocking(move || {
             local_net::interfaces::inspect_local_network(Some(&baseline))
         })
         .await
         .map_err(|e| RouteError::new(FailureStage::NetProbe, e.to_string()))?;
-        self.data.write().await.local_cache.local_net =
-            Some((std::time::Instant::now(), snap.clone()));
+        self.current_local_cache(generation)
+            .await?
+            .local_cache
+            .local_net = Some((std::time::Instant::now(), snap.clone()));
         Ok(snap)
     }
 
@@ -183,11 +224,14 @@ impl Orchestrator {
                 return Ok(cached.clone());
             }
         }
+        let generation = self.data.read().await.local_cache.generation;
         let snap = tokio::task::spawn_blocking(local_net::sockets::inspect_local_sockets)
             .await
             .map_err(|e| RouteError::new(FailureStage::NetProbe, e.to_string()))?;
-        self.data.write().await.local_cache.sockets =
-            Some((std::time::Instant::now(), snap.clone()));
+        self.current_local_cache(generation)
+            .await?
+            .local_cache
+            .sockets = Some((std::time::Instant::now(), snap.clone()));
         Ok(snap)
     }
 
@@ -212,7 +256,7 @@ impl Orchestrator {
             pids
         };
         local_net::sockets::kill_local_process(pid, &protected)?;
-        self.data.write().await.local_cache.sockets = None;
+        self.data.write().await.local_cache.invalidate();
         Ok(())
     }
 
@@ -236,36 +280,59 @@ impl Orchestrator {
                 return Ok(cached.clone());
             }
         }
-        let (settings, snap) = {
+        let (settings, snap, generation) = {
             let guard = self.data.read().await;
-            (guard.state.settings.clone(), guard.snapshot.clone())
+            (
+                guard.state.settings.clone(),
+                guard.snapshot.clone(),
+                guard.local_cache.generation,
+            )
         };
-        let report = tokio::task::spawn_blocking(move || {
-            local_net::tailscale::inspect_tailscale(&settings, &snap)
-        })
-        .await
-        .map_err(|e| RouteError::new(FailureStage::NetProbe, e.to_string()))?;
-        self.data.write().await.local_cache.tailscale =
-            Some((std::time::Instant::now(), report.clone()));
+        let mut report = local_net::tailscale::inspect_tailscale(&settings, &snap).await;
+        if report.running {
+            let (network, services) = tokio::join!(
+                tokio::task::spawn_blocking(|| local_net::interfaces::inspect_local_network(None)),
+                self.list_network_services()
+            );
+            local_net::tailscale::assess_network(
+                &mut report,
+                network.ok().as_ref(),
+                services.ok().as_deref(),
+                &settings,
+            );
+        }
+        self.current_local_cache(generation)
+            .await?
+            .local_cache
+            .tailscale = Some((std::time::Instant::now(), report.clone()));
         Ok(report)
     }
 
     pub async fn tailscale_ping_peer(&self, target: String) -> RouteResult<TailscalePingResult> {
-        tokio::task::spawn_blocking(move || local_net::tailscale::tailscale_ping_peer(&target))
-            .await
-            .map_err(|e| RouteError::new(FailureStage::NetProbe, e.to_string()))?
+        let generation = self.data.read().await.local_cache.generation;
+        let result = local_net::tailscale::tailscale_ping_peer(&target).await?;
+        drop(self.current_local_cache(generation).await?);
+        Ok(result)
     }
 
     pub async fn tailscale_set_exit_node(
         &self,
         exit_node: Option<String>,
     ) -> RouteResult<TailscaleStatusReport> {
-        tokio::task::spawn_blocking(move || {
-            local_net::tailscale::tailscale_set_exit_node(exit_node.as_deref())
-        })
-        .await
-        .map_err(|e| RouteError::new(FailureStage::NetProbe, e.to_string()))??;
-        self.data.write().await.local_cache.tailscale = None;
+        let _op = self.op_lock.lock().await;
+        if exit_node.as_deref().is_some_and(|n| !n.trim().is_empty())
+            && !matches!(self.snapshot_rx.borrow().tun, TunState::Disabled)
+        {
+            return Err(RouteError::new(
+                FailureStage::NetProbe,
+                "请先关闭 TUN，再选择 Tailscale 出口节点。",
+            ));
+        }
+        local_net::tailscale::tailscale_set_exit_node(exit_node.as_deref()).await?;
+        {
+            let mut guard = self.data.write().await;
+            self.invalidate_eval_network(&mut guard);
+        }
         self.eval_trigger.notify_one();
         self.inspect_tailscale(true).await
     }
@@ -274,54 +341,65 @@ impl Orchestrator {
         &self,
         connect: bool,
     ) -> RouteResult<TailscaleStatusReport> {
-        tokio::task::spawn_blocking(move || local_net::tailscale::tailscale_set_connected(connect))
-            .await
-            .map_err(|e| RouteError::new(FailureStage::NetProbe, e.to_string()))??;
-        self.data.write().await.local_cache.tailscale = None;
+        let _op = self.op_lock.lock().await;
+        if connect && !matches!(self.snapshot_rx.borrow().tun, TunState::Disabled) {
+            let report = self.inspect_tailscale(true).await?;
+            if !report.running || report.active_exit_node_id.is_some() || report.error.is_some() {
+                return Err(RouteError::new(
+                    FailureStage::NetProbe,
+                    "请先关闭 TUN，再检查 Tailscale 出口节点。",
+                ));
+            }
+        }
+        local_net::tailscale::tailscale_set_connected(connect).await?;
+        {
+            let mut guard = self.data.write().await;
+            self.invalidate_eval_network(&mut guard);
+        }
         self.inspect_tailscale(true).await
     }
 
-    /// Configures zero-conflict Tailscale coexistence (100.64.0.0/10 bypass, MagicDNS routing,
+    /// Configures Tailscale coexistence (100.64.0.0/10 bypass, MagicDNS routing,
     /// TUN exclusions, and live macOS system proxy bypass sync) and hot-reloads the running kernel.
     pub async fn apply_tailscale_coexistence(
         &self,
         magic_dns_suffix: Option<String>,
     ) -> RouteResult<RuntimeSnapshot> {
         let _op = self.op_lock.lock().await;
+        if !matches!(self.snapshot_rx.borrow().tun, TunState::Disabled) {
+            return Err(RouteError::new(
+                FailureStage::NetProbe,
+                "请先关闭 TUN，再应用 Tailscale 兼容设置。",
+            ));
+        }
+        let report = self.inspect_tailscale(true).await?;
+        if !report.running
+            || !report.addresses_checked
+            || report.address_conflict
+            || report.magic_dns_suffix != magic_dns_suffix
+        {
+            return Err(RouteError::new(
+                FailureStage::NetProbe,
+                "组网状态已改变或网段重叠，未修改绕过设置。请刷新后重试。",
+            ));
+        }
+        let suffix = magic_dns_suffix
+            .as_deref()
+            .map(|s| s.trim().trim_matches('.').to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        if let Some(suffix) = &suffix
+            && (!suffix.contains('.')
+                || !matches!(url::Host::parse(suffix), Ok(url::Host::Domain(_))))
+        {
+            return Err(RouteError::new(
+                FailureStage::SchemaGuard,
+                "未识别的 MagicDNS 后缀。",
+            ));
+        }
         let reload_pid = self.data.write().await.edit_settings(|s| {
-            s.tailscale.enabled = true;
-            s.tailscale.bypass_cgnat = true;
-            s.tailscale.route_magic_dns = true;
-            if let Some(suf) = magic_dns_suffix
-                && !suf.trim().is_empty()
-            {
-                s.tailscale.magic_dns_suffix = Some(suf.trim().trim_matches('.').to_string());
-            }
-            if !s
-                .tun
-                .route_exclude_address
-                .iter()
-                .any(|c| c == "100.64.0.0/10")
-            {
-                s.tun
-                    .route_exclude_address
-                    .push("100.64.0.0/10".to_string());
-            }
-            if !s.system_proxy_bypass.iter().any(|b| b == "100.64.0.0/10") {
-                s.system_proxy_bypass.push("100.64.0.0/10".to_string());
-            }
-            if !s.system_proxy_bypass.iter().any(|b| b == "*.ts.net") {
-                s.system_proxy_bypass.push("*.ts.net".to_string());
-            }
-            if !s
-                .dns_override
-                .fakeip_exclude_domains
-                .iter()
-                .any(|d| d == "+.ts.net")
-            {
-                s.dns_override
-                    .fakeip_exclude_domains
-                    .push("+.ts.net".to_string());
+            enable_tailscale_compatibility(s);
+            if let Some(suffix) = suffix {
+                s.tailscale.magic_dns_suffix = Some(suffix);
             }
         })?;
         // Immediately sync updated bypass domains (`*.ts.net`, `100.64.0.0/10`) to live macOS proxy
@@ -341,21 +419,7 @@ impl Orchestrator {
                 return Ok(cached.clone());
             }
         }
-        // Single-pass concurrent fetch reusing cached snapshots where valid
-        let (local_net, sockets, ts) = tokio::try_join!(
-            self.inspect_local_network(force),
-            self.inspect_local_sockets(force),
-            self.inspect_tailscale(force),
-        )?;
-        let settings = self.data.read().await.state.settings.clone();
-        let report = tokio::task::spawn_blocking(move || {
-            local_net::stealth::audit_local_stealth(&settings, &local_net, &sockets, &ts)
-        })
-        .await
-        .map_err(|e| RouteError::new(FailureStage::NetProbe, e.to_string()))?;
-        self.data.write().await.local_cache.stealth =
-            Some((std::time::Instant::now(), report.clone()));
-        Ok(report)
+        Ok(self.get_local_overview_bundle().await?.stealth)
     }
 
     pub async fn set_macos_stealth_firewall(
@@ -368,7 +432,7 @@ impl Orchestrator {
         })
         .await
         .map_err(|e| RouteError::new(FailureStage::SystemProxyWrite, e.to_string()))??;
-        self.data.write().await.local_cache.stealth = None;
+        self.data.write().await.local_cache.invalidate();
         Ok(status)
     }
 
@@ -508,8 +572,82 @@ impl Orchestrator {
         local_net::toolbox::inspect_tls_cert(&host, port.unwrap_or(443)).await
     }
 
+    pub(super) async fn public_probe_context(&self, host: &str) -> RouteResult<(u64, Option<u16>)> {
+        let denied = || {
+            RouteError::new(
+                FailureStage::NetProbe,
+                "内网域名不会发送到公共 DNS 对照服务。",
+            )
+        };
+        let changed = || {
+            RouteError::new(
+                FailureStage::NetProbe,
+                "Network changed during comparison. Run again.",
+            )
+        };
+        let _op = self.op_lock.try_lock().map_err(|_| changed())?;
+        let (epoch, port, files) = {
+            let g = self.data.read().await;
+            if singbox_compiler::is_protected_dns_name(&g.state.settings, host) {
+                return Err(denied());
+            }
+            let mut files = Vec::new();
+            if let Some(kernel) = &g.active_kernel {
+                files.push(kernel.config_path.clone());
+            }
+            match &g.snapshot.tun {
+                TunState::Active { .. } => {
+                    let id = g.state.active_profile_id.as_deref().ok_or_else(changed)?;
+                    g.paths.validate_profile(id)?;
+                    files.push(g.paths.run_dir.join(format!("{id}.tun.json")));
+                }
+                TunState::Installing | TunState::ResidualDetected { .. } => return Err(changed()),
+                _ => {}
+            }
+            (g.eval_route, self.active_mixed_port_nonblocking(), files)
+        };
+        if !files.is_empty() {
+            let name = host.to_owned();
+            tokio::task::spawn_blocking(move || {
+                for path in files {
+                    let doc = vault::load_json_or_default::<Option<serde_json::Value>>(&path)
+                        .ok()
+                        .flatten()
+                        .filter(|v| v.is_object())
+                        .ok_or_else(changed)?;
+                    if singbox_compiler::protected_in_runtime(&doc, &name) {
+                        return Err(denied());
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|_| changed())??;
+        }
+        if self.data.read().await.eval_route != epoch {
+            return Err(changed());
+        }
+        Ok((epoch, port))
+    }
+
     pub async fn compare_dns_resolvers(&self, domain: String) -> RouteResult<DnsCompareReport> {
-        local_net::toolbox::compare_dns_resolvers(&domain).await
+        // Avoid sending single-label, local, malformed and private literal names to public DoH.
+        let host = net_probe::exit::comparison_host(&domain)?;
+        if host.parse::<std::net::IpAddr>().is_ok() || host.contains(':') {
+            return Err(RouteError::new(
+                FailureStage::NetProbe,
+                "请输入合法的域名或 IP 地址",
+            ));
+        }
+        let (epoch, _) = self.public_probe_context(&host).await?;
+        let result = local_net::toolbox::compare_dns_resolvers(&host).await?;
+        if self.data.read().await.eval_route != epoch {
+            return Err(RouteError::new(
+                FailureStage::NetProbe,
+                "Network changed during comparison. Run again.",
+            ));
+        }
+        Ok(result)
     }
 
     pub async fn inspect_network_toolchain(&self) -> RouteResult<NetworkToolchainReport> {
@@ -526,37 +664,22 @@ impl Orchestrator {
 
     /// One-click Network Stack Initializer complementing OS-native defaults:
     /// applies a cohesive network profile (`AiDev`, `FastDev`, or `PublicWifi`), syncs Tailscale
-    /// coexistence & live system proxy bypasses, flushes OS DNS cache, and hot-reloads the kernel.
+    /// compatibility when available, and hot-reloads the kernel. OS DNS flushing is explicit.
     pub async fn apply_network_init_preset(
         &self,
         preset: NetworkInitPreset,
     ) -> RouteResult<RuntimeSnapshot> {
         let _op = self.op_lock.lock().await;
+        let tailscale = self.inspect_tailscale(true).await?;
+        let compatible = tailscale.running
+            && tailscale.addresses_checked
+            && !tailscale.address_conflict
+            && matches!(self.snapshot_rx.borrow().tun, TunState::Disabled);
         let reload_pid = self.data.write().await.edit_settings(|s| {
             // Common clean baseline across all presets
             s.dns_override.enabled = true;
             s.block_quic = true;
             s.tcp_fast_open = true;
-            s.tailscale.enabled = true;
-            s.tailscale.bypass_cgnat = true;
-            s.tailscale.route_magic_dns = true;
-            if !s
-                .tun
-                .route_exclude_address
-                .iter()
-                .any(|c| c == "100.64.0.0/10")
-            {
-                s.tun
-                    .route_exclude_address
-                    .push("100.64.0.0/10".to_string());
-            }
-            if !s.system_proxy_bypass.iter().any(|b| b == "100.64.0.0/10") {
-                s.system_proxy_bypass.push("100.64.0.0/10".to_string());
-            }
-            if !s.system_proxy_bypass.iter().any(|b| b == "*.ts.net") {
-                s.system_proxy_bypass.push("*.ts.net".to_string());
-            }
-
             match preset {
                 NetworkInitPreset::AiDev => {
                     s.enable_ipv6 = false;
@@ -604,10 +727,14 @@ impl Orchestrator {
                     s.block_ads_telemetry = true;
                 }
             }
+            if compatible {
+                enable_tailscale_compatibility(s);
+            }
         })?;
 
-        self.reconcile_active_system_proxy_bypass().await?;
-        let _ = self.flush_system_dns_cache().await;
+        if compatible {
+            self.reconcile_active_system_proxy_bypass().await?;
+        }
 
         if let Some(pid) = reload_pid {
             return self.start_profile_locked(&pid).await;
@@ -619,6 +746,52 @@ impl Orchestrator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn both_current_and_still_applied_private_names_are_excluded_from_comparisons() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = vault::VaultPaths::from_root(root.path().into()).unwrap();
+        let orch = Orchestrator::open_with_paths(paths.clone()).unwrap();
+        {
+            let mut g = orch.data.write().await;
+            g.state.settings.dns_override.internal.suffixes = "new.example.org".into();
+            g.state.active_profile_id = Some("demo".into());
+            g.snapshot.tun = TunState::Active {
+                interface_name: "test".into(),
+                stack: "test".into(),
+                provider: "test".into(),
+                pid: None,
+                mixed_port: None,
+            };
+        }
+        assert!(
+            orch.public_probe_context("public.example.org")
+                .await
+                .is_err()
+        );
+        let dns = serde_json::json!({"dns":{"rules":[
+            {"domain_suffix":["old.example.org"],"server":"nodalroute-internal-dns"},
+            {"domain":["printer.example.org"],"server":"hosts-dns"},
+            {"domain_suffix":"inactive.example.org","action":"reject"}
+        ]}});
+        vault::save_json_atomic(&paths.run_dir.join("demo.tun.json"), &dns).unwrap();
+        for host in [
+            "vpn.old.example.org",
+            "new.example.org",
+            "printer.example.org",
+            "foo.inactive.example.org",
+        ] {
+            assert!(orch.public_probe_context(host).await.is_err(), "{host}");
+        }
+        for host in ["local", "printer.local", "127.0.0.1"] {
+            assert!(orch.compare_dns_resolvers(host.into()).await.is_err());
+        }
+        assert!(
+            orch.public_probe_context("notold.example.org")
+                .await
+                .is_ok()
+        );
+    }
 
     #[test]
     fn login_item_round_trip_uses_a_private_fixture() {
@@ -650,5 +823,24 @@ mod tests {
         assert!(plist.contains("com.claycosmos.nodalroute"));
         assert!(plist.contains("NodalRoute &amp; Dev.app"));
         assert!(plist.contains("<key>RunAtLoad</key>"));
+    }
+
+    #[tokio::test]
+    async fn late_observation_cannot_repopulate_cache_after_network_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::VaultPaths::from_root(dir.path().to_owned()).unwrap();
+        let app = Orchestrator::open_with_paths(paths).unwrap();
+        let first = app.data.read().await.local_cache.generation;
+        app.handle_network_change(
+            macos_net::watcher::NetworkChangeEvent::InterfaceOrWifiChanged(vec![
+                "State:/Network/Global/DNS".into(),
+            ]),
+        )
+        .await;
+        assert!(app.current_local_cache(first).await.is_err());
+        let next = app.data.read().await.local_cache.generation;
+        assert!(app.current_local_cache(next).await.is_ok());
+        app.update_settings(app.get_settings().await).await.unwrap();
+        assert!(app.current_local_cache(next).await.is_err());
     }
 }

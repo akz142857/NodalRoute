@@ -473,6 +473,7 @@ async fn e2e_kernel_forwarding_cjk_api_rollback_and_crash_watchdog() {
     // Verify connections recorded & CJK/Emoji Clash API percent-encoding works
     let conns = orch.get_connections().await.unwrap();
     assert_eq!(conns.connections.len(), 1);
+    assert_eq!(orch.get_connection_count().await.unwrap(), 1);
     orch.select_proxy("🚀 节点选择", "🇭🇰 香港 / 01")
         .await
         .unwrap();
@@ -485,6 +486,7 @@ async fn e2e_kernel_forwarding_cjk_api_rollback_and_crash_watchdog() {
     assert_eq!(batch.get("🇭🇰 香港 / 01").copied().flatten(), Some(37));
     orch.close_all_connections().await.unwrap();
     assert!(orch.get_connections().await.unwrap().connections.is_empty());
+    assert_eq!(orch.get_connection_count().await.unwrap(), 0);
 
     let before_mode = orch.get_snapshot().await.routing_mode;
     assert!(
@@ -820,9 +822,12 @@ async fn real_sing_box_loopback_only() {
     settings.mixed_port = 0;
     settings.allow_lan = false;
     app.update_settings(settings).await.unwrap();
+    let outside = tmp.path().join("unmanaged.log");
     let raw = serde_json::json!({"outbounds":[{"type":"direct","tag":"direct"}],
+        "log":{"level":"info","output":outside},
         "route":{"final":"direct"}})
     .to_string();
+    let mut telemetry = app.subscribe_telemetry();
     let profile = app
         .import_profile_text("loopback".into(), raw, None)
         .await
@@ -833,8 +838,41 @@ async fn real_sing_box_loopback_only() {
         panic!()
     };
     assert_ne!(mixed_port, 0);
-    assert_loopback_forwarding(mixed_port).await;
+    let mut received = false;
+    for _ in 0..4 {
+        assert_loopback_forwarding(mixed_port).await;
+        if tokio::time::timeout(std::time::Duration::from_millis(600), async {
+            loop {
+                if let singbox_manager::TelemetryEvent::Logs { entries, .. } =
+                    telemetry.recv().await.unwrap()
+                    && entries
+                        .iter()
+                        .any(|entry| entry.message.contains("127.0.0.1"))
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .is_ok()
+        {
+            received = true;
+            break;
+        }
+    }
+    assert!(received, "Missing WebSocket log batch from real loopback");
+    assert!(!outside.exists());
+    assert!(
+        paths
+            .run_dir
+            .join("nodalroute.core.log")
+            .metadata()
+            .unwrap()
+            .len()
+            > 0
+    );
     app.get_connections().await.unwrap();
+    app.get_connection_count().await.unwrap();
     let stopped = app.stop_kernel().await.unwrap();
     assert!(!stopped.kernel_ready && !stopped.traffic_routed);
     assert!(!paths.profile_runtime_path(&profile.id).exists());
@@ -903,11 +941,46 @@ async fn real_routing_modes_override_ai_pin() {
                 )
                 .await
                 .unwrap();
-            observed.push(tokio::select! {
-                Ok(_) = direct.accept() => "direct",
-                Ok(_) = global.accept() => "global",
-                Ok(_) = ai.accept() => "ai",
-            });
+            let (outbound, mut sink) = tokio::select! {
+                Ok((s,_)) = direct.accept() => ("direct", s),
+                Ok((s,_)) = global.accept() => ("global", s),
+                Ok((s,_)) = ai.accept() => ("ai", s),
+            };
+            sink.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .await
+                .unwrap();
+            observed.push(outbound);
+            let mut confirmed = false;
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let report = app
+                    .inspect_path(
+                        &profile.id,
+                        core_model::RuleLabInput {
+                            target: "api.openai.com".into(),
+                            port: Some(443),
+                            network: "tcp".into(),
+                            process_name: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let report = serde_json::to_value(report).unwrap();
+                assert_eq!(report["evidence"]["mode"], json!(mode));
+                let expected = match mode {
+                    RoutingMode::Global => "GLOBAL",
+                    RoutingMode::Direct => "direct",
+                    RoutingMode::Rule => "AI-Exit",
+                };
+                assert_eq!(report["final_outbound"], expected);
+                if report["evidence"]["status"] == "observed" {
+                    assert_eq!(report["evidence"]["chains"][0], expected);
+                    assert!(report["evidence"]["applied"].is_string());
+                    confirmed = true;
+                    break;
+                }
+            }
+            assert!(confirmed, "no matching real connection in {mode:?}");
         }
         observed
     })
@@ -1085,4 +1158,35 @@ async fn real_settings_dns_sniff_chain_loopback() {
         .expect("without sniffing the domain rule must not match")
         .unwrap();
     assert!(!paths.recovery_ledger.exists());
+}
+
+/// Run separately. Reads local macOS status without using app data, changing
+/// proxy settings, contacting peers, or printing hostnames and addresses.
+#[tokio::test]
+#[ignore = "requires a Mac with the external Tailscale CLI and local status access"]
+async fn macos_coexistence_read_only() {
+    let tmp = TempDir::new().unwrap();
+    let paths = VaultPaths::from_root(tmp.path().join("vault")).unwrap();
+    let app = Orchestrator::open_with_paths(paths.clone()).unwrap();
+    let before = app.list_network_services().await.unwrap();
+    let report = app.inspect_tailscale(true).await.unwrap();
+    let doctor = app.doctor_with_plan().await.unwrap();
+    let doctor = serde_json::to_value(doctor).unwrap();
+    eprintln!(
+        "CLI installed={} running={} exit_in_use={} warnings={} doctor_checks={}",
+        report.installed,
+        report.running,
+        report.active_exit_node_id.is_some(),
+        report.conflict_warnings.len(),
+        doctor["checks"].as_array().unwrap().len()
+    );
+    assert!(doctor["repair"].is_null());
+    assert!(!paths.recovery_ledger.exists());
+    assert!(report.installed && report.error.is_none());
+    let after = app.list_network_services().await.unwrap();
+    assert_eq!(before.len(), after.len());
+    assert!(
+        before.iter().all(|s| after.contains(s)),
+        "network state changed during observation"
+    );
 }

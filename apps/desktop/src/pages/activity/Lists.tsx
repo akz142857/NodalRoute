@@ -3,6 +3,7 @@ import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "rea
 import { ChevronRight, Pause, Play, RefreshCw, ScrollText, Search, Trash2 } from "lucide-react";
 import { api, formatError, formatOrigin } from "../../api";
 import { RuleList } from "../../components/RuleList";
+import { recentLogs } from "../../logRetention";
 import type { LogEntry, RuleProvenance } from "../../types";
 import { Count, describeRule, Empty, FilterField, RawRule, type Filter } from "./common";
 
@@ -82,12 +83,27 @@ interface LogProps extends Filter {
   onClear: () => void;
 }
 
+const searchableLogs = new WeakMap<LogEntry, string>();
+function matchesLog(entry: LogEntry, term: string) {
+  let folded = searchableLogs.get(entry);
+  if (folded === undefined) {
+    folded = entry.message.toLowerCase();
+    searchableLogs.set(entry, folded);
+  }
+  return folded.includes(term);
+}
+
 export function Logs({ logs, level, setLevel, query, change, onClear }: LogProps) {
   const [paused, setPaused] = useState<LogEntry[] | null>(null);
+  useEffect(() => {
+    if (!paused) return;
+    const id = window.setInterval(() => setPaused(prev => prev && recentLogs(prev)), 60_000);
+    return () => window.clearInterval(id);
+  }, [paused]);
   const source = paused ?? logs;
   const term = query.trim().toLowerCase();
   const shown = useMemo(() => source.filter(l =>
-    (level === "all" || l.level.toLowerCase() === level) && (!term || l.message.toLowerCase().includes(term))),
+    (level === "all" || l.level.toLowerCase() === level) && (!term || matchesLog(l, term))),
     [source, level, term]);
   const list = useRef<HTMLDivElement>(null);
   // The log buffer rolls over at 400 lines. Keep keys stable when the head is evicted.

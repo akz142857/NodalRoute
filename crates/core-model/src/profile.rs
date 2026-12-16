@@ -242,10 +242,32 @@ pub struct HostEntry {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct InternalDnsResolver {
+    pub server: String,
+    pub suffixes: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct InternalDnsScene {
+    pub name: String,
+    pub server: String,
+    pub suffixes: String,
+    #[serde(default)]
+    pub additional: Vec<InternalDnsResolver>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct InternalDnsSettings {
+    // The legacy fields always describe the first resolver in the active scene.
     pub enabled: bool,
     pub server: String,
     pub suffixes: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub additional: Vec<InternalDnsResolver>,
+    #[serde(default)]
+    pub saved: Vec<InternalDnsScene>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

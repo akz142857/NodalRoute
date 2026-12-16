@@ -18,7 +18,9 @@ export type ActivitySubtab = typeof sections[number][0];
 
 interface Props {
   visible: boolean;
+  onTabChange: (tab: ActivitySubtab) => void;
   session: string | null;
+  routingMode: RuntimeSnapshot['routing_mode'];
   conns: ConnectionsSnapshot;
   logs: LogEntry[];
   profiles: ProfileMeta[];
@@ -36,11 +38,12 @@ interface Props {
 }
 
 export const ActivityPage = memo(function ActivityPage({
-  visible, session, conns, logs, profiles, activeProfileId, hideIp, onToggleHideIp, onSnapshotUpdate,
+  visible, onTabChange, session, routingMode, conns, logs, profiles, activeProfileId, hideIp, onToggleHideIp, onSnapshotUpdate,
   requestedSubtab, requestedProbeSection, navNonce, onRefresh, onClearLogs, onPanicReset, onNotify,
 }: Props) {
   useLanguage();
   const [tab, setTab] = useState<ActivitySubtab>(requestedSubtab ?? "connections");
+  useEffect(() => onTabChange(tab), [tab, onTabChange]);
   const [probe, setProbe] = useState<{ section: ProbeSection; query?: string; nonce: number }>(
     { section: requestedProbeSection ?? "exit", nonce: 0 },
   );
@@ -115,7 +118,7 @@ export const ActivityPage = memo(function ActivityPage({
         <Logs key={session} logs={logs} level={level} setLevel={setLevel} onClear={onClearLogs} {...filterProps(tab)} />
       )}
       <div className={tab === "rulelab" ? "act-scroll" : "hidden"} key={inspection.nonce}>
-        <RuleLab profiles={profiles} defaultProfile={pid} initial={inspection.input} hideIp={hideIp} />
+        <RuleLab context={JSON.stringify([session,routingMode,pid])} visible={visible && tab === "rulelab"} profiles={profiles} defaultProfile={pid} initial={inspection.input} hideIp={hideIp} />
       </div>
       {tab === "doctor" && (
         <Doctor visible={visible} onLeaks={() => openProbe("leaks")} onReset={onPanicReset} hideIp={hideIp} />

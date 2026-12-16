@@ -25,7 +25,7 @@ const categories = [
   { group: "应用", id: "evaluation", title: "网络评估", icon: Activity, keywords: "AI 自动评估周期 测速地址 URL 超时时间 IP 威胁情报 密钥 API Key ipapi.is AbuseIPDB" },
   { group: "网络", id: "connection", title: "连接选项", icon: Network, keywords: "混合端口 允许局域网连接 LAN HTTP SOCKS IPv6 QUIC TCP Fast Open AI 策略组 广告 遥测" },
   { group: "网络", id: "tun", title: "虚拟网卡 TUN", icon: ShieldCheck, keywords: "协议栈 路由 MTU 网卡名称 排除网段 CIDR Tailscale 辅助程序 卸载" },
-  { group: "网络", id: "dns", title: "DNS 设置", icon: Globe, keywords: "域名解析 加密 防泄漏 覆写 Bootstrap 引导 DoH 直连 代理 FakeIP Fake-IP 例外 缓存 自定义 Hosts 内网 办公 家庭 域名后缀 分流" },
+  { group: "网络", id: "dns", title: "DNS 设置", icon: Globe, keywords: "域名解析 加密 防泄漏 覆写 Bootstrap 引导 DoH 直连 代理 FakeIP Fake-IP 例外 缓存 自定义 Hosts 内网 办公 家庭 域名后缀 分流 场景" },
   { group: "网络", id: "sniff", title: "域名嗅探", icon: Radar, keywords: "流量识别 排除网段 域名 SNI sniff TLS QUIC CIDR" },
   { group: "网络", id: "bypass", title: "代理绕过", icon: Route, keywords: "绕过系统代理 直连 Bypass 例外 域名 网段" },
   { group: "网络", id: "chain", title: "链式代理", icon: Layers, keywords: "转发规则 落地节点 中转节点 detour" },
@@ -47,8 +47,13 @@ function validate(s: AppSettings): { page: Category; message: string } | null {
   if (!Number.isInteger(s.tun.mtu) || s.tun.mtu < 1280 || s.tun.mtu > 9000)
     return { page: "tun", message: tr("MTU 应为 1280 到 9000 之间的整数。") };
   const internal = s.dns_override.internal;
-  if (internal.enabled && (!internal.server.trim() || !internal.suffixes.trim()))
+  if (internal.enabled && [internal, ...(internal.additional ?? [])].some(r => !r.server.trim() || !r.suffixes.trim()))
     return { page: "dns", message: tr("请填写内网 DNS 地址和域名后缀，或关闭内网域名分流。") };
+  if (internal.enabled && internal.saved?.length) {
+    const names = [internal.name ?? "", ...internal.saved.map(s => s.name)].map(n => n.trim().toLowerCase());
+    if (names.includes("") || new Set(names).size !== names.length)
+      return { page: "dns", message: tr("请为每个 DNS 场景设置不同的名称。") };
+  }
   return null;
 }
 

@@ -219,7 +219,20 @@ export interface RuleLabInput {
   process_name: string | null;
 }
 
+export interface PathEvidence {
+  mode: "rule" | "global" | "direct";
+  status: "observed" | "uncertain" | "absent" | "other_profile" | "unavailable" | "offline" | "ambiguous" | "port_required";
+  epoch: number;
+  observed_at: string;
+  started_at: string | null;
+  preview: string | null;
+  applied: string | null;
+  managed_digest: string | null;
+  chains: string[];
+}
+
 export interface RuleLabTrace {
+  evidence?: PathEvidence;
   query: RuleLabInput;
   matched_dns_rule: string | null;
   dns_server: string | null;
@@ -240,6 +253,7 @@ export interface DoctorCheckItem {
 }
 
 export interface DoctorReport {
+  repair?: { id: string; services: number; expires_at: string } | null;
   overall: "ok" | "warning" | "error";
   checks: DoctorCheckItem[];
   generated_at: string;
@@ -296,6 +310,16 @@ export interface HostEntry {
   ips: string[];
 }
 
+export interface InternalDnsResolver {
+  server: string;
+  suffixes: string;
+}
+
+export interface InternalDnsScene extends InternalDnsResolver {
+  name: string;
+  additional?: InternalDnsResolver[];
+}
+
 export interface DnsOverrideSettings {
   enabled: boolean;
   mode: DnsMode;
@@ -306,7 +330,7 @@ export interface DnsOverrideSettings {
   fakeip_inet6_range: string;
   fakeip_exclude_domains: string[];
   custom_hosts: HostEntry[];
-  internal: { enabled: boolean; server: string; suffixes: string };
+  internal: InternalDnsResolver & { enabled: boolean; name?: string; additional?: InternalDnsResolver[]; saved?: InternalDnsScene[] };
 }
 
 export interface ChainProxyRule {
@@ -570,8 +594,31 @@ export interface ScoringPolicyDocument {
 export interface AutoGuardConfig {
   enabled: boolean;
   auto_switch: boolean;
+  approve_advice?: string;
   threshold: number;
   consecutive_breaches: number;
+}
+
+export interface GuardAdvice {
+  id: string;
+  group: string | null;
+  current: string | null;
+  candidate: string | null;
+  candidate_samples: number;
+  candidate_score: number | null;
+  service: string | null;
+  reason: string;
+  armed: boolean;
+  samples: {
+    service: string;
+    score: number;
+    phase: string;
+    reachable: number;
+    total: number;
+    p50_ms: number | null;
+    p95_ms: number | null;
+    verified: boolean;
+  }[];
 }
 
 export interface AutoGuardEvent {
@@ -635,6 +682,7 @@ export interface EvalStateSnapshot {
   guard?: AutoGuardConfig;
   consecutive_breaches?: number;
   last_guard_event?: AutoGuardEvent | null;
+  guard_advice?: GuardAdvice | null;
   report: AiReadinessReport | null;
   last_error: string | null;
 }
@@ -1060,6 +1108,9 @@ export interface TailscaleStatusReport {
   peers: TailscalePeer[];
   online_peer_count: number;
   exit_node_candidates: string[];
+  primary_routes?: string[];
+  address_conflict?: boolean;
+  addresses_checked?: boolean;
   coexistence_ready: boolean;
   conflict_warnings: string[];
   error: string | null;
@@ -1070,6 +1121,7 @@ export interface TailscalePingResult {
   target: string;
   reachable: boolean;
   via: string;
+  sample_count?: number;
   latency_ms: number | null;
   raw_output: string;
 }

@@ -27,6 +27,8 @@ export const ModalDialog: React.FC<ModalDialogProps> = ({
     if (!open || !dialog) return;
     const previous = document.activeElement;
     dialog.showModal();
+    // React's autoFocus runs before the native dialog is visible in WebKit.
+    dialog.querySelector<HTMLElement>("[data-initial-focus]")?.focus({ preventScroll: true });
     return () => {
       outsidePointer.current = null;
       dialog.close();

@@ -1,28 +1,14 @@
 use std::num::NonZeroU32;
 use std::path::Path;
-use std::sync::LazyLock;
 
 use base64::Engine;
+pub use core_model::redaction::redact_diagnostic_text;
 use core_model::{FailureStage, RouteError, RouteResult};
-use regex::Regex;
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use ring::pbkdf2;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-
-static UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
-        .expect("valid uuid regex")
-});
-
-static URL_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?i)[a-z][a-z0-9+.-]*://[^\s"'<>]+"#).expect("valid URL regex"));
-
-static TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(token|secret|password|api[_-]?key|authorization|bearer|basic)["']?[=:\s]+["']?(?:(?:bearer|basic)\s+)?[^\s&,\x22']+"#)
-        .expect("valid token regex")
-});
 
 const KEYCHAIN_SERVICE: &str = "com.claycosmos.nodalroute";
 const LEGACY_KEYCHAIN_SERVICE: &str = "ai.nodalroute.desktop";
@@ -180,13 +166,6 @@ pub fn redact_config_json(val: &Value) -> Value {
         Value::String(text) => Value::String(redact_diagnostic_text(text)),
         other => other.clone(),
     }
-}
-
-/// Redacts Bearer tokens, UUIDs, and query token parameters from diagnostic logs using precompiled regexes.
-pub fn redact_diagnostic_text(input: &str) -> String {
-    let urls = URL_RE.replace_all(input, "[REDACTED-URL]");
-    let step1 = UUID_RE.replace_all(&urls, "[REDACTED-UUID]");
-    TOKEN_RE.replace_all(&step1, "$1=[REDACTED]").into_owned()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

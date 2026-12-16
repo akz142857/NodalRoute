@@ -195,7 +195,7 @@ pub async fn probe_rdap(query: &str, proxy_port: Option<u16>) -> RouteResult<Rda
         ));
     }
 
-    let val: Value = resp.json().await.map_err(|e| {
+    let val: Value = crate::probe_json(resp).await.map_err(|e| {
         RouteError::new(FailureStage::NetProbe, "解析 RDAP JSON 失败").with_detail(e.to_string())
     })?;
 
@@ -479,7 +479,7 @@ async fn doh_query_json(
             .await
         {
             Ok(resp) if resp.status().is_success() => {
-                if let Ok(val) = resp.json::<Value>().await {
+                if let Ok(val) = crate::probe_json(resp).await {
                     let status = val.get("Status").and_then(|v| v.as_u64()).unwrap_or(0);
                     // NXDOMAIN (3) simply means "not listed" / no record
                     if status == 3 {
@@ -564,7 +564,7 @@ async fn fetch_ripestat_as_holder(client: &reqwest::Client, asn: u32) -> Option<
     if !resp.status().is_success() {
         return None;
     }
-    let val: Value = resp.json().await.ok()?;
+    let val: Value = crate::probe_json(resp).await.ok()?;
     val.pointer("/data/holder")
         .and_then(|v| v.as_str())
         .map(str::trim)
@@ -580,7 +580,7 @@ async fn fetch_ripestat_bgp_topology(
 ) -> Option<BgpTopologyReport> {
     let net_url = format!("https://stat.ripe.net/data/network-info/data.json?resource={ip}");
     let net_val: Option<Value> = match client.get(&net_url).send().await {
-        Ok(resp) if resp.status().is_success() => resp.json().await.ok(),
+        Ok(resp) if resp.status().is_success() => crate::probe_json(resp).await.ok(),
         _ => None,
     };
 
@@ -607,8 +607,7 @@ async fn fetch_ripestat_bgp_topology(
             "https://stat.ripe.net/data/rpki-validation/data.json?resource=AS{source_asn}&prefix={pfx}"
         );
         match client.get(&url).send().await {
-            Ok(resp) if resp.status().is_success() => resp
-                .json::<Value>()
+            Ok(resp) if resp.status().is_success() => crate::probe_json(resp)
                 .await
                 .ok()
                 .and_then(|v| v.pointer("/data/status").and_then(|s| s.as_str()).map(String::from))
@@ -618,11 +617,10 @@ async fn fetch_ripestat_bgp_topology(
     };
 
     let neigh_fut = async {
-        let url = format!(
-            "https://stat.ripe.net/data/asn-neighbours/data.json?resource=AS{source_asn}"
-        );
+        let url =
+            format!("https://stat.ripe.net/data/asn-neighbours/data.json?resource=AS{source_asn}");
         match client.get(&url).send().await {
-            Ok(resp) if resp.status().is_success() => resp.json::<Value>().await.ok(),
+            Ok(resp) if resp.status().is_success() => crate::probe_json(resp).await.ok(),
             _ => None,
         }
     };

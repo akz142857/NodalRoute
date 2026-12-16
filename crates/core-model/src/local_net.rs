@@ -205,6 +205,14 @@ pub struct TailscaleStatusReport {
     pub peers: Vec<TailscalePeer>,
     pub online_peer_count: usize,
     pub exit_node_candidates: Vec<String>,
+    /// Advertised primary subnets. Installation in the OS route table is unverified.
+    #[serde(default)]
+    pub primary_routes: Vec<String>,
+    #[serde(default)]
+    pub address_conflict: bool,
+    /// False when live interfaces or the client's addresses could not be read.
+    #[serde(default)]
+    pub addresses_checked: bool,
     pub coexistence_ready: bool,
     pub conflict_warnings: Vec<String>,
     pub error: Option<String>,
@@ -216,6 +224,8 @@ pub struct TailscalePingResult {
     pub target: String,
     pub reachable: bool,
     pub via: String,
+    #[serde(default)]
+    pub sample_count: usize,
     pub latency_ms: Option<f64>,
     pub raw_output: String,
 }

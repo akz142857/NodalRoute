@@ -1,5 +1,4 @@
 use std::path::PathBuf;
-use std::process::Command;
 
 use chrono::Utc;
 use core_model::{
@@ -20,131 +19,102 @@ pub fn find_tailscale_cli() -> Option<PathBuf> {
     ];
     for c in candidates {
         let p = PathBuf::from(c);
-        if p.exists() {
+        if p.is_file() {
             return Some(p);
         }
     }
-    #[cfg(target_os = "windows")]
-    let finder = "where";
-    #[cfg(not(target_os = "windows"))]
-    let finder = "which";
-    if let Ok(out) = Command::new(finder).arg("tailscale").output()
-        && out.status.success()
-    {
-        let s = String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        if !s.is_empty() {
-            let p = PathBuf::from(s);
-            if p.exists() {
-                return Some(p);
-            }
-        }
-    }
-    None
+    let binary = if cfg!(windows) {
+        "tailscale.exe"
+    } else {
+        "tailscale"
+    };
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(binary))
+        .find(|path| path.is_file())
 }
 
-/// Inspects local Tailscale status (`tailscale status --json`) and evaluates coexistence &
-/// potential route/DNS/Exit-Node conflicts with NodalRoute's `sing-box` settings.
-pub fn inspect_tailscale(
+// The local daemon may be stalled. Never leave a child running past the UI deadline.
+async fn run_cli(
+    cli: &std::path::Path,
+    args: &[&str],
+    seconds: u64,
+) -> std::io::Result<std::process::Output> {
+    let mut cmd = tokio::process::Command::new(cli);
+    cmd.args(args).kill_on_drop(true);
+    tokio::time::timeout(std::time::Duration::from_secs(seconds), cmd.output()).await?
+}
+
+fn unavailable(
+    cli_path: Option<String>,
+    version: Option<String>,
+    error: Option<String>,
+) -> TailscaleStatusReport {
+    TailscaleStatusReport {
+        installed: cli_path.is_some(),
+        backend_state: if error.is_some() {
+            "Unknown"
+        } else {
+            "NotInstalled"
+        }
+        .to_owned(),
+        cli_path,
+        version,
+        running: false,
+        tailnet_name: None,
+        magic_dns_suffix: None,
+        self_hostname: None,
+        self_dns_name: None,
+        self_ips: vec![],
+        active_exit_node_id: None,
+        active_exit_node_name: None,
+        peers: vec![],
+        online_peer_count: 0,
+        exit_node_candidates: vec![],
+        primary_routes: vec![],
+        address_conflict: false,
+        addresses_checked: false,
+        coexistence_ready: false,
+        conflict_warnings: vec![],
+        error,
+        generated_at: Utc::now(),
+    }
+}
+
+pub async fn inspect_tailscale(
     settings: &AppSettings,
     snapshot: &RuntimeSnapshot,
 ) -> TailscaleStatusReport {
     let Some(cli) = find_tailscale_cli() else {
-        return TailscaleStatusReport {
-            installed: false,
-            cli_path: None,
-            version: None,
-            backend_state: "NotInstalled".into(),
-            running: false,
-            tailnet_name: None,
-            magic_dns_suffix: None,
-            self_hostname: None,
-            self_dns_name: None,
-            self_ips: Vec::new(),
-            active_exit_node_id: None,
-            active_exit_node_name: None,
-            peers: Vec::new(),
-            online_peer_count: 0,
-            exit_node_candidates: Vec::new(),
-            coexistence_ready: settings.tailscale.enabled && settings.tailscale.bypass_cgnat,
-            conflict_warnings: Vec::new(),
-            error: None,
-            generated_at: Utc::now(),
-        };
+        return unavailable(None, None, None);
     };
-
-    let cli_str = cli.to_string_lossy().to_string();
-    let version = Command::new(&cli)
-        .arg("version")
-        .output()
+    let path = Some(cli.to_string_lossy().to_string());
+    let (status, version) = tokio::join!(
+        run_cli(&cli, &["status", "--json"], 3),
+        run_cli(&cli, &["version"], 2)
+    );
+    let version = version
         .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| {
-            String::from_utf8_lossy(&o.stdout)
+        .filter(|out| out.status.success())
+        .and_then(|out| {
+            String::from_utf8_lossy(&out.stdout)
                 .lines()
                 .next()
-                .map(|l| l.trim().to_string())
+                .map(|s| s.trim().to_owned())
         });
-
-    let status_out = Command::new(&cli).args(["status", "--json"]).output();
-    match status_out {
-        Ok(out) if out.status.success() || !out.stdout.is_empty() => {
-            let raw = String::from_utf8_lossy(&out.stdout);
-            parse_tailscale_status_json(&raw, Some(cli_str), version, settings, snapshot)
-        }
-        Ok(out) => {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            TailscaleStatusReport {
-                installed: true,
-                cli_path: Some(cli_str),
-                version,
-                backend_state: "Error".into(),
-                running: false,
-                tailnet_name: None,
-                magic_dns_suffix: None,
-                self_hostname: None,
-                self_dns_name: None,
-                self_ips: Vec::new(),
-                active_exit_node_id: None,
-                active_exit_node_name: None,
-                peers: Vec::new(),
-                online_peer_count: 0,
-                exit_node_candidates: Vec::new(),
-                coexistence_ready: settings.tailscale.enabled && settings.tailscale.bypass_cgnat,
-                conflict_warnings: Vec::new(),
-                error: Some(if err.is_empty() {
-                    "Tailscale 服务未运行（请先打开 Tailscale App）".into()
-                } else {
-                    err
-                }),
-                generated_at: Utc::now(),
-            }
-        }
-        Err(e) => TailscaleStatusReport {
-            installed: true,
-            cli_path: Some(cli_str),
+    match status {
+        Ok(out) if out.status.success() || !out.stdout.is_empty() => parse_tailscale_status_json(
+            &String::from_utf8_lossy(&out.stdout),
+            path,
             version,
-            backend_state: "Error".into(),
-            running: false,
-            tailnet_name: None,
-            magic_dns_suffix: None,
-            self_hostname: None,
-            self_dns_name: None,
-            self_ips: Vec::new(),
-            active_exit_node_id: None,
-            active_exit_node_name: None,
-            peers: Vec::new(),
-            online_peer_count: 0,
-            exit_node_candidates: Vec::new(),
-            coexistence_ready: settings.tailscale.enabled && settings.tailscale.bypass_cgnat,
-            conflict_warnings: Vec::new(),
-            error: Some(e.to_string()),
-            generated_at: Utc::now(),
-        },
+            settings,
+            snapshot,
+        ),
+        _ => unavailable(
+            path,
+            version,
+            Some("未能读取 Tailscale 状态，请检查本机服务。".into()),
+        ),
     }
 }
 
@@ -155,31 +125,10 @@ pub fn parse_tailscale_status_json(
     settings: &AppSettings,
     snapshot: &RuntimeSnapshot,
 ) -> TailscaleStatusReport {
-    let parsed: Result<Value, _> = serde_json::from_str(raw);
-    let Ok(json) = parsed else {
-        return TailscaleStatusReport {
-            installed: true,
-            cli_path,
-            version,
-            backend_state: "Stopped".into(),
-            running: false,
-            tailnet_name: None,
-            magic_dns_suffix: None,
-            self_hostname: None,
-            self_dns_name: None,
-            self_ips: Vec::new(),
-            active_exit_node_id: None,
-            active_exit_node_name: None,
-            peers: Vec::new(),
-            online_peer_count: 0,
-            exit_node_candidates: Vec::new(),
-            coexistence_ready: settings.tailscale.enabled && settings.tailscale.bypass_cgnat,
-            conflict_warnings: Vec::new(),
-            error: Some(raw.trim().chars().take(240).collect()),
-            generated_at: Utc::now(),
-        };
+    let Ok(Value::Object(json)) = serde_json::from_str::<Value>(raw) else {
+        return unavailable(cli_path, version, Some("无法识别 Tailscale 状态。".into()));
     };
-
+    let json = Value::Object(json);
     let backend_state = json
         .get("BackendState")
         .and_then(|v| v.as_str())
@@ -219,12 +168,13 @@ pub fn parse_tailscale_status_json(
         })
         .unwrap_or_default();
 
-    let active_exit_node_id = json
+    let mut active_exit_node_id = json
         .pointer("/ExitNodeStatus/ID")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .filter(|s| !s.is_empty());
 
+    let mut primary_routes = std::collections::BTreeSet::new();
     let mut peers = Vec::new();
     let mut active_exit_node_name = None;
     if let Some(peer_map) = json.get("Peer").and_then(|v| v.as_object()) {
@@ -278,7 +228,13 @@ pub fn parse_tailscale_status_json(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)
                 || active_exit_node_id.as_deref() == Some(id.as_str());
+            if let Some(routes) = pv.get("PrimaryRoutes").and_then(Value::as_array) {
+                for route in routes.iter().filter_map(Value::as_str) {
+                    primary_routes.insert(route.to_owned());
+                }
+            }
             if is_exit_node {
+                active_exit_node_id.get_or_insert_with(|| id.clone());
                 active_exit_node_name = Some(hostname.clone());
             }
             let tags = pv
@@ -333,44 +289,54 @@ pub fn parse_tailscale_status_json(
     // Evaluate NodalRoute <-> Tailscale coexistence & conflict status
     let mut conflict_warnings = Vec::new();
     let cgnat_bypassed = settings.tailscale.enabled && settings.tailscale.bypass_cgnat;
-    let tun_excludes_ts = settings
-        .tun
-        .route_exclude_address
-        .iter()
-        .any(|c| c == "100.64.0.0/10");
-    let sys_bypass_ts = settings
-        .system_proxy_bypass
-        .iter()
-        .any(|b| b == "100.64.0.0/10" || b == "*.ts.net");
+    let has_bypass = |name: &str| {
+        settings
+            .system_proxy_bypass
+            .iter()
+            .any(|b| b.trim().eq_ignore_ascii_case(name))
+    };
+    let sys_bypass_ts = has_bypass("100.64.0.0/10")
+        && has_bypass("*.ts.net")
+        && (!settings.enable_ipv6 || has_bypass("fd7a:115c:a1e0::/48"));
 
     if !cgnat_bypassed {
         conflict_warnings.push(
             "未开启 Tailscale CGNAT (100.64.0.0/10) 直连绕过：全局代理或 TUN 模式下可能导致 Tailnet 节点失联".into(),
         );
     }
-    if !tun_excludes_ts {
-        conflict_warnings
-            .push("TUN 排除网段缺少 100.64.0.0/10，开启虚拟网卡时可能劫持 Tailscale 流量".into());
-    }
     if !sys_bypass_ts {
-        conflict_warnings
-            .push("系统代理忽略列表缺少 *.ts.net / 100.64.0.0/10，浏览器访问内网服务可能误走代理".into());
+        conflict_warnings.push("系统代理绕过列表未覆盖 Tailscale 网段及域名。".into());
     }
-    if running
-        && active_exit_node_id.is_some()
-        && matches!(snapshot.tun, TunState::Active { .. })
-    {
+    if running && active_exit_node_id.is_some() && matches!(snapshot.tun, TunState::Active { .. }) {
         conflict_warnings.push(
             "检测到 Tailscale Exit Node 与 NodalRoute TUN 同时激活，易引发双重隧道或路由环路，建议二选一".into(),
         );
     }
-    if running && settings.dns_override.enabled && !settings.tailscale.route_magic_dns {
-        conflict_warnings.push(
-            "已启用托管 DNS 但未开启 MagicDNS 分流，可能导致 *.ts.net 内网域名无法解析".into(),
-        );
+    if running && active_exit_node_id.is_some() && !matches!(snapshot.tun, TunState::Active { .. })
+    {
+        conflict_warnings
+            .push("正在使用 Tailscale Exit Node。启用 TUN 前请先取消出口节点。".into());
+    }
+    if running
+        && (!settings.tailscale.route_magic_dns
+            || json
+                .pointer("/CurrentTailnet/MagicDNSEnabled")
+                .and_then(Value::as_bool)
+                == Some(false))
+    {
+        conflict_warnings.push("请检查 Tailscale 与 NodalRoute 的 MagicDNS 设置。".into());
     }
 
-    let coexistence_ready = cgnat_bypassed && tun_excludes_ts && sys_bypass_ts;
+    // Only a static configuration check; this cannot establish end-to-end reachability.
+    let coexistence_ready = running
+        && !self_ips.is_empty()
+        && magic_dns_suffix.is_some()
+        && json.pointer("/Self/Online").and_then(Value::as_bool) == Some(true)
+        && json
+            .pointer("/CurrentTailnet/MagicDNSEnabled")
+            .and_then(Value::as_bool)
+            == Some(true)
+        && conflict_warnings.is_empty();
 
     TailscaleStatusReport {
         installed: true,
@@ -388,6 +354,9 @@ pub fn parse_tailscale_status_json(
         peers,
         online_peer_count,
         exit_node_candidates,
+        primary_routes: primary_routes.into_iter().collect(),
+        address_conflict: false,
+        addresses_checked: false,
         coexistence_ready,
         conflict_warnings,
         error: None,
@@ -395,75 +364,234 @@ pub fn parse_tailscale_status_json(
     }
 }
 
-/// Pings a Tailscale peer (`tailscale ping -c 1 --timeout 3s <target>`) to verify P2P Direct vs DERP relay.
-pub fn tailscale_ping_peer(target: &str) -> RouteResult<TailscalePingResult> {
+fn foreign_prefix(
+    own: &[String],
+    advertised: &[String],
+    interfaces: &[core_model::NetworkInterfaceInfo],
+) -> bool {
+    use ipnet::IpNet;
+    let own: Vec<_> = own
+        .iter()
+        .filter_map(|s| s.parse::<std::net::IpAddr>().ok())
+        .collect();
+    let protected = ["100.64.0.0/10", "fd7a:115c:a1e0::/48"].map(|s| s.parse::<IpNet>().unwrap());
+    let subnets: Vec<_> = advertised
+        .iter()
+        .filter_map(|s| s.parse::<IpNet>().ok())
+        .filter(|n| n.prefix_len() > 0)
+        .collect();
+    interfaces
+        .iter()
+        .filter(|i| matches!(i.status.as_str(), "up" | "active"))
+        .any(|i| {
+            i.ipv4
+                .iter()
+                .chain(&i.ipv6)
+                .filter_map(|s| s.parse::<std::net::IpAddr>().ok())
+                .any(|ip| {
+                    !own.contains(&ip)
+                        && !ip.is_loopback()
+                        && (protected.iter().any(|n| n.contains(&ip))
+                            || subnets.iter().any(|n| n.contains(&ip)))
+                })
+        })
+}
+
+/// Compare the live primary interface and SystemConfiguration entry with the
+/// saved intent. Missing observations never count as proof of compatibility.
+pub fn assess_network(
+    report: &mut TailscaleStatusReport,
+    network: Option<&core_model::LocalNetworkSnapshot>,
+    services: Option<&[core_model::NetworkServiceProxy]>,
+    settings: &AppSettings,
+) {
+    report.addresses_checked = false;
+    if !report.running {
+        return;
+    }
+    let Some(network) = network.filter(|n| {
+        !report.self_ips.is_empty()
+            && report
+                .self_ips
+                .iter()
+                .all(|s| s.parse::<std::net::IpAddr>().is_ok())
+            && n.interfaces.iter().any(|i| {
+                Some(i.name.as_str()) == n.primary_interface.as_deref()
+                    && matches!(i.status.as_str(), "up" | "active")
+                    && i.ipv4
+                        .iter()
+                        .chain(&i.ipv6)
+                        .any(|s| s.parse::<std::net::IpAddr>().is_ok())
+            })
+    }) else {
+        report.coexistence_ready = false;
+        return;
+    };
+    report.addresses_checked = true;
+    report.address_conflict = foreign_prefix(
+        &report.self_ips,
+        &report.primary_routes,
+        &network.interfaces,
+    );
+    if report.address_conflict {
+        report
+            .conflict_warnings
+            .push("其他网卡与 Tailscale 地址范围重叠，已暂停自动添加绕过规则。".into());
+    }
+    let primary = network.primary_interface.as_deref();
+    let service = services.and_then(|list| {
+        list.iter()
+            .find(|s| s.is_active && primary.is_some() && s.interface_name.as_deref() == primary)
+    });
+    report.coexistence_ready &= !report.address_conflict
+        && !network.dns_servers.is_empty()
+        && network
+            .routes
+            .iter()
+            .any(|r| r.destination == "default" && Some(r.interface.as_str()) == primary)
+        && network
+            .interfaces
+            .iter()
+            .any(|i| Some(i.name.as_str()) == primary);
+    let Some(service) = service.filter(|s| !s.service_id.is_empty()) else {
+        report.coexistence_ready = false;
+        return;
+    };
+    if service.pac_enabled {
+        report
+            .conflict_warnings
+            .push("当前网络使用 PAC，实际代理路径由脚本决定。".into());
+        report.coexistence_ready = false;
+    } else if service.http_enabled || service.https_enabled || service.socks_enabled {
+        let covered = |name: &str| {
+            service
+                .bypass_domains
+                .iter()
+                .any(|b| b.trim().eq_ignore_ascii_case(name))
+        };
+        if !covered("*.ts.net")
+            || !covered("100.64.0.0/10")
+            || (settings.enable_ipv6 && !covered("fd7a:115c:a1e0::/48"))
+        {
+            report
+                .conflict_warnings
+                .push("当前网络服务的代理绕过设置不完整，请检查系统设置。".into());
+            report.coexistence_ready = false;
+        }
+    }
+}
+
+pub fn check_tun_conflict(report: &TailscaleStatusReport) -> RouteResult<()> {
+    if report.active_exit_node_id.is_some() {
+        return Err(RouteError::new(
+            FailureStage::TunStart,
+            "正在使用 Tailscale Exit Node。启用 TUN 前请先取消出口节点。",
+        ));
+    }
+    Ok(())
+}
+
+pub async fn tailscale_ping_peer(target: &str) -> RouteResult<TailscalePingResult> {
     let clean = target.trim();
-    if clean.is_empty() || clean.starts_with('-') {
+    if clean.is_empty() || clean.starts_with('-') || clean.chars().any(char::is_whitespace) {
         return Err(RouteError::new(
             FailureStage::ApiProbe,
             "Invalid Tailscale peer target",
         ));
     }
-    let cli = find_tailscale_cli().ok_or_else(|| {
-        RouteError::new(FailureStage::ApiProbe, "未检测到本机安装 Tailscale CLI")
-    })?;
-    let out = Command::new(&cli)
-        .args(["ping", "-c", "1", "--timeout", "3s", clean])
-        .output()
-        .map_err(|e| RouteError::new(FailureStage::ApiProbe, e.to_string()))?;
-    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-    let combined = format!("{stdout}\n{stderr}").trim().to_string();
+    let cli = find_tailscale_cli()
+        .ok_or_else(|| RouteError::new(FailureStage::ApiProbe, "未检测到本机安装 Tailscale CLI"))?;
+    let out = run_cli(
+        &cli,
+        &[
+            "ping",
+            "-c",
+            "3",
+            "--timeout=2s",
+            "--until-direct=false",
+            clean,
+        ],
+        10,
+    )
+    .await
+    .map_err(|e| RouteError::new(FailureStage::ApiProbe, e.to_string()))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let result = parse_ping(clean, &stdout);
+    if !out.status.success()
+        && !result.reachable
+        && !stdout.contains("timed out")
+        && !stdout.contains("timeout")
+    {
+        return Err(RouteError::new(
+            FailureStage::ApiProbe,
+            "无法完成 Tailscale 探测，请检查本机服务。",
+        ));
+    }
+    Ok(result)
+}
 
-    let via = if combined.contains("via DERP(") {
-        let code = combined
-            .split("via DERP(")
-            .nth(1)
-            .and_then(|s| s.split(')').next())
-            .unwrap_or("DERP");
-        format!("DERP 中继 ({code})")
-    } else if combined.contains("via ") {
-        let addr = combined
-            .split("via ")
-            .nth(1)
-            .and_then(|s| s.split(" in ").next())
-            .unwrap_or("Direct");
-        format!("P2P 直连 ({addr})")
-    } else {
-        "未知".into()
-    };
+fn latency(token: &str) -> Option<f64> {
+    [("ms", 1.), ("µs", 0.001), ("us", 0.001), ("s", 1000.)]
+        .into_iter()
+        .find_map(|(unit, factor)| {
+            let ms = token.strip_suffix(unit)?.parse::<f64>().ok()? * factor;
+            (ms.is_finite() && ms >= 0.0).then_some(ms)
+        })
+}
 
-    let latency_ms = combined
-        .split(" in ")
-        .nth(1)
-        .and_then(|s| s.split_whitespace().next())
-        .and_then(|token| {
-            if let Some(ms) = token.strip_suffix("ms") {
-                ms.parse::<f64>().ok()
-            } else if let Some(us) = token.strip_suffix("µs").or_else(|| token.strip_suffix("us"))
-            {
-                us.parse::<f64>().ok().map(|v| v / 1000.0)
-            } else if let Some(sec) = token.strip_suffix('s') {
-                sec.parse::<f64>().ok().map(|v| v * 1000.0)
+fn parse_ping(target: &str, raw: &str) -> TailscalePingResult {
+    let mut paths = vec![];
+    let mut latency_ms = None;
+    let mut sample_count = 0;
+    for line in raw
+        .lines()
+        .map(str::trim)
+        .filter(|s| s.starts_with("pong from "))
+    {
+        sample_count += 1;
+        let (path, timing) = line
+            .rsplit_once(" via ")
+            .and_then(|(_, via)| via.split_once(" in "))
+            .unwrap_or_default();
+        let kind = if path.starts_with("DERP(") && path.ends_with(')') {
+            "DERP"
+        } else if path.starts_with("peer-relay(") && path.ends_with(')') {
+            "Peer Relay"
+        } else if path
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|s| s.port() != 0)
+        {
+            "P2P"
+        } else {
+            "Unknown"
+        };
+        if paths.last() != Some(&kind) {
+            paths.push(kind);
+        }
+        latency_ms = timing.split_whitespace().next().and_then(latency);
+    }
+    TailscalePingResult {
+        target: target.to_owned(),
+        reachable: sample_count > 0,
+        sample_count,
+        via: if paths.is_empty() {
+            if raw.contains("timed out") || raw.contains("timeout") {
+                "Unreachable".into()
             } else {
-                None
+                "Unknown".into()
             }
-        });
-
-    Ok(TailscalePingResult {
-        target: clean.to_string(),
-        reachable: out.status.success() && combined.contains("pong from"),
-        via,
+        } else {
+            paths.join(" → ")
+        },
         latency_ms,
-        raw_output: combined,
-    })
+        raw_output: raw.trim().to_owned(),
+    }
 }
 
 /// Selects or clears a Tailscale Exit Node (`tailscale set --exit-node=<ip-or-empty>`).
-pub fn tailscale_set_exit_node(exit_node: Option<&str>) -> RouteResult<()> {
-    let cli = find_tailscale_cli().ok_or_else(|| {
-        RouteError::new(FailureStage::ApiProbe, "未检测到本机安装 Tailscale CLI")
-    })?;
+pub async fn tailscale_set_exit_node(exit_node: Option<&str>) -> RouteResult<()> {
+    let cli = find_tailscale_cli()
+        .ok_or_else(|| RouteError::new(FailureStage::ApiProbe, "未检测到本机安装 Tailscale CLI"))?;
     let arg = match exit_node.map(str::trim).filter(|s| !s.is_empty()) {
         Some(node) if !node.starts_with('-') => format!("--exit-node={node}"),
         Some(_) => {
@@ -474,9 +602,8 @@ pub fn tailscale_set_exit_node(exit_node: Option<&str>) -> RouteResult<()> {
         }
         None => "--exit-node=".to_string(),
     };
-    let out = Command::new(&cli)
-        .args(["set", &arg])
-        .output()
+    let out = run_cli(&cli, &["set", &arg], 10)
+        .await
         .map_err(|e| RouteError::new(FailureStage::ApiProbe, e.to_string()))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -489,22 +616,19 @@ pub fn tailscale_set_exit_node(exit_node: Option<&str>) -> RouteResult<()> {
 }
 
 /// Connects or disconnects Tailscale (`tailscale up` / `tailscale down`).
-pub fn tailscale_set_connected(connect: bool) -> RouteResult<()> {
-    let cli = find_tailscale_cli().ok_or_else(|| {
-        RouteError::new(FailureStage::ApiProbe, "未检测到本机安装 Tailscale CLI")
-    })?;
+pub async fn tailscale_set_connected(connect: bool) -> RouteResult<()> {
+    let cli = find_tailscale_cli()
+        .ok_or_else(|| RouteError::new(FailureStage::ApiProbe, "未检测到本机安装 Tailscale CLI"))?;
     let sub = if connect { "up" } else { "down" };
-    let out = Command::new(&cli)
-        .arg(sub)
-        .output()
+    let out = run_cli(&cli, &[sub], 15)
+        .await
         .map_err(|e| RouteError::new(FailureStage::ApiProbe, e.to_string()))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(RouteError::new(
-            FailureStage::ApiProbe,
-            format!("执行 tailscale {sub} 失败"),
-        )
-        .with_detail(stderr));
+        return Err(
+            RouteError::new(FailureStage::ApiProbe, format!("执行 tailscale {sub} 失败"))
+                .with_detail(stderr),
+        );
     }
     Ok(())
 }
@@ -554,17 +678,96 @@ mod tests {
             },
             ..Default::default()
         };
-        let report = parse_tailscale_status_json(sample, None, Some("1.82.0".into()), &settings, &snap);
+        let report =
+            parse_tailscale_status_json(sample, None, Some("1.82.0".into()), &settings, &snap);
         assert!(report.running);
         assert_eq!(report.magic_dns_suffix.as_deref(), Some("tail9f2a1.ts.net"));
         assert_eq!(report.peers.len(), 1);
         assert_eq!(report.active_exit_node_name.as_deref(), Some("us-home-mac"));
-        assert!(report.coexistence_ready);
+        assert!(!report.coexistence_ready);
+        assert!(check_tun_conflict(&report).is_err());
         assert!(
             report
                 .conflict_warnings
                 .iter()
                 .any(|w| w.contains("Exit Node") && w.contains("TUN"))
         );
+    }
+
+    #[test]
+    fn peer_exit_status_blocks_tun_even_without_exit_summary() {
+        let raw = r#"{"BackendState":"Running","Peer":{"a":{"ID":"x","ExitNode":true,"PrimaryRoutes":["10.8.0.0/16"]}}}"#;
+        let report = parse_tailscale_status_json(
+            raw,
+            None,
+            None,
+            &AppSettings::default(),
+            &RuntimeSnapshot::default(),
+        );
+        assert!(check_tun_conflict(&report).is_err());
+        assert_eq!(report.primary_routes, ["10.8.0.0/16"]);
+        assert!(!report.coexistence_ready);
+    }
+
+    #[test]
+    fn status_requires_complete_configuration_and_online_evidence() {
+        let raw = r#"{"BackendState":"Running","Self":{"Online":true,"TailscaleIPs":["100.64.0.2"]},"CurrentTailnet":{"MagicDNSEnabled":true,"MagicDNSSuffix":"example.ts.net"}}"#;
+        let mut settings = AppSettings {
+            enable_ipv6: false,
+            ..Default::default()
+        };
+        let status = |raw: &str, settings: &AppSettings| {
+            parse_tailscale_status_json(raw, None, None, settings, &RuntimeSnapshot::default())
+        };
+        assert!(status(raw, &settings).coexistence_ready);
+        let mut missing = status(raw, &settings);
+        assess_network(&mut missing, None, None, &settings);
+        assert!(!missing.addresses_checked && !missing.coexistence_ready);
+        assert!(!status("{}", &settings).coexistence_ready);
+        assert!(!status("invalid", &settings).coexistence_ready);
+        settings.system_proxy_bypass.retain(|b| b != "*.ts.net");
+        assert!(!status(raw, &settings).coexistence_ready);
+    }
+
+    #[test]
+    fn peer_ping_tracks_transitions_and_never_guesses_direct() {
+        let result = parse_ping(
+            "test",
+            "pong from test via DERP(nyc) in 30ms
+pong from test via peer-relay(192.0.2.2:7777:vni:1) in 5ms
+pong from test via [2001:db8::1]:1234 in 600µs",
+        );
+        assert_eq!(result.sample_count, 3);
+        assert_eq!(result.via, "DERP → Peer Relay → P2P");
+        assert_eq!(result.latency_ms, Some(0.6));
+        assert_eq!(
+            parse_ping(
+                "test",
+                "pong from test via DERP(nyc) in 30ms
+pong from test via DERP(nyc) in 1s"
+            )
+            .via,
+            "DERP"
+        );
+        assert_eq!(
+            parse_ping("test", "pong from test via new-relay in 1s").via,
+            "Unknown"
+        );
+        assert!(!parse_ping("test", "timeout via 127.0.0.1:1 in 2s").reachable);
+    }
+
+    #[test]
+    fn overlap_distinguishes_self_from_other_vpns_and_local_subnets() {
+        let links = crate::interfaces::parse_ifconfig_interfaces(
+            "utun5: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280\n    inet 100.64.0.4 --> 100.64.0.4 netmask 0xffffffff\nen0: flags=8863<UP,BROADCAST,RUNNING,MULTICAST> mtu 1500\n    inet 10.1.1.1 netmask 0xffffff00\n    status: active\n",
+            &Default::default(),
+            Some("en0"),
+        );
+        assert_eq!(links.len(), 2);
+        let own = vec!["100.64.0.4".to_string()];
+        assert!(!foreign_prefix(&own, &[], &links));
+        assert!(foreign_prefix(&[], &[], &links));
+        assert!(foreign_prefix(&own, &["10.1.0.0/16".to_string()], &links));
+        assert!(!foreign_prefix(&own, &["10.2.0.0/16".to_string()], &links));
     }
 }

@@ -1,4 +1,5 @@
-import { tr, useLanguage } from "../interface";
+import { EmbeddedCheck } from "../components/EmbeddedCheck";
+import { tr, useLanguage, statusLabel } from "../interface";
 import React, { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -43,6 +44,8 @@ export type LocalNetTab = "local" | "tailscale" | "sockets" | "radar" | "stealth
 
 interface Props {
   hideIp: boolean;
+  tunActive?: boolean;
+  onFlushDns: () => void;
   initialTab?: LocalNetTab;
   navNonce?: number;
   onSnapshotUpdate: (snap: RuntimeSnapshot) => void;
@@ -59,6 +62,8 @@ const TABS: { id: LocalNetTab; label: string; icon: React.ReactNode }[] = [
 
 export const LocalNetworkPage: React.FC<Props> = React.memo(({
   hideIp,
+  tunActive = false,
+  onFlushDns,
   initialTab,
   navNonce,
   onSnapshotUpdate,
@@ -70,8 +75,14 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
   const autoLoadedRef = useRef<Set<string>>(new Set());
 
   const [localSnap, setLocalSnap] = useState<LocalNetworkSnapshot | null>(null);
-  const [tsReport, setTsReport] = useState<TailscaleStatusReport | null>(null);
+  const [tsReport, storeTsReport] = useState<TailscaleStatusReport | null>(null);
   const [tsPings, setTsPings] = useState<Record<string, TailscalePingResult>>({});
+  const tsGeneration = useRef(0);
+  function setTsReport(report: TailscaleStatusReport) {
+    tsGeneration.current++;
+    setTsPings({});
+    storeTsReport(report);
+  }
   const [socketsSnap, setSocketsSnap] = useState<SocketsSnapshot | null>(null);
   const [socketFilter, setSocketFilter] = useState("");
   const [exposedOnly, setExposedOnly] = useState(false);
@@ -101,8 +112,19 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
 
   const loadLocal = (force = false) =>
     runTask("local", () => api.inspectLocalNetwork(force), setLocalSnap);
-  const loadTailscale = (force = false) =>
-    runTask("tailscale", () => api.inspectTailscale(force), setTsReport);
+  const loadTailscale = (force = false) => {
+    const generation = ++tsGeneration.current;
+    setTsPings({});
+    return runTask("tailscale", () => api.inspectTailscale(force), report => {
+      if (tsGeneration.current === generation) setTsReport(report);
+    });
+  };
+  const pingPeer = (peerIp: string) => {
+    const generation = tsGeneration.current;
+    return runTask(`ping-${peerIp}`, () => api.tailscalePingPeer(peerIp), result => {
+      if (tsGeneration.current === generation) setTsPings(prev => ({ ...prev, [peerIp]: result }));
+    });
+  };
   const loadSockets = (force = false) => {
     runTask("sockets", () => api.inspectLocalSockets(force), setSocketsSnap);
     api.getSettings().then(setSettings).catch(() => {});
@@ -121,7 +143,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
       (snap) => {
         onSnapshotUpdate(snap);
         loadStealth(true);
-        onNotify(tr("已完成「{0}」初始化、刷新系统 DNS 缓存并热重载内核", label));
+        onNotify(tr("已保存「{0}」网络预设。", label) + (tunActive ? tr("请重新开启 TUN 以应用新参数。") : ""));
       },
     );
   };
@@ -130,12 +152,23 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
     if (initialTab) setTab(initialTab);
   }, [initialTab, navNonce]);
 
+  // Link observations belong only to the network and TUN state where they were taken.
+  useEffect(() => {
+    if (tab !== "tailscale") return;
+    const refresh = () => { void loadTailscale(true); };
+    refresh();
+    window.addEventListener("online", refresh);
+    return () => {
+      tsGeneration.current++;
+      window.removeEventListener("online", refresh);
+    };
+  }, [tab, tunActive, navNonce]);
+
   // Lazy auto-load each tab on first visit
   useEffect(() => {
     if (autoLoadedRef.current.has(tab)) return;
     autoLoadedRef.current.add(tab);
     if (tab === "local") loadLocal();
-    else if (tab === "tailscale") loadTailscale();
     else if (tab === "sockets") loadSockets();
     else if (tab === "radar") loadRadar();
     else if (tab === "stealth") loadStealth();
@@ -451,27 +484,27 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
         <div className="space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
             <span className="text-[12px] text-[var(--ds-text-secondary)]">
-              {tr("优先原生支持 Tailscale：查看 P2P/DERP 链路、切换 Exit Node，并保障与 sing-box 零路由冲突")}
+              {tr("查看连接路径、出口节点和路由兼容设置。")}
             </span>
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                disabled={loading.tsCoexist}
+                disabled={loading.tsCoexist || tunActive || !tsReport?.running || !tsReport.addresses_checked || tsReport.address_conflict}
                 onClick={() =>
                   runTask(
                     "tsCoexist",
                     () => api.applyTailscaleCoexistence(tsReport?.magic_dns_suffix ?? null),
                     (snap) => {
                       onSnapshotUpdate(snap);
-                      loadTailscale();
-                      onNotify(tr("已配置 Tailscale 零冲突共存（100.64.0.0/10 直连 + MagicDNS 100.100.100.100）并热重载内核"));
+                      loadTailscale(true);
+                      onNotify(tr("已更新 Tailscale 兼容设置。请验证私网服务和公网出口。"));
                     },
                   )
                 }
                 className="hig-bezel inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-[11.5px] font-medium text-[var(--ds-accent)] disabled:opacity-50"
               >
                 <ShieldCheck className="h-3.5 w-3.5" />
-                {tr("一键零冲突共存")}
+                {tr("应用兼容设置")}
               </button>
               <button
                 type="button"
@@ -493,7 +526,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
               <div>
                 <div className="text-[14px] font-semibold">{tr("未检测到本机安装 Tailscale")}</div>
                 <p className="mt-1 leading-relaxed text-[var(--ds-text-secondary)]">
-                  {tr("NodalRoute 已在底层默认开启 Tailscale 兼容策略（自动绕过 ")}<code className="mono">100.64.0.0/10</code>{tr(" CGNAT 网段与 ")}<code className="mono">*.ts.net</code>{tr(" MagicDNS）。 安装 Tailscale 后，此处将自动识别您的 Tailnet 节点、P2P/DERP 链路与 Exit Node。")}
+                  {tr("安装并登录外部 Tailscale 客户端后，可在这里查看设备和测试连接。")}
                 </p>
               </div>
             </div>
@@ -504,7 +537,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
               {/* Self + Tailnet Status Hero */}
               <div className="hig-card rounded-2xl p-4 text-[12px]">
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-3">
+                  <div className="flex min-w-0 items-center gap-3 wrap-anywhere">
                     <div
                       className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] ${
                         tsReport.running
@@ -514,8 +547,8 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                     >
                       <Network className="h-5 w-5" />
                     </div>
-                    <div>
-                      <div className="flex items-center gap-2">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className="text-[14.5px] font-semibold tracking-tight">
                           {tsReport.tailnet_name ?? "Tailscale"}
                         </span>
@@ -542,7 +575,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                     </div>
                   </div>
                   <div className="flex items-center gap-2">
-                    {tsReport.active_exit_node_name && (
+                    {tsReport.active_exit_node_id && (
                       <button
                         type="button"
                         disabled={loading.tsExit}
@@ -554,12 +587,12 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                         }
                         className="rounded-full border border-[var(--ds-amber)]/40 bg-[var(--ds-amber)]/12 px-3 py-1 text-[11.5px] font-medium text-[var(--ds-amber)]"
                       >
-                        {tr("退出 Exit Node (")}{tsReport.active_exit_node_name})
+                        {tr("退出 Exit Node (")}{tsReport.active_exit_node_name ?? tr("状态未知")})
                       </button>
                     )}
                     <button
                       type="button"
-                      disabled={loading.tsConn}
+                      disabled={loading.tsConn || (tunActive && !tsReport.running)}
                       onClick={() =>
                         runTask(
                           "tsConn",
@@ -579,7 +612,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
 
                 {tsReport.error && (
                   <div className="mt-3 rounded-xl bg-[var(--ds-red)]/10 px-3 py-2 text-[11.5px] text-[var(--ds-red)]">
-                    {tsReport.error}
+                    {statusLabel(tsReport.error)}
                   </div>
                 )}
 
@@ -587,15 +620,25 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                   <div className="mt-3 space-y-1 rounded-xl border border-[var(--ds-amber)]/35 bg-[var(--ds-amber)]/10 p-3 text-[11.5px]">
                     <div className="font-medium text-[var(--ds-amber)]">{tr("协同冲突提示：")}</div>
                     {tsReport.conflict_warnings.map((w, i) => (
-                      <div key={i}>• {w}</div>
+                      <div key={i}>• {statusLabel(w)}</div>
                     ))}
                   </div>
                 ) : (
-                  <div className="mt-3 flex items-center gap-2 rounded-xl bg-[var(--ds-green)]/10 px-3 py-2 text-[11.5px] text-[var(--ds-green)]">
-                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                    {tr("与 NodalRoute 共存就绪：100.64.0.0/10 已直连绕过，MagicDNS 与 TUN 排除项均正常")}
-                  </div>
+                  <p className="mt-3 text-[11.5px] text-[var(--ds-text-secondary)]">
+                    {tsReport.coexistence_ready
+                      ? tr("兼容配置检查通过。系统路由、DNS 和实际服务尚未验证。")
+                      : tr("当前信息不足，尚未确认兼容性。")}
+                  </p>
                 )}
+                {tsReport.running && !tsReport.addresses_checked && <p className="mt-2 text-[11.5px] text-[var(--ds-text-secondary)]" role="status">
+                  {tr("无法核对本机与组网地址，请检查当前网络后刷新。")}
+                </p>}
+                {tunActive && <p className="mt-2 text-[11.5px] text-[var(--ds-text-secondary)]">
+                  {tr("请先关闭 TUN，再修改兼容设置或选择出口节点。")}
+                </p>}
+                {!!tsReport.primary_routes?.length && <p className="mt-2 text-[11.5px] text-[var(--ds-text-secondary)]">
+                  {tr("节点报告了 {0} 条子网路由。未自动添加到绕过列表。", tsReport.primary_routes.length)}
+                </p>}
               </div>
 
               {/* Peers Table */}
@@ -605,7 +648,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                     {tr("Tailnet 节点列表（在线 ")}{tsReport.online_peer_count} / {tsReport.peers.length}）
                   </h2>
                   <span className="text-[11px] text-[var(--ds-text-secondary)]">
-                    {tr("支持一键探测 P2P / DERP 延迟及切换住宅 Exit Node")}
+                    {tr("Ping 采集 3 次样本，显示连接变化及最后一次响应。")}
                   </span>
                 </div>
                 <div className="hig-card overflow-auto rounded-2xl">
@@ -654,45 +697,30 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                               )}
                             </td>
                             <td className="px-4 py-2.5 text-[11px]">
-                              {peer.direct_addr ? (
-                                <span className="rounded-full bg-[var(--ds-green)]/14 px-2 py-0.5 text-[10.5px] font-medium text-[var(--ds-green)]">
-                                  {tr("P2P 直连")}
-                                </span>
-                              ) : peer.relay ? (
-                                <span className="rounded-full bg-[var(--ds-amber)]/15 px-2 py-0.5 text-[10.5px] font-medium text-[var(--ds-amber)]">
-                                  DERP ({peer.relay})
-                                </span>
-                              ) : (
-                                <span className="text-[var(--ds-text-secondary)]">{tr("待机")}</span>
-                              )}
-                              {ping && (
+                              {ping?.reachable ? <>
+                                <div className="font-medium">{ping.via.replaceAll("Unknown", tr("状态未知"))}</div>
                                 <div className="mono mt-1 text-[10.5px] text-[var(--ds-text-secondary)]">
-                                  {ping.reachable
-                                    ? `${ping.via}${ping.latency_ms !== null ? ` · ${ping.latency_ms.toFixed(1)} ms` : ""}`
-                                    : tr("Ping 超时")}
+                                  {tr("{0} 次响应", ping.sample_count ?? 1)}
+                                  {ping.latency_ms !== null ? ` · ${ping.latency_ms.toFixed(1)} ms` : ""}
                                 </div>
-                              )}
+                              </> : <span className="text-[var(--ds-text-secondary)]">
+                                {ping ? (ping.via === "Unknown" ? tr("状态未知") : tr("Ping 超时")) : tr("尚未探测")}
+                              </span>}
                             </td>
                             <td className="px-4 py-2.5 text-right">
                               <div className="flex justify-end gap-1.5">
                                 <button
                                   type="button"
-                                  disabled={loading[`ping-${peerIp}`] || !peer.online}
-                                  onClick={() =>
-                                    runTask(
-                                      `ping-${peerIp}`,
-                                      () => api.tailscalePingPeer(peerIp),
-                                      (res) => setTsPings((prev) => ({ ...prev, [peerIp]: res })),
-                                    )
-                                  }
+                                  disabled={loading[`ping-${peerIp}`] || !peer.online || !tsReport.running || loading.tailscale}
+                                  onClick={() => pingPeer(peerIp)}
                                   className="hig-bezel rounded-lg px-2.5 py-1 text-[11px] font-medium disabled:opacity-40"
                                 >
-                                  Ping
+                                  {loading[`ping-${peerIp}`] ? "Ping…" : "Ping"}
                                 </button>
                                 {peer.exit_node_option && (
                                   <button
                                     type="button"
-                                    disabled={loading.tsExit}
+                                    disabled={loading.tsExit || (!peer.is_exit_node && (tunActive || !peer.online || !tsReport.running))}
                                     onClick={() =>
                                       runTask(
                                         "tsExit",
@@ -735,6 +763,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
               </section>
             </>
           )}
+          <EmbeddedCheck />
         </div>
       )}
 
@@ -1203,17 +1232,10 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                   </button>
                   <button
                     type="button"
-                    disabled={loading.flushDns}
-                    onClick={() =>
-                      runTask(
-                        "flushDns",
-                        () => api.flushSystemDnsCache(),
-                        (res) => onNotify(`${res.summary}${res.detail ? `（${res.detail}）` : ""}`),
-                      )
-                    }
+                    onClick={onFlushDns}
                     className="hig-bezel inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-[11.5px] font-medium disabled:opacity-50"
                   >
-                    <RefreshCw className={`h-3.5 w-3.5 ${loading.flushDns ? "animate-spin" : ""}`} />
+                    <RefreshCw className="h-3.5 w-3.5" />
                     {tr("刷新 DNS 缓存")}
                   </button>
                   <button
@@ -1302,7 +1324,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                 >
                   <div className="font-semibold">{tr("极速日常开发栈")}</div>
                   <div className="mt-1.5 text-[11px] leading-relaxed text-[var(--ds-text-secondary)]">
-                    {tr("托管 DoH · 阻断 QUIC + TFO · Tailscale 零冲突共存（不拦截广告、不强制进程规则）")}
+                    {tr("托管 DoH · 禁 IPv6 · 阻断 QUIC · 开启 TFO · 不拦截广告")}
                   </div>
                 </button>
                 <button
@@ -1313,7 +1335,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                 >
                   <div className="font-semibold">{tr("公共 Wi-Fi 强隐身栈")}</div>
                   <div className="mt-1.5 text-[11px] leading-relaxed text-[var(--ds-text-secondary)]">
-                    {tr("关闭 LAN 代理共享 · 禁 IPv6 · 托管 DoH · 阻断 QUIC + 广告遥测 · 刷新 DNS 缓存")}
+                    {tr("关闭 LAN 代理共享 · 禁 IPv6 · 托管 DoH · 阻断 QUIC + 广告遥测")}
                   </div>
                 </button>
               </div>

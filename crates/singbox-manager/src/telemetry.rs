@@ -1,93 +1,277 @@
+use crate::clash_api::ClashApiClient;
 use core_model::LogEntry;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
-use tokio_tungstenite::connect_async;
+use tokio::time::{Duration, Instant, sleep_until};
+use tokio_tungstenite::{connect_async_with_config, tungstenite::protocol::WebSocketConfig};
 
-use crate::clash_api::ClashApiClient;
+fn config() -> Option<WebSocketConfig> {
+    Some(
+        WebSocketConfig::default()
+            .read_buffer_size(16 * 1024)
+            .max_frame_size(Some(1024 * 1024))
+            .max_message_size(Some(1024 * 1024)),
+    )
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TelemetryEvent {
-    Traffic { up: u64, down: u64 },
-    Memory { inuse: u64 },
-    Log { entry: LogEntry },
+    Traffic {
+        up: u64,
+        down: u64,
+    },
+    Memory {
+        inuse: u64,
+    },
+    Logs {
+        api_addr: String,
+        entries: Vec<LogEntry>,
+    },
 }
 
-/// Spawns persistent WebSocket listeners against `sing-box`'s Clash API `/traffic`, `/memory`,
-/// and `/logs` streams, eliminating repeated HTTP polling overhead. Tasks exit automatically
-/// when the broadcast receiver drops or sing-box shuts down.
+impl TelemetryEvent {
+    pub fn is_log_batch(&self) -> bool {
+        matches!(self, Self::Logs { .. })
+    }
+}
+
+#[derive(Deserialize)]
+struct WireLog {
+    #[serde(rename = "type", default)]
+    level: String,
+    payload: String,
+}
+
+#[derive(Default)]
+struct LogBatch {
+    entries: Vec<LogEntry>,
+    bytes: usize,
+}
+
+impl LogBatch {
+    fn push(&mut self, log: WireLog) {
+        if log.payload.is_empty() {
+            return;
+        }
+        let message = crate::process_guard::log_message(&log.payload);
+        let level = match log.level.as_str() {
+            "warning" => "warn",
+            "trace" | "debug" | "warn" | "error" | "fatal" | "panic" => log.level.as_str(),
+            _ => "info",
+        };
+        self.bytes += message.len();
+        self.entries.push(LogEntry {
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            level: level.into(),
+            message,
+        });
+    }
+
+    fn full(&self) -> bool {
+        self.entries.len() >= 400 || self.bytes >= 128 * 1024
+    }
+
+    fn flush(&mut self, tx: &broadcast::Sender<TelemetryEvent>, api_addr: &str) -> bool {
+        if self.entries.is_empty() {
+            return true;
+        }
+        self.bytes = 0;
+        tx.send(TelemetryEvent::Logs {
+            api_addr: api_addr.to_owned(),
+            entries: std::mem::take(&mut self.entries),
+        })
+        .is_ok()
+    }
+}
+
+#[derive(Deserialize)]
+struct Traffic {
+    up: u64,
+    down: u64,
+}
+
+#[derive(Deserialize)]
+struct Memory {
+    inuse: u64,
+}
+
+#[derive(Clone, Copy)]
+enum Stream {
+    Traffic,
+    Memory,
+    Logs,
+}
+
+fn parse_metric(stream: Stream, bytes: &[u8]) -> Option<TelemetryEvent> {
+    match stream {
+        Stream::Traffic => {
+            let Traffic { up, down } = serde_json::from_slice(bytes).ok()?;
+            Some(TelemetryEvent::Traffic { up, down })
+        }
+        Stream::Memory => {
+            let Memory { inuse } = serde_json::from_slice(bytes).ok()?;
+            Some(TelemetryEvent::Memory { inuse })
+        }
+        Stream::Logs => None,
+    }
+}
+
+/// Each stream has its own socket and retry delay. Do not block traffic or
+/// memory behind logs. The orchestrator aborts these tasks on kernel detach.
 pub fn spawn_ws_telemetry(
     client: &ClashApiClient,
     tx: broadcast::Sender<TelemetryEvent>,
 ) -> Vec<tokio::task::JoinHandle<()>> {
-    let traffic_url = client.ws_url("/traffic");
-    let memory_url = client.ws_url("/memory");
-    let logs_url = format!("{}&level=info", client.ws_url("/logs"));
+    let streams = [
+        (Stream::Traffic, client.ws_url("/traffic")),
+        (Stream::Memory, client.ws_url("/memory")),
+        (
+            Stream::Logs,
+            format!("{}&level=info", client.ws_url("/logs")),
+        ),
+    ];
+    let addr = client.base_url().trim_start_matches("http://");
+    streams
+        .into_iter()
+        .map(|(stream, url)| tokio::spawn(listen(stream, url, tx.clone(), addr.to_owned())))
+        .collect()
+}
 
-    let tx_t = tx.clone();
-    let h_traffic = tokio::spawn(async move {
-        let Ok((mut ws, _)) = connect_async(&traffic_url).await else {
-            return;
-        };
-        while let Some(Ok(msg)) = ws.next().await {
-            if let Ok(text) = msg.into_text()
-                && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                    let up = v.get("up").and_then(|x| x.as_u64()).unwrap_or(0);
-                    let down = v.get("down").and_then(|x| x.as_u64()).unwrap_or(0);
-                    if tx_t.send(TelemetryEvent::Traffic { up, down }).is_err() {
-                        break;
+async fn listen(
+    stream: Stream,
+    url: String,
+    tx: broadcast::Sender<TelemetryEvent>,
+    api_addr: String,
+) {
+    let mut retry = 1;
+    loop {
+        let mut batch = LogBatch::default();
+        let mut deadline = Instant::now();
+        let opened = tokio::time::timeout(
+            Duration::from_secs(5),
+            connect_async_with_config(&url, config(), false),
+        )
+        .await;
+        if let Ok(Ok((mut ws, _))) = opened {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = tx.closed() => return,
+                    _ = sleep_until(deadline), if !batch.entries.is_empty() => {
+                        if !batch.flush(&tx, &api_addr) { return; }
+                    }
+                    msg = ws.next() => {
+                        let Some(Ok(msg)) = msg else { break; };
+                        if msg.is_close() { break; }
+                        if !msg.is_text() && !msg.is_binary() { continue; }
+                        let bytes = msg.into_data();
+                        if matches!(stream, Stream::Logs) {
+                            let Ok(log) = serde_json::from_slice::<WireLog>(&bytes) else { continue; };
+                            if batch.entries.is_empty() {
+                                deadline = Instant::now() + Duration::from_millis(120);
+                            }
+                            batch.push(log);
+                            if batch.full() && !batch.flush(&tx, &api_addr) { return; }
+                        } else if let Some(evt) = parse_metric(stream, &bytes) {
+                            if tx.send(evt).is_err() { return; }
+                        } else {
+                            continue;
+                        }
+                        retry = 1;
                     }
                 }
-        }
-    });
-
-    let tx_m = tx.clone();
-    let h_memory = tokio::spawn(async move {
-        let Ok((mut ws, _)) = connect_async(&memory_url).await else {
-            return;
-        };
-        while let Some(Ok(msg)) = ws.next().await {
-            if let Ok(text) = msg.into_text()
-                && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
-                && let Some(inuse) = v.get("inuse").and_then(|x| x.as_u64())
-                && tx_m.send(TelemetryEvent::Memory { inuse }).is_err()
-            {
-                break;
             }
         }
-    });
-
-    let h_logs = tokio::spawn(async move {
-        let Ok((mut ws, _)) = connect_async(&logs_url).await else {
+        if !batch.flush(&tx, &api_addr) {
             return;
-        };
-        while let Some(Ok(msg)) = ws.next().await {
-            if let Ok(text) = msg.into_text()
-                && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                    let level = v
-                        .get("type")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("info")
-                        .to_string();
-                    let message = v
-                        .get("payload")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    if !message.is_empty() {
-                        let entry = LogEntry {
-                            timestamp: chrono::Utc::now().to_rfc3339(),
-                            level,
-                            message,
-                        };
-                        if tx.send(TelemetryEvent::Log { entry }).is_err() {
-                            break;
-                        }
-                    }
-                }
         }
-    });
+        tokio::select! {
+            _ = tx.closed() => return,
+            _ = tokio::time::sleep(Duration::from_secs(retry)) => {}
+        }
+        retry = (retry * 2).min(30);
+    }
+}
 
-    vec![h_traffic, h_memory, h_logs]
+#[tokio::test]
+async fn log_stream_recovers_and_delivers_sparse_events_before_close() {
+    use futures_util::SinkExt;
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap().to_string();
+    let (tx, mut rx) = broadcast::channel(4);
+    let task = tokio::spawn(listen(
+        Stream::Logs,
+        format!("ws://{addr}/logs"),
+        tx,
+        addr.clone(),
+    ));
+    let exchange = async {
+        for n in 0..2 {
+            let (peer, _) = socket.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(peer).await.unwrap();
+            let raw = serde_json::json!({"type":"info","payload":format!("test-{n}")}).to_string();
+            ws.send(raw.into()).await.unwrap();
+            let TelemetryEvent::Logs { api_addr, entries } = rx.recv().await.unwrap() else {
+                panic!()
+            };
+            assert_eq!(api_addr, addr);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].message, format!("test-{n}"));
+            ws.close(None).await.unwrap();
+        }
+        drop(rx);
+        task.await.unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(6), exchange)
+        .await
+        .unwrap();
+}
+
+#[test]
+fn malformed_metrics_do_not_publish_fictitious_zeroes() {
+    assert!(parse_metric(Stream::Traffic, br#"{"up":1}"#).is_none());
+    assert!(parse_metric(Stream::Memory, br#"{"inuse":-1}"#).is_none());
+    assert!(matches!(
+        parse_metric(Stream::Traffic, br#"{"up":0,"down":0}"#),
+        Some(TelemetryEvent::Traffic { up: 0, down: 0 })
+    ));
+}
+
+#[test]
+fn burst_preserves_order_with_bounded_batches() {
+    let (tx, mut rx) = broadcast::channel(16);
+    let mut batch = LogBatch::default();
+    for n in 0..1000 {
+        batch.push(WireLog {
+            level: "warning".into(),
+            payload: format!("line {n} token=secret99"),
+        });
+        if batch.full() {
+            assert!(batch.flush(&tx, "127.0.0.1:1"));
+        }
+    }
+    batch.flush(&tx, "127.0.0.1:1");
+    let mut seen = 0;
+    for size in [400, 400, 200] {
+        let TelemetryEvent::Logs { entries, .. } = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(entries.len(), size);
+        for entry in entries {
+            assert_eq!(entry.level, "warn");
+            assert!(entry.message.starts_with(&format!("line {seen} ")));
+            assert!(!entry.message.contains("secret99"));
+            seen += 1;
+        }
+    }
+    assert!(rx.try_recv().is_err());
+    for _ in 0..16 {
+        batch.push(WireLog {
+            level: "debug".into(),
+            payload: "x".repeat(9000),
+        });
+    }
+    assert!(batch.full());
 }

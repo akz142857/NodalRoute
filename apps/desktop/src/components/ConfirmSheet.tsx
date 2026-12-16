@@ -37,7 +37,7 @@ export function ConfirmSheet({ title, message, action, onCancel, onConfirm, dest
       maxWidthClass="w-[min(410px,calc(100vw-2rem))]"
       footer={
         <>
-          <button type="button" autoFocus disabled={pending} onClick={onCancel}
+          <button type="button" data-initial-focus disabled={pending} onClick={onCancel}
             className="hig-bezel rounded-lg px-4 py-1.5 text-xs">{tr("取消")}</button>
           <button type="button" disabled={pending} onClick={submit}
             className={`rounded-lg px-4 py-1.5 text-xs font-medium text-white disabled:opacity-50 ${destructive ? "bg-[var(--ds-red)]" : "bg-[var(--ds-accent)]"}`}>

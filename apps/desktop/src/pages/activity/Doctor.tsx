@@ -3,7 +3,8 @@ import { useEffect, useState } from "react";
 import { AlertTriangle, CheckCircle2, RefreshCw, ShieldAlert, XCircle } from "lucide-react";
 import { api, formatError } from "../../api";
 import type { DoctorReport, NetworkServiceProxy } from "../../types";
-import { Empty, endpoint } from "./common";
+import { ConfirmSheet } from "../../components/ConfirmSheet";
+import { Empty, endpoint, privateLabel } from "./common";
 
 const status = {
   ok: { get label() { return tr("正常"); }, Icon: CheckCircle2 },
@@ -44,7 +45,43 @@ export function Doctor({ visible, hideIp, onLeaks, onReset }: Props) {
   const [services, setServices] = useState<NetworkServiceProxy[]>();
   const [errors, setErrors] = useState<string[]>([]);
   const [busy, setBusy] = useState(true);
-  const reload = () => setRefresh(n => n + 1);
+  const [confirm, setConfirm] = useState(false);
+  const [repairing, setRepairing] = useState(false);
+  const [notice, setNotice] = useState("");
+  const reload = () => { setConfirm(false); setRefresh(n => n + 1); };
+  const [expiredId, setExpiredId] = useState<string>();
+  const repair = services?.length && !errors.length ? report?.repair : undefined;
+  const expired = !!repair && expiredId === repair.id;
+  useEffect(() => {
+    if (!repair || !visible) return;
+    const remaining = Date.parse(repair.expires_at) - Date.now();
+    const timer = window.setTimeout(() => {
+      setExpiredId(repair.id);
+      setConfirm(false);
+    }, Math.max(0, Math.min(60_000, remaining)));
+    return () => window.clearTimeout(timer);
+  }, [repair, visible]);
+  const impact = repair ? tr("将恢复 {0} 项网络服务接管前的代理、自动配置和绕过列表。连接可能短暂中断。", repair.services) : "";
+  async function restore() {
+    if (!repair || repairing || !confirm) return;
+    setConfirm(false);
+    if (expired || !(Date.parse(repair.expires_at) > Date.now())) {
+      setNotice(tr("恢复计划已过期，已重新检查。"));
+      reload();
+      return;
+    }
+    setRepairing(true);
+    try {
+      await api.applyDoctorRepair(repair.id);
+      setNotice(tr("原代理设置已恢复并读回核对。"));
+    } catch {
+      setNotice(tr("无法确认恢复结果，请查看最新检查。"));
+    } finally {
+      setRepairing(false);
+      reload();
+    }
+  }
+  useEffect(() => { if (!visible) { setConfirm(false); setNotice(""); } }, [visible]);
 
   useEffect(() => {
     if (!visible) return;
@@ -68,12 +105,25 @@ export function Doctor({ visible, hideIp, onLeaks, onReset }: Props) {
       <span className="act-count" role="status">{busy ? tr("检查中…") : report ?
         report.checks.length + tr(" 项检查 · ") + status[report.overall].label : tr("检查未完成")}</span>
       <button className="act-button hig-bezel" onClick={onLeaks}><ShieldAlert size={14} />{tr("检测 DNS 与 UDP")}</button>
-      <button className="act-button hig-bezel" disabled={busy} onClick={reload}><RefreshCw size={13} />{tr("重新检查")}</button>
-      <button className="act-button hig-bezel" onClick={() => onReset(reload)}>{tr("还原网络…")}</button>
+      <button className="act-button hig-bezel" disabled={busy || repairing} onClick={() => { setNotice(""); reload(); }}><RefreshCw size={13} />{tr("重新检查")}</button>
+      <button className="act-button hig-bezel" disabled={repairing} onClick={() => onReset(reload)}>{tr("还原网络…")}</button>
     </div>
     {busy ? <Empty>{tr("正在检查系统代理与网络服务…")}</Empty> :
       <div className="act-scroll">
         <div className="act-stack">
+          {notice && <p role="status">{notice}</p>}
+          {repair && <section className="act-card hig-card space-y-2">
+            <h3>{tr("代理仍指向已停止的内核")}</h3>
+            <p className="act-muted" role="status">{expired ? tr("恢复计划已过期。请重新检查网络状态。") : impact}</p>
+            <div className="act-buttons">
+              {expired ? <button className="act-button hig-bezel" onClick={reload}>{tr("重新检查")}</button> :
+                <button className="act-button hig-bezel" disabled={repairing} onClick={() => setConfirm(true)}>
+                  {repairing ? tr("正在复核…") : tr("恢复原代理设置…")}
+                </button>}
+            </div>
+            {confirm && !expired && <ConfirmSheet title={tr("恢复原代理设置…")} message={impact} action={tr("确认恢复")}
+              destructive={false} onCancel={() => setConfirm(false)} onConfirm={restore} />}
+          </section>}
           {errors.map(error => <p key={error} className="act-danger" role="alert">{error}</p>)}
           {report && <section className="act-card hig-card">
             <h3>{tr("检查结果")}</h3>
@@ -84,7 +134,7 @@ export function Doctor({ visible, hideIp, onLeaks, onReset }: Props) {
                 <div>
                   <strong>{statusLabel(c.title)}</strong>
                   <dl className="act-facts">
-                    <div><dt>{tr("实际")}</dt><dd>{statusLabel(c.actual)}</dd></div>
+                    <div><dt>{tr("实际")}</dt><dd>{privateLabel(statusLabel(c.actual), hideIp)}</dd></div>
                     <div><dt>{tr("预期")}</dt><dd>{statusLabel(c.expected)}</dd></div>
                   </dl>
                   {c.fix_hint && <p className="mt-1">{statusLabel(c.fix_hint)}</p>}

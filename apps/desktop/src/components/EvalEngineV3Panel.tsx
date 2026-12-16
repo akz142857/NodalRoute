@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { api, formatError, formatRelativeTime, maskIp } from "../api";
 import {
+  guardMessage,
   setGlobalAiGuard,
   setGlobalScoringMode,
   useEvalState,
@@ -50,6 +51,41 @@ const MODE_OPTIONS: {
     get desc() { return tr("强化 RTT 延迟、抖动与端点连通性权重，适度放宽机房 IP 惩罚（API/IDE 提速）"); },
   },
 ];
+
+function adviceLabel(reason?: string) {
+  switch (reason) {
+    case "off": return tr("守护已关闭");
+    case "unverified": return tr("未能核实专属路径。请在规则分流模式下检测，或手动选择节点。");
+    case "stable": return tr("当前没有满足切换条件的传输异常");
+    case "offline": return tr("对照服务不可用，请先检查本地网络");
+    case "observe": return tr("等待下一轮检测确认");
+    case "insufficient": return tr("近 30 分钟没有满足条件的候选节点");
+    case "suggest": return tr("建议手动切换");
+    case "cooldown": return tr("冷却中，每次至少间隔 3 分钟，每小时最多切换两次");
+    case "verify": return tr("正在验证目标与对照");
+    case "skipped": return tr("复核未确认故障，保留当前节点");
+    default: return tr("待评估专属路径");
+  }
+}
+
+function serviceLabel(service: string) {
+  return service === "openai" ? "GPT" : service.charAt(0).toUpperCase() + service.slice(1);
+}
+
+function phaseLabel(phase: string) {
+  switch (phase) {
+    case "forbidden": return tr("授权限制");
+    case "auth": return `401 · ${tr("授权限制")}`;
+    case "rate": return tr("请求限流");
+    case "challenge": return tr("验证挑战");
+    case "provider": return tr("服务异常");
+    case "dns": return tr("DNS 异常");
+    case "tls": return tr("TLS 异常");
+    case "connect": return tr("连接异常");
+    case "http": return tr("HTTP 响应");
+    default: return tr("无有效样本");
+  }
+}
 
 function scoreTone(score: number): string {
   if (score >= 85) return "text-[var(--ds-green)]";
@@ -230,6 +266,8 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
     guard,
     consecutiveBreaches,
     lastGuardEvent,
+    guardAdvice,
+    running,
     report,
   } = useEvalState();
 
@@ -244,6 +282,19 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
   const [remoteUrl, setRemoteUrl] = useState("");
   const [remoteUseProxy, setRemoteUseProxy] = useState(true);
   const [policyBusy, setPolicyBusy] = useState(false);
+  const [switching, setSwitching] = useState(false);
+  const applySuggestion = async () => {
+    if (!report || !guardAdvice?.candidate || switching || running) return;
+    setSwitching(true);
+    try {
+      await api.switchAiGroupToBestNode(guardAdvice.id);
+      onNotify(tr("已手动切换至 {0}，自动切换已暂停", guardAdvice.candidate));
+    } catch (error) {
+      onNotify(formatError(error));
+    } finally {
+      setSwitching(false);
+    }
+  };
 
   const historyRequest = useRef(0);
   useEffect(() => {
@@ -402,12 +453,12 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
         {history.node_stats.length > 0 && (
           <div className="mt-4 border-t border-[var(--ds-separator)] pt-3">
             <div className="mb-2 text-[11px] font-medium text-[var(--ds-text-secondary)]">
-              {tr("按 AI 均分排序 · 未识别节点时按出口 IP 统计")}
+              {tr("已验证路径")}
             </div>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
               {history.node_stats.slice(0, 6).map((st) => (
                 <div
-                  key={st.node_name}
+                  key={`${st.node_name}-${st.last_seen}`}
                   className="flex items-center justify-between gap-2 rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-surface)]/75 px-3 py-2"
                 >
                   <div className="min-w-0">
@@ -457,12 +508,12 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
                 <span>{tr("四大核心 AI 智能守护预警")}</span>
                 {consecutiveBreaches > 0 && guard.enabled && (
                   <span className="rounded-full bg-[var(--ds-amber)]/15 px-2 py-0.5 text-[10px] font-medium text-[var(--ds-amber)]">
-                    {tr("已连续跌破 ")}{consecutiveBreaches}/{guard.consecutive_breaches}{tr(" 次")}
+                    {tr("已连续跌破 ")}{consecutiveBreaches}/{Math.max(2, guard.consecutive_breaches)}{tr(" 次")}
                   </span>
                 )}
               </div>
               <p className="mt-0.5 text-[11px] text-[var(--ds-text-secondary)]">
-                {tr("当 Claude / GPT / Gemini / Antigravity 任一评分连续低于阈值时主动弹窗告警")}
+                {tr("同一服务连续传输异常且评分低于阈值时提醒")}
               </p>
             </div>
           </div>
@@ -484,7 +535,7 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
             </select>
             <select
               aria-label={tr("连续跌破次数")}
-              value={guard.consecutive_breaches}
+              value={Math.max(2, guard.consecutive_breaches)}
               disabled={!guard.enabled}
               onChange={(e) =>
                 void setGlobalAiGuard({
@@ -494,7 +545,6 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
               }
               className="hig-bezel h-6 rounded-md px-2 text-[11px] text-[var(--ds-text-secondary)] disabled:opacity-45"
             >
-              <option value={1}>{tr("连续 1 次")}</option>
               <option value={2}>{tr("连续 2 次")}</option>
               <option value={3}>{tr("连续 3 次")}</option>
             </select>
@@ -515,10 +565,10 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
 
         {/* Row 2: Closed-Loop Auto-Switch */}
         <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
-          <div className="flex min-w-0 items-center gap-3">
+          <div className="flex min-w-0 flex-1 items-center gap-3">
             <div
               className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] ${
-                guard.enabled && guard.auto_switch
+                guard.enabled && guardAdvice?.armed
                   ? "bg-[var(--ds-accent)]/14 text-[var(--ds-accent)]"
                   : "bg-black/6 text-[var(--ds-text-secondary)] dark:bg-white/10"
               }`}
@@ -526,9 +576,9 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
               <Sparkles className="h-4 w-4" />
             </div>
             <div className="min-w-0">
-              <div className="text-[13px] font-medium">{tr("跌破阈值时自动切换健康节点（闭环自愈）")}</div>
+              <div className="text-[13px] font-medium">{tr("专属组自动切换")}</div>
               <p className="mt-0.5 text-[11px] text-[var(--ds-text-secondary)]">
-                {tr("自动将 AI-Exit / 主策略组切换至近 24h 评分最高的健康节点（无历史时选最快节点，内置 3 分钟防抖冷却）")}
+                {tr("仅在同一服务连续传输异常、候选有至少 3 次实测且高出 10 分时切换。手选后暂停，复测未改善则回退。")}
               </p>
             </div>
           </div>
@@ -536,20 +586,64 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
           <button
             type="button"
             role="switch"
-            disabled={!guard.enabled}
+            disabled={!guard.enabled || (!guard.auto_switch && (!guardAdvice?.group || running))}
             aria-checked={guard.enabled && guard.auto_switch}
             aria-label={tr("开启自动切换健康节点")}
-            onClick={() => void setGlobalAiGuard({ ...guard, auto_switch: !guard.auto_switch })}
+            onClick={() => void setGlobalAiGuard({
+              ...guard,
+              auto_switch: !guard.auto_switch,
+              approve_advice: guard.auto_switch ? undefined : guardAdvice?.id,
+            })}
             className="hig-switch"
           >
             <span className="hig-switch-thumb" />
           </button>
         </div>
 
+        <section className="@container mx-4 mb-3 space-y-2 rounded-xl bg-[var(--ds-surface)]/75 p-3 text-[11px]">
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+            <strong className="min-w-0 break-all font-medium">
+              {guardAdvice?.group && <>{guardAdvice.group} · {guardAdvice.current} · </>}
+              {adviceLabel(guardAdvice?.reason)}
+            </strong>
+            {report && <time dateTime={report.generated_at} className="text-[var(--ds-text-secondary)]">{formatRelativeTime(report.generated_at)}</time>}
+          </div>
+          {guard.auto_switch && guardAdvice && !guardAdvice.armed && (
+            <p className="text-[var(--ds-amber)]">{tr("仅提醒，自动切换已暂停")}</p>
+          )}
+          {!!guardAdvice?.samples.length && (
+            <div className="grid grid-cols-2 gap-3 @min-[660px]:grid-cols-4">
+              {guardAdvice.samples.map(sample => (
+                <div key={sample.service} className="min-w-0 space-y-1 tabular-nums">
+                  <div className="flex flex-wrap items-center gap-x-1.5">
+                    <span className="font-medium">{serviceLabel(sample.service)}</span>
+                    {sample.verified && <span title={tr("已验证路径")}><ShieldCheck className="h-3 w-3 text-[var(--ds-accent)]" aria-label={tr("已验证路径")} /></span>}
+                    <span className="text-[var(--ds-text-secondary)]">
+                      {sample.total ? tr("可达 {0}/{1}", sample.reachable, sample.total) : "—"}
+                    </span>
+                  </div>
+                  <div>{phaseLabel(sample.phase)}</div>
+                  <div className="text-[var(--ds-text-secondary)]" title={tr("端点响应时间 · 中位数与第 95 百分位")}>
+                    {sample.p50_ms == null ? "—" : `P50 ${sample.p50_ms} · P95 ${sample.p95_ms} ms`}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+          {guardAdvice?.candidate && guardAdvice.reason === "suggest" && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--ds-separator)] pt-2">
+              <span>{serviceLabel(guardAdvice.service ?? "")} · {tr("平均 {0} 分 · {1} 次采样", guardAdvice.candidate_score, guardAdvice.candidate_samples)}</span>
+              <button type="button" disabled={running || switching} className="hig-bezel max-w-full truncate rounded-md px-2.5 py-1 disabled:opacity-45" onClick={() => void applySuggestion()}>
+                {tr("切换到 {0}", guardAdvice.candidate)}
+              </button>
+            </div>
+          )}
+        </section>
+
         {lastGuardEvent && (
           <div className="mx-4 mb-3 flex items-center gap-2 rounded-xl border border-[var(--ds-amber)]/30 bg-[var(--ds-amber)]/8 px-3 py-2 text-[11.5px]">
             <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-[var(--ds-amber)]" />
-            <span className="min-w-0 flex-1 truncate">{lastGuardEvent.message}</span>
+            <span className="min-w-0 flex-1 truncate">{guardMessage(lastGuardEvent)}</span>
             <span className="mono shrink-0 text-[10px] text-[var(--ds-text-secondary)]">
               {formatRelativeTime(lastGuardEvent.timestamp)}
             </span>

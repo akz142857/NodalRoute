@@ -1,3 +1,4 @@
+import { PrivateDns } from "./PrivateDns";
 import { tr } from "../../interface";
 import { useEffect, useMemo, useState } from "react";
 import { Plus } from "lucide-react";
@@ -135,20 +136,7 @@ export function DnsSettings({ settings, change }: SettingsEditor) {
     setIps("");
   }
   return <>
-    <Group title={tr("内网域名")} note={internal.enabled ? tr("仅影响交给内核的 DNS 查询。使用 UDP，默认端口 53。离开可信网络后请关闭，保存后重载内核生效。") : tr("可单独使用，其他域名沿用原来的解析方式。")}>
-      <Toggle title={tr("内网域名分流")} hint={tr("让公司或家庭的 DNS 解析指定域名及其子域名。")}
-        value={internal.enabled} onChange={enabled => update({ internal: { ...internal, enabled } })} />
-      {internal.enabled && <>
-        <Row title={tr("内网 DNS 地址")} hint={tr("填写网络管理员或路由器提供的 IP。")}>
-          <input className="pref-field w-64" aria-label={tr("内网 DNS 地址")} placeholder={tr("例如 192.168.1.1")} value={internal.server}
-            onChange={e => update({ internal: { ...internal, server: e.target.value } })} />
-        </Row>
-        <Row title={tr("域名后缀")} hint={tr("多个后缀用逗号分隔。")}>
-          <input className="pref-field w-64" aria-label={tr("域名后缀")} placeholder={tr("例如 corp.example, home.arpa")} value={internal.suffixes}
-            onChange={e => update({ internal: { ...internal, suffixes: e.target.value } })} />
-        </Row>
-      </>}
-    </Group>
+    <PrivateDns value={internal} onChange={internal => update({ internal })} />
     <Group title={tr("常规解析")} note={dns.enabled ? tr("启动或重载内核后应用。Fake-IP 地址池用于规则分流，全局模式优先使用对应的解析服务器。") : tr("当前沿用配置文件。开启后才会使用下方的服务器、地址池和 Hosts。")}>
       <Toggle title={tr("使用 NodalRoute 的 DNS 设置")} hint={tr("开启后覆盖订阅中的 DNS 配置。")}
         value={dns.enabled} onChange={enabled => update({ enabled })} />

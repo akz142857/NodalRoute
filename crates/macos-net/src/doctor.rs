@@ -27,169 +27,180 @@ pub fn run_network_doctor(
     snapshot: &RuntimeSnapshot,
     live_services: &[core_model::NetworkServiceProxy],
 ) -> DoctorReport {
+    inspect(snapshot, Some(live_services), None)
+}
+
+pub fn inspect(
+    snapshot: &RuntimeSnapshot,
+    services: Option<&[core_model::NetworkServiceProxy]>,
+    ledger: Option<&core_model::RecoveryLedger>,
+) -> DoctorReport {
+    use CheckStatus::{Error, Ok as Pass, Warning};
+    use core_model::{KernelState, SystemProxyState, TunState};
     let mut checks = Vec::new();
-
-    // 1. Kernel readiness vs routing state
-    let kernel_item = if snapshot.kernel_ready {
-        DoctorCheckItem {
-            id: "kernel".into(),
-            title: "sing-box 内核状态".into(),
-            status: CheckStatus::Ok,
-            expected: "sing-box 已就绪且 Clash API 可达".into(),
-            actual: "运行中且健康探针通过".into(),
-            fix_hint: None,
-        }
-    } else if snapshot.traffic_routed {
-        DoctorCheckItem {
-            id: "kernel".into(),
-            title: "sing-box 内核状态".into(),
-            status: CheckStatus::Error,
-            expected: "流量已接入时内核必须运行".into(),
-            actual: "系统代理或 TUN 仍处于开启状态，但内核未就绪".into(),
-            fix_hint: Some("点击「一键恢复网络」还原系统代理或重启内核".into()),
-        }
-    } else {
-        DoctorCheckItem {
-            id: "kernel".into(),
-            title: "sing-box 内核状态".into(),
-            status: CheckStatus::Ok,
-            expected: "内核未启动（待机）".into(),
-            actual: "Stopped".into(),
-            fix_hint: None,
-        }
-    };
-    checks.push(kernel_item);
-
-    // 2. macOS scutil --proxy alignment
-    let active_proxies: Vec<String> = live_services
-        .iter()
-        .filter(|s| s.http_enabled || s.https_enabled || s.socks_enabled)
-        .map(|s| {
-            format!(
-                "{} (HTTP={}:{}, SOCKS={}:{})",
-                s.service_name,
-                s.http_host.as_deref().unwrap_or("-"),
-                s.http_port.unwrap_or(0),
-                s.socks_host.as_deref().unwrap_or("-"),
-                s.socks_port.unwrap_or(0)
-            )
-        })
-        .collect();
-
-    let proxy_check = match &snapshot.system_proxy {
-        core_model::SystemProxyState::Active { mixed_port, .. } => {
-            let matching = live_services.iter().any(|s| {
-                s.http_enabled
-                    && s.http_port == Some(*mixed_port)
-                    && s.http_host.as_deref() == Some("127.0.0.1")
+    let mut check =
+        |id: &str, title: &str, status, expected: &str, actual: &str, hint: Option<&str>| {
+            checks.push(DoctorCheckItem {
+                id: id.into(),
+                title: title.into(),
+                status,
+                expected: expected.into(),
+                actual: actual.into(),
+                fix_hint: hint.map(str::to_owned),
             });
-            if matching {
-                DoctorCheckItem {
-                    id: "sysproxy".into(),
-                    title: "macOS 系统代理真值对账".into(),
-                    status: CheckStatus::Ok,
-                    expected: format!("127.0.0.1:{mixed_port}"),
-                    actual: active_proxies.join("; "),
-                    fix_hint: None,
-                }
+        };
+    let has_network = services.is_some_and(|list| list.iter().any(|s| s.is_active));
+    let route = crate::sysproxy::read_primary_interface_via_sc();
+    check(
+        "network",
+        "网络服务",
+        if has_network && route.is_some() {
+            Pass
+        } else {
+            Warning
+        },
+        "已启用网络服务且存在 IPv4 默认接口",
+        if !has_network {
+            "无法确认活动网络服务"
+        } else {
+            route.as_deref().unwrap_or("无法确认 IPv4 默认接口")
+        },
+        None,
+    );
+
+    let port = match (&snapshot.kernel, &snapshot.tun) {
+        (_, TunState::Active { mixed_port, .. }) => *mixed_port,
+        (KernelState::Running { mixed_port, .. }, _) if snapshot.kernel_ready => Some(*mixed_port),
+        _ => None,
+    };
+    let expects_listener = matches!(snapshot.kernel, KernelState::Running { .. })
+        || matches!(snapshot.system_proxy, SystemProxyState::Active { .. })
+        || matches!(snapshot.tun, TunState::Active { .. });
+    let listening = port.and_then(listener_state);
+    let (status, actual, hint) = if listening == Some(true) {
+        (Pass, "本机端口接受连接", None)
+    } else if expects_listener && listening == Some(false) {
+        (
+            Error,
+            "本机端口无响应",
+            Some("检查内核日志，确认后重新启动内核"),
+        )
+    } else if expects_listener {
+        (Warning, "无法确认代理监听", Some("检查内核与虚拟网卡状态"))
+    } else {
+        (Pass, "内核待机", None)
+    };
+    check(
+        "kernel",
+        "本机代理监听",
+        status,
+        "运行时混合端口可连接",
+        actual,
+        hint,
+    );
+
+    let (status, actual, hint) = match (services, &snapshot.system_proxy) {
+        (None, _) => (
+            Warning,
+            "无法读取系统代理或恢复记录",
+            Some("检查权限后重试，现有设置保持不变"),
+        ),
+        (_, SystemProxyState::Conflict { .. }) => (
+            Warning,
+            "系统代理已发生外部变更",
+            Some("已保留当前设置，请检查代理选项"),
+        ),
+        (
+            Some(live),
+            SystemProxyState::Active {
+                services,
+                mixed_port,
+                ..
+            },
+        ) => {
+            if ledger.is_some_and(|l| {
+                owned(l, live)
+                    && l.services.len() == services.len()
+                    && l.services.iter().all(|r| {
+                        services.contains(&r.service_name)
+                            && r.written.http_port == Some(*mixed_port)
+                    })
+            }) && port == Some(*mixed_port)
+            {
+                (Pass, "代理、自动配置和绕过列表与接管记录一致", None)
             } else {
-                DoctorCheckItem {
-                    id: "sysproxy".into(),
-                    title: "macOS 系统代理真值对账".into(),
-                    status: CheckStatus::Error,
-                    expected: format!("127.0.0.1:{mixed_port}"),
-                    actual: if active_proxies.is_empty() {
-                        "未检测到激活的系统代理".into()
-                    } else {
-                        active_proxies.join("; ")
-                    },
-                    fix_hint: Some("系统代理可能被外部工具改写或未生效，请重新应用或执行恢复".into()),
-                }
+                (
+                    Error,
+                    "当前设置与接管记录或监听端口不一致",
+                    Some("检查代理选项，保留其他应用的设置"),
+                )
             }
         }
-        core_model::SystemProxyState::Conflict { conflicts } => DoctorCheckItem {
-            id: "sysproxy".into(),
-            title: "macOS 系统代理真值对账".into(),
-            status: CheckStatus::Warning,
-            expected: "无外部代理冲突".into(),
-            actual: format!("检测到 {} 项外部修改冲突", conflicts.len()),
-            fix_hint: Some("检查是否同时运行了其他 VPN/代理，确认后可选择强制恢复或放弃接管".into()),
-        },
-        _ => DoctorCheckItem {
-            id: "sysproxy".into(),
-            title: "macOS 系统代理真值对账".into(),
-            status: if active_proxies.is_empty() {
-                CheckStatus::Ok
-            } else {
-                CheckStatus::Warning
-            },
-            expected: "NodalRoute 未接管系统代理".into(),
-            actual: if active_proxies.is_empty() {
-                "无活跃代理".into()
-            } else {
-                format!("存在非 NodalRoute 代理: {}", active_proxies.join("; "))
-            },
-            fix_hint: if active_proxies.is_empty() {
-                None
-            } else {
-                Some("若刚经历异常崩溃且无法上网，请使用 Panic Reset 清理残留代理".into())
-            },
-        },
+        (Some(live), _) if ledger.is_some_and(|l| owned(l, live)) => (
+            Warning,
+            "仍有本应用写入的代理设置",
+            Some("检查原始设置是否需要恢复"),
+        ),
+        (Some(live), _)
+            if live.iter().any(|s| {
+                s.is_active
+                    && (s.http_enabled || s.https_enabled || s.socks_enabled || s.pac_enabled)
+            }) =>
+        {
+            (
+                Warning,
+                "其他代理设置正在使用",
+                Some("已保留当前设置，请检查代理选项"),
+            )
+        }
+        (_, SystemProxyState::Error { .. }) | (_, SystemProxyState::AuthCancelled { .. }) => (
+            Warning,
+            "未能确认代理状态",
+            Some("检查权限后重试，现有设置保持不变"),
+        ),
+        _ => (Pass, "未接管系统代理", None),
     };
-    checks.push(proxy_check);
+    check(
+        "sysproxy",
+        "系统代理归属",
+        status,
+        "与接管记录一致或未接管",
+        actual,
+        hint,
+    );
 
-    // 3. Default route & DNS presence
-    let dns_summary = read_scutil_dns_summary();
-    checks.push(DoctorCheckItem {
-        id: "dns".into(),
-        title: "macOS 系统 DNS 状态".into(),
-        status: if dns_summary.is_empty() {
-            CheckStatus::Warning
+    let dns = read_scutil_dns_summary();
+    check(
+        "dns",
+        "系统 DNS 配置",
+        if dns.is_empty() { Warning } else { Pass },
+        "存在解析器，连通性需单独验证",
+        if dns.is_empty() {
+            "无法确认解析器配置"
         } else {
-            CheckStatus::Ok
+            &dns
         },
-        expected: "至少存在可用解析器".into(),
-        actual: if dns_summary.is_empty() {
-            "未检测到活跃 nameserver".into()
-        } else {
-            dns_summary
-        },
-        fix_hint: None,
-    });
+        None,
+    );
 
-    // 4. utun check when TUN is supposed to be disabled vs active
     let utuns = list_active_utun_with_ipv4();
-    let tun_check = match &snapshot.tun {
-        core_model::TunState::Active { interface_name, .. } => DoctorCheckItem {
-            id: "tun".into(),
-            title: "TUN 虚拟网卡与路由".into(),
-            status: if utuns.iter().any(|u| u.contains(interface_name)) || !utuns.is_empty() {
-                CheckStatus::Ok
-            } else {
-                CheckStatus::Error
-            },
-            expected: format!("虚拟网卡 {interface_name} 活跃"),
-            actual: if utuns.is_empty() {
-                "未发现带 IPv4 地址的 utun 接口".into()
-            } else {
-                utuns.join(", ")
-            },
-            fix_hint: None,
-        },
-        _ => DoctorCheckItem {
-            id: "tun".into(),
-            title: "TUN 虚拟网卡与路由".into(),
-            status: CheckStatus::Ok,
-            expected: "NodalRoute TUN 未启用".into(),
-            actual: if utuns.is_empty() {
-                "无活跃 TUN 地址".into()
-            } else {
-                format!("系统存在其他 utun: {}", utuns.join(", "))
-            },
-            fix_hint: None,
-        },
+    let (status, actual) = match (&snapshot.tun, utuns) {
+        (_, None) => (Warning, "无法读取网卡状态"),
+        (TunState::Active { interface_name, .. }, Some(list)) if list.contains(interface_name) => {
+            (Pass, "已找到对应网卡和 IPv4 地址")
+        }
+        (TunState::Active { .. }, _) => (Error, "未找到对应网卡或 IPv4 地址"),
+        (TunState::Disabled, _) => (Pass, "本应用未启用 TUN"),
+        _ => (Warning, "请检查虚拟网卡状态"),
     };
-    checks.push(tun_check);
+    check(
+        "tun",
+        "TUN 虚拟网卡",
+        status,
+        "网卡名称和运行状态一致",
+        actual,
+        None,
+    );
 
     let overall = if checks.iter().any(|c| c.status == CheckStatus::Error) {
         CheckStatus::Error
@@ -206,10 +217,48 @@ pub fn run_network_doctor(
     }
 }
 
+// A failed probe is not proof of an unused port. Only an explicit refusal
+// can qualify a local listener for recovery.
+fn classify_listener<T>(result: std::io::Result<T>) -> Option<bool> {
+    match result {
+        Ok(_) => Some(true),
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => Some(false),
+        Err(_) => None,
+    }
+}
+
+pub fn listener_state(port: u16) -> Option<bool> {
+    classify_listener(std::net::TcpStream::connect_timeout(
+        &([127, 0, 0, 1], port).into(),
+        std::time::Duration::from_millis(300),
+    ))
+}
+
+pub fn owned(
+    ledger: &core_model::RecoveryLedger,
+    live: &[core_model::NetworkServiceProxy],
+) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    !ledger.services.is_empty()
+        && ledger.services.iter().all(|r| {
+            if r.service_id.is_empty() || !seen.insert(&r.service_id) {
+                return false;
+            }
+            let mut candidates = live.iter().filter(|s| s.service_id == r.service_id);
+            candidates.next().is_some_and(|s| {
+                s.service_name == r.service_name
+                    && crate::ledger::detect_service_conflicts(r, s).is_empty()
+            }) && candidates.next().is_none()
+        })
+}
+
 fn read_scutil_dns_summary() -> String {
     let Ok(out) = Command::new("scutil").arg("--dns").output() else {
         return String::new();
     };
+    if !out.status.success() {
+        return String::new();
+    }
     let text = String::from_utf8_lossy(&out.stdout);
     let mut servers = Vec::new();
     for line in text.lines() {
@@ -227,10 +276,11 @@ fn read_scutil_dns_summary() -> String {
     servers.join(", ")
 }
 
-fn list_active_utun_with_ipv4() -> Vec<String> {
-    let Ok(out) = Command::new("ifconfig").output() else {
-        return Vec::new();
-    };
+fn list_active_utun_with_ipv4() -> Option<Vec<String>> {
+    let out = Command::new("ifconfig").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
     let text = String::from_utf8_lossy(&out.stdout);
     let mut found = Vec::new();
     let mut current_utun: Option<String> = None;
@@ -242,9 +292,23 @@ fn list_active_utun_with_ipv4() -> Vec<String> {
                 None
             };
         } else if let Some(ref iface) = current_utun
-            && line.trim_start().starts_with("inet ") {
-                found.push(iface.clone());
-            }
+            && line.trim_start().starts_with("inet ")
+        {
+            found.push(iface.clone());
+        }
     }
-    found
+    Some(found)
+}
+
+#[test]
+fn only_refusal_proves_a_closed_listener() {
+    use std::io::ErrorKind::*;
+    assert_eq!(classify_listener(Ok(())), Some(true));
+    assert_eq!(
+        classify_listener::<()>(Err(ConnectionRefused.into())),
+        Some(false)
+    );
+    for e in [TimedOut, PermissionDenied, Interrupted, Other] {
+        assert_eq!(classify_listener::<()>(Err(e.into())), None);
+    }
 }

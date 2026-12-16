@@ -1,22 +1,22 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod managed_rules;
 mod tray;
 
 use std::sync::Arc;
 
 use core_model::{
     AiReadinessReport, AiServiceDetailReport, AppRouteAction, AppSettings, AutoGuardConfig,
-    ChainProxyRule,
-    CloudflareDiagnosticsReport, CompilationOutput, ConnectionsSnapshot, ConnectivityMatrixReport,
-    DnsCompareReport, DoctorReport, EvalHistorySnapshot, EvalStateSnapshot, ExitSummaryReport,
-    FirewallStatus, IntelApiKeysStatus, IpIntelReport, KernelSource, KernelUpdateInfo,
-    KernelVersionRecord, LanRadarReport, LeakDiagnosticsReport, LocalNetworkSnapshot, LogEntry,
-    NetworkCommandResult, NetworkInitPreset, NetworkServiceProxy, NetworkToolchainReport,
-    OverrideLayer, OverrideScope, ProfileMeta, ProxiesSnapshot, RdapLookupReport, RecoveryReport,
-    RoutingMode, RuleLabInput, RuleLabLiveProbe, RuleLabTrace, RuleSetStatus, RuntimeSnapshot,
-    ScoringPolicyDocument, ScoringProfileMode, ServiceStatusBoardReport, SocketsSnapshot,
-    SpeedTestResult, StealthAuditReport, TailscalePingResult, TailscaleStatusReport,
-    TlsInspectReport, TracerouteReport,
+    ChainProxyRule, CloudflareDiagnosticsReport, CompilationOutput, ConnectionsSnapshot,
+    ConnectivityMatrixReport, DnsCompareReport, EvalHistorySnapshot, EvalStateSnapshot,
+    ExitSummaryReport, FirewallStatus, IntelApiKeysStatus, IpIntelReport, KernelSource,
+    KernelUpdateInfo, KernelVersionRecord, LanRadarReport, LeakDiagnosticsReport,
+    LocalNetworkSnapshot, LogEntry, NetworkCommandResult, NetworkInitPreset, NetworkServiceProxy,
+    NetworkToolchainReport, OverrideLayer, OverrideScope, ProfileMeta, ProxiesSnapshot,
+    RdapLookupReport, RecoveryReport, RoutingMode, RuleLabInput, RuleLabLiveProbe, RuleSetStatus,
+    RuntimeSnapshot, ScoringPolicyDocument, ScoringProfileMode, ServiceStatusBoardReport,
+    SocketsSnapshot, SpeedTestResult, StealthAuditReport, TailscalePingResult,
+    TailscaleStatusReport, TlsInspectReport, TracerouteReport,
 };
 use orchestrator::{DiagnosticBundle, LocalOverviewBundle, Orchestrator};
 use serde::Serialize;
@@ -402,6 +402,11 @@ async fn test_proxies_batch(
 }
 
 #[tauri::command]
+async fn get_connection_count(state: State<'_, AppState>) -> CmdResult<usize> {
+    state.orch.get_connection_count().await.map_err(Into::into)
+}
+
+#[tauri::command]
 async fn get_connections(state: State<'_, AppState>) -> CmdResult<ConnectionsSnapshot> {
     state.orch.get_connections().await.map_err(Into::into)
 }
@@ -479,17 +484,33 @@ async fn simulate_rule_lab(
     state: State<'_, AppState>,
     profile_id: String,
     input: RuleLabInput,
-) -> CmdResult<RuleLabTrace> {
+) -> CmdResult<orchestrator::diagnostics::PathReport> {
     state
         .orch
-        .simulate_rule_lab(&profile_id, input)
+        .inspect_path(&profile_id, input)
         .await
         .map_err(Into::into)
 }
 
 #[tauri::command]
-async fn run_doctor(state: State<'_, AppState>) -> CmdResult<DoctorReport> {
-    state.orch.run_doctor().await.map_err(Into::into)
+async fn run_doctor(state: State<'_, AppState>) -> CmdResult<orchestrator::diagnostics::Diagnosis> {
+    state.orch.doctor_with_plan().await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn apply_doctor_repair(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    state.orch.apply_doctor_repair(id).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn check_embedded_support(
+    state: State<'_, AppState>,
+) -> CmdResult<orchestrator::diagnostics::EmbeddedCheck> {
+    state
+        .orch
+        .check_embedded_support()
+        .await
+        .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -703,10 +724,13 @@ async fn probe_ai_service_detail(
 }
 
 #[tauri::command]
-async fn switch_ai_group_to_best_node(state: State<'_, AppState>) -> CmdResult<String> {
+async fn switch_ai_group_to_best_node(
+    state: State<'_, AppState>,
+    expected: String,
+) -> CmdResult<String> {
     state
         .orch
-        .switch_ai_group_to_best_node()
+        .switch_ai_group_to_best_node(&expected)
         .await
         .map_err(Into::into)
 }
@@ -1206,14 +1230,21 @@ fn main() {
             select_proxy,
             test_proxy_delay,
             test_proxies_batch,
+            get_connection_count,
             get_connections,
             close_connection,
             close_all_connections,
             set_routing_mode,
             get_recent_logs,
             inspect_rule_sets,
+            managed_rules::managed_rule_status,
+            managed_rules::stage_managed_rule,
+            managed_rules::apply_managed_rule,
+            managed_rules::remove_managed_rule,
             simulate_rule_lab,
             run_doctor,
+            apply_doctor_repair,
+            check_embedded_support,
             export_redacted_diagnostics,
             get_settings,
             update_settings,
@@ -1306,7 +1337,11 @@ fn main() {
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     };
-                    let _ = tel_handle.emit("nodalroute://telemetry", evt);
+                    if evt.is_log_batch() {
+                        let _ = tel_handle.emit_to("main", "nodalroute://core-logs", evt);
+                    } else {
+                        let _ = tel_handle.emit("nodalroute://telemetry", evt);
+                    }
                 }
             });
 
@@ -1362,6 +1397,7 @@ fn main() {
             });
             let o_sched = o1.clone();
             tauri::async_runtime::spawn(async move {
+                let _retention = o_sched.spawn_retention();
                 let _sched = o_sched.spawn_subscription_scheduler();
             });
             let o_upd = o1.clone();
@@ -1376,9 +1412,44 @@ fn main() {
             let (net_tx, mut net_rx) = tokio::sync::mpsc::unbounded_channel();
             macos_net::watcher::spawn_network_watcher(net_tx);
             let o_net = o1;
+            let network_ui = app.handle().clone();
             tauri::async_runtime::spawn(async move {
+                use macos_net::watcher::NetworkChangeEvent::{
+                    InterfaceOrWifiChanged, ProxiesChanged,
+                };
+                let mut last_notice: Option<std::time::Instant> = None;
                 while let Some(evt) = net_rx.recv().await {
-                    o_net.handle_network_change(evt).await;
+                    // One SC callback may contain route, DNS and proxy changes.
+                    // Drain the current burst without sleeping through a route change.
+                    let mut interfaces = Vec::new();
+                    let mut proxy = false;
+                    for item in std::iter::once(evt)
+                        .chain(std::iter::from_fn(|| net_rx.try_recv().ok()))
+                        .take(64)
+                    {
+                        match item {
+                            InterfaceOrWifiChanged(keys) => interfaces.extend(keys),
+                            ProxiesChanged(_) => proxy = true,
+                        }
+                    }
+                    if !interfaces.is_empty() {
+                        let route_changed = interfaces.iter().any(|s| !s.ends_with("/DNS"));
+                        o_net
+                            .handle_network_change(InterfaceOrWifiChanged(interfaces))
+                            .await;
+                        if route_changed && last_notice.is_none_or(|t| t.elapsed().as_secs() >= 60)
+                        {
+                            let dns = o_net.get_settings().await.dns_override;
+                            if dns.internal.enabled && !dns.internal.saved.is_empty() {
+                                last_notice = Some(std::time::Instant::now());
+                                let _ =
+                                    network_ui.emit("nodalroute://navigate", "dns-scene-review");
+                            }
+                        }
+                    }
+                    if proxy {
+                        o_net.handle_network_change(ProxiesChanged(vec![])).await;
+                    }
                 }
             });
 

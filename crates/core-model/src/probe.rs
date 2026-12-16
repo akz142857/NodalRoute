@@ -414,6 +414,9 @@ pub struct ScoringPolicyDocument {
 pub struct AutoGuardConfig {
     pub enabled: bool,
     pub auto_switch: bool,
+    /// Transient approval for the currently displayed verified selector.
+    #[serde(skip_serializing)]
+    pub approve_advice: Option<String>,
     pub threshold: u8,
     pub consecutive_breaches: u8,
 }
@@ -423,6 +426,7 @@ impl Default for AutoGuardConfig {
         Self {
             enabled: true,
             auto_switch: false,
+            approve_advice: None,
             threshold: 60,
             consecutive_breaches: 2,
         }
@@ -432,7 +436,7 @@ impl Default for AutoGuardConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AutoGuardEvent {
     pub id: String,
-    /// "alert" | "auto_switched"
+    /// "alert" | "auto_switched" | "rolled_back" | "paused"
     pub kind: String,
     pub group_name: Option<String>,
     pub from_node: Option<String>,
@@ -444,8 +448,40 @@ pub struct AutoGuardEvent {
     pub timestamp: String,
 }
 
+/// Per-service measurements, before display smoothing. Missing evidence is never a zero.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ServiceSample {
+    pub service: String,
+    pub score: u8,
+    pub phase: String,
+    pub reachable: usize,
+    pub total: usize,
+    pub p50_ms: Option<u64>,
+    pub p95_ms: Option<u64>,
+    pub verified: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GuardAdvice {
+    pub id: String,
+    pub group: Option<String>,
+    pub current: Option<String>,
+    pub candidate: Option<String>,
+    pub candidate_samples: usize,
+    pub candidate_score: Option<u8>,
+    pub service: Option<String>,
+    pub reason: String,
+    pub armed: bool,
+    pub samples: Vec<ServiceSample>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalHistoryPoint {
+    /// Opaque per-network, runtime, profile, group, scoring policy and member identity.
+    #[serde(default)]
+    pub node_key: Option<String>,
+    #[serde(default)]
+    pub samples: Vec<ServiceSample>,
     pub timestamp: String,
     pub exit_ip: Option<String>,
     pub country_code: Option<String>,
@@ -506,6 +542,8 @@ pub struct EvalStateSnapshot {
     pub consecutive_breaches: u8,
     #[serde(default)]
     pub last_guard_event: Option<AutoGuardEvent>,
+    #[serde(default)]
+    pub guard_advice: Option<GuardAdvice>,
     pub report: Option<AiReadinessReport>,
     pub last_error: Option<String>,
 }

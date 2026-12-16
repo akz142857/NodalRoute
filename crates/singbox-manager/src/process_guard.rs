@@ -8,7 +8,7 @@ use std::time::Duration;
 use chrono::Utc;
 use core_model::{FailureStage, LogEntry, RouteError, RouteResult};
 use rand::RngCore;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 
 use crate::clash_api::ClashApiClient;
@@ -58,16 +58,28 @@ pub fn generate_session_secret() -> String {
     hex::encode(buf)
 }
 
+async fn check_output(mut source: impl tokio::io::AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
+    let mut head = Vec::new();
+    (&mut source).take(64 * 1024).read_to_end(&mut head).await?;
+    tokio::io::copy(&mut source, &mut tokio::io::sink()).await?;
+    Ok(head)
+}
+
 /// Runs `sing-box check -c <config_path>` before switching live instances.
 pub async fn preflight_check_config(binary_path: &Path, config_path: &Path) -> RouteResult<()> {
-    let output = tokio::time::timeout(
-        Duration::from_secs(10),
-        Command::new(binary_path)
+    let (status, stdout, stderr) = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut child = Command::new(binary_path)
             .kill_on_drop(true)
             .args(["check", "--disable-color", "-c"])
             .arg(config_path)
-            .output(),
-    )
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
+        tokio::try_join!(child.wait(), check_output(stdout), check_output(stderr))
+    })
     .await
     .map_err(|_| {
         RouteError::new(
@@ -83,10 +95,14 @@ pub async fn preflight_check_config(binary_path: &Path, config_path: &Path) -> R
         .with_detail(e.to_string())
     })?;
 
-    if !output.status.success() {
-        let stderr = strip_ansi_codes(String::from_utf8_lossy(&output.stderr).trim());
-        let stdout = strip_ansi_codes(String::from_utf8_lossy(&output.stdout).trim());
-        let detail = if stderr.is_empty() { stdout } else { stderr };
+    if !status.success() {
+        let stderr = strip_ansi_codes(String::from_utf8_lossy(&stderr).trim());
+        let stdout = strip_ansi_codes(String::from_utf8_lossy(&stdout).trim());
+        let detail = core_model::redaction::redact_diagnostic_text(if stderr.is_empty() {
+            &stdout
+        } else {
+            &stderr
+        });
         return Err(RouteError::new(
             FailureStage::KernelPreflight,
             "sing-box configuration check failed",
@@ -213,6 +229,15 @@ impl ManagedKernelProcess {
         })
     }
 
+    pub fn expire_logs(&self, cutoff: chrono::DateTime<Utc>) {
+        if let Ok(mut ring) = self.logs.write() {
+            ring.retain(|entry| {
+                chrono::DateTime::parse_from_rfc3339(&entry.timestamp)
+                    .is_ok_and(|when| when >= cutoff)
+            });
+        }
+    }
+
     pub fn recent_logs(&self) -> Vec<LogEntry> {
         self.logs
             .read()
@@ -271,31 +296,87 @@ fn spawn_log_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
     default_level: &'static str,
     ring: Arc<RwLock<VecDeque<LogEntry>>>,
 ) {
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(reader).lines();
-        while let Ok(Some(raw_line)) = lines.next_line().await {
-            let line = strip_ansi_codes(&raw_line);
-            let level = if line.contains("FATAL") || line.contains("ERROR") {
-                "error"
-            } else if line.contains("WARN") {
-                "warn"
-            } else if line.contains("INFO") {
-                "info"
-            } else {
-                default_level
-            };
-            if let Ok(mut guard) = ring.write() {
-                if guard.len() >= MAX_LOG_RING {
-                    guard.pop_front();
-                }
-                guard.push_back(LogEntry {
-                    timestamp: Utc::now().to_rfc3339(),
-                    level: level.to_string(),
-                    message: line,
-                });
+    tokio::spawn(drain_logs(reader, default_level, ring));
+}
+
+const MAX_LINE: usize = 8192;
+
+pub(crate) fn log_message(raw: &str) -> String {
+    let oversized = raw.len() > MAX_LINE;
+    let raw = &raw[..raw.floor_char_boundary(MAX_LINE)];
+    let stripped;
+    let text = if raw.contains('\x1b') {
+        stripped = strip_ansi_codes(raw);
+        &stripped
+    } else {
+        raw
+    };
+    let mut line = core_model::redaction::redact_diagnostic_text(text);
+    if oversized || line.len() > MAX_LINE {
+        line.truncate(line.floor_char_boundary(MAX_LINE - 3));
+        line.push('…');
+        line.shrink_to_fit();
+    }
+    line
+}
+
+// Never wait for a newline with an unbounded String. Drain the rest of an
+// oversized record and resume at the next one, including after malformed UTF-8.
+async fn drain_logs<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    default_level: &str,
+    ring: Arc<RwLock<VecDeque<LogEntry>>>,
+) {
+    let mut buf = [0; 8192];
+    let mut line = Vec::new();
+    while let Ok(n) = reader.read(&mut buf).await {
+        for part in buf[..n].split_inclusive(|b| *b == b'\n') {
+            let done = part.last() == Some(&b'\n');
+            let len = (part.len() - usize::from(done)).min(MAX_LINE + 1 - line.len());
+            line.extend_from_slice(&part[..len]);
+            if done {
+                record(&line, default_level, &ring);
+                line.clear();
             }
         }
-    });
+        if n == 0 {
+            break;
+        }
+    }
+    if !line.is_empty() {
+        record(&line, default_level, &ring);
+    }
+}
+
+fn record(bytes: &[u8], default_level: &str, ring: &RwLock<VecDeque<LogEntry>>) {
+    let raw = String::from_utf8_lossy(bytes.strip_suffix(b"\r").unwrap_or(bytes));
+    let message = log_message(&raw);
+    let level = if message.contains("FATAL") {
+        "fatal"
+    } else if message.contains("ERROR") {
+        "error"
+    } else if message.contains("WARN") {
+        "warn"
+    } else if message.contains("INFO") {
+        "info"
+    } else if message.contains("DEBUG") {
+        "debug"
+    } else if message.contains("TRACE") {
+        "trace"
+    } else {
+        default_level
+    };
+    let entry = LogEntry {
+        timestamp: Utc::now().to_rfc3339(),
+        level: level.into(),
+        message,
+    };
+    if let Ok(mut guard) = ring.write() {
+        if guard.len() >= MAX_LOG_RING {
+            guard.pop_front();
+        }
+        guard.push_back(entry);
+    }
 }
 
 fn strip_ansi_codes(input: &str) -> String {
@@ -314,4 +395,27 @@ fn strip_ansi_codes(input: &str) -> String {
         }
     }
     out
+}
+
+#[tokio::test]
+async fn drains_long_and_invalid_lines_without_losing_next_record() {
+    let mut stream = &b"x".repeat(1024 * 1024)[..];
+    assert_eq!(check_output(&mut stream).await.unwrap().len(), 64 * 1024);
+    assert!(stream.is_empty());
+    let ring = Arc::new(RwLock::new(VecDeque::new()));
+    let mut bytes = "测".repeat(1_000_000).into_bytes();
+    bytes.extend_from_slice(b"\n\xff\r\n\x1b[31mERROR token=keep-me-private\x1b[0m\nDEBUG after");
+    drain_logs(&bytes[..], "info", ring.clone()).await;
+    {
+        let view = ring.read().unwrap();
+        assert_eq!(view.len(), 4);
+        assert!(view[0].message.ends_with('…'));
+        assert!(view[0].message.len() <= MAX_LINE);
+        assert_eq!(view[1].message, "�");
+        assert_eq!(view[2].level, "error");
+        assert!(!view[2].message.contains("keep-me-private"));
+        assert_eq!(view[3].level, "debug");
+    }
+    drain_logs(&b"hello\n".repeat(700)[..], "info", ring.clone()).await;
+    assert_eq!(ring.read().unwrap().len(), 500);
 }

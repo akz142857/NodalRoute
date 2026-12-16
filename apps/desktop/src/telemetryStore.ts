@@ -1,37 +1,63 @@
 import { useSyncExternalStore } from "react";
 
-const MAX_SPARK = 48;
+export const MAX_SPARK = 48;
+const GAP_MS = 5000;
+let lastSample = 0;
+let identicalSamples = 0;
+let expiry: number | undefined;
 
-export interface TelemetrySnapshot {
-  upPerSec: number;
-  downPerSec: number;
-  memoryBytes: number;
-  upHistory: number[];
-  downHistory: number[];
+export interface TrafficSeries {
+  upHistory: readonly number[];
+  downHistory: readonly number[];
 }
 
-let state: TelemetrySnapshot = {
-  upPerSec: 0,
-  downPerSec: 0,
-  memoryBytes: 0,
-  upHistory: new Array(MAX_SPARK).fill(0),
-  downHistory: new Array(MAX_SPARK).fill(0),
-};
-
+const emptySeries: TrafficSeries = { upHistory: [], downHistory: [] };
+let series = emptySeries;
+let state = { upPerSec: 0, downPerSec: 0, memoryBytes: 0 };
 const listeners = new Set<() => void>();
 
 function emit() {
   for (const fn of listeners) fn();
 }
 
+// One outstanding deadline. Even an unchanged sample extends the live window.
+function expireIfStale() {
+  const elapsed = Date.now() - lastSample;
+  if (elapsed < 0 || elapsed >= GAP_MS) clearTraffic();
+  else expiry = window.setTimeout(expireIfStale, GAP_MS - elapsed);
+}
+
 export function pushTrafficSample(up: number, down: number) {
-  state = {
-    ...state,
-    upPerSec: up,
-    downPerSec: down,
-    upHistory: [...state.upHistory.slice(1), up],
-    downHistory: [...state.downHistory.slice(1), down],
-  };
+  if (!Number.isFinite(up) || !Number.isFinite(down) || up < 0 || down < 0) return;
+  if (!up && !down && series === emptySeries) return;
+  const now = Date.now();
+  const gap = now < lastSample || now - lastSample >= GAP_MS;
+  lastSample = now;
+  const unchanged = up === state.upPerSec && down === state.downPerSec;
+  // The whole visible window must be identical before a new point can be skipped.
+  if (!gap && unchanged && identicalSamples === MAX_SPARK) return;
+  identicalSamples = !gap && unchanged ? identicalSamples + 1 : 1;
+  if (!up && !down && (gap || identicalSamples === MAX_SPARK)) {
+    clearTraffic();
+    return;
+  }
+  // Never mutate a published window. It may still be on screen in history mode.
+  const upHistory = gap ? [] : series.upHistory.slice(1 - MAX_SPARK);
+  const downHistory = gap ? [] : series.downHistory.slice(1 - MAX_SPARK);
+  upHistory.push(up);
+  downHistory.push(down);
+  series = { upHistory, downHistory };
+  if (!unchanged) state = { ...state, upPerSec: up, downPerSec: down };
+  if (expiry === undefined) expiry = window.setTimeout(expireIfStale, GAP_MS);
+  emit();
+}
+
+function clearTraffic(memoryBytes = state.memoryBytes) {
+  window.clearTimeout(expiry);
+  expiry = undefined;
+  identicalSamples = 0;
+  series = emptySeries;
+  state = { memoryBytes, upPerSec: 0, downPerSec: 0 };
   emit();
 }
 
@@ -42,30 +68,27 @@ export function pushMemorySample(inuse: number) {
 }
 
 export function resetTelemetryStore() {
-  if (state.memoryBytes === 0
-    && state.upHistory.every((sample) => sample === 0)
-    && state.downHistory.every((sample) => sample === 0)) return;
-  state = {
-    upPerSec: 0,
-    downPerSec: 0,
-    memoryBytes: 0,
-    upHistory: new Array(MAX_SPARK).fill(0),
-    downHistory: new Array(MAX_SPARK).fill(0),
-  };
-  emit();
+  if (state.memoryBytes || series !== emptySeries) clearTraffic(0);
 }
 
 function subscribe(cb: () => void) {
   listeners.add(cb);
-  return () => {
-    listeners.delete(cb);
-  };
+  return () => { listeners.delete(cb); };
 }
 
-function getSnapshot(): TelemetrySnapshot {
-  return state;
+const getSnapshot = () => state;
+const getMemory = () => state.memoryBytes;
+const getSeries = () => series;
+const unsubscribed = () => () => {};
+
+export function useTelemetry() {
+  return useSyncExternalStore(subscribe, getSnapshot);
 }
 
-export function useTelemetry(): TelemetrySnapshot {
-  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+export function useMemoryBytes() {
+  return useSyncExternalStore(subscribe, getMemory);
+}
+
+export function useTrafficSeries(frozen: TrafficSeries | null) {
+  return useSyncExternalStore(frozen ? unsubscribed : subscribe, frozen ? () => frozen : getSeries);
 }

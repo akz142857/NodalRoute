@@ -6,6 +6,7 @@ import type {
   AiReadinessReport,
   AutoGuardConfig,
   AutoGuardEvent,
+  GuardAdvice,
   EvalStateSnapshot,
   ScoringProfileMode,
 } from "./types";
@@ -19,6 +20,7 @@ export interface GlobalEvalState {
   guard: AutoGuardConfig;
   consecutiveBreaches: number;
   lastGuardEvent: AutoGuardEvent | null;
+  guardAdvice: GuardAdvice | null;
   report: AiReadinessReport | null;
   lastError: string | null;
   hydrated: boolean;
@@ -42,6 +44,7 @@ let state: GlobalEvalState = {
   guard: DEFAULT_GUARD,
   consecutiveBreaches: 0,
   lastGuardEvent: null,
+  guardAdvice: null,
   report: null,
   lastError: null,
   hydrated: false,
@@ -49,6 +52,7 @@ let state: GlobalEvalState = {
 
 let initialized = false;
 let generation = 0;
+let finishedSnapshot = 0;
 let unlistenEval: (() => void) | null = null;
 let bootFallbackTimer: number | null = null;
 let lastNotifiedGuardEventId: string | null = null;
@@ -58,7 +62,16 @@ function emit() {
   for (const fn of listeners) fn();
 }
 
+export function guardMessage(event: AutoGuardEvent): string {
+  if (event.id.startsWith("guard-")) return event.message;
+  if (event.kind === "auto_switched") return tr("{0} 已切换至 {1}，目标与对照复测通过", event.group_name, event.to_node);
+  if (event.kind === "rolled_back") return tr("已回退至 {0}，自动切换已暂停", event.from_node);
+  if (event.kind === "paused") return tr("未能确认切换结果，已暂停自动切换");
+  return tr("{0} 连续传输异常，当前 {1} 分", event.worst_service, event.worst_score);
+}
+
 function applySnapshot(snap: EvalStateSnapshot, isInitialHydration = false) {
+  if (!snap.running) finishedSnapshot++;
   if (snap.report && bootFallbackTimer !== null) {
     window.clearTimeout(bootFallbackTimer);
     bootFallbackTimer = null;
@@ -74,7 +87,7 @@ function applySnapshot(snap: EvalStateSnapshot, isInitialHydration = false) {
     nextGuardEvent.id !== lastNotifiedGuardEventId
   ) {
     lastNotifiedGuardEventId = nextGuardEvent.id;
-    pushToast(nextGuardEvent.message);
+    pushToast(guardMessage(nextGuardEvent));
   }
 
   state = {
@@ -86,6 +99,7 @@ function applySnapshot(snap: EvalStateSnapshot, isInitialHydration = false) {
     guard: snap.guard ?? DEFAULT_GUARD,
     consecutiveBreaches: snap.consecutive_breaches ?? 0,
     lastGuardEvent: nextGuardEvent,
+    guardAdvice: snap.guard_advice ?? null,
     report: snap.report,
     lastError: snap.last_error,
     hydrated: true,
@@ -155,22 +169,20 @@ export async function refreshEvalStateFromBackend() {
 
 export async function triggerGlobalEval(options?: { silent?: boolean }) {
   if (state.running) return state.report;
+  const previous = finishedSnapshot;
   state = { ...state, running: true, lastError: null };
   emit();
   try {
-    const report = await api.probeAiReadiness();
-    state = {
-      ...state,
-      running: false,
-      report,
-      engineVersion: report.scoring_version || state.engineVersion,
-      profileMode: report.scoring_mode ?? state.profileMode,
-      lastError: null,
-      hydrated: true,
-    };
-    emit();
-    return report;
+    await api.probeAiReadiness();
+    // The guard may have changed nodes during evaluation. Only the backend
+    // snapshot knows whether this response still belongs to the active route.
+    if (finishedSnapshot === previous) {
+      const snapshot = await api.getEvalState();
+      if (finishedSnapshot === previous) applySnapshot(snapshot);
+    }
+    return state.report;
   } catch (e) {
+    if (finishedSnapshot !== previous && !state.lastError) return null;
     const msg = formatError(e);
     state = { ...state, running: false, lastError: msg };
     emit();

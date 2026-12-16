@@ -501,13 +501,149 @@ dialog.hig-sheet::backdrop {
   margin-top: calc(var(--overview-pad) * 1.4);
   padding-top: calc(var(--overview-pad) * 1.15);
 }
-.overview-throughput svg {
-  min-width: 0;
-  height: clamp(30px, 6vh - 10px, 44px);
+.overview-signal { --gem: var(--ds-text-secondary); container: signal / inline-size; }
+.signal-short { display: none; }
+@container signal (max-width: 267px) {
+  .signal-full { display: none; }
+  .signal-short { display: inline; }
 }
+@container signal (max-width: 458px) {
+  :lang(en).signal-full { display: none; }
+  :lang(en).signal-short { display: inline; }
+}
+.overview-signal[data-grade="5"] { --gem: #00aa70; --shine: #a2ffdc; }
+.overview-signal[data-grade="4"] { --gem: #39c860; --shine: #d6ff9f; }
+.overview-signal[data-grade="3"] { --gem: #a6c62a; --shine: #f3ffac; }
+.overview-signal[data-grade="2"] { --gem: #f2b713; --shine: #fff5ae; }
+.overview-signal[data-grade="1"] { --gem: #ff4842; --shine: #ffb294; }
+.signal-icon {
+  display: grid;
+  place-items: center;
+  position: relative;
+  flex: none;
+  width: 48px;
+  height: 48px;
+  border-radius: 16px;
+  background: color-mix(in srgb, var(--gem) 10%, var(--ds-card-bg));
+  transition: background-color .5s;
+}
+.signal-icon:disabled, .traffic-chart:disabled { cursor: default; }
+.signal-icon svg { position: absolute; inset: 0; width: 100%; height: 100%; fill: none; }
+.signal-icon circle {
+  stroke: color-mix(in srgb, var(--gem) 15%, var(--ds-separator));
+  stroke-width: 2.4;
+  stroke-linecap: round;
+  stroke-dasharray: 20 120;
+  transition: stroke .5s;
+}
+.signal-icon .lit { stroke: var(--gem); }
+.signal-label {
+  flex: none;
+  font-size: 11.5px;
+  padding: 2px 7px;
+  border-radius: 7px;
+  font-weight: 550;
+  color: color-mix(in srgb, var(--gem) 48%, var(--ds-text-primary));
+  background: color-mix(in srgb, var(--gem) 13%, var(--ds-card-bg));
+}
+.dark .signal-label { color: color-mix(in srgb, var(--gem) 70%, var(--ds-text-primary)); }
+.signal-orb { position: absolute; inset: 0; display: grid; place-items: center; }
+.signal-glass {
+  position: relative;
+  overflow: hidden;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background-color: var(--gem);
+  transition: background-color .5s, box-shadow .5s;
+  box-shadow: 0 2px 5px color-mix(in srgb, var(--gem) 42%, transparent);
+}
+.signal-icon:disabled .signal-glass { opacity: .55; box-shadow: none; }
+.signal-icon:enabled .signal-orb::before {
+  content: "";
+  position: absolute;
+  inset: -9px;
+  border-radius: 50%;
+  background: radial-gradient(circle, var(--gem), transparent 68%);
+  opacity: .32;
+}
+.signal-icon:enabled .signal-glass::before {
+  content: "";
+  position: absolute;
+  inset: -4px;
+  border-radius: 50%;
+  background:
+    radial-gradient(ellipse at 25% 57%, transparent 35%, #ffffff52 41%, transparent 50%),
+    radial-gradient(ellipse at 53% 106%, var(--shine) 18%, transparent 52%),
+    conic-gradient(from 32deg, var(--gem), var(--shine) 21%, var(--gem) 34%, #0015197a 57%, var(--gem) 72%, var(--shine) 87%, var(--gem));
+}
+.signal-glass::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background:
+    radial-gradient(ellipse 20% 12% at 34% 21%, #ffffffdf, transparent),
+    radial-gradient(ellipse 80% 52% at 44% 8%, #ffffff7a, transparent 68%),
+    radial-gradient(circle at 52% 42%, transparent 35%, #00222b46 55%, #ffffff5e 68%, #0000002e);
+  box-shadow: inset 0 1px 1px #ffffffbd, inset 0 -1px 2px #06102430;
+}
+@keyframes signal-reveal { from { transform: rotate(-.35turn); } to { transform: rotate(0); } }
+@keyframes signal-light { to { transform: rotate(1turn); } }
+@keyframes signal-halo { 50% { opacity: .52; transform: scale(1.06); } }
+@media (prefers-reduced-motion: no-preference) {
+  /* A fresh result or an interaction plays once, even if the pointer stays here. */
+  .overview-signal[data-visible] .signal-icon:enabled .signal-glass::before { animation: signal-reveal 2.8s ease-out; }
+  .overview-signal[data-visible] .signal-icon:enabled .signal-orb::before { animation: signal-halo 2.8s ease-in-out; }
+  .overview-signal[data-visible] .signal-icon:enabled:is(:hover, :focus-visible) .signal-glass::before {
+    animation: signal-light 8s ease-in-out;
+  }
+}
+.traffic-chart {
+  position: relative;
+  min-width: 0;
+  flex: 1;
+  height: clamp(30px, 6vh - 10px, 46px);
+  border-radius: 6px;
+}
+.traffic-chart:enabled { cursor: zoom-in; }
+.traffic-clip, .traffic-layer, .traffic-wave { position: absolute; inset: 0; height: 100%; width: 100%; }
+.traffic-clip { overflow: hidden; }
+.traffic-clip::before {
+  content: "";
+  position: absolute;
+  inset: 50% 0 auto;
+  height: 1px;
+  opacity: .32;
+  background: repeating-linear-gradient(90deg, var(--ds-text-secondary) 0 1.5px, transparent 1.5px 5.5px);
+}
+.traffic-values { min-width: 174px; }
+.traffic-down { color: #00a46e; --wave-tail: #00bfbd; }
+.traffic-up { color: #0877fa; --wave-tail: #6a6bf4; }
+.dark .traffic-down { color: #41efad; --wave-tail: #16b8a8; }
+.dark .traffic-up { color: #56beff; --wave-tail: #586cff; }
+.overview-modes:has(.traffic-history) { flex-wrap: wrap; row-gap: 6px; }
+.overview-throughput:has(.traffic-history) { display: contents; }
+.traffic-chart[aria-expanded="true"] { flex: 0 0 100%; order: 1; height: clamp(82px, 14vh, 128px); cursor: zoom-out; }
+.traffic-history { display: flex; align-items: center; gap: 12px; font-size: 11px; color: var(--ds-text-secondary); flex: 0 0 100%; order: 2; }
+.traffic-history input { flex: 1; min-width: 0; }
 
+@container (max-width: 740px) {
+  .overview-actions:lang(en):has(> :nth-child(3)) button:has(.restart-label) {
+    width: 36px;
+    height: 36px;
+    justify-content: center;
+    padding: 0;
+  }
+  .overview-actions:lang(en):has(> :nth-child(3)) .restart-label { display: none; }
+}
 @container (max-width: 680px) {
   .overview-hero { padding-inline: 16px; }
+  .overview-setup, .overview-setup > div { gap: 8px; }
+  .overview-setup button:not(.signal-icon) { gap: 4px; }
+  .overview-setup button.rounded-full { padding-inline: 12px; }
+  .overview-setup .hig-bezel { padding-inline: 7px; }
+  .overview-actions:has(> :nth-child(3)) button.rounded-full { padding-inline: 10px; }
   .overview-modes, .overview-throughput { gap: 10px; }
   .overview-row { column-gap: 10px; padding-inline: 12px; }
 }

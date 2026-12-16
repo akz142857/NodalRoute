@@ -4,9 +4,9 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use core_model::{
-    AiReadinessReport, AiServiceDetailReport, AutoGuardConfig, AutoGuardEvent, EvalHistoryPoint,
-    EvalHistorySnapshot, EvalStateSnapshot, FailureStage, NodeEvalStats, ProxiesSnapshot,
-    RouteError, RouteResult, RoutingMode, ScoringPolicy, ScoringPolicyDocument, ScoringProfileMode,
+    AiServiceDetailReport, AutoGuardEvent, EvalHistoryPoint, EvalHistorySnapshot,
+    EvalStateSnapshot, FailureStage, NodeEvalStats, RouteError, RouteResult, ScoringPolicy,
+    ScoringPolicyDocument, ScoringProfileMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -15,7 +15,6 @@ use crate::{Orchestrator, vault};
 const MAX_HISTORY_POINTS: usize = 300;
 const MAX_GUARD_EVENTS: usize = 50;
 const HISTORY_WINDOW_HOURS: i64 = 24;
-const GUARD_COOLDOWN_SECS: u64 = 180;
 const SERVICE_DETAIL_CACHE_TTL_SECS: u64 = 120;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -24,6 +23,8 @@ pub(crate) struct StoredEvalHistory {
     pub(crate) points: Vec<EvalHistoryPoint>,
     #[serde(default)]
     pub(crate) guard_events: Vec<AutoGuardEvent>,
+    #[serde(skip)]
+    pending_prune: bool,
 }
 
 pub(crate) fn load_policy_document(path: &Path) -> ScoringPolicyDocument {
@@ -49,6 +50,7 @@ pub(crate) fn load_eval_history(path: &Path) -> StoredEvalHistory {
 }
 
 pub(crate) fn prune_history(hist: &mut StoredEvalHistory, now: DateTime<Utc>) {
+    let before = (hist.points.len(), hist.guard_events.len());
     let cutoff = now - chrono::Duration::hours(HISTORY_WINDOW_HOURS);
     hist.points.retain(|p| {
         DateTime::parse_from_rfc3339(&p.timestamp)
@@ -69,6 +71,30 @@ pub(crate) fn prune_history(hist: &mut StoredEvalHistory, now: DateTime<Utc>) {
         let drop_n = hist.guard_events.len() - MAX_GUARD_EVENTS;
         hist.guard_events.drain(0..drop_n);
     }
+    hist.pending_prune |= before != (hist.points.len(), hist.guard_events.len());
+}
+
+impl StoredEvalHistory {
+    fn persist(&mut self, path: &Path) -> RouteResult<()> {
+        let bytes = serde_json::to_vec(self)
+            .map_err(|e| RouteError::new(FailureStage::StorageIo, e.to_string()))?;
+        vault::write_bytes_atomic(path, &bytes)?;
+        self.pending_prune = false;
+        Ok(())
+    }
+}
+
+pub(crate) fn persist_history(data: &mut crate::OrchestratorData) -> RouteResult<()> {
+    data.eval_history.persist(&data.paths.eval_history_file)
+}
+
+pub(crate) fn expire(data: &mut crate::OrchestratorData, now: DateTime<Utc>) -> RouteResult<()> {
+    prune_history(&mut data.eval_history, now);
+    if data.eval_history.pending_prune {
+        data.last_guard_event = data.eval_history.guard_events.last().cloned();
+        persist_history(data)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn compute_node_eval_stats(points: &[EvalHistoryPoint]) -> Vec<NodeEvalStats> {
@@ -82,19 +108,21 @@ pub(crate) fn compute_node_eval_stats(points: &[EvalHistoryPoint]) -> Vec<NodeEv
         last_seen: String,
     }
 
-    let mut map: HashMap<String, Acc> = HashMap::new();
+    let mut map: HashMap<(String, String), Acc> = HashMap::new();
     for p in points {
-        let key = p
-            .active_ai_node
-            .clone()
-            .or_else(|| p.exit_ip.clone())
-            .unwrap_or_else(|| "直连 / 未知出口".to_string());
-        let avg_ai = ((u16::from(p.claude_score)
-            + u16::from(p.gpt_score)
-            + u16::from(p.gemini_score)
-            + u16::from(p.antigravity_score))
-            / 4) as u8;
-        let entry = map.entry(key).or_insert_with(|| Acc {
+        // Legacy and direct points stay on the trend line. They do not identify a node.
+        let (Some(node_key), Some(key)) = (p.node_key.clone(), p.active_ai_node.clone()) else {
+            continue;
+        };
+        // A dedicated group can handle only a subset of the four services.
+        let verified = p.samples.iter().filter(|s| s.verified);
+        let count = verified.clone().count();
+        if count == 0 {
+            continue;
+        }
+        let challenge = verified.clone().any(|s| s.phase == "challenge");
+        let avg_ai = (verified.map(|s| usize::from(s.score)).sum::<usize>() / count) as u8;
+        let entry = map.entry((node_key, key)).or_insert_with(|| Acc {
             exit_ip: p.exit_ip.clone(),
             count: 0,
             sum_ai: 0,
@@ -106,7 +134,7 @@ pub(crate) fn compute_node_eval_stats(points: &[EvalHistoryPoint]) -> Vec<NodeEv
         entry.count += 1;
         entry.sum_ai += u64::from(avg_ai);
         entry.sum_net += u64::from(p.network_score);
-        if p.cf_challenged {
+        if challenge {
             entry.waf_hits += 1;
         }
         entry.exit_ip = p.exit_ip.clone().or_else(|| entry.exit_ip.clone());
@@ -116,7 +144,7 @@ pub(crate) fn compute_node_eval_stats(points: &[EvalHistoryPoint]) -> Vec<NodeEv
 
     let mut stats: Vec<NodeEvalStats> = map
         .into_iter()
-        .map(|(node_name, acc)| NodeEvalStats {
+        .map(|((_, node_name), acc)| NodeEvalStats {
             node_name,
             exit_ip: acc.exit_ip,
             sample_count: acc.count,
@@ -135,112 +163,6 @@ pub(crate) fn compute_node_eval_stats(points: &[EvalHistoryPoint]) -> Vec<NodeEv
             .then_with(|| a.node_name.cmp(&b.node_name))
     });
     stats
-}
-
-pub(crate) fn select_preferred_ai_group(proxies: &ProxiesSnapshot) -> Option<(String, Option<String>, Vec<String>)> {
-    let mut selectors: Vec<_> = proxies
-        .groups
-        .iter()
-        .filter(|g| g.group_type.eq_ignore_ascii_case("selector") && g.all.len() >= 2)
-        .collect();
-    selectors.sort_by_key(|g| {
-        let low = g.name.to_ascii_lowercase();
-        if low.contains("ai") {
-            0
-        } else if low.contains("manual") || low.contains("proxy") || low.contains("节点") {
-            1
-        } else if low == "global" {
-            3
-        } else {
-            2
-        }
-    });
-    selectors
-        .first()
-        .map(|g| (g.name.clone(), g.now.clone(), g.all.clone()))
-}
-
-pub(crate) fn pick_healthiest_candidate(
-    current_node: Option<&str>,
-    candidates: &[String],
-    proxies: &ProxiesSnapshot,
-    node_stats: &[NodeEvalStats],
-    threshold: u8,
-) -> Option<String> {
-    let usable: Vec<&String> = candidates
-        .iter()
-        .filter(|name| {
-            let upper = name.to_ascii_uppercase();
-            upper != "DIRECT"
-                && upper != "REJECT"
-                && current_node.is_none_or(|cur| cur != name.as_str())
-        })
-        .collect();
-
-    if usable.is_empty() {
-        return None;
-    }
-
-    // Tier 1: Prefer candidate with proven 24h empirical AI score >= threshold & low WAF rate
-    let mut hist_candidates: Vec<(&String, &NodeEvalStats)> = usable
-        .iter()
-        .filter_map(|&name| {
-            let st = node_stats.iter().find(|s| s.node_name == *name)?;
-            if st.avg_ai_score >= threshold && st.waf_trigger_rate < 0.5 {
-                Some((name, st))
-            } else {
-                None
-            }
-        })
-        .collect();
-    if !hist_candidates.is_empty() {
-        hist_candidates.sort_by(|a, b| {
-            b.1.avg_ai_score
-                .cmp(&a.1.avg_ai_score)
-                .then_with(|| {
-                    a.1.waf_trigger_rate
-                        .partial_cmp(&b.1.waf_trigger_rate)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-        });
-        return Some(hist_candidates[0].0.clone());
-    }
-
-    // Tier 2: Fallback to live reachable candidate with lowest measured delay_ms
-    let mut live_candidates: Vec<(&String, u64)> = usable
-        .iter()
-        .filter_map(|&name| {
-            let info = proxies.nodes.get(name)?;
-            if info.alive == Some(false) {
-                return None;
-            }
-            let ms = info.delay_ms?;
-            if ms > 0 { Some((name, ms)) } else { None }
-        })
-        .collect();
-    if !live_candidates.is_empty() {
-        live_candidates.sort_by_key(|(_, ms)| *ms);
-        return Some(live_candidates[0].0.clone());
-    }
-
-    // Tier 3: Any alternative leaf node not marked dead
-    usable
-        .into_iter()
-        .find(|name| proxies.nodes.get(name.as_str()).is_none_or(|n| n.alive != Some(false)))
-        .cloned()
-}
-
-fn worst_core_ai_pillar(report: &AiReadinessReport) -> (&'static str, u8) {
-    let pillars = [
-        ("Claude", report.claude_score),
-        ("GPT", report.gpt_score),
-        ("Gemini", report.gemini_score),
-        ("Antigravity", report.antigravity_score),
-    ];
-    pillars
-        .into_iter()
-        .min_by_key(|(_, score)| *score)
-        .unwrap_or(("AI", report.risk_score))
 }
 
 impl Orchestrator {
@@ -271,6 +193,7 @@ impl Orchestrator {
             let mut guard = self.data.write().await;
             vault::save_json_atomic(&guard.paths.scoring_policy_file, &doc)?;
             guard.scoring_policy = doc.clone();
+            self.invalidate_eval_route(&mut guard);
             Self::build_eval_state_locked(&guard)
         };
         let _ = self.eval_state_tx.send(eval_state);
@@ -334,6 +257,7 @@ impl Orchestrator {
             let mut guard = self.data.write().await;
             vault::save_json_atomic(&guard.paths.scoring_policy_file, &doc)?;
             guard.scoring_policy = doc.clone();
+            self.invalidate_eval_route(&mut guard);
             guard.state.settings.scoring_policy_url = Some(trimmed);
             vault::save_json_atomic(&guard.paths.settings_file, &guard.state.settings)?;
             Self::build_eval_state_locked(&guard)
@@ -357,6 +281,7 @@ impl Orchestrator {
                 let _ = std::fs::remove_file(&guard.paths.scoring_policy_file);
             }
             guard.scoring_policy = doc.clone();
+            self.invalidate_eval_route(&mut guard);
             Self::build_eval_state_locked(&guard)
         };
         let _ = self.eval_state_tx.send(eval_state);
@@ -368,32 +293,13 @@ impl Orchestrator {
         &self,
         mode: ScoringProfileMode,
     ) -> RouteResult<EvalStateSnapshot> {
+        let _op = self.op_lock.lock().await;
         let mut settings = self.get_settings().await;
         settings.scoring_profile_mode = mode;
-        self.update_settings(settings).await?;
+        self.update_settings_locked(settings).await?;
         let state = self.get_eval_state().await;
         let _ = self.eval_state_tx.send(state.clone());
         self.eval_trigger.notify_one();
-        Ok(state)
-    }
-
-    pub async fn set_ai_guard_config(
-        &self,
-        mut guard_cfg: AutoGuardConfig,
-    ) -> RouteResult<EvalStateSnapshot> {
-        guard_cfg.threshold = guard_cfg.threshold.clamp(30, 90);
-        guard_cfg.consecutive_breaches = guard_cfg.consecutive_breaches.clamp(1, 5);
-        let mut settings = self.get_settings().await;
-        settings.ai_guard = guard_cfg.clone();
-        self.update_settings(settings).await?;
-        let state = {
-            let mut guard = self.data.write().await;
-            if !guard_cfg.enabled {
-                guard.consecutive_guard_breaches = 0;
-            }
-            Self::build_eval_state_locked(&guard)
-        };
-        let _ = self.eval_state_tx.send(state.clone());
         Ok(state)
     }
 
@@ -412,141 +318,15 @@ impl Orchestrator {
     pub async fn clear_eval_history(&self) -> RouteResult<EvalHistorySnapshot> {
         let _op = self.op_lock.lock().await;
         let mut guard = self.data.write().await;
-        guard.eval_history = StoredEvalHistory::default();
+        let mut cleared = StoredEvalHistory::default();
+        cleared.persist(&guard.paths.eval_history_file)?;
+        guard.eval_history = cleared;
         guard.last_guard_event = None;
+        guard.ai_guard.advice = None;
         guard.consecutive_guard_breaches = 0;
-        vault::save_json_atomic(&guard.paths.eval_history_file, &guard.eval_history)?;
         let eval_state = Self::build_eval_state_locked(&guard);
         let _ = self.eval_state_tx.send(eval_state);
         Ok(EvalHistorySnapshot::default())
-    }
-
-    /// Appends a 24h evaluation history point and runs the Engine v3.0 Smart Guard closed loop.
-    pub(crate) async fn record_history_and_run_guard(
-        &self,
-        report: &AiReadinessReport,
-    ) -> Option<AutoGuardEvent> {
-        // Resolve currently active AI node (non-fatal if kernel is stopped)
-        let live_proxies = if self.snapshot_rx.borrow().kernel_ready {
-            self.get_proxies().await.ok()
-        } else {
-            None
-        };
-        let active_ai_group = live_proxies
-            .as_ref()
-            .and_then(select_preferred_ai_group);
-        let active_ai_node = active_ai_group
-            .as_ref()
-            .and_then(|(_, now, _)| now.clone());
-
-        let point = EvalHistoryPoint {
-            timestamp: report.generated_at.clone(),
-            exit_ip: report.exit_geo.as_ref().map(|g| g.ip.clone()),
-            country_code: report
-                .exit_geo
-                .as_ref()
-                .and_then(|g| g.country_code.clone()),
-            active_ai_node: active_ai_node.clone(),
-            network_score: report.network_score,
-            claude_score: report.claude_score,
-            gpt_score: report.gpt_score,
-            gemini_score: report.gemini_score,
-            antigravity_score: report.antigravity_score,
-            avg_latency_ms: report.avg_latency_ms,
-            cf_challenged: report.services.iter().any(|s| s.cf_challenged),
-            scoring_mode: report.scoring_mode,
-        };
-
-        let (guard_cfg, node_stats, breaches_now, in_cooldown, routing_mode, kernel_ready) = {
-            let mut guard = self.data.write().await;
-            guard.eval_history.points.push(point);
-            prune_history(&mut guard.eval_history, Utc::now());
-            let _ = vault::save_json_atomic(&guard.paths.eval_history_file, &guard.eval_history);
-
-            let cfg = guard.state.settings.ai_guard.clone();
-            let (_, worst_score) = worst_core_ai_pillar(report);
-            if cfg.enabled && worst_score < cfg.threshold {
-                guard.consecutive_guard_breaches =
-                    guard.consecutive_guard_breaches.saturating_add(1);
-            } else {
-                guard.consecutive_guard_breaches = 0;
-            }
-            let cooldown = guard
-                .last_guard_action_at
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(GUARD_COOLDOWN_SECS));
-            let stats = compute_node_eval_stats(&guard.eval_history.points);
-            (
-                cfg,
-                stats,
-                guard.consecutive_guard_breaches,
-                cooldown,
-                guard.snapshot.routing_mode,
-                guard.snapshot.kernel_ready,
-            )
-        };
-
-        if !guard_cfg.enabled
-            || breaches_now < guard_cfg.consecutive_breaches
-            || in_cooldown
-        {
-            return None;
-        }
-
-        let (worst_service, worst_score) = worst_core_ai_pillar(report);
-        let now_iso = Utc::now().to_rfc3339();
-        let event_id = format!("guard-{}", Utc::now().timestamp_millis());
-
-        let mut event = AutoGuardEvent {
-            id: event_id,
-            kind: "alert".to_string(),
-            group_name: active_ai_group.as_ref().map(|(g, _, _)| g.clone()),
-            from_node: active_ai_node.clone(),
-            to_node: None,
-            worst_service: worst_service.to_string(),
-            worst_score,
-            threshold: guard_cfg.threshold,
-            message: format!(
-                "智能守护预警：{worst_service} 连续 {breaches_now} 次跌至 {worst_score} 分（低于阈值 {}）",
-                guard_cfg.threshold
-            ),
-            timestamp: now_iso,
-        };
-
-        // Optional closed-loop automatic failover to the healthiest alternative node
-        if guard_cfg.auto_switch
-            && kernel_ready
-            && routing_mode != RoutingMode::Direct
-            && let (Some(proxies), Some((group_name, cur_now, all_members))) =
-                (live_proxies.as_ref(), active_ai_group.as_ref())
-            && let Some(target_node) = pick_healthiest_candidate(
-                cur_now.as_deref(),
-                all_members,
-                proxies,
-                &node_stats,
-                guard_cfg.threshold,
-            )
-            && self.select_proxy(group_name, &target_node).await.is_ok()
-        {
-            event.kind = "auto_switched".to_string();
-            event.to_node = Some(target_node.clone());
-            event.message = format!(
-                "智能守护已自动切换：{worst_service} 连续 {breaches_now} 次低于 {} 分，已将「{group_name}」从 {} 切换至 {target_node}",
-                guard_cfg.threshold,
-                cur_now.as_deref().unwrap_or("当前节点")
-            );
-        }
-
-        {
-            let mut guard = self.data.write().await;
-            guard.last_guard_action_at = Some(Instant::now());
-            guard.consecutive_guard_breaches = 0;
-            guard.last_guard_event = Some(event.clone());
-            guard.eval_history.guard_events.push(event.clone());
-            prune_history(&mut guard.eval_history, Utc::now());
-            let _ = vault::save_json_atomic(&guard.paths.eval_history_file, &guard.eval_history);
-        }
-
-        Some(event)
     }
 
     /// Deep per-service empirical detail report (RDAP native/broadcast IP, RIPEstat RPKI & BGP
@@ -558,7 +338,7 @@ impl Orchestrator {
         force: bool,
     ) -> RouteResult<AiServiceDetailReport> {
         let port = self.active_mixed_port_nonblocking();
-        let (exit_ip, cached_geo, cf_cc, cf_colo) = {
+        let (route, exit_ip, cached_geo, cf_cc, cf_colo) = {
             let guard = self.data.read().await;
             let rep = guard.cached_ai_report.as_ref();
             let svc = rep.and_then(|r| r.services.iter().find(|s| s.id == service_id));
@@ -577,7 +357,7 @@ impl Orchestrator {
             let colo = svc
                 .and_then(|s| s.exit_colo.clone())
                 .or_else(|| rep.and_then(|r| r.cloudflare_colo.clone()));
-            (ip, geo, cc, colo)
+            (guard.eval_route, ip, geo, cc, colo)
         };
 
         let cache_key = format!(
@@ -609,6 +389,12 @@ impl Orchestrator {
 
         {
             let mut guard = self.data.write().await;
+            if guard.eval_route != route {
+                return Err(RouteError::new(
+                    FailureStage::NetProbe,
+                    "Network route changed during evaluation",
+                ));
+            }
             let actual_key = format!(
                 "{}:{}",
                 report.exit_ip.as_deref().unwrap_or("auto"),
@@ -617,65 +403,74 @@ impl Orchestrator {
             guard
                 .service_detail_cache
                 .insert(actual_key, (Instant::now(), report.clone()));
-            guard
-                .service_detail_cache
-                .retain(|_, (ts, _)| ts.elapsed() < Duration::from_secs(SERVICE_DETAIL_CACHE_TTL_SECS));
+            guard.service_detail_cache.retain(|_, (ts, _)| {
+                ts.elapsed() < Duration::from_secs(SERVICE_DETAIL_CACHE_TTL_SECS)
+            });
         }
 
         Ok(report)
     }
 
-    /// One-click repair helper: switches `AI-Exit` (or primary selector group) to the healthiest
-    /// alternative candidate based on 24h empirical history or lowest live delay.
-    pub async fn switch_ai_group_to_best_node(&self) -> RouteResult<String> {
-        if !self.snapshot_rx.borrow().kernel_ready {
-            return Err(RouteError::new(
+    /// This shortcut is manual. Never guess a proxy group from its name or latency.
+    pub async fn switch_ai_group_to_best_node(&self, expected: &str) -> RouteResult<String> {
+        let _op = self.op_lock.lock().await;
+        let stale = || {
+            RouteError::new(
                 FailureStage::ApiProbe,
-                "sing-box 内核未启动，请先启动代理后再切换节点",
-            ));
-        }
-        let proxies = self.get_proxies().await?;
-        let Some((group_name, cur_now, all_members)) = select_preferred_ai_group(&proxies) else {
-            return Err(RouteError::new(
-                FailureStage::ApiProbe,
-                "未找到可切换的 AI 或主策略组（需至少包含 2 个节点）",
-            ));
-        };
-        let (node_stats, threshold) = {
-            let guard = self.data.read().await;
-            (
-                compute_node_eval_stats(&guard.eval_history.points),
-                guard.state.settings.ai_guard.threshold,
+                "暂无经验证的候选节点，请在代理节点中手动选择",
             )
         };
-        let Some(target) = pick_healthiest_candidate(
-            cur_now.as_deref(),
-            &all_members,
-            &proxies,
-            &node_stats,
-            threshold,
-        ) else {
-            return Err(RouteError::new(
-                FailureStage::ApiProbe,
-                format!("策略组「{group_name}」暂无其他可用备选节点"),
-            ));
-        };
-
-        self.select_proxy(&group_name, &target).await?;
-        Ok(format!(
-            "已将「{group_name}」从 {} 切换至 {target}，正在自动复测",
-            cur_now.as_deref().unwrap_or("当前节点")
-        ))
+        let route = self.data.read().await.eval_route;
+        let path = self.guard_path(route).await.ok_or_else(stale)?;
+        let data = self.data.read().await;
+        let advice = data.ai_guard.advice.as_ref().ok_or_else(stale)?;
+        let candidate = advice.candidate.clone().ok_or_else(stale)?;
+        if data.eval_running
+            || data.eval_route != route
+            || advice.reason != "suggest"
+            || advice.id != expected
+            || !path.confirms(&data, advice, &candidate)
+        {
+            return Err(stale());
+        }
+        drop(data);
+        self.select_proxy_locked(&path.group, &candidate).await?;
+        Ok(format!("已手动切换到 {candidate}，自动切换已暂停"))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core_model::{ProxyGroupInfo, ProxyNodeInfo};
+    use core_model::RoutingMode;
 
-    #[test]
-    fn prunes_stale_history_and_computes_node_stats() {
+    #[tokio::test]
+    async fn route_generation_ignores_unrelated_snapshots_but_tracks_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::vault::VaultPaths::from_root(dir.path().into()).unwrap();
+        let app = Orchestrator::open_with_paths(paths).unwrap();
+        let mut events = app.subscribe_eval_state();
+        let mut data = app.data.write().await;
+        let original = data.eval_route;
+        app.publish_locked(&mut data);
+        assert_eq!(data.eval_route, original);
+        assert!(events.try_recv().is_err());
+
+        data.eval_running = true;
+        for mode in [RoutingMode::Global, RoutingMode::Rule] {
+            data.snapshot.routing_mode = mode;
+            app.publish_locked(&mut data);
+            let event = events.try_recv().unwrap();
+            assert!(event.running && event.report.is_none());
+        }
+        assert_ne!(data.eval_route, original);
+        let before_node = data.eval_route;
+        app.invalidate_eval_route(&mut data);
+        assert_ne!(data.eval_route, before_node);
+    }
+
+    #[tokio::test]
+    async fn prunes_stale_history_and_computes_node_stats() {
         let now = Utc::now();
         let old_ts = (now - chrono::Duration::hours(30)).to_rfc3339();
         let fresh_ts = (now - chrono::Duration::minutes(10)).to_rfc3339();
@@ -686,6 +481,8 @@ mod tests {
                     timestamp: old_ts,
                     exit_ip: Some("1.1.1.1".into()),
                     country_code: Some("US".into()),
+                    node_key: None,
+                    samples: vec![],
                     active_ai_node: Some("Old-Node".into()),
                     network_score: 90,
                     claude_score: 90,
@@ -700,6 +497,13 @@ mod tests {
                     timestamp: fresh_ts.clone(),
                     exit_ip: Some("2.2.2.2".into()),
                     country_code: Some("SG".into()),
+                    node_key: Some("SG-01".into()),
+                    samples: vec![core_model::probe::ServiceSample {
+                        verified: true,
+                        score: 62,
+                        phase: "challenge".into(),
+                        ..Default::default()
+                    }],
                     active_ai_node: Some("SG-01".into()),
                     network_score: 60,
                     claude_score: 50,
@@ -714,6 +518,13 @@ mod tests {
                     timestamp: fresh_ts,
                     exit_ip: Some("3.3.3.3".into()),
                     country_code: Some("US".into()),
+                    node_key: Some("US-Res".into()),
+                    samples: vec![core_model::probe::ServiceSample {
+                        verified: true,
+                        score: 94,
+                        phase: "http".into(),
+                        ..Default::default()
+                    }],
                     active_ai_node: Some("US-Res".into()),
                     network_score: 94,
                     claude_score: 96,
@@ -725,14 +536,36 @@ mod tests {
                     scoring_mode: ScoringProfileMode::Balanced,
                 },
             ],
-            guard_events: Vec::new(),
+            ..Default::default()
         };
 
+        let dir = tempfile::tempdir().unwrap();
+        let paths = vault::VaultPaths::from_root(dir.path().into()).unwrap();
+        hist.persist(&paths.eval_history_file).unwrap();
+        let app = Orchestrator::open_with_paths(paths.clone()).unwrap();
+        let read = || {
+            vault::load_json_or_default::<StoredEvalHistory>(&paths.eval_history_file)
+                .unwrap()
+                .points
+                .len()
+        };
+        {
+            let mut data = app.data.write().await;
+            expire(&mut data, Utc::now()).unwrap();
+            assert_eq!(read(), 2);
+            expire(&mut data, now + chrono::Duration::hours(25)).unwrap();
+            assert_eq!(read(), 0);
+            assert!(data.eval_history.points.is_empty());
+        }
         let mut future = hist.points[0].clone();
         future.timestamp = (now + chrono::Duration::minutes(1)).to_rfc3339();
         hist.points.push(future);
         prune_history(&mut hist, now);
-        assert_eq!(hist.points.len(), 2, "only samples in the last 24h are valid");
+        assert_eq!(
+            hist.points.len(),
+            2,
+            "only samples in the last 24h are valid"
+        );
 
         let stats = compute_node_eval_stats(&hist.points);
         assert_eq!(stats.len(), 2);
@@ -741,79 +574,5 @@ mod tests {
         assert_eq!(stats[0].waf_trigger_rate, 0.0);
         assert_eq!(stats[1].node_name, "SG-01");
         assert_eq!(stats[1].waf_trigger_rate, 1.0);
-    }
-
-    #[test]
-    fn guard_picks_highest_historical_ai_node_or_fastest_live_fallback() {
-        let mut nodes = HashMap::new();
-        nodes.insert(
-            "SG-Vultr".into(),
-            ProxyNodeInfo {
-                name: "SG-Vultr".into(),
-                node_type: "hysteria2".into(),
-                udp: Some(true),
-                delay_ms: Some(80),
-                alive: Some(true),
-            },
-        );
-        nodes.insert(
-            "US-Res".into(),
-            ProxyNodeInfo {
-                name: "US-Res".into(),
-                node_type: "vless".into(),
-                udp: Some(true),
-                delay_ms: Some(240),
-                alive: Some(true),
-            },
-        );
-        nodes.insert(
-            "JP-Fast".into(),
-            ProxyNodeInfo {
-                name: "JP-Fast".into(),
-                node_type: "hysteria2".into(),
-                udp: Some(true),
-                delay_ms: Some(120),
-                alive: Some(true),
-            },
-        );
-        let proxies = ProxiesSnapshot {
-            groups: vec![ProxyGroupInfo {
-                name: "AI-Exit".into(),
-                group_type: "Selector".into(),
-                now: Some("SG-Vultr".into()),
-                all: vec!["SG-Vultr".into(), "US-Res".into(), "JP-Fast".into()],
-            }],
-            nodes,
-        };
-        let stats = vec![NodeEvalStats {
-            node_name: "US-Res".into(),
-            exit_ip: Some("73.15.20.1".into()),
-            sample_count: 3,
-            avg_ai_score: 94,
-            avg_network_score: 92,
-            waf_trigger_rate: 0.0,
-            last_ai_score: 95,
-            last_seen: Utc::now().to_rfc3339(),
-        }];
-
-        // With 24h history, US-Res (94 pts) beats JP-Fast even though JP-Fast has lower RTT
-        let picked = pick_healthiest_candidate(
-            Some("SG-Vultr"),
-            &proxies.groups[0].all,
-            &proxies,
-            &stats,
-            60,
-        );
-        assert_eq!(picked.as_deref(), Some("US-Res"));
-
-        // Without history, fastest live alternative (JP-Fast, 120ms) is chosen
-        let fallback = pick_healthiest_candidate(
-            Some("SG-Vultr"),
-            &proxies.groups[0].all,
-            &proxies,
-            &[],
-            60,
-        );
-        assert_eq!(fallback.as_deref(), Some("JP-Fast"));
     }
 }

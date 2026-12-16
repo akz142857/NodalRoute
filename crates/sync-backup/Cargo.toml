@@ -7,7 +7,6 @@ edition.workspace = true
 core-model = { path = "../core-model" }
 base64.workspace = true
 chrono.workspace = true
-regex.workspace = true
 reqwest.workspace = true
 ring.workspace = true
 security-framework.workspace = true

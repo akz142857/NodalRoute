@@ -69,6 +69,11 @@ window.__TAURI_INTERNALS__ = {
       case "plugin:event|listen": listeners[arg.event] = callbacks[arg.handler]; return arg.handler;
       case "plugin:event|unlisten": return;
       case "get_snapshot": return window.snap;
+      case "check_embedded_support": return {version:"1.14.9",accepted:true};
+      case "inspect_local_network": return {hostname:"test",routes:[],dns_servers:[],interfaces:[],mitm_check:{status:"ok",summary:"ok"}};
+      case "inspect_tailscale": return {installed:false,running:false,conflict_warnings:[],peers:[],self_ips:[]};
+      case "managed_rule_status": return {sources:[{identity:"sample",tag:"geoip-cn",host:"example.org",proxy:false}],
+        running:false,loaded:false,record:null,route:0,tun_busy:false};
       case "get_settings":
         if (window.failLoad) throw {message:"模拟读取失败"};
         return structuredClone(window.settings);
@@ -112,6 +117,7 @@ window.__TAURI_INTERNALS__ = {
           provenance:Array.from({length:window.largeList ? 10000 : 1}, (_,i) =>
             ({index:i,section:"route.rules",summary:i ? "item-"+i : "rule-"+arg.profileId,origin:{origin:"raw_profile"}}))};
       }
+      case "get_connection_count": return 0;
       case "get_connections": return {connections:[], upload_total:0, download_total:0};
       case "get_proxies": return {groups:[], nodes:{}};
       case "stop_kernel": throw {message:"模拟停止失败 " + "x".repeat(400)};
@@ -163,6 +169,112 @@ def check_scroll(page, panel, *, expect_scroll=True):
         panel.evaluate("el => el.scrollTop = 0")
 
 
+def check_setup_alignment(*buttons):
+    for button in buttons:
+        expect(button).to_be_in_viewport(ratio=1)
+    boxes = [button.bounding_box() for button in buttons]
+    centers = [box["y"] + box["height"] / 2 for box in boxes]
+    assert max(centers) - min(centers) <= 0.5, boxes
+    assert all(a["x"] + a["width"] < b["x"] for a, b in zip(boxes, boxes[1:])), boxes
+
+
+def check_overview_signal(page, capture):
+    signal = page.locator(".overview-signal")
+    chart = page.locator(".traffic-chart")
+    expect(signal).to_have_attribute("data-grade", "1")  # An 85 network score includes IP risk. Jitter is high.
+    page.evaluate("""() => {
+      window.quality = (ms, jitter, extra={}) => publish("eval-state", {
+        running:false,interval_mins:5,report:{generated_at:new Date().toISOString(), via_proxy:true,
+          avg_latency_ms:ms, jitter_ms:jitter, network_score:35, services:[{
+            id:"openai",score:60,endpoints:[{host:"api.openai.com",reachable:true,latency_ms:ms}]}], ...extra}
+      });
+      for (let i=0; i<60; i++) publish("telemetry",{kind:"traffic",
+        down:Math.round(1100000*(1+Math.sin(i*.41))**2),up:Math.round(430000*(1+Math.cos(i*.57))**2)});
+    }""")
+    for ms, jitter, grade in [(180, 5, "5"), (460, 15, "4"), (510, 36, "3"), (910, 85, "2"), (1501, 8, "1")]:
+        page.evaluate("([ms,j]) => quality(ms,j)", [ms, jitter])
+        expect(signal).to_have_attribute("data-grade", grade)
+        expect(signal.locator("circle.lit")).to_have_count(int(grade))
+    for extra in [{"via_proxy": False}, {"generated_at": "2000-01-01T00:00:00Z"}, {"avg_latency_ms": None}]:
+        page.evaluate("extra => quality(120,4,extra)", extra)
+        expect(signal).to_have_attribute("data-grade", "0")
+    page.evaluate("quality(210,5)")
+    expect(signal).to_have_attribute("data-grade", "5")
+    expect(chart).to_be_enabled()
+    expect(chart.locator("svg .traffic-up")).to_have_count(1)
+    expect(chart.locator("svg .traffic-down")).to_have_count(1)
+    assert page.locator(".overview-hero").evaluate("el=>el.getAnimations({subtree:true}).length") == 0
+    page.set_viewport_size({"width":1080,"height":920})
+    capture("quality-wave")
+    def check_curve():
+        assert chart.locator("svg defs path").evaluate_all("""paths => paths.length===2 && paths.every(p => {
+          const width = p.ownerSVGElement.getBoundingClientRect().width, length=p.getTotalLength();
+          const positions = Array.from({length:100}, (_,i)=>p.getPointAtLength(i*length/99).x);
+          return positions[0] >= 0 && Math.abs(positions[99] - (width - 7)) < 0.1
+            && positions.every((x,i) => !i || x >= positions[i-1]);
+        })""")
+    check_curve()
+    signal.locator("button").click()
+    expect(signal).to_contain_text("127.0.0.1:7891")
+    signal.locator("button").click()
+    chart.focus()
+    page.keyboard.press("Enter")
+    slider = page.get_by_role("slider", name="历史采样位置")
+    expect(slider).to_have_attribute("max", "47")
+    expect(slider).to_be_focused()
+    page.keyboard.press("Home")
+    expect(slider).to_have_value("0")
+    old = page.locator(".traffic-values").inner_text()
+    page.evaluate('publish("telemetry",{kind:"traffic",down:8192,up:2048})')
+    assert page.locator(".traffic-values").inner_text() == old
+    capture("quality-history")
+    check_curve()
+    page.keyboard.press("Escape")
+    expect(chart).to_be_focused()
+    expect(page.locator(".traffic-values")).to_contain_text("8.0 KB/s")
+    page.mouse.move(0, 0)
+    page.emulate_media(color_scheme="light", reduced_motion="no-preference")
+    page.evaluate("quality(244,6)")
+    page.wait_for_function("""() => document.querySelector(".signal-icon")
+      .getAnimations({subtree:true}).some(a=>a.animationName==='signal-reveal')""")
+    # The glass settles even if traffic continues. Repeated samples still displace old peaks.
+    crystal = signal.locator(".signal-icon")
+    assert crystal.evaluate("""el => el.getAnimations({subtree:true})
+        .every(a=>a.effect.getComputedTiming().endTime <= 2800)""")
+    page.evaluate("""() => {
+      window.sameRate = () => publish('telemetry',{kind:'traffic',down:51200,up:10240});
+      for(let i=0;i<47;i++) sameRate();
+    }""")
+    path = chart.locator("svg .traffic-down defs path")
+    old_line = path.get_attribute("d")
+    page.evaluate("sameRate()")
+    expect(path).not_to_have_attribute("d", old_line)
+    page.wait_for_function("""() => !document.querySelector(".overview-hero").getAnimations({subtree:true}).length""")
+    page.evaluate("""async () => {
+      for(let i=0;i<60;i++) { sameRate(); await Promise.resolve(); }
+      publish('telemetry',{kind:'memory',inuse:7684321});
+    }""")
+    assert chart.evaluate("el=>el.getAnimations({subtree:true}).length") == 0
+    page.evaluate("publish('telemetry',{kind:'traffic',down:65536,up:8192})")
+    expect(page.locator(".traffic-values")).to_contain_text("64.0 KB/s")
+    page.evaluate("quality(460,15)")
+    page.wait_for_function("""() => document.querySelector(".signal-icon")
+      .getAnimations({subtree:true}).some(a=>a.animationName==='signal-reveal')""")
+    page.keyboard.press("Meta+2")
+    expect(page.locator(".traffic-wave")).to_have_count(0)
+    expect(signal).not_to_have_attribute("data-visible", "true")
+    assert crystal.evaluate("el=>el.getAnimations({subtree:true}).every(a=>!a.animationName)")
+    page.keyboard.press("Meta+1")
+    expect(chart).to_be_visible()
+    page.evaluate("quality(210,5)")
+    page.evaluate("""() => {for(let i=0;i<48;i++) publish("telemetry",{kind:"traffic",down:0,up:0})}""")
+    expect(chart).to_be_disabled()
+    expect(signal).to_have_attribute("data-grade", "5")
+    page.evaluate('publish("eval-state",{interval_mins:5,running:true,report:null})')
+    expect(signal).to_have_attribute("data-grade", "0")
+    page.emulate_media(color_scheme="dark", reduced_motion="reduce")
+
+
 def check_interface(page, capture):
     page.set_viewport_size({"width": 1080, "height": 920})
     page.emulate_media(color_scheme="dark", reduced_motion="reduce")
@@ -206,7 +318,18 @@ def check_interface(page, capture):
     page.reload()
     expect(page.get_by_role("button", name="Start Proxy", exact=True)).to_be_visible()
     expect(root).to_have_css("color-scheme", "dark")
+    page.goto("https://app.test/?setup")
+    actions = [page.get_by_role("button", name=label, exact=True)
+               for label in ("Download Core", "Import Profile", "Start Proxy")]
+    check_setup_alignment(*actions)
+    capture("setup-en-dark")
     page.set_viewport_size({"width": 880, "height": 600})
+    check_setup_alignment(*actions)
+    assert page.locator(".overview-hero h1").evaluate(
+        "el => el.clientHeight <= Math.ceil(parseFloat(getComputedStyle(el).lineHeight))")
+    capture("setup-en-narrow")
+    page.goto("https://app.test/")
+    expect(page.get_by_role("button", name="Start Proxy", exact=True)).to_be_visible()
     for key, title in enumerate(["Overview", "Proxies", "Subscriptions", "Route Overrides",
                                  "Network Tests", "Local Network", "Activity"], 1):
         page.keyboard.press(f"Meta+{key}")
@@ -273,11 +396,13 @@ def smoke(page):
     expect(download).to_be_enabled()
     expect(importing).to_be_enabled()
     expect(start).to_be_disabled()
+    check_setup_alignment(download, importing, start)
     capture("setup")
     page.get_by_text("NodalRoute 待机中", exact=True).click(button="right")
     assert page.evaluate("pageMenuBlocked")
     page.set_viewport_size({"width": 1060, "height": 720})
     page.emulate_media(color_scheme="dark", reduced_motion="reduce")
+    check_setup_alignment(download, importing, start)
     capture("setup-dark")
     download.click()
     expect(page.get_by_role("button", name="正在下载…")).to_be_disabled()
@@ -289,6 +414,7 @@ def smoke(page):
     expect(download).to_have_count(0)
     expect(importing).to_be_enabled()
     expect(start).to_be_disabled()
+    check_setup_alignment(importing, start)
     importing.click()
     page.get_by_role("button", name="示例配置", exact=True).click()
     expect(page.get_by_role("button", name="线路 1的更多操作")).to_be_visible()
@@ -307,6 +433,7 @@ def smoke(page):
     expect(download).to_be_visible()
     expect(importing).to_have_count(0)
     expect(start).to_be_disabled()
+    check_setup_alignment(download, start)
     privacy = page.get_by_role("button", name="隐藏公网 IP")
     privacy.click()
     expect(privacy).to_have_attribute("aria-pressed", "true")
@@ -363,9 +490,23 @@ def smoke(page):
     expect(page.get_by_text("每 6 小时检查", exact=False)).to_be_visible()
     expect(page.get_by_text("example.org", exact=True)).to_be_visible()
     expect(page.get_by_text("private-path", exact=False)).to_have_count(0)
+    page.get_by_text("管理一个 HTTPS 来源",exact=False).click()
+    trust = page.get_by_role("button", name="信任来源并验证")
+    expect(trust).to_be_disabled()
+    page.get_by_label("应命中的域名或 IP",exact=True).fill("control.invalid")
+    expect(trust).to_be_disabled()
+    page.get_by_label("应命中的域名或 IP",exact=True).fill("CONTROL.INVALID")
+    expect(trust).to_be_disabled()
+    expect(page.get_by_text("两个样例不能相同。")).to_be_visible()
+    page.get_by_label("应命中的域名或 IP",exact=True).fill("hit.invalid")
+    expect(trust).to_be_enabled()
+    assert count("stage_managed_rule") == 0
     capture("rules-sources")
     page.get_by_role("button", name=re.compile("^规则清单")).click()
     page.evaluate("window.finishFirst(); window.delayFirst=false")
+    page.get_by_role("button", name="开发依赖", exact=True).click()
+    expect(page.get_by_role("button", name="保存规则", exact=True)).to_be_disabled()
+    expect(page.get_by_text("当前预览中没有对应的出口策略组",exact=False)).to_be_visible()
     page.get_by_title("编辑规则", exact=True).first.click()
     expect(page.locator("textarea:visible").first).to_have_value(re.compile("port: 443"))
     expect(page.get_by_text("rule-p2", exact=True)).to_be_visible()
@@ -404,7 +545,7 @@ def smoke(page):
     page.evaluate("""publish("snapshot",{...snap,revision:3,kernel:{status:"running",pid:6,
         started_at:"t",kernel_version:"1.13",mixed_port:7891},kernel_ready:true});
         publish("snapshot",{...snap,revision:2})""")
-    expect(page.get_by_text("内核已就绪（尚未接管系统流量）", exact=True)).to_be_visible()
+    expect(page.locator(".overview-signal h1")).to_have_attribute("title", "内核就绪 · 未接管")
     page.emulate_media(color_scheme="dark", reduced_motion="reduce")
     page.evaluate("""Promise.all(document.getAnimations()
       .filter(a=>a.effect?.getTiming().iterations !== Infinity).map(a=>a.finished.catch(()=>{})))""")
@@ -441,6 +582,7 @@ def smoke(page):
         bounds = page.locator(".overview-scroll").evaluate("""el => [
           el.scrollWidth-el.clientWidth, el.scrollHeight-el.clientHeight]""")
         assert bounds == [0, 0], (w, h, bounds)
+    check_overview_signal(page, capture)
     page.set_viewport_size({"width":880,"height":600})
     page.goto("https://app.test/")
     expect(start).to_be_visible()
@@ -560,6 +702,37 @@ def smoke(page):
             settings.get_by_label("内网 DNS 地址").fill("10.0.0.53")
             settings.get_by_label("域名后缀").fill("corp.example")
             capture("settings-internal")
+            scene = settings.get_by_label("场景名称", exact=True)
+            address = settings.get_by_label("内网 DNS 地址", exact=True)
+            suffixes = settings.get_by_label("域名后缀", exact=True)
+            scene.fill("办公")
+            settings.get_by_role("button", name="添加解析器").click()
+            settings.get_by_label("内网 DNS 地址 2", exact=True).fill("[fd00::53]:5353")
+            settings.get_by_label("域名后缀 2", exact=True).fill("git.corp.example")
+            settings.get_by_role("button", name="保留当前配置并新建场景").click()
+            expect(address).to_have_value("")
+            expect(suffixes).to_have_value("")
+            scene.fill("办公")
+            address.fill("192.168.0.53")
+            suffixes.fill("corp.example, home.arpa")
+            switch_scene = settings.get_by_role("button", name="切换场景")
+            expect(switch_scene).to_be_disabled()
+            expect(scene).to_have_attribute("aria-invalid", "true")
+            scene.fill("家庭")
+            switch_scene.click()
+            expect(scene).to_have_value("办公")
+            expect(address).to_have_value("10.0.0.53")
+            expect(settings.get_by_label("域名后缀 2", exact=True)).to_have_value("git.corp.example")
+            expect(settings.get_by_text("corp.example, home.arpa → 192.168.0.53")).to_be_visible()
+            settings.get_by_role("button", name="删除 家庭").click()
+            expect(dialog).to_contain_text("可能使用默认 DNS")
+            page.keyboard.press("Escape")
+            expect(settings.get_by_role("group", name="家庭", exact=True)).to_be_visible()
+            capture("settings-dns-scenes")
+            settings.get_by_role("button", name="删除 内网 DNS 地址 2").click()
+            expect(settings.get_by_label("域名后缀 2", exact=True)).to_have_count(0)
+            switch_scene.click()
+            expect(address).to_have_value("192.168.0.53")
             settings.get_by_label("DNS 解析模式").select_option("fake_ip")
             check_scroll(page, panel)
             settings.get_by_role("button", name="撤销更改").click()
@@ -649,6 +822,14 @@ def smoke(page):
         expect(current).to_contain_text(name)
         expect(current).to_have_attribute("aria-keyshortcuts", f"Meta+{i}")
         expect(page.locator("header[data-tauri-drag-region]").get_by_text(name, exact=True)).to_be_visible()
+    nav("6")
+    page.get_by_text("Tailscale 组网", exact=True).first.click()
+    expect(page.get_by_text("内嵌 Tailscale 兼容性", exact=True)).to_be_visible()
+    assert count("check_embedded_support") == 0
+    page.get_by_role("button", name="离线检查").click()
+    expect(page.get_by_text("配置检查通过，尚未验证登录或互通。", exact=False)).to_be_visible()
+    assert count("check_embedded_support") == 1
+    capture("embedded-check")
     tray = (DIST.parent / "src-tauri/src/tray.rs").read_text()
     page.set_viewport_size({
         axis.lower(): int(re.search(rf"POPOVER_{axis}_LOGICAL: f64 = (\d+)\.0;", tray)[1])

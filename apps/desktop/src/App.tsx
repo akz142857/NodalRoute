@@ -1,3 +1,4 @@
+import { ConfirmSheet } from "./components/ConfirmSheet";
 import { tr, useLanguage } from "./interface";
 import { proxyChangeSummary, recoveryMessage, runningSession, useIpPrivacy, useRuntimeSnapshot } from "./runtime";
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -29,18 +30,21 @@ import type {
   TailscaleStatusReport,
 } from "./types";
 import { OverviewPage } from "./pages/OverviewPage";
+import type { ActivitySubtab } from "./pages/ActivityPage";
 import type { SettingsEntry } from "./pages/SettingsPage";
 import type { LocalNetTab } from "./pages/LocalNetworkPage";
 import type { ProbeSection } from "./components/NetworkProbePanel";
 import type { AiServiceId } from "./components/AiServiceDetailView";
 import { CommandPalette, type CommandPaletteItem } from "./components/CommandPalette";
 import { NotificationHistoryButton, ToastViewport } from "./components/ToastViewport";
+import { recentLogs } from "./logRetention";
 import { pushToast } from "./toastStore";
 import { disposeEvalStore, initEvalStore } from "./evalStore";
 import {
   pushMemorySample,
   pushTrafficSample,
   resetTelemetryStore,
+  useMemoryBytes,
   useTelemetry,
 } from "./telemetryStore";
 
@@ -82,7 +86,7 @@ const HeaderTelemetryPill: React.FC = React.memo(() => {
 
 const SidebarMemoryPill: React.FC = React.memo(() => {
   useLanguage();
-  const { memoryBytes } = useTelemetry();
+  const memoryBytes = useMemoryBytes();
   if (memoryBytes <= 0) return null;
   return (
     <span className="mono text-[10px] text-[var(--ds-text-secondary)]">
@@ -133,11 +137,16 @@ export default function App() {
   const [kernels, setKernels] = useState<KernelVersionRecord[]>([]);
   const [inspectTarget, setInspectTarget] = useState<{ id: string } | null>(null);
 
+  const [connectionCount, setConnectionCount] = useState(0);
   const [conns, setConns] = useState<ConnectionsSnapshot>({
     download_total: 0,
     upload_total: 0,
     connections: [],
   });
+  const [activityTab, setActivityTab] = useState<ActivitySubtab>("connections");
+  const firstLiveLog = useRef<number | null>(null);
+  const clearedThrough = useRef(0);
+  const logsVisible = useRef(false);
   const logQueue = useRef<LogEntry[]>([]);
   const logGeneration = useRef(0);
   const historyLoaded = useRef(false);
@@ -153,6 +162,8 @@ export default function App() {
   const settingsButton = useRef<HTMLButtonElement>(null);
   const returnFocus = useRef<HTMLElement | null>(null);
   const [panicOpen, setPanicOpen] = useState(false);
+  const [flushDnsOpen, setFlushDnsOpen] = useState(false);
+  const requestDnsFlush = useCallback(() => setFlushDnsOpen(true), []);
   const [proxyOptionsOpen, setProxyOptionsOpen] = useState(false);
   const [resettingNetwork, setResettingNetwork] = useState(false);
   const [resetError, setResetError] = useState<string | null>(null);
@@ -172,7 +183,7 @@ export default function App() {
   const connectionSession = runningSession(snapshot);
   const connectionSessionRef = useRef(connectionSession);
   connectionSessionRef.current = connectionSession;
-  const pendingConnections = useRef<{ session: string; task: Promise<void> } | null>(null);
+  const pendingConnections = useRef<{ session: string; details: boolean; task: Promise<void> } | null>(null);
   const snapshotRef = useRef<RuntimeSnapshot>(snapshot);
   snapshotRef.current = snapshot;
   const cmdHoldTimer = useRef<number | null>(null);
@@ -227,6 +238,7 @@ export default function App() {
   const goSubscriptions = useCallback(() => goTab("subscriptions"), [goTab]);
   const clearLogs = useCallback(() => {
     logGeneration.current++;
+    clearedThrough.current = Date.now();
     historyLoaded.current = true;
     logQueue.current = [];
     setLogs([]);
@@ -292,6 +304,10 @@ export default function App() {
 
     api
       .onNavigate((tab) => {
+        if (!disposed && tab === "dns-scene-review") {
+          notify(tr("网络已变化，请在偏好设置中确认内网 DNS 场景。"));
+          return;
+        }
         if (!disposed && tab === "login-error") {
           notify(tr("无法更改登录项，请检查「系统设置」中的登录项与扩展。"));
           return;
@@ -336,16 +352,36 @@ export default function App() {
         } else if (evt.kind === "memory") {
           if (!windowVisibleRef.current) return;
           pushMemorySample(evt.inuse);
-        } else if (evt.kind === "log") {
-          if (!connectionSessionRef.current) return;
-          const queue = logQueue.current;
-          queue.push(evt.entry);
-          if (queue.length >= MAX_LOGS * 2) queue.splice(0, MAX_LOGS);
         }
       })
       .then((fn) => {
         if (disposed) fn();
         else unTel = fn;
+      })
+      .catch(() => {});
+
+    let unLogs: (() => void) | undefined;
+    api
+      .onCoreLogs((evt) => {
+        if (disposed) return;
+        const kernel = snapshotRef.current.kernel;
+        if (!connectionSessionRef.current || kernel.status !== "running" || kernel.api_addr !== evt.api_addr) return;
+        const batch = clearedThrough.current
+          ? evt.entries.filter(entry => Date.parse(entry.timestamp) > clearedThrough.current)
+          : evt.entries;
+        if (!batch.length) return;
+        firstLiveLog.current ??= Date.parse(batch[0].timestamp);
+        if (logsVisible.current) {
+          setLogs(prev => [...prev, ...batch].slice(-MAX_LOGS));
+        } else {
+          const queue = logQueue.current;
+          queue.push(...batch);
+          if (queue.length > MAX_LOGS) queue.splice(0, queue.length - MAX_LOGS);
+        }
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unLogs = fn;
       })
       .catch(() => {});
 
@@ -393,6 +429,7 @@ export default function App() {
       disposed = true;
       unSnap?.();
       unTel?.();
+      unLogs?.();
       unNav?.();
       disposeEvalStore();
       clearKeycaps();
@@ -406,57 +443,80 @@ export default function App() {
   const pollConnections = useCallback(() => {
     const session = connectionSessionRef.current;
     if (!session) return Promise.resolve();
-    if (pendingConnections.current?.session === session) return pendingConnections.current.task;
+    const details = nav === "activity";
+    const pending = pendingConnections.current;
+    if (pending?.session === session && pending.details === details) return pending.task;
 
-    const task = api.getConnections()
+    const task = (details ? api.getConnections() : api.getConnectionCount())
       .then((result) => {
-        if (connectionSessionRef.current === session) setConns(result);
+        if (connectionSessionRef.current !== session || pendingConnections.current?.task !== task) return;
+        if (typeof result === "number") {
+          setConnectionCount(result);
+        } else {
+          setConns(result);
+          setConnectionCount(result.connections.length);
+        }
       })
       .catch(() => {})
       .finally(() => {
         if (pendingConnections.current?.task === task) pendingConnections.current = null;
       });
-    pendingConnections.current = { session, task };
+    pendingConnections.current = { session, details, task };
     return task;
-  }, []);
+  }, [nav]);
 
   useEffect(() => {
     clearLogs();
+    clearedThrough.current = 0;
+    firstLiveLog.current = null;
     historyLoaded.current = false;
+    setConnectionCount(0);
     setConns({ download_total: 0, upload_total: 0, connections: [] });
     resetTelemetryStore();
   }, [connectionSession]);
 
   useEffect(() => {
-    if (settingsOpen || !connectionSession || !windowVisible || (nav !== "activity" && nav !== "overview")) return;
+    if (!connectionSession) return;
+    const sweep = () => {
+      logQueue.current = recentLogs(logQueue.current);
+      setLogs(prev => recentLogs(prev));
+    };
+    const id = window.setInterval(sweep, 60_000);
+    return () => window.clearInterval(id);
+  }, [connectionSession]);
 
+  useEffect(() => {
+    if (settingsOpen || !connectionSession || !windowVisible) return;
+    if (nav !== "overview" && !(nav === "activity" && activityTab === "connections")) return;
     void pollConnections();
-    let cancelled = false;
-    let logTimer: number | undefined;
-    if (nav === "activity") {
-      const generation = logGeneration.current;
-      if (!historyLoaded.current) api.getRecentLogs().then((entries) => {
-        if (!cancelled && generation === logGeneration.current && connectionSessionRef.current === connectionSession) {
-          historyLoaded.current = true;
-          setLogs(prev => [...entries, ...prev].slice(-MAX_LOGS));
-        }
-      }).catch(() => {});
-      const flush = () => {
-        if (!logQueue.current.length) return;
-        const batch = logQueue.current;
-        logQueue.current = [];
-        setLogs(prev => [...prev, ...batch].slice(-MAX_LOGS));
-      };
-      flush();
-      logTimer = window.setInterval(flush, 150);
-    }
     const id = setInterval(pollConnections, nav === "activity" ? 1500 : 4000);
     return () => {
-      cancelled = true;
       clearInterval(id);
-      clearInterval(logTimer);
+      pendingConnections.current = null;
     };
-  }, [connectionSession, nav, settingsOpen, windowVisible, pollConnections]);
+  }, [connectionSession, nav, activityTab, settingsOpen, windowVisible, pollConnections]);
+
+  useEffect(() => {
+    if (settingsOpen || !connectionSession || !windowVisible || nav !== "activity" || activityTab !== "logs") return;
+    logsVisible.current = true;
+    let cancelled = false;
+    const generation = logGeneration.current;
+    const batch = recentLogs(logQueue.current);
+    logQueue.current = [];
+    if (batch.length) setLogs(prev => [...prev, ...batch].slice(-MAX_LOGS));
+    if (!historyLoaded.current) api.getRecentLogs().then((entries) => {
+      if (cancelled || generation !== logGeneration.current || connectionSessionRef.current !== connectionSession) return;
+      historyLoaded.current = true;
+      // The pipe and WebSocket overlap. Only seed the part before live delivery.
+      const first = firstLiveLog.current;
+      const seed = recentLogs(first === null ? entries : entries.filter(entry => Date.parse(entry.timestamp) < first));
+      setLogs(prev => [...seed, ...prev].slice(-MAX_LOGS));
+    }).catch(() => {});
+    return () => {
+      cancelled = true;
+      logsVisible.current = false;
+    };
+  }, [connectionSession, nav, activityTab, settingsOpen, windowVisible]);
 
   const handleStartProfile = useCallback(
     async (id: string) => {
@@ -828,9 +888,10 @@ export default function App() {
         <main className="min-h-0 flex-1 overflow-hidden select-text">
           <div className={nav === "overview" ? `overview-scroll ${pageScrollClass}` : "hidden"}>
             <OverviewPage
+              visible={nav === "overview" && windowVisible && !settingsOpen}
               snapshot={snapshot}
               profiles={profiles}
-              connCount={conns.connections.length}
+              connCount={connectionCount}
               busy={busy}
               downloadingKernel={downloadingKernel}
               hideIp={hideIp}
@@ -919,6 +980,8 @@ export default function App() {
             {visitedTabs.local && (
               <div className={nav === "local" ? pageScrollClass : "hidden"}>
                 <LocalNetworkPage
+                  onFlushDns={requestDnsFlush}
+                  tunActive={snapshot.tun.status !== "disabled"}
                   hideIp={hideIp}
                   initialTab={localTabReq}
                   navNonce={localNavNonce}
@@ -931,6 +994,7 @@ export default function App() {
             {visitedTabs.activity && (
               <div className={nav === "activity" ? "h-full min-w-0 px-6 pt-2 pb-4" : "hidden"}>
                 <ActivityPage
+                  routingMode={snapshot.routing_mode}
                   visible={nav === "activity" && windowVisible && !settingsOpen}
                   session={connectionSession}
                   onSnapshotUpdate={setSnapshot}
@@ -941,6 +1005,7 @@ export default function App() {
                   hideIp={hideIp}
                   onToggleHideIp={toggleHideIp}
                   onRefresh={pollConnections}
+                  onTabChange={setActivityTab}
                   onClearLogs={clearLogs}
                   onPanicReset={requestPanicReset}
                   onNotify={notify}
@@ -1064,12 +1129,7 @@ export default function App() {
               section: tr("本地网络与 Tailscale"),
               label: tr("刷新系统 DNS 解析缓存 (Flush DNS)"),
               keywords: tr("flush dns cache dscacheutil ipconfig 刷新缓存"),
-              run: () => {
-                api
-                  .flushSystemDnsCache()
-                  .then((res) => notify(res.summary))
-                  .catch((e) => notify(formatError(e)));
-              },
+              run: requestDnsFlush,
             },
             {
               id: "cmd-init-ai-dev",
@@ -1081,7 +1141,7 @@ export default function App() {
                   .applyNetworkInitPreset("ai_dev")
                   .then((snap) => {
                     setSnapshot(snap);
-                    notify(tr("已完成「AI 隐私开发栈」网络初始化（含 Claude/GPT/Gemini/Antigravity 核心稳固）并刷新 DNS 缓存"));
+                    notify(tr("已保存「{0}」网络预设。", tr("AI 隐私开发栈")));
                   })
                   .catch((e) => notify(formatError(e)));
               },
@@ -1142,6 +1202,7 @@ export default function App() {
             language,
             handleMode,
             requestPanicReset,
+            requestDnsFlush,
             handleToggleSystemProxy,
             handleToggleTun,
             hideIp,
@@ -1152,6 +1213,21 @@ export default function App() {
           ],
         )}
       />
+
+      {flushDnsOpen && (
+        <ConfirmSheet
+          title={tr("刷新系统 DNS 缓存？")}
+          message={tr("这会清除所有应用共用的系统解析缓存。下次连接时可能需要重新解析域名。")}
+          action={tr("刷新 DNS 缓存")}
+          destructive={false}
+          onCancel={() => setFlushDnsOpen(false)}
+          onConfirm={async () => {
+            const result = await api.flushSystemDnsCache();
+            if (!result.ok) throw new Error(result.summary);
+            notify(result.summary);
+          }}
+        />
+      )}
 
       {proxyOptionsOpen && snapshot.system_proxy.status === "conflict" && (
         <ProxyOptionsSheet

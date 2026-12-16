@@ -2,8 +2,6 @@ import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
 import { tr, useLanguage } from "../interface";
 
 const storageKey = "nodalroute.sidebarWidth";
-// Leave room for the TUN status and memory reading on the same line.
-const min = 188;
 // Reserve the same workspace as the original 216px sidebar at the 880px window minimum.
 const maxWidth = () => Math.min(320, window.innerWidth - 664);
 
@@ -17,7 +15,7 @@ function loadWidth() {
 
 // Keep resize updates local so dragging doesn't re-render the mounted workspaces.
 export function DesktopLayout({ children }: { children: ReactNode }) {
-  useLanguage();
+  const min = useLanguage() === "en" ? 188 : 152;
   const [max, setMax] = useState(maxWidth);
   const [preferred, setPreferred] = useState(loadWidth);
   const [drag, setDrag] = useState<{ id: number; offset: number; width: number } | null>(null);

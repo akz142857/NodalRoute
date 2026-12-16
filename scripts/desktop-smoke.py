@@ -397,17 +397,10 @@ def check_tun_controls(page):
     tun = page.get_by_role("switch", name="TUN 虚拟网卡增强")
     expect(tun).to_be_checked()
     sidebar = page.locator("aside.hig-sidebar")
+    expect(sidebar).to_have_css("width", "152px")
     status = sidebar.get_by_text("TUN 已启动", exact=True)
     expect(status).to_be_visible()
-    for mb in ("18.3", "1023.9"):
-        page.evaluate("mb => publish('telemetry',{kind:'memory',inuse:Math.round(mb * 1048576)})", mb)
-        memory = sidebar.get_by_text(f"{mb} MB", exact=True)
-        expect(memory).to_be_visible()
-        for label in (status, memory):
-            assert label.evaluate("""el => el.scrollWidth <= el.clientWidth &&
-                el.clientHeight <= Math.ceil(parseFloat(getComputedStyle(el).lineHeight))""")
-        left, right = status.bounding_box(), memory.bounding_box()
-        assert left["x"] + left["width"] + 8 <= right["x"] and abs(left["y"] - right["y"]) <= 1, (left, right)
+    assert status.evaluate("el => el.scrollWidth <= el.clientWidth")
     expect(page.get_by_text("默认 DNS 未指向 TUN", exact=True)).to_be_visible()
     expect(page.get_by_role("button", name="关闭 TUN", exact=True)).to_be_visible()
     expect(page.get_by_role("button", name="启动代理", exact=True)).to_have_count(0)
@@ -417,6 +410,9 @@ def check_tun_controls(page):
     expect(page.get_by_text("TUN 已启动，但无法核实当前的出口保护规则。", exact=False)).to_be_visible()
     page.evaluate("setTun(true)")
     expect(page.get_by_role("heading", name="仅提示，不拦截")).to_be_visible()
+    page.evaluate("publish('telemetry',{kind:'memory',inuse:Math.round(26.6 * 1048576)})")
+    expect(page.locator("header[data-tauri-drag-region]")).to_contain_text("26.6 MB")
+    expect(sidebar).not_to_contain_text("26.6 MB")
     expect(page.get_by_role("button", name="确认", exact=True)).to_be_disabled()
     expect(page.get_by_text("代理路径", exact=True)).to_have_count(4)
     page.evaluate("setTun(true, true)")
@@ -851,7 +847,7 @@ def check_workspace_layout(page):
     page.goto("https://app.test/")
     divider = page.get_by_role("separator", name="调整侧栏宽度")
     sidebar = page.locator("aside.hig-sidebar")
-    expect(sidebar).to_have_css("width", "188px")
+    expect(sidebar).to_have_css("width", "152px")
     for current, available in [("1.0.10", "1.0.11"), ("1.10.10", "1.10.11")]:
         page.evaluate("([current, version]) => setUpdate({current, version, phase:'available'})", [current, available])
         version = sidebar.get_by_role("button", name=f"当前版本 · {current} · 可更新至 {available}")
@@ -860,7 +856,7 @@ def check_workspace_layout(page):
             text = sidebar.get_by_text(label, exact=True)
             expect(text).to_be_visible()
             assert text.evaluate("el => el.scrollWidth <= el.clientWidth"), label
-    page.mouse.move(188, 240)
+    page.mouse.move(152, 240)
     page.mouse.down()
     page.mouse.move(280, 240, steps=4)
     page.mouse.up()
@@ -891,11 +887,11 @@ def check_workspace_layout(page):
     divider.press("ArrowLeft")
     expect(sidebar).to_have_css("width", "272px")
     divider.press("Home")
-    expect(sidebar).to_have_css("width", "188px")
+    expect(sidebar).to_have_css("width", "152px")
     divider.press("End")
     expect(sidebar).to_have_css("width", "320px")
     divider.dblclick()
-    expect(sidebar).to_have_css("width", "188px")
+    expect(sidebar).to_have_css("width", "152px")
     page.set_viewport_size({"width": 880, "height": 600})
 
 

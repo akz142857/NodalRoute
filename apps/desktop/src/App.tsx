@@ -825,18 +825,20 @@ export default function App() {
                   NodalRoute
                 </span>
               </div>
-              <div className="flex items-center justify-between">
-                <span className="flex items-center gap-1.5 font-medium">
+              <div className="flex items-center justify-between gap-2 whitespace-nowrap">
+                <span className="flex min-w-0 items-center gap-1.5 font-medium">
                   <span
-                    className={`h-2 w-2 rounded-full ${
+                    className={`h-2 w-2 shrink-0 rounded-full ${
                       snapshot.tun_issue ? "bg-[var(--ds-amber)]" : connectionSession
                         ? "bg-[var(--ds-green)]"
                         : "bg-[var(--ds-text-secondary)]/50"
                     }`}
                   />
-                  {snapshot.kernel.status === "running"
-                    ? `v${snapshot.kernel.kernel_version.replace(/^sing-box\s+/i, "").replace(/^v/i, "")}`
-                    : snapshot.tun.status === "active" ? runtimeTitle(snapshot) : tr("待机")}
+                  <span className="truncate">
+                    {snapshot.kernel.status === "running"
+                      ? `v${snapshot.kernel.kernel_version.replace(/^sing-box\s+/i, "").replace(/^v/i, "")}`
+                      : snapshot.tun.status === "active" ? runtimeTitle(snapshot) : tr("待机")}
+                  </span>
                 </span>
                 <SidebarMemoryPill />
               </div>

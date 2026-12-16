@@ -304,6 +304,7 @@ export default function App() {
     let unSnap: (() => void) | undefined;
     let unTel: (() => void) | undefined;
     let unNav: (() => void) | undefined;
+    let unTunStartError: (() => void) | undefined;
 
     let overviewRequest = 0;
     const refreshLocalOverview = () => {
@@ -330,6 +331,14 @@ export default function App() {
       })
       .catch(() => {})
       .finally(() => { if (!disposed) void refreshData(); });
+
+    api
+      .onTunStartError((error) => { if (!disposed) notify(formatError(error)); })
+      .then((fn) => {
+        if (disposed) fn();
+        else unTunStartError = fn;
+      })
+      .catch(() => {});
 
     api
       .onNavigate((tab) => {
@@ -471,6 +480,7 @@ export default function App() {
       unTel?.();
       unLogs?.();
       unNav?.();
+      unTunStartError?.();
       disposeEvalStore();
       clearKeycaps();
       document.removeEventListener("visibilitychange", onVisChange);

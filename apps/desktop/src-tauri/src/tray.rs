@@ -776,8 +776,13 @@ pub fn setup_tray(
                             TunState::Active { .. } | TunState::ResidualDetected { .. }
                         ) {
                             let _ = o.disable_tun().await;
-                        } else {
-                            let _ = o.enable_tun().await;
+                        } else if let Err(error) = o.enable_tun().await {
+                            show_main_window(&handle, None);
+                            let _ = handle.emit_to(
+                                "main",
+                                "nodalroute://tun-start-error",
+                                crate::ApiError::from(error),
+                            );
                         }
                         reg_cb.request_rebuild();
                     });

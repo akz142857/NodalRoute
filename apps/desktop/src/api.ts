@@ -318,6 +318,8 @@ export const api = {
   copyProxyEnvVars: () => invoke<string>("copy_proxy_env_vars"),
   openDataDir: () => invoke<void>("open_data_dir"),
   onTrayOpened: (cb: () => void) => listen<void>("nodalroute://tray-opened", () => cb()),
+  onTunStartError: (cb: (error: unknown) => void) =>
+    listen<unknown>("nodalroute://tun-start-error", (e) => cb(e.payload)),
   onNavigate: (cb: (tab: string) => void) =>
     listen<string>("nodalroute://navigate", (e) => cb(e.payload)),
 };
@@ -362,6 +364,10 @@ export function formatRelativeTime(iso: string | null | undefined, nowMs = Date.
 export function formatError(err: unknown): string {
   if (typeof err === "object" && err !== null && "message" in err) {
     const e = err as { stage?: string; message: string; detail?: string; rolled_back?: boolean };
+    if ((e.stage === "TunStart" || e.stage === "tun_start") &&
+        typeof e.message === "string" && e.message.includes("Tailscale")) {
+      return statusLabel(e.message) + (e.detail ? `\n${statusLabel(e.detail)}` : "");
+    }
     if (
       (e.stage === "KernelPreflight" || e.stage === "kernel_preflight") &&
       !e.detail &&

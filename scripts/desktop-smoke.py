@@ -104,7 +104,8 @@ window.__TAURI_INTERNALS__ = {
       case "revoke_exit": window.exitLease = null; return exitState();
       case "check_embedded_support": return {version:"1.14.9",accepted:true};
       case "inspect_local_network": return {hostname:"test",routes:[],dns_servers:[],interfaces:[],mitm_check:{status:"ok",summary:"ok"}};
-      case "inspect_tailscale": return {installed:false,running:false,conflict_warnings:[],peers:[],self_ips:[]};
+      case "inspect_tailscale": return window.tsReport || {installed:false,running:false,conflict_warnings:[],peers:[],self_ips:[]};
+      case "enable_tun": throw window.tunError || Error("unexpected TUN startup");
       case "managed_rule_status": return {sources:[{identity:"sample",tag:"geoip-cn",host:"example.org",proxy:false}],
         running:false,loaded:false,record:null,route:0,tun_busy:false};
       case "get_settings":
@@ -378,6 +379,37 @@ def check_overview_signal(page, capture):
     page.evaluate('publish("eval-state",{interval_mins:5,running:true,report:null})')
     expect(signal).to_have_attribute("data-grade", "0")
     page.emulate_media(color_scheme="dark", reduced_motion="reduce")
+
+
+def check_tailscale_guard(page):
+    page.set_viewport_size({"width": 1080, "height": 920})
+    page.goto("https://app.test/")
+    page.wait_for_function("calls.includes('get_snapshot')")
+    page.evaluate("""() => {
+      window.tunError = {stage:"TunStart",message:"重试后仍无法确认 Tailscale 出口状态，TUN 未启动。",
+        detail:"查询 Tailscale 状态超时，请检查本机服务。"};
+      window.tsReport = {installed:true,running:false,backend_state:"Stopped",conflict_warnings:[],
+        self_ips:[],peers:[],online_peer_count:0,exit_node_candidates:[]};
+    }""")
+    tun = page.get_by_role("switch", name="TUN 虚拟网卡增强")
+    tun.click()
+    notice = page.get_by_role("region", name="系统通知")
+    expect(notice).to_contain_text("重试后仍无法确认 Tailscale 出口状态，TUN 未启动。")
+    expect(notice).to_contain_text("查询 Tailscale 状态超时，请检查本机服务。")
+    expect(notice).not_to_contain_text("[TunStart]")
+    expect(tun).not_to_be_checked()
+    page.evaluate("""publish('tun-start-error', {stage:'TunStart',
+        message:'正在使用 Tailscale Exit Node。启用 TUN 前请先取消出口节点。'})""")
+    expect(notice).to_contain_text("正在使用 Tailscale Exit Node。启用 TUN 前请先取消出口节点。")
+    assert page.evaluate("calls.filter(cmd => cmd === 'enable_tun').length") == 1
+    page.keyboard.press("Meta+6")
+    page.get_by_text("Tailscale 组网", exact=True).first.click()
+    stopped = page.get_by_text("Tailscale 已停止，当前未使用出口节点。", exact=True)
+    expect(stopped).to_be_visible()
+    page.evaluate("window.tsReport = {...tsReport,backend_state:'Unknown',error:tunError.detail}")
+    page.get_by_role("button", name="刷新 Tailscale").click()
+    expect(page.get_by_text("状态未知", exact=True)).to_be_visible()
+    expect(stopped).to_have_count(0)
 
 
 def check_tun_controls(page):
@@ -1507,6 +1539,7 @@ if __name__ == "__main__":
         page.add_init_script(MOCK + ACTIVITY)
         try:
             smoke(page)
+            check_tailscale_guard(page)
             check_tun_controls(page)
             check_smooth_traffic(page)
             check_traffic_continuity(page)

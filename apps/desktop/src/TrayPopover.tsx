@@ -16,7 +16,7 @@ import {
   Radar,
   ExternalLink,
 } from "lucide-react";
-import { api, formatBytes, maskIp } from "./api";
+import { api, formatBytes, formatError, maskIp } from "./api";
 import { pushTrafficSample, useTelemetry } from "./telemetryStore";
 import {
   disposeEvalStore,
@@ -157,7 +157,7 @@ export const TrayPopover: React.FC = () => {
       await fn();
     } catch (e) {
       const msg = typeof e === "object" && e && "message" in e ? String((e as { message: string }).message) : String(e);
-      setErrorMsg(msg);
+      setErrorMsg(msg.includes("Tailscale") ? formatError(e) : msg);
     } finally {
       setBusy(false);
     }

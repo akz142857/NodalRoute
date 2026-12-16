@@ -23,6 +23,7 @@ import {
   Zap,
 } from "lucide-react";
 import { api, formatBytes, maskIp } from "../api";
+import { tailscaleStateLabel } from "../runtime";
 import { useAsyncTasks } from "../hooks/useAsyncTasks";
 import { maskMacAddress } from "../utils/clipboard";
 import type {
@@ -574,7 +575,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                               : "bg-black/6 text-[var(--ds-text-secondary)] dark:bg-white/10"
                           }`}
                         >
-                          {tsReport.backend_state}
+                          {tailscaleStateLabel(tsReport)}
                         </span>
                         {tsReport.version && (
                           <span className="mono text-[10.5px] text-[var(--ds-text-secondary)]">
@@ -625,13 +626,15 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                   </div>
                 </div>
 
-                {tsReport.error && (
+                {tsReport.error ? (
                   <div className="mt-3 rounded-xl bg-[var(--ds-red)]/10 px-3 py-2 text-[11.5px] text-[var(--ds-red)]">
                     {statusLabel(tsReport.error)}
                   </div>
-                )}
-
-                {tsReport.conflict_warnings.length > 0 ? (
+                ) : tsReport.backend_state === "Stopped" ? (
+                  <p className="mt-3 text-[11.5px] text-[var(--ds-text-secondary)]">
+                    {tr("Tailscale 已停止，当前未使用出口节点。")}
+                  </p>
+                ) : tsReport.conflict_warnings.length > 0 ? (
                   <div className="mt-3 space-y-1 rounded-xl border border-[var(--ds-amber)]/35 bg-[var(--ds-amber)]/10 p-3 text-[11.5px]">
                     <div className="font-medium text-[var(--ds-amber)]">{tr("协同冲突提示：")}</div>
                     {tsReport.conflict_warnings.map((w, i) => (

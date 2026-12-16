@@ -3,10 +3,37 @@ use std::process::Command;
 use chrono::Utc;
 use core_model::{CheckStatus, DoctorCheckItem, DoctorReport, RuntimeSnapshot};
 
+fn detect_wifi_bsd_device() -> String {
+    if let Ok(out) = Command::new("/usr/sbin/networksetup")
+        .arg("-listallhardwareports")
+        .output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut is_wifi = false;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(port) = trimmed.strip_prefix("Hardware Port:") {
+                is_wifi = port.to_ascii_lowercase().contains("wi-fi")
+                    || port.to_ascii_lowercase().contains("airport");
+            } else if is_wifi
+                && let Some(dev) = trimmed.strip_prefix("Device:")
+            {
+                let dev = dev.trim();
+                if !dev.is_empty() {
+                    return dev.to_string();
+                }
+            }
+        }
+    }
+    "en0".to_string()
+}
+
 /// Reads the current Wi-Fi SSID on macOS if connected.
 pub fn current_wifi_ssid() -> Option<String> {
-    let out = Command::new("ipconfig")
-        .args(["getsummary", "en0"])
+    let dev = detect_wifi_bsd_device();
+    let out = Command::new("/usr/sbin/ipconfig")
+        .args(["getsummary", &dev])
         .output()
         .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
@@ -20,14 +47,6 @@ pub fn current_wifi_ssid() -> Option<String> {
         }
     }
     None
-}
-
-/// Runs Network Doctor comparing expected NodalRoute runtime snapshot against live macOS state.
-pub fn run_network_doctor(
-    snapshot: &RuntimeSnapshot,
-    live_services: &[core_model::NetworkServiceProxy],
-) -> DoctorReport {
-    inspect(snapshot, Some(live_services), None)
 }
 
 pub fn inspect(

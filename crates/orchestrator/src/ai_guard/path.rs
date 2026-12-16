@@ -302,9 +302,9 @@ impl Orchestrator {
             return None;
         }
         let group_id = digest((&profile, &group.name));
-        // Includes the session nonce, original labels, selected policy and member definitions.
-        // No node credentials or policy URLs are copied into history.
-        let scope = digest((&epoch, &group_id, &config));
+        // Includes the session nonce, original labels, selected policy and raw runtime bytes
+        // (hashing raw bytes directly avoids re-serializing the entire parsed JSON AST).
+        let scope = digest((&epoch, &group_id, &raw));
         Some(GuardPath {
             group: group.name,
             current: group.now?,
@@ -329,7 +329,8 @@ pub(crate) async fn observe<F: Future>(path: &mut Option<GuardPath>, probe: F) -
     let mut valid = true;
     tokio::pin!(probe);
     let result = 'probe: {
-        for wait in [120, 350, 800] {
+        // Start sampling at 30ms so fast proxies (<120ms) still capture live connection evidence.
+        for wait in [30, 140, 420] {
             let batch = async {
                 tokio::time::sleep(Duration::from_millis(wait)).await;
                 tokio::time::timeout(Duration::from_millis(400), p.client.get_connections()).await

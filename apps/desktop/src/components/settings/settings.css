@@ -10,17 +10,18 @@
   display: flex;
   width: 100%;
   align-items: center;
-  gap: 11px;
-  height: 33px;
-  padding-inline: 11px;
-  border-radius: 9px;
+  gap: 10px;
+  height: 32px;
+  padding-inline: 10px;
+  border-radius: 8px;
   text-align: left;
 }
 .pref-nav-item:hover {
   background: var(--ds-row-hover);
 }
 .pref-nav-item[aria-current="page"] {
-  background: var(--ds-control-hover);
+  background: var(--ds-accent-fill);
+  color: var(--ds-on-accent);
   font-weight: 550;
 }
 .pref-group h2 {

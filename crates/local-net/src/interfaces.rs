@@ -56,7 +56,10 @@ pub fn inspect_local_network(gateway_baseline_path: Option<&Path>) -> LocalNetwo
 
     let gateway = gw_ip.as_ref().map(|ip| {
         let iface = primary_iface.clone().unwrap_or_else(|| "en0".to_string());
-        let arp_match = arp_entries.iter().find(|a| &a.ip == ip);
+        let arp_match = arp_entries
+            .iter()
+            .find(|a| &a.ip == ip && a.interface == iface)
+            .or_else(|| arp_entries.iter().find(|a| &a.ip == ip));
         let mac = arp_match.map(|a| a.mac.clone());
         let vendor = mac.as_deref().and_then(lookup_oui_vendor);
         GatewayInfo {
@@ -73,7 +76,13 @@ pub fn inspect_local_network(gateway_baseline_path: Option<&Path>) -> LocalNetwo
         .map(|(dev, _)| dev.clone())
         .or_else(|| primary_iface.clone());
 
-    let wifi = wifi_iface.and_then(|iface| inspect_wifi_info(&iface));
+    let wifi = wifi_iface.and_then(|iface| {
+        let iface_active = interfaces
+            .iter()
+            .find(|i| i.name == iface)
+            .map(|i| i.status.eq_ignore_ascii_case("active"));
+        inspect_wifi_info(&iface, iface_active)
+    });
 
     let dns_servers = parse_scutil_dns(&dns_raw);
     let routes = parse_netstat_routes(&netstat_raw);
@@ -233,7 +242,7 @@ fn classify_interface(name: &str, display: Option<&str>) -> String {
     "系统接口".into()
 }
 
-fn inspect_wifi_info(iface: &str) -> Option<WifiInfo> {
+fn inspect_wifi_info(iface: &str, known_active: Option<bool>) -> Option<WifiInfo> {
     // Try `ipconfig getsummary <iface>` first (modern macOS 14/15+)
     let summary = run_cmd_stdout("ipconfig", &["getsummary", iface]).unwrap_or_default();
     let mut ssid = None;
@@ -266,17 +275,20 @@ fn inspect_wifi_info(iface: &str) -> Option<WifiInfo> {
         }
     }
 
-    // Check `ifconfig <iface>` to confirm interface is active
-    let active = run_cmd_stdout("ifconfig", &[iface])
-        .map(|s| s.contains("status: active"))
-        .unwrap_or(false);
+    let active = known_active.unwrap_or_else(|| {
+        run_cmd_stdout("ifconfig", &[iface])
+            .map(|s| s.contains("status: active"))
+            .unwrap_or(false)
+    });
     if !active && ssid.is_none() {
         return None;
     }
 
     Some(WifiInfo {
         interface: iface.to_string(),
-        ssid: ssid.or_else(|| Some("已连接 Wi-Fi（macOS 隐私隐藏 SSID）".to_string())),
+        // Keep `ssid` as `None` when macOS redacts it so MITM baselines are never
+        // keyed on a shared placeholder string across unrelated Wi-Fi networks.
+        ssid,
         bssid,
         channel: None,
         rssi: None,

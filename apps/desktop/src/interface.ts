@@ -1,8 +1,9 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useSyncExternalStore } from "react";
-import { english } from "./en";
+import type { english as EnglishCatalog } from "./en";
 
+type EnglishDict = typeof EnglishCatalog;
 type Appearance = "system" | "light" | "dark";
 type Language = "zh-CN" | "en";
 const appearanceKey = "nodalroute.appearance";
@@ -12,6 +13,29 @@ const listeners = new Set<() => void>();
 let nativeDark: boolean | undefined;
 let appearance: Appearance = "system";
 let language: Language = "zh-CN";
+let englishDict: EnglishDict | null = null;
+let englishLoadPromise: Promise<void> | null = null;
+let langVersion = 0;
+
+function notifyAll() {
+  langVersion++;
+  for (const notify of listeners) notify();
+}
+
+function ensureEnglishLoaded() {
+  if (englishDict || englishLoadPromise) return;
+  englishLoadPromise = import("./en")
+    .then(mod => {
+      englishDict = mod.english;
+      if (language === "en") notifyAll();
+    })
+    .catch(err => {
+      console.warn("Unable to load English locale bundle", err);
+    })
+    .finally(() => {
+      englishLoadPromise = null;
+    });
+}
 
 function subscribe(notify: () => void) {
   listeners.add(notify);
@@ -19,7 +43,8 @@ function subscribe(notify: () => void) {
 }
 
 export function useLanguage() {
-  return useSyncExternalStore(subscribe, () => language);
+  useSyncExternalStore(subscribe, () => langVersion);
+  return language;
 }
 
 export function useAppearance() {
@@ -28,15 +53,15 @@ export function useAppearance() {
 
 // Only authored UI strings enter this catalog. Interpolate values after lookup
 // so names, addresses and source text remain unchanged in either language.
-export function tr(key: keyof typeof english, ...values: unknown[]): string {
-  const message = language === "en" ? english[key] : key;
+export function tr(key: keyof EnglishDict, ...values: unknown[]): string {
+  const message = language === "en" && englishDict ? englishDict[key] : key;
   return values.length ? message.replace(/\{(\d+)\}/g, (_, i) => String(values[Number(i)])) : message;
 }
 
 // Only use on known status fields from the core, never on user content.
 export function statusLabel(value: string): string {
   if (!value || language !== "en") return value;
-  if (Object.hasOwn(english, value)) return english[value as keyof typeof english];
+  if (englishDict && Object.hasOwn(englishDict, value)) return englishDict[value as keyof EnglishDict];
   const parts = value.match(/^(机房|住宅|代理) \/ (.+)$/);
   if (parts) return tr(parts[1] as "机房" | "住宅" | "代理") + " / " + parts[2];
   const conflict = value.match(/^检测到 (\d+) 项外部修改冲突$/);
@@ -57,12 +82,13 @@ function applyTheme() {
 function apply(theme: string | null, locale: string | null, initial = false) {
   const nextTheme = theme === "dark" || theme === "light" ? theme : "system";
   const nextLocale = locale === "en" ? "en" : "zh-CN";
+  if (nextLocale === "en") ensureEnglishLoaded();
   if (!initial && appearance === nextTheme && language === nextLocale) return;
   appearance = nextTheme;
   language = nextLocale;
   document.documentElement.lang = language;
   applyTheme();
-  for (const notify of listeners) notify();
+  notifyAll();
   if (isTauri() && new URLSearchParams(location.search).get("window") !== "tray") {
     void invoke("set_interface_preferences", { appearance, english: language === "en" })
       .catch(error => console.warn("Unable to update native appearance", error));

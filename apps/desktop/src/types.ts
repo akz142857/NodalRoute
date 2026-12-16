@@ -42,6 +42,7 @@ export type TunState =
       provider: string;
       pid: number | null;
       mixed_port?: number | null;
+      profile_id?: string | null;
     }
   | { status: "residual_detected"; detail: string }
   | { status: "error"; message: string };
@@ -55,6 +56,7 @@ export interface RouteError {
 }
 
 export interface RuntimeSnapshot {
+  instance_id?: string;
   revision: number;
   kernel: KernelState;
   system_proxy: SystemProxyState;
@@ -363,7 +365,7 @@ export interface TailscaleCoexistenceSettings {
 }
 
 export interface EvidenceItem {
-  category: string;
+  category?: string;
   source: string;
   label: string;
   value: string;
@@ -394,6 +396,9 @@ export interface AppSettings {
   app_route_rules: AppRouteRule[];
   tailscale: TailscaleCoexistenceSettings;
   auto_eval_interval_mins: number;
+  scoring_profile_mode?: ScoringProfileMode;
+  scoring_policy_url?: string | null;
+  ai_guard?: AutoGuardConfig;
   webdav_url: string | null;
   webdav_username: string | null;
   context_rules: {
@@ -623,7 +628,7 @@ export interface GuardAdvice {
 
 export interface AutoGuardEvent {
   id: string;
-  kind: "alert" | "auto_switched" | string;
+  kind: "alert" | "auto_switched" | "rolled_back" | "paused" | string;
   group_name: string | null;
   from_node: string | null;
   to_node: string | null;

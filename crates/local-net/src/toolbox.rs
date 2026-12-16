@@ -9,23 +9,32 @@ use core_model::{
 use serde_json::Value;
 
 pub fn sanitize_host(raw: &str) -> RouteResult<String> {
-    let trimmed = raw
+    let stripped = raw
         .trim()
         .trim_start_matches("https://")
         .trim_start_matches("http://")
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .split(':')
+        .split(['/', '?', '#'])
         .next()
         .unwrap_or("")
         .trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with('-')
-        || trimmed.starts_with('.')
-        || trimmed.ends_with('.')
-        || trimmed.contains("..")
-        || !trimmed
+
+    // Preserve bracketed or bare IPv6 literals without splitting on ':'
+    let host = if let Some(inner) = stripped.strip_prefix('[') {
+        inner.split(']').next().unwrap_or("").trim()
+    } else if stripped.parse::<std::net::IpAddr>().is_ok() {
+        stripped
+    } else if stripped.matches(':').count() == 1 {
+        stripped.split(':').next().unwrap_or("").trim()
+    } else {
+        stripped
+    };
+
+    if host.is_empty()
+        || host.starts_with('-')
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
     {
@@ -34,15 +43,21 @@ pub fn sanitize_host(raw: &str) -> RouteResult<String> {
             "请输入合法的域名或 IP 地址",
         ));
     }
-    Ok(trimmed.to_string())
+    Ok(host.to_string())
 }
 
 /// Runs a bounded macOS `traceroute -n -m 18 -q 2 -w 2 <target>` to inspect network hops.
 pub async fn run_traceroute(target: &str) -> RouteResult<TracerouteReport> {
     let host = sanitize_host(target)?;
+    let bin = if host.contains(':') {
+        "/usr/sbin/traceroute6"
+    } else {
+        "/usr/sbin/traceroute"
+    };
     let out = tokio::time::timeout(
         Duration::from_secs(20),
-        tokio::process::Command::new("traceroute")
+        tokio::process::Command::new(bin)
+            .kill_on_drop(true)
             .args(["-n", "-m", "18", "-q", "2", "-w", "2", &host])
             .output(),
     )
@@ -133,13 +148,18 @@ pub fn parse_traceroute_output(text: &str) -> Vec<TracerouteHop> {
 pub async fn inspect_tls_cert(host_raw: &str, port: u16) -> RouteResult<TlsInspectReport> {
     let host = sanitize_host(host_raw)?;
     let port = if port == 0 { 443 } else { port };
-    let connect_arg = format!("{host}:{port}");
+    let connect_arg = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
     let start = Instant::now();
 
     // Single TLS handshake via `openssl s_client` (returns Protocol, Cipher, Verify code & PEM in 1 RTT)
     let full_cert = tokio::time::timeout(
         Duration::from_secs(8),
         tokio::process::Command::new("/usr/bin/openssl")
+            .kill_on_drop(true)
             .args(["s_client", "-connect", &connect_arg, "-servername", &host])
             .stdin(std::process::Stdio::null())
             .output(),
@@ -205,12 +225,14 @@ pub async fn inspect_tls_cert(host_raw: &str, port: u16) -> RouteResult<TlsInspe
     let mut not_after = None;
     let mut san_domains = Vec::new();
 
-    if let (Some(beg), Some(end)) = (
-        raw.find("-----BEGIN CERTIFICATE-----"),
-        raw.find("-----END CERTIFICATE-----"),
-    ) {
-        let pem = &raw[beg..end + "-----END CERTIFICATE-----".len()];
+    const BEGIN_CERT: &str = "-----BEGIN CERTIFICATE-----";
+    const END_CERT: &str = "-----END CERTIFICATE-----";
+    if let Some(beg) = raw.find(BEGIN_CERT)
+        && let Some(rel_end) = raw[beg..].find(END_CERT)
+    {
+        let pem = &raw[beg..beg + rel_end + END_CERT.len()];
         if let Ok(mut child) = tokio::process::Command::new("/usr/bin/openssl")
+            .kill_on_drop(true)
             .args([
                 "x509",
                 "-noout",
@@ -229,7 +251,9 @@ pub async fn inspect_tls_cert(host_raw: &str, port: u16) -> RouteResult<TlsInspe
                 use tokio::io::AsyncWriteExt;
                 let _ = stdin.write_all(pem.as_bytes()).await;
             }
-            if let Ok(xout) = child.wait_with_output().await {
+            if let Ok(Ok(xout)) =
+                tokio::time::timeout(Duration::from_secs(4), child.wait_with_output()).await
+            {
                 let xtxt = String::from_utf8_lossy(&xout.stdout);
                 for line in xtxt.lines() {
                     let t = line.trim();
@@ -253,6 +277,13 @@ pub async fn inspect_tls_cert(host_raw: &str, port: u16) -> RouteResult<TlsInspe
                 }
             }
         }
+    }
+
+    // Verify peer hostname against certificate SANs (or CN fallback), because macOS
+    // LibreSSL `s_client` checks CA chain without checking hostname by default.
+    if verify_ok && !cert_matches_host(&host, &san_domains, subject.as_deref()) {
+        verify_ok = false;
+        verify_message = format!("证书域名不匹配目标主机 {host}（可能存在 MITM 或证书错配）");
     }
 
     let ok = subject.is_some() || tls_version.is_some();
@@ -324,7 +355,7 @@ pub async fn compare_dns_resolvers(domain_raw: &str) -> RouteResult<DnsCompareRe
     } else if !sys.ok && cf.ok {
         (false, "本机 DNS 解析失败，但加密 DoH 可正常解析（本地 DNS 可能受限或异常）".into())
     } else {
-        (true, "部分解析器不可达，请检查网络连接后重试".into())
+        (false, "部分解析器不可达，请检查网络连接后重试".into())
     };
 
     Ok(DnsCompareReport {
@@ -406,11 +437,29 @@ async fn resolve_doh_json(
         req = req.header("Accept", "application/dns-json");
     }
     match req.send().await {
-        Ok(resp) if resp.status().is_success() => {
+        Ok(mut resp) if resp.status().is_success() => {
+            const MAX_DOH_BYTES: usize = 512 * 1024;
             let latency_ms = start.elapsed().as_millis() as u64;
-            let ips = resp
-                .json::<Value>()
-                .await
+            let mut body = Vec::new();
+            let mut too_large = false;
+            while let Ok(Some(chunk)) = resp.chunk().await {
+                if chunk.len() > MAX_DOH_BYTES - body.len() {
+                    too_large = true;
+                    break;
+                }
+                body.extend_from_slice(&chunk);
+            }
+            if too_large {
+                return DnsCompareEntry {
+                    resolver_name: name.into(),
+                    resolver_endpoint: endpoint.into(),
+                    ips: Vec::new(),
+                    latency_ms,
+                    ok: false,
+                    error: Some("DoH 响应超过 512 KiB 上限".into()),
+                };
+            }
+            let ips = serde_json::from_slice::<Value>(&body)
                 .ok()
                 .and_then(|v| v.get("Answer").and_then(|a| a.as_array()).cloned())
                 .map(|arr| {
@@ -452,9 +501,56 @@ async fn resolve_doh_json(
     }
 }
 
+fn dns_pattern_matches(pattern: &str, host: &str) -> bool {
+    let p = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if p == h {
+        return true;
+    }
+    if let Some(rest) = p.strip_prefix("*.") {
+        // RFC 6125: wildcard matches exactly one leftmost label
+        if let Some(prefix) = h.strip_suffix(rest)
+            && let Some(label) = prefix.strip_suffix('.')
+        {
+            return !label.is_empty() && !label.contains('.');
+        }
+    }
+    false
+}
+
+fn cert_matches_host(host: &str, san_domains: &[String], subject: Option<&str>) -> bool {
+    if !san_domains.is_empty() {
+        return san_domains.iter().any(|san| dns_pattern_matches(san, host));
+    }
+    if let Some(subj) = subject {
+        for part in subj.split([',', '/']) {
+            let t = part.trim();
+            if let Some(cn) = t
+                .strip_prefix("CN=")
+                .or_else(|| t.strip_prefix("CN = "))
+                .map(str::trim)
+                && dns_pattern_matches(cn, host)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sanitize_host_preserves_ipv6_and_cert_hostname_check_catches_mitm() {
+        assert_eq!(sanitize_host("2606:4700:4700::1111").unwrap(), "2606:4700:4700::1111");
+        assert_eq!(sanitize_host("[2606:4700:4700::1111]:443").unwrap(), "2606:4700:4700::1111");
+        assert_eq!(sanitize_host("https://example.com:8443/path").unwrap(), "example.com");
+        assert!(cert_matches_host("api.example.com", &["*.example.com".into()], None));
+        assert!(!cert_matches_host("a.b.example.com", &["*.example.com".into()], None));
+        assert!(!cert_matches_host("target.example", &["attacker.example".into()], None));
+    }
 
     #[test]
     fn parses_traceroute_hops_cleanly() {

@@ -23,15 +23,24 @@ pub fn spawn_network_watcher(tx: UnboundedSender<NetworkChangeEvent>) {
             let ctx = SCDynamicStoreCallBackContext {
                 callout:
                     |_store, changed_keys, sender: &mut UnboundedSender<NetworkChangeEvent>| {
+                        if sender.is_closed() {
+                            CFRunLoop::get_current().stop();
+                            return;
+                        }
                         let keys: Vec<String> =
                             changed_keys.iter().map(|k| k.to_string()).collect();
                         let is_proxy = keys.iter().any(|k| k.contains("Proxies"));
-                        if keys.iter().any(|k| !k.contains("Proxies")) {
-                            let _ = sender
-                                .send(NetworkChangeEvent::InterfaceOrWifiChanged(keys.clone()));
+                        if keys.iter().any(|k| !k.contains("Proxies"))
+                            && sender
+                                .send(NetworkChangeEvent::InterfaceOrWifiChanged(keys.clone()))
+                                .is_err()
+                        {
+                            CFRunLoop::get_current().stop();
+                            return;
                         }
-                        if is_proxy {
-                            let _ = sender.send(NetworkChangeEvent::ProxiesChanged(keys));
+                        if is_proxy && sender.send(NetworkChangeEvent::ProxiesChanged(keys)).is_err()
+                        {
+                            CFRunLoop::get_current().stop();
                         }
                     },
                 info: tx,

@@ -162,6 +162,7 @@ pub enum ContextAction {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TunSettings {
     pub stack: String,
     pub interface_name: Option<String>,
@@ -201,6 +202,7 @@ pub fn default_tun_exclude_cidrs() -> Vec<String> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SniffSettings {
     pub enabled: bool,
     pub override_destination: bool,
@@ -242,12 +244,14 @@ pub struct HostEntry {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct InternalDnsResolver {
     pub server: String,
     pub suffixes: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct InternalDnsScene {
     pub name: String,
     pub server: String,
@@ -271,6 +275,7 @@ pub struct InternalDnsSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DnsOverrideSettings {
     pub enabled: bool,
     pub mode: DnsMode,
@@ -383,6 +388,7 @@ impl Default for TailscaleCoexistenceSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppSettings {
     pub mixed_port: u16,
     pub allow_lan: bool,

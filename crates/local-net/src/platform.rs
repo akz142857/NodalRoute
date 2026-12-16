@@ -4,28 +4,45 @@ use std::process::Command;
 use chrono::Utc;
 use core_model::{NetworkCommandResult, NetworkToolItem, NetworkToolchainReport};
 
-/// Resolves a CLI binary on macOS/Linux (`which`) or Windows (`where`), checking explicit
-/// system paths first so GUI bundles (with minimal PATH) always find OS-native & Homebrew tools.
+/// Resolves a CLI binary directly via explicit paths + `PATH` scan without spawning `which`.
 fn locate_binary(name: &str, extra_paths: &[&str]) -> Option<String> {
+    fn is_executable(path: &Path) -> bool {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            (meta.permissions().mode() & 0o111) != 0
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
+
     for p in extra_paths {
-        if Path::new(p).exists() {
+        let path = Path::new(p);
+        if is_executable(path) {
             return Some((*p).to_string());
         }
     }
-    #[cfg(target_os = "windows")]
-    let probe = Command::new("where").arg(name).output().ok()?;
-    #[cfg(not(target_os = "windows"))]
-    let probe = Command::new("which").arg(name).output().ok()?;
-
-    if probe.status.success() {
-        let first = String::from_utf8_lossy(&probe.stdout)
-            .lines()
-            .next()
-            .map(str::trim)
-            .unwrap_or("")
-            .to_string();
-        if !first.is_empty() {
-            return Some(first);
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let cand = dir.join(name);
+            if is_executable(&cand) {
+                return Some(cand.to_string_lossy().into_owned());
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let exe = dir.join(format!("{name}.exe"));
+                if is_executable(&exe) {
+                    return Some(exe.to_string_lossy().into_owned());
+                }
+            }
         }
     }
     None

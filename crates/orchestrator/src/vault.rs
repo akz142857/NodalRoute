@@ -251,11 +251,29 @@ pub struct ClashPartyImport {
 
 /// Imports Clash Party profiles (`profiles/*.yaml`) and overrides (`override/*.yaml|*.js`)
 /// from an existing Clash Party data folder into NodalRoute.
+/// Rejects symlinks and enforces per-file (16 MiB) and count caps (Invariant I5).
 pub fn scan_clash_party_directory(dir: &Path) -> RouteResult<ClashPartyImport> {
-    if !dir.exists() {
-        return Err(RouteError::new(
+    const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+    const MAX_ENTRIES: usize = 256;
+
+    let read_safe_text = |p: &Path| -> Option<String> {
+        let meta = fs::symlink_metadata(p).ok()?;
+        if meta.is_symlink() || !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+            return None;
+        }
+        fs::read_to_string(p).ok()
+    };
+
+    let dir_meta = fs::symlink_metadata(dir).map_err(|_| {
+        RouteError::new(
             FailureStage::StorageIo,
             format!("Clash Party directory not found: {}", dir.display()),
+        )
+    })?;
+    if dir_meta.is_symlink() || !dir_meta.is_dir() {
+        return Err(RouteError::new(
+            FailureStage::StorageIo,
+            "Refusing symlink or non-directory Clash Party import path",
         ));
     }
 
@@ -263,15 +281,15 @@ pub fn scan_clash_party_directory(dir: &Path) -> RouteResult<ClashPartyImport> {
     let mut overrides = Vec::new();
 
     let profiles_sub = dir.join("profiles");
-    if profiles_sub.is_dir()
+    if fs::symlink_metadata(&profiles_sub).is_ok_and(|m| !m.is_symlink() && m.is_dir())
         && let Ok(entries) = fs::read_dir(&profiles_sub)
     {
-        for entry in entries.flatten() {
+        for entry in entries.flatten().take(MAX_ENTRIES) {
             let p = entry.path();
             if matches!(
                 p.extension().and_then(|e| e.to_str()),
                 Some("yaml" | "yml" | "json")
-            ) && let Ok(content) = fs::read_to_string(&p)
+            ) && let Some(content) = read_safe_text(&p)
             {
                 let name = p
                     .file_stem()
@@ -289,10 +307,10 @@ pub fn scan_clash_party_directory(dir: &Path) -> RouteResult<ClashPartyImport> {
     }
 
     let override_sub = dir.join("override");
-    if override_sub.is_dir()
+    if fs::symlink_metadata(&override_sub).is_ok_and(|m| !m.is_symlink() && m.is_dir())
         && let Ok(entries) = fs::read_dir(&override_sub)
     {
-        for (idx, entry) in entries.flatten().enumerate() {
+        for (idx, entry) in entries.flatten().take(MAX_ENTRIES).enumerate() {
             let p = entry.path();
             let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
             let kind = match ext {
@@ -302,7 +320,7 @@ pub fn scan_clash_party_directory(dir: &Path) -> RouteResult<ClashPartyImport> {
                 _ => None,
             };
             if let Some(ov_kind) = kind
-                && let Ok(content) = fs::read_to_string(&p)
+                && let Some(content) = read_safe_text(&p)
             {
                 let name = p
                     .file_stem()

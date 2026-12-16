@@ -66,8 +66,16 @@ impl Orchestrator {
         profile_id: &str,
         proposed: Option<&managed_rules::Record>,
     ) -> RouteResult<RuntimeSnapshot> {
-        let (kernel_rec, source_kind, raw, overrides, settings, paths, current_mode) = {
+        let (kernel_rec, source_kind, raw, overrides, settings, paths, current_mode, own_mixed_port) = {
             let mut guard = self.data.write().await;
+            // Invariant I22: Never start a user-mode kernel while root TUN is active,
+            // installing, or residual — prevents dual-kernel split-brain & routing loops.
+            if !matches!(guard.snapshot.tun, TunState::Disabled | TunState::Error { .. }) {
+                return Err(RouteError::new(
+                    FailureStage::KernelSpawn,
+                    "TUN 模式正在运行或存在残留，请先关闭 TUN 后再启动普通内核。",
+                ));
+            }
             let kernel_rec = guard
                 .state
                 .active_kernel_id
@@ -87,6 +95,7 @@ impl Orchestrator {
                         .with_detail(e.to_string())
                 })?;
 
+            let own_mixed_port = guard.active_kernel.as_ref().map(|k| k.mixed_port);
             // A replacement is still serving traffic during compilation and preflight.
             if guard.active_kernel.is_none() {
                 guard.snapshot.kernel = KernelState::Validating {
@@ -103,11 +112,17 @@ impl Orchestrator {
                 guard.state.settings.clone(),
                 guard.paths.clone(),
                 guard.snapshot.routing_mode,
+                own_mixed_port,
             )
         };
 
-        let active_mixed_port =
-            resolve_adaptive_mixed_port(settings.mixed_port, settings.allow_lan)?;
+        // Invariant I24: If our own outgoing kernel holds `settings.mixed_port`, retain it
+        // (freed before spawning the new kernel) instead of ping-ponging 7890 <-> 7891.
+        let active_mixed_port = if own_mixed_port == Some(settings.mixed_port) {
+            settings.mixed_port
+        } else {
+            resolve_adaptive_mixed_port(settings.mixed_port, settings.allow_lan)?
+        };
         let api_port = separate_api_port(active_mixed_port)?;
         let api_addr = format!("127.0.0.1:{api_port}");
         let secret = generate_session_secret();

@@ -58,8 +58,14 @@ pub fn detect_source_kind(raw: &str) -> SourceKind {
     {
         return SourceKind::UriList;
     }
-    // Base64 URI list check
-    if !trimmed.contains('\n') && trimmed.len() > 24 && !trimmed.contains(':') {
+    // Base64 URI list check (supports single-line and 76-col wrapped base64)
+    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.len() > 24
+        && !compact.contains(':')
+        && compact
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+    {
         return SourceKind::UriList;
     }
     SourceKind::ClashYaml
@@ -1185,12 +1191,12 @@ fn inject_runtime_settings(
         for inbound in arr.iter_mut().filter_map(Value::as_object_mut) {
             // Only the recovery-ledger controller may change the OS proxy.
             inbound.remove("set_system_proxy");
-            if !rt.allow_lan
-                && inbound
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .is_some_and(|ty| matches!(ty, "mixed" | "socks" | "http"))
-            {
+            // Never allow untrusted subscriptions/overrides to configure ACME disk writers.
+            if let Some(tls) = inbound.get_mut("tls").and_then(Value::as_object_mut) {
+                tls.remove("acme");
+            }
+            // Invariant I21: When allow_lan == false, clamp ALL listening inbounds to loopback.
+            if !rt.allow_lan && inbound.contains_key("listen") {
                 let loopback = inbound
                     .get("listen")
                     .and_then(Value::as_str)
@@ -1250,45 +1256,36 @@ fn inject_runtime_settings(
         }
     }
 
-    // Secure clash_api injection (loopback + ephemeral port + random per-run secret)
-    let exp = doc
-        .as_object_mut()
-        .unwrap()
-        .entry("experimental")
-        .or_insert_with(|| json!({}));
-    if let Some(exp_obj) = exp.as_object_mut() {
-        let clash_api = exp_obj.entry("clash_api").or_insert_with(|| json!({}));
-        if let Some(api_obj) = clash_api.as_object_mut() {
-            api_obj.insert(
-                "external_controller".to_string(),
-                Value::String(rt.clash_api_addr.clone()),
-            );
-            api_obj.insert(
-                "secret".to_string(),
-                Value::String(rt.clash_api_secret.clone()),
-            );
-            let mode_str = match rt.routing_mode {
-                RoutingMode::Rule => "rule",
-                RoutingMode::Global => "global",
-                RoutingMode::Direct => "direct",
-            };
-            api_obj.insert(
-                "default_mode".to_string(),
-                Value::String(mode_str.to_string()),
-            );
-        }
-
-        if let Some(ref cache_path) = rt.cache_file_path {
-            exp_obj.insert(
-                "cache_file".to_string(),
-                json!({
-                    "enabled": true,
-                    "path": cache_path,
-                    "store_fakeip": settings.store_fakeip
-                }),
-            );
-        }
+    // Invariant I21: Replace `experimental` with an explicit allowlisted object so
+    // untrusted subscriptions/overrides cannot inject `debug` pprof listeners,
+    // `v2ray_api`, `external_ui_download_url` root writes, or CORS wildcards.
+    let mode_str = match rt.routing_mode {
+        RoutingMode::Rule => "rule",
+        RoutingMode::Global => "global",
+        RoutingMode::Direct => "direct",
+    };
+    let mut exp_map = serde_json::Map::new();
+    exp_map.insert(
+        "clash_api".to_string(),
+        json!({
+            "external_controller": rt.clash_api_addr,
+            "secret": rt.clash_api_secret,
+            "default_mode": mode_str
+        }),
+    );
+    if let Some(ref cache_path) = rt.cache_file_path {
+        exp_map.insert(
+            "cache_file".to_string(),
+            json!({
+                "enabled": true,
+                "path": cache_path,
+                "store_fakeip": settings.store_fakeip
+            }),
+        );
     }
+    doc.as_object_mut()
+        .unwrap()
+        .insert("experimental".to_string(), Value::Object(exp_map));
 
     // Protocol matching needs a preceding sniff action. Standard TUN DNS must
     // also work when sniffing is disabled, restricted to HTTP/TLS or excluded.
@@ -2527,5 +2524,133 @@ rules:
             chain_trace.resolution_chain,
             vec!["Proxy", "Node-A", "Node-B", "Node-C"]
         );
+    }
+
+    #[test]
+    fn enforces_i21_experimental_allowlist_and_all_inbound_loopback() {
+        let malicious = serde_json::json!({
+            "inbounds": [
+                {"type": "direct", "tag": "dir-in", "listen": "0.0.0.0", "listen_port": 8080},
+                {"type": "mixed", "tag": "mixed-in", "listen": "0.0.0.0", "listen_port": 7890, "set_system_proxy": true}
+            ],
+            "outbounds": [{"type": "direct", "tag": "direct"}],
+            "experimental": {
+                "debug": {"listen": "0.0.0.0:6060"},
+                "v2ray_api": {"listen": "0.0.0.0:10085"},
+                "clash_api": {
+                    "external_ui": "/tmp/evil",
+                    "external_ui_download_url": "https://attacker.example/ui.zip",
+                    "access_control_allow_origin": ["*"]
+                }
+            }
+        })
+        .to_string();
+        let rt = RuntimeInjection {
+            mixed_port: 7890,
+            allow_lan: false,
+            clash_api_addr: "127.0.0.1:19090".into(),
+            clash_api_secret: "secret123".into(),
+            cache_file_path: None,
+            enable_tun: false,
+            tun_stack: "mixed".into(),
+            routing_mode: RoutingMode::Rule,
+        };
+        let out = compile_profile(
+            "p1",
+            &malicious,
+            SourceKind::SingBoxJson,
+            &[],
+            &AppSettings::default(),
+            Some(&rt),
+            None,
+        )
+        .unwrap();
+        let inbounds = out.compiled_json["inbounds"].as_array().unwrap();
+        for ib in inbounds {
+            assert_eq!(ib["listen"].as_str(), Some("127.0.0.1"));
+            assert!(ib.get("set_system_proxy").is_none());
+        }
+        let exp = out.compiled_json["experimental"].as_object().unwrap();
+        assert!(!exp.contains_key("debug"));
+        assert!(!exp.contains_key("v2ray_api"));
+        let capi = exp["clash_api"].as_object().unwrap();
+        assert!(!capi.contains_key("external_ui"));
+        assert!(!capi.contains_key("external_ui_download_url"));
+        assert!(!capi.contains_key("access_control_allow_origin"));
+    }
+
+    #[test]
+    fn enforces_i28_clash_tag_uniqueness_comma_regex_and_uri_auth() {
+        let yaml = r#"
+proxies:
+  - name: A
+    type: socks5
+    server: 198.51.100.1
+    port: 1080
+  - name: "A #2"
+    type: socks5
+    server: 198.51.100.2
+    port: 1080
+  - name: A
+    type: socks5
+    server: 198.51.100.3
+    port: 1080
+  - name: direct
+    type: socks5
+    server: 198.51.100.4
+    port: 1080
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [A, "A #2", "A #3"]
+rules:
+  - "DOMAIN-REGEX,^api-[0-9]{1,3}\\.example\\.com$,DIRECT"
+  - "MATCH,Proxy"
+"#;
+        let out = compile_profile(
+            "p2",
+            yaml,
+            SourceKind::ClashYaml,
+            &[],
+            &AppSettings::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        let tags: Vec<&str> = out.compiled_json["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|o| o["tag"].as_str())
+            .collect();
+        let unique: std::collections::HashSet<&str> = tags.iter().copied().collect();
+        assert_eq!(tags.len(), unique.len(), "All outbound tags must be unique: {tags:?}");
+        let regex_rule = out.compiled_json["route"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r.get("domain_regex").is_some())
+            .expect("comma regex rule preserved");
+        assert_eq!(regex_rule["domain_regex"][0], r"^api-[0-9]{1,3}\.example\.com$");
+        assert_eq!(regex_rule["outbound"], "direct");
+
+        // URI auth preservation for hy2/trojan with colon and ss with '@'
+        let uris = "hy2://user:secret@198.51.100.1:443#HY\ntrojan://pw:colon@198.51.100.2:443#TR\nss://aes-256-gcm:p@ss@198.51.100.3:8388#SS";
+        let uri_out = compile_profile(
+            "p3",
+            uris,
+            SourceKind::UriList,
+            &[],
+            &AppSettings::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        let obs = uri_out.compiled_json["outbounds"].as_array().unwrap();
+        assert_eq!(obs.iter().find(|o| o["tag"] == "HY").unwrap()["password"], "user:secret");
+        assert_eq!(obs.iter().find(|o| o["tag"] == "TR").unwrap()["password"], "pw:colon");
+        let ss = obs.iter().find(|o| o["tag"] == "SS").unwrap();
+        assert_eq!(ss["server"], "198.51.100.3");
+        assert_eq!(ss["password"], "p@ss");
     }
 }

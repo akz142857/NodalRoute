@@ -10,7 +10,8 @@ use crate::{Orchestrator, OrchestratorData};
 const CONTROL: &str = "https://www.cloudflare.com/cdn-cgi/trace";
 
 // Independent, non-redirecting requests through the active mixed port only.
-// Some API roots return 401 by design. Authorization is not a transport failure.
+// Invariant I27: POST-only AI API roots return 400/401/403/405 on HEAD by design;
+// accept them as reachable when neither Cloudflare-challenged nor geo-blocked.
 pub(super) async fn health(port: u16, url: &str) -> Option<bool> {
     let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).ok()?;
     let client = reqwest::Client::builder()
@@ -22,10 +23,9 @@ pub(super) async fn health(port: u16, url: &str) -> Option<bool> {
         .build()
         .ok()?;
     let resp = client.head(url).send().await.ok()?;
-    Some(
-        matches!(resp.status().as_u16(), 200..=399 | 401)
-            && !resp.headers().contains_key("cf-mitigated"),
-    )
+    let status = resp.status().as_u16();
+    let cf_challenged = resp.headers().contains_key("cf-mitigated");
+    Some(matches!(status, 200..=399 | 400 | 401 | 403 | 405) && !cf_challenged)
 }
 
 // Persist the attempt and disarm *before* the PUT: on a crash or an uncertain

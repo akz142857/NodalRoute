@@ -175,7 +175,14 @@ fn split_host_port(raw: &str) -> (String, u16) {
 }
 
 pub fn is_lan_exposed_bind(addr: &str) -> bool {
-    matches!(addr, "*" | "0.0.0.0" | "::" | "[::]")
+    if matches!(addr, "*" | "0.0.0.0" | "::" | "[::]") {
+        return true;
+    }
+    let clean = addr.trim_matches(['[', ']']);
+    if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
+        return !ip.is_loopback();
+    }
+    false
 }
 
 fn classify_exposed_port_risk(port: u16, proc_name: &str) -> Option<String> {

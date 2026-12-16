@@ -343,7 +343,13 @@ export function formatRelativeTime(iso: string | null | undefined, nowMs = Date.
 export function formatError(err: unknown): string {
   if (typeof err === "object" && err !== null && "message" in err) {
     const e = err as { stage?: string; message: string; detail?: string; rolled_back?: boolean };
-    if (e.stage === "KernelPreflight" && !e.detail && !e.rolled_back) return e.message;
+    if (
+      (e.stage === "KernelPreflight" || e.stage === "kernel_preflight") &&
+      !e.detail &&
+      !e.rolled_back
+    ) {
+      return e.message;
+    }
     const rb = e.rolled_back ? tr(" (已自动回滚至上一可用版)") : "";
     const detail = e.detail ? `\n${e.detail}` : "";
     return `[${e.stage ?? "Error"}] ${e.message}${rb}${detail}`;

@@ -1,25 +1,41 @@
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use core_model::{FailureStage, RouteError, RouteResult};
+use serde::Serialize;
 use serde_json::Value;
 
 const MAX_OUTPUT_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_DIAGNOSTIC_BYTES: u64 = 16 * 1024;
 
+#[derive(Serialize)]
+struct JsPayload<'a> {
+    config_json: String,
+    script: &'a str,
+}
+
 /// Runs local JS overrides in a time-bounded Node subprocess with a cleared environment.
 /// The VM limits available globals and dynamic code generation. Node's permission model
 /// adds defense in depth. Overrides should come from a source the user trusts.
 pub fn run_js_override(script: &str, config: &Value) -> RouteResult<Value> {
-    let payload = serde_json::json!({
-        "config": config,
-        "script": script
-    });
-    let payload_bytes = serde_json::to_vec(&payload).map_err(|e| {
+    let config_json = serde_json::to_string(config).map_err(|e| {
         RouteError::new(
             FailureStage::CompileOverride,
             "Failed serializing config for JS override",
+        )
+        .with_detail(e.to_string())
+    })?;
+    let payload_bytes = serde_json::to_vec(&JsPayload {
+        config_json,
+        script,
+    })
+    .map_err(|e| {
+        RouteError::new(
+            FailureStage::CompileOverride,
+            "Failed serializing payload for JS override",
         )
         .with_detail(e.to_string())
     })?;
@@ -28,9 +44,9 @@ pub fn run_js_override(script: &str, config: &Value) -> RouteResult<Value> {
 const fs = require('fs');
 const vm = require('vm');
 const raw = fs.readFileSync(0, 'utf8');
-const { config, script } = JSON.parse(raw);
+const { config_json, script } = JSON.parse(raw);
 const sandbox = Object.create(null);
-sandbox.config = JSON.stringify(config);
+sandbox.config = config_json;
 const ctx = vm.createContext(sandbox, {
   name: 'nodalroute-js-override',
   microtaskMode: 'afterEvaluate',
@@ -151,29 +167,35 @@ fn io_error(message: &str, error: std::io::Error) -> RouteError {
     RouteError::new(FailureStage::CompileOverride, message).with_detail(error.to_string())
 }
 
-fn resolve_node_binary() -> RouteResult<std::path::PathBuf> {
-    if let Some(paths) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&paths) {
-            let cand = dir.join("node");
-            if cand.is_file() {
-                return Ok(cand);
+fn resolve_node_binary() -> RouteResult<PathBuf> {
+    static NODE_BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let cached = NODE_BIN.get_or_init(|| {
+        if let Some(paths) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&paths) {
+                let cand = dir.join("node");
+                if cand.is_file() {
+                    return Some(cand);
+                }
             }
         }
-    }
-    for fixed in [
-        "/opt/homebrew/bin/node",
-        "/usr/local/bin/node",
-        "/usr/bin/node",
-    ] {
-        let p = std::path::PathBuf::from(fixed);
-        if p.is_file() {
-            return Ok(p);
+        for fixed in [
+            "/opt/homebrew/bin/node",
+            "/usr/local/bin/node",
+            "/usr/bin/node",
+        ] {
+            let p = PathBuf::from(fixed);
+            if p.is_file() {
+                return Some(p);
+            }
         }
-    }
-    Err(RouteError::new(
-        FailureStage::CompileOverride,
-        "Node.js runtime not found for JS override sandbox",
-    ))
+        None
+    });
+    cached.clone().ok_or_else(|| {
+        RouteError::new(
+            FailureStage::CompileOverride,
+            "Node.js runtime not found for JS override sandbox",
+        )
+    })
 }
 
 #[cfg(test)]

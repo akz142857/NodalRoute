@@ -14,10 +14,6 @@ pub fn compute_semantic_diff(previous: Option<&Value>, current: &Value) -> Vec<C
 }
 
 fn diff_values(path: &str, prev: &Value, curr: &Value, out: &mut Vec<ConfigDiffItem>) {
-    if prev == curr {
-        return;
-    }
-
     match (prev, curr) {
         (Value::Object(p_map), Value::Object(c_map)) => {
             for (k, pv) in p_map {
@@ -44,19 +40,29 @@ fn diff_values(path: &str, prev: &Value, curr: &Value, out: &mut Vec<ConfigDiffI
             }
         }
         (Value::Array(p_arr), Value::Array(c_arr)) => {
-            if p_arr.len() != c_arr.len() || path.ends_with(".rules") {
+            if p_arr.len() != c_arr.len() {
                 out.push(ConfigDiffItem {
                     kind: DiffKind::Modified,
                     path: path.to_string(),
                     before: Some(format!("{} items", p_arr.len())),
                     after: Some(format!("{} items", c_arr.len())),
                 });
+            } else if path.ends_with(".rules") {
+                if p_arr != c_arr {
+                    out.push(ConfigDiffItem {
+                        kind: DiffKind::Modified,
+                        path: path.to_string(),
+                        before: Some(format!("{} items", p_arr.len())),
+                        after: Some(format!("{} items", c_arr.len())),
+                    });
+                }
             } else {
                 for (i, (pv, cv)) in p_arr.iter().zip(c_arr.iter()).enumerate() {
                     diff_values(&format!("{path}[{i}]"), pv, cv, out);
                 }
             }
         }
+        _ if prev == curr => {}
         _ => {
             out.push(ConfigDiffItem {
                 kind: DiffKind::Modified,
@@ -76,13 +82,52 @@ fn join_path(base: &str, key: &str) -> String {
     }
 }
 
+struct BoundedSummaryWriter {
+    buf: Vec<u8>,
+    truncated: bool,
+}
+
+impl std::io::Write for BoundedSummaryWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        // 96 UTF-8 chars occupy at most 384 bytes; cap at 512 bytes for O(1) summary.
+        const MAX_BYTES: usize = 512;
+        if self.buf.len() >= MAX_BYTES {
+            self.truncated = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "summary limit reached",
+            ));
+        }
+        let room = MAX_BYTES - self.buf.len();
+        if data.len() > room {
+            self.buf.extend_from_slice(&data[..room]);
+            self.truncated = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "summary limit reached",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn summarize(v: &Value) -> String {
-    let s = v.to_string();
-    if s.chars().count() > 96 {
-        let prefix: String = s.chars().take(93).collect();
+    let mut writer = BoundedSummaryWriter {
+        buf: Vec::with_capacity(128),
+        truncated: false,
+    };
+    let _ = serde_json::to_writer(&mut writer, v);
+    let text = String::from_utf8_lossy(&writer.buf);
+    if writer.truncated || text.chars().count() > 96 {
+        let prefix: String = text.chars().take(93).collect();
         format!("{prefix}...")
     } else {
-        s
+        text.into_owned()
     }
 }
 

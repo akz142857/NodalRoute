@@ -1,5 +1,5 @@
 import { statusLabel, tr, useLanguage } from "../interface";
-import React, { useEffect, useRef, useState } from "react";
+import React, { Suspense, lazy, useEffect, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -26,8 +26,22 @@ import {
 import { api, formatBytes, formatError, maskIp } from "../api";
 import { useEvalState } from "../evalStore";
 import { EvalControlBar } from "./EvalControlBar";
-import { EvalEngineV3Panel } from "./EvalEngineV3Panel";
-import { AiServiceDetailView, type AiServiceId } from "./AiServiceDetailView";
+import type { AiServiceId } from "./AiServiceDetailView";
+
+const EvalEngineV3Panel = lazy(() =>
+  import("./EvalEngineV3Panel").then((m) => ({ default: m.EvalEngineV3Panel })),
+);
+const AiServiceDetailView = lazy(() =>
+  import("./AiServiceDetailView").then((m) => ({ default: m.AiServiceDetailView })),
+);
+
+function maskEmbeddedIps(text: string, hideIp: boolean): string {
+  if (!hideIp || !text) return text;
+  return text.replace(
+    /\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b/g,
+    (_, a, b) => `${a}.${b}.*.*`,
+  );
+}
 import type {
   AppSettings,
   CloudflareDiagnosticsReport,
@@ -408,7 +422,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
         </button>}
       </div>
 
-      <div key={section === "ai" && selectedAiService ? selectedAiService : section}
+      <div key={section}
         className={embedded ? "act-scroll act-probe-body" : ""}>
       {/* SECTION 1: Exit IP & Split-Tunneling */}
       {section === "exit" && (
@@ -670,6 +684,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
 
       {/* SECTION 3: AI Readiness & Official Service Status (or Dedicated Service Detail Drill-Down) */}
       {section === "ai" && selectedAiService && (
+        <Suspense fallback={<div className="hig-card rounded-2xl p-8 text-center text-[12px] text-[var(--ds-text-secondary)]">{tr("正在检查…")}</div>}>
         <AiServiceDetailView
           serviceId={selectedAiService}
           hideIp={hideIp}
@@ -693,6 +708,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
           onSnapshotUpdate={onSnapshotUpdate}
           onNotify={onNotify}
         />
+        </Suspense>
       )}
 
       {section === "ai" && !selectedAiService && (
@@ -881,7 +897,9 @@ export const NetworkProbePanel: React.FC<Props> = ({
               </article>
 
               {/* Engine v2.0 + v3.0: Scenario Weights, 24h Trends, Smart Guard & Hot-Updatable Policy */}
-              <EvalEngineV3Panel hideIp={hideIp} onNotify={onNotify} />
+              <Suspense fallback={null}>
+                <EvalEngineV3Panel hideIp={hideIp} onNotify={onNotify} />
+              </Suspense>
 
               <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
                 <div className="hig-card rounded-2xl p-4 text-[12px] md:col-span-2">
@@ -1157,7 +1175,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
                               </span>
                             </div>
                             <div className="mono mt-0.5 break-all text-[11px] text-[var(--ds-text-secondary)]">
-                              {ev.value}
+                              {maskEmbeddedIps(ev.value, hideIp)}
                             </div>
                           </div>
                         </div>
@@ -1755,8 +1773,6 @@ export const NetworkProbePanel: React.FC<Props> = ({
 
           {intelMode === "ip" && intelReport && (
             <div className="space-y-5">
-              {!embedded && <EvalEngineV3Panel hideIp={hideIp} onNotify={onNotify} />}
-
               <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
                 <div className="hig-card rounded-2xl p-4 md:col-span-2">
                   <div className="flex items-start justify-between gap-2">

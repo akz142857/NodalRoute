@@ -1,6 +1,6 @@
 import { EmbeddedCheck } from "../components/EmbeddedCheck";
 import { tr, useLanguage, statusLabel } from "../interface";
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Ban,
@@ -22,7 +22,9 @@ import {
   XCircle,
   Zap,
 } from "lucide-react";
-import { api, formatBytes, formatError, maskIp } from "../api";
+import { api, formatBytes, maskIp } from "../api";
+import { useAsyncTasks } from "../hooks/useAsyncTasks";
+import { maskMacAddress } from "../utils/clipboard";
 import type {
   AppRouteAction,
   AppSettings,
@@ -71,8 +73,9 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
 }) => {
   useLanguage();
   const [tab, setTab] = useState<LocalNetTab>(initialTab ?? "local");
-  const [loading, setLoading] = useState<Record<string, boolean>>({});
+  const { loading, runTask } = useAsyncTasks(onNotify);
   const autoLoadedRef = useRef<Set<string>>(new Set());
+  const killReloadTimerRef = useRef<number | null>(null);
 
   const [localSnap, setLocalSnap] = useState<LocalNetworkSnapshot | null>(null);
   const [tsReport, storeTsReport] = useState<TailscaleStatusReport | null>(null);
@@ -98,17 +101,13 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
   const [tlsReport, setTlsReport] = useState<TlsInspectReport | null>(null);
   const [dnsReport, setDnsReport] = useState<DnsCompareReport | null>(null);
 
-  const runTask = async <T,>(key: string, fn: () => Promise<T>, onOk: (v: T) => void) => {
-    setLoading((prev) => ({ ...prev, [key]: true }));
-    try {
-      const res = await fn();
-      onOk(res);
-    } catch (e) {
-      onNotify(formatError(e));
-    } finally {
-      setLoading((prev) => ({ ...prev, [key]: false }));
-    }
-  };
+  useEffect(() => {
+    return () => {
+      if (killReloadTimerRef.current !== null) {
+        window.clearTimeout(killReloadTimerRef.current);
+      }
+    };
+  }, []);
 
   const loadLocal = (force = false) =>
     runTask("local", () => api.inspectLocalNetwork(force), setLocalSnap);
@@ -206,7 +205,13 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
       () => api.killLocalProcess(pid),
       () => {
         onNotify(tr("已向进程 {0} (PID {1}) 发送终止信号", name, pid));
-        setTimeout(() => loadSockets(true), 400);
+        if (killReloadTimerRef.current !== null) {
+          window.clearTimeout(killReloadTimerRef.current);
+        }
+        killReloadTimerRef.current = window.setTimeout(() => {
+          killReloadTimerRef.current = null;
+          void loadSockets(true);
+        }, 400);
       },
     );
   };
@@ -223,26 +228,34 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
     return <XCircle className="h-4 w-4 text-[var(--ds-red)]" />;
   };
 
-  const filteredListening = (socketsSnap?.listening ?? []).filter((s) => {
-    if (exposedOnly && !s.exposed_lan) return false;
-    const q = socketFilter.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      s.process_name.toLowerCase().includes(q) ||
-      String(s.local_port).includes(q) ||
-      s.local_addr.toLowerCase().includes(q)
-    );
-  });
+  const filteredListening = useMemo(
+    () =>
+      (socketsSnap?.listening ?? []).filter((s) => {
+        if (exposedOnly && !s.exposed_lan) return false;
+        const q = socketFilter.trim().toLowerCase();
+        if (!q) return true;
+        return (
+          s.process_name.toLowerCase().includes(q) ||
+          String(s.local_port).includes(q) ||
+          s.local_addr.toLowerCase().includes(q)
+        );
+      }),
+    [socketsSnap, exposedOnly, socketFilter],
+  );
 
-  const filteredProcesses = (socketsSnap?.processes ?? []).filter((p) => {
-    const q = socketFilter.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      p.process_name.toLowerCase().includes(q) ||
-      String(p.pid).includes(q) ||
-      p.remote_hosts.some((h) => h.toLowerCase().includes(q))
-    );
-  });
+  const filteredProcesses = useMemo(
+    () =>
+      (socketsSnap?.processes ?? []).filter((p) => {
+        const q = socketFilter.trim().toLowerCase();
+        if (!q) return true;
+        return (
+          p.process_name.toLowerCase().includes(q) ||
+          String(p.pid).includes(q) ||
+          p.remote_hosts.some((h) => h.toLowerCase().includes(q))
+        );
+      }),
+    [socketsSnap, socketFilter],
+  );
 
   return (
     <div className="hig-bento-scope mx-auto max-w-4xl space-y-5 pb-4">
@@ -351,10 +364,10 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                       </span>
                     </div>
                     <div className="mono mt-2 truncate text-[14.5px] font-semibold tracking-tight">
-                      {localSnap.dns_servers[0] ?? "-"}
+                      {localSnap.dns_servers[0] ? maskIp(localSnap.dns_servers[0], hideIp) : "-"}
                     </div>
                     <div className="mono mt-1 truncate text-[11px] text-[var(--ds-text-secondary)]">
-                      {localSnap.dns_servers.slice(1, 4).join(", ") || tr("单一解析器")}
+                      {localSnap.dns_servers.slice(1, 4).map(ip => maskIp(ip, hideIp)).join(", ") || tr("单一解析器")}
                     </div>
                   </div>
                 </div>
@@ -429,7 +442,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                             )}
                           </td>
                           <td className="mono px-4 py-2.5 text-[11px] text-[var(--ds-text-secondary)]">
-                            {iface.mac_address ?? "-"}
+                            {maskMacAddress(iface.mac_address, hideIp)}
                             {iface.mtu ? ` · MTU ${iface.mtu}` : ""}
                           </td>
                         </tr>
@@ -463,7 +476,9 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                             key={`${r.destination}-${r.interface}-${i}`}
                             className="transition-colors hover:bg-[var(--ds-row-hover)]"
                           >
-                            <td className="px-4 py-1.5">{r.destination}</td>
+                            <td className="px-4 py-1.5">
+                              {r.destination === "default" ? r.destination : maskIp(r.destination, hideIp)}
+                            </td>
                             <td className="px-4 py-1.5 text-[var(--ds-text-secondary)]">{maskIp(r.gateway, hideIp)}</td>
                             <td className="px-4 py-1.5 text-[var(--ds-text-secondary)]">{r.flags}</td>
                             <td className="px-4 py-1.5 font-medium text-[var(--ds-accent)]">{r.interface}</td>
@@ -1085,7 +1100,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                         <tr key={`${d.ip}-${d.mac}`} className="transition-colors hover:bg-[var(--ds-row-hover)]">
                           <td className="mono px-4 py-2.5 font-medium">{maskIp(d.ip, hideIp)}</td>
                           <td className="px-4 py-2.5">
-                            <div className="mono text-[11px]">{hideIp ? "**:**:**:**:**" : d.mac}</div>
+                            <div className="mono text-[11px]">{maskMacAddress(d.mac, hideIp)}</div>
                             <div className="text-[10.5px] text-[var(--ds-text-secondary)]">
                               {d.vendor ?? tr("未知厂商")}
                             </div>
@@ -1455,7 +1470,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                           <span className="mono text-[10px] text-[var(--ds-text-secondary)]">{e.latency_ms} ms</span>
                         </div>
                         <div className="mono mt-1 break-all text-[10.5px] text-[var(--ds-text-secondary)]">
-                          {e.ok ? e.ips.join(", ") || tr("无 A 记录") : e.error ?? tr("失败")}
+                          {e.ok ? e.ips.map(ip => maskIp(ip, hideIp)).join(", ") || tr("无 A 记录") : e.error ?? tr("失败")}
                         </div>
                       </div>
                     ))}

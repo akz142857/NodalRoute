@@ -7,7 +7,9 @@ pub mod intel;
 pub mod leaks;
 pub mod scoring;
 
+use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
 use core_model::{FailureStage, IpGeoSummary, RouteError, RouteResult};
@@ -61,6 +63,33 @@ fn http_client(
     timeout_secs: u64,
     redirect: reqwest::redirect::Policy,
 ) -> RouteResult<reqwest::Client> {
+    let custom_redirect = format!("{redirect:?}");
+    let is_default_redirect = custom_redirect.contains("Policy { inner: Limit(10) }");
+    if is_default_redirect {
+        type ClientCache = HashMap<(Option<u16>, u64), reqwest::Client>;
+        static CACHE: LazyLock<Mutex<ClientCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = CACHE.lock()
+            && let Some(cached) = guard.get(&(proxy_port, timeout_secs))
+        {
+            return Ok(cached.clone());
+        }
+        let client = build_fresh_http_client(proxy_port, timeout_secs, redirect)?;
+        if let Ok(mut guard) = CACHE.lock() {
+            if guard.len() >= 16 {
+                guard.clear();
+            }
+            guard.insert((proxy_port, timeout_secs), client.clone());
+        }
+        return Ok(client);
+    }
+    build_fresh_http_client(proxy_port, timeout_secs, redirect)
+}
+
+fn build_fresh_http_client(
+    proxy_port: Option<u16>,
+    timeout_secs: u64,
+    redirect: reqwest::redirect::Policy,
+) -> RouteResult<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .redirect(redirect)
         .timeout(Duration::from_secs(timeout_secs))
@@ -84,15 +113,38 @@ fn http_client(
 }
 
 /// Fetches GeoIP + ASN summary for a target IP (or visitor IP when `ip` is `None`).
-/// Prioritizes `ip-api.com` (which provides real database-backed `hosting` and `proxy` flags),
-/// falling back to `ipwho.is` -> `ipinfo.io`, and cross-checks against known datacenter ASNs/orgs.
+/// Prioritizes `ip-api.com` (real database-backed `hosting` and `proxy` flags) with a
+/// 1.5s hedged fallback to `ipwho.is`, then `ipinfo.io`, eliminating 10–30s stalls when
+/// shared VPN exits are rate-limited.
 pub async fn fetch_ip_geo(client: &reqwest::Client, ip: Option<&str>) -> Option<IpGeoSummary> {
-    let mut summary = if let Some(res) = fetch_from_ipapi(client, ip).await {
-        res
-    } else if let Some(res) = fetch_from_ipwhois(client, ip).await {
-        res
-    } else {
-        fetch_from_ipinfo(client, ip).await?
+    let ipapi_fut = fetch_from_ipapi(client, ip);
+    let hedged_ipwhois = async {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        fetch_from_ipwhois(client, ip).await
+    };
+    tokio::pin!(ipapi_fut);
+    tokio::pin!(hedged_ipwhois);
+
+    let primary = tokio::select! {
+        res = &mut ipapi_fut => {
+            if res.is_some() {
+                res
+            } else {
+                fetch_from_ipwhois(client, ip).await
+            }
+        }
+        res = &mut hedged_ipwhois => {
+            if res.is_some() {
+                res
+            } else {
+                ipapi_fut.await
+            }
+        }
+    };
+
+    let mut summary = match primary {
+        Some(res) => res,
+        None => fetch_from_ipinfo(client, ip).await?,
     };
 
     // Cross-check against known hosting/VPS ASNs and provider names so datacenter IPs
@@ -351,13 +403,29 @@ pub fn detect_hosting_ptr(ptr: &str) -> bool {
     PTR_PATTERNS.iter().any(|p| lower.contains(p))
 }
 
+fn contains_token(haystack: &str, token: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let tlen = token.len();
+    let mut pos = 0;
+    while let Some(idx) = haystack[pos..].find(token) {
+        let start = pos + idx;
+        let end = start + tlen;
+        let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        pos = start + 1;
+    }
+    false
+}
+
 /// Heuristic detection for cloud/datacenter/VPS providers when the GeoIP feed omits a hosting flag.
 pub fn detect_hosting_heuristic(org: &str) -> bool {
     let lower = org.to_ascii_lowercase();
-    const KEYWORDS: &[&str] = &[
+    const PHRASES: &[&str] = &[
         "constant company",
         "amazon",
-        "aws",
         "google cloud",
         "microsoft",
         "azure",
@@ -367,7 +435,6 @@ pub fn detect_hosting_heuristic(org: &str) -> bool {
         "linode",
         "akamai",
         "hetzner",
-        "ovh",
         "cloudflare",
         "alibaba",
         "aliyun",
@@ -376,7 +443,6 @@ pub fn detect_hosting_heuristic(org: &str) -> bool {
         "oracle",
         "racknerd",
         "bandwagon",
-        "it7",
         "contabo",
         "datacamp",
         "cdn77",
@@ -401,11 +467,14 @@ pub fn detect_hosting_heuristic(org: &str) -> bool {
         "hosting",
         "datacenter",
         "data center",
-        "cloud",
-        "server",
-        "vps",
     ];
-    KEYWORDS.iter().any(|k| lower.contains(k))
+    if PHRASES.iter().any(|k| lower.contains(k)) {
+        return true;
+    }
+    // Short / ambiguous tokens require ASCII word boundaries to avoid false positives
+    // such as "iCloud", "SoundCloud", "Observer Telecom", or "Lawson".
+    const WORD_TOKENS: &[&str] = &["aws", "ovh", "it7", "cloud", "server", "servers", "vps"];
+    WORD_TOKENS.iter().any(|t| contains_token(&lower, t))
 }
 
 /// Checks whether an IP address is private, loopback, link-local, documentation, or bogon.
@@ -451,29 +520,35 @@ pub fn detect_local_timezone() -> Option<String> {
 }
 
 /// Reads the local OS locale string (e.g. `zh_CN.UTF-8` or `en_US`).
+/// Cached in process memory to avoid repeatedly spawning `defaults` on Tokio workers.
 pub fn detect_local_locale() -> Option<String> {
-    for key in ["LC_ALL", "LANG", "LC_CTYPE"] {
-        if let Ok(val) = std::env::var(key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() && trimmed != "C" && trimmed != "POSIX" {
-                return Some(trimmed.to_string());
+    static CACHED_LOCALE: OnceLock<Option<String>> = OnceLock::new();
+    CACHED_LOCALE
+        .get_or_init(|| {
+            for key in ["LC_ALL", "LANG", "LC_CTYPE"] {
+                if let Ok(val) = std::env::var(key) {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() && trimmed != "C" && trimmed != "POSIX" {
+                        return Some(trimmed.to_string());
+                    }
+                }
             }
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(out) = std::process::Command::new("defaults")
-            .args(["read", "-g", "AppleLocale"])
-            .output()
-            && out.status.success()
-        {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !s.is_empty() {
-                return Some(s);
+            #[cfg(target_os = "macos")]
+            {
+                if let Ok(out) = std::process::Command::new("/usr/bin/defaults")
+                    .args(["read", "-g", "AppleLocale"])
+                    .output()
+                    && out.status.success()
+                {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !s.is_empty() {
+                        return Some(s);
+                    }
+                }
             }
-        }
-    }
-    None
+            None
+        })
+        .clone()
 }
 
 /// Parses a Cloudflare `/cdn-cgi/trace` plaintext key=value body.

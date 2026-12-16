@@ -57,6 +57,8 @@ pub(crate) fn prune_history(hist: &mut StoredEvalHistory, now: DateTime<Utc>) {
             .map(|dt| dt >= cutoff && dt <= now)
             .unwrap_or(false)
     });
+    // Sort chronologically so capacity pruning always drops the oldest samples.
+    hist.points.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
     if hist.points.len() > MAX_HISTORY_POINTS {
         let drop_n = hist.points.len() - MAX_HISTORY_POINTS;
         hist.points.drain(0..drop_n);
@@ -67,6 +69,7 @@ pub(crate) fn prune_history(hist: &mut StoredEvalHistory, now: DateTime<Utc>) {
             .map(|dt| dt >= cutoff && dt <= now)
             .unwrap_or(false)
     });
+    hist.guard_events.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
     if hist.guard_events.len() > MAX_GUARD_EVENTS {
         let drop_n = hist.guard_events.len() - MAX_GUARD_EVENTS;
         hist.guard_events.drain(0..drop_n);
@@ -137,9 +140,11 @@ pub(crate) fn compute_node_eval_stats(points: &[EvalHistoryPoint]) -> Vec<NodeEv
         if challenge {
             entry.waf_hits += 1;
         }
-        entry.exit_ip = p.exit_ip.clone().or_else(|| entry.exit_ip.clone());
-        entry.last_ai = avg_ai;
-        entry.last_seen = p.timestamp.clone();
+        if p.timestamp >= entry.last_seen {
+            entry.exit_ip = p.exit_ip.clone().or_else(|| entry.exit_ip.clone());
+            entry.last_ai = avg_ai;
+            entry.last_seen = p.timestamp.clone();
+        }
     }
 
     let mut stats: Vec<NodeEvalStats> = map
@@ -217,6 +222,21 @@ impl Orchestrator {
                 "远程策略包必须使用 https:// 地址",
             ));
         }
+        if let Some(host) = parsed.host_str() {
+            let lower = host.to_ascii_lowercase();
+            if lower == "localhost"
+                || lower.ends_with(".local")
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(net_probe::is_bogon_ip)
+            {
+                return Err(RouteError::new(
+                    FailureStage::SchemaGuard,
+                    "远程策略包地址不允许指向本机或内网保留地址",
+                ));
+            }
+        }
 
         let proxy_port = if use_local_proxy {
             self.active_mixed_port_nonblocking()
@@ -224,21 +244,46 @@ impl Orchestrator {
             None
         };
         let client = net_probe::build_http_client(proxy_port, 12)?;
-        let resp = client.get(&trimmed).send().await.map_err(|e| {
+        let mut resp = client.get(&trimmed).send().await.map_err(|e| {
             RouteError::new(FailureStage::NetProbe, "拉取远程评分策略包失败")
-                .with_detail(e.to_string())
+                .with_detail(e.without_url().to_string())
         })?;
+        if resp.url().scheme() != "https" {
+            return Err(RouteError::new(
+                FailureStage::SchemaGuard,
+                "远程策略包重定向降级到非 HTTPS 地址，已拒绝",
+            ));
+        }
         if !resp.status().is_success() {
             return Err(RouteError::new(
                 FailureStage::NetProbe,
                 format!("远程策略包返回 HTTP {}", resp.status().as_u16()),
             ));
         }
-        let body = resp.text().await.map_err(|e| {
+        const MAX_POLICY_BYTES: usize = 1024 * 1024;
+        if resp
+            .content_length()
+            .is_some_and(|len| len > MAX_POLICY_BYTES as u64)
+        {
+            return Err(RouteError::new(
+                FailureStage::SchemaGuard,
+                "远程策略包超过 1 MiB 安全上限",
+            ));
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| {
             RouteError::new(FailureStage::NetProbe, "读取远程策略包响应失败")
-                .with_detail(e.to_string())
-        })?;
-        let policy: ScoringPolicy = serde_json::from_str(&body).map_err(|e| {
+                .with_detail(e.without_url().to_string())
+        })? {
+            if chunk.len() > MAX_POLICY_BYTES - body.len() {
+                return Err(RouteError::new(
+                    FailureStage::SchemaGuard,
+                    "远程策略包超过 1 MiB 安全上限",
+                ));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let policy: ScoringPolicy = serde_json::from_slice(&body).map_err(|e| {
             RouteError::new(FailureStage::SchemaGuard, "远程策略包 JSON 结构无效")
                 .with_detail(e.to_string())
         })?;
@@ -361,7 +406,7 @@ impl Orchestrator {
         };
 
         let cache_key = format!(
-            "{}:{}",
+            "r{route}:{}:{}",
             exit_ip.as_deref().unwrap_or("auto"),
             port.unwrap_or(0)
         );

@@ -12,16 +12,27 @@ use serde_json::Value;
 // lifetime. No path-based invalidation, retained global cache or duplicate JSON.
 pub struct RuleLabPreview {
     output: CompilationOutput,
-    suffixes: OnceLock<SuffixIndex>,
+    index: OnceLock<CompiledRuleIndex>,
 }
 
-type SuffixIndex = HashMap<(bool, usize), HashSet<String>>;
+struct CompiledRuleMeta {
+    domains: Option<HashSet<String>>,
+    suffixes: Option<HashSet<String>>,
+    keywords: Option<Vec<String>>,
+    regexes: Option<(Vec<Regex>, bool)>,
+    cidrs: Option<Vec<ipnet::IpNet>>,
+}
+
+struct CompiledRuleIndex {
+    rules: HashMap<(bool, usize), CompiledRuleMeta>,
+    outbounds: HashMap<String, usize>,
+}
 
 impl RuleLabPreview {
     pub fn new(output: CompilationOutput) -> Self {
         Self {
             output,
-            suffixes: OnceLock::new(),
+            index: OnceLock::new(),
         }
     }
 
@@ -31,47 +42,148 @@ impl RuleLabPreview {
 
     pub fn simulate(&self, input: &RuleLabInput, mode: RoutingMode) -> RuleLabTrace {
         let doc = &self.output.compiled_json;
-        let index = self.suffixes.get_or_init(|| index_suffixes(doc));
+        let index = self.index.get_or_init(|| compile_rule_index(doc));
         simulate(doc, &self.output.provenance, input, mode, Some(index))
     }
 }
 
-fn index_suffixes(doc: &Value) -> SuffixIndex {
-    // Each preview gets a bounded budget. Small, nested, malformed or
-    // over-budget lists use the reference matcher, never a partial index.
-    let mut left = 32_768;
-    let mut remaining_bytes = 1024 * 1024;
-    let mut index = HashMap::new();
+fn normalize_rule_domain(raw: &str) -> String {
+    let trimmed = raw.trim_start_matches('.');
+    if !trimmed.is_ascii()
+        && let Some(norm) = crate::internal_dns::normalize(trimmed)
+    {
+        return norm;
+    }
+    trimmed.to_ascii_lowercase()
+}
+
+fn compile_rule_index(doc: &Value) -> CompiledRuleIndex {
+    // Each preview gets a bounded budget for large domain/suffix tables.
+    // Over-budget lists fall back to the reference matcher, never a partial index.
+    let mut left = 32_768usize;
+    let mut remaining_bytes = 1024 * 1024usize;
+    let mut rules = HashMap::new();
     for (dns, section) in [(true, "dns"), (false, "route")] {
-        let Some(rules) = doc[section]["rules"].as_array() else {
+        let Some(section_rules) = doc[section]["rules"].as_array() else {
             continue;
         };
-        for (idx, rule) in rules.iter().enumerate() {
-            let Some(names) = rule["domain_suffix"].as_array() else {
+        for (idx, rule) in section_rules.iter().enumerate() {
+            let Some(map) = rule.as_object() else {
                 continue;
             };
-            if !(128..=left).contains(&names.len())
-                || !names
-                    .iter()
-                    .all(|v| v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 253))
+            let domains = map.get("domain").and_then(Value::as_array).and_then(|arr| {
+                if !(8..=left).contains(&arr.len())
+                    || !arr
+                        .iter()
+                        .all(|v| v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 253))
+                {
+                    return None;
+                }
+                let size: usize = arr.iter().filter_map(Value::as_str).map(str::len).sum();
+                if size > remaining_bytes {
+                    return None;
+                }
+                remaining_bytes -= size;
+                left -= arr.len();
+                Some(
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(normalize_rule_domain)
+                        .collect(),
+                )
+            });
+
+            let suffixes = map
+                .get("domain_suffix")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    if !(128..=left).contains(&arr.len())
+                        || !arr
+                            .iter()
+                            .all(|v| v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 253))
+                    {
+                        return None;
+                    }
+                    let size: usize = arr.iter().filter_map(Value::as_str).map(str::len).sum();
+                    if size > remaining_bytes {
+                        return None;
+                    }
+                    remaining_bytes -= size;
+                    left -= arr.len();
+                    Some(
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(normalize_rule_domain)
+                            .collect(),
+                    )
+                });
+
+            let keywords = map.get("domain_keyword").map(|v| {
+                str_values(v)
+                    .map(|k| {
+                        if !k.is_ascii()
+                            && let Some(norm) = crate::internal_dns::normalize(k)
+                        {
+                            norm
+                        } else {
+                            k.to_ascii_lowercase()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            });
+
+            let regexes = map.get("domain_regex").map(|v| {
+                let mut compiled = Vec::new();
+                let mut invalid = false;
+                for pat in str_values(v) {
+                    match Regex::new(pat) {
+                        Ok(re) => compiled.push(re),
+                        Err(_) => invalid = true,
+                    }
+                }
+                (compiled, invalid)
+            });
+
+            let cidrs = map.get("ip_cidr").map(|v| {
+                str_values(v)
+                    .filter_map(|c| {
+                        c.parse::<ipnet::IpNet>()
+                            .ok()
+                            .or_else(|| c.parse::<IpAddr>().ok().map(ipnet::IpNet::from))
+                    })
+                    .collect::<Vec<_>>()
+            });
+
+            if domains.is_some()
+                || suffixes.is_some()
+                || keywords.is_some()
+                || regexes.is_some()
+                || cidrs.is_some()
             {
-                continue;
+                rules.insert(
+                    (dns, idx),
+                    CompiledRuleMeta {
+                        domains,
+                        suffixes,
+                        keywords,
+                        regexes,
+                        cidrs,
+                    },
+                );
             }
-            let size: usize = names.iter().filter_map(Value::as_str).map(str::len).sum();
-            if size > remaining_bytes {
-                continue;
-            }
-            remaining_bytes -= size;
-            left -= names.len();
-            let keys = names
-                .iter()
-                .filter_map(Value::as_str)
-                .map(|s| s.trim_start_matches('.').to_ascii_lowercase())
-                .collect();
-            index.insert((dns, idx), keys);
         }
     }
-    index
+
+    let mut outbounds = HashMap::new();
+    if let Some(obs) = doc.get("outbounds").and_then(Value::as_array) {
+        for (i, ob) in obs.iter().enumerate() {
+            if let Some(tag) = ob.get("tag").and_then(Value::as_str) {
+                outbounds.entry(tag.to_string()).or_insert(i);
+            }
+        }
+    }
+
+    CompiledRuleIndex { rules, outbounds }
 }
 
 fn indexed_suffix(mut target: &str, names: &HashSet<String>) -> bool {
@@ -111,7 +223,7 @@ fn simulate(
     provenance: &[RuleProvenance],
     input: &RuleLabInput,
     mode: RoutingMode,
-    index: Option<&SuffixIndex>,
+    index: Option<&CompiledRuleIndex>,
 ) -> RuleLabTrace {
     let mut notes = Vec::new();
     let raw = input.target.trim().trim_end_matches('.');
@@ -133,7 +245,7 @@ fn simulate(
                     None,
                     input,
                     mode,
-                    index.and_then(|i| i.get(&(true, idx))),
+                    index.and_then(|i| i.rules.get(&(true, idx))),
                 );
                 if hit.is_none() {
                     dns_server = None;
@@ -181,7 +293,7 @@ fn simulate(
                 target_ip,
                 input,
                 mode,
-                index.and_then(|i| i.get(&(false, idx))),
+                index.and_then(|i| i.rules.get(&(false, idx))),
             );
             if hit.is_none() {
                 notes.push(format!("Rule #{idx} requires runtime evidence."));
@@ -210,7 +322,7 @@ fn simulate(
     let resolution_chain = if final_outbound == "unknown" {
         vec![]
     } else {
-        resolve_outbound_chain(compiled, &final_outbound)
+        resolve_outbound_chain(compiled, &final_outbound, index.map(|i| &i.outbounds))
     };
 
     RuleLabTrace {
@@ -235,25 +347,44 @@ pub(crate) fn ends_with_domain_suffix(target: &str, suffix: &str) -> bool {
         && target.as_bytes()[offset..].eq_ignore_ascii_case(s.as_bytes())
 }
 
-fn value_as_string_list(v: &Value) -> Vec<&str> {
-    if let Some(s) = v.as_str() {
-        vec![s]
-    } else if let Some(arr) = v.as_array() {
-        arr.iter().filter_map(|x| x.as_str()).collect()
+fn str_values(v: &Value) -> impl Iterator<Item = &str> {
+    let single = v.as_str().into_iter();
+    let multi = v
+        .as_array()
+        .into_iter()
+        .flat_map(|arr| arr.iter().filter_map(Value::as_str));
+    single.chain(multi)
+}
+
+fn u16_values(v: &Value) -> impl Iterator<Item = u16> + '_ {
+    let single = v.as_u64().and_then(|x| u16::try_from(x).ok()).into_iter();
+    let multi = v
+        .as_array()
+        .into_iter()
+        .flat_map(|arr| arr.iter().filter_map(|x| x.as_u64().and_then(|n| u16::try_from(n).ok())));
+    single.chain(multi)
+}
+
+fn eq_domain_rule(target: &str, rule_domain: &str) -> bool {
+    if rule_domain.is_ascii() {
+        rule_domain.eq_ignore_ascii_case(target)
     } else {
-        Vec::new()
+        normalize_rule_domain(rule_domain) == target
     }
 }
 
-fn value_as_u16_list(v: &Value) -> Vec<u16> {
-    if let Some(n) = v.as_u64().and_then(|x| u16::try_from(x).ok()) {
-        vec![n]
-    } else if let Some(arr) = v.as_array() {
-        arr.iter()
-            .filter_map(|x| x.as_u64().and_then(|n| u16::try_from(n).ok()))
-            .collect()
+fn contains_keyword_rule(target: &str, keyword: &str) -> bool {
+    if keyword.is_ascii() {
+        let kb = keyword.as_bytes();
+        if kb.is_empty() {
+            return true;
+        }
+        target
+            .as_bytes()
+            .windows(kb.len())
+            .any(|w| w.eq_ignore_ascii_case(kb))
     } else {
-        Vec::new()
+        target.contains(&normalize_rule_domain(keyword))
     }
 }
 
@@ -263,7 +394,7 @@ fn rule_matches(
     target_ip: Option<IpAddr>,
     input: &RuleLabInput,
     mode: RoutingMode,
-    indexed: Option<&HashSet<String>>,
+    indexed: Option<&CompiledRuleMeta>,
 ) -> Option<bool> {
     let map = rule.as_object()?;
     let inverted = map.get("invert").and_then(Value::as_bool) == Some(true);
@@ -301,23 +432,30 @@ fn rule_matches(
         };
         matched &= v.as_str()?.eq_ignore_ascii_case(name);
     }
-    if let Some(v) = map.get("protocol") {
+    if matched && let Some(v) = map.get("query_type") {
         has_condition = true;
-        let protos = value_as_string_list(v);
-        let proto_ok = protos
-            .iter()
-            .any(|p| p.eq_ignore_ascii_case("dns") && input.port == Some(53));
-        if !proto_ok && protos.iter().any(|p| !p.eq_ignore_ascii_case("dns")) {
+        // Standard hostname lookups query A/AAAA records; non-address record types
+        // (e.g. HTTPS/SVCB/MX/TXT) do not match a plain hostname trace.
+        matched &= str_values(v)
+            .any(|q| q.eq_ignore_ascii_case("A") || q.eq_ignore_ascii_case("AAAA"))
+            || u16_values(v).any(|q| q == 1 || q == 28);
+    }
+    if matched && let Some(v) = map.get("protocol") {
+        has_condition = true;
+        let has_dns = str_values(v).any(|p| p.eq_ignore_ascii_case("dns"));
+        let has_other = str_values(v).any(|p| !p.eq_ignore_ascii_case("dns"));
+        if has_dns && input.port == Some(53) {
+            matched = true;
+        } else if (has_dns && input.port.is_none()) || has_other {
             uncertain = true;
         } else {
-            matched &= proto_ok;
+            matched = false;
         }
     }
 
     if matched && let Some(v) = map.get("network") {
         has_condition = true;
-        let nets = value_as_string_list(v);
-        matched &= nets.iter().any(|n| n.eq_ignore_ascii_case(&input.network));
+        matched &= str_values(v).any(|n| n.eq_ignore_ascii_case(&input.network));
     }
 
     if matched {
@@ -339,31 +477,38 @@ fn rule_matches(
             has_condition = true;
             let mut invalid_regex = false;
             matched = destination_fields.any(|(key, value)| match key {
-                "domain" => value_as_string_list(value)
-                    .iter()
-                    .any(|d| d.eq_ignore_ascii_case(target)),
-                "domain_suffix" => match indexed {
-                    Some(names) => indexed_suffix(target, names),
-                    None => value_as_string_list(value)
-                        .iter()
-                        .any(|s| ends_with_domain_suffix(target, s)),
+                "domain" => match indexed.and_then(|m| m.domains.as_ref()) {
+                    Some(names) => names.contains(target),
+                    None => str_values(value).any(|d| eq_domain_rule(target, d)),
                 },
-                "domain_keyword" => value_as_string_list(value)
-                    .iter()
-                    .any(|k| target.contains(&k.to_ascii_lowercase())),
-                "domain_regex" => value_as_string_list(value)
-                    .iter()
-                    .any(|p| match Regex::new(p) {
+                "domain_suffix" => match indexed.and_then(|m| m.suffixes.as_ref()) {
+                    Some(names) => indexed_suffix(target, names),
+                    None => str_values(value).any(|s| ends_with_domain_suffix(target, s)),
+                },
+                "domain_keyword" => match indexed.and_then(|m| m.keywords.as_ref()) {
+                    Some(kws) => kws.iter().any(|k| target.contains(k.as_str())),
+                    None => str_values(value).any(|k| contains_keyword_rule(target, k)),
+                },
+                "domain_regex" => match indexed.and_then(|m| m.regexes.as_ref()) {
+                    Some((res, has_invalid)) => {
+                        if *has_invalid {
+                            invalid_regex = true;
+                        }
+                        res.iter().any(|re| re.is_match(target))
+                    }
+                    None => str_values(value).any(|p| match Regex::new(p) {
                         Ok(re) => re.is_match(target),
                         Err(_) => {
                             invalid_regex = true;
                             false
                         }
                     }),
+                },
                 "ip_cidr" => target_ip.is_some_and(|ip| {
-                    value_as_string_list(value)
-                        .iter()
-                        .any(|c| cidr_contains(c, ip))
+                    match indexed.and_then(|m| m.cidrs.as_ref()) {
+                        Some(nets) => nets.iter().any(|net| net.contains(&ip)),
+                        None => str_values(value).any(|c| cidr_contains(c, ip)),
+                    }
                 }),
                 _ => target_ip.is_some_and(is_private_ip),
             });
@@ -380,33 +525,24 @@ fn rule_matches(
         has_condition = true;
         uncertain |= input.port.is_none();
         matched = input.port.is_none_or(|candidate| {
-            port.is_some_and(|value| value_as_u16_list(value).contains(&candidate))
-                || range.is_some_and(|value| {
-                    value_as_string_list(value)
-                        .iter()
-                        .any(|r| port_in_range(r, candidate))
-                })
+            port.is_some_and(|value| u16_values(value).any(|p| p == candidate))
+                || range.is_some_and(|value| str_values(value).any(|r| port_in_range(r, candidate)))
         });
     }
 
     if matched && let Some(v) = map.get("process_name") {
         has_condition = true;
-        let procs = value_as_string_list(v);
         uncertain |= input.process_name.is_none();
         matched &= input.process_name.as_deref().is_none_or(|qp| {
             let base = qp.rsplit('/').next().unwrap_or(qp);
-            procs
-                .iter()
-                .any(|p| p.eq_ignore_ascii_case(qp) || p.eq_ignore_ascii_case(base))
+            str_values(v).any(|p| p.eq_ignore_ascii_case(qp) || p.eq_ignore_ascii_case(base))
         });
     }
 
     if matched && let Some(v) = map.get("process_path") {
         has_condition = true;
         if let Some(path) = input.process_name.as_deref().filter(|p| p.starts_with('/')) {
-            matched &= value_as_string_list(v)
-                .iter()
-                .any(|p| p.eq_ignore_ascii_case(path));
+            matched &= str_values(v).any(|p| p.eq_ignore_ascii_case(path));
         } else {
             uncertain = true;
         }
@@ -426,6 +562,7 @@ fn rule_matches(
                     | "server"
                     | "invert"
                     | "clash_mode"
+                    | "query_type"
                     | "domain"
                     | "domain_suffix"
                     | "domain_keyword"
@@ -475,8 +612,20 @@ fn port_in_range(range: &str, port: u16) -> bool {
 
 fn is_private_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
-        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local(),
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unique_local()
+                || v6.is_unspecified()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
     }
 }
 
@@ -511,18 +660,26 @@ fn cidr_contains(cidr: &str, ip: IpAddr) -> bool {
     }
 }
 
-fn resolve_outbound_chain(compiled: &Value, start: &str) -> Vec<String> {
+fn resolve_outbound_chain(
+    compiled: &Value,
+    start: &str,
+    outbound_index: Option<&HashMap<String, usize>>,
+) -> Vec<String> {
     let mut chain = vec![start.to_string()];
     let Some(outbounds) = compiled.get("outbounds").and_then(|v| v.as_array()) else {
         return chain;
     };
 
-    let mut current = start.to_string();
+    let mut current: &str = start;
     for _ in 0..8 {
-        let Some(ob) = outbounds
-            .iter()
-            .find(|o| o.get("tag").and_then(|v| v.as_str()) == Some(current.as_str()))
-        else {
+        let ob = if let Some(idx_map) = outbound_index {
+            idx_map.get(current).and_then(|&i| outbounds.get(i))
+        } else {
+            outbounds
+                .iter()
+                .find(|o| o.get("tag").and_then(|v| v.as_str()) == Some(current))
+        };
+        let Some(ob) = ob else {
             break;
         };
         let next = ob
@@ -537,11 +694,11 @@ fn resolve_outbound_chain(compiled: &Value, start: &str) -> Vec<String> {
             })
             .or_else(|| ob.get("detour").and_then(|v| v.as_str()));
         if let Some(n) = next {
-            if chain.contains(&n.to_string()) {
+            if chain.iter().any(|existing| existing == n) {
                 break;
             }
             chain.push(n.to_string());
-            current = n.to_string();
+            current = n;
         } else {
             break;
         }
@@ -672,8 +829,8 @@ mod prepared_tests {
         let zones: Vec<_> = (0..200).map(|i| format!(".Site{i}.EXAMPLE")).collect();
         let doc = json!({"dns":{"rules":[{"domain_suffix":zones,"server":"corp"}]},
             "route":{"rules":[{"domain_suffix":zones,"invert":true,"outbound":"other"}],"final":"direct"}});
-        let index = index_suffixes(&doc);
-        assert_eq!(index.len(), 2);
+        let index = compile_rule_index(&doc);
+        assert_eq!(index.rules.len(), 2);
         for host in [
             "site0.example.",
             "a.Site199.Example",
@@ -695,8 +852,8 @@ mod prepared_tests {
         let mut too_many = vec!["test"; 32769];
         too_many[32768] = "tail.example";
         let large = json!({"route":{"rules":[{"domain_suffix":too_many,"outbound":"match"}]}});
-        let index = index_suffixes(&large);
-        assert!(index.is_empty());
+        let index = compile_rule_index(&large);
+        assert!(index.rules.is_empty());
         assert_eq!(
             simulate(
                 &large,
@@ -708,5 +865,44 @@ mod prepared_tests {
             .final_outbound,
             "match"
         );
+    }
+
+    #[test]
+    fn fakeip_query_type_unicode_regex_and_ipv6_private_work() {
+        let doc = json!({
+            "dns": {
+                "rules": [
+                    {"query_type": ["A", "AAAA"], "server": "fakeip-dns"}
+                ],
+                "final": "remote-dns"
+            },
+            "route": {
+                "rules": [
+                    {"domain": ["bücher.example"], "outbound": "idn-proxy"},
+                    {"domain_regex": ["^api-[0-9]{1,3}\\.svc\\.example$"], "outbound": "regex-proxy"},
+                    {"ip_is_private": true, "outbound": "direct"}
+                ],
+                "final": "proxy"
+            }
+        });
+        let lab = RuleLabPreview::new(CompilationOutput {
+            compiled_json: doc,
+            compiled_pretty: String::new(),
+            sha256: String::new(),
+            provenance: vec![],
+            diff_from_previous: vec![],
+            warnings: vec![],
+        });
+        let t1 = lab.simulate(&query("api-42.svc.example"), RoutingMode::Rule);
+        assert_eq!(t1.dns_server.as_deref(), Some("fakeip-dns"));
+        assert_eq!(t1.final_outbound, "regex-proxy");
+
+        let t2 = lab.simulate(&query("Bücher.example"), RoutingMode::Rule);
+        assert_eq!(t2.final_outbound, "idn-proxy");
+
+        let t3 = lab.simulate(&query("fe80::1"), RoutingMode::Rule);
+        assert_eq!(t3.final_outbound, "direct");
+        let t4 = lab.simulate(&query("100.64.0.5"), RoutingMode::Rule);
+        assert_eq!(t4.final_outbound, "direct");
     }
 }

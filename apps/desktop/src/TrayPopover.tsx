@@ -93,7 +93,7 @@ export const TrayPopover: React.FC = () => {
 
     api
       .onTelemetry((evt) => {
-        if (disposed) return;
+        if (disposed || document.hidden) return;
         if (evt.kind === "traffic") {
           pushTrafficSample(evt.up, evt.down);
         }
@@ -375,7 +375,13 @@ export const TrayPopover: React.FC = () => {
             tabIndex={0}
             onClick={() => api.showMainWindow("diagnostics")}
             onKeyDown={(e) => {
-              if (e.key === "Enter" || e.key === " ") api.showMainWindow("diagnostics");
+              if (e.target !== e.currentTarget || e.nativeEvent.isComposing || e.keyCode === 229) {
+                return;
+              }
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                api.showMainWindow("diagnostics");
+              }
             }}
             className="hig-row-btn flex items-center justify-between gap-2 px-3.5 py-2.5"
           >

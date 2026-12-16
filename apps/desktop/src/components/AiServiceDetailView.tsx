@@ -118,14 +118,17 @@ function fnv1aHex(str: string): string {
   return (h >>> 0).toString(16).toUpperCase().padStart(8, "0");
 }
 
-function collectLocalClientEnv(): {
+let cachedClientEnv: {
   languages: string;
   cookieEnabled: boolean;
   platform: string;
   webglRenderer: string | null;
   canvasHash: string | null;
   webglHash: string | null;
-} {
+} | null = null;
+
+function collectLocalClientEnv() {
+  if (cachedClientEnv) return cachedClientEnv;
   let webglRenderer: string | null = null;
   let webglHash: string | null = null;
   let canvasHash: string | null = null;
@@ -162,6 +165,8 @@ function collectLocalClientEnv(): {
         webglRenderer = renderer;
         webglHash = fnv1aHex(`${vendor}|${renderer}|${wgl.getParameter(wgl.VERSION)}`);
       }
+      // Explicitly release the WebGL context immediately to prevent WebKit context exhaustion.
+      wgl.getExtension("WEBGL_lose_context")?.loseContext();
     }
   } catch {
     // ignore webgl probe restriction
@@ -172,7 +177,7 @@ function collectLocalClientEnv(): {
       : typeof navigator !== "undefined"
         ? navigator.language
         : "-";
-  return {
+  cachedClientEnv = {
     languages: langs,
     cookieEnabled: typeof navigator !== "undefined" ? navigator.cookieEnabled : true,
     platform:
@@ -183,6 +188,7 @@ function collectLocalClientEnv(): {
     canvasHash,
     webglHash,
   };
+  return cachedClientEnv;
 }
 
 /** Lightweight Apple-styled SVG BGP Upstream Topology Graph (real RIPEstat RIS data). */
@@ -392,31 +398,53 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
     const meta = SERVICE_META[serviceId];
     const svc = aiReport?.services.find((s) => s.id === serviceId) ?? null;
 
+    const requestGenRef = React.useRef(0);
+    const mountedRef = React.useRef(true);
+    const refreshingAllRef = React.useRef(false);
+
+    useEffect(() => {
+      mountedRef.current = true;
+      return () => {
+        mountedRef.current = false;
+        requestGenRef.current++;
+      };
+    }, []);
+
     const loadDetail = useCallback(
       async (force = false) => {
+        const gen = ++requestGenRef.current;
         setDetailLoading(true);
         try {
           const [dRes, hRes] = await Promise.allSettled([
             api.probeAiServiceDetail(serviceId, force),
             api.getEvalHistory(),
           ]);
+          if (!mountedRef.current || requestGenRef.current !== gen) return;
           if (dRes.status === "fulfilled") setDetail(dRes.value);
           else onNotify(formatError(dRes.reason));
           if (hRes.status === "fulfilled") setHistory(hRes.value);
         } finally {
-          setDetailLoading(false);
+          if (mountedRef.current && requestGenRef.current === gen) {
+            setDetailLoading(false);
+          }
         }
       },
       [serviceId, onNotify],
     );
 
     useEffect(() => {
+      if (refreshingAllRef.current) return;
       void loadDetail(false);
     }, [loadDetail, aiReport?.generated_at]);
 
     const handleRefreshAll = async () => {
-      await triggerGlobalEval();
-      await loadDetail(true);
+      refreshingAllRef.current = true;
+      try {
+        await triggerGlobalEval();
+        await loadDetail(true);
+      } finally {
+        refreshingAllRef.current = false;
+      }
     };
 
     const runRepair = async (key: string, fn: () => Promise<void>) => {

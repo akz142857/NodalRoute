@@ -4,6 +4,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use core_model::{KernelState, RoutingMode, SystemProxyState, TunState};
 use orchestrator::Orchestrator;
@@ -20,9 +21,22 @@ pub const TRAY_POPOVER_LABEL: &str = "tray-popover";
 const POPOVER_WIDTH_LOGICAL: f64 = 342.0;
 const POPOVER_HEIGHT_LOGICAL: f64 = 452.0;
 
+static QUITTING: AtomicBool = AtomicBool::new(false);
+
+pub fn mark_quitting() {
+    QUITTING.store(true, Ordering::SeqCst);
+}
+
+pub fn is_quitting() -> bool {
+    QUITTING.load(Ordering::SeqCst)
+}
+
 #[derive(Default)]
 pub struct TrayMenuRegistry {
     english: AtomicBool,
+    popover_visible: AtomicBool,
+    last_blur: Mutex<Option<Instant>>,
+    rebuild_notify: Arc<tokio::sync::Notify>,
     // One native check item shared by the startup menu and every subsequent rebuild.
     login_item: OnceLock<CheckMenuItem<tauri::Wry>>,
     login_write: tokio::sync::Mutex<()>,
@@ -37,17 +51,66 @@ impl TrayMenuRegistry {
         self.english.swap(english, Ordering::Relaxed) != english
     }
 
+    pub fn is_popover_visible(&self) -> bool {
+        self.popover_visible.load(Ordering::Relaxed)
+    }
+
+    pub fn set_popover_visible(&self, visible: bool) {
+        self.popover_visible.store(visible, Ordering::Relaxed);
+    }
+
+    pub fn record_popover_blur(&self) {
+        self.popover_visible.store(false, Ordering::Relaxed);
+        if let Ok(mut guard) = self.last_blur.lock() {
+            *guard = Some(Instant::now());
+        }
+    }
+
+    pub fn blurred_recently(&self) -> bool {
+        self.last_blur
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(180))
+    }
+
+    /// Requests a coalesced, strictly serialized tray menu rebuild on the background worker.
+    /// Never blocks the snapshot event emitter and prevents concurrent menu/binding races (I29).
+    pub fn request_rebuild(&self) {
+        self.rebuild_notify.notify_one();
+    }
+
+    pub fn spawn_menu_worker(self: &Arc<Self>, app: AppHandle, orch: Orchestrator) {
+        let reg = Arc::clone(self);
+        let notify = Arc::clone(&self.rebuild_notify);
+        tauri::async_runtime::spawn(async move {
+            loop {
+                notify.notified().await;
+                // Coalesce burst state transitions (e.g. startup/reload) into one native menu swap.
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                rebuild_tray_menu(&app, &orch, &reg).await;
+            }
+        });
+    }
+
     pub async fn set_login(
         &self,
         orch: &Orchestrator,
         requested: Option<bool>,
     ) -> core_model::RouteResult<bool> {
         let _write = self.login_write.lock().await;
-        let enabled = requested.unwrap_or_else(|| !orch.get_launch_at_login());
-        let result = orch.set_launch_at_login(enabled);
+        let orch_clone = orch.clone();
+        let (result, current) = tokio::task::spawn_blocking(move || {
+            let enabled = requested.unwrap_or_else(|| !orch_clone.get_launch_at_login());
+            let res = orch_clone.set_launch_at_login(enabled);
+            let now = orch_clone.get_launch_at_login();
+            (res, now)
+        })
+        .await
+        .map_err(|e| core_model::RouteError::new(core_model::FailureStage::StorageIo, e.to_string()))?;
         // macOS toggles check items before dispatching the menu event. Roll back on failure.
         if let Some(item) = self.login_item.get() {
-            let _ = item.set_checked(orch.get_launch_at_login());
+            let _ = item.set_checked(current);
         }
         result
     }
@@ -199,7 +262,7 @@ pub fn show_main_window(app: &AppHandle, tab: Option<&str>) {
         let _ = win.set_focus();
     }
     if let Some(target_tab) = tab {
-        let _ = app.emit("nodalroute://navigate", target_tab.to_string());
+        let _ = app.emit_to("main", "nodalroute://navigate", target_tab.to_string());
     }
 }
 
@@ -231,7 +294,10 @@ fn round_popover_corners(win: &WebviewWindow) -> tauri::Result<()> {
     })
 }
 
-pub fn ensure_tray_popover_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
+pub fn ensure_tray_popover_window(
+    app: &AppHandle,
+    reg: &Arc<TrayMenuRegistry>,
+) -> tauri::Result<WebviewWindow> {
     if let Some(existing) = app.get_webview_window(TRAY_POPOVER_LABEL) {
         return Ok(existing);
     }
@@ -258,8 +324,10 @@ pub fn ensure_tray_popover_window(app: &AppHandle) -> tauri::Result<WebviewWindo
     round_popover_corners(&win)?;
 
     let win_handle = win.clone();
+    let reg_blur = Arc::clone(reg);
     win.on_window_event(move |evt| {
         if let tauri::WindowEvent::Focused(false) = evt {
+            reg_blur.record_popover_blur();
             let _ = win_handle.hide();
         }
     });
@@ -268,7 +336,24 @@ pub fn ensure_tray_popover_window(app: &AppHandle) -> tauri::Result<WebviewWindo
 }
 
 fn position_popover_under_tray(win: &WebviewWindow, rect: Rect) {
-    let scale = win.scale_factor().unwrap_or(2.0);
+    // Locate the monitor containing `click_rect` so multi-monitor mixed-DPI setups
+    // never clamp the popover onto a stale monitor or wrong scale factor.
+    let monitors = win.available_monitors().unwrap_or_default();
+    let fallback_scale = win.scale_factor().unwrap_or(2.0);
+    let matched_monitor = monitors.iter().find(|m| {
+        let s = m.scale_factor();
+        let pos = rect.position.to_physical::<f64>(s);
+        let mp = m.position();
+        let ms = m.size();
+        pos.x >= mp.x as f64
+            && pos.x <= (mp.x as f64 + ms.width as f64)
+            && pos.y >= mp.y as f64
+            && pos.y <= (mp.y as f64 + ms.height as f64)
+    });
+
+    let scale = matched_monitor
+        .map(|m| m.scale_factor())
+        .unwrap_or(fallback_scale);
     let tray_pos = rect.position.to_physical::<f64>(scale);
     let tray_size = rect.size.to_physical::<f64>(scale);
 
@@ -280,7 +365,13 @@ fn position_popover_under_tray(win: &WebviewWindow, rect: Rect) {
     let mut x = tray_pos.x + (tray_size.width / 2.0) - (pop_w / 2.0);
     let mut y = tray_pos.y + tray_size.height + gap;
 
-    if let Ok(Some(monitor)) = win.current_monitor().or_else(|_| win.primary_monitor()) {
+    let monitor = matched_monitor.cloned().or_else(|| {
+        win.current_monitor()
+            .ok()
+            .flatten()
+            .or_else(|| win.primary_monitor().ok().flatten())
+    });
+    if let Some(monitor) = monitor {
         let m_pos = monitor.position();
         let m_size = monitor.size();
         let min_x = m_pos.x as f64 + margin;
@@ -297,14 +388,21 @@ fn position_popover_under_tray(win: &WebviewWindow, rect: Rect) {
     let _ = win.set_position(PhysicalPosition::new(x.round() as i32, y.round() as i32));
 }
 
-pub fn toggle_tray_popover(app: &AppHandle, click_rect: Option<Rect>) {
-    let Ok(win) = ensure_tray_popover_window(app) else {
+pub fn toggle_tray_popover(app: &AppHandle, reg: &Arc<TrayMenuRegistry>, click_rect: Option<Rect>) {
+    let Ok(win) = ensure_tray_popover_window(app, reg) else {
         show_main_window(app, None);
         return;
     };
 
     if win.is_visible().unwrap_or(false) {
+        reg.set_popover_visible(false);
         let _ = win.hide();
+        return;
+    }
+
+    // On macOS, clicking the tray icon while popover is open blurs/hides it right before
+    // MouseButtonState::Up fires; treat a click within 180ms of blur as a dismiss.
+    if reg.blurred_recently() {
         return;
     }
 
@@ -312,9 +410,10 @@ pub fn toggle_tray_popover(app: &AppHandle, click_rect: Option<Rect>) {
         position_popover_under_tray(&win, rect);
     }
 
+    reg.set_popover_visible(true);
     let _ = win.show();
     let _ = win.set_focus();
-    let _ = app.emit("nodalroute://tray-opened", ());
+    let _ = app.emit_to(TRAY_POPOVER_LABEL, "nodalroute://tray-opened", ());
 }
 
 /// Rebuilds the right-click native macOS context menu so checkmarks, active selector groups,
@@ -545,7 +644,8 @@ pub fn setup_tray(
     reg: Arc<TrayMenuRegistry>,
 ) -> tauri::Result<()> {
     // Pre-create hidden Control Center popover so first left-click is instant
-    let _ = ensure_tray_popover_window(app);
+    let _ = ensure_tray_popover_window(app, &reg);
+    reg.spawn_menu_worker(app.clone(), orch.clone());
 
     let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
     let copy_env_item = MenuItem::with_id(app, "copy_env", "复制环境变量", true, None::<&str>)?;
@@ -573,13 +673,14 @@ pub fn setup_tray(
     )?;
 
     let icon = tauri::include_image!("icons/route/tray.png");
+    let reg_click = reg.clone();
     let reg_events = reg.clone();
 
     TrayIconBuilder::with_id(TRAY_ID)
         .icon_templated(icon)
         .menu(&initial_menu)
         .show_menu_on_left_click(false)
-        .on_tray_icon_event(|tray, event| {
+        .on_tray_icon_event(move |tray, event| {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
@@ -587,7 +688,7 @@ pub fn setup_tray(
                 ..
             } = event
             {
-                toggle_tray_popover(tray.app_handle(), Some(rect));
+                toggle_tray_popover(tray.app_handle(), &reg_click, Some(rect));
             }
         })
         .on_menu_event(move |app_handle, event| {
@@ -614,19 +715,19 @@ pub fn setup_tray(
                 "mode_rule" => {
                     tauri::async_runtime::spawn(async move {
                         let _ = o.set_routing_mode(RoutingMode::Rule).await;
-                        rebuild_tray_menu(&handle, &o, &reg_cb).await;
+                        reg_cb.request_rebuild();
                     });
                 }
                 "mode_global" => {
                     tauri::async_runtime::spawn(async move {
                         let _ = o.set_routing_mode(RoutingMode::Global).await;
-                        rebuild_tray_menu(&handle, &o, &reg_cb).await;
+                        reg_cb.request_rebuild();
                     });
                 }
                 "mode_direct" => {
                     tauri::async_runtime::spawn(async move {
                         let _ = o.set_routing_mode(RoutingMode::Direct).await;
-                        rebuild_tray_menu(&handle, &o, &reg_cb).await;
+                        reg_cb.request_rebuild();
                     });
                 }
                 "proxy_options" => show_main_window(&handle, Some("proxy-options")),
@@ -640,7 +741,7 @@ pub fn setup_tray(
                         } else {
                             let _ = o.enable_system_proxy(Vec::new()).await;
                         }
-                        rebuild_tray_menu(&handle, &o, &reg_cb).await;
+                        reg_cb.request_rebuild();
                     });
                 }
                 "toggle_tun" => {
@@ -651,14 +752,14 @@ pub fn setup_tray(
                         } else {
                             let _ = o.enable_tun().await;
                         }
-                        rebuild_tray_menu(&handle, &o, &reg_cb).await;
+                        reg_cb.request_rebuild();
                     });
                 }
                 "copy_env" => {
                     tauri::async_runtime::spawn(async move {
                         let port = o.effective_mixed_port().await;
                         let cmd = build_proxy_env_export(port);
-                        let _ = copy_text_to_clipboard(&cmd);
+                        let _ = tokio::task::spawn_blocking(move || copy_text_to_clipboard(&cmd)).await;
                     });
                 }
                 "refresh_ai" => {
@@ -669,32 +770,32 @@ pub fn setup_tray(
                 "open_dir" => {
                     tauri::async_runtime::spawn(async move {
                         let dir = o.data_dir().await;
-                        let _ = open_directory_in_os(&dir);
+                        let _ = tokio::task::spawn_blocking(move || open_directory_in_os(&dir)).await;
                     });
                 }
                 "restart_kernel" => {
                     tauri::async_runtime::spawn(async move {
                         let _ = o.restart_kernel().await;
-                        rebuild_tray_menu(&handle, &o, &reg_cb).await;
+                        reg_cb.request_rebuild();
                     });
                 }
                 "panic" => show_main_window(&handle, Some("panic-confirmation")),
                 "quit" => {
-                    tauri::async_runtime::spawn(async move {
-                        o.shutdown_on_exit().await;
-                        handle.exit(0);
-                    });
+                    mark_quitting();
+                    handle.exit(0);
                 }
                 other => {
                     if let Some((group, node)) = reg_cb.lookup_proxy(other) {
                         tauri::async_runtime::spawn(async move {
-                            let _ = o.select_proxy(&group, &node).await;
-                            rebuild_tray_menu(&handle, &o, &reg_cb).await;
+                            if o.select_proxy(&group, &node).await.is_ok() {
+                                let _ = handle.emit_to("main", "nodalroute://proxy-changed", (&group, &node));
+                            }
+                            reg_cb.request_rebuild();
                         });
                     } else if let Some(profile_id) = reg_cb.lookup_profile(other) {
                         tauri::async_runtime::spawn(async move {
                             let _ = o.start_or_reload_profile(&profile_id).await;
-                            rebuild_tray_menu(&handle, &o, &reg_cb).await;
+                            reg_cb.request_rebuild();
                         });
                     }
                 }

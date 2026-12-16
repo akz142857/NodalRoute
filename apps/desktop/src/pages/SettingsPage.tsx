@@ -249,8 +249,8 @@ function SettingsPage({ entry, onClose, profiles, activeProfileId, tunActive, pr
 
   return (
     <div className="preferences flex size-full min-w-0">
-      <aside className="hig-sidebar flex w-[clamp(214px,22vw,256px)] shrink-0 flex-col border-r hig-hairline">
-        <div data-tauri-drag-region className="h-10 shrink-0" />
+      <aside className="hig-sidebar flex w-[216px] shrink-0 flex-col border-r hig-hairline">
+        <div data-tauri-drag-region className="h-[48px] shrink-0" />
         <div className="px-3">
           <button className="pref-nav-item font-medium disabled:opacity-50" disabled={busy} onClick={back} aria-keyshortcuts="Meta+[">
             <ArrowLeft className="size-[17px]" aria-hidden />{tr("返回应用")}
@@ -331,7 +331,7 @@ function SettingsPage({ entry, onClose, profiles, activeProfileId, tunActive, pr
         maxWidthClass="w-[min(430px,calc(100vw-2rem))]"
         footer={<>
           <button className="pref-button pref-danger mr-auto" disabled={saving} onClick={onClose}>{tr("放弃更改")}</button>
-          <button className="pref-button" autoFocus disabled={saving} onClick={() => setConfirmExit(false)}>{tr("取消")}</button>
+          <button className="pref-button" data-initial-focus autoFocus disabled={saving} onClick={() => setConfirmExit(false)}>{tr("取消")}</button>
           <button className="pref-button pref-primary" disabled={saving} onClick={() => void save(true)}>{tr("保存并返回")}</button>
         </>}>
         <p>{tr("放弃后，本次尚未保存的修改将丢失。")}</p>

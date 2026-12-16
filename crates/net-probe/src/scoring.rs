@@ -17,6 +17,23 @@ pub fn validate_scoring_policy(policy: &ScoringPolicy) -> Result<(), String> {
     if !(0.1..=1.0).contains(&policy.same_ip_ema_alpha) {
         return Err("same_ip_ema_alpha 必须在 0.1 到 1.0 之间".into());
     }
+    for (name, val) in [
+        ("cf_waf_challenge_penalty", policy.cf_waf_challenge_penalty),
+        ("claude_hosting_penalty", policy.claude_hosting_penalty),
+        ("default_hosting_penalty", policy.default_hosting_penalty),
+        ("proxycheck_network_max_penalty", policy.proxycheck_network_max_penalty),
+        ("proxycheck_service_max_penalty", policy.proxycheck_service_max_penalty),
+        ("dnsbl_per_hit_penalty", policy.dnsbl_per_hit_penalty),
+        ("network_latency_max_penalty", policy.network_latency_max_penalty),
+        ("service_latency_max_penalty", policy.service_latency_max_penalty),
+        ("jitter_max_penalty", policy.jitter_max_penalty),
+        ("unreachable_endpoint_penalty", policy.unreachable_endpoint_penalty),
+        ("cf_trace_failed_penalty", policy.cf_trace_failed_penalty),
+    ] {
+        if !(0..=100).contains(&val) {
+            return Err(format!("策略惩罚项 {name} 超出合法范围 (0..=100)"));
+        }
+    }
     if policy.services.len() > 12 {
         return Err("services 数量超过安全上限 (12)".into());
     }
@@ -29,6 +46,19 @@ pub fn validate_scoring_policy(policy: &ScoringPolicy) -> Result<(), String> {
                 .map_err(|_| format!("端点 {} URL 格式非法: {}", ep.name, ep.url))?;
             if url.scheme() != "https" {
                 return Err(format!("端点 {} 必须使用 https:// 协议", ep.name));
+            }
+            let Some(host) = url.host_str() else {
+                return Err(format!("端点 {} 缺少主机名", ep.name));
+            };
+            let lower = host.to_ascii_lowercase();
+            if lower == "localhost"
+                || lower.ends_with(".local")
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(crate::is_bogon_ip)
+            {
+                return Err(format!("端点 {} 不允许指向本地或保留地址", ep.name));
             }
         }
     }
@@ -175,8 +205,12 @@ impl ScoringEngine {
         (ratio * max_penalty as f64).round() as i32
     }
 
-    /// Continuous linear jitter penalty.
+    /// Continuous linear jitter penalty respecting active `ScoringProfileMode`.
     pub fn smooth_jitter_penalty(&self, jitter_ms: u64) -> i32 {
+        self.smooth_jitter_penalty_with_max(jitter_ms, self.effective_policy().jitter_max_penalty)
+    }
+
+    pub fn smooth_jitter_penalty_with_max(&self, jitter_ms: u64, max_penalty: i32) -> i32 {
         if jitter_ms <= self.policy.jitter_free_ms {
             return 0;
         }
@@ -186,7 +220,7 @@ impl ScoringEngine {
             .saturating_sub(self.policy.jitter_free_ms)
             .max(1);
         let ratio = ((jitter_ms - self.policy.jitter_free_ms) as f64 / span as f64).clamp(0.0, 1.0);
-        (ratio * self.policy.jitter_max_penalty as f64).round() as i32
+        (ratio * max_penalty as f64).round() as i32
     }
 
     pub fn tier_label(score: u8, subject: &str) -> String {
@@ -291,7 +325,7 @@ impl ScoringEngine {
                 reasons.push(format!("平均响应延迟中等 ({ms} ms)"));
             }
             if let Some(j) = input.jitter_ms {
-                let j_pen = self.smooth_jitter_penalty(j);
+                let j_pen = self.smooth_jitter_penalty_with_max(j, p.jitter_max_penalty);
                 total -= j_pen;
                 link_quality -= j_pen;
                 if j_pen > 0 {
@@ -541,16 +575,35 @@ impl ScoringEngine {
             };
             let p_reach = p_svc.endpoints.iter().filter(|e| e.reachable).count();
             let c_reach = svc.endpoints.iter().filter(|e| e.reachable).count();
+            let p_geo_blocked = p_svc.endpoints.iter().any(|e| e.geo_blocked);
+            let c_geo_blocked = svc.endpoints.iter().any(|e| e.geo_blocked);
             let same_security = p_svc.exit_ip == svc.exit_ip
                 && p_svc.cf_challenged == svc.cf_challenged
+                && p_geo_blocked == c_geo_blocked
                 && p_svc.region_supported == svc.region_supported
                 && p_svc.dnsbl_hits == svc.dnsbl_hits
                 && p_svc.tor_exit == svc.tor_exit
                 && p_svc.risk_source_score == svc.risk_source_score
+                && p_svc.official_indicator == svc.official_indicator
+                && p_svc
+                    .breakdown
+                    .as_ref()
+                    .map(|b| (b.ip_purity_score, b.gate_waf_score))
+                    == svc
+                        .breakdown
+                        .as_ref()
+                        .map(|b| (b.ip_purity_score, b.gate_waf_score))
                 && p_reach == c_reach;
             if same_security {
                 svc.score = ema(p_svc.score, svc.score);
                 svc.score_label = Self::tier_label(svc.score, &svc.name);
+                svc.status = if svc.score >= 70 {
+                    core_model::CheckStatus::Ok
+                } else if svc.score >= 45 {
+                    core_model::CheckStatus::Warning
+                } else {
+                    core_model::CheckStatus::Error
+                };
             }
         }
 
@@ -566,6 +619,13 @@ impl ScoringEngine {
         if let Some(s) = curr.services.iter().find(|s| s.id == "antigravity") {
             curr.antigravity_score = s.score;
         }
+        curr.risk_score = curr
+            .network_score
+            .min(curr.claude_score)
+            .min(curr.gpt_score)
+            .min(curr.gemini_score)
+            .min(curr.antigravity_score);
+        curr.risk_label = Self::tier_label(curr.risk_score, "综合 AI 链路");
     }
 }
 
@@ -668,5 +728,24 @@ mod tests {
         assert_eq!(res.breakdown.gate_waf_score, 82);
         assert_eq!(res.breakdown.ip_purity_score, 73);
         assert_eq!(res.score, 55);
+    }
+
+    #[test]
+    fn enforces_i27_jitter_mode_scaling_and_policy_validation() {
+        let risk = ScoringEngine::with_policy_and_mode(
+            ScoringPolicy::default(),
+            ScoringProfileMode::AiRiskFirst,
+        );
+        let dev = ScoringEngine::with_policy_and_mode(
+            ScoringPolicy::default(),
+            ScoringProfileMode::LowLatencyDev,
+        );
+        assert!(dev.smooth_jitter_penalty(200) > risk.smooth_jitter_penalty(200));
+
+        let bad = ScoringPolicy {
+            cf_waf_challenge_penalty: -10,
+            ..Default::default()
+        };
+        assert!(validate_scoring_policy(&bad).is_err());
     }
 }

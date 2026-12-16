@@ -39,7 +39,13 @@ const initial: RuntimeSnapshot = {
 export function useRuntimeSnapshot() {
   const [snapshot, update] = useState(initial);
   const accept = useCallback((next: RuntimeSnapshot) => {
-    update(previous => previous.revision > next.revision ? previous : next);
+    update(previous => {
+      // Invariant I30: Reset revision monotonicity cleanly when backend instance_id changes.
+      if (previous.instance_id && next.instance_id && previous.instance_id !== next.instance_id) {
+        return next;
+      }
+      return previous.revision > next.revision ? previous : next;
+    });
   }, []);
   return [snapshot, accept] as const;
 }

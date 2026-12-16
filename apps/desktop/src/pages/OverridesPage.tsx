@@ -28,6 +28,7 @@ import {
 } from "lucide-react";
 import type { CompilationOutput, OverrideLayer, ProfileMeta, RuleSetStatus } from "../types";
 import { api, formatError, hasAiLabel } from "../api";
+import { copyTextToClipboard } from "../utils/clipboard";
 import { AppleSheet } from "../components/AppleSheet";
 
 function ruleSetLabel(rs: RuleSetStatus) {
@@ -380,8 +381,7 @@ export const OverridesPage: React.FC<Props> = React.memo(({
 
   useEffect(() => {
     if (!visible) return;
-    setPreview(null);
-    setRuleSets([]);
+    // Keep previous preview visible during background re-compile to avoid blank layout flash.
     void runPreview(effectivePid);
     return () => { previewRequest.current++; };
   }, [visible, effectivePid, profiles, overrides]);
@@ -626,10 +626,16 @@ export const OverridesPage: React.FC<Props> = React.memo(({
 
   const handleCopyCompiledJson = () => {
     if (!preview) return;
-    navigator.clipboard.writeText(preview.compiled_pretty);
-    setCopiedJson(true);
-    window.setTimeout(() => setCopiedJson(false), 1800);
-    onNotify(tr("已复制编译后的 sing-box JSON"));
+    void copyTextToClipboard(
+      preview.compiled_pretty,
+      onNotify,
+      tr("已复制编译后的 sing-box JSON"),
+    ).then((ok) => {
+      if (ok) {
+        setCopiedJson(true);
+        window.setTimeout(() => setCopiedJson(false), 1800);
+      }
+    });
   };
 
   const currentFieldMeta =

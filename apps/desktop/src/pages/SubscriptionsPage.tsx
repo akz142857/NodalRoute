@@ -171,13 +171,20 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
     }
   };
 
+  const rawRequestGen = React.useRef(0);
+  const sampleBusyRef = React.useRef(false);
+
   const handleLoadSample = async () => {
+    if (sampleBusyRef.current) return;
+    sampleBusyRef.current = true;
     try {
       await api.importProfileText("Demo Clash YAML", SAMPLE_YAML);
       await onRefreshData();
       onNotify(tr("已导入示例 Clash YAML（自动转译为 sing-box JSON）"));
     } catch (e) {
       onNotify(formatError(e));
+    } finally {
+      sampleBusyRef.current = false;
     }
   };
 
@@ -202,12 +209,14 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
         id: "edit-raw",
         label: tr("编辑源码"),
         onSelect: async () => {
+          const gen = ++rawRequestGen.current;
           try {
             const raw = await api.getProfileRaw(p.id);
+            if (rawRequestGen.current !== gen) return;
             setEditRawTarget(p);
             setRawContent(raw);
           } catch (e) {
-            onNotify(formatError(e));
+            if (rawRequestGen.current === gen) onNotify(formatError(e));
           }
         },
       },

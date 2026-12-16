@@ -488,6 +488,13 @@ pub fn check_tun_conflict(report: &TailscaleStatusReport) -> RouteResult<()> {
             "正在使用 Tailscale Exit Node。启用 TUN 前请先取消出口节点。",
         ));
     }
+    // Invariant I22: Fail closed when Tailscale is installed but its status could not be read.
+    if report.installed && report.error.is_some() {
+        return Err(RouteError::new(
+            FailureStage::TunStart,
+            "无法确认 Tailscale Exit Node 状态，为避免双隧道路由环路已阻止启动 TUN。",
+        ));
+    }
     Ok(())
 }
 
@@ -675,6 +682,7 @@ mod tests {
                 stack: "mixed".into(),
                 pid: Some(1234),
                 mixed_port: None,
+                profile_id: None,
             },
             ..Default::default()
         };

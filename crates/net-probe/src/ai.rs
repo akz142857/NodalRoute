@@ -383,7 +383,7 @@ pub async fn probe_ai_readiness_with_options(
 
     let default_ip = exit_geo.as_ref().map(|g| g.ip.clone());
     let mut extra_ips: Vec<String> = Vec::new();
-    for tr in [&claude_trace, &gpt_trace] {
+    for tr in [&cf_default, &claude_trace, &gpt_trace] {
         if let Some(ip) = tr.as_ref().and_then(|t| t.ip.as_deref())
             && default_ip.as_deref() != Some(ip)
             && !extra_ips.iter().any(|x| x == ip)
@@ -840,18 +840,28 @@ fn evaluate_network_score(
 
     evidence.push(EvidenceItem {
         label: "国际 DNSBL / Tor 黑名单".to_string(),
-        value: format!(
-            "命中 {}/{} 项{}",
-            bundle.dnsbl_hits,
-            bundle.dnsbl_total.max(13),
+        value: if bundle.dnsbl_total == 0 {
             if bundle.tor_exit {
-                " · 含 Tor 出口"
+                "IPv6 / 未覆盖 DNSBL · 含 Tor 出口".to_string()
             } else {
-                ""
+                "IPv6 / 未覆盖 DNSBL".to_string()
             }
-        ),
+        } else {
+            format!(
+                "命中 {}/{} 项{}",
+                bundle.dnsbl_hits,
+                bundle.dnsbl_total,
+                if bundle.tor_exit {
+                    " · 含 Tor 出口"
+                } else {
+                    ""
+                }
+            )
+        },
         status: if bundle.dnsbl_hits > 0 || bundle.tor_exit {
             CheckStatus::Error
+        } else if bundle.dnsbl_total == 0 {
+            CheckStatus::Warning
         } else {
             CheckStatus::Ok
         },
@@ -1210,11 +1220,14 @@ async fn probe_ai_endpoint(
                 {
                     let lower = body.to_ascii_lowercase();
                     if lower.contains("unsupported_country")
+                        || lower.contains("country_not_supported")
                         || lower.contains("user location is not supported")
-                        || lower.contains("failed_precondition")
-                        || lower.contains("region")
-                        || lower.contains("territory")
-                        || lower.contains("country")
+                        || lower.contains("not available in your country")
+                        || lower.contains("not available in your region")
+                        || lower.contains("not available in your location")
+                        || lower.contains("access from your country")
+                        || lower.contains("restricted territory")
+                        || lower.contains("geo_blocked")
                     {
                         geo_blocked = true;
                     }
@@ -1265,6 +1278,15 @@ async fn probe_ai_endpoint(
 /// Delegates same-IP EMA stabilization to the versioned `ScoringEngine`.
 pub fn stabilize_same_ip_report(prev: &AiReadinessReport, curr: &mut AiReadinessReport) {
     ScoringEngine::default().stabilize_same_ip_report(prev, curr);
+}
+
+pub fn stabilize_same_ip_report_with_policy(
+    policy: &ScoringPolicy,
+    mode: ScoringProfileMode,
+    prev: &AiReadinessReport,
+    curr: &mut AiReadinessReport,
+) {
+    ScoringEngine::with_policy_and_mode(policy.clone(), mode).stabilize_same_ip_report(prev, curr);
 }
 
 /// Fetches real-time operational status from official public Statuspage v2 JSON APIs.

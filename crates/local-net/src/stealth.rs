@@ -9,24 +9,24 @@ use core_model::{
 const SOCKETFILTERFW: &str = "/usr/libexec/ApplicationFirewall/socketfilterfw";
 
 pub fn read_macos_firewall_status() -> FirewallStatus {
-    let global_out = Command::new(SOCKETFILTERFW)
-        .arg("--getglobalstate")
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
-    let stealth_out = Command::new(SOCKETFILTERFW)
-        .arg("--getstealthmode")
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
-    let block_out = Command::new(SOCKETFILTERFW)
-        .arg("--getblockall")
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
+    let run_flag = |flag: &'static str| -> String {
+        Command::new(SOCKETFILTERFW)
+            .arg(flag)
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default()
+    };
+    let (global_out, stealth_out, block_out) = std::thread::scope(|s| {
+        let h1 = s.spawn(|| run_flag("--getglobalstate"));
+        let h2 = s.spawn(|| run_flag("--getstealthmode"));
+        let h3 = s.spawn(|| run_flag("--getblockall"));
+        (
+            h1.join().unwrap_or_default(),
+            h2.join().unwrap_or_default(),
+            h3.join().unwrap_or_default(),
+        )
+    });
 
     parse_socketfilterfw_outputs(&global_out, &stealth_out, &block_out)
 }
@@ -36,16 +36,25 @@ pub fn parse_socketfilterfw_outputs(
     stealth_out: &str,
     block_out: &str,
 ) -> FirewallStatus {
+    // Invariant I26: Never match substring `"on"` inside unrelated words like
+    // `"connections"` or `"non-essential"`; match explicit firewall state phrases only.
     let parse_flag = |s: &str| -> Option<bool> {
         let low = s.to_ascii_lowercase();
-        if low.contains("enabled") || low.contains("state = 1") || low.contains("state = 2") || low.contains("on") {
-            if low.contains("disabled") || low.contains("off") {
-                Some(false)
-            } else {
-                Some(true)
-            }
-        } else if low.contains("disabled") || low.contains("state = 0") || low.contains("off") {
+        let has_disabled = low.contains("disabled")
+            || low.contains("state = 0")
+            || low.contains(" is off")
+            || low.contains("mode off")
+            || low.trim() == "off";
+        let has_enabled = low.contains("enabled")
+            || low.contains("state = 1")
+            || low.contains("state = 2")
+            || low.contains(" is on")
+            || low.contains("mode on")
+            || low.trim() == "on";
+        if has_disabled {
             Some(false)
+        } else if has_enabled {
+            Some(true)
         } else {
             None
         }
@@ -80,7 +89,7 @@ pub fn set_macos_stealth_firewall(enable_firewall: bool, enable_stealth: bool) -
     let script = format!(
         "do shell script \"{shell_cmd}\" with administrator privileges"
     );
-    let out = Command::new("osascript")
+    let out = Command::new("/usr/bin/osascript")
         .args(["-e", &script])
         .output()
         .map_err(|e| RouteError::new(FailureStage::SystemProxyWrite, e.to_string()))?;
@@ -346,5 +355,15 @@ mod tests {
         assert_eq!(fw.global_enabled, Some(true));
         assert_eq!(fw.stealth_mode, Some(true));
         assert_eq!(fw.block_all_incoming, Some(false));
+
+        // I26 regression: "connections" / "non-essential" / "permission" must never match "on"
+        let disabled = parse_socketfilterfw_outputs(
+            "Firewall is disabled. (State = 0)",
+            "Permission denied reading configuration",
+            "Block all non-essential incoming connections (State = 0)",
+        );
+        assert_eq!(disabled.global_enabled, Some(false));
+        assert_eq!(disabled.stealth_mode, None);
+        assert_eq!(disabled.block_all_incoming, Some(false));
     }
 }

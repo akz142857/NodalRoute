@@ -37,10 +37,9 @@ pub fn translate_clash_yaml(yaml_text: &str) -> RouteResult<(Value, ClashTransla
     let mut known_tags: BTreeSet<String> = BTreeSet::new();
     let mut tag_counts: HashMap<String, usize> = HashMap::new();
 
-    if let Some(proxies) = mapping
-        .get(YamlValue::from("proxies"))
-        .and_then(|v| v.as_sequence())
-    {
+    known_tags.insert("direct".to_string());
+
+    if let Some(proxies) = mapping.get("proxies").and_then(|v| v.as_sequence()) {
         for p in proxies {
             if let Some(p_map) = p.as_mapping() {
                 match translate_proxy(p_map) {
@@ -50,16 +49,21 @@ pub fn translate_clash_yaml(yaml_text: &str) -> RouteResult<(Value, ClashTransla
                             .and_then(|v| v.as_str())
                             .map(|s| s.to_string())
                         {
-                            let count = tag_counts.entry(raw_tag.clone()).or_insert(0);
-                            *count += 1;
-                            let unique_tag = if *count == 1 {
+                            let unique_tag = if !known_tags.contains(&raw_tag) {
+                                tag_counts.insert(raw_tag.clone(), 1);
                                 raw_tag
                             } else {
-                                let renamed = format!("{raw_tag} #{count}");
-                                report.warnings.push(format!(
-                                    "Duplicate proxy tag renamed to '{renamed}' to satisfy sing-box uniqueness"
-                                ));
-                                renamed
+                                let count = tag_counts.entry(raw_tag.clone()).or_insert(1);
+                                loop {
+                                    *count += 1;
+                                    let cand = format!("{raw_tag} #{count}");
+                                    if !known_tags.contains(&cand) {
+                                        report.warnings.push(format!(
+                                            "Duplicate or reserved proxy tag renamed to '{cand}' to satisfy sing-box uniqueness"
+                                        ));
+                                        break cand;
+                                    }
+                                }
                             };
                             ob["tag"] = Value::String(unique_tag.clone());
                             known_tags.insert(unique_tag);
@@ -74,11 +78,9 @@ pub fn translate_clash_yaml(yaml_text: &str) -> RouteResult<(Value, ClashTransla
         }
     }
 
-    known_tags.insert("direct".to_string());
-
     // Two-pass group translation so nested group references resolve accurately
     let raw_groups: Vec<&serde_yaml_ng::Mapping> = mapping
-        .get(YamlValue::from("proxy-groups"))
+        .get("proxy-groups")
         .and_then(|v| v.as_sequence())
         .map(|seq| seq.iter().filter_map(|v| v.as_mapping()).collect())
         .unwrap_or_default();
@@ -101,13 +103,15 @@ pub fn translate_clash_yaml(yaml_text: &str) -> RouteResult<(Value, ClashTransla
     }
 
     let mut primary_group_tag: Option<String> = None;
+    let mut removed_groups: BTreeSet<String> = BTreeSet::new();
     for g_map in valid_groups {
         match translate_group(g_map, &known_tags) {
             Ok(Some(ob)) => {
                 if let Some(tag) = ob.get("tag").and_then(|v| v.as_str())
-                    && primary_group_tag.is_none() {
-                        primary_group_tag = Some(tag.to_string());
-                    }
+                    && primary_group_tag.is_none()
+                {
+                    primary_group_tag = Some(tag.to_string());
+                }
                 outbounds.push(ob);
                 report.group_count += 1;
             }
@@ -115,8 +119,24 @@ pub fn translate_clash_yaml(yaml_text: &str) -> RouteResult<(Value, ClashTransla
             Err(msg) => {
                 if let Some(name) = get_str(g_map, "name") {
                     known_tags.remove(&name);
+                    removed_groups.insert(name);
                 }
                 report.warnings.push(msg);
+            }
+        }
+    }
+
+    // Prune any earlier group's references to groups that failed translation (Invariant I1/I28)
+    if !removed_groups.is_empty() {
+        for ob in &mut outbounds {
+            if let Some(members) = ob.get_mut("outbounds").and_then(Value::as_array_mut) {
+                members.retain(|m| {
+                    m.as_str()
+                        .is_some_and(|tag| !removed_groups.contains(tag) && known_tags.contains(tag))
+                });
+                if members.is_empty() {
+                    members.push(Value::String("direct".to_string()));
+                }
             }
         }
     }
@@ -124,7 +144,8 @@ pub fn translate_clash_yaml(yaml_text: &str) -> RouteResult<(Value, ClashTransla
     outbounds.push(json!({ "type": "direct", "tag": "direct" }));
     let default_proxy_tag = primary_group_tag.unwrap_or_else(|| "direct".to_string());
 
-    // Referential integrity for `dialer-proxy` -> `detour`: remove dangling or self-referencing detours
+    // Referential integrity & DAG acyclicity for `dialer-proxy` -> `detour`
+    let mut detour_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for ob in &mut outbounds {
         let own_tag = ob
             .get("tag")
@@ -135,13 +156,38 @@ pub fn translate_clash_yaml(yaml_text: &str) -> RouteResult<(Value, ClashTransla
             .get("detour")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
-            && (detour == own_tag || !known_tags.contains(&detour))
         {
-            report.warnings.push(format!(
-                "Removed invalid dialer-proxy/detour '{detour}' on outbound '{own_tag}'"
-            ));
-            if let Some(map) = ob.as_object_mut() {
-                map.remove("detour");
+            if detour == own_tag || !known_tags.contains(&detour) {
+                report.warnings.push(format!(
+                    "Removed invalid dialer-proxy/detour '{detour}' on outbound '{own_tag}'"
+                ));
+                if let Some(map) = ob.as_object_mut() {
+                    map.remove("detour");
+                }
+            } else {
+                // Check cycle via detour_map before accepting
+                let mut cur = detour.as_str();
+                let mut creates_cycle = false;
+                for _ in 0..=detour_map.len() {
+                    if cur == own_tag {
+                        creates_cycle = true;
+                        break;
+                    }
+                    match detour_map.get(cur) {
+                        Some(next) => cur = next.as_str(),
+                        None => break,
+                    }
+                }
+                if creates_cycle {
+                    report.warnings.push(format!(
+                        "Removed cyclic dialer-proxy/detour '{detour}' on outbound '{own_tag}'"
+                    ));
+                    if let Some(map) = ob.as_object_mut() {
+                        map.remove("detour");
+                    }
+                } else {
+                    detour_map.insert(own_tag, detour);
+                }
             }
         }
     }
@@ -149,7 +195,7 @@ pub fn translate_clash_yaml(yaml_text: &str) -> RouteResult<(Value, ClashTransla
     // 2. Pre-register explicit rule-providers (sing-box native .srs only; warn on incompatible .mrs/yaml/text)
     let mut rule_sets: BTreeMap<String, Value> = BTreeMap::new();
     if let Some(rp_map) = mapping
-        .get(YamlValue::from("rule-providers"))
+        .get("rule-providers")
         .and_then(|v| v.as_mapping())
     {
         for (k, v) in rp_map {
@@ -674,28 +720,68 @@ enum RuleTranslation {
     Skip(Option<String>),
 }
 
+fn parse_port_range(raw: &str) -> Option<String> {
+    let (a, b) = raw.split_once('-')?;
+    if b.contains('-') {
+        return None;
+    }
+    let start: u16 = a.trim().parse().ok()?;
+    let end: u16 = b.trim().parse().ok()?;
+    if start > end {
+        return None;
+    }
+    Some(format!("{start}:{end}"))
+}
+
 fn translate_rule(
     rule_str: &str,
     default_proxy: &str,
     rule_sets: &mut BTreeMap<String, Value>,
 ) -> RuleTranslation {
-    let parts: Vec<&str> = rule_str.split(',').map(|s| s.trim()).collect();
-    if parts.is_empty() {
+    let trimmed = rule_str.trim();
+    if trimmed.is_empty() {
         return RuleTranslation::Skip(None);
     }
-
-    let r_type = parts[0].to_uppercase();
+    let Some((raw_type, rest)) = trimmed.split_once(',') else {
+        return RuleTranslation::Skip(Some(format!("Skipped malformed rule: {rule_str}")));
+    };
+    let r_type = raw_type.trim().to_ascii_uppercase();
     if r_type == "MATCH" {
-        let target = parts.get(1).copied().unwrap_or(default_proxy);
+        let target = rest
+            .split(',')
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_proxy);
         return RuleTranslation::Final(map_target(target));
     }
 
-    if parts.len() < 3 {
-        return RuleTranslation::Skip(Some(format!("Skipped malformed rule: {rule_str}")));
-    }
-
-    let payload = parts[1];
-    let raw_target = parts[2];
+    // For DOMAIN-REGEX, regexes may contain commas (e.g. `{1,3}`); split target from the right,
+    // peeling optional trailing Clash flags (`no-resolve`, `src`).
+    let (payload, raw_target) = if r_type == "DOMAIN-REGEX" {
+        let mut head = rest.trim();
+        while let Some((before, last)) = head.rsplit_once(',') {
+            let token = last.trim();
+            if token.eq_ignore_ascii_case("no-resolve") || token.eq_ignore_ascii_case("src") {
+                head = before.trim();
+            } else {
+                break;
+            }
+        }
+        let Some((pat, tgt)) = head.rsplit_once(',') else {
+            return RuleTranslation::Skip(Some(format!("Skipped malformed rule: {rule_str}")));
+        };
+        (pat.trim(), tgt.trim())
+    } else {
+        let mut parts = rest.split(',').map(str::trim);
+        let Some(p) = parts.next() else {
+            return RuleTranslation::Skip(Some(format!("Skipped malformed rule: {rule_str}")));
+        };
+        let Some(t) = parts.next() else {
+            return RuleTranslation::Skip(Some(format!("Skipped malformed rule: {rule_str}")));
+        };
+        (p, t)
+    };
     let is_reject = raw_target.eq_ignore_ascii_case("REJECT")
         || raw_target.eq_ignore_ascii_case("REJECT-DROP");
     let outbound = map_target(raw_target);
@@ -724,11 +810,8 @@ fn translate_rule(
             obj.insert("network".to_string(), json!([payload.to_lowercase()]));
         }
         "DST-PORT" => {
-            if payload.contains('-') {
-                obj.insert(
-                    "port_range".to_string(),
-                    json!([payload.replace('-', ":")]),
-                );
+            if let Some(range) = parse_port_range(payload) {
+                obj.insert("port_range".to_string(), json!([range]));
             } else if let Ok(p) = payload.parse::<u16>() {
                 obj.insert("port".to_string(), json!([p]));
             } else {
@@ -736,10 +819,12 @@ fn translate_rule(
             }
         }
         "SRC-PORT" => {
-            if let Ok(p) = payload.parse::<u16>() {
+            if let Some(range) = parse_port_range(payload) {
+                obj.insert("source_port_range".to_string(), json!([range]));
+            } else if let Ok(p) = payload.parse::<u16>() {
                 obj.insert("source_port".to_string(), json!([p]));
             } else {
-                return RuleTranslation::Skip(None);
+                return RuleTranslation::Skip(Some(format!("Invalid SRC-PORT rule: {rule_str}")));
             }
         }
         "PROCESS-NAME" => {
@@ -954,7 +1039,7 @@ fn map_target(raw: &str) -> String {
 }
 
 fn get_str(m: &serde_yaml_ng::Mapping, k: &str) -> Option<String> {
-    m.get(YamlValue::from(k)).and_then(|v| match v {
+    m.get(k).and_then(|v| match v {
         YamlValue::String(s) => Some(s.clone()),
         YamlValue::Number(n) => Some(n.to_string()),
         _ => None,
@@ -962,7 +1047,7 @@ fn get_str(m: &serde_yaml_ng::Mapping, k: &str) -> Option<String> {
 }
 
 fn get_u16(m: &serde_yaml_ng::Mapping, k: &str) -> Option<u16> {
-    m.get(YamlValue::from(k)).and_then(|v| match v {
+    m.get(k).and_then(|v| match v {
         YamlValue::Number(n) => n.as_u64().and_then(|x| u16::try_from(x).ok()),
         YamlValue::String(s) => s.parse::<u16>().ok(),
         _ => None,
@@ -976,7 +1061,7 @@ fn get_u64_mbps(m: &serde_yaml_ng::Mapping, k: &str) -> Option<u64> {
 }
 
 fn get_bool(m: &serde_yaml_ng::Mapping, k: &str) -> Option<bool> {
-    m.get(YamlValue::from(k)).and_then(|v| match v {
+    m.get(k).and_then(|v| match v {
         YamlValue::Bool(b) => Some(*b),
         YamlValue::String(s) => match s.trim().to_ascii_lowercase().as_str() {
             "true" | "1" | "yes" => Some(true),

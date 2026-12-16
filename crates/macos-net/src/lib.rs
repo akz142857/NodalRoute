@@ -91,11 +91,11 @@ impl<B: SystemProxyBackend> SystemProxyController<B> {
             .cloned()
             .collect();
 
-        // Fallback to any primary desktop service if primary_iface didn't match (e.g. mock tests)
+        // Fallback to any active primary desktop service if primary_iface didn't match (e.g. mock tests)
         let selected = if selected.is_empty() && target_service_names.is_empty() {
             all_services
                 .iter()
-                .filter(|s| is_primary_desktop_service(&s.service_name))
+                .filter(|s| s.is_active && is_primary_desktop_service(&s.service_name))
                 .cloned()
                 .collect()
         } else {
@@ -107,6 +107,23 @@ impl<B: SystemProxyBackend> SystemProxyController<B> {
                 FailureStage::SystemProxyRead,
                 "No matching active macOS network services found",
             ));
+        }
+
+        // Reject ambiguous duplicate macOS network service display names so networksetup
+        // never mutates one service while readback checks another.
+        {
+            let mut seen_names = std::collections::HashSet::with_capacity(selected.len());
+            for s in &selected {
+                if !seen_names.insert(s.service_name.as_str()) {
+                    return Err(RouteError::new(
+                        FailureStage::SystemProxyRead,
+                        format!(
+                            "Duplicate macOS network service name '{}' detected; please rename one in System Settings",
+                            s.service_name
+                        ),
+                    ));
+                }
+            }
         }
 
         if require_ownership

@@ -211,7 +211,10 @@ fn parse_single_uri(uri_str: &str, index: usize) -> Result<Option<Value>, String
             Ok(Some(ob))
         }
         "hy2" | "hysteria2" => {
-            let password = percent_decode(url.username());
+            let password = match url.password() {
+                Some(pw) => format!("{}:{}", percent_decode(url.username()), percent_decode(pw)),
+                None => percent_decode(url.username()),
+            };
             let mut ob = json!({
                 "type": "hysteria2",
                 "tag": tag,
@@ -239,7 +242,10 @@ fn parse_single_uri(uri_str: &str, index: usize) -> Result<Option<Value>, String
             Ok(Some(ob))
         }
         "trojan" => {
-            let password = percent_decode(url.username());
+            let password = match url.password() {
+                Some(pw) => format!("{}:{}", percent_decode(url.username()), percent_decode(pw)),
+                None => percent_decode(url.username()),
+            };
             let mut ob = json!({
                 "type": "trojan",
                 "tag": tag,
@@ -311,7 +317,7 @@ fn parse_ss_uri(rest: &str, index: usize) -> Result<Value, String> {
     let (main_part, _query) = without_frag.split_once('?').unwrap_or((without_frag, ""));
 
     let (method, password, host, port) =
-        if let Some((userinfo, hostport)) = main_part.split_once('@') {
+        if let Some((userinfo, hostport)) = main_part.rsplit_once('@') {
             let decoded_user = if userinfo.contains(':') {
                 percent_decode(userinfo)
             } else {
@@ -354,7 +360,8 @@ fn parse_ss_uri(rest: &str, index: usize) -> Result<Value, String> {
 }
 
 fn parse_vmess_uri(rest: &str, index: usize) -> Result<Value, String> {
-    let decoded = decode_base64_flexible(rest)
+    let payload = rest.split_once('#').map_or(rest, |(a, _)| a);
+    let decoded = decode_base64_flexible(payload)
         .ok_or_else(|| format!("Line {index}: invalid base64 vmess:// payload"))?;
     let v: Value = serde_json::from_str(&decoded)
         .map_err(|e| format!("Line {index}: invalid vmess:// JSON ({e})"))?;

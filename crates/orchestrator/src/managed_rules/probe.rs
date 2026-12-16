@@ -76,17 +76,15 @@ async fn probe(
         stream=yes.accept()=>(true,stream?.0),
         stream=no.accept()=>(false,stream?.0)
     };
-    let expected = format!(
-        "CONNECT {}:443 ",
-        if host.contains(':') {
-            format!("[{host}]")
-        } else {
-            host.to_string()
-        }
-    );
+    let canonical_host = match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V6(v6)) => format!("[{v6}]"),
+        Ok(std::net::IpAddr::V4(v4)) => v4.to_string(),
+        Err(_) => host.to_ascii_lowercase(),
+    };
+    let expected = format!("CONNECT {canonical_host}:443 ");
     let mut buffer = vec![0u8; expected.len()];
     sink.read_exact(&mut buffer).await?;
-    if buffer != expected.as_bytes() {
+    if !buffer.eq_ignore_ascii_case(expected.as_bytes()) {
         return Err(io::Error::other("unexpected probe request"));
     }
     Ok(matched)

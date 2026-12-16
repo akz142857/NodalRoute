@@ -27,6 +27,9 @@ impl Orchestrator {
         }
         let mut settings: AppSettings =
             serde_json::from_value(bundle.settings).map_err(|_| invalid())?;
+        // Invariant I25: Validate settings (including DNS rules) BEFORE staging any
+        // profile files, Keychain secrets, or overrides.
+        singbox_compiler::validate_dns_settings(&settings)?;
         let mut layers: Vec<OverrideLayer> =
             serde_json::from_value(bundle.overrides).map_err(|_| invalid())?;
         let mut profiles: Vec<StoredProfile> =
@@ -85,10 +88,21 @@ impl Orchestrator {
         };
         merged.retain(|layer| !ids.contains(&layer.id));
         merged.extend(layers);
+        let mut staged_ids: Vec<String> = Vec::with_capacity(profiles.len());
         for profile in profiles {
-            index.push(
-                Self::stage_profile(&paths, profile, merged.clone(), settings.clone()).await?,
-            );
+            match Self::stage_profile(&paths, profile, merged.clone(), settings.clone()).await {
+                Ok(meta) => {
+                    staged_ids.push(meta.id.clone());
+                    index.push(meta);
+                }
+                Err(err) => {
+                    for id in &staged_ids {
+                        let _ = std::fs::remove_dir_all(paths.profile_dir(id));
+                        sync_backup::delete_secret(&paths.root, &format!("sub-url-{id}"));
+                    }
+                    return Err(err);
+                }
+            }
         }
         {
             let mut g = self.data.write().await;

@@ -21,7 +21,6 @@ pub struct TunComponentStatus {
 
 pub trait TunProvider: Send + Sync {
     fn status(&self) -> TunComponentStatus;
-    fn install(&self, singbox_bin: &Path, config_path: &Path, work_dir: &Path) -> RouteResult<()>;
     fn start(
         &self,
         singbox_bin: &Path,
@@ -233,24 +232,6 @@ impl TunProvider for LaunchdTunProvider {
         }
     }
 
-    fn install(&self, singbox_bin: &Path, config_path: &Path, work_dir: &Path) -> RouteResult<()> {
-        let staged = Self::stage_plist_in_private_dir(
-            singbox_bin,
-            config_path,
-            work_dir,
-            FailureStage::TunInstall,
-        )?;
-        let staged_q = shell_single_quote(&staged.to_string_lossy());
-        let dest_q = shell_single_quote(TUN_PLIST_PATH);
-
-        let script = format!(
-            "install -o root -g wheel -m 644 {staged_q} {dest_q} && launchctl bootstrap system {dest_q}"
-        );
-        let res = Self::run_privileged_shell(&script, FailureStage::TunInstall);
-        let _ = std::fs::remove_file(&staged);
-        res.map(|_| ())
-    }
-
     fn start(
         &self,
         singbox_bin: &Path,
@@ -270,9 +251,9 @@ impl TunProvider for LaunchdTunProvider {
         let res = Self::run_privileged_shell(&script, FailureStage::TunStart);
         let _ = std::fs::remove_file(&staged);
         let pid = Self::kickstart_pid(&res?)?;
-        // A successful kickstart only means a process was spawned. Wait for
-        // both the right device and the same live service before publishing.
-        for _ in 0..30 {
+        // A successful kickstart only means a process was spawned. Wait up to 8s
+        // for both the right device and the same live service before publishing.
+        for _ in 0..80 {
             std::thread::sleep(std::time::Duration::from_millis(100));
             if let Some(interface_name) = Self::active_utuns().into_iter().next()
                 && Self::query_launchd_pid() == Some(pid)
@@ -283,11 +264,17 @@ impl TunProvider for LaunchdTunProvider {
                     provider: "launchd-singbox-tun".to_string(),
                     pid: Some(pid),
                     mixed_port: None,
+                    profile_id: None,
                 });
             }
         }
+        // Do not trigger a second administrator prompt here; surface residual state cleanly.
         if Self::query_launchd_pid() == Some(pid) {
-            self.stop()?;
+            return Ok(TunState::ResidualDetected {
+                detail: format!(
+                    "TUN 服务 (PID {pid}) 已启动但未在 8 秒内创建虚拟网卡，请检查冲突后执行清理。"
+                ),
+            });
         }
         Err(RouteError::new(
             FailureStage::TunStart,

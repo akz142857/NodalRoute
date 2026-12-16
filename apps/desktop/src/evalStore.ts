@@ -158,10 +158,13 @@ export function initEvalStore(options?: { enableBootFallback?: boolean }) {
     });
 }
 
+let mutationSeq = 0;
+
 export async function refreshEvalStateFromBackend() {
+  const seq = ++mutationSeq;
   try {
     const snap = await api.getEvalState();
-    applySnapshot(snap, false);
+    if (seq === mutationSeq) applySnapshot(snap, false);
   } catch {
     // ignore transient IPC failures
   }
@@ -194,12 +197,13 @@ export async function triggerGlobalEval(options?: { silent?: boolean }) {
 }
 
 export async function setGlobalEvalInterval(intervalMins: number, options?: { silent?: boolean }) {
+  const seq = ++mutationSeq;
   const prev = state.intervalMins;
   state = { ...state, intervalMins };
   emit();
   try {
     const snap = await api.setEvalInterval(intervalMins);
-    applySnapshot(snap, false);
+    if (seq === mutationSeq) applySnapshot(snap, false);
     if (!options?.silent) {
       pushToast(
         intervalMins > 0
@@ -208,8 +212,10 @@ export async function setGlobalEvalInterval(intervalMins: number, options?: { si
       );
     }
   } catch (e) {
-    state = { ...state, intervalMins: prev };
-    emit();
+    if (seq === mutationSeq) {
+      state = { ...state, intervalMins: prev };
+      emit();
+    }
     if (!options?.silent) {
       pushToast(formatError(e));
     }
@@ -217,12 +223,13 @@ export async function setGlobalEvalInterval(intervalMins: number, options?: { si
 }
 
 export async function setGlobalScoringMode(mode: ScoringProfileMode) {
+  const seq = ++mutationSeq;
   const prev = state.profileMode;
   state = { ...state, profileMode: mode };
   emit();
   try {
     const snap = await api.setScoringProfileMode(mode);
-    applySnapshot(snap, false);
+    if (seq === mutationSeq) applySnapshot(snap, false);
     const labels: Record<ScoringProfileMode, string> = {
       balanced: tr("均衡标准"),
       ai_risk_first: tr("AI 账号风控优先"),
@@ -230,22 +237,27 @@ export async function setGlobalScoringMode(mode: ScoringProfileMode) {
     };
     pushToast(tr("已切换为「{0}」评分权重模式，正在自动复测", labels[mode]));
   } catch (e) {
-    state = { ...state, profileMode: prev };
-    emit();
+    if (seq === mutationSeq) {
+      state = { ...state, profileMode: prev };
+      emit();
+    }
     pushToast(formatError(e));
   }
 }
 
 export async function setGlobalAiGuard(guard: AutoGuardConfig) {
+  const seq = ++mutationSeq;
   const prev = state.guard;
   state = { ...state, guard };
   emit();
   try {
     const snap = await api.setAiGuardConfig(guard);
-    applySnapshot(snap, false);
+    if (seq === mutationSeq) applySnapshot(snap, false);
   } catch (e) {
-    state = { ...state, guard: prev };
-    emit();
+    if (seq === mutationSeq) {
+      state = { ...state, guard: prev };
+      emit();
+    }
     pushToast(formatError(e));
   }
 }

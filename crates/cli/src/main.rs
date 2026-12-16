@@ -119,14 +119,16 @@ enum ProbeAction {
 #[derive(Subcommand)]
 enum BackupAction {
     /// Encrypt and upload vault settings/overrides/profiles to configured WebDAV
+    /// (reads NODAL_ROUTE_BACKUP_PASSPHRASE env var if --passphrase is omitted)
     Upload {
         #[arg(long)]
-        passphrase: String,
+        passphrase: Option<String>,
     },
     /// Download and decrypt encrypted WebDAV backup into local vault
+    /// (reads NODAL_ROUTE_BACKUP_PASSPHRASE env var if --passphrase is omitted)
     Restore {
         #[arg(long)]
-        passphrase: String,
+        passphrase: Option<String>,
     },
 }
 
@@ -155,7 +157,10 @@ async fn main() {
             ) {
                 Ok(compiled) => {
                     if let Some(out_path) = out {
-                        std::fs::write(&out_path, &compiled.compiled_pretty).unwrap();
+                        if let Err(e) = std::fs::write(&out_path, &compiled.compiled_pretty) {
+                            eprintln!("Failed writing {out_path}: {e}");
+                            std::process::exit(1);
+                        }
                         println!("Compiled -> {out_path} ({} warnings)", compiled.warnings.len());
                     } else {
                         println!("{}", compiled.compiled_pretty);
@@ -183,9 +188,15 @@ async fn main() {
                 network,
                 process_name: process,
             };
-            let raw = std::fs::read_to_string(&path).unwrap();
+            let raw = match std::fs::read_to_string(&path) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("Failed reading {path}: {e}");
+                    std::process::exit(1);
+                }
+            };
             let kind = singbox_compiler::detect_source_kind(&raw);
-            let compiled = singbox_compiler::compile_profile(
+            let compiled = match singbox_compiler::compile_profile(
                 "cli",
                 &raw,
                 kind,
@@ -193,14 +204,22 @@ async fn main() {
                 &AppSettings::default(),
                 None,
                 None,
-            )
-            .unwrap();
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("Compile error: {e}");
+                    std::process::exit(1);
+                }
+            };
             let trace = singbox_compiler::rule_lab::simulate_rule_lab(
                 &compiled.compiled_json,
                 &compiled.provenance,
                 &input,
             );
-            println!("{}", serde_json::to_string_pretty(&trace).unwrap());
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&trace).unwrap_or_default()
+            );
         }
         Commands::Probe { proxy_port, action } => {
             let out: Result<String, core_model::RouteError> = match action {
@@ -291,13 +310,23 @@ async fn main() {
                         network,
                         process_name: process,
                     };
+                    let snap = orch.get_snapshot().await;
                     let profiles = orch.list_profiles().await;
-                    let Some(first) = profiles.first() else {
+                    let target_id = snap
+                        .active_profile_id
+                        .filter(|id| profiles.iter().any(|p| &p.id == id))
+                        .or_else(|| profiles.first().map(|p| p.id.clone()));
+                    let Some(profile_id) = target_id else {
                         eprintln!("No profiles in vault. Pass --file <path>.");
                         std::process::exit(1);
                     };
-                    match orch.simulate_rule_lab(&first.id, input).await {
-                        Ok(trace) => println!("{}", serde_json::to_string_pretty(&trace).unwrap()),
+                    match orch.simulate_rule_lab(&profile_id, input).await {
+                        Ok(trace) => {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&trace).unwrap_or_default()
+                            )
+                        }
                         Err(e) => {
                             eprintln!("Simulation failed: {e}");
                             std::process::exit(1);
@@ -320,7 +349,11 @@ async fn main() {
                 },
                 Commands::Diagnostics { out } => match orch.export_redacted_diagnostics().await {
                     Ok(bundle) => {
-                        std::fs::write(&out, serde_json::to_string_pretty(&bundle).unwrap()).unwrap();
+                        let json = serde_json::to_string_pretty(&bundle).unwrap_or_default();
+                        if let Err(e) = std::fs::write(&out, json) {
+                            eprintln!("Failed writing {out}: {e}");
+                            std::process::exit(1);
+                        }
                         println!("Exported redacted diagnostics -> {out}");
                     }
                     Err(e) => {
@@ -328,26 +361,40 @@ async fn main() {
                         std::process::exit(1);
                     }
                 },
-                Commands::Backup { action } => match action {
-                    BackupAction::Upload { passphrase } => {
-                        if let Err(e) = orch.upload_encrypted_backup(&passphrase).await {
-                            eprintln!("Encrypted backup upload failed: {e}");
-                            std::process::exit(1);
-                        }
-                        println!("Uploaded AES-256-GCM encrypted backup to WebDAV.");
-                    }
-                    BackupAction::Restore { passphrase } => {
-                        match orch.restore_encrypted_backup(&passphrase).await {
-                            Ok((p, o)) => {
-                                println!("Restored {p} profiles and {o} overrides from WebDAV.")
-                            }
-                            Err(e) => {
-                                eprintln!("Encrypted backup restore failed: {e}");
+                Commands::Backup { action } => {
+                    let resolve_pass = |arg: Option<String>| -> String {
+                        arg.or_else(|| std::env::var("NODAL_ROUTE_BACKUP_PASSPHRASE").ok())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| {
+                                eprintln!(
+                                    "Missing passphrase: set NODAL_ROUTE_BACKUP_PASSPHRASE or pass --passphrase"
+                                );
+                                std::process::exit(1);
+                            })
+                    };
+                    match action {
+                        BackupAction::Upload { passphrase } => {
+                            let pass = resolve_pass(passphrase);
+                            if let Err(e) = orch.upload_encrypted_backup(&pass).await {
+                                eprintln!("Encrypted backup upload failed: {e}");
                                 std::process::exit(1);
                             }
+                            println!("Uploaded AES-256-GCM encrypted backup to WebDAV.");
+                        }
+                        BackupAction::Restore { passphrase } => {
+                            let pass = resolve_pass(passphrase);
+                            match orch.restore_encrypted_backup(&pass).await {
+                                Ok((p, o)) => {
+                                    println!("Restored {p} profiles and {o} overrides from WebDAV.")
+                                }
+                                Err(e) => {
+                                    eprintln!("Encrypted backup restore failed: {e}");
+                                    std::process::exit(1);
+                                }
+                            }
                         }
                     }
-                },
+                }
                 Commands::Local { action } => match action {
                     LocalAction::Status => match orch.inspect_local_network(true).await {
                         Ok(r) => println!("{}", serde_json::to_string_pretty(&r).unwrap()),

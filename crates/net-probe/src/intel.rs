@@ -313,10 +313,15 @@ pub fn classify_rdap_query(query: &str) -> (&'static str, String) {
     let domain = q
         .trim_start_matches("https://")
         .trim_start_matches("http://")
-        .split('/')
+        .split(['/', '?', '#'])
         .next()
-        .unwrap_or(q);
-    ("domain", format!("https://rdap.org/domain/{domain}"))
+        .unwrap_or(q)
+        .trim();
+    let safe_domain: String = domain
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    ("domain", format!("https://rdap.org/domain/{safe_domain}"))
 }
 
 fn extract_rdap_entities(val: &Value) -> (Option<String>, Option<String>) {
@@ -422,14 +427,18 @@ pub(crate) async fn check_all_dnsbl(client: &reqwest::Client, ipv4: Ipv4Addr) ->
 }
 
 async fn doh_resolve_host(client: &reqwest::Client, host: &str) -> Option<IpAddr> {
-    if let Ok(ans) = doh_query_json(client, host, "A").await {
+    let (v4_res, v6_res) = tokio::join!(
+        doh_query_json(client, host, "A"),
+        doh_query_json(client, host, "AAAA")
+    );
+    if let Ok(ans) = v4_res {
         for s in ans {
             if let Ok(ip) = IpAddr::from_str(&s) {
                 return Some(ip);
             }
         }
     }
-    if let Ok(ans) = doh_query_json(client, host, "AAAA").await {
+    if let Ok(ans) = v6_res {
         for s in ans {
             if let Ok(ip) = IpAddr::from_str(&s) {
                 return Some(ip);
@@ -480,10 +489,15 @@ async fn doh_query_json(
         {
             Ok(resp) if resp.status().is_success() => {
                 if let Ok(val) = crate::probe_json(resp).await {
-                    let status = val.get("Status").and_then(|v| v.as_u64()).unwrap_or(0);
-                    // NXDOMAIN (3) simply means "not listed" / no record
+                    let status = val.get("Status").and_then(|v| v.as_u64()).unwrap_or(2);
+                    // NXDOMAIN (3) simply means "not listed" / no record.
+                    // SERVFAIL (2), REFUSED (5), etc. must fall back to the next DoH resolver.
                     if status == 3 {
                         return Ok(Vec::new());
+                    }
+                    if status != 0 {
+                        last_err = format!("DoH DNS status {status}");
+                        continue;
                     }
                     let answers = val
                         .get("Answer")

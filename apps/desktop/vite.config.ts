@@ -12,10 +12,18 @@ export default defineConfig({
   build: {
     rollupOptions: {
       output: {
-        manualChunks: {
-          "vendor-react": ["react", "react-dom"],
-          "vendor-icons": ["lucide-react"],
-          "vendor-tauri": ["@tauri-apps/api/core", "@tauri-apps/api/event"],
+        manualChunks(id) {
+          if (!id.includes("node_modules")) return undefined;
+          if (/\/node_modules\/(react|react-dom|scheduler)\//.test(id)) {
+            return "vendor-react";
+          }
+          if (id.includes("/node_modules/lucide-react/")) {
+            return "vendor-icons";
+          }
+          if (id.includes("/node_modules/@tauri-apps/")) {
+            return "vendor-tauri";
+          }
+          return undefined;
         },
       },
     },

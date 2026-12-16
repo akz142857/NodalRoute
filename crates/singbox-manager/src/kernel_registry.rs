@@ -41,6 +41,20 @@ pub fn inspect_kernel_binary(
         ));
     }
 
+    let meta = std::fs::symlink_metadata(path).map_err(|e| {
+        RouteError::new(
+            FailureStage::KernelPreflight,
+            format!("sing-box binary not found at {}", path.display()),
+        )
+        .with_detail(e.to_string())
+    })?;
+    if meta.is_symlink() || !meta.is_file() {
+        return Err(RouteError::new(
+            FailureStage::KernelPreflight,
+            format!("Refusing non-regular or symlinked binary at {}", path.display()),
+        ));
+    }
+
     let sha256 = kernel_sha256(path).map_err(|e| {
         RouteError::new(
             FailureStage::StorageIo,
@@ -67,18 +81,19 @@ pub fn inspect_kernel_binary(
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let version = stdout
+    let parsed_version = stdout
         .lines()
         .find(|l| l.contains("sing-box version"))
-        .map(|l| l.replace("sing-box version", "").trim().to_string())
-        .unwrap_or_else(|| {
-            stdout
-                .lines()
-                .next()
-                .unwrap_or("unknown")
-                .trim()
-                .to_string()
-        });
+        .map(|l| l.replace("sing-box version", "").trim().to_string());
+    let version = match parsed_version {
+        Some(v) if !v.is_empty() => v,
+        _ => {
+            return Err(RouteError::new(
+                FailureStage::KernelPreflight,
+                "Selected binary did not report a valid 'sing-box version' banner",
+            ));
+        }
+    };
 
     Ok(KernelVersionRecord {
         id: id.into(),
@@ -163,15 +178,17 @@ pub async fn check_latest_singbox_release(
     proxy_addr: Option<&str>,
 ) -> RouteResult<KernelUpdateInfo> {
     static CACHE: tokio::sync::Mutex<Option<ReleaseCache>> = tokio::sync::Mutex::const_new(None);
-    let mut cache = CACHE.lock().await;
-    if let Some(hit) = cache
-        .as_ref()
-        .and_then(|c| c.lookup(proxy_addr, current_version, Utc::now().timestamp()))
     {
-        return hit;
+        let cache = CACHE.lock().await;
+        if let Some(hit) = cache
+            .as_ref()
+            .and_then(|c| c.lookup(proxy_addr, current_version, Utc::now().timestamp()))
+        {
+            return hit;
+        }
     }
     let client = build_download_client(proxy_addr, 20)?;
-    let resp = client
+    let mut resp = client
         .get(SINGBOX_LATEST_RELEASE_API)
         .header("Accept", "application/vnd.github+json")
         .send()
@@ -196,6 +213,7 @@ pub async fn check_latest_singbox_release(
                 retry.format("%H:%M:%S")
             ),
         );
+        let mut cache = CACHE.lock().await;
         *cache = Some(ReleaseCache {
             proxy: proxy_addr.map(str::to_owned),
             expires,
@@ -216,7 +234,24 @@ pub async fn check_latest_singbox_release(
         ));
     }
 
-    let release: Value = resp.json().await.map_err(|e| {
+    const MAX_RELEASE_META_BYTES: usize = 4 * 1024 * 1024;
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        RouteError::new(
+            FailureStage::KernelPreflight,
+            "Failed reading GitHub release metadata",
+        )
+        .with_detail(e.to_string())
+    })? {
+        if chunk.len() > MAX_RELEASE_META_BYTES - body.len() {
+            return Err(RouteError::new(
+                FailureStage::KernelPreflight,
+                "GitHub release metadata exceeds 4 MiB safety limit",
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let release: Value = serde_json::from_slice(&body).map_err(|e| {
         RouteError::new(
             FailureStage::KernelPreflight,
             "Invalid GitHub release metadata JSON",
@@ -226,6 +261,7 @@ pub async fn check_latest_singbox_release(
 
     let suffix = current_macos_arch_suffix();
     let info = parse_release_info(&release, current_version, suffix)?;
+    let mut cache = CACHE.lock().await;
     *cache = Some(ReleaseCache {
         proxy: proxy_addr.map(str::to_owned),
         expires: now + 300,
@@ -401,7 +437,11 @@ fn extract_and_verify_archive(
                 let _ =
                     std::fs::set_permissions(&tmp_canon, std::fs::Permissions::from_mode(0o755));
             }
-            let _ = std::fs::rename(&tmp_canon, &canonical);
+            if std::fs::rename(&tmp_canon, &canonical).is_err() {
+                let _ = std::fs::remove_file(&tmp_canon);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp_canon);
         }
 
         Ok(record)
@@ -415,7 +455,9 @@ fn find_singbox_binary(root: &Path) -> Option<PathBuf> {
     let entries = std::fs::read_dir(root).ok()?;
     for entry in entries.flatten() {
         let p = entry.path();
-        let kind = entry.file_type().ok()?;
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
         if kind.is_file() && p.file_name().and_then(|n| n.to_str()) == Some("sing-box") {
             return Some(p);
         }

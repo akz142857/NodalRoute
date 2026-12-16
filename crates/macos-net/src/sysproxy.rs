@@ -281,8 +281,8 @@ fn apply_via_networksetup(
         if target.pac_enabled {
             if let Some(ref url) = target.pac_url {
                 run_networksetup(&["-setautoproxyurl", svc, url])?;
-                run_networksetup(&["-setautoproxystate", svc, "on"])?;
             }
+            run_networksetup(&["-setautoproxystate", svc, "on"])?;
         } else {
             run_networksetup(&["-setautoproxystate", svc, "off"])?;
         }
@@ -290,15 +290,19 @@ fn apply_via_networksetup(
 
     let bypass_same = current.is_some_and(|c| c.bypass_domains == target.bypass_domains);
     if !bypass_same {
-        if target.bypass_domains.is_empty() {
+        let filtered_bypass: Vec<&str> = target
+            .bypass_domains
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && !s.starts_with('-') && !s.eq_ignore_ascii_case("Empty"))
+            .collect();
+        if filtered_bypass.is_empty() {
             run_networksetup(&["-setproxybypassdomains", svc, "Empty"])?;
         } else {
-            let mut args: Vec<&str> = Vec::with_capacity(2 + target.bypass_domains.len());
+            let mut args: Vec<&str> = Vec::with_capacity(2 + filtered_bypass.len());
             args.push("-setproxybypassdomains");
             args.push(svc);
-            for d in &target.bypass_domains {
-                args.push(d.as_str());
-            }
+            args.extend(filtered_bypass);
             run_networksetup(&args)?;
         }
     }
@@ -307,7 +311,7 @@ fn apply_via_networksetup(
 }
 
 fn run_networksetup(args: &[&str]) -> RouteResult<()> {
-    let out = Command::new("networksetup")
+    let out = Command::new("/usr/sbin/networksetup")
         .args(args)
         .output()
         .map_err(|e| {

@@ -387,6 +387,7 @@ impl ClashApiClient {
         let resp = self
             .http
             .get(format!("{}/proxies/{encoded_name}/delay", self.base_url))
+            .timeout(std::time::Duration::from_millis(timeout_ms.saturating_add(2000)))
             .bearer_auth(&self.secret)
             .query(&[
                 ("url", test_url),

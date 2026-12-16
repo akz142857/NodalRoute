@@ -218,11 +218,12 @@ async fn register_kernel(
     state: State<'_, AppState>,
     name: String,
     path: String,
-    source: KernelSource,
+    _source: Option<KernelSource>,
 ) -> CmdResult<KernelVersionRecord> {
+    // Server-side enforcement: user-supplied paths over IPC are always CustomBinary.
     state
         .orch
-        .register_kernel(name, path, source)
+        .register_kernel(name, path, KernelSource::CustomBinary)
         .await
         .map_err(Into::into)
 }
@@ -783,12 +784,19 @@ async fn set_interface_preferences(
     state: State<'_, AppState>,
     appearance: &str,
     english: bool,
-) -> Result<(), String> {
+) -> CmdResult<()> {
     let theme = match appearance {
         "light" => Some(tauri::Theme::Light),
         "dark" => Some(tauri::Theme::Dark),
         "system" => None,
-        _ => return Err("Unsupported appearance".into()),
+        _ => {
+            return Err(ApiError {
+                stage: "Preferences".into(),
+                message: "Unsupported appearance".into(),
+                detail: None,
+                rolled_back: false,
+            });
+        }
     };
     app.set_theme(theme);
     // A hidden WKWebView can retain the last forced color scheme. Send the
@@ -799,14 +807,22 @@ async fn set_interface_preferences(
         let _ = app.emit("nodalroute://system-dark", current == tauri::Theme::Dark);
     }
     if state.tray_reg.set_english(english) {
-        tray::rebuild_tray_menu(&app, &state.orch, &state.tray_reg).await;
+        state.tray_reg.request_rebuild();
     }
     Ok(())
 }
 
 #[tauri::command]
 async fn get_launch_at_login(state: State<'_, AppState>) -> CmdResult<bool> {
-    Ok(state.orch.get_launch_at_login())
+    let orch = state.orch.clone();
+    tokio::task::spawn_blocking(move || orch.get_launch_at_login())
+        .await
+        .map_err(|e| ApiError {
+            stage: "StorageIo".into(),
+            message: e.to_string(),
+            detail: None,
+            rolled_back: false,
+        })
 }
 
 #[tauri::command]
@@ -1103,7 +1119,8 @@ async fn show_main_window(app: AppHandle, tab: Option<String>) -> CmdResult<()> 
 }
 
 #[tauri::command]
-async fn hide_tray_popover(app: AppHandle) -> CmdResult<()> {
+async fn hide_tray_popover(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
+    state.tray_reg.set_popover_visible(false);
     if let Some(pop) = app.get_webview_window(tray::TRAY_POPOVER_LABEL) {
         let _ = pop.hide();
     }
@@ -1114,24 +1131,41 @@ async fn hide_tray_popover(app: AppHandle) -> CmdResult<()> {
 async fn copy_proxy_env_vars(state: State<'_, AppState>) -> CmdResult<String> {
     let port = state.orch.effective_mixed_port().await;
     let cmd = tray::build_proxy_env_export(port);
-    tray::copy_text_to_clipboard(&cmd).map_err(|msg| ApiError {
-        stage: "Clipboard".into(),
-        message: msg,
-        detail: None,
-        rolled_back: false,
-    })?;
+    let cmd_clone = cmd.clone();
+    tokio::task::spawn_blocking(move || tray::copy_text_to_clipboard(&cmd_clone))
+        .await
+        .map_err(|e| ApiError {
+            stage: "Clipboard".into(),
+            message: e.to_string(),
+            detail: None,
+            rolled_back: false,
+        })?
+        .map_err(|msg| ApiError {
+            stage: "Clipboard".into(),
+            message: msg,
+            detail: None,
+            rolled_back: false,
+        })?;
     Ok(cmd)
 }
 
 #[tauri::command]
 async fn open_data_dir(state: State<'_, AppState>) -> CmdResult<()> {
     let dir = state.orch.data_dir().await;
-    tray::open_directory_in_os(&dir).map_err(|msg| ApiError {
-        stage: "OpenDir".into(),
-        message: msg,
-        detail: None,
-        rolled_back: false,
-    })
+    tokio::task::spawn_blocking(move || tray::open_directory_in_os(&dir))
+        .await
+        .map_err(|e| ApiError {
+            stage: "OpenDir".into(),
+            message: e.to_string(),
+            detail: None,
+            rolled_back: false,
+        })?
+        .map_err(|msg| ApiError {
+            stage: "OpenDir".into(),
+            message: msg,
+            detail: None,
+            rolled_back: false,
+        })
 }
 
 #[cfg(target_os = "macos")]
@@ -1314,22 +1348,36 @@ fn main() {
             let o1 = orch_setup.clone();
             tray::setup_tray(&app_handle, orch_setup.clone(), tray_reg_setup.clone())?;
 
-            // Forward runtime snapshot events to frontend + keep right-click tray menu in sync
+            // Intercept red close button on "main" so closing hides to tray instead of
+            // permanently destroying the main window (Invariant I29).
+            if let Some(main_win) = app.get_webview_window("main") {
+                let win_clone = main_win.clone();
+                main_win.on_window_event(move |evt| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = evt
+                        && !tray::is_quitting()
+                    {
+                        api.prevent_close();
+                        let _ = win_clone.hide();
+                    }
+                });
+            }
+
+            // Forward runtime snapshot events to frontend without head-of-line blocking on tray rebuilds
             let mut rx = o1.watch_snapshots();
             let emit_handle = app_handle.clone();
-            let o_tray_sync = o1.clone();
             let reg_tray_sync = tray_reg_setup.clone();
             tauri::async_runtime::spawn(async move {
                 while rx.changed().await.is_ok() {
                     let snap = rx.borrow_and_update().clone();
                     let _ = emit_handle.emit("nodalroute://snapshot", snap);
-                    tray::rebuild_tray_menu(&emit_handle, &o_tray_sync, &reg_tray_sync).await;
+                    reg_tray_sync.request_rebuild();
                 }
             });
 
-            // Forward real-time sing-box WebSocket telemetry (/traffic & /logs) to frontend
+            // Forward real-time sing-box WebSocket telemetry (/traffic & /logs) to visible windows only
             let mut tel_rx = o1.subscribe_telemetry();
             let tel_handle = app_handle.clone();
+            let tel_reg = tray_reg_setup.clone();
             tauri::async_runtime::spawn(async move {
                 loop {
                     let evt = match tel_rx.recv().await {
@@ -1340,7 +1388,14 @@ fn main() {
                     if evt.is_log_batch() {
                         let _ = tel_handle.emit_to("main", "nodalroute://core-logs", evt);
                     } else {
-                        let _ = tel_handle.emit("nodalroute://telemetry", evt);
+                        let _ = tel_handle.emit_to("main", "nodalroute://telemetry", &evt);
+                        if tel_reg.is_popover_visible() {
+                            let _ = tel_handle.emit_to(
+                                tray::TRAY_POPOVER_LABEL,
+                                "nodalroute://telemetry",
+                                &evt,
+                            );
+                        }
                     }
                 }
             });
@@ -1373,41 +1428,17 @@ fn main() {
                 }
             });
 
-            // Legacy report event channel (kept for compatibility with any listeners)
-            let mut ai_rx = o1.subscribe_ai_reports();
-            let ai_handle = app_handle.clone();
-            tauri::async_runtime::spawn(async move {
-                loop {
-                    let report = match ai_rx.recv().await {
-                        Ok(value) => value,
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    };
-                    let _ = ai_handle.emit("nodalroute://ai-readiness", report);
-                }
-            });
-
             // Startup self-healing, subscription scheduler, kernel updater, & continuous AI readiness monitor
             let o_init = o1.clone();
-            let handle_init = app_handle.clone();
             let reg_init = tray_reg_setup.clone();
             tauri::async_runtime::spawn(async move {
                 let _ = o_init.initialize_and_reconcile().await;
-                tray::rebuild_tray_menu(&handle_init, &o_init, &reg_init).await;
+                reg_init.request_rebuild();
             });
-            let o_sched = o1.clone();
-            tauri::async_runtime::spawn(async move {
-                let _retention = o_sched.spawn_retention();
-                let _sched = o_sched.spawn_subscription_scheduler();
-            });
-            let o_upd = o1.clone();
-            tauri::async_runtime::spawn(async move {
-                let _upd = o_upd.spawn_kernel_auto_updater();
-            });
-            let o_eval = o1.clone();
-            tauri::async_runtime::spawn(async move {
-                let _eval = o_eval.spawn_ai_readiness_monitor();
-            });
+            let _retention = o1.spawn_retention();
+            let _sched = o1.spawn_subscription_scheduler();
+            let _upd = o1.spawn_kernel_auto_updater();
+            let _eval = o1.spawn_ai_readiness_monitor();
 
             let (net_tx, mut net_rx) = tokio::sync::mpsc::unbounded_channel();
             macos_net::watcher::spawn_network_watcher(net_tx);
@@ -1442,8 +1473,11 @@ fn main() {
                             let dns = o_net.get_settings().await.dns_override;
                             if dns.internal.enabled && !dns.internal.saved.is_empty() {
                                 last_notice = Some(std::time::Instant::now());
-                                let _ =
-                                    network_ui.emit("nodalroute://navigate", "dns-scene-review");
+                                let _ = network_ui.emit_to(
+                                    "main",
+                                    "nodalroute://navigate",
+                                    "dns-scene-review",
+                                );
                             }
                         }
                     }
@@ -1458,15 +1492,28 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("Failed building NodalRoute Tauri application");
 
-    app.run(move |_app_handle, event| {
+    let shutdown_once = std::sync::atomic::AtomicBool::new(false);
+    app.run(move |app_handle, event| {
         #[cfg(target_os = "macos")]
-        update_dock_icon(_app_handle, &event);
+        update_dock_icon(app_handle, &event);
+
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Reopen { .. } = event {
+            tray::show_main_window(app_handle, None);
+        }
 
         if let tauri::RunEvent::ExitRequested { .. } = event {
-            let o = orch_exit.clone();
-            tauri::async_runtime::block_on(async move {
-                o.shutdown_on_exit().await;
-            });
+            tray::mark_quitting();
+            if !shutdown_once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let o = orch_exit.clone();
+                tauri::async_runtime::block_on(async move {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(4),
+                        o.shutdown_on_exit(),
+                    )
+                    .await;
+                });
+            }
         }
     });
 }

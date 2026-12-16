@@ -223,3 +223,152 @@ batch = variables("Int", "count used nextBytes") + """
 """
 check("I20 batch envelope", batch,
       "(or (> (+ 1 count) 400) (>= (+ used nextBytes) (+ 131072 8192)))")
+
+# I21. Runtime config surface & LAN isolation across all inbound types and experimental keys.
+rt_cfg = variables("Bool", "allowLan isBasicInbound listenLoopback hasExtraExperimental") + """
+(define-fun oldInboundOk () Bool (or allowLan (not isBasicInbound) listenLoopback))
+(define-fun newInboundOk () Bool (or allowLan listenLoopback))
+(define-fun newExperimentalOk () Bool (not hasExtraExperimental))
+"""
+check("I21 non-basic inbound exposed when allow_lan=false", rt_cfg,
+      "(and oldInboundOk (not allowLan) (not listenLoopback))", True)
+check("I21 experimental debug/ui injection accepted", rt_cfg,
+      "(and oldInboundOk hasExtraExperimental)", True)
+check("I21 hardened runtime enforces loopback and allowlisted experimental", rt_cfg,
+      "(and newInboundOk newExperimentalOk (or hasExtraExperimental (and (not allowLan) (not listenLoopback))))")
+
+# I22. TUN / user-mode kernel mutual exclusion & fail-closed Tailscale gate.
+tun_excl = variables("Bool", "tunBusy userRunning tsInstalled tsErr tsExitNode") + """
+(define-fun oldStartUser () Bool true)
+(define-fun oldStartTun () Bool (not tsExitNode))
+(define-fun newStartUser () Bool (not tunBusy))
+(define-fun newStartTun () Bool (and (not userRunning) (not tsExitNode) (not (and tsInstalled tsErr))))
+"""
+check("I22 user kernel starts while TUN active", tun_excl,
+      "(and tunBusy oldStartUser)", True)
+check("I22 tailscale status error fails open for TUN", tun_excl,
+      "(and tsInstalled tsErr oldStartTun)", True)
+check("I22 mutual exclusion and fail-closed tailscale gate", tun_excl,
+      "(or (and tunBusy newStartUser) (and newStartTun (or userRunning tsExitNode (and tsInstalled tsErr))))")
+
+# I23. Single authoritative secret store: no shadowing & no stranded plaintext fallback.
+sec_store = variables("Bool", "kcHasOld kcWriteOk fbPrior") + """
+; 0 = none, 1 = old, 2 = new
+(define-fun oldKcAfter () Int (ite kcWriteOk 2 (ite kcHasOld 1 0)))
+(define-fun oldFbAfter () Int (ite kcWriteOk (ite fbPrior 1 0) 2))
+(define-fun oldRead () Int (ite (distinct oldKcAfter 0) oldKcAfter oldFbAfter))
+; Fixed: successful KC write purges fallback; failed KC write refuses fallback if KC holds an entry
+(define-fun newWriteAccepted () Bool (or kcWriteOk (not kcHasOld)))
+(define-fun newKcAfter () Int (ite kcWriteOk 2 (ite kcHasOld 1 0)))
+(define-fun newFbAfter () Int (ite kcWriteOk 0 (ite newWriteAccepted 2 (ite fbPrior 1 0))))
+(define-fun newRead () Int (ite (distinct newKcAfter 0) newKcAfter newFbAfter))
+"""
+check("I23 keychain shadows fallback update", sec_store,
+      "(and (not kcWriteOk) kcHasOld (distinct oldRead 2))", True)
+check("I23 stranded plaintext after keychain write", sec_store,
+      "(and kcWriteOk fbPrior (distinct oldFbAfter 0))", True)
+check("I23 authoritative store never shadows or strands", sec_store,
+      "(or (and newWriteAccepted (distinct newRead 2)) (and kcWriteOk (distinct newFbAfter 0)))")
+
+# I24. Reload port continuity & panic reset completeness.
+reload_panic = variables("Bool", "portOwnedBySelf portBusyExternal proxyResetOk tunRunning") + """
+(define-fun oldRetainPort () Bool (and (not portOwnedBySelf) (not portBusyExternal)))
+(define-fun newRetainPort () Bool (not portBusyExternal))
+(define-fun oldTunStopped () Bool (and proxyResetOk tunRunning))
+(define-fun newTunStopped () Bool tunRunning)
+"""
+check("I24 reload collides with own kernel port", reload_panic,
+      "(and portOwnedBySelf (not portBusyExternal) (not oldRetainPort))", True)
+check("I24 panic reset skips TUN teardown on proxy error", reload_panic,
+      "(and tunRunning (not proxyResetOk) (not oldTunStopped))", True)
+check("I24 reload retains own port and panic always tears down TUN", reload_panic,
+      "(or (and (not portBusyExternal) (not newRetainPort)) (and tunRunning (not newTunStopped)))")
+
+# I25. Backup pre-commit validation before any durable state mutation.
+backup_tx = variables("Bool", "settingsValid profilesStaged overridesCommitted") + """
+(define-fun oldCommit () Bool (and profilesStaged overridesCommitted))
+(define-fun newAllowed () Bool settingsValid)
+(define-fun newProfiles () Bool (and newAllowed profilesStaged))
+(define-fun newOverrides () Bool (and newAllowed overridesCommitted))
+"""
+check("I25 invalid settings after profile commit", backup_tx,
+      "(and (not settingsValid) oldCommit)", True)
+check("I25 pre-commit validation prevents partial restore", backup_tx,
+      "(and (not settingsValid) (or newProfiles newOverrides))")
+
+# I26. Firewall parser & UDP leak verdict soundness.
+net_verdict = variables("Bool", "wordHasOn explicitEnabled udpIsDirect udpIsHttp") + """
+(define-fun oldFwOn () Bool (or wordHasOn explicitEnabled))
+(define-fun newFwOn () Bool explicitEnabled)
+; 0 = ok, 1 = leak
+(define-fun oldUdpVerdict () Int (ite udpIsHttp 0 (ite udpIsDirect 1 0)))
+(define-fun newUdpVerdict () Int (ite udpIsDirect 1 0))
+"""
+check("I26 substring on falsely enables firewall", net_verdict,
+      "(and oldFwOn (not explicitEnabled))", True)
+check("I26 dual tcp+udp direct leak misreported as ok", net_verdict,
+      "(and udpIsDirect udpIsHttp (= oldUdpVerdict 0))", True)
+check("I26 sound firewall and direct-first udp verdict", net_verdict,
+      "(or (and newFwOn (not explicitEnabled)) (and udpIsDirect (distinct newUdpVerdict 1)))")
+
+# I27. AI Guard health probe & same-IP stabilizer consistency.
+ai_guard_m = variables("Bool", "cfChallenged geoBlocked securityChanged") + variables("Int", "status") + """
+(assert (and (>= status 100) (<= status 599)))
+(define-fun oldHealth () Bool (or (and (>= status 200) (<= status 399)) (= status 401)))
+(define-fun newHealth () Bool
+    (and (not cfChallenged) (not geoBlocked)
+         (or (and (>= status 200) (<= status 399)) (= status 400) (= status 401) (= status 403) (= status 405))))
+(define-fun oldStabilizeDamps () Bool (not cfChallenged))
+(define-fun newStabilizeDamps () Bool (and (not cfChallenged) (not geoBlocked) (not securityChanged)))
+"""
+check("I27 POST-only 405 endpoint causes false rollback", ai_guard_m,
+      "(and (= status 405) (not cfChallenged) (not geoBlocked) (not oldHealth))", True)
+check("I27 geo-block regression damped by EMA", ai_guard_m,
+      "(and geoBlocked oldStabilizeDamps)", True)
+check("I27 reachable API accepted and security changes bypass EMA", ai_guard_m,
+      "(or (and (= status 405) (not cfChallenged) (not geoBlocked) (not newHealth)) (and (or cfChallenged geoBlocked securityChanged) newStabilizeDamps))")
+
+# I28. Clash tag uniqueness & concrete proxy transit check.
+clash_tag = variables("Int", "t1 t2 t3") + variables("Bool", "transitIsProxy transitContainsFrom") + """
+(assert (= t1 1))
+(assert (= t2 2))
+; Old single-step rename picks 2 without re-checking used set
+(define-fun oldT3 () Int 2)
+; Fixed loop picks first fresh id not in {0 (direct), t1, t2}
+(define-fun newT3 () Int (ite (and (distinct 2 t1) (distinct 2 t2) (distinct 2 0)) 2 3))
+(define-fun oldTransitOk () Bool true)
+(define-fun newTransitOk () Bool (and transitIsProxy (not transitContainsFrom)))
+"""
+check("I28 clash duplicate tag collision", clash_tag, "(= oldT3 t2)", True)
+check("I28 selector transit allows hidden detour cycle", clash_tag,
+      "(and oldTransitOk (not transitIsProxy) transitContainsFrom)", True)
+check("I28 unique non-direct tag and concrete proxy transit", clash_tag,
+      "(or (= newT3 0) (= newT3 t1) (= newT3 t2) (and newTransitOk (or (not transitIsProxy) transitContainsFrom)))")
+
+# I29. Tauri tray binding atomicity, close-to-tray reopenability & single shutdown.
+tauri_m = variables("Int", "genA genB menuGen bindGen") + variables("Bool", "quitRequested shutdownAlready") + """
+(assert (< genA genB))
+(define-fun oldCloseDestroys () Bool (not quitRequested))
+(define-fun newCloseDestroys () Bool quitRequested)
+(define-fun newMenuGen () Int (ite (> genA genB) genA genB))
+(define-fun newBindGen () Int (ite (> genA genB) genA genB))
+(define-fun newRunShutdown () Bool (not shutdownAlready))
+"""
+check("I29 concurrent tray rebuild mismatches menu and bindings", tauri_m,
+      "(and (= menuGen genB) (= bindGen genA) (distinct menuGen bindGen))", True)
+check("I29 closing main window destroys it permanently", tauri_m,
+      "(and (not quitRequested) oldCloseDestroys)", True)
+check("I29 atomic tray worker, close-to-tray, and once-only shutdown", tauri_m,
+      "(or (distinct newMenuGen newBindGen) (distinct newMenuGen genB) (and (not quitRequested) newCloseDestroys) (and shutdownAlready newRunShutdown))")
+
+# I30. Frontend async generation monotonicity & cross-instance snapshot revision.
+fe_sync = variables("Int", "reqGen activeGen instPrev instNext revPrev revNext") + """
+(assert (and (>= reqGen 0) (>= activeGen 0) (>= revPrev 0) (>= revNext 0)))
+(define-fun oldAcceptSnap () Bool (>= revNext revPrev))
+(define-fun newAcceptSnap () Bool (or (distinct instPrev instNext) (>= revNext revPrev)))
+(define-fun newCommitAsync () Bool (= reqGen activeGen))
+"""
+check("I30 backend restart locks out snapshots", fe_sync,
+      "(and (distinct instPrev instNext) (< revNext revPrev) (not oldAcceptSnap))", True)
+check("I30 stale request cannot commit and restart resets revision", fe_sync,
+      "(or (and (< reqGen activeGen) newCommitAsync) (and (distinct instPrev instNext) (not newAcceptSnap)))")

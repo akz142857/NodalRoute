@@ -15,7 +15,17 @@ const LEGACY_KEYCHAIN_SERVICE: &str = "ai.nodalroute.desktop";
 
 /// Stores a secret in macOS Keychain when available, with a strict 0600 local vault fallback
 /// for headless/CI environments.
+///
+/// Invariant I23 (Single Authoritative Secret Store):
+/// - On Keychain success, any stale plaintext fallback file is purged.
+/// - On Keychain write failure, fallback is refused if Keychain already holds a shadowing entry.
 pub fn store_secret(vault_dir: &Path, account: &str, secret: &str) -> RouteResult<()> {
+    if account.trim().is_empty() {
+        return Err(RouteError::new(
+            FailureStage::KeychainIo,
+            "Refusing empty secret account identifier",
+        ));
+    }
     if security_framework::passwords::set_generic_password(
         KEYCHAIN_SERVICE,
         account,
@@ -23,7 +33,20 @@ pub fn store_secret(vault_dir: &Path, account: &str, secret: &str) -> RouteResul
     )
     .is_ok()
     {
+        if let Ok(path) = fallback_path(vault_dir, account) {
+            let _ = std::fs::remove_file(path);
+        }
         return Ok(());
+    }
+
+    if security_framework::passwords::get_generic_password(KEYCHAIN_SERVICE, account).is_ok()
+        || security_framework::passwords::get_generic_password(LEGACY_KEYCHAIN_SERVICE, account)
+            .is_ok()
+    {
+        return Err(RouteError::new(
+            FailureStage::KeychainIo,
+            "Keychain update failed while an existing Keychain entry is present",
+        ));
     }
 
     save_fallback_secret(vault_dir, account, secret)
@@ -35,6 +58,12 @@ fn secret_error(error: std::io::Error) -> RouteError {
 }
 
 fn fallback_path(vault: &Path, account: &str) -> RouteResult<std::path::PathBuf> {
+    if account.trim().is_empty() {
+        return Err(RouteError::new(
+            FailureStage::KeychainIo,
+            "Refusing empty secret account identifier",
+        ));
+    }
     let dir = vault.join(".secrets");
     let path = dir.join(sanitize_filename(account));
     for node in [&dir, &path] {
@@ -56,7 +85,7 @@ fn fallback_path(vault: &Path, account: &str) -> RouteResult<std::path::PathBuf>
 
 fn save_fallback_secret(vault: &Path, account: &str, secret: &str) -> RouteResult<()> {
     use std::io::Write;
-    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let path = fallback_path(vault, account)?;
     let dir = vault.join(".secrets");
     std::fs::DirBuilder::new()
@@ -64,10 +93,14 @@ fn save_fallback_secret(vault: &Path, account: &str, secret: &str) -> RouteResul
         .mode(0o700)
         .create(&dir)
         .map_err(secret_error)?;
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
     let mut file = tempfile::NamedTempFile::new_in(&dir).map_err(secret_error)?;
     file.write_all(secret.as_bytes()).map_err(secret_error)?;
     file.as_file().sync_all().map_err(secret_error)?;
     file.persist(path).map_err(|err| secret_error(err.error))?;
+    if let Ok(d) = std::fs::File::open(&dir) {
+        let _ = d.sync_all();
+    }
     Ok(())
 }
 
@@ -136,22 +169,41 @@ pub fn redact_config_json(val: &Value) -> Value {
                     lower.as_str(),
                     "secret"
                         | "password"
+                        | "passwd"
+                        | "passphrase"
+                        | "private_key_passphrase"
                         | "key"
                         | "cookie"
+                        | "set_cookie"
                         | "authorization"
                         | "proxy_authorization"
                         | "api_key"
                         | "auth"
+                        | "auth_key"
                         | "headers"
                         | "url"
+                        | "download_url"
                         | "username"
+                        | "user"
+                        | "users"
+                        | "credentials"
+                        | "client_id"
                         | "access_token"
+                        | "refresh_token"
                         | "obfs_password"
                         | "uuid"
                         | "token"
                         | "private_key"
                         | "public_key"
+                        | "peer_public_key"
                         | "pre_shared_key"
+                        | "psk"
+                        | "shared_key"
+                        | "server_key"
+                        | "host_key"
+                        | "certificate"
+                        | "certificate_path"
+                        | "key_path"
                         | "short_id"
                         | "auth_str"
                 ) {
@@ -339,7 +391,6 @@ pub fn decrypt_backup_bundle(
 // metadata. Chunked HTTP responses need the same guard as Content-Length.
 const MAX_WEBDAV_BYTES: usize = 256 * 1024 * 1024;
 const ENCRYPTED: &str = "nodalroute-backup.enc.json";
-const LEGACY: &str = "nodalroute-backup.json";
 
 fn size_error() -> RouteError {
     RouteError::new(FailureStage::BackupSync, "WebDAV 备份文件超过 256 MiB")
@@ -446,31 +497,6 @@ pub async fn download_webdav_encrypted_backup(
     decrypt_backup_bundle(&envelope, passphrase)
 }
 
-pub async fn upload_webdav_backup(
-    webdav_url: &str,
-    username: &str,
-    password: &str,
-    bundle: &BackupBundle,
-) -> RouteResult<()> {
-    let request = dav_request(reqwest::Method::PUT, webdav_url, LEGACY, username, password)?;
-    upload(request, bundle).await
-}
-
-pub async fn download_webdav_backup(
-    webdav_url: &str,
-    username: &str,
-    password: &str,
-) -> RouteResult<BackupBundle> {
-    download(dav_request(
-        reqwest::Method::GET,
-        webdav_url,
-        LEGACY,
-        username,
-        password,
-    )?)
-    .await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -540,14 +566,28 @@ mod tests {
         assert!(!clean.contains("mySecret123"));
         let nested = serde_json::json!({
             "http_client": {"headers": {"X-Custom": "sensitive"}},
-            "extra": ["https://host/sensitive", "Authorization: Basic sensitive", "api-key=sensitive"],
-            "private-key": "sensitive"
+            "extra": [
+                "https://host/sensitive",
+                "Authorization: Basic sensitive",
+                "api-key=sensitive",
+                "password=\"multi word sensitive\"",
+                "tskey-auth-k1234567890abcdef"
+            ],
+            "private-key": "sensitive",
+            "auth_key": "sensitive",
+            "peer_public_key": "sensitive"
         });
         assert!(
             !redact_config_json(&nested)
                 .to_string()
                 .contains("sensitive")
         );
+        assert!(
+            !redact_config_json(&nested)
+                .to_string()
+                .contains("tskey-auth-")
+        );
+        assert!(save_fallback_secret(tempfile::tempdir().unwrap().path(), "  ", "x").is_err());
     }
 
     #[test]

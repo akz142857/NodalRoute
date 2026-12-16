@@ -2,11 +2,10 @@
   "$schema": "https://schema.tauri.app/config/2/capability.json",
   "identifier": "default",
   "description": "Default capability for NodalRoute main window",
-  "windows": ["main", "tray-popover"],
+  "windows": ["main"],
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging",
-    "core:window:allow-start-resize-dragging",
     "core:window:allow-toggle-maximize"
   ]
 }

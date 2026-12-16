@@ -40,22 +40,24 @@ pub fn is_locally_administered_mac(mac: &str) -> bool {
 }
 
 /// Atomically writes JSON to `path` with `0o600` owner-only permissions (Invariant I2).
+/// Uses an `O_CREAT | O_EXCL` 0600 tempfile in the target directory + `fsync` + atomic rename.
 pub(crate) fn write_json_atomic_0600<T: serde::Serialize>(path: &std::path::Path, val: &T) {
+    use std::io::Write;
     let Some(parent) = path.parent() else {
         return;
     };
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
+        return;
+    }
     let _ = std::fs::create_dir_all(parent);
     let Ok(bytes) = serde_json::to_vec_pretty(val) else {
         return;
     };
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    if std::fs::write(&tmp, &bytes).is_ok() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        }
-        let _ = std::fs::rename(&tmp, path);
+    let Ok(mut tmp) = tempfile::NamedTempFile::new_in(parent) else {
+        return;
+    };
+    if tmp.write_all(&bytes).is_ok() && tmp.as_file().sync_all().is_ok() {
+        let _ = tmp.persist(path);
     }
 }
 

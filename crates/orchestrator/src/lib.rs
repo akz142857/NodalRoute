@@ -98,6 +98,7 @@ struct OrchestratorData {
     last_guard_event: Option<core_model::AutoGuardEvent>,
     service_detail_cache: HashMap<String, (std::time::Instant, core_model::AiServiceDetailReport)>,
     local_cache: LocalTelemetryCache,
+    last_applied_ssid: Option<String>,
 }
 
 impl OrchestratorData {
@@ -210,6 +211,7 @@ pub struct Orchestrator {
     snapshot_rx: watch::Receiver<RuntimeSnapshot>,
     events: broadcast::Sender<RuntimeSnapshot>,
     telemetry_tx: broadcast::Sender<TelemetryEvent>,
+    _telemetry_keepalive: Arc<broadcast::Receiver<TelemetryEvent>>,
     ai_report_tx: broadcast::Sender<core_model::AiReadinessReport>,
     eval_state_tx: broadcast::Sender<EvalStateSnapshot>,
     eval_inflight: Arc<Mutex<()>>,
@@ -249,6 +251,7 @@ impl Orchestrator {
         let active_kernel_id = kernels.first().map(|k| k.id.clone());
 
         let snapshot = RuntimeSnapshot {
+            instance_id: uuid::Uuid::new_v4().to_string(),
             active_profile_id: active_profile_id.clone(),
             active_kernel_id: active_kernel_id.clone(),
             ..Default::default()
@@ -256,7 +259,7 @@ impl Orchestrator {
 
         let (snapshot_tx, snapshot_rx) = watch::channel(snapshot.clone());
         let (events, _) = broadcast::channel(64);
-        let (telemetry_tx, _) = broadcast::channel(32);
+        let (telemetry_tx, telemetry_keepalive) = broadcast::channel(32);
         let (ai_report_tx, _) = broadcast::channel(16);
         let (eval_state_tx, _) = broadcast::channel(32);
 
@@ -293,11 +296,13 @@ impl Orchestrator {
                 last_guard_event,
                 service_detail_cache: HashMap::new(),
                 local_cache: LocalTelemetryCache::default(),
+                last_applied_ssid: None,
             })),
             snapshot_tx,
             snapshot_rx,
             events,
             telemetry_tx,
+            _telemetry_keepalive: Arc::new(telemetry_keepalive),
             ai_report_tx,
             eval_state_tx,
             eval_inflight: Arc::new(Mutex::new(())),
@@ -633,6 +638,7 @@ impl Orchestrator {
                     exe_dir.join("sing-box"),
                     KernelSource::Bundled,
                 ));
+                #[cfg(debug_assertions)]
                 // Cargo dev: target/debug/nodalroute-desktop -> ../../apps/desktop/src-tauri/resources/cores/sing-box
                 candidates.push((
                     "Bundled sing-box",
@@ -640,6 +646,7 @@ impl Orchestrator {
                     KernelSource::Bundled,
                 ));
             }
+            #[cfg(debug_assertions)]
             if let Ok(cwd) = std::env::current_dir() {
                 candidates.push((
                     "Bundled sing-box",
@@ -658,19 +665,21 @@ impl Orchestrator {
                 KernelSource::SystemPath,
             ));
 
-            let found = candidates.into_iter().find(|(_, p, _)| p.is_file());
-            if let Some((label, path, src)) = found {
-                let canon = std::fs::canonicalize(&path).unwrap_or(path);
-                let label_owned = label.to_string();
-                tokio::task::spawn_blocking(move || {
-                    inspect_kernel_binary("core-default", label_owned, &canon, src).ok()
-                })
-                .await
-                .ok()
-                .flatten()
-            } else {
+            tokio::task::spawn_blocking(move || {
+                for (label, path, src) in candidates {
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let canon = std::fs::canonicalize(&path).unwrap_or(path);
+                    if let Ok(rec) = inspect_kernel_binary("core-default", label, &canon, src) {
+                        return Some(rec);
+                    }
+                }
                 None
-            }
+            })
+            .await
+            .ok()
+            .flatten()
         } else {
             None
         };
@@ -738,6 +747,7 @@ impl Orchestrator {
                                 .and_then(|v| v["listen_port"].as_u64())
                                 .and_then(|p| u16::try_from(p).ok())
                                 .filter(|&p| p != 0),
+                            profile_id: guard.state.active_profile_id.clone(),
                         }
                     }
                     None => TunState::ResidualDetected {
@@ -792,7 +802,22 @@ impl Orchestrator {
         self.update_settings_locked(settings).await
     }
 
-    async fn update_settings_locked(&self, settings: AppSettings) -> RouteResult<AppSettings> {
+    async fn update_settings_locked(&self, mut settings: AppSettings) -> RouteResult<AppSettings> {
+        if settings.mixed_port == 0 {
+            return Err(RouteError::new(
+                FailureStage::SchemaGuard,
+                "混合代理端口必须在 1–65535 之间",
+            ));
+        }
+        settings.test_timeout_ms = settings.test_timeout_ms.clamp(500, 60_000);
+        settings.tun.mtu = settings.tun.mtu.clamp(1280, 9000);
+        if !matches!(
+            settings.log_level.as_str(),
+            "trace" | "debug" | "info" | "warn" | "error" | "fatal" | "panic"
+        ) {
+            settings.log_level = "info".to_string();
+        }
+        settings.tun_stack = settings.tun.stack.clone();
         singbox_compiler::validate_dns_settings(&settings)?;
         let (interval_changed, bypass_changed) = {
             let mut guard = self.data.write().await;
@@ -879,6 +904,15 @@ impl Orchestrator {
     pub async fn delete_kernel(&self, kernel_id: &str) -> RouteResult<Vec<KernelVersionRecord>> {
         let _op = self.op_lock.lock().await;
         let mut guard = self.data.write().await;
+        if guard.state.active_kernel_id.as_deref() == Some(kernel_id)
+            && (guard.active_kernel.is_some()
+                || !matches!(guard.snapshot.tun, TunState::Disabled | TunState::Error { .. }))
+        {
+            return Err(RouteError::new(
+                FailureStage::KernelPreflight,
+                "当前内核正在运行，请先停止内核或 TUN 后再删除",
+            ));
+        }
         let mut kernels = guard.state.kernels.clone();
         kernels.retain(|k| k.id != kernel_id);
         guard.commit_kernels(kernels)?;
@@ -1205,6 +1239,18 @@ impl Orchestrator {
     }
 
     pub async fn save_override(&self, layer: OverrideLayer) -> RouteResult<Vec<OverrideLayer>> {
+        if layer.id.trim().is_empty() {
+            return Err(RouteError::new(
+                FailureStage::SchemaGuard,
+                "Override ID cannot be empty",
+            ));
+        }
+        if layer.content.len() > 16 * 1024 * 1024 {
+            return Err(RouteError::new(
+                FailureStage::SchemaGuard,
+                "Override content exceeds 16 MiB limit",
+            ));
+        }
         let _op = self.op_lock.lock().await;
         let mut guard = self.data.write().await;
         let mut layers = guard.state.overrides.clone();
@@ -1443,12 +1489,19 @@ impl Orchestrator {
     }
 
     pub async fn get_profile_raw(&self, profile_id: &str) -> RouteResult<String> {
-        let guard = self.data.read().await;
-        guard.profile(profile_id)?;
-        std::fs::read_to_string(guard.paths.profile_raw_path(profile_id)).map_err(|e| {
-            RouteError::new(FailureStage::StorageIo, "Failed reading profile source")
-                .with_detail(e.to_string())
+        let path = {
+            let guard = self.data.read().await;
+            guard.profile(profile_id)?;
+            guard.paths.profile_raw_path(profile_id)
+        };
+        tokio::task::spawn_blocking(move || {
+            std::fs::read_to_string(path).map_err(|e| {
+                RouteError::new(FailureStage::StorageIo, "Failed reading profile source")
+                    .with_detail(e.to_string())
+            })
         })
+        .await
+        .map_err(|e| RouteError::new(FailureStage::StorageIo, e.to_string()))?
     }
 
     pub async fn save_profile_raw(
@@ -1499,13 +1552,15 @@ impl Orchestrator {
 
         let mut guard = self.data.write().await;
         guard.compile_cache.clear();
-        guard.edit_profile(profile_id, |p| {
+        let saved = guard.edit_profile(profile_id, |p| {
             p.source_kind = source_kind;
             p.last_updated_at = Some(Utc::now());
             p.last_compiled_hash = Some(compiled.sha256);
             p.proxy_count = proxy_count;
             p.rule_count = compiled.provenance.len();
-        })
+        })?;
+        self.publish_locked(&mut guard);
+        Ok(saved)
     }
 
     pub async fn update_profile_info(
@@ -1546,6 +1601,9 @@ impl Orchestrator {
         } else if changed == Some("") {
             sync_backup::delete_secret(&root, &account);
         }
+        if saved.is_ok() {
+            self.publish_locked(&mut guard);
+        }
         saved
     }
 
@@ -1553,15 +1611,21 @@ impl Orchestrator {
         let _op = self.op_lock.lock().await;
         let mut guard = self.data.write().await;
         guard.profile(profile_id)?;
+        let tun_using_profile = match &guard.snapshot.tun {
+            TunState::Active {
+                profile_id: Some(tid),
+                ..
+            } => tid == profile_id,
+            TunState::Active { .. } | TunState::Installing => {
+                guard.state.active_profile_id.as_deref() == Some(profile_id)
+            }
+            _ => false,
+        };
         if guard
             .active_kernel
             .as_ref()
             .is_some_and(|k| k.profile_id == profile_id)
-            || (guard.state.active_profile_id.as_deref() == Some(profile_id)
-                && matches!(
-                    guard.snapshot.tun,
-                    TunState::Active { .. } | TunState::Installing
-                ))
+            || tun_using_profile
         {
             return Err(RouteError::new(
                 FailureStage::StorageIo,
@@ -1598,13 +1662,7 @@ impl Orchestrator {
     /// Graceful application-exit cleanup honoring `AppSettings.auto_restore_on_exit`
     /// and stopping active TUN / user-mode kernel instances.
     pub async fn shutdown_on_exit(&self) {
-        let (auto_restore, tun_active) = {
-            let guard = self.data.read().await;
-            (
-                guard.state.settings.auto_restore_on_exit,
-                matches!(guard.snapshot.tun, TunState::Active { .. }),
-            )
-        };
+        let auto_restore = self.data.read().await.state.settings.auto_restore_on_exit;
         if auto_restore {
             let _ = self.stop_kernel().await;
         } else {
@@ -1618,7 +1676,12 @@ impl Orchestrator {
             }
             self.data.read().await.paths.purge_kernel_configs();
         }
-        if tun_active {
+        let tun_needs_stop = {
+            let _op = self.op_lock.lock().await;
+            let guard = self.data.read().await;
+            !matches!(guard.snapshot.tun, TunState::Disabled)
+        };
+        if tun_needs_stop {
             let _ = self.disable_tun().await;
         }
     }
@@ -1712,31 +1775,39 @@ impl Orchestrator {
     pub async fn panic_reset(&self) -> RouteResult<RuntimeSnapshot> {
         let _op = self.op_lock.lock().await;
         let ledger_path = self.data.read().await.paths.recovery_ledger.clone();
-        let tun_active = matches!(self.snapshot_rx.borrow().tun, TunState::Active { .. });
-        let tun_result = tokio::task::spawn_blocking(move || {
-            SystemProxyController::new(MacOsSystemProxyBackend).panic_reset(&ledger_path)?;
-            Ok::<_, RouteError>(if tun_active || LaunchdTunProvider.status().installed {
+        let tun_active = !matches!(self.snapshot_rx.borrow().tun, TunState::Disabled);
+        // Invariant I24: Always attempt TUN teardown even if system proxy reset fails,
+        // so an emergency reset never leaves a root TUN hijacking OS traffic.
+        let (proxy_result, tun_result) = tokio::task::spawn_blocking(move || {
+            let proxy_res =
+                SystemProxyController::new(MacOsSystemProxyBackend).panic_reset(&ledger_path);
+            let tun_res = if tun_active || LaunchdTunProvider.status().installed {
                 LaunchdTunProvider.stop()
             } else {
                 Ok(())
-            })
+            };
+            (proxy_res, tun_res)
         })
         .await
-        .map_err(|e| RouteError::new(FailureStage::SystemProxyRestore, e.to_string()))??;
+        .map_err(|e| RouteError::new(FailureStage::SystemProxyRestore, e.to_string()))?;
 
         let mut guard = self.data.write().await;
-        guard.snapshot.system_proxy = SystemProxyState::Disabled;
-        match tun_result {
-            Ok(()) => {
-                guard.paths.purge_tun_configs();
-                guard.snapshot.tun = TunState::Disabled;
+        if proxy_result.is_ok() {
+            guard.snapshot.system_proxy = SystemProxyState::Disabled;
+        }
+        if tun_result.is_ok() {
+            guard.paths.purge_tun_configs();
+            guard.snapshot.tun = TunState::Disabled;
+        }
+        match (proxy_result, tun_result) {
+            (Ok(_), Ok(())) => {
                 guard.snapshot.last_error = None;
                 Ok(self.publish_locked(&mut guard))
             }
-            Err(error) => {
-                guard.snapshot.last_error = Some(error.clone());
+            (Err(err), _) | (_, Err(err)) => {
+                guard.snapshot.last_error = Some(err.clone());
                 self.publish_locked(&mut guard);
-                Err(error)
+                Err(err)
             }
         }
     }
@@ -1908,6 +1979,7 @@ impl Orchestrator {
         let candidate = retention::stage(&paths.run_dir, &compiled, retention::Sink::Inherit)?;
         preflight_check_config(&bin_path, candidate.path()).await?;
 
+        paths.purge_tun_configs();
         vault::commit_file(candidate, &tun_cfg_path)?;
         let run_dir = paths.run_dir.clone();
         let mut tun = tokio::task::spawn_blocking(move || {
@@ -1920,10 +1992,13 @@ impl Orchestrator {
         .await
         .map_err(|e| RouteError::new(FailureStage::TunStart, e.to_string()))??;
         if let TunState::Active {
-            mixed_port: port, ..
+            mixed_port: port,
+            profile_id: tun_profile_id,
+            ..
         } = &mut tun
         {
             *port = Some(mixed_port);
+            *tun_profile_id = Some(profile_id);
         }
         Ok(tun)
     }
@@ -1984,12 +2059,12 @@ impl Orchestrator {
 
     async fn select_proxy_locked(&self, group: &str, node: &str) -> RouteResult<()> {
         let client = self.active_api_client().await?;
+        client.select_proxy(group, node).await?;
         self.pause_manual_group(group).await?;
-        let result = client.select_proxy(group, node).await;
         let mut guard = self.data.write().await;
         self.invalidate_eval_route(&mut guard);
         self.eval_trigger.notify_one();
-        result
+        Ok(())
     }
 
     pub async fn test_proxy_delay(&self, name: &str) -> RouteResult<u64> {
@@ -2587,7 +2662,10 @@ impl Orchestrator {
     }
 
     pub async fn import_clash_party_dir(&self, dir_path: &str) -> RouteResult<(usize, usize)> {
-        let imported = vault::scan_clash_party_directory(Path::new(dir_path))?;
+        let dir = PathBuf::from(dir_path);
+        let imported = tokio::task::spawn_blocking(move || vault::scan_clash_party_directory(&dir))
+            .await
+            .map_err(|e| RouteError::new(FailureStage::StorageIo, e.to_string()))??;
         let mut prof_count = 0usize;
         for entry in imported.profiles {
             if self
@@ -2620,6 +2698,7 @@ impl Orchestrator {
                 if !is_active {
                     return;
                 }
+                let ledger_for_cleanup = ledger_path.clone();
                 let inspected = tokio::task::spawn_blocking(move || {
                     let Some(ledger) = macos_net::ledger::load_ledger(&ledger_path)? else {
                         return Ok::<_, RouteError>(None);
@@ -2653,7 +2732,12 @@ impl Orchestrator {
                             conflicts: plan.conflicts,
                         }
                     }
-                    Ok(Ok(Some(plan))) if plan.to_restore.is_empty() => SystemProxyState::Disabled,
+                    Ok(Ok(Some(plan))) if plan.to_restore.is_empty() => {
+                        if plan.remaining_records.is_empty() {
+                            let _ = macos_net::ledger::remove_ledger(&ledger_for_cleanup);
+                        }
+                        SystemProxyState::Disabled
+                    }
                     Ok(Ok(Some(_))) => return,
                     _ => SystemProxyState::Error {
                         message: "无法读取系统代理或恢复记录".into(),
@@ -2689,7 +2773,11 @@ impl Orchestrator {
                     .flatten();
                 if let Some(ssid) = ssid_opt {
                     let actions: Vec<ContextAction> = {
-                        let guard = self.data.read().await;
+                        let mut guard = self.data.write().await;
+                        if guard.last_applied_ssid.as_deref() == Some(ssid.as_str()) {
+                            return;
+                        }
+                        guard.last_applied_ssid = Some(ssid.clone());
                         guard
                             .state
                             .settings
@@ -2772,6 +2860,7 @@ impl Orchestrator {
                 guard.local_cache.invalidate();
             }
             prev.routing_mode != guard.snapshot.routing_mode
+                || prev.system_proxy != guard.snapshot.system_proxy
                 || prev.kernel_ready != guard.snapshot.kernel_ready
                 || (prev.kernel_ready && prev.kernel != guard.snapshot.kernel)
                 || ((tun_active || matches!(prev.tun, TunState::Active { .. }))
@@ -2783,7 +2872,9 @@ impl Orchestrator {
         guard.snapshot.updated_at = Utc::now();
         let snap = guard.snapshot.clone();
         self.snapshot_tx.send_replace(snap.clone());
-        let _ = self.events.send(snap.clone());
+        if self.events.receiver_count() > 0 {
+            let _ = self.events.send(snap.clone());
+        }
         snap
     }
 }

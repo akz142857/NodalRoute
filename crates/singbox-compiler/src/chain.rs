@@ -51,6 +51,33 @@ impl Detours {
     }
 }
 
+fn group_contains(outbounds: &[Value], by_tag: &HashMap<String, usize>, group_idx: usize, target: &str) -> bool {
+    let mut stack = vec![group_idx];
+    let mut visited = vec![false; outbounds.len()];
+    while let Some(cur) = stack.pop() {
+        if visited[cur] {
+            continue;
+        }
+        visited[cur] = true;
+        if let Some(members) = outbounds[cur].get("outbounds").and_then(Value::as_array) {
+            for m in members.iter().filter_map(Value::as_str) {
+                if m == target {
+                    return true;
+                }
+                if let Some(&idx) = by_tag.get(m)
+                    && matches!(
+                        outbounds[idx].get("type").and_then(Value::as_str),
+                        Some("selector" | "urltest")
+                    )
+                {
+                    stack.push(idx);
+                }
+            }
+        }
+    }
+    false
+}
+
 pub(super) fn apply(outbounds: &mut [Value], rules: &[ChainProxyRule]) {
     let mut by_tag = HashMap::with_capacity(outbounds.len());
     for (i, ob) in outbounds.iter().enumerate() {
@@ -76,6 +103,15 @@ pub(super) fn apply(outbounds: &mut [Value], rules: &[ChainProxyRule]) {
         let (Some(&from), Some(&to)) = (by_tag.get(landing), by_tag.get(transit)) else {
             continue;
         };
+        let transit_ty = outbounds[to].get("type").and_then(Value::as_str);
+        if matches!(transit_ty, None | Some("direct" | "block" | "dns")) {
+            continue;
+        }
+        if matches!(transit_ty, Some("selector" | "urltest"))
+            && group_contains(outbounds, &by_tag, to, landing)
+        {
+            continue;
+        }
         let ob = &mut outbounds[from];
         if let Some(ty) = ob.get("type").and_then(Value::as_str)
             && !matches!(ty, "selector" | "urltest" | "direct" | "block" | "dns")

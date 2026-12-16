@@ -171,8 +171,12 @@ export default function App() {
   const [logs, setLogs] = useState<LogEntry[]>([]);
 
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  busyRef.current = busy;
   const [downloadingKernel, setDownloadingKernel] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
+  const cmdOpenRef = useRef(false);
+  cmdOpenRef.current = cmdOpen;
   const [settingsEntry, setSettingsEntry] = useState<SettingsEntry | null>(null);
   const settingsOpen = settingsEntry !== null;
   const settingsOpenRef = useRef(false);
@@ -302,15 +306,19 @@ export default function App() {
     let unTel: (() => void) | undefined;
     let unNav: (() => void) | undefined;
 
+    const refreshLocalOverview = () => {
+      api
+        .getLocalOverviewBundle()
+        .then((bundle) => {
+          if (disposed) return;
+          setLocalNetSummary(bundle.local_net);
+          setTailscaleSummary(bundle.tailscale);
+          setStealthSummary(bundle.stealth);
+        })
+        .catch(() => {});
+    };
     // Single-pass boot hydration for local/Tailscale/stealth bundle (0 duplicate spawns)
-    api
-      .getLocalOverviewBundle()
-      .then((bundle) => {
-        setLocalNetSummary(bundle.local_net);
-        setTailscaleSummary(bundle.tailscale);
-        setStealthSummary(bundle.stealth);
-      })
-      .catch(() => {});
+    refreshLocalOverview();
 
     api
       .onSnapshot((snap) => { if (!disposed) setSnapshot(snap); })
@@ -358,6 +366,7 @@ export default function App() {
       const visible = !document.hidden;
       windowVisibleRef.current = visible;
       setWindowVisible(visible);
+      if (visible) refreshLocalOverview();
     };
     document.addEventListener("visibilitychange", onVisChange);
 
@@ -404,7 +413,14 @@ export default function App() {
       .catch(() => {});
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (settingsOpenRef.current || e.defaultPrevented || e.isComposing || e.keyCode === 229 || document.querySelector("dialog:modal")) return;
+      if (settingsOpenRef.current || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      // Allow ⌘K to toggle CommandPalette closed even while its modal dialog is open.
+      if (cmdOpenRef.current && e.metaKey && !e.repeat && !e.altKey && !e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCmdOpen(false);
+        return;
+      }
+      if (document.querySelector("dialog:modal")) return;
       if (e.key === "Escape") {
         setCmdOpen(false);
         return;
@@ -539,6 +555,8 @@ export default function App() {
 
   const handleStartProfile = useCallback(
     async (id: string) => {
+      if (busyRef.current) return;
+      busyRef.current = true;
       setBusy(true);
       try {
         let snap = await api.startProfile(id);
@@ -566,6 +584,7 @@ export default function App() {
         notify(formatError(e));
         await refreshData();
       } finally {
+        busyRef.current = false;
         setBusy(false);
       }
     },
@@ -573,6 +592,8 @@ export default function App() {
   );
 
   const handleStopKernel = useCallback(async () => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     try {
       const snap = await api.stopKernel();
@@ -581,11 +602,14 @@ export default function App() {
     } catch (e) {
       notify(formatError(e));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }, [notify]);
 
   const handleRestartKernel = useCallback(async () => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     try {
       setSnapshot(await api.restartKernel());
@@ -595,6 +619,7 @@ export default function App() {
       notify(formatError(e));
       await refreshData();
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }, [notify, refreshData]);
@@ -604,6 +629,8 @@ export default function App() {
       setProxyOptionsOpen(true);
       return;
     }
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     try {
       if (snapshotRef.current.system_proxy.status === "active") {
@@ -618,11 +645,14 @@ export default function App() {
       notify(formatError(e));
       await refreshData();
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }, [notify, refreshData]);
 
   const handleToggleTun = useCallback(async () => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     try {
       if (snapshotRef.current.tun.status === "active") {
@@ -635,6 +665,7 @@ export default function App() {
     } catch (e) {
       notify(formatError(e));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }, [notify]);
@@ -716,7 +747,7 @@ export default function App() {
     <div className="flex size-full overflow-hidden select-none bg-[var(--ds-surface)] text-[var(--ds-text-primary)]">
       {/* Keep the current workspace mounted across visits to preferences. */}
       {/* Full-Height Apple macOS Sequoia Frosted Sidebar (Continuous Vertical Divider, Zero Horizontal Cut) */}
-      <aside className={settingsOpen ? "hidden" : "hig-sidebar flex w-[208px] shrink-0 flex-col border-r hig-hairline"}>
+      <aside className={settingsOpen ? "hidden" : "hig-sidebar flex w-[216px] shrink-0 flex-col border-r hig-hairline"}>
         <div
           data-tauri-drag-region
           className="flex h-[48px] shrink-0 items-center gap-2 pl-[84px] pr-3"

@@ -41,14 +41,21 @@ pub fn allocate_loopback_port() -> RouteResult<u16> {
 pub fn resolve_adaptive_mixed_port(preferred: u16, allow_lan: bool) -> RouteResult<u16> {
     let bind_host = if allow_lan { "0.0.0.0" } else { "127.0.0.1" };
     for candidate in preferred..=preferred.saturating_add(30) {
-        if let Ok(listener) = TcpListener::bind((bind_host, candidate)) {
+        if let Ok(listener) = TcpListener::bind((bind_host, candidate))
+            && std::net::UdpSocket::bind((bind_host, candidate)).is_ok()
+        {
             return listener
                 .local_addr()
                 .map(|addr| addr.port())
                 .map_err(|error| RouteError::new(FailureStage::KernelSpawn, error.to_string()));
         }
     }
-    allocate_loopback_port()
+    let listener = TcpListener::bind((bind_host, 0))
+        .map_err(|error| RouteError::new(FailureStage::KernelSpawn, error.to_string()))?;
+    listener
+        .local_addr()
+        .map(|addr| addr.port())
+        .map_err(|error| RouteError::new(FailureStage::KernelSpawn, error.to_string()))
 }
 
 /// Generates a per-session 256-bit random Bearer secret for Clash API authentication.

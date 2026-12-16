@@ -25,6 +25,7 @@ import {
 } from "lucide-react";
 import type { ProxiesSnapshot, ProxyGroupInfo, ProxyNodeInfo, RoutingMode } from "../types";
 import { api, formatError, hasAiLabel } from "../api";
+import { copyTextToClipboard } from "../utils/clipboard";
 import { ContextMenu, type ContextMenuItem } from "../components/ContextMenu";
 
 type ProxySortMode = "default" | "delay" | "name";
@@ -436,7 +437,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
   };
 
   const handleTestGroup = async (groupName: string, members: string[]) => {
-    if (!ensureKernelForAction()) return;
+    if (!ensureKernelForAction() || testingGroup !== null) return;
     setTestingGroup(groupName);
     const targets = members.filter((m) => m !== "direct" && m !== "REJECT");
     try {
@@ -1033,8 +1034,11 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                                     label: tr("复制节点名称"),
                                     separatorBefore: true,
                                     onSelect: () => {
-                                      navigator.clipboard.writeText(nodeName);
-                                      onNotify(tr("已复制 {0}", nodeName));
+                                      void copyTextToClipboard(
+                                        nodeName,
+                                        onNotify,
+                                        tr("已复制 {0}", nodeName),
+                                      );
                                     },
                                   },
                                 ],

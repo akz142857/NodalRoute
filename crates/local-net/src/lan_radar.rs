@@ -100,13 +100,22 @@ pub async fn scan_lan_devices(known_devices_path: Option<&Path>) -> LanRadarRepo
     });
     let self_hostname = snap.as_ref().map(|s| s.hostname.clone());
 
-    let subnet_prefix = self_ipv4
+    // Never sweep TUN interfaces or public internet ranges — restrict to RFC1918 LANs.
+    let is_tun_primary = primary_iface
         .as_deref()
-        .and_then(|ip| ip.parse::<Ipv4Addr>().ok())
-        .map(|v4| {
-            let o = v4.octets();
-            (o[0], o[1], o[2])
-        });
+        .is_some_and(|i| i.starts_with("utun") || i.starts_with("tun"));
+    let subnet_prefix = if is_tun_primary {
+        None
+    } else {
+        self_ipv4
+            .as_deref()
+            .and_then(|ip| ip.parse::<Ipv4Addr>().ok())
+            .filter(|v4| v4.is_private())
+            .map(|v4| {
+                let o = v4.octets();
+                (o[0], o[1], o[2])
+            })
+    };
     let subnet_cidr = subnet_prefix.map(|(a, b, c)| format!("{a}.{b}.{c}.0/24"));
 
     // Run non-privileged macOS ICMP Echo /24 sweep (wakes silent phones/IoT in <20ms) + TCP nudge
@@ -123,13 +132,12 @@ pub async fn scan_lan_devices(known_devices_path: Option<&Path>) -> LanRadarRepo
             let mut tasks = Vec::with_capacity(254);
             let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(64));
             for last in 1u8..=254 {
-                let ip = format!("{a}.{b}.{c}.{last}");
+                let addr = std::net::SocketAddr::from(([a, b, c, last], 80));
                 let permit_sem = sem.clone();
                 tasks.push(tokio::spawn(async move {
                     let _p = permit_sem.acquire_owned().await.ok()?;
-                    let addr = format!("{ip}:80");
                     let _ =
-                        tokio::time::timeout(Duration::from_millis(90), TcpStream::connect(&addr))
+                        tokio::time::timeout(Duration::from_millis(90), TcpStream::connect(addr))
                             .await;
                     Some(())
                 }));
@@ -283,7 +291,8 @@ async fn discover_bonjour_services() -> Vec<BonjourService> {
     let mut handles = Vec::new();
     for stype in types {
         handles.push(tokio::spawn(async move {
-            let mut child = tokio::process::Command::new("dns-sd")
+            let mut child = tokio::process::Command::new("/usr/bin/dns-sd")
+                .kill_on_drop(true)
                 .args(["-B", stype, "local."])
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())

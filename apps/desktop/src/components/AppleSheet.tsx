@@ -1,4 +1,4 @@
-import { tr } from "../interface";
+import { tr, useLanguage } from "../interface";
 import React, { useId, useLayoutEffect, useRef } from "react";
 import { X } from "lucide-react";
 
@@ -28,7 +28,9 @@ export const ModalDialog: React.FC<ModalDialogProps> = ({
     const previous = document.activeElement;
     dialog.showModal();
     // React's autoFocus runs before the native dialog is visible in WebKit.
-    dialog.querySelector<HTMLElement>("[data-initial-focus]")?.focus({ preventScroll: true });
+    dialog
+      .querySelector<HTMLElement>("[data-initial-focus], [autofocus]")
+      ?.focus({ preventScroll: true });
     return () => {
       outsidePointer.current = null;
       dialog.close();
@@ -96,6 +98,7 @@ export const AppleSheet: React.FC<AppleSheetProps> = ({
   footer,
 }) => {
   const titleId = useId();
+  useLanguage();
   return (
     <ModalDialog
       open={open}

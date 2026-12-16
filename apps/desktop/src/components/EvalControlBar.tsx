@@ -36,8 +36,32 @@ export const EvalControlBar: React.FC<EvalControlBarProps> = React.memo(
     const [nowMs, setNowMs] = useState(() => Date.now());
 
     useEffect(() => {
-      const id = window.setInterval(() => setNowMs(Date.now()), 30_000);
-      return () => clearInterval(id);
+      let id: number | null = null;
+      const start = () => {
+        if (id === null && !document.hidden) {
+          id = window.setInterval(() => setNowMs(Date.now()), 30_000);
+        }
+      };
+      const stop = () => {
+        if (id !== null) {
+          window.clearInterval(id);
+          id = null;
+        }
+      };
+      const onVis = () => {
+        if (document.hidden) {
+          stop();
+        } else {
+          setNowMs(Date.now());
+          start();
+        }
+      };
+      start();
+      document.addEventListener("visibilitychange", onVis);
+      return () => {
+        stop();
+        document.removeEventListener("visibilitychange", onVis);
+      };
     }, []);
 
     const isBusy = running || extraBusy;

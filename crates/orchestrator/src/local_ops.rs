@@ -596,8 +596,11 @@ impl Orchestrator {
                 files.push(kernel.config_path.clone());
             }
             match &g.snapshot.tun {
-                TunState::Active { .. } => {
-                    let id = g.state.active_profile_id.as_deref().ok_or_else(changed)?;
+                TunState::Active { profile_id, .. } => {
+                    let id = profile_id
+                        .as_deref()
+                        .or(g.state.active_profile_id.as_deref())
+                        .ok_or_else(changed)?;
                     g.paths.validate_profile(id)?;
                     files.push(g.paths.run_dir.join(format!("{id}.tun.json")));
                 }
@@ -762,6 +765,7 @@ mod tests {
                 provider: "test".into(),
                 pid: None,
                 mixed_port: None,
+                profile_id: Some("demo".into()),
             };
         }
         assert!(

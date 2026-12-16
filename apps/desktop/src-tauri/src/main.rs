@@ -649,8 +649,8 @@ async fn revoke_exit(state: State<'_, AppState>) -> CmdResult<ExitStatus> {
 }
 
 #[tauri::command]
-async fn get_eval_state(state: State<'_, AppState>) -> CmdResult<EvalStateSnapshot> {
-    Ok(state.orch.get_eval_state().await)
+async fn get_eval_state(state: State<'_, AppState>) -> CmdResult<Arc<EvalStateSnapshot>> {
+    Ok(state.orch.latest_eval_state())
 }
 
 #[tauri::command]
@@ -729,8 +729,8 @@ async fn set_ai_guard_config(
 }
 
 #[tauri::command]
-async fn get_eval_history(state: State<'_, AppState>) -> CmdResult<EvalHistorySnapshot> {
-    Ok(state.orch.get_eval_history().await)
+async fn get_eval_history(state: State<'_, AppState>) -> CmdResult<Arc<EvalHistorySnapshot>> {
+    Ok(state.orch.latest_eval_history().await)
 }
 
 #[tauri::command]
@@ -1474,19 +1474,17 @@ fn main() {
             });
 
             // Forward unified evaluation state (running / interval / engine version / report) to all windows
-            let mut eval_rx = o1.subscribe_eval_state();
+            let mut eval_rx = o1.watch_eval_state();
             let eval_handle = app_handle.clone();
             tauri::async_runtime::spawn(async move {
-                loop {
-                    let state = match eval_rx.recv().await {
-                        Ok(value) => value,
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    };
-                    if let Some(ref report) = state.report
-                        && let Some(tray) = eval_handle.tray_by_id("nodalroute-tray")
-                    {
-                        let tip = format!(
+                // Most publishes (running flag, link checks) leave the tooltip unchanged.
+                // Skip the main-thread AppKit hop unless the text actually differs.
+                let mut last_tip = String::new();
+                while eval_rx.changed().await.is_ok() {
+                    // Never hold a watch borrow while calling AppKit or serializing IPC.
+                    let state = eval_rx.borrow_and_update().clone();
+                    let tip = match &state.report {
+                        Some(report) => format!(
                             "NodalRoute ({}) · Net {} · Claude {} · GPT {} · Gemini {} · AGY {}",
                             state.engine_version,
                             report.network_score,
@@ -1494,8 +1492,14 @@ fn main() {
                             report.gpt_score,
                             report.gemini_score,
                             report.antigravity_score
-                        );
+                        ),
+                        None => "NodalRoute".to_owned(),
+                    };
+                    if tip != last_tip
+                        && let Some(tray) = eval_handle.tray_by_id("nodalroute-tray")
+                    {
                         let _ = tray.set_tooltip(Some(&tip));
+                        last_tip = tip;
                     }
                     let _ = eval_handle.emit("nodalroute://eval-state", state);
                 }
@@ -1514,6 +1518,7 @@ fn main() {
                 let _sched = o_init.spawn_subscription_scheduler();
                 let _upd = o_init.spawn_kernel_auto_updater();
                 let _eval = o_init.spawn_ai_readiness_monitor();
+                let _link = o_init.spawn_link_monitor();
                 if !cfg!(debug_assertions) && o_init.get_settings().await.check_app_updates_on_startup {
                     let _ = updates::check(&update_app, true).await;
                 }

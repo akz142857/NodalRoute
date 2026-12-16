@@ -1,5 +1,6 @@
 use core_model::profile::{InternalDnsResolver, InternalDnsSettings};
 use core_model::{FailureStage, ProvenanceOrigin, RouteError, RouteResult};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
@@ -83,37 +84,102 @@ pub fn is_protected_dns_name(settings: &core_model::AppSettings, host: &str) -> 
         || is_private_dns_name(&settings.dns_override.internal, &host)
 }
 
+/// Precompiled index of protected domains from a running sing-box config's `dns.rules`.
+/// Skips parsing `outbounds`, `route`, `inbounds`, etc., and answers membership in O(labels).
+#[derive(Debug, Default, Clone)]
+pub struct RuntimeProtectedDns {
+    domains: HashSet<String>,
+    suffixes: HashSet<String>,
+}
+
+#[derive(Deserialize)]
+struct RuntimeDnsOnly {
+    #[serde(default)]
+    dns: Option<Value>,
+}
+
+impl RuntimeProtectedDns {
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+            return None;
+        }
+        let parsed: RuntimeDnsOnly = serde_json::from_slice(bytes).ok()?;
+        let mut out = Self::default();
+        if let Some(rules) = parsed
+            .dns
+            .as_ref()
+            .and_then(|d| d.get("rules"))
+            .and_then(Value::as_array)
+        {
+            out.collect_rules(rules);
+        }
+        Some(out)
+    }
+
+    pub fn from_value(doc: &Value) -> Option<Self> {
+        if !doc.is_object() {
+            return None;
+        }
+        let mut out = Self::default();
+        if let Some(rules) = doc.pointer("/dns/rules").and_then(Value::as_array) {
+            out.collect_rules(rules);
+        }
+        Some(out)
+    }
+
+    fn collect_rules(&mut self, rules: &[Value]) {
+        for rule in rules {
+            let server = rule["server"].as_str().unwrap_or_default();
+            if server != "hosts-dns"
+                && server != "tailscale-magic-dns"
+                && !server.starts_with(TAG)
+                && rule["action"] != "reject"
+            {
+                continue;
+            }
+            for (field, target) in [
+                ("domain", &mut self.domains),
+                ("domain_suffix", &mut self.suffixes),
+            ] {
+                let value = &rule[field];
+                let list = value
+                    .as_array()
+                    .map_or(std::slice::from_ref(value), Vec::as_slice);
+                for raw in list.iter().filter_map(Value::as_str) {
+                    let name = raw.trim_start_matches('.');
+                    if !name.is_empty() {
+                        target.insert(name.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn is_protected(&self, host: &str) -> bool {
+        if self.domains.is_empty() && self.suffixes.is_empty() {
+            return false;
+        }
+        let Some(host) = normalize(host.trim()) else {
+            return false;
+        };
+        if self.domains.contains(&host) || self.suffixes.contains(&host) {
+            return true;
+        }
+        if !self.suffixes.is_empty() {
+            for (idx, b) in host.bytes().enumerate() {
+                if b == b'.' && self.suffixes.contains(&host[idx + 1..]) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
 /// Saved preferences may be newer than the running core. Public probes must
 /// honor both versions until the old process has actually retired.
 pub fn protected_in_runtime(doc: &Value, host: &str) -> bool {
-    let Some(host) = normalize(host.trim()) else {
-        return false;
-    };
-    let Some(rules) = doc.pointer("/dns/rules").and_then(Value::as_array) else {
-        return false;
-    };
-    rules.iter().any(|rule| {
-        let server = rule["server"].as_str().unwrap_or_default();
-        if server != "hosts-dns"
-            && server != "tailscale-magic-dns"
-            && !server.starts_with(TAG)
-            && rule["action"] != "reject"
-        {
-            return false;
-        }
-        ["domain", "domain_suffix"].iter().any(|field| {
-            let value = &rule[*field];
-            let list = value
-                .as_array()
-                .map_or(std::slice::from_ref(value), Vec::as_slice);
-            list.iter().filter_map(Value::as_str).any(|s| {
-                let name = s.trim_start_matches('.');
-                host.eq_ignore_ascii_case(name)
-                    || (*field == "domain_suffix"
-                        && crate::rule_lab::ends_with_domain_suffix(&host, name))
-            })
-        })
-    })
+    RuntimeProtectedDns::from_value(doc).is_some_and(|index| index.is_protected(host))
 }
 
 // None means that a private suffix belongs only to an inactive scene.
@@ -464,5 +530,45 @@ mod tests {
         let outer = &doc["dns"]["servers"][0]["domain_resolver"]["server"];
         assert_eq!(inner, TAG);
         assert_eq!(outer, &format!("{TAG}-2"));
+    }
+
+    #[test]
+    fn runtime_protected_dns_index_matches_value_and_rejects_non_objects() {
+        let doc = json!({
+            "dns": {
+                "rules": [
+                    {"domain_suffix": [".Corp.Example", "old.example.org"], "server": "nodalroute-internal-dns"},
+                    {"domain": ["printer.example.org"], "server": "hosts-dns"},
+                    {"domain_suffix": "inactive.example.org", "action": "reject"},
+                    {"domain_suffix": "public.example.org", "server": "remote-dns"}
+                ]
+            },
+            "outbounds": [{"tag": "proxy", "type": "direct"}]
+        });
+        let bytes = serde_json::to_vec(&doc).unwrap();
+        let index = RuntimeProtectedDns::from_bytes(&bytes).unwrap();
+        for host in [
+            "api.corp.example",
+            "corp.example",
+            "vpn.old.example.org",
+            "printer.example.org",
+            "sub.printer.example.org",
+            "foo.inactive.example.org",
+            "public.example.org",
+            "notold.example.org",
+            "www.apple.com",
+        ] {
+            assert_eq!(
+                index.is_protected(host),
+                protected_in_runtime(&doc, host),
+                "mismatch on {host}"
+            );
+        }
+        assert!(index.is_protected("api.corp.example"));
+        assert!(!index.is_protected("sub.printer.example.org"));
+        assert!(!index.is_protected("public.example.org"));
+        assert!(RuntimeProtectedDns::from_bytes(b"[]").is_none());
+        assert!(RuntimeProtectedDns::from_bytes(b"null").is_none());
+        assert!(RuntimeProtectedDns::from_bytes(b"{invalid").is_none());
     }
 }

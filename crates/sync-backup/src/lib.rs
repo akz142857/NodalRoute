@@ -430,11 +430,43 @@ fn dav_request(
     password: &str,
 ) -> RouteResult<reqwest::RequestBuilder> {
     let url = format!("{}/{name}", base.trim_end_matches('/'));
+    let parsed = reqwest::Url::parse(&url).map_err(|_| {
+        RouteError::new(FailureStage::BackupSync, "WebDAV 地址格式无效")
+    })?;
+    if !credentials_may_travel(&parsed) {
+        return Err(RouteError::new(
+            FailureStage::BackupSync,
+            "WebDAV 公网地址必须使用 https://，以免明文发送账号密码",
+        ));
+    }
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
+        // Basic auth must never follow a redirect to another origin or scheme.
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(dav_error)?;
     Ok(client.request(method, url).basic_auth(user, Some(password)))
+}
+
+/// Basic auth sends the password in every request. Plain HTTP is accepted only
+/// for hosts that stay on this machine or the local network (a typical NAS).
+fn credentials_may_travel(url: &reqwest::Url) -> bool {
+    match url.scheme() {
+        "https" => true,
+        "http" => match url.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+            Some(url::Host::Ipv6(ip)) => {
+                ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()
+            }
+            Some(url::Host::Domain(host)) => {
+                let host = host.trim_end_matches('.').to_ascii_lowercase();
+                host == "localhost" || host.ends_with(".local") || host.ends_with(".lan")
+                    || host.ends_with(".home.arpa")
+            }
+            None => false,
+        },
+        _ => false,
+    }
 }
 
 async fn send(request: reqwest::RequestBuilder) -> RouteResult<reqwest::Response> {
@@ -521,6 +553,25 @@ pub async fn download_webdav_encrypted_backup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn webdav_credentials_never_cross_public_plain_http() {
+        for (raw, ok) in [
+            ("https://dav.example.com/backup", true),
+            ("http://dav.example.com/backup", false),
+            ("http://203.0.113.5:5005/dav", false),
+            ("ftp://192.168.1.2/dav", false),
+            ("http://192.168.1.20:5005/dav", true),
+            ("http://nas.local/dav", true),
+            ("http://127.0.0.1:8080/", true),
+            ("http://[fd00::2]/dav", true),
+            ("http://[2001:db8::2]/dav", false),
+        ] {
+            let url = reqwest::Url::parse(raw).unwrap();
+            assert_eq!(credentials_may_travel(&url), ok, "{raw}");
+        }
+        assert!(dav_request(reqwest::Method::GET, "http://dav.example.com", "x", "u", "p").is_err());
+    }
 
     #[test]
     #[cfg(unix)]

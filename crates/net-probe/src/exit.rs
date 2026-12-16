@@ -455,9 +455,9 @@ pub async fn verify_rule_lab_live(
         format!("{scheme}://{clean_host}:{effective_port}/")
     };
 
-    let direct_client = crate::http_client(None, 7, reqwest::redirect::Policy::none())?;
+    let direct_client = crate::build_http_client_with_redirect(None, 7, reqwest::redirect::Policy::none())?;
     let proxy_client = match proxy_port {
-        Some(p) => Some(crate::http_client(
+        Some(p) => Some(crate::build_http_client_with_redirect(
             Some(p),
             8,
             reqwest::redirect::Policy::none(),

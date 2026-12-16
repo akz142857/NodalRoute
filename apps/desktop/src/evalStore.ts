@@ -1,4 +1,7 @@
-import { tr } from "./interface";
+import { snapshotOrder } from "./snapshotOrder";
+import { repeatAdvisory } from "./experience";
+import { recordSample, type LinkSample } from "./quality";
+import { getExperience, tr } from "./interface";
 import { useSyncExternalStore } from "react";
 import { api, formatError } from "./api";
 import { pushToast } from "./toastStore";
@@ -12,6 +15,8 @@ import type {
 } from "./types";
 
 export interface GlobalEvalState {
+  routeKey: string;
+  samples: LinkSample[];
   running: boolean;
   intervalMins: number;
   engineVersion: string;
@@ -22,6 +27,8 @@ export interface GlobalEvalState {
   lastGuardEvent: AutoGuardEvent | null;
   guardAdvice: GuardAdvice | null;
   report: AiReadinessReport | null;
+  previousReport: AiReadinessReport | null;
+  linkCheck: EvalStateSnapshot["link_check"];
   lastError: string | null;
   hydrated: boolean;
 }
@@ -36,6 +43,8 @@ const DEFAULT_GUARD: AutoGuardConfig = {
 const listeners = new Set<() => void>();
 
 let state: GlobalEvalState = {
+  routeKey: "",
+  samples: [],
   running: false,
   intervalMins: 5,
   engineVersion: "v3.0",
@@ -46,16 +55,22 @@ let state: GlobalEvalState = {
   lastGuardEvent: null,
   guardAdvice: null,
   report: null,
+  previousReport: null,
+  linkCheck: null,
   lastError: null,
   hydrated: false,
 };
 
 let initialized = false;
 let generation = 0;
-let finishedSnapshot = 0;
+let backendRunning = false;
+let manualPending = false;
+let accepts = snapshotOrder();
+let retrySubscription: number | undefined;
 let unlistenEval: (() => void) | null = null;
-let bootFallbackTimer: number | null = null;
 let lastNotifiedGuardEventId: string | null = null;
+let lastAdvisory: AutoGuardEvent | null = null;
+let erroredReportAt: string | null = null;
 let enableGuardToasts = false;
 
 function emit() {
@@ -71,14 +86,13 @@ export function guardMessage(event: AutoGuardEvent): string {
 }
 
 function applySnapshot(snap: EvalStateSnapshot, isInitialHydration = false) {
-  if (!snap.running) finishedSnapshot++;
-  if (snap.report && bootFallbackTimer !== null) {
-    window.clearTimeout(bootFallbackTimer);
-    bootFallbackTimer = null;
-  }
-
+  if (!accepts(snap)) return;
+  const routeKey = (snap.instance_id ?? "") + "/" + (snap.route ?? 0);
+  const sameRoute = routeKey === state.routeKey;
+  if (!sameRoute) erroredReportAt = null;
+  if (!sameRoute || !snap.last_guard_event || snap.consecutive_breaches === 0) lastAdvisory = null;
   const nextGuardEvent = snap.last_guard_event ?? null;
-  if (isInitialHydration) {
+  if (isInitialHydration || !state.hydrated) {
     // Do not replay old historical guard events on initial app open
     lastNotifiedGuardEventId = nextGuardEvent?.id ?? null;
   } else if (
@@ -87,11 +101,32 @@ function applySnapshot(snap: EvalStateSnapshot, isInitialHydration = false) {
     nextGuardEvent.id !== lastNotifiedGuardEventId
   ) {
     lastNotifiedGuardEventId = nextGuardEvent.id;
-    pushToast(guardMessage(nextGuardEvent));
+    const policy = getExperience();
+    if (!repeatAdvisory(policy, lastAdvisory, nextGuardEvent)) {
+      lastAdvisory = nextGuardEvent;
+      const tone = nextGuardEvent.kind === "alert" ? policy.advisoryTone : undefined;
+      pushToast(guardMessage(nextGuardEvent), { tone });
+    }
   }
 
+  // An error invalidates the sample window; an intermediate running=true snapshot
+  // carrying the pre-error report must not resurrect it into samples (I42).
+  let nextSamples: LinkSample[];
+  if (snap.last_error) {
+    erroredReportAt = snap.report?.generated_at ?? "";
+    nextSamples = [];
+  } else if (snap.report && erroredReportAt !== null && snap.report.generated_at === erroredReportAt) {
+    nextSamples = [];
+  } else {
+    erroredReportAt = null;
+    nextSamples = recordSample(sameRoute ? state.samples : [], snap.report, snap.interval_mins);
+  }
+
+  backendRunning = snap.running;
   state = {
-    running: snap.running,
+    routeKey,
+    samples: nextSamples,
+    running: backendRunning || manualPending,
     intervalMins: snap.interval_mins,
     engineVersion: snap.engine_version || "v3.0",
     profileMode: snap.profile_mode ?? "balanced",
@@ -101,175 +136,146 @@ function applySnapshot(snap: EvalStateSnapshot, isInitialHydration = false) {
     lastGuardEvent: nextGuardEvent,
     guardAdvice: snap.guard_advice ?? null,
     report: snap.report,
+    previousReport: snap.previous_report ?? null,
+    linkCheck: snap.link_check ?? null,
     lastError: snap.last_error,
     hydrated: true,
   };
   emit();
 }
 
-/**
- * Idempotent global evaluation store initializer.
- * Hydrates from Rust `Orchestrator::get_eval_state()` and subscribes to `nodalroute://eval-state`
- * so Overview, Diagnostics, and Tray Popover share one exact state machine with zero duplication.
- */
-export function initEvalStore(options?: { enableBootFallback?: boolean }) {
+// Register before reading. A late read and a delayed command response use
+// the same revision check as the event stream. Only Rust schedules probes.
+export function initEvalStore(options?: { enableGuardToasts?: boolean }) {
   if (initialized) return;
   initialized = true;
   const current = ++generation;
-  let receivedEvent = false;
-  enableGuardToasts = Boolean(options?.enableBootFallback);
-
-  api
-    .onEvalState((snap) => {
+  enableGuardToasts = !!options?.enableGuardToasts;
+  const subscribeEval = async () => {
+    try {
+      const stop = await api.onEvalState(snap => {
+        if (generation === current) applySnapshot(snap);
+      });
+      if (generation !== current) return stop();
+      unlistenEval = stop;
+    } catch {
       if (generation !== current) return;
-      receivedEvent = true;
-      applySnapshot(snap, false);
-    })
-    .then((un) => {
-      if (generation !== current) un();
-      else unlistenEval = un;
-    })
-    .catch(() => {});
-
-  api
-    .getEvalState()
-    .then((snap) => {
-      if (generation !== current || receivedEvent) return;
-      applySnapshot(snap, true);
-      if (
-        options?.enableBootFallback &&
-        !snap.report &&
-        !snap.running &&
-        snap.interval_mins > 0
-      ) {
-        // Safety fallback for dev hot-reloads where backend boot tick already passed
-        bootFallbackTimer = window.setTimeout(() => {
-          bootFallbackTimer = null;
-          if (!state.report && !state.running) {
-            void triggerGlobalEval({ silent: true });
-          }
-        }, 4500);
-      }
-    })
-    .catch(() => {
-      if (generation !== current || receivedEvent) return;
-      state = { ...state, hydrated: true };
-      emit();
-    });
+      retrySubscription = window.setTimeout(subscribeEval, 5000);
+    }
+    if (generation === current) await refreshEvalStateFromBackend();
+  };
+  void subscribeEval();
 }
 
-let mutationSeq = 0;
-
 export async function refreshEvalStateFromBackend() {
-  const seq = ++mutationSeq;
+  const current = generation;
   try {
     const snap = await api.getEvalState();
-    if (seq === mutationSeq) applySnapshot(snap, false);
+    if (current === generation) applySnapshot(snap, !state.hydrated);
   } catch {
-    // ignore transient IPC failures
+    if (current === generation && !state.hydrated) {
+      state = { ...state, hydrated: true };
+      emit();
+    }
   }
 }
 
 export async function triggerGlobalEval(options?: { silent?: boolean }) {
-  if (state.running) return state.report;
-  const previous = finishedSnapshot;
-  state = { ...state, running: true, lastError: null };
+  if (state.running) return null;
+  const current = generation;
+  const route = state.routeKey;
+  manualPending = true;
+  state = { ...state, running: true };
   emit();
   try {
-    await api.probeAiReadiness();
-    // The guard may have changed nodes during evaluation. Only the backend
-    // snapshot knows whether this response still belongs to the active route.
-    if (finishedSnapshot === previous) {
-      const snapshot = await api.getEvalState();
-      if (finishedSnapshot === previous) applySnapshot(snapshot);
+    const result = await api.probeAiReadiness();
+    if (generation !== current) return null;
+    if (backendRunning || state.report?.generated_at !== result.generated_at) {
+      const snap = await api.getEvalState();
+      if (generation !== current) return null;
+      applySnapshot(snap);
     }
-    return state.report;
+    return !route || route === state.routeKey ? state.report : null;
   } catch (e) {
-    if (finishedSnapshot !== previous && !state.lastError) return null;
-    const msg = formatError(e);
-    state = { ...state, running: false, lastError: msg };
-    emit();
-    if (!options?.silent) {
-      pushToast(msg);
-    }
+    if (generation !== current) return null;
+    await refreshEvalStateFromBackend();
+    if (generation !== current || (route && route !== state.routeKey)) return null;
+    if (!options?.silent) pushToast(formatError(e));
     return null;
-  }
-}
-
-export async function setGlobalEvalInterval(intervalMins: number, options?: { silent?: boolean }) {
-  const seq = ++mutationSeq;
-  const prev = state.intervalMins;
-  state = { ...state, intervalMins };
-  emit();
-  try {
-    const snap = await api.setEvalInterval(intervalMins);
-    if (seq === mutationSeq) applySnapshot(snap, false);
-    if (!options?.silent) {
-      pushToast(
-        intervalMins > 0
-          ? tr("已设为每 {0} 分钟自动在后台评估环境", intervalMins)
-          : tr("已关闭定时自动评估（仍可随时手动刷新）"),
-      );
-    }
-  } catch (e) {
-    if (seq === mutationSeq) {
-      state = { ...state, intervalMins: prev };
+  } finally {
+    // A failed invoke can leave the backend at exactly the same revision.
+    if (generation === current) {
+      manualPending = false;
+      state = { ...state, running: backendRunning };
       emit();
     }
-    if (!options?.silent) {
-      pushToast(formatError(e));
-    }
   }
 }
 
-export async function setGlobalScoringMode(mode: ScoringProfileMode) {
-  const seq = ++mutationSeq;
-  const prev = state.profileMode;
-  state = { ...state, profileMode: mode };
-  emit();
+async function changeSettings(
+  save: () => Promise<EvalStateSnapshot>,
+  success?: () => string,
+  silent = false,
+) {
+  const current = generation;
   try {
-    const snap = await api.setScoringProfileMode(mode);
-    if (seq === mutationSeq) applySnapshot(snap, false);
-    const labels: Record<ScoringProfileMode, string> = {
+    const snap = await save();
+    if (generation !== current) return;
+    applySnapshot(snap);
+    if (!silent && success) pushToast(success());
+  } catch (e) {
+    if (current === generation && !silent) pushToast(formatError(e));
+  }
+}
+
+export function setGlobalEvalInterval(intervalMins: number, options?: { silent?: boolean }) {
+  return changeSettings(() => api.setEvalInterval(intervalMins), () =>
+    intervalMins > 0
+      ? tr("已设为每 {0} 分钟自动在后台评估环境", intervalMins)
+      : tr("已关闭定时自动评估（仍可随时手动刷新）"), options?.silent);
+}
+
+export function setGlobalScoringMode(mode: ScoringProfileMode) {
+  if (mode === state.profileMode) return;
+  return changeSettings(() => api.setScoringProfileMode(mode), () => {
+    const labels = {
       balanced: tr("均衡标准"),
       ai_risk_first: tr("AI 账号风控优先"),
       low_latency_dev: tr("低延迟开发优先"),
     };
-    pushToast(tr("已切换为「{0}」评分权重模式，正在自动复测", labels[mode]));
-  } catch (e) {
-    if (seq === mutationSeq) {
-      state = { ...state, profileMode: prev };
-      emit();
-    }
-    pushToast(formatError(e));
-  }
+    return state.intervalMins > 0
+      ? tr("已切换为「{0}」评分权重模式，正在自动复测", labels[mode])
+      : tr("已切换为「{0}」评分权重模式，点击刷新重新评估", labels[mode]);
+  });
 }
 
-export async function setGlobalAiGuard(guard: AutoGuardConfig) {
-  const seq = ++mutationSeq;
-  const prev = state.guard;
-  state = { ...state, guard };
-  emit();
-  try {
-    const snap = await api.setAiGuardConfig(guard);
-    if (seq === mutationSeq) applySnapshot(snap, false);
-  } catch (e) {
-    if (seq === mutationSeq) {
-      state = { ...state, guard: prev };
-      emit();
-    }
-    pushToast(formatError(e));
-  }
+export function setGlobalAiGuard(guard: AutoGuardConfig) {
+  return changeSettings(() => api.setAiGuardConfig(guard));
 }
 
 export function disposeEvalStore() {
   generation++;
+  window.clearTimeout(retrySubscription);
+  retrySubscription = undefined;
   unlistenEval?.();
   unlistenEval = null;
-  if (bootFallbackTimer !== null) {
-    window.clearTimeout(bootFallbackTimer);
-    bootFallbackTimer = null;
-  }
+  backendRunning = manualPending = false;
+  accepts = snapshotOrder();
+  lastNotifiedGuardEventId = null;
+  lastAdvisory = null;
+  erroredReportAt = null;
+  enableGuardToasts = false;
+  state = {
+    ...state,
+    routeKey: "",
+    samples: [],
+    running: false,
+    report: null,
+    previousReport: null,
+    linkCheck: null,
+    lastError: null,
+    hydrated: false,
+  };
   initialized = false;
 }
 

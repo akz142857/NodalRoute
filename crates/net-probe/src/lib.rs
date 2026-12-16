@@ -7,9 +7,8 @@ pub mod intel;
 pub mod leaks;
 pub mod scoring;
 
-use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use core_model::{FailureStage, IpGeoSummary, RouteError, RouteResult};
@@ -58,41 +57,61 @@ pub fn build_http_client(
     proxy_port: Option<u16>,
     timeout_secs: u64,
 ) -> RouteResult<reqwest::Client> {
-    http_client(proxy_port, timeout_secs, reqwest::redirect::Policy::default())
+    http_client(
+        proxy_port,
+        timeout_secs,
+        reqwest::redirect::Policy::default(),
+        false,
+    )
+}
+
+/// Builds a probe HTTP client with an explicit redirect policy (e.g. per-hop SSRF validation).
+pub fn build_http_client_with_redirect(
+    proxy_port: Option<u16>,
+    timeout_secs: u64,
+    redirect: reqwest::redirect::Policy,
+) -> RouteResult<reqwest::Client> {
+    http_client(proxy_port, timeout_secs, redirect, false)
+}
+
+/// Like [`build_http_client_with_redirect`], but a direct connection may only reach
+/// public addresses. URL checks see host names only; a public-looking name can still
+/// resolve to loopback, link-local metadata or LAN addresses (DNS rebinding). Every
+/// resolution, including each redirect hop, drops bogon answers before connecting.
+/// Through the local proxy the proxy resolves the target, so no local lookup happens.
+pub fn build_public_http_client(
+    proxy_port: Option<u16>,
+    timeout_secs: u64,
+    redirect: reqwest::redirect::Policy,
+) -> RouteResult<reqwest::Client> {
+    http_client(proxy_port, timeout_secs, redirect, true)
+}
+
+struct PublicOnlyResolver;
+
+impl reqwest::dns::Resolve for PublicOnlyResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((name.as_str(), 0))
+                .await?
+                .filter(|addr| !is_bogon_ip(addr.ip()))
+                .collect();
+            if addrs.is_empty() {
+                return Err("host resolves only to local or reserved addresses".into());
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
 }
 
 fn http_client(
     proxy_port: Option<u16>,
     timeout_secs: u64,
     redirect: reqwest::redirect::Policy,
+    public_only: bool,
 ) -> RouteResult<reqwest::Client> {
-    let custom_redirect = format!("{redirect:?}");
-    let is_default_redirect = custom_redirect.contains("Policy { inner: Limit(10) }");
-    if is_default_redirect {
-        type ClientCache = HashMap<(Option<u16>, u64), reqwest::Client>;
-        static CACHE: LazyLock<Mutex<ClientCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-        if let Ok(guard) = CACHE.lock()
-            && let Some(cached) = guard.get(&(proxy_port, timeout_secs))
-        {
-            return Ok(cached.clone());
-        }
-        let client = build_fresh_http_client(proxy_port, timeout_secs, redirect)?;
-        if let Ok(mut guard) = CACHE.lock() {
-            if guard.len() >= 16 {
-                guard.clear();
-            }
-            guard.insert((proxy_port, timeout_secs), client.clone());
-        }
-        return Ok(client);
-    }
-    build_fresh_http_client(proxy_port, timeout_secs, redirect)
-}
-
-fn build_fresh_http_client(
-    proxy_port: Option<u16>,
-    timeout_secs: u64,
-    redirect: reqwest::redirect::Policy,
-) -> RouteResult<reqwest::Client> {
+    // Share connections within a probe only. The same loopback port can
+    // belong to a different route, node or kernel on the next invocation.
     let mut builder = reqwest::Client::builder()
         .redirect(redirect)
         .timeout(Duration::from_secs(timeout_secs))
@@ -107,6 +126,9 @@ fn build_fresh_http_client(
         builder = builder.proxy(proxy);
     } else {
         builder = builder.no_proxy();
+        if public_only {
+            builder = builder.dns_resolver(std::sync::Arc::new(PublicOnlyResolver));
+        }
     }
 
     builder.build().map_err(|e| {
@@ -115,35 +137,49 @@ fn build_fresh_http_client(
     })
 }
 
+// Start the backup immediately on early failure. After the delay, both
+// branches keep polling the original futures, even when the primary fails.
+async fn hedged<T>(
+    primary: impl Future<Output = Option<T>>,
+    backup: impl Future<Output = Option<T>>,
+    delay: Duration,
+) -> Option<T> {
+    tokio::pin!(primary, backup);
+    tokio::select! {
+        biased;
+        value = &mut primary => return match value {
+            Some(_) => value,
+            None => backup.await,
+        },
+        _ = tokio::time::sleep(delay) => {}
+    }
+    tokio::select! {
+        value = &mut primary => match value { Some(_) => value, None => backup.await },
+        value = &mut backup => match value { Some(_) => value, None => primary.await },
+    }
+}
+
+fn checked_ip(value: &str, requested: Option<&str>) -> Option<String> {
+    let ip = value.parse::<IpAddr>().ok()?;
+    if let Some(expected) = requested
+        && expected.parse::<IpAddr>().ok()? != ip
+    {
+        return None;
+    }
+    Some(ip.to_string())
+}
+
 /// Fetches GeoIP + ASN summary for a target IP (or visitor IP when `ip` is `None`).
 /// Prioritizes `ip-api.com` (real database-backed `hosting` and `proxy` flags) with a
 /// 1.5s hedged fallback to `ipwho.is`, then `ipinfo.io`, eliminating 10–30s stalls when
 /// shared VPN exits are rate-limited.
 pub async fn fetch_ip_geo(client: &reqwest::Client, ip: Option<&str>) -> Option<IpGeoSummary> {
-    let ipapi_fut = fetch_from_ipapi(client, ip);
-    let hedged_ipwhois = async {
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        fetch_from_ipwhois(client, ip).await
-    };
-    tokio::pin!(ipapi_fut);
-    tokio::pin!(hedged_ipwhois);
-
-    let primary = tokio::select! {
-        res = &mut ipapi_fut => {
-            if res.is_some() {
-                res
-            } else {
-                fetch_from_ipwhois(client, ip).await
-            }
-        }
-        res = &mut hedged_ipwhois => {
-            if res.is_some() {
-                res
-            } else {
-                ipapi_fut.await
-            }
-        }
-    };
+    let primary = hedged(
+        fetch_from_ipapi(client, ip),
+        fetch_from_ipwhois(client, ip),
+        Duration::from_millis(1500),
+    )
+    .await;
 
     let mut summary = match primary {
         Some(res) => res,
@@ -172,7 +208,7 @@ async fn fetch_from_ipwhois(client: &reqwest::Client, ip: Option<&str>) -> Optio
     if val.get("success").and_then(|v| v.as_bool()) == Some(false) {
         return None;
     }
-    let ip_str = val.get("ip")?.as_str()?.to_string();
+    let ip_str = checked_ip(val.get("ip")?.as_str()?, ip)?;
     let conn = val.get("connection");
     let asn_num = conn.and_then(|c| c.get("asn")).and_then(|v| v.as_u64());
     let org = conn
@@ -234,7 +270,7 @@ async fn fetch_from_ipapi(client: &reqwest::Client, ip: Option<&str>) -> Option<
     if val.get("status").and_then(|v| v.as_str()) != Some("success") {
         return None;
     }
-    let ip_str = val.get("query")?.as_str()?.to_string();
+    let ip_str = checked_ip(val.get("query")?.as_str()?, ip)?;
     let as_field = val.get("as").and_then(|v| v.as_str()).unwrap_or_default();
     let asn = as_field
         .split_whitespace()
@@ -290,7 +326,7 @@ async fn fetch_from_ipinfo(client: &reqwest::Client, ip: Option<&str>) -> Option
         return None;
     }
     let val: Value = crate::probe_json(resp).await.ok()?;
-    let ip_str = val.get("ip")?.as_str()?.to_string();
+    let ip_str = checked_ip(val.get("ip")?.as_str()?, ip)?;
     let org_raw = val.get("org").and_then(|v| v.as_str()).unwrap_or_default();
     let (asn, org) = if let Some((a, rest)) = org_raw.split_once(' ') {
         if a.starts_with("AS") {
@@ -502,6 +538,13 @@ pub fn is_bogon_ip(ip: IpAddr) -> bool {
                 || v6.is_multicast()
                 || v6.is_unique_local()
                 || v6.is_unicast_link_local()
+                // RFC 3849 documentation prefix 2001:db8::/32
+                || (v6.segments()[0] == 0x2001 && v6.segments()[1] == 0x0db8)
+                // IPv4-mapped (::ffff:a.b.c.d) and IPv4-compatible (::a.b.c.d) addresses
+                || v6
+                    .to_ipv4_mapped()
+                    .or_else(|| v6.to_ipv4())
+                    .is_some_and(|v4| is_bogon_ip(IpAddr::V4(v4)))
         }
     }
 }
@@ -570,6 +613,51 @@ mod tests {
     use super::*;
     use std::str::FromStr;
 
+    #[tokio::test]
+    async fn delayed_failure_reuses_started_backup() {
+        let started = tokio::sync::Notify::new();
+        let primary = async {
+            started.notified().await;
+            None
+        };
+        let backup = async {
+            started.notify_one();
+            tokio::task::yield_now().await;
+            Some(7)
+        };
+        assert_eq!(hedged(primary, backup, Duration::ZERO).await, Some(7));
+        let never = async { panic!("unexpected backup") };
+        assert_eq!(
+            hedged(async { Some(1) }, never, Duration::ZERO).await,
+            Some(1)
+        );
+        assert_eq!(
+            hedged(async { None }, async { Some(2) }, Duration::from_secs(60)).await,
+            Some(2)
+        );
+    }
+
+    #[tokio::test]
+    async fn public_only_resolver_rejects_names_that_resolve_to_loopback() {
+        use reqwest::dns::Resolve;
+        let name: reqwest::dns::Name = "localhost".parse().unwrap();
+        assert!(PublicOnlyResolver.resolve(name).await.is_err());
+        // An IP literal never reaches the resolver; the URL validator covers it.
+        let client =
+            build_public_http_client(None, 2, reqwest::redirect::Policy::none()).unwrap();
+        assert!(client.get("http://localhost:9/").send().await.is_err());
+    }
+
+    #[test]
+    fn geo_must_describe_the_requested_ip() {
+        assert_eq!(
+            checked_ip("2001:db8::1", Some("2001:db8:0::1")).as_deref(),
+            Some("2001:db8::1")
+        );
+        assert_eq!(checked_ip("192.0.2.2", Some("192.0.2.1")), None);
+        assert_eq!(checked_ip("invalid", None), None);
+    }
+
     #[test]
     fn parses_cf_trace_correctly() {
         let sample = "fl=511f11\nh=www.cloudflare.com\nip=149.28.155.247\nts=1734231234.12\nvisit_scheme=https\ncolo=SIN\nhttp=http/2\nloc=SG\ntls=TLSv1.3\nsni=plaintext\nwarp=off\ngateway=off\nkex=X25519MLKEM768\n";
@@ -585,6 +673,13 @@ mod tests {
         assert!(is_bogon_ip(IpAddr::from_str("198.18.0.1").unwrap()));
         assert!(is_bogon_ip(IpAddr::from_str("100.64.1.2").unwrap()));
         assert!(is_bogon_ip(IpAddr::from_str("127.0.0.1").unwrap()));
+        assert!(is_bogon_ip(IpAddr::from_str("::ffff:127.0.0.1").unwrap()));
+        assert!(is_bogon_ip(
+            IpAddr::from_str("::ffff:169.254.169.254").unwrap()
+        ));
+        assert!(is_bogon_ip(IpAddr::from_str("::ffff:10.0.0.1").unwrap()));
+        assert!(is_bogon_ip(IpAddr::from_str("2001:db8::1").unwrap()));
+        assert!(!is_bogon_ip(IpAddr::from_str("::ffff:1.1.1.1").unwrap()));
         assert!(!is_bogon_ip(IpAddr::from_str("1.1.1.1").unwrap()));
         assert!(!is_bogon_ip(IpAddr::from_str("8.8.8.8").unwrap()));
     }

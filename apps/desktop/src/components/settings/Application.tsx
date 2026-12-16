@@ -1,4 +1,5 @@
-import { setAppearance, setLanguage, tr, useAppearance, useLanguage } from "../../interface";
+import { experiences } from "../../experience";
+import { setExperience, useExperience, setAppearance, setLanguage, tr, useAppearance, useLanguage } from "../../interface";
 import { useState } from "react";
 import { Check, ChevronRight, Clipboard, Download, RefreshCw, Undo2 } from "lucide-react";
 import { api, formatError } from "../../api";
@@ -10,6 +11,7 @@ type Feedback = { onNotify: (message: string) => void };
 export function GeneralSettings({ settings, change, login, setLogin, onNotify }: SettingsEditor & Feedback & {
   login: boolean | null; setLogin: (value: boolean) => void;
 }) {
+  const experience = useExperience();
   const appearance = useAppearance();
   const language = useLanguage();
   async function copyReport() {
@@ -22,7 +24,7 @@ export function GeneralSettings({ settings, change, login, setLogin, onNotify }:
     }
   }
   return <>
-    <Group title={tr("外观与语言")} note={tr("更改立即生效，仅保存在此设备上。")}>
+    <Group title={tr("外观与体验")} note={tr("更改立即生效，仅保存在此设备上。")}>
       <Row title={tr("外观")}>
         <select className="pref-field w-36" aria-label={tr("外观")} value={appearance} onChange={e => setAppearance(e.target.value)}>
           <option value="system">{tr("跟随系统")}</option>
@@ -35,6 +37,20 @@ export function GeneralSettings({ settings, change, login, setLogin, onNotify }:
           <option value="zh-CN" lang="zh-CN">简体中文</option>
           <option value="en" lang="en">English</option>
         </select>
+      </Row>
+      <Row title={tr("体验模式")} hint={tr(experience.hint)}>
+        <div role="radiogroup" aria-label={tr("体验模式")} aria-description={tr(experience.hint)}
+          className="flex shrink-0 rounded-lg bg-black/7 p-0.5 dark:bg-white/10">
+          {experiences.map(item => (
+            <label key={item.id} className="cursor-pointer">
+              <input type="radio" className="peer sr-only" name="experience" value={item.id}
+                checked={item === experience} onChange={() => setExperience(item.id)} />
+              <span className="block rounded-md px-3 py-1 text-[12px] font-medium text-[var(--ds-text-secondary)] peer-checked:bg-[var(--ds-card-bg)] peer-checked:text-[var(--ds-text-primary)] peer-checked:shadow-sm peer-focus-visible:ring-2 peer-focus-visible:ring-[var(--ds-accent)]">
+                {tr(item.label)}
+              </span>
+            </label>
+          ))}
+        </div>
       </Row>
     </Group>
     <Group title={tr("启动与退出")}>

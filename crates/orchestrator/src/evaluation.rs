@@ -1,0 +1,493 @@
+use super::*;
+use core_model::AiReadinessReport;
+use tokio::time::{Duration, Instant};
+
+const SETTLE_QUIET: Duration = Duration::from_secs(2);
+const SETTLE_MAX: Duration = Duration::from_secs(8);
+
+/// Guarantees `eval_running` returns to `false` even if the probe task panics (I43).
+/// It owns the single-flight permit, so a deferred reset always happens before the
+/// next run can set `eval_running = true`; it can never clear a newer run's flag.
+struct RunningGuard {
+    app: Orchestrator,
+    flight: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl RunningGuard {
+    fn new(app: Orchestrator, flight: tokio::sync::OwnedMutexGuard<()>) -> Self {
+        Self {
+            app,
+            flight: Some(flight),
+        }
+    }
+
+    /// Normal completion: the caller already published `running = false`.
+    fn disarm(&mut self) {
+        self.flight = None;
+    }
+}
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        let Some(flight) = self.flight.take() else {
+            return;
+        };
+        if let Ok(mut data) = self.app.data.try_write() {
+            data.eval_running = false;
+            self.app.publish_eval_locked(&mut data);
+            return;
+        }
+        let app = self.app.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let mut data = app.data.write().await;
+                data.eval_running = false;
+                app.publish_eval_locked(&mut data);
+                drop(data);
+                drop(flight);
+            });
+        }
+    }
+}
+
+impl Orchestrator {
+    pub(super) fn notify_eval_auto_locked(&self, data: &OrchestratorData) {
+        if data.state.settings.auto_eval_interval_mins > 0 {
+            self.eval_trigger.notify_one();
+        }
+    }
+
+    pub(crate) fn build_eval_state_locked(
+        data: &OrchestratorData,
+        revision: u64,
+    ) -> EvalStateSnapshot {
+        EvalStateSnapshot {
+            instance_id: data.snapshot.instance_id.clone(),
+            revision,
+            route: data.eval_route,
+            running: data.eval_running,
+            interval_mins: data.state.settings.auto_eval_interval_mins,
+            engine_version: data.scoring_policy.policy.version.clone(),
+            profile_mode: data.state.settings.scoring_profile_mode,
+            policy_source: data.scoring_policy.source.clone(),
+            guard: data.state.settings.ai_guard.clone(),
+            consecutive_breaches: data.consecutive_guard_breaches,
+            last_guard_event: data.last_guard_event.clone(),
+            guard_advice: data.ai_guard.advice.clone(),
+            report: data.cached_ai_report.clone(),
+            previous_report: data.previous_ai_report.clone(),
+            link_check: data.link_check.clone(),
+            last_error: data.last_eval_error.clone(),
+        }
+    }
+
+    /// All publishers hold the data write lock. Publish a complete immutable
+    /// snapshot before releasing it, including when the UI is closed.
+    pub(super) fn publish_eval_locked(&self, data: &mut OrchestratorData) -> Arc<EvalStateSnapshot> {
+        let revision = self.latest_eval.borrow().revision + 1;
+        let state = Arc::new(Self::build_eval_state_locked(data, revision));
+        self.latest_eval.send_replace(state.clone());
+        // Preserve the per-transition API for existing subscribers. The desktop
+        // only needs the latest revision, even after a long AppKit stall.
+        if self.eval_state_tx.receiver_count() > 0 {
+            let _ = self.eval_state_tx.send(state.as_ref().clone());
+        }
+        state
+    }
+
+    pub fn latest_eval_state(&self) -> Arc<EvalStateSnapshot> {
+        self.latest_eval.borrow().clone()
+    }
+
+    pub fn watch_eval_state(&self) -> watch::Receiver<Arc<EvalStateSnapshot>> {
+        self.latest_eval.subscribe()
+    }
+
+    /// Cancel only read-only probes. A switch/rollback that already started
+    /// must finish its own verification under the guard protocol.
+    pub(super) async fn route_changed(&self, route: u64) {
+        let mut rx = self.watch_eval_state();
+        let _ = rx.wait_for(|s| s.route != route).await;
+    }
+
+    /// A tab can be left open while the same port is reassigned to another node.
+    /// Keep AI domain checks for probes which contact protected services.
+    pub(super) async fn run_diagnostic<T, F, Fut>(
+        &self,
+        contacts_ai: bool,
+        probe: F,
+    ) -> RouteResult<T>
+    where
+        F: FnOnce(Option<u16>) -> Fut,
+        Fut: Future<Output = RouteResult<T>>,
+    {
+        let (route, port) = {
+            let data = self.data.read().await;
+            let port = self.active_mixed_port_nonblocking();
+            if contacts_ai {
+                data.check_ai_probe(None, port)?;
+            }
+            (data.eval_route, port)
+        };
+        let result = tokio::select! {
+            biased;
+            _ = self.route_changed(route) => return Err(route_error()),
+            result = probe(port) => result,
+        };
+        if self.data.read().await.eval_route != route {
+            return Err(route_error());
+        }
+        result
+    }
+
+    pub fn spawn_ai_readiness_monitor(&self) -> tokio::task::JoinHandle<()> {
+        let app = self.clone();
+        tokio::spawn(async move {
+            let mut settle = true;
+            loop {
+                let mut requested = Instant::now();
+                // Startup and change notifications settle on the trailing edge,
+                // capped at SETTLE_MAX so continuous bursts cannot starve evaluation (I43).
+                if settle {
+                    let deadline = requested + SETTLE_MAX;
+                    loop {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        match tokio::time::timeout(
+                            SETTLE_QUIET.min(remaining),
+                            app.eval_trigger.notified(),
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                // Advance requested so a trigger after an earlier failure
+                                // can never coalesce onto that pre-trigger error (I43).
+                                requested = Instant::now();
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+                let snapshot = app.latest_eval_state();
+                if snapshot.interval_mins != 0 {
+                    let _ = app.run_eval(snapshot.route, requested, true).await;
+                }
+                let mins = app.latest_eval_state().interval_mins;
+                settle = tokio::select! {
+                    _ = app.eval_trigger.notified() => true,
+                    _ = tokio::time::sleep(Duration::from_secs(u64::from(mins) * 60)), if mins != 0 => false,
+                };
+            }
+        })
+    }
+
+    pub async fn probe_ai_readiness(&self) -> RouteResult<AiReadinessReport> {
+        self.run_eval(self.latest_eval_state().route, Instant::now(), false)
+            .await
+    }
+
+    async fn run_eval(
+        &self,
+        route: u64,
+        requested: Instant,
+        automatic: bool,
+    ) -> RouteResult<AiReadinessReport> {
+        let flight = self.eval_inflight.clone().lock_owned().await;
+        let (root, policy, mode, port) = {
+            let mut data = self.data.write().await;
+            if data.eval_route != route
+                || (automatic && data.state.settings.auto_eval_interval_mins == 0)
+            {
+                return Err(route_error());
+            }
+            if let Some((completed, outcome)) = &data.eval_completed_at
+                && *completed >= requested
+            {
+                outcome.clone()?;
+                return data.cached_ai_report.clone().ok_or_else(route_error);
+            }
+            let port = self.active_mixed_port_nonblocking();
+            if let Err(err) = data.check_ai_probe(None, port) {
+                data.last_eval_error = Some(err.message.clone());
+                self.publish_eval_locked(&mut data);
+                return Err(err);
+            }
+            data.eval_running = true;
+            data.last_eval_error = None;
+            self.publish_eval_locked(&mut data);
+            (
+                data.paths.root.clone(),
+                data.scoring_policy.policy.clone(),
+                data.state.settings.scoring_profile_mode,
+                port,
+            )
+        };
+        // A disappearing window, cancelled command, or task panic must not strand running=true.
+        let app = self.clone();
+        tokio::spawn(async move {
+            let mut running_guard = RunningGuard::new(app.clone(), flight);
+            let probe = async {
+                let keys = tokio::task::spawn_blocking(move || {
+                    let key = |name| {
+                        sync_backup::load_secret(&root, name)
+                            .ok()
+                            .flatten()
+                            .filter(|s| !s.trim().is_empty())
+                    };
+                    net_probe::ai::ThreatIntelKeys {
+                        ipapi_is_key: key("intel-ipapi-is-key"),
+                        abuseipdb_key: key("intel-abuseipdb-key"),
+                    }
+                })
+                .await
+                .map_err(|e| RouteError::new(FailureStage::StorageIo, e.to_string()))?;
+                let mut path = app.guard_path(route).await;
+                let report = ai_guard::observe(
+                    &mut path,
+                    net_probe::ai::probe_ai_readiness_with_options(port, &keys, &policy, mode),
+                )
+                .await?;
+                Ok((report, path))
+            };
+            let result = tokio::select! {
+                biased;
+                _ = app.route_changed(route) => Err(route_error()),
+                result = probe => result,
+            };
+            let mut data = app.data.write().await;
+            let result = if route != data.eval_route {
+                Err(route_error())
+            } else if let Ok((mut report, path)) = result {
+                let samples = ai_guard::samples(&report, path.as_ref());
+                if let Some(prev) = &data.cached_ai_report {
+                    net_probe::scoring::ScoringEngine::with_policy_and_mode(policy, mode)
+                        .stabilize_same_ip_report(prev, &mut report);
+                }
+                drop(data);
+                app.record_history_and_run_guard(&report, route, path, samples)
+                    .await;
+                data = app.data.write().await;
+                if data.eval_route == route {
+                    data.previous_ai_report = None;
+                    data.cached_ai_report = Some(report.clone());
+                    if app.ai_report_tx.receiver_count() > 0 {
+                        let _ = app.ai_report_tx.send(report.clone());
+                    }
+                    Ok(report)
+                } else {
+                    Err(route_error())
+                }
+            } else {
+                result.map(|(report, _)| report)
+            };
+            if data.eval_route == route {
+                if let Err(err) = &result {
+                    data.ai_guard.advice = None;
+                    data.consecutive_guard_breaches = 0;
+                    data.last_eval_error = Some(err.message.clone());
+                }
+                data.eval_completed_at = Some((
+                    Instant::now(),
+                    result.as_ref().map(|_| ()).map_err(Clone::clone),
+                ));
+            }
+            data.eval_running = false;
+            running_guard.disarm();
+            app.publish_eval_locked(&mut data);
+            result
+        })
+        .await
+        .map_err(|e| RouteError::new(FailureStage::NetProbe, e.to_string()))?
+    }
+}
+
+pub(super) fn route_error() -> RouteError {
+    RouteError::new(
+        FailureStage::NetProbe,
+        "Network route changed during evaluation",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::hint::black_box;
+
+    fn fixture() -> (tempfile::TempDir, Orchestrator) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = VaultPaths::from_root(dir.path().into()).unwrap();
+        (dir, Orchestrator::open_with_paths(paths).unwrap())
+    }
+
+    fn report() -> AiReadinessReport {
+        use serde_json::json;
+        let services: Vec<_> = ["openai","claude","gemini","antigravity"].map(|id| {
+            let endpoints = ["api","web","status"].map(|name| json!({
+                "name":name,"host":format!("{name}.{id}.test"),"reachable":true,"status_code":200,"latency_ms":240
+            }));
+            json!({"id":id,"name":id,"exit_ip":"203.0.113.12","exit_country_code":"SG","exit_colo":"SIN",
+                "ip_type":"Hosting","score_label":"OK","region_note":"SG","status":"ok",
+                "score_reasons":["one","two","three"],"endpoints":endpoints})
+        }).into();
+        serde_json::from_value(json!({
+            "via_proxy":true, "network_score":84,"risk_score":0,"risk_label":"ok",
+            "risk_reasons":[],"services":services,"env_consistency":{"notes":[]},
+            "generated_at":"2026-12-16T06:34:11Z"
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn slow_subscriber_catches_up_and_old_snapshot_is_immutable() {
+        let (_dir, app) = fixture();
+        let mut rx = app.watch_eval_state();
+        let mut data = app.data.write().await;
+        data.cached_ai_report = Some(report());
+        let old = app.publish_eval_locked(&mut data);
+        for _ in 0..100 {
+            app.invalidate_eval_route(&mut data);
+        }
+        let now = rx.borrow_and_update().clone();
+        assert_eq!(now.revision, old.revision + 100);
+        assert_eq!(now.route, 100);
+        assert!(now.report.is_none() && now.previous_report.is_some());
+        assert!(old.report.is_some() && old.previous_report.is_none());
+        assert!(Arc::ptr_eq(&now, &app.latest_eval_state()));
+    }
+
+    #[tokio::test]
+    async fn pause_or_route_change_while_queued_cannot_start_an_auto_probe() {
+        let (_dir, app) = fixture();
+        let requested = Instant::now();
+        app.set_eval_interval(0).await.unwrap();
+        assert!(app.run_eval(0, requested, true).await.is_err());
+        let mut data = app.data.write().await;
+        data.cached_ai_report = Some(report());
+        data.eval_completed_at = Some((Instant::now(), Ok(())));
+        app.publish_eval_locked(&mut data);
+        drop(data);
+        assert_eq!(
+            app.run_eval(0, requested, false)
+                .await
+                .unwrap()
+                .network_score,
+            84
+        );
+        app.invalidate_eval_network(&mut *app.data.write().await);
+        assert!(app.run_eval(0, requested, false).await.is_err());
+        assert!(!app.latest_eval_state().running);
+    }
+
+    #[tokio::test]
+    async fn rejects_a_route_change_even_in_the_final_probe_poll() {
+        let (_dir, app) = fixture();
+        let result = app
+            .run_diagnostic(false, |_| async {
+                app.invalidate_eval_network(&mut *app.data.write().await);
+                Ok(42)
+            })
+            .await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn stale_general_settings_preserve_dedicated_scoring_choice() {
+        use core_model::ScoringProfileMode::LowLatencyDev;
+        let (_dir, app) = fixture();
+        let stale = app.get_settings().await;
+        app.set_scoring_profile_mode(LowLatencyDev).await.unwrap();
+        let saved = app.update_settings(stale).await.unwrap();
+        assert_eq!(saved.scoring_profile_mode, LowLatencyDev);
+        assert_eq!(app.latest_eval_state().profile_mode, LowLatencyDev);
+    }
+
+    #[tokio::test]
+    async fn interval_update_reads_after_the_operation_lock() {
+        let (_dir, app) = fixture();
+        let op = app.op_lock.lock().await;
+        let mut write = std::pin::pin!(app.set_eval_interval(10));
+        tokio::select! {
+            biased;
+            _ = &mut write => panic!("settings changed without operation lock"),
+            _ = tokio::task::yield_now() => {}
+        }
+        app.data
+            .write()
+            .await
+            .edit_settings(|s| s.mixed_port = 23456)
+            .unwrap();
+        drop(op);
+        assert_eq!(write.await.unwrap().interval_mins, 10);
+        assert_eq!(app.get_settings().await.mixed_port, 23456);
+    }
+
+    #[tokio::test]
+    async fn running_guard_clears_eval_running_on_drop_without_disarm() {
+        let (_dir, app) = fixture();
+        {
+            let mut data = app.data.write().await;
+            data.eval_running = true;
+            app.publish_eval_locked(&mut data);
+        }
+        assert!(app.latest_eval_state().running);
+        {
+            let flight = app.eval_inflight.clone().lock_owned().await;
+            let _guard = RunningGuard::new(app.clone(), flight);
+        }
+        assert!(!app.latest_eval_state().running);
+        // A deferred reset keeps the single-flight permit until it has published.
+        let reader = app.data.read().await;
+        {
+            let flight = app.eval_inflight.clone().lock_owned().await;
+            let _guard = RunningGuard::new(app.clone(), flight);
+        }
+        assert!(app.eval_inflight.try_lock().is_err());
+        drop(reader);
+        let _next = app.eval_inflight.lock().await;
+        assert!(!app.latest_eval_state().running);
+    }
+
+    #[tokio::test]
+    #[ignore = "manual CPU microbenchmark, run with --release --ignored --nocapture"]
+    async fn bench_eval_snapshot() {
+        let (_dir, app) = fixture();
+        let mut data = app.data.write().await;
+        data.cached_ai_report = Some(report());
+        let published = app.publish_eval_locked(&mut data);
+        let baseline = Orchestrator::build_eval_state_locked(&data, published.revision);
+        let bytes = serde_json::to_vec(&baseline).unwrap();
+        assert_eq!(bytes, serde_json::to_vec(published.as_ref()).unwrap());
+        drop(data);
+        const N: u128 = 10_000;
+        let mut timings = [Vec::new(), Vec::new()];
+        for round in 0..11 {
+            for j in 0..2 {
+                let path = (round + j) % 2;
+                let start = std::time::Instant::now();
+                for _ in 0..N {
+                    if path == 0 {
+                        let data = app.data.read().await;
+                        black_box(Orchestrator::build_eval_state_locked(
+                            &data,
+                            published.revision,
+                        ));
+                    } else {
+                        black_box(app.latest_eval_state());
+                    }
+                }
+                timings[path].push(start.elapsed().as_nanos() as f64 / N as f64);
+            }
+        }
+        let [before, after] = timings.map(|mut v| {
+            v.sort_by(f64::total_cmp);
+            v[5]
+        });
+        println!(
+            "snapshot bytes={} before={before:.1}ns after={after:.1}ns ratio={:.2}",
+            bytes.len(),
+            before / after
+        );
+    }
+}

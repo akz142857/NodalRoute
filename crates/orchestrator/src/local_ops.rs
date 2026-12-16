@@ -1,5 +1,7 @@
-#[cfg(unix)]
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use core_model::{
     AppRouteAction, AppRouteRule, DnsCompareReport, FailureStage, FirewallStatus, KernelState,
@@ -10,6 +12,71 @@ use core_model::{
 };
 
 use crate::{LOCAL_CACHE_TTL, LocalOverviewBundle, Orchestrator, vault};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    dev: u64,
+}
+
+impl FileStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+        }
+    }
+
+    fn of(path: &std::path::Path) -> std::io::Result<Self> {
+        Ok(Self::from_metadata(&std::fs::metadata(path)?))
+    }
+}
+
+/// Caches compiled `RuntimeProtectedDns` per runtime config file identity so periodic
+/// link checks and DNS comparisons avoid re-reading and parsing multi-MB sing-box configs.
+#[derive(Default)]
+pub(crate) struct RuntimeDnsCache {
+    entries: Mutex<HashMap<PathBuf, (FileStamp, Arc<singbox_compiler::RuntimeProtectedDns>)>>,
+}
+
+impl RuntimeDnsCache {
+    fn get_if_unchanged(
+        &self,
+        path: &std::path::Path,
+        stamp: FileStamp,
+    ) -> Option<Arc<singbox_compiler::RuntimeProtectedDns>> {
+        self.entries
+            .lock()
+            .ok()?
+            .get(path)
+            .filter(|(cached, _)| *cached == stamp)
+            .map(|(_, dns)| dns.clone())
+    }
+
+    fn insert(
+        &self,
+        path: PathBuf,
+        stamp: FileStamp,
+        dns: Arc<singbox_compiler::RuntimeProtectedDns>,
+    ) {
+        if let Ok(mut map) = self.entries.lock() {
+            if map.len() >= 8 && !map.contains_key(&path) {
+                map.clear();
+            }
+            map.insert(path, (stamp, dns));
+        }
+    }
+}
 
 const LAUNCH_AGENT_LABEL: &str = "com.claycosmos.nodalroute";
 
@@ -641,22 +708,44 @@ impl Orchestrator {
             (g.eval_route, self.active_mixed_port_nonblocking(), files)
         };
         if !files.is_empty() {
-            let name = host.to_owned();
-            tokio::task::spawn_blocking(move || {
-                for path in files {
-                    let doc = vault::load_json_or_default::<Option<serde_json::Value>>(&path)
-                        .ok()
-                        .flatten()
-                        .filter(|v| v.is_object())
-                        .ok_or_else(changed)?;
-                    if singbox_compiler::protected_in_runtime(&doc, &name) {
+            let mut misses = Vec::new();
+            for path in files {
+                let stamp = FileStamp::of(&path).map_err(|_| changed())?;
+                if let Some(dns) = self.runtime_dns_cache.get_if_unchanged(&path, stamp) {
+                    if dns.is_protected(host) {
                         return Err(denied());
                     }
+                } else {
+                    misses.push((path, stamp));
                 }
-                Ok(())
-            })
-            .await
-            .map_err(|_| changed())??;
+            }
+            if !misses.is_empty() {
+                let name = host.to_owned();
+                let cache = self.runtime_dns_cache.clone();
+                tokio::task::spawn_blocking(move || {
+                    for (path, _) in misses {
+                        let mut file = std::fs::File::open(&path).map_err(|_| changed())?;
+                        let before = FileStamp::from_metadata(&file.metadata().map_err(|_| changed())?);
+                        let mut bytes = Vec::with_capacity(before.len as usize);
+                        std::io::Read::read_to_end(&mut file, &mut bytes).map_err(|_| changed())?;
+                        let after = FileStamp::from_metadata(&file.metadata().map_err(|_| changed())?);
+                        let dns = Arc::new(
+                            singbox_compiler::RuntimeProtectedDns::from_bytes(&bytes)
+                                .ok_or_else(changed)?,
+                        );
+                        let protected = dns.is_protected(&name);
+                        if before == after {
+                            cache.insert(path, before, dns);
+                        }
+                        if protected {
+                            return Err(denied());
+                        }
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|_| changed())??;
+            }
         }
         if self.data.read().await.eval_route != epoch {
             return Err(changed());
@@ -825,6 +914,85 @@ mod tests {
             orch.public_probe_context("notold.example.org")
                 .await
                 .is_ok()
+        );
+        // Modifying the runtime config on disk must immediately invalidate RuntimeDnsCache.
+        let updated = serde_json::json!({"dns":{"rules":[
+            {"domain_suffix":["notold.example.org"],"server":"nodalroute-internal-dns"}
+        ]}});
+        vault::save_json_atomic(&paths.run_dir.join("demo.tun.json"), &updated).unwrap();
+        assert!(
+            orch.public_probe_context("notold.example.org")
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "manual CPU microbenchmark, run with --release --ignored --nocapture"]
+    async fn bench_public_probe_context() {
+        use std::hint::black_box;
+        let root = tempfile::tempdir().unwrap();
+        let paths = vault::VaultPaths::from_root(root.path().into()).unwrap();
+        let orch = Orchestrator::open_with_paths(paths.clone()).unwrap();
+        let rules: Vec<_> = (0..2_000)
+            .map(|i| serde_json::json!({"domain_suffix": format!("svc-{i}.example.net"), "outbound": "proxy"}))
+            .collect();
+        let doc = serde_json::json!({
+            "dns": {"rules": [
+                {"domain_suffix": ["corp.internal.example", "lan.home.arpa"], "server": "nodalroute-internal-dns"},
+                {"domain": ["printer.example.org"], "server": "hosts-dns"}
+            ]},
+            "outbounds": (0..100).map(|i| serde_json::json!({"tag": format!("node-{i}"), "type": "socks", "server": "127.0.0.1", "server_port": 1080 + i})).collect::<Vec<_>>(),
+            "route": {"rules": rules}
+        });
+        let config_path = paths.run_dir.join("bench.tun.json");
+        vault::save_json_atomic(&config_path, &doc).unwrap();
+        {
+            let mut g = orch.data.write().await;
+            g.state.active_profile_id = Some("bench".into());
+            g.snapshot.tun = TunState::Active {
+                interface_name: "utun9".into(),
+                stack: "mixed".into(),
+                provider: "test".into(),
+                pid: None,
+                mixed_port: None,
+                profile_id: Some("bench".into()),
+            };
+        }
+        // Warm RuntimeDnsCache once
+        assert!(orch.public_probe_context("www.apple.com").await.is_ok());
+
+        const N: u128 = 200;
+        let mut timings = [Vec::new(), Vec::new()];
+        for round in 0..9 {
+            for j in 0..2 {
+                let path = (round + j) % 2;
+                let start = std::time::Instant::now();
+                for _ in 0..N {
+                    if path == 0 {
+                        let parsed = vault::load_json_or_default::<Option<serde_json::Value>>(
+                            &config_path,
+                        )
+                        .unwrap()
+                        .unwrap();
+                        black_box(singbox_compiler::protected_in_runtime(
+                            &parsed,
+                            "www.apple.com",
+                        ));
+                    } else {
+                        black_box(orch.public_probe_context("www.apple.com").await.unwrap());
+                    }
+                }
+                timings[path].push(start.elapsed().as_nanos() as f64 / N as f64);
+            }
+        }
+        let [before, after] = timings.map(|mut v| {
+            v.sort_by(f64::total_cmp);
+            v[4]
+        });
+        println!(
+            "public_probe_context before={before:.1}ns after={after:.1}ns ratio={:.2}",
+            before / after
         );
     }
 

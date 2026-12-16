@@ -1,4 +1,5 @@
 import { isWindows, modifier, primaryKey, shortcut } from "../platform";
+import { experiences } from "../experience";
 import { english } from "../en";
 import { tr, useLanguage } from "../interface";
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -42,7 +43,8 @@ type Category = typeof categories[number]["id"];
 const groups = [...new Set(categories.map(item => item.group))];
 // Keep the active search valid when the language changes.
 const searchText = new Map(categories.map(c => [
-  c.id, [c.title, c.group, c.keywords].flatMap(key => [key, english[key]]).join(" ").toLowerCase(),
+  c.id, [c.title, c.group, c.keywords, ...(c.id === "general" ? ["体验模式" as const, ...experiences.map(p => p.label)] : [])]
+    .flatMap(key => [key, english[key]]).join(" ").toLowerCase(),
 ]));
 
 function validate(s: AppSettings): { page: Category; message: string } | null {

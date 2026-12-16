@@ -223,7 +223,7 @@ pub async fn inspect_tls_cert(host_raw: &str, port: u16) -> RouteResult<TlsInspe
     let mut issuer = None;
     let mut not_before = None;
     let mut not_after = None;
-    let mut san_domains = Vec::new();
+    let mut san = SubjectAltNames::default();
 
     const BEGIN_CERT: &str = "-----BEGIN CERTIFICATE-----";
     const END_CERT: &str = "-----END CERTIFICATE-----";
@@ -239,8 +239,8 @@ pub async fn inspect_tls_cert(host_raw: &str, port: u16) -> RouteResult<TlsInspe
                 "-subject",
                 "-issuer",
                 "-dates",
-                "-ext",
-                "subjectAltName",
+                // macOS LibreSSL has no `-ext`; `-text` carries the SAN extension.
+                "-text",
             ])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -254,39 +254,26 @@ pub async fn inspect_tls_cert(host_raw: &str, port: u16) -> RouteResult<TlsInspe
             if let Ok(Ok(xout)) =
                 tokio::time::timeout(Duration::from_secs(4), child.wait_with_output()).await
             {
-                let xtxt = String::from_utf8_lossy(&xout.stdout);
-                for line in xtxt.lines() {
-                    let t = line.trim();
-                    if let Some(v) = t.strip_prefix("subject=") {
-                        subject = Some(v.trim().to_string());
-                    } else if let Some(v) = t.strip_prefix("issuer=") {
-                        issuer = Some(v.trim().to_string());
-                    } else if let Some(v) = t.strip_prefix("notBefore=") {
-                        not_before = Some(v.trim().to_string());
-                    } else if let Some(v) = t.strip_prefix("notAfter=") {
-                        not_after = Some(v.trim().to_string());
-                    } else if t.contains("DNS:") {
-                        for part in t.split(',') {
-                            if let Some(dom) = part.trim().strip_prefix("DNS:")
-                                && san_domains.len() < 12
-                            {
-                                san_domains.push(dom.trim().to_string());
-                            }
-                        }
-                    }
-                }
+                let fields = parse_x509_text(&String::from_utf8_lossy(&xout.stdout));
+                subject = fields.subject;
+                issuer = fields.issuer;
+                not_before = fields.not_before;
+                not_after = fields.not_after;
+                san = fields.san;
             }
         }
     }
 
     // Verify peer hostname against certificate SANs (or CN fallback), because macOS
     // LibreSSL `s_client` checks CA chain without checking hostname by default.
-    if verify_ok && !cert_matches_host(&host, &san_domains, subject.as_deref()) {
+    if verify_ok && !cert_matches_host(&host, &san, subject.as_deref()) {
         verify_ok = false;
         verify_message = format!("证书域名不匹配目标主机 {host}（可能存在 MITM 或证书错配）");
     }
 
     let ok = subject.is_some() || tls_version.is_some();
+    // Display at most 12 names; matching above always uses the complete list.
+    let san_domains: Vec<String> = san.dns.into_iter().take(12).collect();
 
     Ok(TlsInspectReport {
         host,
@@ -518,9 +505,62 @@ fn dns_pattern_matches(pattern: &str, host: &str) -> bool {
     false
 }
 
-fn cert_matches_host(host: &str, san_domains: &[String], subject: Option<&str>) -> bool {
-    if !san_domains.is_empty() {
-        return san_domains.iter().any(|san| dns_pattern_matches(san, host));
+#[derive(Default)]
+struct SubjectAltNames {
+    dns: Vec<String>,
+    ips: Vec<std::net::IpAddr>,
+}
+
+#[derive(Default)]
+struct X509Fields {
+    subject: Option<String>,
+    issuer: Option<String>,
+    not_before: Option<String>,
+    not_after: Option<String>,
+    san: SubjectAltNames,
+}
+
+/// Parses `openssl x509 -noout -subject -issuer -dates -text`. Only the line that
+/// follows the SAN extension header is read as names, never other `DNS:` text.
+fn parse_x509_text(text: &str) -> X509Fields {
+    let mut out = X509Fields::default();
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        let t = line.trim();
+        if let Some(v) = t.strip_prefix("subject=") {
+            out.subject.get_or_insert_with(|| v.trim().to_string());
+        } else if let Some(v) = t.strip_prefix("issuer=") {
+            out.issuer.get_or_insert_with(|| v.trim().to_string());
+        } else if let Some(v) = t.strip_prefix("notBefore=") {
+            out.not_before = Some(v.trim().to_string());
+        } else if let Some(v) = t.strip_prefix("notAfter=") {
+            out.not_after = Some(v.trim().to_string());
+        } else if t.starts_with("X509v3 Subject Alternative Name")
+            && let Some(names) = lines.next()
+        {
+            for part in names.split(',') {
+                let part = part.trim();
+                if let Some(dns) = part.strip_prefix("DNS:") {
+                    out.san.dns.push(dns.trim().to_string());
+                } else if let Some(ip) = part.strip_prefix("IP Address:")
+                    && let Ok(ip) = ip.trim().parse()
+                {
+                    out.san.ips.push(ip);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// RFC 6125: an IP target matches only IP SANs. A DNS target matches DNS SANs,
+/// and the subject CN only when the certificate has no SAN at all.
+fn cert_matches_host(host: &str, san: &SubjectAltNames, subject: Option<&str>) -> bool {
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        return san.ips.contains(&ip);
+    }
+    if !san.dns.is_empty() || !san.ips.is_empty() {
+        return san.dns.iter().any(|name| dns_pattern_matches(name, host));
     }
     if let Some(subj) = subject {
         for part in subj.split([',', '/']) {
@@ -547,9 +587,43 @@ mod tests {
         assert_eq!(sanitize_host("2606:4700:4700::1111").unwrap(), "2606:4700:4700::1111");
         assert_eq!(sanitize_host("[2606:4700:4700::1111]:443").unwrap(), "2606:4700:4700::1111");
         assert_eq!(sanitize_host("https://example.com:8443/path").unwrap(), "example.com");
-        assert!(cert_matches_host("api.example.com", &["*.example.com".into()], None));
-        assert!(!cert_matches_host("a.b.example.com", &["*.example.com".into()], None));
-        assert!(!cert_matches_host("target.example", &["attacker.example".into()], None));
+        let dns = |names: &[&str]| SubjectAltNames {
+            dns: names.iter().map(|n| n.to_string()).collect(),
+            ips: Vec::new(),
+        };
+        assert!(cert_matches_host("api.example.com", &dns(&["*.example.com"]), None));
+        assert!(!cert_matches_host("a.b.example.com", &dns(&["*.example.com"]), None));
+        assert!(!cert_matches_host("target.example", &dns(&["attacker.example"]), None));
+    }
+
+    #[test]
+    fn libressl_text_output_yields_full_san_and_ip_matching() {
+        // Shape of macOS LibreSSL 3.3 `x509 -noout -subject -issuer -dates -text`.
+        let mut names: Vec<String> = (0..40).map(|i| format!("DNS:*.svc{i}.example")).collect();
+        names.push("DNS:*.youtube.com".into());
+        let text = format!(
+            "subject= /CN=*.google.com\nissuer= /C=US/O=Google Trust Services/CN=WR2\n\
+             notBefore=Nov 30 08:34:09 2026 GMT\nnotAfter=Feb 22 08:34:08 2027 GMT\n\
+             Certificate:\n        X509v3 extensions:\n\
+             \x20           X509v3 CRL Distribution Points:\n                URI:http://c.example/DNS:evil.example\n\
+             \x20           X509v3 Subject Alternative Name: \n                {}\n",
+            names.join(", ")
+        );
+        let fields = parse_x509_text(&text);
+        assert_eq!(fields.subject.as_deref(), Some("/CN=*.google.com"));
+        assert_eq!(fields.not_after.as_deref(), Some("Feb 22 08:34:08 2027 GMT"));
+        assert_eq!(fields.san.dns.len(), 41);
+        // The 41st SAN still matches; display truncation must not cause a MITM alarm.
+        assert!(cert_matches_host("www.youtube.com", &fields.san, fields.subject.as_deref()));
+        assert!(!cert_matches_host("evil.example", &fields.san, None));
+
+        let ip = parse_x509_text(
+            "X509v3 Subject Alternative Name: \n    DNS:cloudflare-dns.com, IP Address:1.1.1.1, \
+             IP Address:2606:4700:4700:0:0:0:0:1001\n",
+        );
+        assert!(cert_matches_host("1.1.1.1", &ip.san, None));
+        assert!(cert_matches_host("2606:4700:4700::1001", &ip.san, None));
+        assert!(!cert_matches_host("1.0.0.2", &ip.san, Some("CN=1.0.0.2")));
     }
 
     #[test]

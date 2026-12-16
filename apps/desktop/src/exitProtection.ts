@@ -23,8 +23,8 @@ type Note = { at: number; type: "denied" | "direct" | "mixed" | "changed" | "lea
 export function describe(note: Note) {
   if (note.type === "denied") {
     const name = serviceNames[note.affected[0]].split(" · ")[0];
-    return note.mode === "confirm" ? tr("已拦截 {0} 连接，无法保证走代理。需要时可在「AI 出口保护」临时放行。", name) :
-      tr("已拦截 {0} 连接，无法保证走代理。请在「AI 出口保护」检查分流。", name);
+    return note.mode === "confirm" ? tr("已拦截 {0} 连接，无法保证走代理。需要时可在「出口保护」临时放行。", name) :
+      tr("已拦截 {0} 连接，无法保证走代理。请在「出口保护」检查分流。", name);
   }
   if (note.type === "lease") return tr("已临时放行，原有分流规则仍然生效。");
   if (note.type === "restored") return tr("临时放行已结束。");
@@ -32,7 +32,7 @@ export function describe(note: Note) {
   if (note.type === "uncertain") return tr("无法核实保护状态，请检查内核。");
   const reason = note.type === "direct" ? tr("预计直连") : tr("策略组含直连或未知出口");
   const action = note.mode === "notify" ? tr("仅提示，连接不受影响") :
-    note.mode === "confirm" ? tr("新连接将被拒绝，可在「AI 出口保护」临时放行") : tr("将拦截匹配的新连接");
+    note.mode === "confirm" ? tr("新连接将被拒绝，可在「出口保护」临时放行") : tr("将拦截匹配的新连接");
   return reason + " · " + action;
 }
 
@@ -69,7 +69,7 @@ export function useExitProtection(snapshot: RuntimeSnapshot, viewing: boolean) {
     setHistory(prev => [note, ...prev.slice(0, 19)]);
     if (viewingRef.current || (note.at - lastToast.current < 3000 && note.type !== "uncertain" && note.type !== "denied")) return;
     lastToast.current = note.at;
-    pushToast(tr("AI 出口保护") + "\n" + describe(note), { tone: note.type === "restored" || note.type === "lease" ? "info" : "warning" });
+    pushToast(tr("出口保护") + "\n" + describe(note), { tone: note.type === "restored" || note.type === "lease" ? "info" : "warning" });
   }, []);
   const [unread, setUnread] = useState(false);
   useEffect(() => { if (viewing) setUnread(false); }, [viewing]);

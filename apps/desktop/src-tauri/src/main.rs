@@ -1483,11 +1483,13 @@ fn main() {
             tauri::async_runtime::spawn(async move {
                 let _ = o_init.initialize_and_reconcile().await;
                 reg_init.request_rebuild();
+                // These helpers call tokio::spawn. Tauri's synchronous setup
+                // callback runs on the AppKit thread, outside the Tokio runtime.
+                let _retention = o_init.spawn_retention();
+                let _sched = o_init.spawn_subscription_scheduler();
+                let _upd = o_init.spawn_kernel_auto_updater();
+                let _eval = o_init.spawn_ai_readiness_monitor();
             });
-            let _retention = o1.spawn_retention();
-            let _sched = o1.spawn_subscription_scheduler();
-            let _upd = o1.spawn_kernel_auto_updater();
-            let _eval = o1.spawn_ai_readiness_monitor();
 
             let (net_tx, mut net_rx) = tokio::sync::mpsc::unbounded_channel();
             macos_net::watcher::spawn_network_watcher(net_tx);

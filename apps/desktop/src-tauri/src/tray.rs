@@ -456,7 +456,7 @@ pub async fn rebuild_tray_menu(
     if let Ok(item) = MenuItem::with_id(
         app,
         "exit_guard",
-        label("AI 出口保护…", "AI Exit Guard…"),
+        label("出口保护…", "Exit Guard…"),
         true,
         None::<&str>,
     ) {
@@ -658,7 +658,7 @@ pub fn setup_tray(
     reg.spawn_menu_worker(app.clone(), orch.clone());
 
     let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
-    let exit_guard = MenuItem::with_id(app, "exit_guard", "AI 出口保护…", true, None::<&str>)?;
+    let exit_guard = MenuItem::with_id(app, "exit_guard", "出口保护…", true, None::<&str>)?;
     let copy_env_item = MenuItem::with_id(app, "copy_env", "复制环境变量", true, None::<&str>)?;
     let login_item = CheckMenuItem::with_id(
         app,

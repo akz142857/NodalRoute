@@ -361,7 +361,7 @@ export function formatError(err: unknown): string {
       return e.message;
     }
     if (!e.rolled_back && !e.detail && typeof e.message === "string" &&
-        /^(AI 出口保护|请至少选择一项 AI|网络状态已变化|请先关闭 TUN 再修改保护|修改保护规则|当前网络或策略|内核未确认|无法确认临时放行|请重新启动 TUN)/.test(e.message)) {
+        /^(出口保护|请至少选择一项 AI|网络状态已变化|请先关闭 TUN 再修改保护|修改保护规则|当前网络或策略|内核未确认|无法确认临时放行|请重新启动 TUN)/.test(e.message)) {
       return statusLabel(e.message);
     }
     const rb = e.rolled_back ? tr(" (已自动回滚至上一可用版)") : "";

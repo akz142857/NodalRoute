@@ -203,7 +203,7 @@ pub fn mode_name(mode: RoutingMode) -> &'static str {
 fn invalid() -> RouteError {
     RouteError::new(
         FailureStage::SchemaGuard,
-        "AI 出口保护无法安全处理此配置的路由条件，请检查分流覆写。",
+        "出口保护无法安全处理此配置的路由条件，请检查分流覆写。",
     )
 }
 

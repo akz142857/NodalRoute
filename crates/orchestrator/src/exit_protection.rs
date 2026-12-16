@@ -171,7 +171,7 @@ impl State {
     pub fn load(paths: &VaultPaths) -> RouteResult<Self> {
         let policy: Policy = vault::load_json_or_default(&paths.root.join(FILE))?;
         if policy.services.is_empty() {
-            return Err(error("AI 出口保护需要至少一个服务。"));
+            return Err(error("出口保护需要至少一个服务。"));
         }
         Ok(Self {
             policy,
@@ -227,11 +227,11 @@ impl OrchestratorData {
             return Ok(());
         }
         if direct_host.is_some() {
-            return Err(error("AI 出口保护已暂停该域名的直连对比测试。"));
+            return Err(error("出口保护已暂停该域名的直连对比测试。"));
         }
         if port.is_none() || state.uncertain || active.is_none_or(|p| p.policy != state.policy) {
             return Err(error(
-                "AI 出口保护已暂停直连检测，请先启动内核并应用保护策略。",
+                "出口保护已暂停直连检测，请先启动内核并应用保护策略。",
             ));
         }
         Ok(())

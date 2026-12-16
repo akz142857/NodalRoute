@@ -116,7 +116,7 @@ const mainNavItems = [
   { key: "diagnostics", label: "网络检测", kbd: "⌘5", icon: <ShieldCheck className="h-4 w-4" /> },
   { key: "local", label: "本地网络", kbd: "⌘6", icon: <Radar className="h-4 w-4" /> },
   { key: "activity", label: "网络活动", kbd: "⌘7", icon: <Activity className="h-4 w-4" /> },
-  { key: "exit", label: "AI 出口保护", kbd: "⌘9", icon: <ShieldHalf className="h-4 w-4" /> },
+  { key: "exit", label: "出口保护", kbd: "⌘9", icon: <ShieldHalf className="h-4 w-4" /> },
 ] as const;
 
 const buddyTab = { key: "buddies", label: "路由伙伴", kbd: "⌘8" } as const;

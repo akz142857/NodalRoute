@@ -62,13 +62,16 @@ async fn read_json<T: serde::de::DeserializeOwned + Send + 'static>(
 }
 
 fn connection_port(meta: &Value) -> String {
-    let v = &meta["destinationPort"];
+    port_number(&meta["destinationPort"])
+        .map(|p| p.to_string())
+        .unwrap_or_default()
+}
+
+fn port_number(v: &Value) -> Option<u16> {
     v.as_str()
         .and_then(|s| s.parse::<u16>().ok())
         .or_else(|| v.as_u64().and_then(|n| u16::try_from(n).ok()))
         .filter(|p| *p > 0)
-        .map(|p| p.to_string())
-        .unwrap_or_default()
 }
 
 // Visit one record at a time. The overview never builds the metadata tree or chains.
@@ -77,6 +80,36 @@ fn connection_port(meta: &Value) -> String {
 struct Summary {
     #[serde(default, deserialize_with = "count_connections")]
     connections: usize,
+}
+
+// Only the fields needed to identify a monitor socket. Do not copy process
+// names, traffic counters or routing rules into the monitor.
+#[derive(serde::Deserialize)]
+pub struct ProbeConnection {
+    pub metadata: Option<ProbeMetadata>,
+    pub chains: Option<Vec<String>>,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ProbeMetadata {
+    pub network: String,
+    #[serde(rename = "type")]
+    pub inbound: String,
+    pub host: Option<String>,
+    #[serde(rename = "destinationIP")]
+    pub destination_ip: Option<String>,
+    #[serde(rename = "sourceIP")]
+    pub source_ip: String,
+    #[serde(deserialize_with = "read_port")]
+    pub source_port: u16,
+    #[serde(deserialize_with = "read_port")]
+    pub destination_port: u16,
+}
+
+fn read_port<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
+    let value = <Value as serde::Deserialize>::deserialize(d)?;
+    Ok(port_number(&value).unwrap_or(0))
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -422,6 +455,15 @@ impl ClashApiClient {
     pub async fn get_connection_count(&self) -> RouteResult<usize> {
         let Summary { connections } = self.fetch_connections().await?;
         Ok(connections)
+    }
+
+    pub async fn probe_connections(&self) -> RouteResult<Vec<ProbeConnection>> {
+        #[derive(serde::Deserialize)]
+        struct Rows {
+            connections: Option<Vec<ProbeConnection>>,
+        }
+        let rows: Rows = self.fetch_connections().await?;
+        Ok(rows.connections.unwrap_or_default())
     }
 
     pub async fn get_connections(&self) -> RouteResult<ConnectionsSnapshot> {

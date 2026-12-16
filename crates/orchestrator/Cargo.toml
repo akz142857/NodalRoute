@@ -15,6 +15,7 @@ sync-backup = { path = "../sync-backup" }
 chrono.workspace = true
 dirs.workspace = true
 hex.workspace = true
+hyper-util = { version = "0.1", features = ["client-legacy"] }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

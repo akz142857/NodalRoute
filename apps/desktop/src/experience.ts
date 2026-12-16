@@ -18,9 +18,7 @@ export interface ExperiencePolicy {
   tones: Scale<Tone>;
   latency: readonly [number, Grade][];
   jitter: readonly [number, Grade][];
-  minScore: readonly [number, Grade][];
   missingJitterCap: Grade;
-  noResponse: Grade;
   sustainedJitter?: { above: number; cap: Grade };
   weights: readonly number[]; // newest first
   downgradeSamples: number;
@@ -38,13 +36,12 @@ export const experiences: readonly ExperiencePolicy[] = [
       checking: "正在检测出口网络和 AI 服务…",
       manual: "自动评估已关闭，点击「立即刷新」开始检测。",
     },
-    labels: ["未测", "连接异常", "有波动", "正常", "良好", "畅快"],
+    labels: ["状态未知", "连接异常", "有波动", "正常", "良好", "畅快"],
     tones: ["neutral", "red", "amber", "teal", "green", "emerald"],
     latency: [[350, 4], [800, 3], [1500, 2]],
     jitter: [[35, 4], [80, 3]],
     sustainedJitter: { above: 150, cap: 2 },
-    minScore: [],
-    missingJitterCap: 4, noResponse: 2,
+    missingJitterCap: 4,
     weights: [3, 2, 1], downgradeSamples: 2, maxGradeAdjustment: 1,
     repeatAlertMs: 15 * 60_000, advisoryTone: "warning",
   },
@@ -56,12 +53,11 @@ export const experiences: readonly ExperiencePolicy[] = [
       checking: "正在后台自动执行 5 层实证检测（WAF 挑战 / 商业风险库 / PTR / 13 源 DNSBL / 延迟抖动）...",
       manual: "已关闭自动评估，点击上方「立即刷新」手动执行一次 5 层实证体检。",
     },
-    labels: ["未测", "恶劣", "较差", "尚可", "良好", "极佳"],
+    labels: ["状态未知", "连接异常", "较差", "尚可", "良好", "极佳"],
     tones: ["neutral", "red", "amber", "lime", "green", "emerald"],
-    latency: [[250, 4], [500, 3], [900, 2], [1500, 1]],
-    jitter: [[12, 4], [35, 3], [80, 2], [150, 1]],
-    minScore: [[95, 4], [85, 3], [70, 2], [50, 1]],
-    missingJitterCap: 4, noResponse: 1,
+    latency: [[250, 4], [500, 3], [900, 2]],
+    jitter: [[12, 4], [35, 3], [80, 2]],
+    missingJitterCap: 4,
     weights: [1], downgradeSamples: 1, maxGradeAdjustment: 0, repeatAlertMs: 0,
   },
 ];

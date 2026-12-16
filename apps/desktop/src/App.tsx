@@ -200,6 +200,11 @@ export default function App() {
   const [tailscaleSummary, setTailscaleSummary] = useState<TailscaleStatusReport | null>(null);
   const [stealthSummary, setStealthSummary] = useState<StealthAuditReport | null>(null);
   const [activityNavNonce, setActivityNavNonce] = useState(0);
+  const [doctorRequest, requestDoctor] = useState(0);
+  const openDoctor = useCallback(() => {
+    requestDoctor(n => n + 1);
+    goTab("activity");
+  }, [goTab]);
   const [windowVisible, setWindowVisible] = useState<boolean>(() => !document.hidden);
   const connectionSession = runningSession(snapshot);
   const telemetryKey = telemetrySession(snapshot);
@@ -980,6 +985,7 @@ export default function App() {
               onDownloadKernel={handleDownloadKernel}
               onGoProfiles={goSubscriptions}
               onGoDiagnostics={openDiagnostics}
+              onGoDoctor={openDoctor}
               localNetSummary={localNetSummary}
               tailscaleSummary={tailscaleSummary}
               stealthSummary={stealthSummary}
@@ -1095,6 +1101,8 @@ export default function App() {
                   onToggleHideIp={toggleHideIp}
                   onRefresh={pollConnections}
                   onTabChange={setActivityTab}
+                  requestedSubtab={doctorRequest ? "doctor" : undefined}
+                  navNonce={doctorRequest}
                   onClearLogs={clearLogs}
                   onPanicReset={requestPanicReset}
                   onNotify={notify}

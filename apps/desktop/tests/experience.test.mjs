@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { resolveExperience, repeatAdvisory } from "../src/experience.ts";
-import { recordSample, linkQuality, fresh } from "../src/quality.ts";
+import { recordSample, linkQuality, linkState, fresh } from "../src/quality.ts";
 import { snapshotOrder } from "../src/snapshotOrder.ts";
 
 const daily = resolveExperience(null);
@@ -17,36 +17,40 @@ function probe(i, latency, jitter = 5, extra = {}) {
 }
 const append = (samples, report) => recordSample(samples, report, 5);
 
-test("fallback, isolated spike, bounded adjustment, sustained jitter, quick recovery", () => {
+const timing = (latency_ms, variation_ms = 5, partial = false) => ({latency_ms, variation_ms, partial});
+
+test("fallback, isolated spike, bounded adjustment, sustained variation, quick recovery", () => {
   assert.equal(daily.id, "daily");
   assert.equal(resolveExperience("unsupported"), daily);
-  let history = append([], probe(0, 180));
+  let history = [timing(180)];
   assert.equal(linkQuality(daily, history).grade, 5);
-  const spike = probe(1, 1065, 225);
-  assert.equal(linkQuality(daily, append([], spike)).grade, 3);
-  history = append(history, spike);
-  assert.equal(append(history, spike), history);
+  const spike = timing(1065, 225);
+  assert.equal(linkQuality(daily, [spike]).grade, 3);
+  history.unshift(spike);
   assert.equal(linkQuality(daily, history).average, 711);
   assert.equal(linkQuality(daily, history).grade, 4);
-  assert.equal(linkQuality(pro, history).grade, 1);
+  assert.equal(linkQuality(pro, history).grade, 2);
   assert.equal(linkQuality(pro, history).average, null);
-  assert.equal(spike.avg_latency_ms, 1065);
-  history = append(history, probe(2, 900, 180));
+  history.unshift(timing(900, 180));
   assert.equal(linkQuality(daily, history).grade, 2);
-  history = append(history, probe(3, 200));
+  history.unshift(timing(200));
   assert.equal(linkQuality(daily, history).grade, 5);
   assert.equal(linkQuality(daily, history).average, 578);
-  assert.equal(linkQuality(daily, append(history, probe(4, 4000))).grade, 3);
+  assert.equal(linkQuality(daily, [timing(4000), ...history]).grade, 3);
 });
 
-test("professional thresholds include boundary values and exclude unrelated scores", () => {
+test("professional thresholds exclude unrelated scores and reserve red for faults", () => {
   for (const [latency, jitter, score, grade] of [
     [250, 12, 95, 5], [251, 12, 95, 4], [500, 35, 85, 4], [500, 36, 85, 3],
-    [900, 80, 70, 3], [901, 80, 70, 2], [1500, 150, 50, 2], [1501, 150, 50, 1],
-    [180, 5, 49, 1], [180, null, 98, 4], [null, 12, 97, 0], [180, -1, 98, 0],
+    [900, 80, 70, 3], [901, 80, 70, 2], [1500, 150, 50, 2], [1501, 150, 50, 2],
+    [180, 5, 49, 5], [180, null, 98, 4], [null, 12, 97, 0], [180, -1, 98, 0],
   ]) {
-    const report = probe(0, latency, jitter, { network_score: 15, network_breakdown: { link_quality_score: score } });
-    assert.equal(linkQuality(pro, append([], report)).grade, grade);
+    const sample = {...timing(latency, jitter), network_score: 15, network_breakdown: { link_quality_score: score }};
+    assert.equal(linkQuality(pro, [sample]).grade, grade);
+  }
+  for (const policy of [daily, pro]) {
+    assert.equal(linkQuality(policy, [timing(100, 1, true)]).grade, 3);
+    assert.equal(linkQuality(policy, []).grade, 0);
   }
 });
 
@@ -60,19 +64,37 @@ test("history excludes stale reports, mixed measurement sources and path changes
   }
 });
 
-test("confirmed monitor failures override pending and healthy reports in either mode", () => {
-  const good = append([], probe(0, 120));
-  for (const mode of [daily, pro]) {
-    for (const failure of ["port_unavailable", "proxy_failed", "both_failed"]) {
-      assert.equal(linkQuality(mode, [], failure).grade, 1);
-      assert.equal(linkQuality(mode, good, failure).grade, 1);
-    }
-    assert.equal(linkQuality(mode, good, "direct_failed").grade, 5);
-    assert.equal(linkQuality(mode, []).grade, 0);
-  }
-  const failed = append(good, probe(1, null, null, { services: [{ endpoints: [{ reachable: false }] }] }));
-  assert.equal(linkQuality(daily, failed).grade, 2);
-  assert.equal(linkQuality(pro, failed).grade, 1);
+test("monitor freshness, source, runtime errors and paused state take precedence", () => {
+  const now = Date.parse(time(0));
+  const snap = {kernel_ready:true,kernel:{status:"running",mixed_port:7890,pid:7,started_at:time(-1)},system_proxy:{status:"disabled"},
+    routing_mode:"rule",tun:{status:"disabled"},instance_id:"current"};
+  const source = {kind:"kernel",pid:7,started_at:time(-1)};
+  const health = {mode:"rule",source,port:7890,condition:"healthy",checked_at:time(0),host:"www.gstatic.com",samples:[timing(95)]};
+  const state = (s={}, h={}, dt=0, enabled=true) => linkState({...snap,...s},enabled,{...health,...h},now+dt,"current");
+  assert.equal(state(), "healthy");
+  assert.equal(state({}, {}, 90_000), "healthy");
+  assert.equal(state({}, {}, 90_001), "expired");
+  assert.equal(state({}, {}, -5001), "expired");
+  assert.equal(state({}, {condition:"checking"}, 20_001), "expired");
+  assert.equal(state({}, {condition:"checking"}), "checking");
+  assert.equal(state({}, {condition:"failed"}, 0, false), "disabled");
+  assert.equal(state({kernel_ready:false,kernel:{status:"stopped"}}), "standby");
+  assert.equal(state({kernel_ready:false,kernel:{status:"error"}}), "core_error");
+  assert.equal(state({system_proxy:{status:"conflict"}}), "takeover_error");
+  assert.equal(state({tun_issue:"interface"}, {}, 0, false), "tun_error");
+  assert.equal(state({instance_id:"old"}), "unknown");
+  for (const h of [{mode:"direct"}, {port:7891}, {samples:[]}, {samples:[timing(-1)]}, {source:null},
+    {source:{...source,pid:8}}, {source:{...source,started_at:time(-2)}}])
+    assert.equal(state({}, h), "unknown");
+  const tunnel = {kind:"tun",pid:24,interface_name:"utun3"};
+  const tun = {tun:{status:"active",mixed_port:7890,pid:24,interface_name:"utun3"},kernel_ready:false,tun_proxy_ready:true};
+  assert.equal(state(tun,{source:tunnel}), "healthy");
+  assert.equal(state(tun), "unknown");
+  assert.equal(state(tun,{source:{...tunnel,interface_name:"utun5"}}), "unknown");
+  assert.equal(state(tun,{source:{...tunnel,pid:25}}), "unknown");
+  assert.equal(state({...tun,tun_proxy_ready:false},{source:tunnel}), "unknown");
+  for (const condition of ["failed","port_unavailable","direct_only","unverified","unknown"])
+    assert.equal(state({}, {condition}), condition);
 });
 
 test("only identical advisories are quieted, never actions or worsening conditions", () => {

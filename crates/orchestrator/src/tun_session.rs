@@ -28,18 +28,20 @@ impl OrchestratorData {
     }
 }
 
+// A listening socket alone might belong to another app.
+pub(super) async fn mixed_ready(port: u16) -> Option<()> {
+    let mut socket = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.ok()?;
+    socket.write_all(&[5, 1, 0]).await.ok()?;
+    let mut reply = [0; 2];
+    socket.read_exact(&mut reply).await.ok()?;
+    (reply == [5, 0]).then_some(())
+}
+
 pub(super) async fn probe(client: &ClashApiClient, port: u16) -> Option<RoutingMode> {
     timeout(Duration::from_secs(2), async {
         let mode = Plan::live_mode(client).await?;
-        // Require a working unauthenticated SOCKS5 handshake, without sending an
-        // external request. A listening socket alone might belong to another app.
-        let mut socket = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
-            .await
-            .ok()?;
-        socket.write_all(&[5, 1, 0]).await.ok()?;
-        let mut reply = [0; 2];
-        socket.read_exact(&mut reply).await.ok()?;
-        (reply == [5, 0]).then_some(mode)
+        mixed_ready(port).await?;
+        Some(mode)
     })
     .await
     .ok()

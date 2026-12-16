@@ -29,6 +29,9 @@ export interface GlobalEvalState {
   report: AiReadinessReport | null;
   previousReport: AiReadinessReport | null;
   linkCheck: EvalStateSnapshot["link_check"];
+  linkHealth: EvalStateSnapshot["link_health"];
+  linkEnabled: boolean | undefined;
+  instance: string | undefined;
   lastError: string | null;
   hydrated: boolean;
 }
@@ -57,6 +60,9 @@ let state: GlobalEvalState = {
   report: null,
   previousReport: null,
   linkCheck: null,
+  linkHealth: null,
+  linkEnabled: undefined,
+  instance: undefined,
   lastError: null,
   hydrated: false,
 };
@@ -138,6 +144,9 @@ function applySnapshot(snap: EvalStateSnapshot, isInitialHydration = false) {
     report: snap.report,
     previousReport: snap.previous_report ?? null,
     linkCheck: snap.link_check ?? null,
+    linkHealth: snap.link_health ?? null,
+    linkEnabled: snap.link_monitor_enabled,
+    instance: snap.instance_id,
     lastError: snap.last_error,
     hydrated: true,
   };
@@ -273,6 +282,9 @@ export function disposeEvalStore() {
     report: null,
     previousReport: null,
     linkCheck: null,
+    linkHealth: null,
+    linkEnabled: undefined,
+    instance: undefined,
     lastError: null,
     hydrated: false,
   };

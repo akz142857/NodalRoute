@@ -29,7 +29,7 @@ const categories = ([
   { group: "应用", id: "general", title: "通用", icon: Settings2, keywords: "偏好设置 外观 主题 浅色 明亮 深色 黑暗 语言 中英文 简体中文 启动与退出 登录 自动运行内核 还原系统代理 日志级别 诊断报告 general log" },
   { group: "应用", id: "updates", title: "应用更新", icon: ArrowDownCircle, keywords: "NodalRoute 升级 版本 关于 下载 检查更新 自动更新 安装 重启 GitHub" },
   { group: "应用", id: "kernel", title: "内核管理", icon: Cpu, keywords: "sing-box singbox 版本 下载 检查更新 自动更新 回退 注册 手动指定 本地路径 kernel" },
-  { group: "应用", id: "evaluation", title: "网络评估", icon: Activity, keywords: "AI 自动评估周期 测速地址 URL 超时时间 IP 威胁情报 密钥 API Key ipapi.is AbuseIPDB" },
+  { group: "应用", id: "evaluation", title: "网络评估", icon: Activity, keywords: "连接健康监测 圆环 AI 自动评估周期 测速地址 URL 超时时间 IP 威胁情报 密钥 API Key ipapi.is AbuseIPDB" },
   { group: "网络", id: "connection", title: "连接选项", icon: Network, keywords: "混合端口 允许局域网连接 LAN HTTP SOCKS IPv6 QUIC TCP Fast Open AI 策略组 广告 遥测" },
   { group: "网络", id: "tun", title: "虚拟网卡 TUN", icon: ShieldCheck, keywords: "协议栈 路由 MTU 网卡名称 排除网段 CIDR Tailscale 辅助程序 卸载" },
   { group: "网络", id: "dns", title: "DNS 设置", icon: Globe, keywords: "域名解析 加密 防泄漏 覆写 Bootstrap 引导 DoH 直连 代理 FakeIP Fake-IP 例外 缓存 自定义 Hosts 内网 办公 家庭 域名后缀 分流 场景" },

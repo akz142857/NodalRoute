@@ -278,7 +278,7 @@ impl Orchestrator {
             let mut guard = self.data.write().await;
             vault::save_json_atomic(&guard.paths.scoring_policy_file, &doc)?;
             guard.scoring_policy = doc.clone();
-            self.invalidate_eval_route(&mut guard);
+            self.invalidate_ai_report(&mut guard);
             self.notify_eval_auto_locked(&guard);
         }
         Ok(doc)
@@ -372,7 +372,7 @@ impl Orchestrator {
             let mut guard = self.data.write().await;
             vault::save_json_atomic(&guard.paths.scoring_policy_file, &doc)?;
             guard.scoring_policy = doc.clone();
-            self.invalidate_eval_route(&mut guard);
+            self.invalidate_ai_report(&mut guard);
             self.notify_eval_auto_locked(&guard);
             guard.edit_settings(|s| s.scoring_policy_url = Some(trimmed))?;
         }
@@ -395,7 +395,7 @@ impl Orchestrator {
                 return Err(RouteError::new(FailureStage::StorageIo, err.to_string()));
             }
             guard.scoring_policy = doc.clone();
-            self.invalidate_eval_route(&mut guard);
+            self.invalidate_ai_report(&mut guard);
             self.notify_eval_auto_locked(&guard);
         }
         Ok(doc)

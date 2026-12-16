@@ -1,5 +1,5 @@
 import { experiences, type ExperiencePolicy } from "./experience.ts";
-import type { AiReadinessReport, LinkCheck } from "./types";
+import type { AiReadinessReport, LinkHealth, LinkTiming, RuntimeSnapshot } from "./types";
 
 export function summarizeLink(report: AiReadinessReport | null) {
   let endpoints = 0, responses = 0;
@@ -61,52 +61,77 @@ export function recordSample(history: LinkSample[], report: AiReadinessReport | 
   return [sample, ...pruneChain(history, interval, Date.parse(generatedAt), historyLimit - 1)];
 }
 
-function sampleGrade(p: ExperiencePolicy, s: LinkSample) {
-  if (s.endpoints && !s.responses) return p.noResponse;
-  const { latency, jitter, score } = s;
-  if (latency == null || !Number.isFinite(latency) || latency < 0) return 0;
-  if (jitter != null && (!Number.isFinite(jitter) || jitter < 0)) return 0;
-  let grade = 5;
-  if (!s.endpoints) grade = 4;
-  else if (s.responses * 2 <= s.endpoints) grade = 2;
-  else if (s.responses < s.endpoints) grade = 3;
-  for (const [ms, cap] of p.latency) if (latency > ms) grade = Math.min(grade, cap);
-  if (jitter == null) grade = Math.min(grade, p.missingJitterCap);
-  else for (const [ms, cap] of p.jitter) if (jitter > ms) grade = Math.min(grade, cap);
-  for (const [minimum, cap] of p.minScore) if (score != null && score < minimum) grade = Math.min(grade, cap);
+export function linkExpiry(health: LinkHealth) {
+  return Date.parse(health.checked_at) + (health.condition === "checking" ? 20_000 : 90_000);
+}
+
+// Runtime and evaluation snapshots can arrive in either order. A port can
+// belong to a new process before the corresponding monitor event arrives.
+function sameSession({ tun, tun_proxy_ready, kernel }: RuntimeSnapshot, { port, source }: LinkHealth) {
+  if (!port || !source) return false;
+  if (tun.status === "active") {
+    return tun_proxy_ready && port === tun.mixed_port && source.kind === "tun"
+      && source.pid === tun.pid && source.interface_name === tun.interface_name;
+  }
+  return kernel.status === "running" && port === kernel.mixed_port && source.kind === "kernel"
+    && source.pid === kernel.pid && source.started_at === kernel.started_at;
+}
+
+// Health has its own clock and route-scoped samples. AI report fields never
+// participate, even when they arrived in the same IPC message.
+export function linkState(snapshot: RuntimeSnapshot, enabled: boolean | undefined,
+  health: LinkHealth | null, now: number, instance?: string) {
+  const tun = snapshot.tun.status === "active";
+  if (snapshot.tun_issue || snapshot.tun.status === "residual_detected") return "tun_error";
+  if (snapshot.tun.status === "installing") return "checking";
+  if (!tun && snapshot.kernel.status === "error") return "core_error";
+  if (!tun && !snapshot.kernel_ready) {
+    return snapshot.kernel.status === "stopped" ? "standby" : "checking";
+  }
+  if (!tun && ["conflict", "error"].includes(snapshot.system_proxy.status)) return "takeover_error";
+  if (enabled === false) return "disabled";
+  if (enabled === undefined || !health || (instance && instance !== snapshot.instance_id)) return "unknown";
+  if (health.mode !== snapshot.routing_mode || !sameSession(snapshot, health)) return "unknown";
+  const age = now - Date.parse(health.checked_at);
+  if (!Number.isFinite(age) || age < -5000 || now > linkExpiry(health))
+    return "expired";
+  if (health.condition === "healthy" && (!health.host || !validTiming(health.samples[0]))) return "unknown";
+  return health.condition;
+}
+
+function validTiming(s?: LinkTiming) {
+  return !!s && Number.isFinite(s.latency_ms) && s.latency_ms >= 0 &&
+    (s.variation_ms == null || (Number.isFinite(s.variation_ms) && s.variation_ms >= 0));
+}
+
+function sampleGrade(p: ExperiencePolicy, s: LinkTiming) {
+  if (!validTiming(s)) return 0;
+  let grade = s.partial ? 3 : 5;
+  for (const [ms, cap] of p.latency) if (s.latency_ms > ms) grade = Math.min(grade, cap);
+  if (s.variation_ms == null) grade = Math.min(grade, p.missingJitterCap);
+  else for (const [ms, cap] of p.jitter) if (s.variation_ms > ms) grade = Math.min(grade, cap);
   return grade;
 }
 
-export function linkQuality(policy: ExperiencePolicy, samples: LinkSample[], check?: LinkCheck["status"]) {
-  const fault = check === "port_unavailable" ? "代理端口无响应" :
-    check === "proxy_failed" ? "代理测试失败" :
-    check === "both_failed" ? "直连和代理测试均失败" : null;
+export function linkQuality(policy: ExperiencePolicy, samples: LinkTiming[]) {
   const current = samples[0];
   let grade = current ? sampleGrade(policy, current) : 0;
   const recent = samples.slice(0, policy.downgradeSamples);
-  const slow = policy.latency.some(([ms, cap]) => cap <= 3 && (current?.latency ?? 0) > ms);
-  const variable = policy.jitter.some(([ms, cap]) => cap <= 3 && (current?.jitter ?? 0) > ms);
-  // A drop needs consecutive evidence. Recovery and loss of endpoint
-  // responses are immediate. One unresponsive test site is not an outage.
-  if (grade && current.responses === current.endpoints && current.responses > 0) {
-    // Bound the adjustment so a severe spike can never read as excellent.
+  if (grade && !current.partial) {
     const best = Math.max(...recent.map(s => sampleGrade(policy, s)));
     grade = Math.min(best, grade + policy.maxGradeAdjustment);
     const limit = policy.sustainedJitter;
     if (limit && recent.length === policy.downgradeSamples &&
-        recent.every(s => s.jitter != null && s.jitter > limit.above)) grade = Math.min(grade, limit.cap);
+        recent.every(s => s.variation_ms != null && s.variation_ms > limit.above)) grade = Math.min(grade, limit.cap);
   }
-  if (fault) grade = 1;
-
   let sum = 0, weight = 0, count = 0;
   for (const [i, s] of samples.slice(0, policy.weights.length).entries()) {
-    if (!sampleGrade(policy, s) || s.latency == null || (s.endpoints && !s.responses)) break;
-    sum += policy.weights[i] * s.latency;
+    if (!validTiming(s)) break;
+    sum += policy.weights[i] * s.latency_ms;
     weight += policy.weights[i];
     count++;
   }
-  return { grade, fault, slow, variable, label: policy.labels[grade], tone: policy.tones[grade],
-    average: count > 1 ? Math.round(sum / weight) : null, count } as const;
+  return { grade, average: count > 1 ? Math.round(sum / weight) : null, count };
 }
 
 export function timingAdvice(policy: ExperiencePolicy, sample?: LinkSample) {

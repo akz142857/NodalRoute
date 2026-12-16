@@ -650,6 +650,10 @@ dialog.hig-sheet::backdrop {
 @keyframes signal-light { to { transform: rotate(1turn); } }
 @keyframes signal-halo { 50% { opacity: .52; transform: scale(1.06); } }
 @media (prefers-reduced-motion: no-preference) {
+  .overview-signal[data-visible][data-state="checking"] .signal-icon svg {
+    animation: signal-light 1.8s linear infinite;
+  }
+  .overview-signal[data-state="checking"] .signal-icon circle:first-child { stroke: var(--ds-accent); }
   /* A fresh result or an interaction plays once, even if the pointer stays here. */
   .overview-signal[data-visible] .signal-icon:enabled .signal-glass::before { animation: signal-reveal 2.8s ease-out; }
   .overview-signal[data-visible] .signal-icon:enabled .signal-orb::before { animation: signal-halo 2.8s ease-in-out; }

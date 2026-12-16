@@ -2,71 +2,74 @@ import { useEffect, useState } from "react";
 import { formatRelativeTime } from "./api";
 import { useEvalState } from "./evalStore";
 import { tr, useExperience, useLanguage } from "./interface";
-import { fresh, linkQuality } from "./quality";
+import { linkExpiry, linkState, linkQuality } from "./quality";
+import { tunWarning } from "./runtime";
 import type { RuntimeSnapshot } from "./types";
 
-// Shared by the overview and tray. A confirmed monitor failure is independent
-// of the AI report, including when a new report is still pending.
 export function useLinkDisplay(snapshot: RuntimeSnapshot, visible = true) {
   useLanguage();
   const policy = useExperience();
-  const { samples, intervalMins, previousReport, running: evaluating, linkCheck, lastError } = useEvalState();
+  const { linkHealth: health, linkEnabled, instance, linkCheck } = useEvalState();
   const [, tick] = useState(0);
-  const running = !snapshot.tun_issue && (snapshot.kernel_ready || snapshot.tun.status === "active");
-  const viaPort = snapshot.kernel_ready || (snapshot.tun.status === "active" && snapshot.tun.mixed_port != null);
   const now = Date.now();
-  const current = running && !lastError && samples[0]?.viaProxy === viaPort && fresh(samples[0], intervalMins, now)
-    ? samples[0] : null;
-  const check = intervalMins > 0 && snapshot.kernel_ready && snapshot.tun.status === "disabled" ? linkCheck : null;
-  const result = linkQuality(policy, current ? samples : [], check?.status);
+  const state = linkState(snapshot, linkEnabled, health, now, instance);
+  const expires = health && state === health.condition ? linkExpiry(health) : 0;
   useEffect(() => {
-    if (!visible || !current) return;
-    let timer: number | null = null;
-    const refresh = () => tick(n => n + 1);
-    const start = () => {
-      if (timer === null && !document.hidden) timer = window.setInterval(refresh, 30_000);
-    };
-    const stop = () => {
-      if (timer !== null) {
-        clearInterval(timer);
-        timer = null;
+    if (!visible || !expires) return;
+    let timer: number | undefined;
+    const sync = () => {
+      window.clearTimeout(timer);
+      if (!document.hidden) {
+        tick(n => n + 1);
+        const remaining = expires - Date.now() + 1;
+        if (remaining > 0) timer = window.setTimeout(sync, Math.min(10_000, remaining));
       }
     };
-    const onVisibility = () => {
-      if (document.hidden) stop();
-      else {
-        refresh();
-        start();
-      }
-    };
-    start();
-    document.addEventListener("visibilitychange", onVisibility);
+    sync();
+    document.addEventListener("visibilitychange", sync);
     return () => {
-      stop();
-      document.removeEventListener("visibilitychange", onVisibility);
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", sync);
     };
-  }, [visible, current]);
+  }, [visible, expires]);
 
-  const pending = !current && !lastError && (!!previousReport || evaluating);
-  const label = !result.grade && pending ? tr("待更新") : tr(result.label);
-  const time = current ? formatRelativeTime(current.generatedAt, now) : "";
-  const raw = current && result.grade ? [
-    current.endpoints && !current.responses ? tr("检测端点均无响应")
-      : current.latency != null && tr("响应 {0} ms", current.latency),
-    current.jitter != null && tr("边缘波动 {0} ms", current.jitter),
-    time,
-  ].filter(Boolean).join(" · ") : "";
-  let summary = raw;
-  if (result.fault) summary = tr(result.fault);
-  else if (!policy.detailed && current && result.grade) {
-    const text = current.responses < current.endpoints
-      ? current.responses ? tr("部分端点无响应") : tr("检测端点均无响应")
-      : result.average != null ? tr("近期加权平均 {0} ms", result.average)
-      : result.slow ? tr("响应稍慢")
-      : result.variable ? tr("响应有波动") : tr("响应平稳");
-    summary = [text, time].join(" · ");
+  const direct = snapshot.routing_mode === "direct";
+  const tun = snapshot.tun.status === "active";
+  const scope = direct ? tr("直连线路") : snapshot.routing_mode === "rule" ? tr("分流代理") : tr("全局代理");
+  const route = tun ? "TUN · " + scope : scope;
+  const fault = state === "tun_error" ? tunWarning(snapshot) || tr("TUN 待清理")
+    : state === "core_error" ? tr("请检查内核和当前配置")
+    : state === "takeover_error" ? tr("请检查系统代理设置")
+    : state === "port_unavailable" ? tr("代理端口无响应")
+    : state === "failed" ? tr("多个测试站点连续无响应") : null;
+  const samples = state === "healthy" && health ? health.samples : [];
+  const quality = linkQuality(policy, samples);
+  const grade = fault ? 1 : quality.grade;
+  const label = state === "checking" ? tr("正在检测")
+    : state === "disabled" ? tr("监测已关闭")
+    : state === "takeover_error" ? tr("接管异常")
+    : tr(policy.labels[grade]);
+  const time = health ? formatRelativeTime(health.checked_at, now) : "";
+  const sample = samples[0];
+  const raw = sample ? [tr("响应 {0} ms", sample.latency_ms),
+    sample.variation_ms != null && tr("响应波动 {0} ms", sample.variation_ms), time].filter(Boolean).join(" · ") : "";
+  let summary = "";
+  if (fault) summary = fault;
+  else if (state === "checking") summary = tr("正在确认当前线路…");
+  else if (state === "expired") summary = tr("检测结果已过期");
+  else if (state === "direct_only") summary = tr("仅确认直连，尚未核实代理线路");
+  else if (state === "unverified") summary = tr("测试站点有响应，未能核实出口");
+  else if (state === "unknown") summary = tr("暂无有效的线路检测结果");
+  else if (sample) {
+    const daily = sample.partial ? tr("仅部分站点通过检测")
+      : quality.average != null ? tr("近期加权平均 {0} ms", quality.average)
+      : tr("响应 {0} ms", sample.latency_ms);
+    summary = [route, policy.detailed ? raw : daily + " · " + time].join(" · ");
   }
-  const details = [tr("链路质量 · {0}", label), result.fault && tr(result.fault),
-    result.average != null && !result.fault && tr("最近 {0} 次检测", result.count), raw].filter(Boolean).join("\n");
-  return { ...result, running, label, summary, details, sample: policy.detailed ? current?.generatedAt : undefined };
+  const details = [tr("链路质量 · {0}", label), sample ? [route, health?.host].join(" · ") : summary,
+    sample?.partial && tr("仅部分站点通过检测"), quality.average != null && tr("最近 {0} 次检测", quality.count),
+    raw, sample && tr("仅反映实测线路，不代表所有服务。")].filter(Boolean).join("\n");
+  const comparison = expires && state !== "unknown" && !tun && !direct ? linkCheck : null;
+  return { grade, tone: policy.tones[grade], label, summary, details, comparison, state,
+    fault: !!fault, running: state !== "standby", sample: policy.detailed && sample ? health?.checked_at : undefined };
 }

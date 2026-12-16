@@ -28,6 +28,12 @@ window.snap = {revision: 1, kernel: {status: "stopped"}, system_proxy:{status:"d
   routing_mode:"rule", active_kernel_id:null, last_error:null, updated_at:new Date().toISOString()};
 if (location.search === "?setup") snap.active_profile_id = null;
 window.calls = [];
+window.linkSample = (latency_ms, variation_ms, extra={}) => ({
+  link_monitor_enabled:true,
+  link_health:{mode:"global",port:7891,source:{kind:"kernel",pid:6,started_at:"t"},
+    condition:"healthy",checked_at:new Date().toISOString(),
+    host:"www.gstatic.com",samples:[{latency_ms,variation_ms,partial:false}],...extra}
+});
 window.exitPolicy = {mode:"notify", services:["claude","openai","gemini","antigravity"]};
 window.exitState = () => ({
   domains:{openai:["openai.com"],claude:["anthropic.com"],gemini:["gemini.google.com"],antigravity:["antigravity.google"]},
@@ -52,7 +58,7 @@ window.settings = {
   mixed_port:7890, allow_lan:false, auto_start_kernel:false, auto_restore_on_exit:true,
   auto_update_kernel:true, enable_ipv6:false, block_quic:false, tcp_fast_open:false,
   block_ads_telemetry:false, ai_core_stability:true, store_fakeip:true, log_level:"info",
-  default_test_url:"https://www.gstatic.com/generate_204", test_timeout_ms:5000, auto_eval_interval_mins:5,
+  default_test_url:"https://www.gstatic.com/generate_204", test_timeout_ms:5000, auto_eval_interval_mins:5, link_monitor_enabled:true,
   tun_stack:"mixed", tun:{stack:"mixed", mtu:1500, interface_name:null, auto_route:true, strict_route:true,
     route_exclude_address:["10.0.0.0/8","100.64.0.0/10","192.168.0.0/16"]},
   dns_override:{enabled:true, mode:"real_ip", bootstrap_dns:"223.5.5.5",
@@ -224,8 +230,12 @@ def check_daily_signal(page, capture):
     page.evaluate("""() => {
       const now = Date.now();
       window.dailySample = (route, i, ms, jitter, status="reachable") => {
-        const generated_at = new Date(now - 45000 * (3-i)).toISOString();
-        publish("eval-state", {route, running:false, interval_mins:5, link_check:{status,since:generated_at},
+        const generated_at = new Date(now - 15000 * (3-i)).toISOString();
+        const samples = [{latency_ms:ms,variation_ms:jitter,partial:false}];
+        if (i === 1) samples.push({latency_ms:1065,variation_ms:225,partial:false});
+        const health = linkSample(ms,jitter,{mode:"rule",checked_at:generated_at,samples,
+            condition:status==="port_unavailable" ? status : "healthy"});
+        publish("eval-state", {route, ...health, running:false, interval_mins:5, link_check:{status,since:generated_at},
           report:{generated_at, via_proxy:true, avg_latency_ms:ms, jitter_ms:jitter, network_score:81,
             claude_score:82,gpt_score:87,gemini_score:81,antigravity_score:83,
             exit_geo:{ip:"203.0.113.99",country_code:"SG",org:"Example Network"},
@@ -236,8 +246,8 @@ def check_daily_signal(page, capture):
       dailySample(5, 0, 1065, 225);
     }""")
     expect(signal).to_contain_text("正常")
-    expect(signal).to_contain_text("响应稍慢")
-    expect(signal.locator(".signal-icon")).to_have_attribute("title", re.compile("响应 1065 ms · 边缘波动 225 ms"))
+    expect(signal).to_contain_text("分流代理 · 响应 1065 ms")
+    expect(signal.locator(".signal-icon")).to_have_attribute("title", re.compile("响应 1065 ms · 响应波动 225 ms"))
     capture("daily-spike")
     page.evaluate("dailySample(5, 0, 1065, 225)")
     expect(signal).not_to_contain_text("加权平均")
@@ -259,45 +269,57 @@ def check_eval_transition(page):
     panel = page.locator('section[aria-labelledby="sec-ai-eval"]')
     page.evaluate("""() => {
       const report = window.lastReport;
-      window.evalSample = (status, stale, running) => publish("eval-state", {
+      window.evalSample = (status, stale, running, condition="healthy", extra={}) => publish("eval-state", {
         running, interval_mins:5, report:stale ? null : report, previous_report:stale ? report : null,
-        link_check:{status, since:new Date().toISOString()}
+        link_check:{status, since:new Date().toISOString()}, ...linkSample(130, 3, {condition}), ...extra
       });
-      evalSample("proxy_failed", true, true);
+      evalSample("proxy_failed", true, true, "failed");
     }""")
-    # Confirmed failure takes precedence even while the report is pending.
-    expect(signal).to_contain_text("代理测试失败")
-    page.evaluate('evalSample("reachable", true, true)')
-    expect(signal).to_contain_text("待更新")
+    expect(signal).to_contain_text("多个测试站点连续无响应")
+    expect(signal).to_have_attribute("data-grade", "1")
+    signal.get_by_role("button", name="打开网络医生").click()
+    expect(page.locator(".act-tabs").get_by_role("button", name="网络医生", pressed=True)).to_be_visible()
+    page.keyboard.press("Meta+1")
+    expect(signal).to_be_visible()
+    page.evaluate('evalSample("reachable", true, true, "checking")')
+    expect(signal).to_contain_text("正在检测")
+    page.evaluate('evalSample("reachable", false, false, "direct_only")')
+    expect(signal).to_contain_text("仅确认直连")
+    expect(signal).to_have_attribute("data-grade", "0")
+    page.evaluate('evalSample("reachable", false, false, "healthy", {link_monitor_enabled:false})')
+    expect(signal).to_contain_text("监测已关闭")
+    page.evaluate('evalSample("reachable", false, false, "healthy", {interval_mins:0,last_error:"AI error"})')
+    expect(signal).to_have_attribute("data-grade", "5")
+    # An Apple comparison and a stale AI report cannot overrule verified proxy timings.
     page.evaluate('evalSample("proxy_failed", true, true)')
+    expect(signal).to_have_attribute("data-grade", "5")
     expect(panel).to_contain_text("上次结果")
     expect(page.get_by_text("直连正常，经代理端口访问失败", exact=False)).to_be_visible()
     for score in ["85", "52", "66", "73", "76"]:
         expect(panel.get_by_text(score, exact=True)).to_be_visible()
     page.evaluate('evalSample("reachable", false, false)')
-    expect(signal).to_have_attribute("data-grade", "1")
+    expect(signal).to_have_attribute("data-grade", "5")
     expect(panel).not_to_contain_text("上次结果")
-    expect(page.get_by_text("直连和代理端口均可访问测试站点", exact=False)).to_be_visible()
+    expect(page.get_by_text("直连和代理端口均可访问 Apple 测试站点", exact=False)).to_be_visible()
 
 
 def check_overview_signal(page, capture):
     signal = page.locator(".overview-signal")
     chart = page.locator(".traffic-chart")
-    expect(signal).to_have_attribute("data-grade", "1")  # An 85 network score includes IP risk. Jitter is high.
+    expect(signal).to_have_attribute("data-grade", "5")  # Healthy route despite unrelated service errors.
     page.evaluate("""() => {
       window.quality = (ms, jitter, extra={}) => publish("eval-state", {
-        running:false,interval_mins:5,report:{generated_at:new Date().toISOString(), via_proxy:true,
-          avg_latency_ms:ms, jitter_ms:jitter, network_score:35, services:[{
-            id:"openai",score:60,endpoints:[{host:"api.openai.com",reachable:true,latency_ms:ms}]}], ...extra}
+        ...linkSample(ms,jitter,extra), running:false,interval_mins:0,report:null
       });
       for (let i=0; i<60; i++) publish("telemetry",{kind:"traffic",
         down:Math.round(1100000*(1+Math.sin(i*.41))**2),up:Math.round(430000*(1+Math.cos(i*.57))**2)});
     }""")
-    for ms, jitter, grade in [(180, 5, "5"), (460, 15, "4"), (510, 36, "3"), (910, 85, "2"), (1501, 8, "1")]:
+    for ms, jitter, grade in [(180, 5, "5"), (460, 15, "4"), (510, 36, "3"), (910, 85, "2"), (1501, 8, "2")]:
         page.evaluate("([ms,j]) => quality(ms,j)", [ms, jitter])
         expect(signal).to_have_attribute("data-grade", grade)
         expect(signal.locator("circle.lit")).to_have_count(int(grade))
-    for extra in [{"via_proxy": False}, {"generated_at": "2000-01-01T00:00:00Z"}, {"avg_latency_ms": None}]:
+    for extra in [{"mode": "direct"}, {"checked_at": "2000-01-01T00:00:00Z"}, {"samples": []},
+                  {"source":{"kind":"kernel","pid":6,"started_at":"restarted"}}]:
         page.evaluate("extra => quality(120,4,extra)", extra)
         expect(signal).to_have_attribute("data-grade", "0")
     page.evaluate("quality(210,5)")
@@ -376,8 +398,8 @@ def check_overview_signal(page, capture):
     page.evaluate("""() => {for(let i=0;i<48;i++) publish("telemetry",{kind:"traffic",down:0,up:0})}""")
     expect(chart).to_be_disabled()
     expect(signal).to_have_attribute("data-grade", "5")
-    page.evaluate('publish("eval-state",{interval_mins:5,running:true,report:null})')
-    expect(signal).to_have_attribute("data-grade", "0")
+    page.evaluate('publish("eval-state",{...linkSample(210,5),interval_mins:5,running:true,report:null})')
+    expect(signal).to_have_attribute("data-grade", "5")
     page.emulate_media(color_scheme="dark", reduced_motion="reduce")
 
 
@@ -460,6 +482,13 @@ def check_tun_controls(page):
     expect(page.get_by_role("heading", name="仅提示，不拦截")).to_be_visible()
     page.keyboard.press("Meta+1")
     expect(page.get_by_text("默认 DNS 指向 TUN", exact=True)).to_be_visible()
+    signal = page.locator(".overview-signal")
+    page.evaluate("""publish("eval-state", {...linkSample(110,3,{mode:"rule",
+      source:{kind:"tun",pid:1024,interface_name:"utun8"}}),interval_mins:0,
+      running:false, report:null,link_check:{status:"proxy_failed",since:new Date().toISOString()}})""")
+    expect(signal).to_have_attribute("data-grade", "5")
+    expect(signal).to_contain_text("TUN · 分流代理")
+    expect(page.get_by_text("Apple 测试站点直连正常", exact=False)).to_have_count(0)
     expect(proxy).to_be_enabled()
     expect(page.locator(".traffic-values")).to_contain_text("12 个活跃连接")
     page.evaluate('publish("telemetry", {kind:"traffic", up:0, down:2048})')
@@ -474,7 +503,8 @@ def check_tun_controls(page):
     assert segments >= 7
     for issue in ("interface", "identity", "unresponsive"):
         page.evaluate("issue => setTun(issue === 'interface', true, issue)", issue)
-        expect(page.locator(".overview-signal")).to_contain_text("TUN 连接异常")
+        expect(signal).to_contain_text("TUN 连接异常")
+        expect(signal).to_have_attribute("data-grade", "1")
         expect(page.get_by_text("系统代理 + TUN 双重接管中", exact=True)).to_have_count(0)
         expect(page.get_by_role("button", name="关闭 TUN", exact=True)).to_be_enabled()
         expect(proxy).to_be_enabled()
@@ -782,14 +812,14 @@ def check_interface(page, capture):
         if len(sys.argv) > 1:
             tray.screenshot(path=Path(sys.argv[1]) / "tray-en-dark.png")
         tray.evaluate("""() => {
-          publish("snapshot",{...snap,revision:2,kernel_ready:true,kernel:{status:"running",mixed_port:7890}});
-          publish("eval-state",{running:false,interval_mins:5,report:{
+          publish("snapshot",{...snap,revision:2,kernel_ready:true,kernel:{status:"running",pid:6,started_at:"t",mixed_port:7890}});
+          publish("eval-state",{...linkSample(1065,225,{port:7890,mode:"rule"}),running:false,interval_mins:5,report:{
             generated_at:new Date().toISOString(),via_proxy:true,network_score:80,
             avg_latency_ms:1065,jitter_ms:225,services:[{id:"openai",endpoints:[{reachable:true,latency_ms:1065}]}]}});
         }""")
         expect(tray.locator(".signal-label")).to_have_text("OK")
         page.get_by_text("Professional", exact=True).click()
-        expect(tray.locator(".signal-label")).to_have_text("Bad")
+        expect(tray.locator(".signal-label")).to_have_text("Poor")
         expect(page.get_by_role("radio", name="Professional")).to_be_checked()
         page.get_by_text("Daily", exact=True).click()
         expect(tray.locator(".signal-label")).to_have_text("OK")
@@ -1133,7 +1163,7 @@ def smoke(page):
         started_at:"t",kernel_version:"1.14.9",mixed_port:7891},kernel_ready:true,
         routing_mode:"global",traffic_routed:true,system_proxy:{status:"active",services:["Wi-Fi"]}});
       publish("telemetry",{kind:"traffic",up:11542,down:51200});
-      publish("eval-state", {running:false,interval_mins:5,report:window.lastReport={
+      publish("eval-state", {...linkSample(777,214),running:false,interval_mins:5,report:window.lastReport={
         generated_at:new Date().toISOString(), network_score:85, claude_score:52, via_proxy:true,
         gpt_score:66, gemini_score:73, antigravity_score:76, avg_latency_ms:777, jitter_ms:214,
         cloudflare_colo:"SIN", proxycheck_risk:33,
@@ -1151,15 +1181,15 @@ def smoke(page):
     expect(page.get_by_text("请求受限", exact=True)).to_be_visible()
     signal = page.locator(".overview-signal")
     expect(signal).to_have_attribute("data-grade", "3")
-    expect(signal).to_contain_text("部分端点无响应")
-    expect(signal.locator(".signal-label")).to_have_attribute("title", re.compile("边缘波动 214 ms"))
+    expect(signal).to_contain_text("全局代理 · 响应 777 ms")
+    expect(signal.locator(".signal-label")).to_have_attribute("title", re.compile("响应波动 214 ms"))
     expect(page.get_by_text("边缘响应波动较大", exact=False)).to_have_count(0)
     capture("daily")
     before = {cmd: count(cmd) for cmd in ("probe_ai_readiness", "update_settings", "restart_kernel", "set_scoring_profile_mode")}
     nav(",")
     page.get_by_text("专业模式", exact=True).click()
     page.get_by_role("button", name="返回应用", exact=True).click()
-    expect(signal).to_have_attribute("data-grade", "1")
+    expect(signal).to_have_attribute("data-grade", "2")
     expect(signal).to_contain_text("响应 777 ms")
     assert page.evaluate("localStorage.getItem('nodalroute.experience')") == "professional"
     assert before == {cmd: count(cmd) for cmd in before}
@@ -1369,6 +1399,13 @@ def smoke(page):
     expect(port).to_have_value("65536")
     port.fill("7893")
     capture("settings-connection")
+    search.fill("圆环")
+    sidebar.get_by_role("button", name="网络评估").click()
+    monitor = settings.get_by_role("switch", name="连接健康监测")
+    expect(monitor).to_be_checked()
+    monitor.click()
+    expect(monitor).not_to_be_checked()
+    expect(settings.get_by_label("自动评估周期")).to_have_value("5")
     search.fill("webdav")
     settings.get_by_label("WebDAV 密码").fill("test-draft")
     sidebar.get_by_role("button", name="同步与备份").click()
@@ -1388,7 +1425,7 @@ def smoke(page):
     expect(url).to_have_value("https://example.org/unsaved")
     expect(url).to_be_visible()
     assert page.evaluate("""settings.mixed_port === 7893 && settings.tun.stack === 'system'
-        && settings.tun_stack === 'system' && settings.auto_eval_interval_mins === 15
+        && settings.tun_stack === 'system' && settings.auto_eval_interval_mins === 15 && settings.link_monitor_enabled === false
         && !JSON.stringify(settings).includes('test-draft') && window.login""")
     assert count("set_webdav_password") == count("set_launch_at_login") == 1
     page.get_by_role("button", name="关闭通知").first.click()

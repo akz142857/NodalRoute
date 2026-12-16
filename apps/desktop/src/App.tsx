@@ -30,6 +30,8 @@ import type {
   TailscaleStatusReport,
 } from "./types";
 import { OverviewPage } from "./pages/OverviewPage";
+import { useRouteBuddy } from "./buddies";
+import { SidebarLogo } from "./components/SidebarLogo";
 import type { ActivitySubtab } from "./pages/ActivityPage";
 import type { SettingsEntry } from "./pages/SettingsPage";
 import type { LocalNetTab } from "./pages/LocalNetworkPage";
@@ -72,6 +74,8 @@ const ActivityPage = lazy(() =>
   import("./pages/ActivityPage").then((m) => ({ default: m.ActivityPage })),
 );
 const SettingsPage = lazy(() => import("./pages/SettingsPage"));
+const BuddiesPage = lazy(() => import("./pages/BuddiesPage"));
+const BuddyIcon = lazy(() => import("./components/BuddyIcon"));
 
 const HeaderTelemetryPill: React.FC = React.memo(() => {
   useLanguage();
@@ -101,7 +105,7 @@ const PageLoadingFallback = () => (
   </div>
 );
 
-const navItems = [
+const mainNavItems = [
   { key: "overview", label: "全局概览", kbd: "⌘1", icon: <LayoutDashboard className="h-4 w-4" /> },
   { key: "proxies", label: "代理节点", kbd: "⌘2", icon: <Network className="h-4 w-4" /> },
   { key: "subscriptions", label: "订阅服务", kbd: "⌘3", icon: <FileText className="h-4 w-4" /> },
@@ -111,12 +115,25 @@ const navItems = [
   { key: "activity", label: "网络活动", kbd: "⌘7", icon: <Activity className="h-4 w-4" /> },
 ] as const;
 
-type NavKey = typeof navItems[number]["key"];
+const buddyTab = { key: "buddies", label: "路由伙伴", kbd: "⌘8" } as const;
+const navShortcuts = [...mainNavItems, buddyTab];
+type NavKey = typeof navShortcuts[number]["key"];
 
 const MAX_LOGS = 400;
 
 export default function App() {
   const language = useLanguage();
+  const { buddy, reveal, choose } = useRouteBuddy();
+  const navItems = useMemo(() => buddy ? [...mainNavItems, {
+    ...buddyTab,
+    icon: (
+      <span className="grid size-4 place-content-center">
+        <Suspense fallback={null}>
+          <BuddyIcon key={buddy.id + buddy.pats} buddy={buddy.id} variant="nav" />
+        </Suspense>
+      </span>
+    ),
+  }] : mainNavItems, [buddy]);
   const [nav, setNav] = useState<NavKey>("overview");
   const [visitedTabs, setVisitedTabs] = useState<Record<NavKey, boolean>>({
     overview: true,
@@ -126,6 +143,7 @@ export default function App() {
     diagnostics: false,
     local: false,
     activity: false,
+    buddies: false,
   });
   const goTab = useCallback((next: NavKey) => {
     setNav(next);
@@ -327,7 +345,7 @@ export default function App() {
           setProxyOptionsOpen(snapshotRef.current.system_proxy.status === "conflict");
           return;
         }
-        const target = navItems.find(item => item.key === tab);
+        const target = mainNavItems.find(item => item.key === tab);
         if (target) goTab(target.key);
       })
       .then((fn) => {
@@ -397,9 +415,10 @@ export default function App() {
       if (!e.metaKey || e.repeat || e.altKey || e.ctrlKey || e.shiftKey) return;
 
       const lower = e.key.toLowerCase();
-      const target = navItems.find(item => item.kbd === `⌘${lower}`);
+      const target = navShortcuts.find(item => item.kbd === `⌘${lower}`);
       if (target) {
         e.preventDefault();
+        if (target.key === "buddies") reveal();
         goTab(target.key);
       } else if (lower === "k") {
         e.preventDefault();
@@ -702,12 +721,7 @@ export default function App() {
           data-tauri-drag-region
           className="flex h-[48px] shrink-0 items-center gap-2 pl-[84px] pr-3"
         >
-          <img
-            src="/nodalroute.svg"
-            alt=""
-            aria-hidden="true"
-            className="pointer-events-none h-[17px] w-[17px] shrink-0"
-          />
+          <SidebarLogo onReveal={reveal} />
           <span className="pointer-events-none truncate text-[13.5px] font-semibold tracking-[-0.015em]">
             NodalRoute
           </span>
@@ -720,7 +734,10 @@ export default function App() {
               return (
                 <button
                   key={item.key}
-                  onClick={() => goTab(item.key)}
+                  onClick={() => {
+                    if (item.key === "buddies" && active && buddy) choose(buddy.id);
+                    else goTab(item.key);
+                  }}
                   aria-keyshortcuts={`Meta+${item.kbd.slice(1)}`}
                   aria-current={active ? "page" : undefined}
                   className={`flex h-8 w-full items-center justify-between rounded-lg px-2.5 text-[13px] font-medium transition ${
@@ -991,6 +1008,12 @@ export default function App() {
               </div>
             )}
 
+            {visitedTabs.buddies && buddy && (
+              <div className={nav === "buddies" ? pageScrollClass : "hidden"}>
+                <BuddiesPage buddy={buddy.id} pats={buddy.pats} onChoose={choose} />
+              </div>
+            )}
+
             {visitedTabs.activity && (
               <div className={nav === "activity" ? "h-full min-w-0 px-6 pt-2 pb-4" : "hidden"}>
                 <ActivityPage
@@ -1200,6 +1223,7 @@ export default function App() {
           ],
           [
             language,
+            navItems,
             handleMode,
             requestPanicReset,
             requestDnsFlush,

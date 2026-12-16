@@ -1,0 +1,112 @@
+.buddy-icon {
+  pointer-events: none;
+  overflow: visible;
+}
+
+.buddy-nav {
+  width: 22px;
+  height: 22px;
+  max-width: none;
+  filter: drop-shadow(0 .4px .7px #fff9);
+}
+
+.buddy-hero { width: 100%; height: 100%; }
+.buddy-choice { width: 42px; height: 42px; }
+.dark :is(.buddy-hero, .buddy-choice) { filter: drop-shadow(0 0 1px #ffefff96); }
+
+.buddy-heart {
+  position: absolute;
+  top: 3%;
+  right: 4%;
+  color: #ff5366;
+  opacity: 0;
+}
+
+/* Play one reaction at a time. The three choices stay still. */
+@media (prefers-reduced-motion: no-preference) {
+  .buddy-scarf { transform-origin: 89px 48px; animation: buddy-flick 1.2s ease-in-out; }
+  .buddy-glance { transform-origin: 56px 61px; animation: buddy-peek 1.2s ease-in-out; }
+  .buddy-nudge { transform-origin: 56px 93px; animation: buddy-lean 1.2s ease-in-out; }
+  .buddy-goggles { transform-origin: 56px 36px; animation: buddy-hop 1.26s ease-in-out; }
+  .buddy-surprise { transform-origin: 56px 67px; animation: buddy-startle 1.26s ease-in-out; }
+  .buddy-bubble { transform-origin: 94px 69px; animation: buddy-bloop 1.26s ease-out; }
+  .buddy-burst { transform-origin: 96px 36px; animation: buddy-pop 1.26s ease-out; }
+  .buddy-hat { transform-origin: 56px 53px; animation: buddy-tip 1.14s ease-in-out; }
+  .buddy-wink { transform-origin: 74px 66px; animation: buddy-wink 1.14s ease-in-out; }
+  .buddy-twinkle { transform-origin: 90px 61px; animation: buddy-wish 1.14s ease-out; }
+  .buddy-stitch { transform-origin: 53px 20px; animation: buddy-shine 1.14s ease-in-out; }
+  .buddy-choice *, button:not(:hover, :focus-visible) .buddy-nav * { animation: none; }
+  aside nav .buddy-nav { animation: buddy-appear .4s ease-out; }
+  .buddy-heart { animation: buddy-heart 1s ease-out; }
+  .buddy-pat { animation: buddy-pat .55s ease-in-out; }
+
+  @keyframes buddy-appear {
+    0% { transform: scale(.65); }
+    55% { transform: scale(1.12); }
+  }
+  @keyframes buddy-flick {
+    20%, 55% { transform: rotate(-23deg); }
+    35%, 80% { transform: rotate(18deg); }
+  }
+  @keyframes buddy-peek {
+    11%, 76% { transform: scaleY(.08); }
+    19%, 37% { transform: translateX(-6px); }
+    46%, 68% { transform: translateX(6px); }
+  }
+  @keyframes buddy-lean {
+    19%, 37% { transform: translateX(-3px) rotate(-3deg); }
+    48%, 66% { transform: translateX(3px) rotate(3deg); }
+  }
+  @keyframes buddy-hop {
+    41% { transform: none; }
+    56% { transform: translateY(-9px) rotate(-8deg); }
+    72% { transform: translateY(2px); }
+    82% { transform: translateY(-3px) rotate(3deg); }
+  }
+  @keyframes buddy-startle {
+    30%, 75% { transform: none; }
+    40% { transform: scaleY(.08); }
+    48%, 62% { transform: scale(1.19); }
+  }
+  @keyframes buddy-bloop {
+    0% { transform: scale(.1); opacity: 0; }
+    12% { opacity: 1; }
+    43% { transform: translate(2px,-33px) scale(1.2); opacity: 1; }
+    45%, 100% { transform: translate(2px,-33px) scale(1.4); opacity: 0; }
+  }
+  @keyframes buddy-pop {
+    0%, 42% { transform: scale(.25); opacity: 0; }
+    48% { opacity: 1; }
+    65%, 100% { transform: scale(1.4); opacity: 0; }
+  }
+  @keyframes buddy-tip {
+    20% { transform: rotate(6deg) translateY(2px); }
+    44% { transform: rotate(-6deg) translateY(-3px); }
+    70% { transform: rotate(2deg); }
+  }
+  @keyframes buddy-wink {
+    14%, 65% { transform: none; }
+    25%, 51% { transform: scaleY(.12); }
+  }
+  @keyframes buddy-wish {
+    0%, 23% { opacity: 0; transform: scale(.1); }
+    40% { opacity: 1; transform: translate(7px,-7px) scale(1.1) rotate(36deg); }
+    70% { opacity: 1; transform: translate(9px,-21px) scale(.88) rotate(102deg); }
+    98%, 100% { opacity: 0; transform: translate(7px,-38px) scale(.15) rotate(165deg); }
+  }
+  @keyframes buddy-shine {
+    36% { transform: scale(1.45) rotate(30deg); }
+    65% { transform: scale(.85); }
+  }
+  @keyframes buddy-heart {
+    0% { opacity: 0; transform: translate(-15px,30px) scale(.3); }
+    32% { opacity: 1; transform: rotate(12deg) scale(1.1); }
+    75% { opacity: 1; }
+    100% { opacity: 0; transform: translate(8px,-14px) rotate(8deg) scale(.8); }
+  }
+  @keyframes buddy-pat {
+    22% { transform: translateY(4px) scale(1.06,.91); }
+    54% { transform: translateY(-4px) scale(.98,1.04); }
+    80% { transform: translateY(1px) scale(1.02,.98); }
+  }
+}

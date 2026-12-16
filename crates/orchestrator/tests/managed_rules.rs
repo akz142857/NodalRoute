@@ -92,7 +92,7 @@ async fn app(paths: &VaultPaths, binary: &str) -> Orchestrator {
         .unwrap();
     let mut settings = app.get_settings().await;
     settings.allow_lan = false;
-    settings.mixed_port = 0;
+    settings.mixed_port = singbox_manager::allocate_loopback_port().unwrap();
     app.update_settings(settings).await.unwrap();
     app
 }

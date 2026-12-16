@@ -1,27 +1,115 @@
 #!/usr/bin/env bash
+# Build from committed sources, then sign and notarize separately on a trusted Mac.
 set -euo pipefail
+cd "$(dirname "$0")/.."
+root="$PWD"
+revision=$(git rev-parse HEAD)
+out="$root/target/distribution/$revision"
+stage="$out/volume"
+app="$stage/NodalRoute.app"
+src="$out/source"
+git diff --quiet HEAD -- scripts/release-macos.sh scripts/verify-macos.sh scripts/github-release.py
+version=$(python3 scripts/github-release.py check)
+file="NodalRoute_${version}_universal.dmg"
+dmg="$out/$file"
 
-# NodalRoute macOS Release Builder (.app + .dmg)
-# Usage:
-#   ./scripts/release-macos.sh              # Build release .app & .dmg (unsigned / ad-hoc for local install)
-#   APPLE_SIGNING_IDENTITY="Developer ID Application: ..." ./scripts/release-macos.sh
+build() {
+  # No untracked resources, local .env files, or credentials from the signing step.
+  unset APPLE_API_KEY APPLE_API_KEY_PATH APPLE_API_ISSUER APPLE_SIGNING_IDENTITY APPLE_NOTARY_PROFILE
+  mkdir -p "$out"
+  mkdir "$src"
+  git archive "$revision" | tar -x -C "$src"
+  cd "$src"
+  export MACOSX_DEPLOYMENT_TARGET=13.0 CARGO_TARGET_DIR="$out/target"
+  pnpm --dir apps/desktop install --frozen-lockfile
+  pnpm --dir apps/desktop build
+  cargo build --locked --release -p nodalroute-desktop --features tauri/custom-protocol \
+    --target aarch64-apple-darwin --target x86_64-apple-darwin
+  mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+  lipo -create "$CARGO_TARGET_DIR"/{aarch64,x86_64}-apple-darwin/release/nodalroute-desktop \
+    -output "$app/Contents/MacOS/NodalRoute"
+  xcrun actool apps/desktop/src-tauri/icons/route/Icon.icon --platform macosx --target-device mac \
+    --minimum-deployment-target "$MACOSX_DEPLOYMENT_TARGET" --app-icon Icon \
+    --compile "$app/Contents/Resources" --output-partial-info-plist "$out/icon.plist"
+  python3 - "$app" "$out/icon.plist" "$revision" <<'PY'
+import json, pathlib, plistlib, sys
+app, icons, revision = sys.argv[1:]
+config = json.loads(pathlib.Path('apps/desktop/src-tauri/tauri.conf.json').read_text())
+info = plistlib.loads(pathlib.Path(icons).read_bytes())
+info.update(
+    CFBundleName=config['productName'], CFBundleDisplayName=config['productName'],
+    CFBundleExecutable='NodalRoute', CFBundlePackageType='APPL',
+    CFBundleIdentifier=config['identifier'], CFBundleInfoDictionaryVersion='6.0',
+    CFBundleVersion=config['version'], CFBundleShortVersionString=config['version'],
+    LSApplicationCategoryType='public.app-category.developer-tools',
+    LSMinimumSystemVersion=config['bundle']['macOS']['minimumSystemVersion'],
+    NSHighResolutionCapable=True, NodalRouteSourceRevision=revision,
+    NSLocalNetworkUsageDescription='NodalRoute uses local network access for nearby device and network diagnostics.',
+    NSAppleEventsUsageDescription='NodalRoute requests authorization when you enable privileged network features.',
+)
+(pathlib.Path(app) / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
+PY
+  ln -s /Applications "$stage/Applications"
+  touch "$out/built"
+}
 
-ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-cd "$ROOT_DIR"
+notarize() {
+  local subject="$1" label="$2" receipt="$out/$2" id status
+  if [[ ! -s "$receipt.submit.json" ]]; then
+    xcrun notarytool submit "$subject" "${auth[@]}" --no-wait --output-format json > "$receipt.tmp"
+    mv "$receipt.tmp" "$receipt.submit.json"
+  fi
+  id=$(plutil -extract id raw "$receipt.submit.json")
+  echo "Waiting for Apple ($label) $id"
+  xcrun notarytool wait "$id" "${auth[@]}" --timeout 30m --output-format json > "$receipt.result.json"
+  status=$(plutil -extract status raw "$receipt.result.json")
+  echo "$label: $status"
+  [[ "$status" == Accepted ]] || { echo "Inspect notarytool log for $id" >&2; exit 1; }
+}
 
-echo "==> [1/4] Verifying Rust workspace quality & tests..."
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+staple() {
+  local attempt
+  for attempt in 1 2 3 4; do
+    if xcrun stapler staple "$1" && xcrun stapler validate "$1"; then return 0; fi
+    sleep "$((attempt * 5))"
+  done
+  return 1
+}
 
-echo "==> [2/4] Building optimized frontend bundle..."
-pnpm --dir apps/desktop build
+sign_release() {
+  [[ -f "$out/built" && ! -e "$out/SHA256SUMS" ]]
+  local identity="${APPLE_SIGNING_IDENTITY:?Set the SHA-1 of the Developer ID Application certificate}"
+  [[ "$identity" =~ ^[A-F0-9]{40}$ ]]
+  local identities
+  identities=$(security find-identity -v -p codesigning)
+  grep -F "$identity \"Developer ID Application:" <<< "$identities" | grep -F '(V49J3X8K3S)'
+  if [[ -n "${APPLE_NOTARY_PROFILE:-}" ]]; then
+    auth=(--keychain-profile "$APPLE_NOTARY_PROFILE")
+  else
+    auth=(--key "${APPLE_API_KEY_PATH:?}" --key-id "${APPLE_API_KEY:?}" --issuer "${APPLE_API_ISSUER:?}")
+  fi
+  if [[ ! -s "$out/app.submit.json" ]]; then
+    codesign --force --sign "$identity" --options runtime --timestamp \
+      --entitlements "$src/apps/desktop/src-tauri/Entitlements.plist" "$app"
+    codesign --verify --deep --strict --all-architectures "$app"
+    ditto -c -k --keepParent --sequesterRsrc "$app" "$out/NodalRoute.zip"
+  fi
+  if [[ ! -s "$out/dmg.submit.json" ]]; then
+    notarize "$out/NodalRoute.zip" app
+    staple "$app"
+    spctl --assess --type execute --verbose=2 "$app"
+    hdiutil create -ov -fs HFS+ -format UDZO -volname NodalRoute -srcfolder "$stage" "$dmg"
+    codesign --force --timestamp --sign "$identity" --identifier com.claycosmos.nodalroute.dmg "$dmg"
+  fi
+  notarize "$dmg" dmg
+  staple "$dmg"
+  "$root/scripts/verify-macos.sh" "$dmg" "$version" "$revision"
+  (cd "$out" && shasum -a 256 "$file" > SHA256SUMS && cat SHA256SUMS)
+}
 
-echo "==> [3/4] Building Tauri macOS Release .app & .dmg..."
-pnpm --dir apps/desktop tauri build --bundles app,dmg
-
-echo "==> [4/4] Done! Artifacts located in:"
-echo "  - $ROOT_DIR/target/release/bundle/macos/NodalRoute.app"
-echo "  - $ROOT_DIR/target/release/bundle/dmg/"
-echo ""
-echo "Tip: To install locally into /Applications:"
-echo "  rm -rf /Applications/NodalRoute.app && cp -R target/release/bundle/macos/NodalRoute.app /Applications/"
+case "${1:-}" in
+  build) build ;;
+  sign) sign_release ;;
+  stage) python3 scripts/github-release.py stage ;;
+  *) echo "Usage: $0 build | sign | stage" >&2; exit 2 ;;
+esac

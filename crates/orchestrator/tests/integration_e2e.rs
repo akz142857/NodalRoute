@@ -819,7 +819,7 @@ async fn real_sing_box_loopback_only() {
         .await
         .unwrap();
     let mut settings = app.get_settings().await;
-    settings.mixed_port = 0;
+    settings.mixed_port = singbox_manager::allocate_loopback_port().unwrap();
     settings.allow_lan = false;
     app.update_settings(settings).await.unwrap();
     let outside = tmp.path().join("unmanaged.log");
@@ -899,7 +899,7 @@ async fn real_routing_modes_override_ai_pin() {
         .await
         .unwrap();
     let mut settings = app.get_settings().await;
-    settings.mixed_port = 0;
+    settings.mixed_port = singbox_manager::allocate_loopback_port().unwrap();
     settings.ai_core_stability = true;
     settings.sniff.enabled = false;
     app.update_settings(settings).await.unwrap();
@@ -1043,7 +1043,7 @@ async fn real_settings_dns_sniff_chain_loopback() {
     let data_port = singbox_manager::allocate_loopback_port().unwrap();
     let internal_dns = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let mut settings = app.get_settings().await;
-    settings.mixed_port = 0;
+    settings.mixed_port = singbox_manager::allocate_loopback_port().unwrap();
     settings.dns_override.enabled = true;
     settings.dns_override.bootstrap_dns = "127.0.0.1".into();
     settings.dns_override.remote_dns = "127.0.0.1".into();

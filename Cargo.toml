@@ -15,7 +15,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 license = "MIT"
 authors = ["NodalRoute Contributors"]
@@ -58,3 +58,7 @@ tokio-tungstenite = "0.29"
 tracing = "0.1"
 url = "2.5"
 uuid = { version = "1.23", features = ["v4"] }
+
+# Preserve host proc-macro symbols for rustc when cross-compiling release targets.
+[profile.release.build-override]
+strip = "none"

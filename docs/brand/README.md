@@ -15,7 +15,7 @@
 
 ## macOS 打包与验证
 
-在 macOS 26 及以上版本，打包应用使用 [Icon Composer 工程](../../apps/desktop/src-tauri/icons/route/Icon.icon/icon.json)。系统按用户选择的图标外观渲染底板和高光，实际效果会随系统设置变化。使用支持 Icon Composer 的 Tauri CLI 和 Xcode 26 或更新版本打包。检查应用的 `Contents/Info.plist` 中 `CFBundleIconName` 为 `Icon`，再用 `xcrun assetutil --info` 检查 `Contents/Resources/Assets.car` 中的浅色 `Route` 和深色 `RouteDark` 图层。
+在 macOS 26 及以上版本，打包应用使用 [Icon Composer 工程](../../apps/desktop/src-tauri/icons/route/Icon.icon/icon.json)。系统按用户选择的图标外观渲染底板和高光，实际效果会随系统设置变化。正式构建由发布脚本调用 Xcode 26 或更新版本的 `actool` 编译图标。检查应用的 `Contents/Info.plist` 中 `CFBundleIconName` 为 `Icon`，再用 `xcrun assetutil --info` 检查 `Contents/Resources/Assets.car` 中的浅色 `Route` 和深色 `RouteDark` 图层。
 
 开发模式、旧版 macOS 和未生成原生图标资源的构建使用 [PNG 图标](../../apps/desktop/src-tauri/icons/route/)。应用在启动和主窗口外观变化时更新 Dock。旧系统在应用退出后使用静态的 `icon.icns`。
 

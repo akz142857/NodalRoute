@@ -476,7 +476,7 @@ fn build_download_client(
 ) -> RouteResult<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(timeout_secs))
-        .user_agent("NodalRoute/0.1 (macOS)");
+        .user_agent(concat!("NodalRoute/", env!("CARGO_PKG_VERSION"), " (macOS)"));
     if let Some(addr) = proxy_addr {
         let proxy = reqwest::Proxy::all(format!("http://{addr}")).map_err(|e| {
             RouteError::new(

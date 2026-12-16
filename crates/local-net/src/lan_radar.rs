@@ -23,8 +23,8 @@ pub fn build_icmp_echo_request(ident: u16, seq: u16) -> [u8; 16] {
     pkt[8..16].copy_from_slice(b"NDLRADAR");
 
     let mut sum: u32 = 0;
-    for chunk in pkt.chunks_exact(2) {
-        sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+    for &chunk in pkt.as_chunks::<2>().0 {
+        sum += u16::from_be_bytes(chunk) as u32;
     }
     while (sum >> 16) != 0 {
         sum = (sum & 0xFFFF) + (sum >> 16);
@@ -359,8 +359,8 @@ mod tests {
         assert_eq!(pkt[1], 0);
         // Verify RFC 1071 checksum over entire packet sums to 0xFFFF
         let mut sum: u32 = 0;
-        for chunk in pkt.chunks_exact(2) {
-            sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+        for &chunk in pkt.as_chunks::<2>().0 {
+            sum += u16::from_be_bytes(chunk) as u32;
         }
         while (sum >> 16) != 0 {
             sum = (sum & 0xFFFF) + (sum >> 16);

@@ -15,7 +15,7 @@ use std::time::Duration;
 use core_model::{FailureStage, IpGeoSummary, RouteError, RouteResult};
 use serde_json::Value;
 
-pub const PROBE_USER_AGENT: &str = "NodalRoute-Probe/0.1 (macOS)";
+pub const PROBE_USER_AGENT: &str = concat!("NodalRoute-Probe/", env!("CARGO_PKG_VERSION"), " (macOS)");
 
 // These endpoints return small metadata documents, never throughput payloads.
 // Count actual decoded bytes even for chunked responses without Content-Length.

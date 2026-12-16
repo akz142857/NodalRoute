@@ -1,9 +1,32 @@
+import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [
+    react(),
+    tailwindcss(),
+    {
+      name: "nodalroute-build-cache",
+      config(_config, { isPreview }) {
+        if (isPreview || process.platform !== "darwin" || process.env.CI || process.env.CARGO_TARGET_DIR) {
+          return;
+        }
+        const root = resolve(__dirname, "../..");
+        if (!existsSync(resolve(root, "target/debug/.cargo-lock"))) return;
+        const result = spawnSync("python3", ["-B", "scripts/clean_build.py"], {
+          cwd: root,
+          stdio: "inherit",
+        });
+        if (result.status !== 0) {
+          console.warn("Could not clean the local Cargo cache", result.error ?? "");
+        }
+      },
+    },
+  ],
   clearScreen: false,
   server: {
     port: 1420,

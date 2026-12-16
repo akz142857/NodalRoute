@@ -140,6 +140,10 @@ cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
 
+在 macOS 上，Vite 开发和构建启动时每 24 小时最多检查一次本地 `target/debug`。编译缓存超过 12 GiB 时，优先清理 `incremental`。如果其余缓存仍超限，一并清理 `.fingerprint`、`build`、`deps` 和 `examples`，下次编译会慢一些。运行 `python3 -B scripts/clean_build.py --dry-run` 可预览当前会清理的路径。
+
+检查会跳过 CI、预览模式、自定义 `CARGO_TARGET_DIR`、符号链接重定向的缓存以及正在构建的目录。直接运行 Cargo 不触发检查。发布目录按[发布流程](docs/RELEASING.md)单独清理。
+
 桌面回归测试使用模拟 IPC 数据。先安装 Python Playwright、Chromium 和 WebKit，完成前端构建后运行以下命令。
 
 ```sh

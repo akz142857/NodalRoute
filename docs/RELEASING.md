@@ -24,6 +24,12 @@
 2. sign 对应用启用 Hardened Runtime 和安全时间戳，先提交应用 ZIP 并装订票据，再封装、签名、公证并装订 DMG。两次提交的 ID 和结果保存在输出目录。用同一份已装订的 Universal 应用生成 `NodalRoute.app.tar.gz`，签名绑定版本号。脚本挂载只读映像，验证双架构、团队、版本、源提交、Gatekeeper 和公证票据，逐文件对比更新包，使用客户端内置公钥在临时目录验签并替换测试应用。仅此步骤需要 Apple 凭据和更新私钥。
 3. stage 复核 main 与 CI，将 DMG、`NodalRoute.app.tar.gz`、`NodalRoute.app.tar.gz.sig`、`latest.json`、`SHA256SUMS` 上传到草稿，并[触发工作流](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)。Release 正文和清单的 notes 均取自同一份版本说明。GitHub 在 macOS 上重新下载五份文件并核验，独立发布任务再核对 main、CI、正文和所有文件的摘要。公开后核实标签、[Latest 清单](https://github.com/akz142857/NodalRoute/releases/latest/download/latest.json)和两种架构的版本化下载地址。
 
+## 构建文件清理
+
+`sign` 成功并核对当前提交的校验和与更新清单后，自动清理该提交的 `target/`、`source/`、`volume/`、公证用 ZIP、图标临时文件和构建标记。DMG、签名更新包、清单、校验和、Apple 公证记录和 Windows 文件保留。校验失败或 Cargo 仍在构建时跳过清理。
+
+如果清理被跳过，确认仍在对应提交后可运行 `python3 -B scripts/github-release.py cleanup "$(git rev-parse HEAD)"`。这条命令只在本机重新校验并清理，不会上传文件或发布版本。
+
 ## 应用内验收
 
 - 没有升级入口的版本（包括 1.0.0）需要先通过 DMG 安装一次带更新功能的版本。从下一个版本开始，可在「偏好设置 → 应用更新」检查、下载和安装。正式版启动时默认检查一次，可单独关闭。调试构建只支持手动检查。设置与 sing-box 内核更新互相独立。

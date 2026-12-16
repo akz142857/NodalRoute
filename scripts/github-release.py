@@ -125,7 +125,8 @@ def publish(rid):
 
 
 if __name__ == "__main__":
-    mode, = sys.argv[1:]
+    mode, *args = sys.argv[1:]
+    require(mode == "cleanup" or not args, "Unexpected release arguments")
     version = version_check()
     if mode == "check":
         print(version)
@@ -141,6 +142,12 @@ if __name__ == "__main__":
         sys.exit(0)
     if mode == "checksums":
         sys.stdout.buffer.write(local_checksums(out))
+        sys.exit(0)
+    if mode == "cleanup":
+        from clean_build import clean_release
+        require(args == [revision], "Release commit changed")
+        check_files(out)
+        clean_release(revision)
         sys.exit(0)
     gate()
     if mode == "stage":

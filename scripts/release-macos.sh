@@ -8,7 +8,7 @@ out="$root/target/distribution/$revision"
 stage="$out/volume"
 app="$stage/NodalRoute.app"
 src="$out/source"
-git diff --quiet HEAD -- scripts/release-macos.sh scripts/verify-macos.sh scripts/github-release.py scripts/update_package.py
+git diff --quiet HEAD -- scripts/release-macos.sh scripts/verify-macos.sh scripts/github-release.py scripts/update_package.py scripts/clean_build.py
 version=$(python3 -B scripts/github-release.py check)
 git diff --quiet HEAD -- "docs/releases/$version.md" apps/desktop/src-tauri/tauri.conf.json
 file="NodalRoute_${version}_universal.dmg"
@@ -18,7 +18,12 @@ build() {
   # No untracked resources, local .env files, or credentials from the signing step.
   unset APPLE_API_KEY APPLE_API_KEY_PATH APPLE_API_ISSUER APPLE_SIGNING_IDENTITY APPLE_NOTARY_PROFILE
   unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PATH TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+  # A signed release no longer has a source snapshot. Windows may stage first.
   mkdir -p "$out"
+  if [[ -e "$out/SHA256SUMS" || -e "$out/app.submit.json" || -e "$out/dmg.submit.json" ]]; then
+    echo "macOS release already exists at $out" >&2
+    return 1
+  fi
   mkdir "$src"
   git archive "$revision" | tar -x -C "$src"
   cd "$src"
@@ -122,6 +127,7 @@ sign_release() {
   python3 -B scripts/github-release.py checksums > "$out/SHA256SUMS.tmp"
   mv "$out/SHA256SUMS.tmp" "$out/SHA256SUMS"
   (cd "$out" && shasum -a 256 -c SHA256SUMS && shasum -a 256 SHA256SUMS)
+  python3 -B scripts/github-release.py cleanup "$revision" || echo "Warning: release cache cleanup failed" >&2
 }
 
 case "${1:-}" in

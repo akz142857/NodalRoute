@@ -153,6 +153,23 @@ impl<'a> Outbounds<'a> {
     }
 }
 
+/// Classify only concrete outbound tags observed in live connection chains.
+/// Selector names and the configured default do not prove where traffic went.
+pub fn concrete_paths(doc: &Value) -> HashMap<String, PathKind> {
+    let mut out = Outbounds::new(doc);
+    for item in doc["outbounds"].as_array().into_iter().flatten() {
+        if !matches!(item["type"].as_str(), Some("selector" | "urltest"))
+            && (item["type"] != "direct" || item["detour"].is_null())
+            && let Some(tag) = item["tag"].as_str()
+        {
+            out.kind(tag);
+        }
+    }
+    out.known
+        .retain(|_, kind| matches!(kind, PathKind::Proxy | PathKind::Direct));
+    out.known
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Prediction {
     pub service: Service,

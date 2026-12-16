@@ -32,6 +32,7 @@ import { proxyChangeSummary, routingModes, runningSession, runtimeTitle, service
 import { summarizeLink, timingAdvice } from "../quality";
 import { useMemoryBytes } from "../telemetryStore";
 import { useEvalState } from "../evalStore";
+import { useLinkComparison } from "../useLinkDisplay";
 import { EvalControlBar } from "../components/EvalControlBar";
 import type { AiServiceId } from "../components/AiServiceDetailView";
 import { OverviewSignal } from "../components/OverviewSignal";
@@ -47,11 +48,11 @@ function AssessmentSummary({ responses, endpoints }: { responses: number; endpoi
 
 function LinkComparison({ check }: { check: LinkCheck }) {
   const messages = {
-    reachable: tr("直连和代理端口均可访问测试站点"),
+    reachable: tr("直连和代理端口均可访问 Apple 测试站点"),
     port_unavailable: tr("本机代理端口无响应，请检查内核"),
-    proxy_failed: tr("直连正常，经代理端口访问失败，请检查节点或分流规则"),
-    direct_failed: tr("代理端口可用，直连测试失败，请检查本地网络或 DNS"),
-    both_failed: tr("直连和代理测试均失败，请检查本地网络或测试站点"),
+    proxy_failed: tr("Apple 测试站点直连正常，经代理端口访问失败"),
+    direct_failed: tr("Apple 测试站点经代理端口可达，直连失败"),
+    both_failed: tr("Apple 测试站点直连和代理测试均失败"),
   };
   const parsed = new Date(check.since);
   const since = Number.isNaN(parsed.getTime()) ? "" : " · " + tr("自 {0} 起", parsed.toLocaleTimeString());
@@ -59,11 +60,23 @@ function LinkComparison({ check }: { check: LinkCheck }) {
     <span role="status"
       className={`min-w-0 flex-1 truncate text-[11px] ${check.status === "reachable" ? "text-[var(--ds-text-secondary)]" : "text-[var(--ds-amber)]"}`}
       title={messages[check.status] + since + "\n" +
-        tr("自动监测开启时，约每 30 秒对比直连和经代理端口访问 www.apple.com 的结果。实际出口取决于分流规则。")}>
+        tr("对比直连和经代理端口访问 www.apple.com 的结果。实际出口取决于分流规则。")}>
       {messages[check.status]}
     </span>
   );
 }
+
+const LinkComparisonSlot = React.memo(function LinkComparisonSlot({
+  snapshot,
+  visible,
+}: {
+  snapshot: RuntimeSnapshot;
+  visible: boolean;
+}) {
+  useLanguage();
+  const check = useLinkComparison(snapshot, visible);
+  return check ? <LinkComparison check={check} /> : null;
+});
 
 const badgeTone = {
   red: "bg-[var(--ds-red)]/14 text-[var(--ds-red)]",
@@ -160,6 +173,7 @@ interface Props {
   onPanicReset: () => void;
   onDownloadKernel: () => void;
   onGoProfiles: () => void;
+  onGoDoctor: () => void;
   onGoDiagnostics: (
     section?: "ai" | "exit" | "leaks" | "intel" | "cloudflare" | "matrix",
     serviceId?: AiServiceId,
@@ -187,6 +201,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
   onPanicReset,
   onDownloadKernel,
   onGoProfiles,
+  onGoDoctor,
   onGoDiagnostics,
   localNetSummary,
   tailscaleSummary,
@@ -195,7 +210,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
 }) => {
   useLanguage();
   const { detailed } = useExperience();
-  const { report, previousReport, running: evaluating, lastError, intervalMins, linkCheck } = useEvalState();
+  const { report, previousReport, running: evaluating, lastError } = useEvalState();
   const evalReport = report ?? previousReport;
   const stale = !report && !!previousReport;
   const hero = React.useRef<HTMLElement>(null);
@@ -232,12 +247,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
       {/* Hero Apple Status Card */}
       <article ref={hero} className="hig-card overview-hero rounded-2xl px-6">
         <div className={`flex items-center justify-between gap-4 ${needsKernel && needsProfile ? "overview-setup" : ""}`}>
-          <OverviewSignal snapshot={snapshot} visible={animate}
-            heading={tunNeedsStop ? runtimeTitle(snapshot) : snapshot.kernel_ready
-              ? snapshot.traffic_routed
-                ? tr("NodalRoute 正在保护网络")
-                : tr("内核就绪 · 未接管")
-              : tr("NodalRoute 待机中")}>
+          <OverviewSignal snapshot={snapshot} visible={visible} animate={animate} onGoDoctor={onGoDoctor}>
             <p className="mt-0.5 truncate text-[12px] text-[var(--ds-text-secondary)]" title={activeProfile?.name}>
               {snapshot.tun.status === "active" && session ? (
                 <>TUN · 127.0.0.1:{snapshot.tun.mixed_port}<OverviewMemoryTag /></>
@@ -388,9 +398,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
           <h2 id="sec-takeover" className="hig-section-header shrink-0">
             {tr("流量接管")}
           </h2>
-          {intervalMins > 0 && snapshot.kernel_ready && !tunActive && linkCheck && (
-            <LinkComparison check={linkCheck} />
-          )}
+          <LinkComparisonSlot snapshot={snapshot} visible={visible} />
           {snapshot.tun_issue ? (
             <span role="status" className="text-[11px] font-medium text-[var(--ds-amber)]">{runtimeTitle(snapshot)}</span>
           ) : (sysProxyActive || tunActive) && (

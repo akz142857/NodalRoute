@@ -2486,6 +2486,7 @@ dependencies = [
  "core-model",
  "dirs 6.0.0",
  "hex",
+ "hyper-util",
  "local-net",
  "macos-net",
  "net-probe",

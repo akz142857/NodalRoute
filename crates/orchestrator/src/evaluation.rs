@@ -77,6 +77,8 @@ impl Orchestrator {
             report: data.cached_ai_report.clone(),
             previous_report: data.previous_ai_report.clone(),
             link_check: data.link_check.clone(),
+            link_health: data.link_health.clone(),
+            link_monitor_enabled: data.state.settings.link_monitor_enabled.unwrap_or(false),
             last_error: data.last_eval_error.clone(),
         }
     }

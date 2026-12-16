@@ -95,7 +95,9 @@ struct OrchestratorData {
     cached_ai_report: Option<core_model::AiReadinessReport>,
     previous_ai_report: Option<core_model::AiReadinessReport>,
     link_check: Option<core_model::probe::LinkCheck>,
+    link_health: Option<core_model::probe::LinkHealth>,
     link_epoch: u64,
+    link_epoch_tx: watch::Sender<u64>,
     eval_completed_at: Option<(tokio::time::Instant, RouteResult<()>)>,
     // A node switch can change the exit without changing the kernel PID or port.
     eval_route: u64,
@@ -228,6 +230,7 @@ pub struct Orchestrator {
     ai_report_tx: broadcast::Sender<core_model::AiReadinessReport>,
     eval_state_tx: broadcast::Sender<EvalStateSnapshot>,
     latest_eval: watch::Sender<Arc<EvalStateSnapshot>>,
+    link_epoch_tx: watch::Sender<u64>,
     eval_history_cache: Arc<std::sync::RwLock<Option<eval_engine::CachedEvalHistory>>>,
     runtime_dns_cache: Arc<local_ops::RuntimeDnsCache>,
     eval_inflight: Arc<Mutex<()>>,
@@ -258,7 +261,10 @@ impl Orchestrator {
         }
         let overrides: Vec<OverrideLayer> = vault::load_json_or_default(&paths.overrides_index)?;
         let kernels: Vec<KernelVersionRecord> = vault::load_json_or_default(&paths.kernels_index)?;
-        let settings: AppSettings = vault::load_json_or_default(&paths.settings_file)?;
+        let mut settings: AppSettings = vault::load_json_or_default(&paths.settings_file)?;
+        settings
+            .link_monitor_enabled
+            .get_or_insert(settings.auto_eval_interval_mins > 0);
         let scoring_policy = eval_engine::load_policy_document(&paths.scoring_policy_file);
         let eval_history = eval_engine::load_eval_history(&paths.eval_history_file);
         let last_guard_event = eval_history.guard_events.last().cloned();
@@ -278,6 +284,7 @@ impl Orchestrator {
         let (telemetry_tx, telemetry_keepalive) = broadcast::channel(32);
         let (ai_report_tx, _) = broadcast::channel(16);
         let (eval_state_tx, _) = broadcast::channel(32);
+        let (link_epoch_tx, _) = watch::channel(0u64);
         let data = OrchestratorData {
             exit: exit_protection::State::load(&paths)?,
             paths,
@@ -300,7 +307,9 @@ impl Orchestrator {
             cached_ai_report: None,
             previous_ai_report: None,
             link_check: None,
+            link_health: None,
             link_epoch: 0,
+            link_epoch_tx: link_epoch_tx.clone(),
             eval_completed_at: None,
             eval_route: 0,
             route_changed_at: Utc::now(),
@@ -325,6 +334,7 @@ impl Orchestrator {
             embedded_check: Arc::new(Mutex::new(())),
             data: Arc::new(RwLock::new(data)),
             latest_eval,
+            link_epoch_tx,
             eval_history_cache: Arc::new(std::sync::RwLock::new(None)),
             runtime_dns_cache: Arc::new(local_ops::RuntimeDnsCache::default()),
             snapshot_tx,
@@ -785,18 +795,21 @@ impl Orchestrator {
             let mut data = self.data.write().await;
             let old = &data.state.settings;
             let interval = old.auto_eval_interval_mins != settings.auto_eval_interval_mins;
+            settings.link_monitor_enabled =
+                settings.link_monitor_enabled.or(old.link_monitor_enabled);
+            let monitor = old.link_monitor_enabled != settings.link_monitor_enabled
+                || link_monitor::targets_changed(old, &settings);
             let bypass = old.system_proxy_bypass != settings.system_proxy_bypass;
             let scoring = old.scoring_profile_mode != settings.scoring_profile_mode;
             let guard = old.ai_guard != settings.ai_guard;
             data.edit_settings(|current| current.clone_from(&settings))?;
             // The settings commit is durable even if applying the bypass later fails.
-            if interval {
-                data.link_epoch += 1;
-                data.link_check = None;
+            if monitor {
+                data.reset_link();
             }
             if scoring || guard {
-                self.invalidate_eval_route(&mut data);
-            } else if interval {
+                self.invalidate_ai_report(&mut data);
+            } else if interval || monitor {
                 self.publish_eval_locked(&mut data);
             }
             if interval {
@@ -2812,6 +2825,11 @@ impl Orchestrator {
     }
 
     fn invalidate_eval_route(&self, guard: &mut OrchestratorData) {
+        guard.reset_link();
+        self.invalidate_ai_report(guard);
+    }
+
+    fn invalidate_ai_report(&self, guard: &mut OrchestratorData) {
         guard.pending_repair = None;
         guard.eval_route = guard.eval_route.wrapping_add(1);
         guard.route_changed_at = Utc::now();
@@ -2823,7 +2841,6 @@ impl Orchestrator {
             guard.previous_ai_report = Some(report);
         }
         guard.eval_completed_at = None;
-        guard.link_check = None;
         guard.last_eval_error = None;
         self.publish_eval_locked(guard);
     }
@@ -2855,24 +2872,31 @@ impl Orchestrator {
             SystemProxyState::Active { mixed_port, .. } if Some(mixed_port) == guard.proxy_port()
         );
         guard.snapshot.traffic_routed = sys_active || (tun_active && guard.snapshot.tun_issue.is_none());
-        let changed = {
+        let (changed, tun_changed) = {
             let prev = self.snapshot_tx.borrow();
-            let health_changed = prev.tun_issue != guard.snapshot.tun_issue;
-            if health_changed || prev.system_proxy != guard.snapshot.system_proxy || prev.tun != guard.snapshot.tun {
+            let health_changed = prev.tun_issue != guard.snapshot.tun_issue
+                || prev.tun_proxy_ready != guard.snapshot.tun_proxy_ready;
+            let tun_changed = prev.tun != guard.snapshot.tun;
+            if health_changed || prev.system_proxy != guard.snapshot.system_proxy || tun_changed {
                 guard.local_cache.invalidate();
             }
-            health_changed || prev.routing_mode != guard.snapshot.routing_mode
+            let changed = health_changed || prev.routing_mode != guard.snapshot.routing_mode
                 || prev.system_proxy != guard.snapshot.system_proxy
                 || prev.kernel_ready != guard.snapshot.kernel_ready
                 || (prev.kernel_ready && prev.kernel != guard.snapshot.kernel)
-                || ((tun_active || matches!(prev.tun, TunState::Active { .. }))
-                    && prev.tun != guard.snapshot.tun)
+                || ((tun_active || matches!(prev.tun, TunState::Active { .. })) && tun_changed);
+            (changed, tun_changed)
         };
         if changed {
             self.invalidate_eval_route(guard);
             if guard.snapshot.kernel_ready || tun_active {
                 self.notify_eval_auto_locked(guard);
             }
+        } else if tun_changed {
+            // Installing/residual TUN states suspend link probes even if the
+            // same user kernel stays ready through the whole transition.
+            guard.reset_link();
+            self.publish_eval_locked(guard);
         }
         guard.snapshot.updated_at = Utc::now();
         let snap = guard.snapshot.clone();

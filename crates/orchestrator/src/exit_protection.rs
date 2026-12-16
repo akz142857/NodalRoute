@@ -16,6 +16,7 @@ fn error(s: &str) -> RouteError {
 
 pub(super) struct Plan {
     pub(super) policy: Policy,
+    pub(super) link_paths: Arc<link_monitor::LinkPaths>,
     predictions: [Vec<Prediction>; 3],
     nonce: Option<String>,
     indexes: Vec<usize>,
@@ -106,6 +107,7 @@ impl Plan {
             indexes: Vec::new(),
             live_path: None,
             predictions: predict(doc),
+            link_paths: Arc::new(link_monitor::LinkPaths::from_config(doc)),
         }
     }
 

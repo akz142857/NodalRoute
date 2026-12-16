@@ -171,6 +171,9 @@ export function EvaluationSettings({ settings, change, keys, setKeys, status, se
 }) {
   return <>
     <Group title={tr("网络与 AI 评估")}>
+      <Toggle title={tr("连接健康监测")} value={settings.link_monitor_enabled}
+        hint={tr("代理运行时每 30–60 秒检测连接，更新概览圆环和菜单栏。独立于 AI 评估。")}
+        onChange={link_monitor_enabled => change({ link_monitor_enabled })} />
       <Row title={tr("自动评估周期")} hint={tr("定期检测网络出口和 AI 服务的可用性。")}>
         <select className="pref-field w-36" aria-label={tr("自动评估周期")} value={settings.auto_eval_interval_mins}
           onChange={e => change({ auto_eval_interval_mins: Number(e.target.value) })}>

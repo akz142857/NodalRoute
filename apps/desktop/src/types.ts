@@ -412,6 +412,7 @@ export interface AppSettings {
   app_route_rules: AppRouteRule[];
   tailscale: TailscaleCoexistenceSettings;
   auto_eval_interval_mins: number;
+  link_monitor_enabled: boolean;
   scoring_profile_mode?: ScoringProfileMode;
   scoring_policy_url?: string | null;
   ai_guard?: AutoGuardConfig;
@@ -699,12 +700,31 @@ export interface LinkCheck {
   since: string;
 }
 
+export interface LinkTiming {
+  latency_ms: number;
+  variation_ms: number | null;
+  partial: boolean;
+}
+
+export interface LinkHealth {
+  condition: "checking" | "healthy" | "port_unavailable" | "failed" | "direct_only" | "unverified" | "unknown";
+  mode: RoutingMode;
+  port: number;
+  source: { kind: "kernel"; pid: number; started_at: string }
+    | { kind: "tun"; pid: number | null; interface_name: string };
+  checked_at: string;
+  host: string | null;
+  samples: LinkTiming[];
+}
+
 export interface EvalStateSnapshot {
   instance_id?: string;
   revision?: number;
   route?: number;
   previous_report?: AiReadinessReport | null;
   link_check?: LinkCheck | null;
+  link_health: LinkHealth | null;
+  link_monitor_enabled: boolean;
   running: boolean;
   interval_mins: number;
   engine_version: string;

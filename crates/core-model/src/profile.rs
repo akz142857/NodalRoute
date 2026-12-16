@@ -440,6 +440,9 @@ pub struct AppSettings {
     /// Periodic background Network/Claude/GPT evaluation interval in minutes (0 = manual only, default = 5).
     #[serde(default = "default_auto_eval_interval_mins")]
     pub auto_eval_interval_mins: u32,
+    /// Absent on older installations. Resolve their previous opt-out once on load.
+    #[serde(default)]
+    pub link_monitor_enabled: Option<bool>,
     /// Scenario-specific scoring profile mode (Balanced / AI Risk First / Low Latency Dev).
     #[serde(default)]
     pub scoring_profile_mode: ScoringProfileMode,
@@ -481,6 +484,7 @@ impl Default for AppSettings {
             app_route_rules: Vec::new(),
             tailscale: TailscaleCoexistenceSettings::default(),
             auto_eval_interval_mins: default_auto_eval_interval_mins(),
+            link_monitor_enabled: Some(true),
             scoring_profile_mode: ScoringProfileMode::default(),
             scoring_policy_url: None,
             ai_guard: AutoGuardConfig::default(),

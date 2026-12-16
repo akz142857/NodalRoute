@@ -543,6 +543,52 @@ pub struct LinkCheck {
     pub since: chrono::DateTime<chrono::Utc>,
 }
 
+/// Independent of service evaluation. The comparison above only describes Apple.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkCondition {
+    Checking,
+    Healthy,
+    PortUnavailable,
+    Failed,
+    DirectOnly,
+    Unverified,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinkTiming {
+    pub latency_ms: u64,
+    /// Absolute change from the previous request on this same path and host.
+    pub variation_ms: Option<u64>,
+    pub partial: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LinkSource {
+    Kernel {
+        pid: u32,
+        started_at: chrono::DateTime<chrono::Utc>,
+    },
+    Tun {
+        pid: Option<u32>,
+        interface_name: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinkHealth {
+    pub condition: LinkCondition,
+    pub checked_at: chrono::DateTime<chrono::Utc>,
+    pub mode: crate::RoutingMode,
+    pub source: LinkSource,
+    pub port: u16,
+    pub host: Option<String>,
+    /// Newest first. Shared by the main window and tray, never persisted.
+    pub samples: Vec<LinkTiming>,
+}
+
 /// Unified global evaluation state broadcast across all desktop windows & tray surfaces.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalStateSnapshot {
@@ -573,6 +619,10 @@ pub struct EvalStateSnapshot {
     pub previous_report: Option<AiReadinessReport>,
     #[serde(default)]
     pub link_check: Option<LinkCheck>,
+    #[serde(default)]
+    pub link_health: Option<LinkHealth>,
+    #[serde(default)]
+    pub link_monitor_enabled: bool,
     pub last_error: Option<String>,
 }
 

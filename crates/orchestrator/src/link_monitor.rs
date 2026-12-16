@@ -1,226 +1,811 @@
-use super::{Orchestrator, OrchestratorData, TunState};
+//! Route-scoped health for the overview and tray. No AI calls or node changes.
+use super::{
+    AppSettings, KernelState, Orchestrator, OrchestratorData, RoutingMode, TunState, tun_session,
+};
 use chrono::Utc;
-use core_model::probe::{LinkCheck, LinkStatus};
-use std::time::Duration;
-use tokio::time::{sleep, timeout};
+use core_model::probe::{LinkCheck, LinkCondition, LinkHealth, LinkSource, LinkStatus, LinkTiming};
+use hyper_util::client::legacy::connect::HttpInfo;
+use singbox_compiler::exit_protection::PathKind;
+use singbox_manager::clash_api::ProbeConnection;
+use std::{
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
+use tokio::time::{Instant, sleep, timeout};
 
-const HOST: &str = "www.apple.com";
-const URL: &str = "https://www.apple.com/library/test/success.html";
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(6);
+const CLIENT_REUSE_GUARD: Duration = Duration::from_secs(7);
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct SampleContext {
-    route: u64,
-    epoch: u64,
+fn host_matches(observed: &str, expected: &str) -> bool {
+    observed.trim_end_matches('.').eq_ignore_ascii_case(expected)
 }
 
-impl SampleContext {
-    fn current(data: &OrchestratorData) -> Self {
+fn ip_matches(observed: &str, expected: IpAddr) -> bool {
+    observed
+        .parse::<IpAddr>()
+        .ok()
+        .map(|ip| ip.to_canonical())
+        == Some(expected.to_canonical())
+}
+
+#[derive(Clone, Copy)]
+struct Target {
+    host: &'static str,
+    url: &'static str,
+    status: u16,
+}
+
+const APPLE: Target = Target {
+    host: "www.apple.com",
+    url: "https://www.apple.com/library/test/success.html",
+    status: 200,
+};
+const GOOGLE: Target = Target {
+    host: "www.gstatic.com",
+    url: "https://www.gstatic.com/generate_204",
+    status: 204,
+};
+const CLOUDFLARE: Target = Target {
+    host: "www.cloudflare.com",
+    url: "https://www.cloudflare.com/cdn-cgi/trace",
+    status: 200,
+};
+
+pub(super) fn targets_changed(old: &AppSettings, new: &AppSettings) -> bool {
+    [APPLE, GOOGLE, CLOUDFLARE].iter().any(|t| {
+        singbox_compiler::is_protected_dns_name(old, t.host)
+            != singbox_compiler::is_protected_dns_name(new, t.host)
+    })
+}
+
+impl OrchestratorData {
+    fn link_port(&self) -> Option<u16> {
+        if self.state.settings.link_monitor_enabled != Some(true)
+            || self.snapshot.tun_issue.is_some()
+        {
+            return None;
+        }
+        match self.snapshot.tun {
+            TunState::Disabled | TunState::Error { .. } if self.snapshot.kernel_ready => {
+                self.proxy_port()
+            }
+            TunState::Active { .. } if self.snapshot.tun_proxy_ready => self.proxy_port(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn reset_link(&mut self) {
+        self.link_epoch = self.link_epoch.wrapping_add(1);
+        let _ = self.link_epoch_tx.send(self.link_epoch);
+        self.link_check = None;
+        self.link_health = self.link_port().and_then(|port| {
+            let source = match (&self.snapshot.tun, &self.snapshot.kernel) {
+                (
+                    TunState::Active {
+                        pid,
+                        interface_name,
+                        ..
+                    },
+                    _,
+                ) => LinkSource::Tun {
+                    pid: *pid,
+                    interface_name: interface_name.clone(),
+                },
+                (
+                    _,
+                    KernelState::Running {
+                        pid, started_at, ..
+                    },
+                ) => LinkSource::Kernel {
+                    pid: *pid,
+                    started_at: *started_at,
+                },
+                _ => return None,
+            };
+            Some(LinkHealth {
+                condition: LinkCondition::Checking,
+                checked_at: Utc::now(),
+                mode: self.snapshot.routing_mode,
+                source,
+                port,
+                host: None,
+                samples: Vec::new(),
+            })
+        });
+    }
+}
+
+fn classify(direct: Probe, proxy: Probe) -> Option<LinkStatus> {
+    use Probe::*;
+    match (direct, proxy) {
+        (VerifiedResponse(_), VerifiedResponse(_)) => Some(LinkStatus::Reachable),
+        (VerifiedResponse(_), Unavailable) => Some(LinkStatus::ProxyFailed),
+        (Unavailable, VerifiedResponse(_)) => Some(LinkStatus::DirectFailed),
+        (Unavailable, Unavailable) => Some(LinkStatus::BothFailed),
+        _ => None,
+    }
+}
+
+/// Rule mode may legitimately select a site-specific exit. Global mode must
+/// actually traverse the applied global outbound before we can grade it.
+pub(super) struct LinkPaths {
+    kinds: HashMap<String, PathKind>,
+    rule: Option<String>,
+    global: Option<String>,
+}
+
+impl LinkPaths {
+    pub(super) fn from_config(doc: &serde_json::Value) -> Self {
+        let rule = doc["route"]["final"]
+            .as_str()
+            .or_else(|| doc["outbounds"][0]["tag"].as_str());
+        let global = doc["route"]["rules"].as_array().and_then(|rules| {
+            rules.iter().find(|r| {
+                r["clash_mode"] == "global"
+                    && (r["action"].is_null() || r["action"] == "route")
+                    && (r["invert"].is_null() || r["invert"] == false)
+                    && r.as_object().is_some_and(|obj| {
+                        obj.keys().all(|key| {
+                            matches!(
+                                key.as_str(),
+                                "clash_mode" | "action" | "outbound" | "invert"
+                            )
+                        })
+                    })
+            })?["outbound"]
+                .as_str()
+        });
         Self {
-            route: data.eval_route,
-            epoch: data.link_epoch,
+            kinds: singbox_compiler::exit_protection::concrete_paths(doc),
+            rule: rule.map(str::to_owned),
+            global: global.map(str::to_owned),
         }
     }
 }
 
-fn enabled(data: &OrchestratorData) -> bool {
-    // Without an independent system path (e.g. full tunnel), a comparison
-    // would be misleading. Never start a direct probe on kernel shutdown.
-    data.state.settings.auto_eval_interval_mins > 0
-        && data.snapshot.kernel_ready
-        && matches!(data.snapshot.tun, TunState::Disabled)
+struct Request {
+    host: &'static str,
+    latency: u64,
+    local: SocketAddr,
+    remote: SocketAddr,
 }
 
-fn classify(port: bool, direct: bool, proxy: bool) -> LinkStatus {
-    match (port, direct, proxy) {
-        (false, _, false) => LinkStatus::PortUnavailable,
-        (_, true, true) => LinkStatus::Reachable,
-        (_, true, false) => LinkStatus::ProxyFailed,
-        (_, false, true) => LinkStatus::DirectFailed,
-        (_, false, false) => LinkStatus::BothFailed,
+impl Request {
+    // Never attribute a browser's request for the same host to our probe.
+    fn route<'a>(&self, rows: &'a [ProbeConnection], tun: bool) -> Option<&'a [String]> {
+        let mut matched = rows.iter().filter(|row| {
+            let Some(m) = &row.metadata else { return false };
+            let inbound = m.inbound.split('/').next().unwrap_or("");
+            m.network.eq_ignore_ascii_case("tcp")
+                && m.destination_port == 443
+                && m.source_port == self.local.port()
+                && ip_matches(&m.source_ip, self.local.ip())
+                && if tun {
+                    inbound.eq_ignore_ascii_case("tun")
+                        && match m.host.as_deref() {
+                            Some("") | None => m
+                                .destination_ip
+                                .as_deref()
+                                .is_some_and(|ip| ip_matches(ip, self.remote.ip())),
+                            Some(host) => host_matches(host, self.host),
+                        }
+                } else {
+                    inbound.eq_ignore_ascii_case("mixed")
+                        && m.host.as_deref().is_some_and(|h| host_matches(h, self.host))
+                }
+        });
+        let chain = matched.next()?.chains.as_deref()?;
+        (matched.next().is_none() && !chain.is_empty()).then_some(chain)
     }
 }
 
-/// Reuses TLS root stores and connector machinery across 30s monitor ticks while
-/// disabling idle pooling (`pool_max_idle_per_host(0)`) so every check still
-/// establishes a fresh TCP+TLS connection (I47).
-#[derive(Default)]
-struct LinkClients {
-    direct: Option<reqwest::Client>,
-    proxy: Option<(u16, reqwest::Client)>,
+struct ClientSlot {
+    client: reqwest::Client,
+    last_used: Option<Instant>,
 }
 
-impl LinkClients {
-    fn build(port: Option<u16>) -> Option<reqwest::Client> {
-        let mut builder = reqwest::Client::builder()
+impl ClientSlot {
+    fn is_fresh(&self, now: Instant) -> bool {
+        self.last_used
+            .is_none_or(|used| now.saturating_duration_since(used) >= CLIENT_REUSE_GUARD)
+    }
+}
+
+/// Reuses TLS root stores across polls and route switches while proving zero
+/// stale pooled-socket reuse: `POOL_IDLE_TIMEOUT (6s) < CLIENT_REUSE_GUARD (7s)`.
+#[derive(Default)]
+struct ClientCache {
+    routed_key: Option<(u16, Option<String>)>,
+    routed: [Option<ClientSlot>; 2],
+    direct: Option<reqwest::Client>,
+}
+
+impl ClientCache {
+    fn base_builder() -> reqwest::ClientBuilder {
+        reqwest::Client::builder()
             .no_proxy()
-            .pool_max_idle_per_host(0)
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(4));
-        if let Some(port) = port {
-            builder =
-                builder.proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).ok()?);
+            .timeout(Duration::from_secs(4))
+    }
+
+    fn build_routed(port: u16, interface: Option<&str>) -> Option<reqwest::Client> {
+        // Keep this round's sockets open until the single /connections read,
+        // and expire them before CLIENT_REUSE_GUARD allows slot reuse.
+        let mut builder = Self::base_builder().pool_idle_timeout(POOL_IDLE_TIMEOUT);
+        if let Some(interface) = interface {
+            // A normal system request could miss the tunnel. Never silently
+            // fall back to the default interface when binding isn't supported.
+            #[cfg(target_os = "macos")]
+            {
+                builder = builder.interface(interface);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = interface;
+                return None;
+            }
+        } else {
+            builder = builder.proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).ok()?);
         }
         builder.build().ok()
     }
 
-    fn direct(&mut self) -> Option<reqwest::Client> {
-        if self.direct.is_none() {
-            self.direct = Self::build(None);
+    fn acquire(
+        &mut self,
+        port: u16,
+        interface: Option<&str>,
+        need_direct: bool,
+        now: Instant,
+    ) -> Option<(usize, reqwest::Client, Option<reqwest::Client>)> {
+        let key_matches = self
+            .routed_key
+            .as_ref()
+            .is_some_and(|(p, iface)| *p == port && iface.as_deref() == interface);
+        if !key_matches {
+            self.routed_key = Some((port, interface.map(str::to_owned)));
+            self.routed = [None, None];
         }
-        self.direct.clone()
+        let slot_idx = if self.routed[0].as_ref().is_some_and(|s| s.is_fresh(now)) {
+            0
+        } else if self.routed[1].as_ref().is_some_and(|s| s.is_fresh(now)) {
+            1
+        } else {
+            // Prefer replacing an empty or older slot.
+            let target = match (&self.routed[0], &self.routed[1]) {
+                (None, _) => 0,
+                (_, None) => 1,
+                (Some(a), Some(b)) if a.last_used <= b.last_used => 0,
+                _ => 1,
+            };
+            let client = Self::build_routed(port, interface)?;
+            self.routed[target] = Some(ClientSlot {
+                client,
+                last_used: None,
+            });
+            target
+        };
+        let routed = self.routed[slot_idx].as_ref()?.client.clone();
+        let direct = if need_direct && interface.is_none() {
+            if self.direct.is_none() {
+                self.direct = Self::base_builder().pool_max_idle_per_host(0).build().ok();
+            }
+            self.direct.clone()
+        } else {
+            None
+        };
+        Some((slot_idx, routed, direct))
     }
 
-    fn proxy(&mut self, port: u16) -> Option<reqwest::Client> {
-        if self.proxy.as_ref().is_none_or(|(p, _)| *p != port) {
-            let client = Self::build(Some(port))?;
-            self.proxy = Some((port, client));
+    fn mark_used(&mut self, slot_idx: usize, at: Instant) {
+        if let Some(slot) = self.routed[slot_idx].as_mut() {
+            slot.last_used = Some(at);
         }
-        self.proxy.as_ref().map(|(_, c)| c.clone())
     }
 }
 
-async fn probe_url(client: reqwest::Client) -> bool {
-    client
-        .get(URL)
-        .send()
-        .await
-        .is_ok_and(|r| r.status() == reqwest::StatusCode::OK)
+/// Stamps `last_used` even if `tokio::select!` cancels `monitor_route` mid-probe,
+/// proving zero stale socket reuse across route switches under cancellation.
+struct SlotUseGuard<'a> {
+    cache: &'a mut ClientCache,
+    slot_idx: usize,
+}
+
+impl Drop for SlotUseGuard<'_> {
+    fn drop(&mut self) {
+        self.cache.mark_used(self.slot_idx, Instant::now());
+    }
+}
+
+// Only transport failures count toward an outage. An unexpected server
+// response, a skipped target or missing local socket info is inconclusive.
+enum Probe {
+    VerifiedResponse(Request),
+    Unavailable,
+    Inconclusive,
+}
+
+async fn request(client: &reqwest::Client, target: Target) -> Probe {
+    let start = Instant::now();
+    let Ok(response) = client.get(target.url).send().await else {
+        return Probe::Unavailable;
+    };
+    if response.status().as_u16() != target.status {
+        return Probe::Inconclusive;
+    }
+    if response.content_length().is_some_and(|n| n > 8192) {
+        return Probe::Inconclusive;
+    }
+    let Some(info) = response.extensions().get::<HttpInfo>() else {
+        return Probe::Inconclusive;
+    };
+    let result = Request {
+        host: target.host,
+        latency: start.elapsed().as_millis() as u64,
+        local: info.local_addr(),
+        remote: info.remote_addr(),
+    };
+    // Finish small responses so HTTP/1.1 sockets stay observable. Never store bodies.
+    let mut response = response;
+    let mut size = 0;
+    loop {
+        let chunk = match response.chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(_) => return Probe::Inconclusive,
+        };
+        size += chunk.len();
+        if size > 8192 {
+            return Probe::Inconclusive;
+        }
+    }
+    Probe::VerifiedResponse(result)
+}
+
+struct Measurement {
+    host: &'static str,
+    chain: Vec<String>,
+    latency: u64,
+    partial: bool,
+}
+
+struct Outcome {
+    checked_at: chrono::DateTime<Utc>,
+    condition: LinkCondition,
+    measurement: Option<Measurement>,
+    comparison: Option<LinkStatus>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Checks {
+    health: bool,
+    comparison: bool,
+}
+
+impl Checks {
+    const ALL: Self = Self {
+        health: true,
+        comparison: true,
+    };
+}
+
+impl Outcome {
+    fn empty(condition: LinkCondition) -> Self {
+        Self {
+            checked_at: Utc::now(),
+            condition,
+            measurement: None,
+            comparison: None,
+        }
+    }
+
+    fn retry(&self) -> Checks {
+        Checks {
+            health: matches!(
+                self.condition,
+                LinkCondition::Failed | LinkCondition::PortUnavailable
+            ),
+            comparison: self.comparison.is_some_and(|s| s != LinkStatus::Reachable),
+        }
+    }
+
+    // The Apple comparison must never replace a completed route measurement.
+    fn confirm(mut self, second: Option<Self>) -> Self {
+        let retry = self.retry();
+        let second = second.unwrap_or_else(|| Self::empty(LinkCondition::Unknown));
+        if retry.health {
+            self.checked_at = second.checked_at;
+            self.condition = if second.retry().health && second.condition != self.condition {
+                LinkCondition::Unknown
+            } else {
+                second.condition
+            };
+            self.measurement = second.measurement;
+        }
+        if retry.comparison {
+            self.comparison = second
+                .comparison
+                .filter(|&s| Some(s) == self.comparison || s == LinkStatus::Reachable);
+        }
+        self
+    }
+}
+
+fn evaluate(
+    mode: RoutingMode,
+    tun: bool,
+    probes: &[Probe],
+    rows: &[ProbeConnection],
+    paths: &LinkPaths,
+) -> Outcome {
+    let wanted = if mode == RoutingMode::Direct {
+        PathKind::Direct
+    } else {
+        PathKind::Proxy
+    };
+    let mut direct = false;
+    let mut proxy_seen = false;
+    let primary = match mode {
+        RoutingMode::Rule => paths.rule.as_ref(),
+        RoutingMode::Global => paths.global.as_ref(),
+        RoutingMode::Direct => None,
+    };
+    let partial = probes
+        .iter()
+        .any(|p| !matches!(p, Probe::VerifiedResponse(_)));
+    let mut fallback = None;
+    for probe in probes {
+        let Probe::VerifiedResponse(result) = probe else {
+            continue;
+        };
+        let Some(chain) = result.route(rows, tun) else {
+            continue;
+        };
+        let mut kinds = chain.iter().filter_map(|tag| paths.kinds.get(tag));
+        let Some(&kind) = kinds.next() else { continue };
+        if kinds.any(|&other| other != kind) {
+            continue;
+        }
+        direct |= kind == PathKind::Direct;
+        proxy_seen |= kind == PathKind::Proxy;
+        if kind == wanted {
+            let measured = Outcome {
+                measurement: Some(Measurement {
+                    host: result.host,
+                    chain: chain.to_vec(),
+                    latency: result.latency,
+                    partial,
+                }),
+                ..Outcome::empty(LinkCondition::Healthy)
+            };
+            if primary.is_some_and(|tag| chain.contains(tag)) || mode == RoutingMode::Direct {
+                return measured;
+            }
+            if mode == RoutingMode::Rule {
+                fallback.get_or_insert(measured);
+            }
+        }
+    }
+    if let Some(verified) = fallback {
+        return verified;
+    }
+    Outcome::empty(if direct && !proxy_seen {
+        LinkCondition::DirectOnly
+    } else {
+        LinkCondition::Unverified
+    })
+}
+
+#[derive(Default)]
+struct History {
+    chain: Vec<String>,
+    stable: u8,
+}
+
+impl History {
+    fn record(&mut self, health: &mut LinkHealth, result: Outcome) {
+        let age = result.checked_at - health.checked_at;
+        health.checked_at = result.checked_at;
+        health.condition = result.condition;
+        let Some(m) = result.measurement else {
+            health.samples.clear();
+            health.host = None;
+            *self = Self::default();
+            return;
+        };
+        if self.chain != m.chain
+            || health.host.as_deref() != Some(m.host)
+            || !(chrono::Duration::zero()..=chrono::Duration::seconds(90)).contains(&age)
+        {
+            self.stable = 0;
+            health.samples.clear();
+        }
+        health.host = Some(m.host.into());
+        self.chain = m.chain;
+        let variation_ms = health
+            .samples
+            .first()
+            .map(|s| s.latency_ms.abs_diff(m.latency));
+        self.stable = if !m.partial && variation_ms.is_some_and(|v| v <= 35) {
+            self.stable.saturating_add(1)
+        } else {
+            0
+        };
+        health.samples.insert(
+            0,
+            LinkTiming {
+                latency_ms: m.latency,
+                variation_ms,
+                partial: m.partial,
+            },
+        );
+        health.samples.truncate(3);
+    }
+}
+
+enum SampleStatus {
+    Ready(Outcome),
+    /// Transient contention (e.g. operation lock held during startup/settings).
+    Deferred,
+    /// Policy-denied targets or unsupported TUN interface binding.
+    Ineligible,
+}
+
+/// Sleep for `total`, waking in <=5s slices so macOS sleep/wake or wall-clock
+/// jumps are detected promptly without busy-looping for short durations.
+async fn sleep_with_wake_check(total: Duration) -> bool {
+    let mono_start = Instant::now();
+    let wall_start = Utc::now();
+    let mut remaining = total;
+    while !remaining.is_zero() {
+        let step = remaining.min(Duration::from_secs(5));
+        sleep(step).await;
+        remaining = remaining.saturating_sub(step);
+        let mono_ms = mono_start.elapsed().as_millis() as i64;
+        let wall_ms = (Utc::now() - wall_start).num_milliseconds();
+        if (wall_ms - mono_ms).abs() > 4_000 {
+            return false;
+        }
+    }
+    true
 }
 
 impl Orchestrator {
-    async fn wait_link_state_change(&self, expected: (bool, SampleContext)) -> bool {
-        let mut eval_rx = self.watch_eval_state();
-        let mut snap_rx = self.subscribe_snapshots();
-        loop {
-            {
-                let data = self.data.read().await;
-                if (enabled(&data), SampleContext::current(&data)) != expected {
-                    return true;
-                }
-            }
-            tokio::select! {
-                res = eval_rx.changed() => {
-                    if res.is_err() {
-                        return false;
-                    }
-                }
-                res = snap_rx.recv() => {
-                    if matches!(res, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
-                        return false;
-                    }
-                }
-            }
-        }
+    async fn link_changed(&self, epoch: u64) {
+        let mut rx = self.link_epoch_tx.subscribe();
+        let _ = rx.wait_for(|&current| current != epoch).await;
     }
 
-    async fn link_context_changed(&self, context: SampleContext) {
-        let _ = self.wait_link_state_change((true, context)).await;
-    }
-
-    async fn sample_link(&self, clients: &mut LinkClients) -> Option<(SampleContext, LinkStatus)> {
-        let context = {
+    async fn sample_link(
+        &self,
+        epoch: u64,
+        cache: &mut ClientCache,
+        checks: Checks,
+    ) -> SampleStatus {
+        let (port, mode, interface, controller, paths) = {
             let data = self.data.read().await;
-            if !enabled(&data) {
-                return None;
+            if data.link_epoch != epoch {
+                return SampleStatus::Deferred;
             }
-            SampleContext::current(&data)
+            let (interface, plan) = match &data.snapshot.tun {
+                TunState::Active { interface_name, .. } => {
+                    (Some(interface_name.clone()), data.exit.tun.as_ref())
+                }
+                _ => (None, data.exit.user.as_ref()),
+            };
+            let Some(port) = data.link_port() else {
+                return SampleStatus::Deferred;
+            };
+            let Ok(controller) = data.proxy_client() else {
+                return SampleStatus::Deferred;
+            };
+            (
+                port,
+                data.snapshot.routing_mode,
+                interface,
+                controller,
+                plan.map(|p| p.link_paths.clone()),
+            )
         };
-        let (route, port) = self.public_probe_context(HOST).await.ok()?;
-        let port = port?;
+        if !matches!(
+            timeout(Duration::from_secs(1), tun_session::mixed_ready(port)).await,
+            Ok(Some(()))
+        ) {
+            return SampleStatus::Ready(Outcome::empty(LinkCondition::PortUnavailable));
+        }
+        let tun = interface.is_some();
+        let compare = !tun && mode != RoutingMode::Direct;
+        let first = if mode == RoutingMode::Direct {
+            APPLE
+        } else {
+            GOOGLE
+        };
+        let requested = [
+            checks.health.then_some(first.host),
+            checks.health.then_some(CLOUDFLARE.host),
+            (checks.comparison && compare).then_some(APPLE.host),
+        ];
+        // Single batched DNS/context check (1 op_lock, 1 stat per config file).
+        let Ok((_, active_port, mut allowed)) = self.public_probe_hosts(requested).await else {
+            return SampleStatus::Deferred;
+        };
+        if active_port != Some(port) {
+            return SampleStatus::Deferred;
+        }
         {
             let data = self.data.read().await;
-            if !enabled(&data) || context.route != route || context != SampleContext::current(&data)
-            {
-                return None;
+            if data.link_epoch != epoch || data.link_port() != Some(port) {
+                return SampleStatus::Deferred;
             }
-            data.check_ai_probe(Some(HOST), Some(port)).ok()?;
+            for (slot, host) in allowed.iter_mut().zip(requested) {
+                if *slot
+                    && host.is_some_and(|h| data.check_ai_probe(Some(h), Some(port)).is_err())
+                {
+                    *slot = false;
+                }
+            }
         }
-        let direct_client = clients.direct()?;
-        let proxy_client = clients.proxy(port)?;
-        let probe = async {
-            let (direct, proxy) = tokio::join!(probe_url(direct_client), probe_url(proxy_client));
-            let listening = proxy
-                || matches!(
-                    timeout(
-                        Duration::from_secs(1),
-                        tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
-                    )
-                    .await,
-                    Ok(Ok(_))
+        let [a, b, apple] = allowed;
+        if (checks.health && !a && !b) || (!checks.health && !apple) {
+            return SampleStatus::Ineligible;
+        }
+        let Some((slot_idx, routed, direct_client)) =
+            cache.acquire(port, interface.as_deref(), apple, Instant::now())
+        else {
+            return SampleStatus::Ineligible;
+        };
+        let _slot_guard = SlotUseGuard { cache, slot_idx };
+        let pair = async {
+            if apple && let Some(direct) = &direct_client {
+                let (d, p) = tokio::join!(request(direct, APPLE), request(&routed, APPLE));
+                return classify(d, p);
+            }
+            None
+        };
+        let measure = async {
+            if !checks.health {
+                return Outcome::empty(LinkCondition::Unknown);
+            }
+            let probe = async |ok, target| {
+                if ok {
+                    request(&routed, target).await
+                } else {
+                    Probe::Inconclusive
+                }
+            };
+            let (one, two) = tokio::join!(probe(a, first), probe(b, CLOUDFLARE));
+            if !matches!(one, Probe::VerifiedResponse(_))
+                && !matches!(two, Probe::VerifiedResponse(_))
+            {
+                return Outcome::empty(
+                    if matches!((one, two), (Probe::Unavailable, Probe::Unavailable)) {
+                        LinkCondition::Failed
+                    } else {
+                        LinkCondition::Unknown
+                    },
                 );
-            classify(listening, direct, proxy)
+            }
+            let Some(paths) = paths else {
+                return Outcome::empty(LinkCondition::Unverified);
+            };
+            let mut ports = [0u16; 2];
+            let mut port_count = 0;
+            for p in [&one, &two] {
+                if let Probe::VerifiedResponse(req) = p {
+                    ports[port_count] = req.local.port();
+                    port_count += 1;
+                }
+            }
+            let Ok(Ok(rows)) = timeout(
+                Duration::from_secs(1),
+                controller.probe_connections_for(&ports[..port_count]),
+            )
+            .await
+            else {
+                return Outcome::empty(LinkCondition::Unverified);
+            };
+            evaluate(mode, tun, &[one, two], &rows, &paths)
         };
-        let status = tokio::select! {
-            biased;
-            _ = self.link_context_changed(context) => return None,
-            status = probe => status,
-        };
-        Some((context, status))
+        let (mut result, comparison) = tokio::join!(measure, pair);
+        drop(_slot_guard);
+        result.comparison = comparison;
+        SampleStatus::Ready(result)
     }
 
-    async fn publish_link(&self, context: SampleContext, status: LinkStatus) {
+    async fn publish_link(&self, epoch: u64, history: &mut History, result: Option<Outcome>) {
         let mut data = self.data.write().await;
-        if !enabled(&data)
-            || context != SampleContext::current(&data)
-            || data
-                .link_check
-                .as_ref()
-                .is_some_and(|last| last.status == status)
-        {
+        if data.link_epoch != epoch || data.link_port().is_none() {
             return;
         }
-        data.link_check = Some(LinkCheck {
-            status,
-            since: Utc::now(),
-        });
+        let Some(health) = data.link_health.as_mut() else {
+            return;
+        };
+        // An ineligible probe transitions initial Checking -> Unknown, while
+        // preserving an existing sample's original expiry on later polls.
+        let result = match result {
+            Some(result) => result,
+            None if health.condition == LinkCondition::Checking => {
+                Outcome::empty(LinkCondition::Unknown)
+            }
+            None => return,
+        };
+        let comparison = result.comparison;
+        history.record(health, result);
+        if data.link_check.as_ref().map(|c| c.status) != comparison {
+            data.link_check = comparison.map(|status| LinkCheck {
+                status,
+                since: Utc::now(),
+            });
+        }
         self.publish_eval_locked(&mut data);
+    }
+
+    async fn monitor_route(&self, epoch: u64, cache: &mut ClientCache) {
+        // Coalesce bursts of network/selector changes, with no polling when stopped.
+        sleep(Duration::from_millis(600)).await;
+        let mut history = History::default();
+        loop {
+            let mono_started = Instant::now();
+            let wall_started = Utc::now();
+            let sample = self.sample_link(epoch, cache, Checks::ALL).await;
+            let final_sample = match sample {
+                SampleStatus::Ready(first) => {
+                    let retry = first.retry();
+                    if retry.health || retry.comparison {
+                        sleep(Duration::from_secs(3)).await;
+                        let second = match self.sample_link(epoch, cache, retry).await {
+                            SampleStatus::Ready(outcome) => Some(outcome),
+                            SampleStatus::Deferred | SampleStatus::Ineligible => None,
+                        };
+                        SampleStatus::Ready(first.confirm(second))
+                    } else {
+                        SampleStatus::Ready(first)
+                    }
+                }
+                other => other,
+            };
+            // Do not publish a request that straddled sleep or a wall-clock jump.
+            let mono_ms = mono_started.elapsed().as_millis() as i64;
+            let wall_ms = (Utc::now() - wall_started).num_milliseconds();
+            if (wall_ms - mono_ms).abs() > 5_000 {
+                return;
+            }
+            let wait = match final_sample {
+                SampleStatus::Deferred => Duration::from_secs(2),
+                SampleStatus::Ineligible => {
+                    self.publish_link(epoch, &mut history, None).await;
+                    Duration::from_secs(10)
+                }
+                SampleStatus::Ready(outcome) => {
+                    self.publish_link(epoch, &mut history, Some(outcome)).await;
+                    Duration::from_secs(if history.stable >= 3 { 60 } else { 30 })
+                }
+            };
+            if !sleep_with_wake_check(wait).await {
+                return;
+            }
+        }
     }
 
     pub fn spawn_link_monitor(&self) -> tokio::task::JoinHandle<()> {
         let app = self.clone();
         tokio::spawn(async move {
-            let mut clients = LinkClients::default();
-            sleep(Duration::from_secs(5)).await;
+            let mut cache = ClientCache::default();
             loop {
-                let state = {
+                let (epoch, enabled) = {
                     let data = app.data.read().await;
-                    (enabled(&data), SampleContext::current(&data))
+                    (data.link_epoch, data.link_port().is_some())
                 };
-                if !state.0 {
-                    // Sleep with zero periodic polling while disabled, stopped, or under TUN.
-                    if !app.wait_link_state_change(state).await {
-                        return;
-                    }
-                    sleep(Duration::from_secs(2)).await;
-                    continue;
-                }
-                if let Some((ctx, status)) = app.sample_link(&mut clients).await {
-                    // Confirm a failure on the same route/epoch before showing a warning (I36).
-                    if status != LinkStatus::Reachable {
-                        let cancelled = tokio::select! {
-                            biased;
-                            _ = app.link_context_changed(ctx) => true,
-                            _ = sleep(Duration::from_secs(3)) => false,
-                        };
-                        if !cancelled && app.sample_link(&mut clients).await == Some((ctx, status)) {
-                            app.publish_link(ctx, status).await;
+                tokio::select! {
+                    biased;
+                    _ = app.link_changed(epoch) => {},
+                    _ = app.monitor_route(epoch, &mut cache), if enabled => {
+                        let mut data = app.data.write().await;
+                        if data.link_epoch == epoch {
+                            data.reset_link();
+                            app.publish_eval_locked(&mut data);
                         }
-                    } else {
-                        app.publish_link(ctx, status).await;
                     }
-                }
-                // Wake promptly on route, kernel, or auto-eval changes; ignore unrelated eval ticks.
-                let woken = tokio::select! {
-                    _ = sleep(Duration::from_secs(30)) => false,
-                    alive = app.wait_link_state_change(state) => {
-                        if !alive {
-                            return;
-                        }
-                        true
-                    }
-                };
-                if woken {
-                    sleep(Duration::from_secs(2)).await;
                 }
             }
         })
@@ -230,59 +815,365 @@ impl Orchestrator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vault::VaultPaths;
+    use serde_json::json;
+
+    fn request_at(port: u16) -> Request {
+        Request {
+            host: GOOGLE.host,
+            latency: 123,
+            local: ([127, 0, 0, 1], port).into(),
+            remote: ([192, 0, 2, 1], 443).into(),
+        }
+    }
+
+    fn row(port: u16, inbound: &str, node: &str) -> ProbeConnection {
+        serde_json::from_value(json!({
+            "metadata":{"network":"tcp","type":inbound,"sourceIP":"127.0.0.1","sourcePort":port.to_string(),
+                "destinationPort":443,"host":GOOGLE.host,"destinationIP":"192.0.2.1"},
+            "chains":[node, "selector"]
+        })).unwrap()
+    }
 
     #[test]
-    fn separates_port_and_path_failures() {
-        assert_eq!(classify(false, true, false), LinkStatus::PortUnavailable);
-        assert_eq!(classify(true, true, false), LinkStatus::ProxyFailed);
-        assert_eq!(classify(true, false, true), LinkStatus::DirectFailed);
-        assert_eq!(classify(true, false, false), LinkStatus::BothFailed);
-        assert_eq!(classify(true, true, true), LinkStatus::Reachable);
-    }
-
-    #[tokio::test]
-    async fn rejects_late_duplicate_and_paused_samples() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = crate::vault::VaultPaths::from_root(dir.path().into()).unwrap();
-        let app = Orchestrator::open_with_paths(paths).unwrap();
-        let mut rx = app.subscribe_eval_state();
-        app.data.write().await.snapshot.kernel_ready = true;
-        let initial = SampleContext::current(&*app.data.read().await);
-        app.publish_link(initial, LinkStatus::ProxyFailed).await;
+    fn grades_only_the_observed_socket_and_correct_exit_kind() {
+        let paths = LinkPaths::from_config(&json!({"route":{"rules":[
+            {"clash_mode":"global","outbound":"selector"}
+        ]},"outbounds":[
+            {"type":"direct","tag":"proxy-looking"},
+            {"type":"socks","tag":"node"},
+            {"type":"selector","tag":"selector","outbounds":["node"]}
+        ]}));
+        let run = |mode, tun, rows: &[ProbeConnection]| {
+            evaluate(
+                mode,
+                tun,
+                &[Probe::VerifiedResponse(request_at(11)), Probe::Unavailable],
+                rows,
+                &paths,
+            )
+        };
+        let proxy = || row(11, "mixed/test", "node");
+        let direct = || row(11, "mixed/test", "proxy-looking");
+        let other = || row(12, "mixed/test", "node");
+        let tunnel = || row(11, "tun/tun-in", "node");
+        use LinkCondition::*;
+        use RoutingMode::*;
+        assert_eq!(run(Rule, false, &[direct(), other()]).condition, DirectOnly);
+        assert_eq!(run(Global, false, &[direct()]).condition, DirectOnly);
+        assert_eq!(run(Direct, false, &[direct()]).condition, Healthy);
+        assert_eq!(run(Direct, false, &[proxy()]).condition, Unverified);
+        assert_eq!(run(Global, false, &[other()]).condition, Unverified);
+        assert_eq!(run(Rule, false, &[proxy(), proxy()]).condition, Unverified);
         assert_eq!(
-            rx.try_recv().unwrap().link_check.unwrap().status,
-            LinkStatus::ProxyFailed
+            run(Rule, false, &[row(11, "mixed/test", "selector")]).condition,
+            Unverified
         );
-        app.publish_link(initial, LinkStatus::ProxyFailed).await;
-        assert!(rx.try_recv().is_err());
-        app.invalidate_eval_network(&mut *app.data.write().await);
-        assert!(rx.try_recv().unwrap().link_check.is_none());
-        app.publish_link(initial, LinkStatus::ProxyFailed).await;
-        let prior = SampleContext::current(&*app.data.read().await);
-        app.set_eval_interval(0).await.unwrap();
-        app.publish_link(prior, LinkStatus::Reachable).await;
-        app.set_eval_interval(5).await.unwrap();
-        app.publish_link(prior, LinkStatus::ProxyFailed).await;
-        assert!(app.get_eval_state().await.link_check.is_none());
+        assert_eq!(run(Rule, true, &[proxy()]).condition, Unverified);
+        assert_eq!(run(Rule, false, &[tunnel()]).condition, Unverified);
+        assert_eq!(run(Rule, true, &[tunnel()]).condition, Healthy);
+        let mut same_ip = tunnel();
+        same_ip.metadata.as_mut().unwrap().host = Some("another.test".into());
+        assert_eq!(run(Rule, true, &[same_ip]).condition, Unverified);
+        let mut without_sni = tunnel();
+        without_sni.metadata.as_mut().unwrap().host = None;
+        assert_eq!(run(Rule, true, &[without_sni]).condition, Healthy);
+        let measured = run(Global, false, &[proxy(), other()]).measurement.unwrap();
+        assert_eq!(measured.latency, 123);
+        assert!(measured.partial);
+        let mixed = [Probe::VerifiedResponse(request_at(11)), Probe::Inconclusive];
+        assert!(
+            evaluate(Rule, false, &mixed, &[proxy()], &paths)
+                .measurement
+                .unwrap()
+                .partial
+        );
+    }
+
+    #[test]
+    fn prefers_the_applied_primary_group_over_a_site_override() {
+        let paths = LinkPaths::from_config(&json!({
+            "route":{"final":"main","rules":[
+                {"clash_mode":"global","domain":["custom.test"],"outbound":"main"},
+                {"clash_mode":"global","outbound":"special"}
+            ]},
+            "outbounds":[{"type":"socks","tag":"main"},{"type":"http","tag":"special"}]
+        }));
+        let rows = [
+            row(11, "mixed/test", "special"),
+            row(12, "mixed/test", "main"),
+        ];
+        let probes = [
+            Probe::VerifiedResponse(request_at(11)),
+            Probe::VerifiedResponse(request_at(12)),
+        ];
+        for (mode, expected) in [
+            (RoutingMode::Rule, "main"),
+            (RoutingMode::Global, "special"),
+        ] {
+            let m = evaluate(mode, false, &probes, &rows, &paths)
+                .measurement
+                .unwrap();
+            assert_eq!(m.chain[0], expected);
+        }
+        assert_eq!(
+            evaluate(RoutingMode::Global, false, &probes, &rows[1..], &paths).condition,
+            LinkCondition::Unverified
+        );
+        assert_eq!(
+            evaluate(RoutingMode::Rule, false, &probes, &rows[..1], &paths).condition,
+            LinkCondition::Healthy
+        );
+    }
+
+    #[test]
+    fn confirms_only_identical_failures_and_separates_comparison() {
+        use LinkCondition::*;
+        use Probe::*;
+        let ok = || VerifiedResponse(request_at(11));
+        assert_eq!(classify(ok(), Unavailable), Some(LinkStatus::ProxyFailed));
+        assert_eq!(classify(Unavailable, ok()), Some(LinkStatus::DirectFailed));
+        assert_eq!(
+            classify(Unavailable, Unavailable),
+            Some(LinkStatus::BothFailed)
+        );
+        assert_eq!(classify(ok(), ok()), Some(LinkStatus::Reachable));
+        assert_eq!(classify(Inconclusive, ok()), None);
+        assert_eq!(classify(Unavailable, Inconclusive), None);
+        for failure in [PortUnavailable, Failed] {
+            let first = || Outcome::empty(failure);
+            assert_eq!(
+                first().retry(),
+                Checks {
+                    health: true,
+                    comparison: false
+                }
+            );
+            assert_eq!(first().confirm(Some(first())).condition, failure);
+            assert_eq!(
+                first().confirm(Some(Outcome::empty(Healthy))).condition,
+                Healthy
+            );
+            assert_eq!(first().confirm(None).condition, Unknown);
+        }
+        assert_eq!(
+            Outcome::empty(Failed)
+                .confirm(Some(Outcome::empty(PortUnavailable)))
+                .condition,
+            Unknown
+        );
+        let first = || Outcome {
+            measurement: Some(Measurement {
+                host: GOOGLE.host,
+                chain: vec!["main".into()],
+                latency: 52,
+                partial: false,
+            }),
+            comparison: Some(LinkStatus::ProxyFailed),
+            ..Outcome::empty(Healthy)
+        };
+        assert_eq!(
+            first().retry(),
+            Checks {
+                health: false,
+                comparison: true
+            }
+        );
+        for second in [None, Some(Outcome::empty(PortUnavailable))] {
+            let start = first();
+            let checked_at = start.checked_at;
+            let result = start.confirm(second);
+            assert_eq!(result.checked_at, checked_at);
+            assert_eq!(result.condition, Healthy);
+            assert_eq!(result.measurement.unwrap().latency, 52);
+            assert_eq!(result.comparison, None);
+        }
+        let mut second = Outcome::empty(Unknown);
+        second.comparison = Some(LinkStatus::ProxyFailed);
+        assert_eq!(
+            first().confirm(Some(second)).comparison,
+            Some(LinkStatus::ProxyFailed)
+        );
+        let mut failed = Outcome::empty(Failed);
+        failed.comparison = Some(LinkStatus::Reachable);
+        assert_eq!(
+            failed.confirm(Some(Outcome::empty(Failed))).comparison,
+            Some(LinkStatus::Reachable)
+        );
     }
 
     #[tokio::test]
-    async fn cancels_active_link_wait_immediately_on_route_or_pause() {
+    async fn independent_setting_routes_and_history() {
         let dir = tempfile::tempdir().unwrap();
-        let paths = crate::vault::VaultPaths::from_root(dir.path().into()).unwrap();
+        let paths = VaultPaths::from_root(dir.path().into()).unwrap();
         let app = Orchestrator::open_with_paths(paths).unwrap();
-        app.data.write().await.snapshot.kernel_ready = true;
-        let ctx = SampleContext::current(&*app.data.read().await);
-
-        let watch = app.link_context_changed(ctx);
-        let invalidate = async {
+        let mut history = History::default();
+        let sample = |node: &str, latency| {
+            Some(Outcome {
+                measurement: Some(Measurement {
+                    host: GOOGLE.host,
+                    chain: vec![node.into()],
+                    latency,
+                    partial: false,
+                }),
+                ..Outcome::empty(LinkCondition::Healthy)
+            })
+        };
+        let epoch = {
+            let mut data = app.data.write().await;
+            assert!(data.link_port().is_none());
+            data.snapshot.tun = TunState::Active {
+                pid: Some(1),
+                interface_name: "utun-test".into(),
+                provider: "test".into(),
+                stack: "mixed".into(),
+                mixed_port: Some(7890),
+                profile_id: None,
+            };
+            data.exit.tun_client =
+                Some(singbox_manager::ClashApiClient::new("127.0.0.1:1", "test").unwrap());
+            app.publish_locked(&mut data);
+            assert_eq!(data.link_port(), Some(7890));
+            data.link_epoch
+        };
+        let read = || app.latest_eval_state().link_health.clone().unwrap();
+        assert_eq!(read().condition, LinkCondition::Checking);
+        assert!(
+            matches!(read().source, LinkSource::Tun {pid:Some(1),ref interface_name} if interface_name=="utun-test")
+        );
+        app.publish_link(epoch, &mut history, None).await;
+        assert_eq!(read().condition, LinkCondition::Unknown);
+        app.publish_link(epoch, &mut history, sample("A", 60)).await;
+        let observed = read().checked_at;
+        app.publish_link(epoch, &mut history, None).await;
+        assert_eq!(read().checked_at, observed);
+        assert_eq!(read().condition, LinkCondition::Healthy);
+        assert_eq!(read().samples.len(), 1);
+        app.set_eval_interval(0).await.unwrap();
+        app.publish_link(epoch, &mut history, sample("A", 100))
+            .await;
+        assert_eq!(read().samples[0].variation_ms, Some(40));
+        assert_eq!(read().samples.len(), 2);
+        {
+            let mut data = app.data.write().await;
+            app.invalidate_ai_report(&mut data);
+            assert_eq!(read().samples.len(), 2);
+        }
+        app.publish_link(epoch, &mut history, sample("B", 90)).await;
+        assert_eq!(read().samples.len(), 1);
+        assert_eq!(read().samples[0].variation_ms, None);
+        let watch = app.link_changed(epoch);
+        let switch = async {
             tokio::task::yield_now().await;
             app.invalidate_eval_network(&mut *app.data.write().await);
         };
-        tokio::time::timeout(Duration::from_secs(1), async {
-            tokio::join!(watch, invalidate)
+        timeout(Duration::from_secs(1), async {
+            tokio::join!(watch, switch)
         })
         .await
-        .expect("route invalidation must cancel link monitor wait promptly");
+        .unwrap();
+        app.publish_link(epoch, &mut history, sample("A", 50)).await;
+        assert_eq!(read().condition, LinkCondition::Checking);
+        let old = app.data.read().await.link_epoch;
+        let mut settings = app.get_settings().await;
+        settings.link_monitor_enabled = Some(false);
+        app.update_settings(settings.clone()).await.unwrap();
+        assert!(app.latest_eval_state().link_health.is_none());
+        assert!(!app.latest_eval_state().link_monitor_enabled);
+        settings.link_monitor_enabled = Some(true);
+        app.update_settings(settings).await.unwrap();
+        app.publish_link(old, &mut history, sample("B", 75)).await;
+        assert_eq!(read().condition, LinkCondition::Checking);
+        let mut data = app.data.write().await;
+        data.snapshot.tun_issue = Some(crate::TunIssue::Interface);
+        app.publish_locked(&mut data);
+        assert!(data.link_health.is_none());
+    }
+
+    #[tokio::test]
+    async fn preserves_legacy_manual_opt_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = VaultPaths::from_root(dir.path().into()).unwrap();
+        std::fs::write(&paths.settings_file, r#"{"auto_eval_interval_mins":0}"#).unwrap();
+        let app = Orchestrator::open_with_paths(paths).unwrap();
+        assert!(!app.latest_eval_state().link_monitor_enabled);
+        app.set_eval_interval(5).await.unwrap();
+        assert!(!app.latest_eval_state().link_monitor_enabled);
+    }
+
+    #[test]
+    fn canonicalizes_ipv4_mapped_ipv6_and_mixed_host_case_and_global_proxy_seen() {
+        let paths = LinkPaths::from_config(&json!({
+            "route":{"final":"main","rules":[
+                {"clash_mode":"global","invert":false,"outbound":"global-out"}
+            ]},
+            "outbounds":[
+                {"type":"direct","tag":"dir"},
+                {"type":"socks","tag":"main"},
+                {"type":"socks","tag":"global-out"}
+            ]
+        }));
+        // Counterexample I1: dual-stack sing-box reports ::ffff:127.0.0.1 and mixed-case rooted host.
+        let mut mapped = row(11, "mixed/in", "global-out");
+        let meta = mapped.metadata.as_mut().unwrap();
+        meta.source_ip = "::ffff:127.0.0.1".into();
+        meta.host = Some("WWW.GSTATIC.COM.".into());
+        assert_eq!(
+            evaluate(
+                RoutingMode::Global,
+                false,
+                &[Probe::VerifiedResponse(request_at(11)), Probe::Unavailable],
+                &[mapped],
+                &paths,
+            )
+            .condition,
+            LinkCondition::Healthy
+        );
+
+        // Counterexample I2: in Global mode, if one probe traversed a non-global proxy
+        // and the other traversed direct, we must report Unverified (NOT DirectOnly).
+        let probes = [
+            Probe::VerifiedResponse(request_at(11)),
+            Probe::VerifiedResponse(request_at(12)),
+        ];
+        let rows = [row(11, "mixed/in", "main"), row(12, "mixed/in", "dir")];
+        assert_eq!(
+            evaluate(RoutingMode::Global, false, &probes, &rows, &paths).condition,
+            LinkCondition::Unverified
+        );
+    }
+
+    #[test]
+    fn client_cache_reuses_fresh_slots_and_separates_recent_ones() {
+        let mut cache = ClientCache::default();
+        let t0 = Instant::now();
+        let (s0, _, d0) = cache.acquire(7890, None, true, t0).unwrap();
+        assert_eq!(s0, 0);
+        assert!(d0.is_some());
+        cache.mark_used(s0, t0);
+        // Immediate retry (t0 + 3s < 7s guard) MUST use slot 1, never stale slot 0.
+        let (s1, _, _) = cache
+            .acquire(7890, None, false, t0 + Duration::from_secs(3))
+            .unwrap();
+        assert_eq!(s1, 1);
+        cache.mark_used(s1, t0 + Duration::from_secs(3));
+        // After guard expires (t0 + 8s >= 7s), slot 0 is reused without rebuilding.
+        let (s2, _, _) = cache
+            .acquire(7890, None, false, t0 + Duration::from_secs(8))
+            .unwrap();
+        assert_eq!(s2, 0);
+        // Port change invalidates routed slots while keeping the direct client cached.
+        let (s3, _, d3) = cache
+            .acquire(7891, None, true, t0 + Duration::from_secs(8))
+            .unwrap();
+        assert_eq!(s3, 0);
+        assert!(d3.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sleep_with_wake_check_handles_short_durations_without_busy_loop() {
+        let start = Instant::now();
+        assert!(sleep_with_wake_check(Duration::from_secs(2)).await);
+        assert_eq!(start.elapsed(), Duration::from_secs(2));
     }
 }

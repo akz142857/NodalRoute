@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { useLinkDisplay } from "../useLinkDisplay";
+import { runtimeTitle } from "../runtime";
 import { tr } from "../interface";
 import type { RuntimeSnapshot } from "../types";
 
@@ -18,25 +19,43 @@ const Crystal = React.memo(function Crystal({ grade, sample }: { grade: number; 
   );
 });
 
-export function OverviewSignal({ snapshot, visible, heading, children }: {
+export const OverviewSignal = React.memo(function OverviewSignal({
+  snapshot,
+  visible,
+  animate = visible,
+  onGoDoctor,
+  children,
+}: {
   snapshot: RuntimeSnapshot;
   visible: boolean;
-  heading: string;
+  animate?: boolean;
+  onGoDoctor: () => void;
   children: React.ReactNode;
 }) {
-  const { grade, label, tone, running, summary, details, sample } = useLinkDisplay(snapshot, visible);
+  const { grade, label, tone, running, summary, details, sample, fault, state } = useLinkDisplay(snapshot, visible);
   const [showCore, setShowCore] = useState(false);
-  useEffect(() => { if (!grade) setShowCore(false); }, [grade]);
-  const shortHeading = snapshot.kernel_ready && snapshot.tun.status !== "active"
-    ? snapshot.traffic_routed ? tr("正在保护网络") : tr("仅内核运行")
-    : null;
+  useEffect(() => { if (!grade || fault) setShowCore(false); }, [grade, fault]);
+  const direct = snapshot.routing_mode === "direct";
+  const managedCore = snapshot.kernel_ready && snapshot.tun.status !== "active" && !fault;
+  const protecting = managedCore && snapshot.traffic_routed && !direct && state === "healthy";
+  const heading = state === "standby" ? tr("NodalRoute 待机中")
+    : state === "takeover_error" ? tr("系统代理异常")
+    : state === "port_unavailable" ? tr("内核运行异常")
+    : state === "failed" ? (direct ? tr("直连测试失败") : tr("线路测试失败"))
+    : snapshot.tun.status === "active" && !fault && direct ? tr("TUN · 全局直连")
+    : snapshot.tun.status === "active" || fault || !snapshot.kernel_ready ? runtimeTitle(snapshot)
+    : !snapshot.traffic_routed ? tr("内核就绪 · 未接管")
+    : direct ? tr("全局直连中")
+    : protecting ? tr("NodalRoute 正在保护网络") : tr("系统代理已接管");
+  const shortHeading = protecting ? tr("正在保护网络")
+    : managedCore && !snapshot.traffic_routed ? tr("仅内核运行") : null;
   const badge = tr("链路质量 · {0}", label);
   return (
-    <div className="overview-signal flex min-w-0 flex-1 items-center gap-4" data-grade={grade} data-signal-tone={tone} data-visible={visible || undefined}>
-      <button type="button" className="signal-icon" disabled={!grade} aria-pressed={showCore}
-        aria-label={grade ? (showCore ? tr("查看最近检测结果") : tr("查看内核信息")) : heading}
-        title={grade ? details : undefined}
-        onClick={() => setShowCore(v => !v)}>
+    <div className="overview-signal flex min-w-0 flex-1 items-center gap-4" data-grade={grade} data-state={state} data-signal-tone={tone} data-visible={animate || undefined}>
+      <button type="button" className="signal-icon" disabled={!grade} aria-pressed={fault ? undefined : showCore}
+        aria-label={fault ? tr("打开网络医生") : grade ? (showCore ? tr("查看最近检测结果") : tr("查看内核信息")) : heading}
+        title={fault ? details + "\n" + tr("打开网络医生") : running ? details : undefined}
+        onClick={fault ? onGoDoctor : () => setShowCore(v => !v)}>
         <Crystal grade={grade} sample={sample} />
       </button>
       <div className="min-w-0">
@@ -46,10 +65,17 @@ export function OverviewSignal({ snapshot, visible, heading, children }: {
           </h1>
           {running && <span className="signal-label" aria-live="polite" title={details} aria-label={badge}>{label}</span>}
         </div>
-        {summary && !showCore
-          ? <p className="mt-0.5 truncate text-[12px] text-[var(--ds-text-secondary)] tabular-nums" title={details}>{summary}</p>
+        {summary && (!showCore || fault)
+          ? <div className="mt-0.5 flex min-w-0 items-center gap-2 text-[12px] text-[var(--ds-text-secondary)] tabular-nums">
+              <p className="min-w-0 truncate" title={details}>{summary}</p>
+              {fault && (
+                <button type="button" className="shrink-0 whitespace-nowrap font-medium text-[var(--ds-accent)] hover:underline" onClick={onGoDoctor}>
+                  {tr("网络医生")} ›
+                </button>
+              )}
+            </div>
           : children}
       </div>
     </div>
   );
-}
+});

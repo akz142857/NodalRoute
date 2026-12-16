@@ -50,7 +50,8 @@ const PopoverSpeedStrip = React.memo(function PopoverSpeedStrip() {
 export const TrayPopover: React.FC = () => {
   useLanguage();
   const [snapshot, setSnapshot] = useRuntimeSnapshot();
-  const link = useLinkDisplay(snapshot);
+  const [trayVisible, setTrayVisible] = useState(() => !document.hidden);
+  const link = useLinkDisplay(snapshot, trayVisible);
   const { detailed } = useExperience();
   const [profiles, setProfiles] = useState<ProfileMeta[]>([]);
   const { report: currentReport, previousReport, running: evaluating } = useEvalState();
@@ -109,9 +110,13 @@ export const TrayPopover: React.FC = () => {
       })
       .catch(() => {});
 
+    const onVisChange = () => setTrayVisible(!document.hidden);
+    document.addEventListener("visibilitychange", onVisChange);
+
     api
       .onTrayOpened(() => {
         if (disposed) return;
+        setTrayVisible(true);
         setErrorMsg(null);
         void refreshEvalStateFromBackend();
         refreshAll();
@@ -136,6 +141,7 @@ export const TrayPopover: React.FC = () => {
       unTel?.();
       unOpen?.();
       disposeEvalStore();
+      document.removeEventListener("visibilitychange", onVisChange);
       window.removeEventListener("keydown", onKeyDown);
     };
   }, [refreshAll]);
@@ -241,11 +247,13 @@ export const TrayPopover: React.FC = () => {
           <div className="flex min-w-0 items-center gap-2.5">
             <span
               className={`h-2.5 w-2.5 shrink-0 rounded-full ${
-                snapshot.kernel_ready || tunActive
-                  ? snapshot.traffic_routed && !snapshot.tun_issue
-                    ? "bg-[var(--ds-green)] shadow-[0_0_8px_var(--ds-green)]"
-                    : "bg-[var(--ds-amber)] shadow-[0_0_8px_var(--ds-amber)]"
-                  : "bg-[var(--ds-text-secondary)]/50"
+                link.fault
+                  ? "bg-[var(--ds-red)] shadow-[0_0_8px_var(--ds-red)]"
+                  : snapshot.kernel_ready || tunActive
+                    ? snapshot.traffic_routed && !snapshot.tun_issue
+                      ? "bg-[var(--ds-green)] shadow-[0_0_8px_var(--ds-green)]"
+                      : "bg-[var(--ds-amber)] shadow-[0_0_8px_var(--ds-amber)]"
+                    : "bg-[var(--ds-text-secondary)]/50"
               }`}
             />
             <div className="min-w-0">

@@ -192,9 +192,11 @@ export const NetworkProbePanel: React.FC<Props> = ({
     if (!settings) return;
     setHardeningBusy(true);
     try {
+      // Preferences (including the monitor switch) may have changed since this panel opened.
+      const latest = await api.getSettings();
       const updated = await api.updateSettings({
-        ...settings,
-        chain_proxies: settings.chain_proxies.filter((r) => r.id !== id),
+        ...latest,
+        chain_proxies: latest.chain_proxies.filter((r) => r.id !== id),
       });
       setSettings(updated);
       const snap = await api.applyNetworkHardening({});

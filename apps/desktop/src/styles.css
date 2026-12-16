@@ -585,6 +585,7 @@ dialog.hig-sheet::backdrop {
   transition: background-color .5s;
 }
 .signal-icon:disabled, .traffic-chart:disabled { cursor: default; }
+.signal-icon:focus-visible { outline: 2px solid var(--ds-accent); outline-offset: 2px; }
 .signal-icon svg { position: absolute; inset: 0; width: 100%; height: 100%; fill: none; }
 .signal-icon circle {
   stroke: color-mix(in srgb, var(--gem) 15%, var(--ds-separator));
@@ -649,7 +650,11 @@ dialog.hig-sheet::backdrop {
 @keyframes signal-reveal { from { transform: rotate(-.35turn); } to { transform: rotate(0); } }
 @keyframes signal-light { to { transform: rotate(1turn); } }
 @keyframes signal-halo { 50% { opacity: .52; transform: scale(1.06); } }
+.overview-signal[data-state="checking"] .signal-icon circle:first-child { stroke: var(--ds-accent); }
 @media (prefers-reduced-motion: no-preference) {
+  .overview-signal[data-visible][data-state="checking"] .signal-icon svg {
+    animation: signal-light 1.8s linear infinite;
+  }
   /* A fresh result or an interaction plays once, even if the pointer stays here. */
   .overview-signal[data-visible] .signal-icon:enabled .signal-glass::before { animation: signal-reveal 2.8s ease-out; }
   .overview-signal[data-visible] .signal-icon:enabled .signal-orb::before { animation: signal-halo 2.8s ease-in-out; }

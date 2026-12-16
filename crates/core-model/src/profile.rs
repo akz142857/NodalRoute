@@ -27,6 +27,24 @@ pub struct ProfileMeta {
     pub has_remote_url: bool,
     pub remote_url_display: Option<String>,
     pub update_interval_secs: Option<u64>,
+    /// None preserves the legacy automatic path only for ordinary sources.
+    pub download_via_proxy: Option<bool>,
+    #[serde(default)]
+    pub wrapped: bool,
+    /// A saved import is never an autostart authorization.
+    #[serde(default)]
+    pub pending_activation: bool,
+    #[serde(default)]
+    pub source_checked: bool,
+    pub migration_notice: Option<String>,
+    #[serde(default)]
+    pub skip_unsupported: bool,
+    #[serde(default)]
+    pub refresh_failures: u8,
+    pub retry_after: Option<DateTime<Utc>>,
+    pub refresh_notice: Option<String>,
+    #[serde(default)]
+    pub refresh_paused: bool,
     pub subscription_userinfo: Option<SubscriptionUserInfo>,
     pub last_updated_at: Option<DateTime<Utc>>,
     pub last_compiled_hash: Option<String>,

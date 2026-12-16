@@ -4,13 +4,19 @@ mod backup;
 pub mod diagnostics;
 pub mod eval_engine;
 mod evaluation;
+pub mod imports;
 mod lifecycle;
 mod link_monitor;
 pub mod local_ops;
 pub mod managed_rules;
+#[cfg(test)]
+mod migration_tests;
+mod refresh;
 mod retention;
 mod service_detail;
 pub mod subscription;
+#[cfg(test)]
+mod test_https;
 mod tun_session;
 pub mod vault;
 
@@ -218,6 +224,9 @@ impl OrchestratorData {
 pub struct Orchestrator {
     proxy_backend: Arc<dyn SystemProxyBackend>,
     op_lock: Arc<Mutex<()>>,
+    audit_lock: Arc<Mutex<()>>,
+    imports: Arc<Mutex<Option<imports::Pending>>>,
+    refreshes: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     rule_check: Arc<Mutex<()>>,
     embedded_check: Arc<Mutex<()>>,
     data: Arc<RwLock<OrchestratorData>>,
@@ -244,6 +253,7 @@ impl Orchestrator {
     }
 
     pub fn open_with_paths(paths: VaultPaths) -> RouteResult<Self> {
+        vault::recover_refresh(&paths)?;
         let mut profiles: Vec<ProfileMeta> = vault::load_json_or_default(&paths.profiles_index)?;
         let mut ids = std::collections::HashSet::new();
         for profile in &mut profiles {
@@ -330,6 +340,9 @@ impl Orchestrator {
         Ok(Self {
             proxy_backend: Arc::new(NativeSystemProxyBackend),
             op_lock: Arc::new(Mutex::new(())),
+            audit_lock: Arc::new(Mutex::new(())),
+            imports: Default::default(),
+            refreshes: Default::default(),
             rule_check: Arc::new(Mutex::new(())),
             embedded_check: Arc::new(Mutex::new(())),
             data: Arc::new(RwLock::new(data)),
@@ -509,7 +522,10 @@ impl Orchestrator {
                         .profiles
                         .iter()
                         .filter_map(|p| {
-                            if !p.has_remote_url {
+                            if !p.has_remote_url
+                                || p.refresh_paused
+                                || p.retry_after.is_some_and(|t| t > now)
+                            {
                                 return None;
                             }
                             let secs = p.update_interval_secs?;
@@ -529,7 +545,7 @@ impl Orchestrator {
                         .collect()
                 };
                 for (pid, use_proxy) in due_ids {
-                    let _ = orch.refresh_subscription(&pid, use_proxy).await;
+                    let _ = orch.refresh_checked(&pid, use_proxy, true, None).await;
                 }
                 orch.check_managed_rule_updates().await;
             }
@@ -727,7 +743,11 @@ impl Orchestrator {
                 && guard.state.active_kernel_id.is_some()
                 && matches!(guard.snapshot.tun, TunState::Disabled)
             {
-                guard.state.active_profile_id.clone()
+                guard
+                    .state
+                    .active_profile_id
+                    .clone()
+                    .filter(|id| guard.profile(id).is_ok_and(|p| !p.pending_activation))
             } else {
                 None
             };
@@ -746,6 +766,7 @@ impl Orchestrator {
     }
 
     pub async fn list_profiles(&self) -> Vec<ProfileMeta> {
+        self.audit_legacy_sources().await;
         self.data.read().await.state.profiles.clone()
     }
 
@@ -968,7 +989,7 @@ impl Orchestrator {
         raw_content: String,
         remote_url: Option<String>,
     ) -> RouteResult<ProfileMeta> {
-        self.import_profile(name, raw_content, remote_url, None)
+        self.import_profile(name, raw_content, remote_url, None, None, false)
             .await
     }
 
@@ -978,6 +999,8 @@ impl Orchestrator {
         raw_content: String,
         remote_url: Option<String>,
         userinfo: Option<core_model::SubscriptionUserInfo>,
+        download_via_proxy: Option<bool>,
+        skip_unsupported: bool,
     ) -> RouteResult<ProfileMeta> {
         let _op = self.op_lock.lock().await;
         let (overrides, settings, paths) = {
@@ -995,6 +1018,8 @@ impl Orchestrator {
             raw: raw_content,
             remote_url,
             update_interval_secs: None,
+            download_via_proxy,
+            skip_unsupported,
         };
         let mut meta = Self::stage_profile(&paths, profile, overrides, settings).await?;
         meta.subscription_userinfo = userinfo;
@@ -1002,7 +1027,14 @@ impl Orchestrator {
         let mut guard = self.data.write().await;
         let mut profiles = guard.state.profiles.clone();
         profiles.push(meta.clone());
-        vault::save_json_atomic(&guard.paths.profiles_index, &profiles)?;
+        if let Err(e) = vault::save_json_atomic(&guard.paths.profiles_index, &profiles) {
+            drop(guard);
+            if meta.has_remote_url {
+                sync_backup::delete_secret(&paths.root, &format!("sub-url-{id}"));
+            }
+            let _ = std::fs::remove_dir_all(paths.profile_dir(&id));
+            return Err(e);
+        }
         guard.state.profiles = profiles;
         if guard.state.active_profile_id.is_none() {
             guard.state.active_profile_id = Some(id.clone());
@@ -1025,24 +1057,36 @@ impl Orchestrator {
             raw: raw_content,
             remote_url,
             update_interval_secs,
+            download_via_proxy,
+            skip_unsupported,
         } = profile;
+        let remote_url = remote_url
+            .as_deref()
+            .map(subscription::normalize)
+            .transpose()?;
+        let wrapped = remote_url
+            .as_deref()
+            .is_some_and(singbox_compiler::source::is_wrapped);
         let id = id.unwrap_or_else(|| format!("prof-{}", uuid::Uuid::new_v4()));
-        let source_kind = singbox_compiler::detect_source_kind(&raw_content);
-        let raw_clone = raw_content.clone();
         let id_clone = id.clone();
-        let compilation = tokio::task::spawn_blocking(move || {
-            singbox_compiler::compile_profile(
+        let (source_kind, raw_content, compilation) = tokio::task::spawn_blocking(move || {
+            let kind = singbox_compiler::detect_source_kind(&raw_content)?;
+            if wrapped && kind != SourceKind::UriList {
+                return Err(imports::invalid("sub:// requires a node list"));
+            }
+            let out = singbox_compiler::compile_profile(
                 &id_clone,
-                &raw_clone,
-                source_kind,
+                &raw_content,
+                kind,
                 &overrides,
                 &settings,
                 None,
                 None,
-            )
+            )?;
+            Ok((kind, raw_content, out))
         })
         .await
-        .map_err(|e| RouteError::new(FailureStage::CompileOverride, e.to_string()))??;
+        .map_err(|_| imports::invalid("Profile compilation failed"))??;
 
         paths.validate_profile(&id)?;
         vault::write_bytes_atomic(&paths.profile_raw_path(&id), raw_content.as_bytes())?;
@@ -1057,12 +1101,7 @@ impl Orchestrator {
             sync_backup::store_secret(&paths.root, &format!("sub-url-{id}"), url)?;
         }
 
-        let proxy_count = compilation
-            .compiled_json
-            .get("outbounds")
-            .and_then(|v| v.as_array())
-            .map(|a| a.len())
-            .unwrap_or(0);
+        let proxy_count = singbox_compiler::source::proxy_count(&compilation.compiled_json);
         let rule_count = compilation.provenance.len();
 
         let meta = ProfileMeta {
@@ -1071,7 +1110,17 @@ impl Orchestrator {
             source_kind,
             has_remote_url,
             remote_url_display,
-            update_interval_secs: update_interval_secs.filter(|&s| s >= 300),
+            update_interval_secs: update_interval_secs.filter(|&s| !wrapped && s >= 300),
+            wrapped,
+            download_via_proxy,
+            skip_unsupported,
+            pending_activation: true,
+            source_checked: true,
+            migration_notice: None,
+            refresh_failures: 0,
+            retry_after: None,
+            refresh_notice: None,
+            refresh_paused: false,
             subscription_userinfo: None,
             last_updated_at: Some(Utc::now()),
             last_compiled_hash: Some(compilation.sha256.clone()),
@@ -1091,120 +1140,15 @@ impl Orchestrator {
     ) -> RouteResult<ProfileMeta> {
         let proxy_addr = self.data.read().await.subscription_proxy(use_local_proxy)?;
         let fetched = crate::subscription::fetch_subscription(&url, proxy_addr.as_deref()).await?;
-        self.import_profile(name, fetched.body, Some(url), fetched.userinfo)
-            .await
-    }
-
-    pub async fn refresh_subscription(
-        &self,
-        profile_id: &str,
-        use_local_proxy: bool,
-    ) -> RouteResult<CompilationOutput> {
-        let account = format!("sub-url-{profile_id}");
-        let (url, proxy_addr, timestamp) = {
-            let guard = self.data.read().await;
-            let profile = guard.profile(profile_id)?;
-            let proxy = guard.subscription_proxy(use_local_proxy)?;
-            let url = sync_backup::load_secret(&guard.paths.root, &account)?.ok_or_else(|| {
-                RouteError::new(
-                    FailureStage::SubscriptionFetch,
-                    "Profile has no stored remote subscription URL",
-                )
-            })?;
-            (url, proxy, profile.last_updated_at)
-        };
-        let fetched = crate::subscription::fetch_subscription(&url, proxy_addr.as_deref()).await?;
-        let _op = self.op_lock.lock().await;
-        let (prev_compiled, overrides, settings, paths, kernel_bin) = {
-            let guard = self.data.read().await;
-            let profile = guard.profile(profile_id)?;
-            if profile.last_updated_at != timestamp
-                || sync_backup::load_secret(&guard.paths.root, &account)?.as_deref()
-                    != Some(url.as_str())
-            {
-                return Err(RouteError::new(
-                    FailureStage::SubscriptionFetch,
-                    "拉取期间订阅已修改，已放弃本次更新",
-                ));
-            }
-            let prev_compiled =
-                std::fs::read_to_string(guard.paths.profile_compiled_path(profile_id))
-                    .ok()
-                    .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-            let kernel_bin = guard
-                .state
-                .active_kernel_id
-                .as_ref()
-                .and_then(|id| guard.state.kernels.iter().find(|k| &k.id == id))
-                .map(|k| PathBuf::from(&k.path));
-            (
-                prev_compiled,
-                guard.state.overrides.clone(),
-                guard.state.settings.clone(),
-                guard.paths.clone(),
-                kernel_bin,
-            )
-        };
-
-        let source_kind = singbox_compiler::detect_source_kind(&fetched.body);
-        let pid_owned = profile_id.to_string();
-        let body_clone = fetched.body.clone();
-
-        let output = tokio::task::spawn_blocking(move || {
-            singbox_compiler::compile_profile(
-                &pid_owned,
-                &body_clone,
-                source_kind,
-                &overrides,
-                &settings,
-                None,
-                prev_compiled.as_ref(),
-            )
-        })
+        self.import_profile(
+            name,
+            fetched.body,
+            Some(url),
+            fetched.userinfo,
+            Some(use_local_proxy),
+            false,
+        )
         .await
-        .map_err(|e| RouteError::new(FailureStage::CompileOverride, e.to_string()))??;
-
-        if let Some(bin) = kernel_bin {
-            let candidate = retention::stage(&paths.run_dir, &output, retention::Sink::Inherit, None)?;
-            preflight_check_config(&bin, candidate.path()).await?;
-        }
-
-        vault::write_bytes_atomic(&paths.profile_raw_path(profile_id), fetched.body.as_bytes())?;
-        vault::write_bytes_atomic(
-            &paths.profile_compiled_path(profile_id),
-            output.compiled_pretty.as_bytes(),
-        )?;
-
-        let proxy_count = output
-            .compiled_json
-            .get("outbounds")
-            .and_then(|v| v.as_array())
-            .map(|a| a.len())
-            .unwrap_or(0);
-
-        let should_hot_reload = {
-            let mut guard = self.data.write().await;
-            guard.compile_cache.clear();
-            guard.edit_profile(profile_id, |p| {
-                p.source_kind = source_kind;
-                p.last_updated_at = Some(Utc::now());
-                p.last_compiled_hash = Some(output.sha256.clone());
-                if let Some(ui) = fetched.userinfo {
-                    p.subscription_userinfo = Some(ui);
-                }
-                p.proxy_count = proxy_count;
-                p.rule_count = output.provenance.len();
-            })?;
-            guard
-                .active_kernel
-                .as_ref()
-                .is_some_and(|k| k.profile_id == profile_id)
-        };
-
-        if should_hot_reload {
-            self.start_profile_locked(profile_id).await?;
-        }
-        Ok(output)
     }
 
     pub async fn set_profile_update_interval(
@@ -1212,11 +1156,18 @@ impl Orchestrator {
         profile_id: &str,
         interval_secs: Option<u64>,
     ) -> RouteResult<ProfileMeta> {
-        let _op = self.op_lock.lock().await;
-        let mut guard = self.data.write().await;
-        guard.edit_profile(profile_id, |p| {
-            p.update_interval_secs = interval_secs.filter(|&s| s >= 300);
-        })
+        self.set_download_policy(profile_id, interval_secs, None)
+            .await
+    }
+
+    pub async fn set_download_policy(
+        &self,
+        profile_id: &str,
+        interval_secs: Option<u64>,
+        via: Option<bool>,
+    ) -> RouteResult<ProfileMeta> {
+        self.edit_subscription(profile_id, String::new(), None, Some((interval_secs, via)))
+            .await
     }
 
     pub async fn save_override(&self, layer: OverrideLayer) -> RouteResult<Vec<OverrideLayer>> {
@@ -1491,10 +1442,13 @@ impl Orchestrator {
         raw_content: String,
     ) -> RouteResult<ProfileMeta> {
         let _op = self.op_lock.lock().await;
-        let source_kind = singbox_compiler::detect_source_kind(&raw_content);
+        let source_kind = singbox_compiler::detect_source_kind(&raw_content)?;
         let (overrides, settings, paths) = {
             let guard = self.data.read().await;
-            guard.profile(profile_id)?;
+            let p = guard.profile(profile_id)?;
+            if p.wrapped && source_kind != SourceKind::UriList {
+                return Err(imports::invalid("sub:// requires a node list"));
+            }
             (
                 guard.state.overrides.clone(),
                 guard.state.settings.clone(),
@@ -1524,17 +1478,14 @@ impl Orchestrator {
             compiled.compiled_pretty.as_bytes(),
         )?;
 
-        let proxy_count = compiled
-            .compiled_json
-            .get("outbounds")
-            .and_then(|v| v.as_array())
-            .map(|a| a.len())
-            .unwrap_or(0);
+        let proxy_count = singbox_compiler::source::proxy_count(&compiled.compiled_json);
 
         let mut guard = self.data.write().await;
         guard.compile_cache.clear();
         let saved = guard.edit_profile(profile_id, |p| {
             p.source_kind = source_kind;
+            p.source_checked = true;
+            p.migration_notice = None;
             p.last_updated_at = Some(Utc::now());
             p.last_compiled_hash = Some(compiled.sha256);
             p.proxy_count = proxy_count;
@@ -1550,13 +1501,52 @@ impl Orchestrator {
         name: String,
         remote_url: Option<String>,
     ) -> RouteResult<ProfileMeta> {
+        self.edit_subscription(profile_id, name, remote_url, None)
+            .await
+    }
+
+    pub async fn edit_subscription(
+        &self,
+        profile_id: &str,
+        name: String,
+        remote_url: Option<String>,
+        policy: Option<(Option<u64>, Option<bool>)>,
+    ) -> RouteResult<ProfileMeta> {
         let _op = self.op_lock.lock().await;
         let mut guard = self.data.write().await;
         guard.profile(profile_id)?;
         let root = guard.paths.root.clone();
 
         let account = format!("sub-url-{profile_id}");
-        let changed = remote_url.as_deref().map(str::trim);
+        let source = remote_url
+            .as_deref()
+            .map(str::trim)
+            .map(|s| {
+                if s.is_empty() {
+                    Ok(String::new())
+                } else {
+                    subscription::normalize(s)
+                }
+            })
+            .transpose()?;
+        let changed = source.as_deref();
+        let profile = guard.profile(profile_id)?;
+        let wrapped = changed.map_or(profile.wrapped, singbox_compiler::source::is_wrapped);
+        if wrapped && profile.source_kind != SourceKind::UriList {
+            return Err(imports::invalid("sub:// requires a node list"));
+        }
+        if wrapped
+            && policy.is_some_and(|(interval, via)| {
+                interval.is_some()
+                    && via.is_none()
+                    && (changed.is_some() || profile.download_via_proxy.is_none())
+            })
+        {
+            return Err(imports::invalid("Choose a download path first"));
+        }
+        if name.contains("://") && name != profile.name {
+            return Err(imports::invalid("Use a name without links"));
+        }
         let previous = if let Some(url) = changed.filter(|url| !url.is_empty()) {
             let old = sync_backup::load_secret(&root, &account)?;
             sync_backup::store_secret(&root, &account, url)?;
@@ -1570,7 +1560,29 @@ impl Orchestrator {
             }
             if let Some(url) = changed {
                 p.has_remote_url = !url.is_empty();
+                p.wrapped = singbox_compiler::source::is_wrapped(url);
+                p.download_via_proxy = None;
+                p.skip_unsupported = false;
+                p.refresh_failures = 0;
+                p.refresh_notice = None;
+                p.refresh_paused = false;
+                p.retry_after = None;
+                if p.wrapped || url.is_empty() {
+                    p.update_interval_secs = None
+                }
                 p.remote_url_display = p.has_remote_url.then(|| subscription::mask_url(url));
+            }
+            if let Some((interval, via)) = policy {
+                if via.is_some() {
+                    p.download_via_proxy = via
+                }
+                p.update_interval_secs = interval.filter(|&s| s >= 300);
+                p.refresh_paused = false;
+                p.refresh_failures = 0;
+                p.retry_after = None;
+                if p.refresh_notice.as_deref() != Some("tun_rebuild") {
+                    p.refresh_notice = None
+                }
             }
         });
         if saved.is_err() {
@@ -2047,7 +2059,7 @@ impl Orchestrator {
         } = &mut tun
         {
             *port = Some(mixed_port);
-            *tun_profile_id = Some(profile_id);
+            *tun_profile_id = Some(profile_id.clone());
             let live_mode = tun_session::wait_ready(
                 &tun_client,
                 mixed_port,
@@ -2059,6 +2071,16 @@ impl Orchestrator {
             let mut data = self.data.write().await;
             data.snapshot.tun = tun.clone();
             if let Some(mode) = live_mode {
+                if data.profile(&profile_id).is_ok_and(|p| {
+                    p.pending_activation || p.refresh_notice.as_deref() == Some("tun_rebuild")
+                }) && let Err(e) = data.edit_profile(&profile_id, |p| {
+                    p.pending_activation = false;
+                    if p.refresh_notice.as_deref() == Some("tun_rebuild") {
+                        p.refresh_notice = None
+                    }
+                }) {
+                    data.snapshot.last_error = Some(e)
+                }
                 self.attach_tun_controller(&mut data, tun_client.clone(), mode);
             } else {
                 self.watch_tun_presence(&mut data, || LaunchdTunProvider.status());
@@ -2239,6 +2261,8 @@ impl Orchestrator {
                     "raw": raw,
                     "remote_url": remote_url,
                     "update_interval_secs": p.update_interval_secs,
+                    "download_via_proxy":p.download_via_proxy,
+                    "skip_unsupported":p.skip_unsupported,
                 }));
             }
 

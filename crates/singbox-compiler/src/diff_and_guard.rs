@@ -140,6 +140,12 @@ pub fn run_schema_guards(doc: &Value) -> Vec<String> {
         warnings.extend(violations);
     }
 
+    warnings.extend(schema_warnings(doc));
+    warnings
+}
+
+pub(super) fn schema_warnings(doc: &Value) -> Vec<String> {
+    let mut warnings = Vec::new();
     if let Some(ctrl) = doc
         .pointer("/experimental/clash_api/external_controller")
         .and_then(|v| v.as_str())
@@ -194,8 +200,9 @@ pub fn run_schema_guards(doc: &Value) -> Vec<String> {
 pub fn verify_referential_integrity(doc: &Value) -> Result<(), Vec<String>> {
     let mut violations = Vec::new();
 
-    let mut outbound_tags: HashSet<&str> = HashSet::new();
-    if let Some(outbounds) = doc.get("outbounds").and_then(|v| v.as_array()) {
+    let outbounds = doc.get("outbounds").and_then(|v| v.as_array());
+    let mut outbound_tags: HashSet<&str> = HashSet::with_capacity(outbounds.map_or(0, Vec::len));
+    if let Some(outbounds) = outbounds {
         for ob in outbounds {
             if let Some(tag) = ob.get("tag").and_then(|t| t.as_str())
                 && !outbound_tags.insert(tag)
@@ -297,32 +304,34 @@ pub fn verify_referential_integrity(doc: &Value) -> Result<(), Vec<String>> {
     }
 
     // Formal Invariant I6: Verify outbound detour graph is strictly acyclic (detects cycles of any length k >= 2)
-    let mut visited_global: HashSet<&str> = HashSet::new();
-    for &start in detour_edges.keys() {
-        if visited_global.contains(start) {
-            continue;
+    if !detour_edges.is_empty() {
+        let mut visited_global: HashSet<&str> = HashSet::with_capacity(detour_edges.len());
+        for &start in detour_edges.keys() {
+            if visited_global.contains(start) {
+                continue;
+            }
+            let mut path_seen: HashSet<&str> = HashSet::new();
+            let mut cur = start;
+            while let Some(&next) = detour_edges.get(cur) {
+                if !path_seen.insert(cur) {
+                    violations.push(format!(
+                        "Detour DAG violation (I6): circular outbound detour cycle detected involving '{cur}'"
+                    ));
+                    break;
+                }
+                if path_seen.contains(next) {
+                    violations.push(format!(
+                        "Detour DAG violation (I6): circular outbound detour cycle detected '{cur}' -> '{next}'"
+                    ));
+                    break;
+                }
+                if visited_global.contains(next) {
+                    break;
+                }
+                cur = next;
+            }
+            visited_global.extend(path_seen);
         }
-        let mut path_seen: HashSet<&str> = HashSet::new();
-        let mut cur = start;
-        while let Some(&next) = detour_edges.get(cur) {
-            if !path_seen.insert(cur) {
-                violations.push(format!(
-                    "Detour DAG violation (I6): circular outbound detour cycle detected involving '{cur}'"
-                ));
-                break;
-            }
-            if path_seen.contains(next) {
-                violations.push(format!(
-                    "Detour DAG violation (I6): circular outbound detour cycle detected '{cur}' -> '{next}'"
-                ));
-                break;
-            }
-            if visited_global.contains(next) {
-                break;
-            }
-            cur = next;
-        }
-        visited_global.extend(path_seen);
     }
 
     if let Some(final_ob) = doc.pointer("/route/final").and_then(|v| v.as_str())

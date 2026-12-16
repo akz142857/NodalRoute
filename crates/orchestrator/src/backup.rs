@@ -8,6 +8,9 @@ pub(super) struct StoredProfile {
     pub raw: String,
     pub remote_url: Option<String>,
     pub update_interval_secs: Option<u64>,
+    pub download_via_proxy: Option<bool>,
+    #[serde(default)]
+    pub skip_unsupported: bool,
 }
 
 fn invalid() -> RouteError {

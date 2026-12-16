@@ -294,6 +294,14 @@ export default function App() {
     if (k.status === "fulfilled") setKernels(k.value);
   }, []);
 
+  // Reload subscription notices on entry, including scheduled pauses and TUN changes.
+  useEffect(() => {
+    if (nav !== "subscriptions") return;
+    void refreshData();
+    const timer = window.setInterval(() => { if (!document.hidden) void refreshData(); }, 60000);
+    return () => window.clearInterval(timer);
+  }, [nav, refreshData]);
+
   // Startup discovery and background updates can change the selection without a UI action.
   const missingKernel = snapshot.active_kernel_id && !kernels.some(k => k.id === snapshot.active_kernel_id)
     ? snapshot.active_kernel_id : null;
@@ -575,7 +583,7 @@ export default function App() {
   }, [connectionSession, nav, activityTab, settingsOpen, windowVisible]);
 
   const handleStartProfile = useCallback(
-    async (id: string) => {
+    async (id: string, enableProxy = true) => {
       if (busyRef.current) return;
       if (snapshotRef.current.tun.status === "active" || snapshotRef.current.tun.status === "residual_detected") {
         notify(tr("请先关闭 TUN 再切换配置。"));
@@ -586,7 +594,7 @@ export default function App() {
       try {
         let snap = await api.startProfile(id);
         setSnapshot(snap);
-        if (snap.kernel_ready && !snap.traffic_routed && snap.system_proxy.status === "disabled") {
+        if (enableProxy && snap.kernel_ready && !snap.traffic_routed && snap.system_proxy.status === "disabled") {
           try {
             snap = await api.enableSystemProxy([]);
             setSnapshot(snap);
@@ -602,7 +610,7 @@ export default function App() {
           }
         }
         await refreshData();
-        notify(snap.traffic_routed ? tr("内核已启动") : snap.system_proxy.status === "conflict"
+        notify(snap.traffic_routed || !enableProxy ? tr("内核已启动") : snap.system_proxy.status === "conflict"
           ? tr("内核已启动。要切换系统代理，请在「流量接管」中打开「代理选项」。")
           : tr("内核已启动，请检查系统代理状态"));
       } catch (e) {
@@ -1016,6 +1024,8 @@ export default function App() {
             {visitedTabs.subscriptions && (
               <div className={nav === "subscriptions" ? pageScrollClass : "hidden"}>
                 <SubscriptionsPage
+                  hasKernel={kernels.some(k => k.id === snapshot.active_kernel_id)}
+                  offerProxy={snapshot.system_proxy.status === "disabled" && !snapshot.traffic_routed}
                   busy={busy}
                   inUse={snapshot.kernel_ready || snapshot.tun.status === "active"}
                   profiles={profiles}

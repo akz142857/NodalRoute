@@ -77,28 +77,49 @@ async fn import_profile_text(
 }
 
 #[tauri::command]
-async fn import_profile_url(
+async fn preview_import(
     state: State<'_, AppState>,
+    input: String,
+    via: bool,
+    fetch: bool,
+) -> CmdResult<orchestrator::imports::Preview> {
+    state
+        .orch
+        .preview_import(input, via, fetch)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn save_import(
+    state: State<'_, AppState>,
+    token: String,
     name: String,
-    url: String,
-    use_local_proxy: bool,
+    local: bool,
+    accept_skip: bool,
 ) -> CmdResult<ProfileMeta> {
     state
         .orch
-        .import_profile_url(name, url, use_local_proxy)
+        .save_import(&token, name, local, accept_skip)
         .await
         .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn discard_import(state: State<'_, AppState>, token: String) -> CmdResult<()> {
+    state.orch.discard_import(&token).await;
+    Ok(())
 }
 
 #[tauri::command]
 async fn refresh_subscription(
     state: State<'_, AppState>,
     profile_id: String,
-    use_local_proxy: bool,
-) -> CmdResult<CompilationOutput> {
+    confirmation: Option<String>,
+) -> CmdResult<usize> {
     state
         .orch
-        .refresh_subscription(&profile_id, use_local_proxy)
+        .refresh_saved(&profile_id, confirmation)
         .await
         .map_err(Into::into)
 }
@@ -195,10 +216,12 @@ async fn update_profile_info(
     profile_id: String,
     name: String,
     remote_url: Option<String>,
+    interval_secs: Option<u64>,
+    via: Option<bool>,
 ) -> CmdResult<ProfileMeta> {
     state
         .orch
-        .update_profile_info(&profile_id, name, remote_url)
+        .edit_subscription(&profile_id, name, remote_url, Some((interval_secs, via)))
         .await
         .map_err(Into::into)
 }
@@ -275,19 +298,6 @@ async fn download_latest_kernel(
     state
         .orch
         .download_latest_kernel(use_local_proxy)
-        .await
-        .map_err(Into::into)
-}
-
-#[tauri::command]
-async fn set_profile_update_interval(
-    state: State<'_, AppState>,
-    profile_id: String,
-    interval_secs: Option<u64>,
-) -> CmdResult<ProfileMeta> {
-    state
-        .orch
-        .set_profile_update_interval(&profile_id, interval_secs)
         .await
         .map_err(Into::into)
 }
@@ -1282,7 +1292,9 @@ fn main() {
             get_snapshot,
             list_profiles,
             import_profile_text,
-            import_profile_url,
+            preview_import,
+            save_import,
+            discard_import,
             refresh_subscription,
             list_overrides,
             save_override,
@@ -1302,7 +1314,6 @@ fn main() {
             delete_kernel,
             check_kernel_update,
             download_latest_kernel,
-            set_profile_update_interval,
             start_profile,
             stop_kernel,
             restart_kernel,

@@ -1,0 +1,877 @@
+//! Shared transaction for manual and scheduled refreshes. Network work,
+//! parsing, and loopback controller queries run before the writer lock (I60).
+//! No refresh modifies the private source.
+use super::*;
+use singbox_compiler::source;
+use std::collections::HashSet;
+
+fn fail(msg: &str) -> RouteError {
+    RouteError::new(FailureStage::SubscriptionFetch, msg)
+}
+const CHANGED: &str = "Subscription, settings or network changed during refresh. Retry.";
+const CHOOSE: &str = "Choose a download path before refreshing this subscription.";
+const RECOVERY: &str =
+    "Refresh recovery is incomplete. Preserve the vault and restart to recover.";
+
+struct Flight<'a>(&'a std::sync::Mutex<HashSet<String>>, String);
+impl Drop for Flight<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(&self.1);
+    }
+}
+
+/// Zero-allocation streaming SHA-256 writer for state-version stamping.
+struct HashWriter(Sha256);
+
+impl std::io::Write for HashWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn stamp(g: &OrchestratorData, id: &str) -> RouteResult<[u8; 32]> {
+    let p = g.profile(id)?;
+    let kernel = g
+        .state
+        .kernels
+        .iter()
+        .find(|k| Some(&k.id) == g.state.active_kernel_id.as_ref());
+    let mut writer = HashWriter(Sha256::new());
+    serde_json::to_writer(
+        &mut writer,
+        &(
+            p,
+            &g.state.overrides,
+            &g.state.settings,
+            kernel,
+            g.eval_route,
+            g.link_epoch,
+            &g.snapshot.tun,
+            g.snapshot.routing_mode,
+            &g.exit.policy,
+            g.active_kernel.as_ref().map(|k| &k.profile_id),
+        ),
+    )
+    .map_err(|_| fail(CHANGED))?;
+    Ok(writer.0.finalize().into())
+}
+
+fn tags(doc: &Value) -> HashMap<&str, &Value> {
+    let Some(arr) = doc["outbounds"].as_array() else {
+        return HashMap::new();
+    };
+    let mut map = HashMap::with_capacity(arr.len());
+    for o in arr {
+        if let Some(tag) = o["tag"].as_str() {
+            map.insert(tag, o);
+        }
+    }
+    map
+}
+
+// Direct outbounds may have arbitrary names. Track reachable groups and
+// their effective defaults in reverse, including nested selectors. Each
+// edge is visited at most once per walk, even for cyclic native profiles.
+fn direct_paths<'a>(nodes: &HashMap<&'a str, &'a Value>, defaults: bool) -> HashSet<&'a str> {
+    let mut parents: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut stack = Vec::new();
+    for (&tag, ob) in nodes {
+        if ob["type"] == "direct" {
+            stack.push(tag);
+        } else if let Some(members) = ob["outbounds"].as_array() {
+            if defaults && ob["type"] == "selector" {
+                if let Some(child) = ob["default"].as_str().or_else(|| members.first()?.as_str()) {
+                    parents.entry(child).or_default().push(tag);
+                }
+            } else {
+                for child in members.iter().filter_map(Value::as_str) {
+                    parents.entry(child).or_default().push(tag);
+                }
+            }
+        }
+    }
+    let mut seen = HashSet::with_capacity(stack.len() + 4);
+    while let Some(tag) = stack.pop() {
+        if seen.insert(tag)
+            && let Some(incoming) = parents.get(tag)
+        {
+            stack.extend_from_slice(incoming);
+        }
+    }
+    seen
+}
+
+enum ServerSlot<'a> {
+    One(&'a Value),
+    Many(Vec<&'a Value>),
+}
+
+impl<'a> ServerSlot<'a> {
+    fn push(&mut self, v: &'a Value) {
+        match self {
+            Self::One(first) => {
+                let f = *first;
+                *self = Self::Many(vec![f, v]);
+            }
+            Self::Many(list) => list.push(v),
+        }
+    }
+
+    fn as_slice(&self) -> &[&'a Value] {
+        match self {
+            Self::One(v) => std::slice::from_ref(v),
+            Self::Many(list) => list.as_slice(),
+        }
+    }
+}
+
+fn weakens_prior(prior_ob: &Value, ob: &Value) -> bool {
+    let tls = &ob["tls"];
+    let prior = &prior_ob["tls"];
+    (tls["insecure"] == true && prior["insecure"] != true)
+        || (prior["enabled"] == true && tls["enabled"] != true)
+        || (prior["reality"]["enabled"] == true && tls["reality"]["enabled"] != true)
+        || [
+            "certificate",
+            "certificate_path",
+            "certificate_public_key_sha256",
+        ]
+        .iter()
+        .any(|k| prior.get(k).is_some() && prior[*k] != tls[*k])
+        || (prior_ob["detour"] != ob["detour"] && !prior_ob["detour"].is_null())
+        || (prior_ob["type"] != "direct" && ob["type"] == "direct")
+        || (prior_ob["flow"] == "xtls-rprx-vision" && ob["flow"] != prior_ob["flow"])
+}
+
+fn check_change(old: &Value, new: &Value, settings: &AppSettings) -> RouteResult<()> {
+    if source::proxy_count(new) == 0 {
+        return Err(fail("No valid proxy nodes"));
+    }
+    if old["route"] != new["route"]
+        || old["dns"] != new["dns"]
+        || old["inbounds"] != new["inbounds"]
+        || old["experimental"] != new["experimental"]
+        || old["endpoints"] != new["endpoints"]
+        || old["services"] != new["services"]
+    {
+        return Err(fail(
+            "Routing, DNS or runtime configuration changed. Review as a new profile.",
+        ));
+    }
+    let before = tags(old);
+    let after = tags(new);
+    for defaults in [false, true] {
+        let current = direct_paths(&before, defaults);
+        let proposed = direct_paths(&after, defaults);
+        let implicit_direct = |doc: &Value, paths: &HashSet<&str>| {
+            doc["route"]["final"].as_str().is_none_or(str::is_empty)
+                && doc["outbounds"][0]["tag"]
+                    .as_str()
+                    .is_some_and(|t| paths.contains(t))
+        };
+        if !proposed.is_subset(&current)
+            || (defaults && implicit_direct(new, &proposed) && !implicit_direct(old, &current))
+        {
+            return Err(fail(
+                "Refresh introduces a direct route. Review as a new profile.",
+            ));
+        }
+    }
+    // Scoped chain preservation (I55): only block when a chain that was active
+    // in `old` would be broken by `after`. Unrelated global rules for other
+    // profiles must not brick refreshing this profile.
+    for chain in settings.chain_proxies.iter().filter(|c| c.enabled) {
+        let was_applied = before.contains_key(chain.transit_tag.as_str())
+            && before
+                .get(chain.landing_tag.as_str())
+                .is_some_and(|o| o["detour"] == chain.transit_tag);
+        if !was_applied {
+            continue;
+        }
+        if !after.contains_key(chain.transit_tag.as_str())
+            || after
+                .get(chain.landing_tag.as_str())
+                .is_none_or(|o| o["detour"] != chain.transit_tag)
+        {
+            return Err(fail("An enabled proxy chain would be broken"));
+        }
+    }
+    let mut by_server: HashMap<(&str, u64), ServerSlot<'_>> = HashMap::with_capacity(before.len());
+    // Track both global TLS floor and per-protocol TLS floor (I55) so a renamed,
+    // port-changed node in a mixed subscription cannot silently strip TLS from
+    // protocols whose prior nodes all required TLS.
+    let mut all_tls = true;
+    let mut proto_tls: HashMap<&str, bool> = HashMap::new();
+    for &v in before.values() {
+        if let Some(srv) = v["server"].as_str() {
+            let has_tls = v["tls"]["enabled"] == true;
+            if !has_tls {
+                all_tls = false;
+            }
+            if let Some(ty) = v["type"].as_str() {
+                proto_tls
+                    .entry(ty)
+                    .and_modify(|all| *all &= has_tls)
+                    .or_insert(has_tls);
+            }
+            if let Some(port) = v["server_port"].as_u64() {
+                by_server
+                    .entry((srv, port))
+                    .and_modify(|slot| slot.push(v))
+                    .or_insert(ServerSlot::One(v));
+            }
+        }
+    }
+    for (name, ob) in &after {
+        let tls = &ob["tls"];
+        if ob["type"] == "socks" && ob.get("tls").is_some() {
+            return Err(fail(
+                "Refresh weakens TLS, a proxy chain or routing. Review as a new profile.",
+            ));
+        }
+        if let Some(prev) = before.get(name) {
+            if weakens_prior(prev, ob) {
+                return Err(fail(
+                    "Refresh weakens TLS, a proxy chain or routing. Review as a new profile.",
+                ));
+            }
+            continue;
+        }
+        if let Some(srv) = ob["server"].as_str()
+            && let Some(port) = ob["server_port"].as_u64()
+            && let Some(slot) = by_server.get(&(srv, port))
+        {
+            if slot.as_slice().iter().any(|prev| weakens_prior(prev, ob)) {
+                return Err(fail(
+                    "Refresh weakens TLS, a proxy chain or routing. Review as a new profile.",
+                ));
+            }
+            continue;
+        }
+        // Brand-new (or renamed + re-ported) node: check TLS floor & insecure flag.
+        let proto_requires_tls = ob["type"]
+            .as_str()
+            .and_then(|ty| proto_tls.get(ty).copied())
+            .unwrap_or(false);
+        if tls["insecure"] == true
+            || (ob["server"].is_string()
+                && tls["enabled"] != true
+                && (all_tls || proto_requires_tls))
+        {
+            return Err(fail(
+                "Refresh weakens TLS, a proxy chain or routing. Review as a new profile.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn disappeared(old: &Value, new: &Value, groups: &ProxiesSnapshot) -> usize {
+    let old = tags(old);
+    let new = tags(new);
+    groups
+        .groups
+        .iter()
+        .filter(|g| {
+            g.now.as_deref().is_some_and(|n| {
+                old.contains_key(g.name.as_str())
+                    && !new
+                        .get(g.name.as_str())
+                        .and_then(|v| v["outbounds"].as_array())
+                        .is_some_and(|xs| xs.iter().any(|x| x == n))
+            })
+        })
+        .count()
+}
+
+fn record_failure(p: &mut ProfileMeta, reason: &str) {
+    p.refresh_failures = p.refresh_failures.saturating_add(1);
+    p.refresh_paused = p.refresh_failures >= 5 || matches!(reason, CHOOSE | RECOVERY);
+    p.retry_after = (!p.refresh_paused)
+        .then(|| Utc::now() + chrono::Duration::minutes(1 << p.refresh_failures));
+    p.refresh_notice = Some(reason.into());
+    if reason == CHOOSE {
+        p.wrapped = true;
+        p.update_interval_secs = None;
+    }
+}
+
+struct Candidate {
+    output: CompilationOutput,
+    raw: String,
+    old: Value,
+    info: Option<core_model::SubscriptionUserInfo>,
+}
+
+enum Prepared {
+    /// Deterministic no-op fast path (I57): cleaned raw bytes are identical to
+    /// `old_raw` and the profile was already audited with no migration notice.
+    Noop {
+        info: Option<core_model::SubscriptionUserInfo>,
+        old_raw: String,
+    },
+    Changed {
+        candidate: Box<Candidate>,
+        old_raw: String,
+    },
+}
+
+#[derive(Debug)]
+pub(super) enum RefreshOutcome {
+    Compiled(Box<CompilationOutput>),
+    Noop(usize),
+}
+
+impl Orchestrator {
+    pub async fn refresh_subscription(
+        &self,
+        id: &str,
+        via: bool,
+    ) -> RouteResult<CompilationOutput> {
+        match self.refresh_checked(id, via, false, None).await? {
+            RefreshOutcome::Compiled(out) => Ok(*out),
+            RefreshOutcome::Noop(_) => self.preview_compile(id).await,
+        }
+    }
+
+    pub async fn refresh_saved(
+        &self,
+        id: &str,
+        confirmation: Option<String>,
+    ) -> RouteResult<usize> {
+        let ready = self.data.read().await.snapshot.kernel_ready;
+        match self.refresh_checked(id, ready, false, confirmation).await? {
+            RefreshOutcome::Compiled(v) => Ok(source::proxy_count(&v.compiled_json)),
+            RefreshOutcome::Noop(count) => Ok(count),
+        }
+    }
+
+    pub(super) async fn refresh_checked(
+        &self,
+        id: &str,
+        via: bool,
+        scheduled: bool,
+        confirmation: Option<String>,
+    ) -> RouteResult<RefreshOutcome> {
+        if !self.refreshes.lock().unwrap().insert(id.into()) {
+            return Err(fail("Refresh already in progress"));
+        }
+        let _flight = Flight(&self.refreshes, id.into());
+        let (profile, paths, settings, overrides, version, proxy, was_running) = {
+            let g = self.data.read().await;
+            let p = g.profile(id)?.clone();
+            if !p.has_remote_url {
+                return Err(fail("No remote subscription"));
+            }
+            if scheduled
+                && (p.refresh_paused
+                    || p.update_interval_secs.is_none()
+                    || p.retry_after.is_some_and(|a| a > Utc::now())
+                    || p.last_updated_at
+                        .zip(p.update_interval_secs)
+                        .is_some_and(|(t, s)| (Utc::now() - t).num_seconds().max(0) < s as i64))
+            {
+                return Err(fail(CHANGED));
+            }
+            let proxy = g.subscription_proxy(p.download_via_proxy.unwrap_or(via));
+            let tun =
+                matches!(&g.snapshot.tun, TunState::Active { profile_id: Some(pid), .. } if pid == id);
+            let active = g.active_kernel.as_ref().is_some_and(|k| k.profile_id == id);
+            (
+                p,
+                g.paths.clone(),
+                g.state.settings.clone(),
+                g.state.overrides.clone(),
+                stamp(&g, id)?,
+                proxy,
+                active || tun,
+            )
+        };
+        let account = format!("sub-url-{id}");
+        let prepared = async {
+            let url = sync_backup::load_secret(&paths.root, &account)?
+                .ok_or_else(|| fail("Missing private source"))?;
+            if source::is_wrapped(&url) && profile.download_via_proxy.is_none() {
+                return Err(fail(CHOOSE));
+            }
+            let raw_path = paths.profile_raw_path(id);
+            let old_raw = tokio::task::spawn_blocking(move || std::fs::read_to_string(raw_path))
+                .await
+                .map_err(|_| fail("Missing old profile"))?
+                .map_err(|_| fail("Missing old profile"))?;
+            let fetched = subscription::fetch_profile(&url, proxy?.as_deref()).await?;
+            let pid = id.to_owned();
+            let kind = profile.source_kind;
+            let skip = profile.skip_unsupported;
+            let can_fast_path = profile.source_checked && profile.migration_notice.is_none();
+            let result = tokio::task::spawn_blocking(move || {
+                if singbox_compiler::detect_source_kind(&fetched.body)? != kind {
+                    return Err(fail(
+                        "Subscription format changed. Review as a new profile.",
+                    ));
+                }
+                let raw = imports::clean(fetched.body, kind, skip)?;
+                // I57: Deterministic no-op fast path — skip 3x compilation,
+                // preflight subprocess and multi-MiB undo I/O when unchanged.
+                if can_fast_path && raw == old_raw {
+                    return Ok(Prepared::Noop {
+                        info: fetched.userinfo,
+                        old_raw,
+                    });
+                }
+                let old = singbox_compiler::compile_profile(
+                    &pid, &old_raw, kind, &overrides, &settings, None, None,
+                )?
+                .compiled_json;
+                let output = singbox_compiler::compile_profile(
+                    &pid,
+                    &raw,
+                    kind,
+                    &overrides,
+                    &settings,
+                    None,
+                    Some(&old),
+                )?;
+                check_change(&old, &output.compiled_json, &settings)?;
+                Ok(Prepared::Changed {
+                    candidate: Box::new(Candidate {
+                        output,
+                        raw,
+                        old,
+                        info: fetched.userinfo,
+                    }),
+                    old_raw,
+                })
+            })
+            .await
+            .map_err(|_| fail("Subscription compilation failed"))??;
+            Ok((url, result))
+        }
+        .await;
+
+        // I60: Query loopback Clash API *before* acquiring op_lock so a slow or
+        // wedged kernel cannot stall stop_kernel / panic_reset. Post-lock stamp
+        // verification rejects any concurrent selector/route switch.
+        let live_groups = if was_running && matches!(&prepared, Ok((_, Prepared::Changed { .. }))) {
+            self.get_proxies().await.ok()
+        } else {
+            None
+        };
+
+        let op = self.op_lock.clone().lock_owned().await;
+        let (active, tun, bin) = {
+            let g = self.data.read().await;
+            if stamp(&g, id)? != version {
+                return Err(fail(CHANGED));
+            }
+            if matches!(
+                g.snapshot.tun,
+                TunState::Installing
+                    | TunState::ResidualDetected { .. }
+                    | TunState::Active {
+                        profile_id: None,
+                        ..
+                    }
+            ) {
+                return Err(fail("Unable to establish active TUN ownership"));
+            }
+            let tun =
+                matches!(&g.snapshot.tun, TunState::Active { profile_id: Some(pid), .. } if pid == id);
+            let active = g.active_kernel.as_ref().is_some_and(|k| k.profile_id == id);
+            let bin = g
+                .state
+                .kernels
+                .iter()
+                .find(|k| Some(&k.id) == g.state.active_kernel_id.as_ref())
+                .map(|k| PathBuf::from(&k.path));
+            (active, tun, bin)
+        };
+        let (url, prepared_item) = match prepared {
+            Ok(v) => v,
+            Err(e) => {
+                if scheduled || e.message == CHOOSE {
+                    let mut g = self.data.write().await;
+                    let _ = g.edit_profile(id, |p| record_failure(p, &e.message));
+                    self.publish_locked(&mut g);
+                }
+                return Err(e);
+            }
+        };
+        let old_raw_ref = match &prepared_item {
+            Prepared::Noop { old_raw, .. } | Prepared::Changed { old_raw, .. } => old_raw.as_str(),
+        };
+        let raw_path_check = paths.profile_raw_path(id);
+        let disk_raw = tokio::task::spawn_blocking(move || std::fs::read_to_string(raw_path_check))
+            .await
+            .ok()
+            .and_then(Result::ok);
+        if sync_backup::load_secret(&paths.root, &account)?.as_ref() != Some(&url)
+            || disk_raw.as_deref() != Some(old_raw_ref)
+        {
+            return Err(fail(CHANGED));
+        }
+
+        // Fast-path commit for identical subscription body (I57).
+        if let Prepared::Noop { info, .. } = prepared_item {
+            if confirmation.is_some() {
+                return Err(fail(CHANGED));
+            }
+            let mut g = self.data.write().await;
+            let count = g
+                .edit_profile(id, |p| {
+                    p.last_updated_at = Some(Utc::now());
+                    if info.is_some() {
+                        p.subscription_userinfo = info;
+                    }
+                    p.refresh_paused = false;
+                    p.refresh_failures = 0;
+                    p.retry_after = None;
+                    if p.refresh_notice.as_deref() != Some("tun_rebuild") {
+                        p.refresh_notice = None;
+                    }
+                })?
+                .proxy_count;
+            self.publish_locked(&mut g);
+            return Ok(RefreshOutcome::Noop(count));
+        }
+
+        let Prepared::Changed { candidate, old_raw } = prepared_item else {
+            unreachable!()
+        };
+        let candidate = *candidate;
+        let changed = candidate.old != candidate.output.compiled_json;
+        let mut confirmed = false;
+        if changed
+            && (active || tun)
+            && let Some(mut groups) = live_groups
+        {
+            let count = disappeared(&candidate.old, &candidate.output.compiled_json, &groups);
+            if count > 0 {
+                let mut hash = Sha256::new();
+                groups.groups.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+                hash.update(version);
+                hash.update(Sha256::digest(url.as_bytes()));
+                hash.update(Sha256::digest(old_raw.as_bytes()));
+                hash.update(candidate.output.sha256.as_bytes());
+                hash.update(serde_json::to_vec(&groups.groups).map_err(|_| fail(CHANGED))?);
+                let ticket = hex::encode(hash.finalize());
+                if confirmation.as_deref() != Some(&ticket) {
+                    let reason = format!(
+                        "Selection changed · {count} · {} → {}",
+                        source::proxy_count(&candidate.old),
+                        source::proxy_count(&candidate.output.compiled_json)
+                    );
+                    if scheduled {
+                        let mut g = self.data.write().await;
+                        g.edit_profile(id, |p| {
+                            p.refresh_paused = true;
+                            p.refresh_notice = Some(reason.clone())
+                        })?;
+                        self.publish_locked(&mut g);
+                    }
+                    return Err(fail(&reason).with_detail(ticket));
+                }
+                confirmed = true;
+            }
+        }
+        if (confirmation.is_some() && !confirmed)
+            || stamp(&*self.data.read().await, id)? != version
+        {
+            return Err(fail(CHANGED));
+        }
+        // Finish (or compensate) even if a renderer closes halfway through.
+        let orch = self.clone();
+        let pid = id.to_string();
+        let output = tokio::spawn(async move {
+            let _op = op;
+            let result = orch
+                .commit_refresh(
+                    &pid,
+                    &paths,
+                    candidate,
+                    changed && active,
+                    changed && tun,
+                    bin,
+                )
+                .await;
+            if let Err(err) = &result
+                && (scheduled || err.message == RECOVERY)
+            {
+                let mut g = orch.data.write().await;
+                if err.message == RECOVERY {
+                    for p in &mut g.state.profiles {
+                        p.refresh_paused = true;
+                        p.refresh_notice = Some(RECOVERY.into());
+                    }
+                } else {
+                    let _ = g.edit_profile(&pid, |p| {
+                        record_failure(p, "Subscription check or activation failed")
+                    });
+                }
+                orch.publish_locked(&mut g);
+            }
+            result
+        })
+        .await
+        .map_err(|_| fail(RECOVERY))??;
+        Ok(RefreshOutcome::Compiled(Box::new(output)))
+    }
+
+    async fn check_stored(
+        &self,
+        id: &str,
+        paths: &VaultPaths,
+        candidate: &Candidate,
+        tun: bool,
+        bin: &Path,
+    ) -> RouteResult<()> {
+        let g = self.data.read().await;
+        let mixed = g.proxy_port().unwrap_or(g.state.settings.mixed_port);
+        let settings = g.state.settings.clone();
+        let policy = g.exit.policy.clone();
+        let rt = RuntimeInjection {
+            mixed_port: mixed,
+            allow_lan: settings.allow_lan,
+            clash_api_addr: format!("127.0.0.1:{}", lifecycle::separate_api_port(mixed)?),
+            clash_api_secret: generate_session_secret(),
+            cache_file_path: Some(
+                if tun {
+                    paths.tun_cache_db()
+                } else {
+                    paths.cache_db.clone()
+                }
+                .to_string_lossy()
+                .into_owned(),
+            ),
+            enable_tun: tun,
+            tun_stack: settings.tun_stack.clone(),
+            routing_mode: g.snapshot.routing_mode,
+        };
+        let kind = g.profile(id)?.source_kind;
+        let overrides = g.state.overrides.clone();
+        drop(g);
+        let secret = rt.clash_api_secret.clone();
+        let raw = candidate.raw.clone();
+        let pid = id.to_owned();
+        let output = tokio::task::spawn_blocking(move || {
+            singbox_compiler::compile_profile(
+                &pid,
+                &raw,
+                kind,
+                &overrides,
+                &settings,
+                Some(&rt),
+                None,
+            )
+        })
+        .await
+        .map_err(|_| fail("Runtime compilation failed"))??;
+        let output = managed_rules::resolve(paths, id, output, None)?;
+        let mut plan = exit_protection::Plan::prepare(&output.compiled_json, policy, tun);
+        let temp =
+            tempfile::tempdir_in(&paths.run_dir).map_err(|_| fail("Cannot stage preflight"))?;
+        if tun {
+            plan.stage_live(temp.path(), &output.compiled_json, &secret)?
+        }
+        let staged = retention::stage(
+            temp.path(),
+            &output,
+            retention::Sink::Inherit,
+            Some(&mut plan),
+        )?;
+        preflight_check_config(bin, staged.path())
+            .await
+            .map_err(|_| fail("Kernel rejected the candidate configuration"))
+    }
+
+    async fn commit_refresh(
+        &self,
+        id: &str,
+        paths: &VaultPaths,
+        candidate: Candidate,
+        active: bool,
+        tun: bool,
+        bin: Option<PathBuf>,
+    ) -> RouteResult<CompilationOutput> {
+        if !active && let Some(bin) = bin.as_ref() {
+            self.check_stored(id, paths, &candidate, tun, bin).await?
+        }
+        if tun && bin.is_none() {
+            return Err(fail("TUN refresh requires a kernel for preflight"));
+        }
+        let previous = self.data.read().await.state.profiles.clone();
+        let epoch = self.data.read().await.eval_route;
+        vault::begin_refresh(paths, id)?;
+        let commit: RouteResult<()> = async {
+            // switch_profile_locked performs runtime injection, rule resolution,
+            // guard installation and preflight before touching runtime or LKG.
+            if active {
+                self.switch_profile_locked(id, None, Some(candidate.raw.clone()))
+                    .await
+                    .map_err(|err| {
+                        let mut e = fail("Candidate preflight or activation failed");
+                        e.rolled_back = err.rolled_back;
+                        e
+                    })?;
+            }
+            vault::write_bytes_atomic(&paths.profile_raw_path(id), candidate.raw.as_bytes())?;
+            #[cfg(test)]
+            if paths.root.join("fail-after-refresh-raw").exists() {
+                return Err(fail("Injected storage failure"));
+            }
+            if !active && candidate.old != candidate.output.compiled_json {
+                vault::write_bytes_atomic(
+                    &paths.profile_compiled_path(id),
+                    candidate.output.compiled_pretty.as_bytes(),
+                )?;
+            }
+            let mut g = self.data.write().await;
+            g.compile_cache.clear();
+            g.edit_profile(id, |p| {
+                p.last_updated_at = Some(Utc::now());
+                p.source_checked = true;
+                p.migration_notice = None;
+                if !active && candidate.old != candidate.output.compiled_json {
+                    p.last_compiled_hash = Some(candidate.output.sha256.clone())
+                }
+                if candidate.info.is_some() {
+                    p.subscription_userinfo = candidate.info;
+                }
+                p.proxy_count = source::proxy_count(&candidate.output.compiled_json);
+                p.rule_count = candidate.output.provenance.len();
+                p.refresh_paused = false;
+                p.refresh_failures = 0;
+                p.retry_after = None;
+                p.refresh_notice =
+                    if tun || p.refresh_notice.as_deref() == Some("tun_rebuild") && !active {
+                        Some("tun_rebuild".into())
+                    } else {
+                        None
+                    };
+            })?;
+            vault::finish_refresh(paths)?;
+            self.publish_locked(&mut g);
+            Ok(())
+        }
+        .await;
+        if let Err(mut e) = commit {
+            let mut g = self.data.write().await;
+            g.state.profiles = previous;
+            g.compile_cache.clear();
+            let restart =
+                active && !e.rolled_back && (g.eval_route != epoch || g.active_kernel.is_none());
+            drop(g);
+            vault::restore_refresh(paths).map_err(|_| fail(RECOVERY))?;
+            if restart {
+                self.start_profile_locked(id)
+                    .await
+                    .map_err(|_| fail(RECOVERY))?;
+            }
+            // Restart writes a new LKG with freshly allocated runtime ports.
+            // Restore the exact committed bytes and hashes from before this transaction.
+            if restart {
+                vault::restore_refresh(paths).map_err(|_| fail(RECOVERY))?;
+                let mut g = self.data.write().await;
+                g.state.profiles = vault::load_json_or_default(&paths.profiles_index)
+                    .map_err(|_| fail(RECOVERY))?;
+                self.publish_locked(&mut g);
+            }
+            vault::finish_refresh(paths).map_err(|_| fail(RECOVERY))?;
+            e.rolled_back = true;
+            return Err(e);
+        }
+        Ok(candidate.output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn refresh_cannot_introduce_a_direct_path_through_an_alias_or_default() {
+        let settings = AppSettings::default();
+        let old = json!({"outbounds":[
+            {"tag":"AI","type":"selector","outbounds":["node"]},
+            {"tag":"fallback","type":"selector","outbounds":["node","local"]},
+            {"tag":"local","type":"direct"},
+            {"tag":"node","type":"socks","server":"host","server_port":1080}
+        ]});
+        check_change(&old, &old, &settings).unwrap();
+        for members in [json!(["node", "local"]), json!(["node", "fallback"])] {
+            let mut new = old.clone();
+            new["outbounds"][0]["outbounds"] = members;
+            assert!(check_change(&old, &new, &settings).is_err());
+        }
+        let mut new = old.clone();
+        new["outbounds"][1]["default"] = json!("local");
+        assert!(check_change(&old, &new, &settings).is_err());
+        let mut new = old.clone();
+        new["outbounds"].as_array_mut().unwrap().swap(0, 2);
+        assert!(check_change(&old, &new, &settings).is_err());
+    }
+
+    #[test]
+    fn refresh_keeps_tls_pins_chain_and_explicit_routing() {
+        let settings = AppSettings {
+            chain_proxies: vec![core_model::ChainProxyRule {
+                id: "test".into(),
+                enabled: true,
+                transit_tag: "relay".into(),
+                landing_tag: "exit".into(),
+            }],
+            ..Default::default()
+        };
+        let old = json!({"route":{"final":"exit"},"outbounds":[
+            {"tag":"exit","type":"trojan","server":"host","detour":"relay",
+             "tls":{"enabled":true,"certificate_public_key_sha256":["test"]}},
+            {"tag":"relay","type":"socks","server":"peer"}
+        ]});
+        check_change(&old, &old, &settings).unwrap();
+        for (pointer, value) in [
+            ("/outbounds/0/tls/enabled", json!(false)),
+            ("/outbounds/0/tls/certificate_public_key_sha256", json!([])),
+            ("/outbounds/0/detour", Value::Null),
+            ("/outbounds/1/tag", json!("other")),
+            ("/route/final", json!("relay")),
+        ] {
+            let mut new = old.clone();
+            *new.pointer_mut(pointer).unwrap() = value;
+            assert!(check_change(&old, &new, &settings).is_err(), "{pointer}");
+        }
+    }
+
+    #[test]
+    fn i55_unrelated_global_chain_allows_refresh_and_protocol_tls_floor_blocks_renamed_plaintext() {
+        let settings = AppSettings {
+            chain_proxies: vec![core_model::ChainProxyRule {
+                id: "other-profile-chain".into(),
+                enabled: true,
+                transit_tag: "other-relay".into(),
+                landing_tag: "other-exit".into(),
+            }],
+            ..Default::default()
+        };
+        let old = json!({"route":{"final":"Proxy"},"outbounds":[
+            {"tag":"Proxy","type":"selector","outbounds":["vless-1","socks-1"]},
+            {"tag":"vless-1","type":"vless","server":"1.1.1.1","server_port":443,"tls":{"enabled":true}},
+            {"tag":"socks-1","type":"socks","server":"2.2.2.2","server_port":1080}
+        ]});
+        // Unrelated global chain rule must NOT brick refreshing this profile.
+        check_change(&old, &old, &settings).unwrap();
+
+        // Renaming and moving a VLESS node to a different port while stripping TLS
+        // must still be rejected even though the profile also contains plaintext SOCKS.
+        let downgraded = json!({"route":{"final":"Proxy"},"outbounds":[
+            {"tag":"Proxy","type":"selector","outbounds":["vless-renamed","socks-1"]},
+            {"tag":"vless-renamed","type":"vless","server":"1.1.1.1","server_port":8443},
+            {"tag":"socks-1","type":"socks","server":"2.2.2.2","server_port":1080}
+        ]});
+        assert!(check_change(&old, &downgraded, &settings).is_err());
+    }
+}

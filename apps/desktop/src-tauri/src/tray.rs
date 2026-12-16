@@ -794,7 +794,6 @@ pub fn setup_tray(
                 }
                 "panic" => show_main_window(&handle, Some("panic-confirmation")),
                 "quit" => {
-                    mark_quitting();
                     handle.exit(0);
                 }
                 other => {

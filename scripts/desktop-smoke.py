@@ -40,7 +40,14 @@ window.exitState = () => ({
   })):[],
 });
 window.isTauri = true;
+window.appUpdate = {revision:0, current:"1.0.0", phase:"idle", version:null, notes:null,
+  checked_at:null, error:null, downloaded:0, total:null};
+window.setUpdate = changes => {
+  appUpdate = {...appUpdate, error:null, ...changes, revision:appUpdate.revision+1};
+  publish("app-update", appUpdate);
+};
 window.settings = {
+  check_app_updates_on_startup:true,
   mixed_port:7890, allow_lan:false, auto_start_kernel:false, auto_restore_on_exit:true,
   auto_update_kernel:true, enable_ipv6:false, block_quic:false, tcp_fast_open:false,
   block_ads_telemetry:false, ai_core_stability:true, store_fakeip:true, log_level:"info",
@@ -80,6 +87,14 @@ window.__TAURI_INTERNALS__ = {
       case "plugin:event|listen": listeners[arg.event] = callbacks[arg.handler]; return arg.handler;
       case "plugin:event|unlisten": return;
       case "get_snapshot": return window.snap;
+      case "app_update_status": return structuredClone(appUpdate);
+      case "check_app_update":
+        return setUpdate({phase:"available", version:"1.1.0", checked_at:new Date().toISOString(),
+          notes:"Improved reconnection after sleep.\n<em>Untrusted notes</em>"});
+      case "download_app_update": return setUpdate({phase:"downloading",downloaded:512,total:1024});
+      case "cancel_app_update": return setUpdate({phase:"available"});
+      case "install_app_update": return setUpdate({phase:"ready",error:"install"});
+      case "open_app_releases": return;
       case "exit_protection": return exitState();
       case "set_exit_protection":
         if(snap.kernel_ready && !arg.reload) throw Error("reload required");
@@ -495,6 +510,60 @@ def check_interface(page, capture):
         tray.close()
 
 
+def check_app_updates(page, capture):
+    page.goto("https://app.test/")
+    page.get_by_role("button", name=re.compile("^偏好设置")).click()
+    search = page.get_by_role("searchbox", name="搜索设置")
+    search.fill("upgrade")
+    page.get_by_role("button", name="应用更新", exact=True).click()
+    panel = page.get_by_role("main", name="偏好设置内容")
+    check = panel.get_by_role("button", name="检查更新")
+    expect(check).to_be_enabled()
+    page.evaluate("setUpdate({error:'missing'})")
+    expect(panel.get_by_role("alert")).to_contain_text("GitHub")
+    check.click()
+    expect(panel.get_by_text("<em>Untrusted notes</em>", exact=False)).to_be_visible()
+    assert not page.evaluate("calls.includes('download_app_update')")
+    capture("app-update-available")
+    panel.get_by_role("button", name="下载更新").click()
+    expect(panel.get_by_role("progressbar")).to_have_attribute("value", "512")
+    page.get_by_role("button", name="返回应用").click()
+    page.get_by_role("button", name="应用更新 · 1.1.0").click()
+    panel.get_by_role("button", name="取消下载").click()
+    panel.get_by_role("button", name="下载更新").click()
+    page.evaluate("setUpdate({phase:'available',error:'verification'})")
+    expect(panel.get_by_role("alert")).to_contain_text("校验失败")
+    panel.get_by_role("button", name="下载更新").click()
+    page.evaluate("setUpdate({phase:'ready'}); publish('app-update',{...appUpdate,revision:0,phase:'idle'})")
+    install = panel.get_by_role("button", name="安装并重启…")
+    expect(install).to_be_enabled()
+    page.evaluate("publish('snapshot',{...snap,revision:2,tun:{status:'active'}})")
+    expect(install).to_be_disabled()
+    page.evaluate("publish('snapshot',{...snap,revision:3})")
+    panel.get_by_role("switch", name="启动时检查应用更新").click()
+    expect(install).to_be_disabled()
+    panel.get_by_role("button", name="保存设置").click()
+    expect(install).to_be_enabled()
+    assert page.evaluate("!settings.check_app_updates_on_startup && settings.auto_update_kernel")
+    install.click()
+    dialog = page.get_by_role("dialog")
+    expect(dialog.get_by_role("button", name="取消")).to_be_focused()
+    capture("app-update-confirm")
+    page.keyboard.press("Escape")
+    expect(dialog).to_have_count(0)
+    assert not page.evaluate("calls.includes('install_app_update')")
+    install.click()
+    dialog.get_by_role("button", name="安装并重启").click()
+    expect(panel.get_by_role("alert")).to_contain_text("安装失败")
+    assert page.evaluate("calls.filter(c => c === 'install_app_update').length") == 1
+    page.get_by_role("button", name="通用", exact=True).click()
+    panel.get_by_label("语言", exact=True).select_option("en")
+    page.get_by_role("button", name="App Updates", exact=True).click()
+    expect(page.get_by_role("main", name="Settings content").get_by_role("alert")).to_contain_text("Installation failed")
+    capture("app-update-english")
+    page.evaluate("localStorage.removeItem('nodalroute.language')")
+
+
 def smoke(page):
     def capture(name):
         if len(sys.argv) > 1:
@@ -509,6 +578,7 @@ def smoke(page):
     def nav(key):
         page.keyboard.press("Meta+" + key)
 
+    check_app_updates(page, capture)
     check_exit_guard(page, capture)
     check_buddies(page, capture)
     check_interface(page, capture)
@@ -812,7 +882,7 @@ def smoke(page):
     expect(settings.get_by_role("heading", level=1)).to_have_css("color", "rgb(29, 29, 31)")
     expect(settings.get_by_text("登录时打开 NodalRoute", exact=True)).to_have_css("color", "rgb(29, 29, 31)")
     capture("settings-light")
-    expect(sidebar.get_by_role("button")).to_have_count(11)
+    expect(sidebar.get_by_role("button")).to_have_count(12)
     assert sidebar.evaluate("el => el.scrollHeight === el.clientHeight")
     for name in sidebar.get_by_role("button").all_text_contents():
         sidebar.get_by_role("button", name=name, exact=True).click()

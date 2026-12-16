@@ -19,6 +19,9 @@
 .pref-nav-item:hover {
   background: var(--ds-row-hover);
 }
+@media (max-height: 640px) {
+  .preferences nav .pref-nav-item { height: 29px; }
+}
 .pref-nav-item[aria-current="page"] {
   background: var(--ds-accent-fill);
   color: var(--ds-on-accent);

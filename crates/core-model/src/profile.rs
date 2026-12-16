@@ -396,6 +396,8 @@ pub struct AppSettings {
     pub test_timeout_ms: u64,
     pub auto_start_kernel: bool,
     pub auto_restore_on_exit: bool,
+    #[serde(default = "default_true")]
+    pub check_app_updates_on_startup: bool,
     #[serde(default = "default_auto_update_kernel")]
     pub auto_update_kernel: bool,
     pub tun_stack: String,
@@ -461,6 +463,7 @@ impl Default for AppSettings {
             test_timeout_ms: 5000,
             auto_start_kernel: false,
             auto_restore_on_exit: true,
+            check_app_updates_on_startup: true,
             auto_update_kernel: true,
             tun_stack: "mixed".to_string(),
             tun: TunSettings::default(),

@@ -40,4 +40,7 @@ for arch in arm64 x86_64; do
   [[ "$signature" == *"(runtime)"* && "$signature" == *"Timestamp="* ]]
   xcrun vtool -arch "$arch" -show-build "$bin" | grep -E 'minos 13\.0(\.0)?$'
 done
+if [[ -n "${4:-}" ]]; then
+  python3 -B "$(dirname "$0")/update_package.py" "$app" "$4"
+fi
 echo "Verified NodalRoute $version ($revision), Universal, Developer ID and stapled tickets"

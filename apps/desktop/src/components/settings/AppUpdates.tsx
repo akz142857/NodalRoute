@@ -1,0 +1,109 @@
+import { useState } from "react";
+import { Download, ExternalLink, LoaderCircle, RefreshCw } from "lucide-react";
+import { api, formatBytes } from "../../api";
+import { tr, useLanguage } from "../../interface";
+import type { AppUpdateController } from "../../hooks/useAppUpdate";
+import type { AppUpdateStatus } from "../../types";
+import { ConfirmSheet } from "../ConfirmSheet";
+import { Group, Row, Toggle, type SettingsEditor } from "./Controls";
+
+const messages = {
+  missing: "GitHub 暂未提供更新清单或安装包。请稍后重试，或查看发布页面。",
+  network: "无法获取更新。请检查网络连接后重试。",
+  manifest: "更新清单无效，请稍后重新检查。",
+  platform: "此版本没有适用于这台 Mac 的更新包。",
+  too_large: "更新文件超出大小限制，已停止下载。",
+  verification: "签名、版本或应用包校验失败，未安装任何内容。请重新下载。",
+  location: "请将 NodalRoute 移到可写的「应用程序」文件夹，重新打开后再更新。",
+  busy: "请先结束网络操作，并确认系统代理和 TUN 已还原、内核已停止。",
+  install: "安装失败。请检查可用空间和写入权限，或从发布页面手动安装。",
+  restart: "更新已安装。请退出并重新打开 NodalRoute。",
+} as const satisfies Record<NonNullable<AppUpdateStatus["error"]>, string>;
+
+type Props = SettingsEditor & {
+  update: AppUpdateController;
+  dirty: boolean;
+  routeInUse: boolean;
+  appBusy: boolean;
+};
+
+export function AppUpdates({ settings, change, update, dirty, routeInUse, appBusy }: Props) {
+  const language = useLanguage();
+  const [confirm, setConfirm] = useState(false);
+  const [actionError, setActionError] = useState(false);
+  const { status, failed, reconnect } = update;
+  const phase = status?.phase;
+  const block = dirty ? tr("请先保存或撤销偏好设置中的更改。")
+    : routeInUse ? tr(messages.busy)
+    : appBusy ? tr("请等待当前操作完成。") : "";
+  const working = phase === "checking" || phase === "verifying" || phase === "installing";
+  const summary = phase === "checking" ? tr("检查中…")
+    : phase === "current" ? tr("已是最新版本。")
+    : phase === "ready" ? tr("{0} 已通过签名验证", status?.version)
+    : phase === "verifying" ? tr("正在验证签名和应用包…")
+    : phase === "installing" ? tr("正在安装更新…")
+    : phase === "installed" ? tr("更新已安装")
+    : phase === "downloading" ? tr("正在下载 {0}", status?.version)
+    : status?.version ? tr("可更新至 {0}", status.version) : "";
+  async function run(action: () => Promise<void>) {
+    setActionError(false);
+    try { await action(); }
+    catch { setActionError(true); }
+  }
+  return <>
+    <Group title="NodalRoute" note={status?.checked_at
+      ? tr("上次检查 · {0}", new Date(status.checked_at).toLocaleString(language, { dateStyle: "medium", timeStyle: "short" }))
+      : undefined}>
+      <div className="pref-row">
+        <img src="/nodalroute.svg" alt="" className="size-10 shrink-0" />
+        <div className="min-w-0 flex-1">
+          <div className="font-semibold">{status ? tr("当前版本 · {0}", status.current) : "NodalRoute"}</div>
+          <div role="status" className="pref-hint flex items-center gap-1.5">
+            {working && <LoaderCircle className="size-3.5 motion-safe:animate-spin" aria-hidden />}
+            {summary}
+          </div>
+        </div>
+        {failed ? <button className="pref-button" onClick={reconnect}>{tr("重试")}</button>
+          : phase === "downloading" ? <button className="pref-button" onClick={() => void run(api.cancelAppUpdate)}>{tr("取消下载")}</button>
+          : phase === "ready" ? <button className="pref-button pref-primary" disabled={!!block} onClick={() => setConfirm(true)}>{tr("安装并重启…")}</button>
+          : !working && phase !== "installed" && <>
+            <button className="pref-button" disabled={!status} onClick={() => void run(api.checkAppUpdate)}>
+              <RefreshCw className="size-3.5" aria-hidden />{tr("检查更新")}
+            </button>
+            {phase === "available" && <button className="pref-button pref-primary" onClick={() => void run(api.downloadAppUpdate)}>
+              <Download className="size-3.5" aria-hidden />{tr("下载更新")}
+            </button>}
+          </>}
+      </div>
+      {status && phase === "downloading" && <div className="pref-row">
+        <progress className="h-2 min-w-0 flex-1 accent-[var(--ds-accent)]" aria-label={tr("下载进度")}
+          value={status.total ? status.downloaded : undefined} max={status.total || undefined} />
+        <span className="text-xs tabular-nums">{formatBytes(status.downloaded)}{status.total ? " / " + formatBytes(status.total) : ""}</span>
+      </div>}
+      {(failed || actionError || status?.error) && <p role="alert" className="px-4 py-3 text-xs text-[var(--ds-red)]">
+        {failed || actionError ? tr("更新操作未完成，请重试。") : status?.error && tr(messages[status.error])}
+      </p>}
+      {phase === "ready" && block && !status?.error && <p className="px-4 py-3 text-xs">{block}</p>}
+    </Group>
+    {status?.notes?.trim() && <Group title={tr("更新说明")}>
+      <div className="select-text px-4 py-3 leading-relaxed whitespace-pre-wrap wrap-anywhere">{status.notes.trim()}</div>
+    </Group>}
+    <Group title={tr("更新设置")}>
+      <Toggle title={tr("启动时检查应用更新")} hint={tr("仅检查 NodalRoute 正式版。下载和安装都需要你确认。")}
+        value={settings.check_app_updates_on_startup}
+        onChange={check_app_updates_on_startup => change({ check_app_updates_on_startup })} />
+      <Row title="GitHub Releases">
+        <button className="pref-button" onClick={() => void run(api.openAppReleases)}>
+          {tr("查看发布页面")}<ExternalLink className="size-3.5" aria-hidden />
+        </button>
+      </Row>
+    </Group>
+    {confirm && <ConfirmSheet title={tr("安装 NodalRoute {0} 并重启？", status?.version)}
+      message={tr("请先保存其他页面的编辑内容。安装后应用会退出并重新打开，现有订阅和偏好设置将保留。")}
+      action={tr("安装并重启")} destructive={false} onCancel={() => setConfirm(false)}
+      onConfirm={async () => {
+        if (block) throw new Error(block);
+        await run(api.installAppUpdate);
+      }} />}
+  </>;
+}

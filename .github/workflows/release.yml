@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       sha256:
-        description: SHA-256 of the stapled Universal DMG
+        description: SHA-256 of SHA256SUMS covering the DMG and signed update files
         required: true
         type: string
 
@@ -20,7 +20,7 @@ permissions: {}
 
 env:
   RELEASE_ID: ${{ inputs.release_id }}
-  DMG_SHA256: ${{ inputs.sha256 }}
+  SUMS_SHA256: ${{ inputs.sha256 }}
 
 jobs:
   verify:
@@ -35,10 +35,10 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Check CI, download both assets and verify Gatekeeper, tickets and source
+      - name: Check CI, compare the updater to the DMG and verify Gatekeeper, tickets and source
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/github-release.py verify
+        run: python3 -B scripts/github-release.py verify
   publish:
     needs: verify
     runs-on: ubuntu-latest
@@ -53,4 +53,4 @@ jobs:
       - name: Recheck CI, main and draft digests before publishing
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/github-release.py publish
+        run: python3 -B scripts/github-release.py publish

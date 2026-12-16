@@ -64,6 +64,14 @@ export type TelemetryEvent =
 
 type LogBatch = { kind: "logs"; api_addr: string; entries: LogEntry[] };
 
+export interface RuleSetSyncReport {
+  total: number;
+  synced: number;
+  cached: number;
+  failed: number;
+  failed_sources: string[];
+}
+
 export const api = {
   appUpdateStatus: () => invoke<AppUpdateStatus>("app_update_status"),
   onAppUpdate: (cb: (status: AppUpdateStatus) => void) =>
@@ -121,6 +129,10 @@ export const api = {
     }),
   refreshOverride: (id: string, useLocalProxy: boolean) =>
     invoke<OverrideLayer>("refresh_override", { id, useLocalProxy }),
+  syncOverrideRuleSets: (id: string, useLocalProxy: boolean) =>
+    invoke<RuleSetSyncReport>("sync_override_rule_sets", { id, useLocalProxy }),
+  syncProfileRuleSets: (profileId: string, useLocalProxy: boolean) =>
+    invoke<RuleSetSyncReport>("sync_profile_rule_sets", { profileId, useLocalProxy }),
   previewCompile: (profileId: string) =>
     invoke<CompilationOutput>("preview_compile", { profileId }),
   getProfileRaw: (profileId: string) =>

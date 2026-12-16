@@ -142,15 +142,19 @@ impl Orchestrator {
 
         let pid_owned = profile_id.to_string();
         let settings_clone = settings.clone();
+        let rule_sets_dir = crate::subscription::rule_sets_dir(&paths);
         let compiled = tokio::task::spawn_blocking(move || {
-            singbox_compiler::compile_profile(
+            singbox_compiler::compile_profile_with_options(
                 &pid_owned,
                 &raw,
                 source_kind,
                 &overrides,
                 &settings_clone,
-                Some(&runtime_inj),
-                None,
+                singbox_compiler::CompileOptions {
+                    runtime: Some(&runtime_inj),
+                    previous_compiled: None,
+                    rule_set_cache_dir: Some(&rule_sets_dir),
+                },
             )
         })
         .await

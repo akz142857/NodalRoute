@@ -22,7 +22,7 @@ use core_model::{
     TailscaleStatusReport, TlsInspectReport, TracerouteReport,
 };
 use orchestrator::exit_protection::{Policy as ExitPolicy, Service as ExitService, Status as ExitStatus};
-use orchestrator::{DiagnosticBundle, LocalOverviewBundle, Orchestrator};
+use orchestrator::{DiagnosticBundle, LocalOverviewBundle, Orchestrator, RuleSetSyncReport};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tun_provider::TunComponentStatus;
@@ -151,6 +151,32 @@ async fn refresh_override(
     state
         .orch
         .refresh_override(&id, use_local_proxy)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn sync_override_rule_sets(
+    state: State<'_, AppState>,
+    id: String,
+    use_local_proxy: bool,
+) -> CmdResult<RuleSetSyncReport> {
+    state
+        .orch
+        .sync_override_rule_sets(&id, use_local_proxy)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn sync_profile_rule_sets(
+    state: State<'_, AppState>,
+    profile_id: String,
+    use_local_proxy: bool,
+) -> CmdResult<RuleSetSyncReport> {
+    state
+        .orch
+        .sync_profile_rule_sets(&profile_id, use_local_proxy)
         .await
         .map_err(Into::into)
 }
@@ -1290,6 +1316,8 @@ fn main() {
             reorder_overrides,
             import_override_url,
             refresh_override,
+            sync_override_rule_sets,
+            sync_profile_rule_sets,
             preview_compile,
             get_profile_raw,
             save_profile_raw,

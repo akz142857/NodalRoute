@@ -2005,5 +2005,13 @@ export const english = {
   "在网络检测中单独复测此服务，无需重置系统网络。": "Retest this service in Diagnostics. No system network reset needed.",
   "文件摘要和运行配置一致": "File digest and runtime configuration agree",
   "无法核实托管规则版本": "Unable to verify the managed rule version",
-  "在分流覆写中检查来源、重新验证或回退。": "Review the source, verify again or roll back under Overrides."
+  "在分流覆写中检查来源、重新验证或回退。": "Review the source, verify again or roll back under Overrides.",
+  "从文件读取": "Import from File",
+  "同步外部规则集": "Sync External Rule-Sets",
+  "同步规则集中...": "Syncing rule-sets…",
+  "外部规则集同步完成：新增/更新 {0} 个，复用缓存 {1} 个": "External rule-sets synced: {0} updated, {1} cached",
+  "规则集同步完成：成功 {0}，缓存 {1}，失败 {2}": "Rule-set sync finished: {0} synced, {1} cached, {2} failed",
+  "当前配置未引用外部文本规则集": "No remote text rule-sets referenced in this profile",
+  "该规则层未引用外部文本规则集": "No remote text rule-sets referenced in this layer",
+  "文件超过 16 MiB 安全限制": "File exceeds the 16 MiB safety limit"
 } as const;

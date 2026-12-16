@@ -34,7 +34,7 @@ use macos_net::watcher::NetworkChangeEvent;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use singbox_compiler::{RuntimeInjection, rule_lab::RuleLabPreview};
+use singbox_compiler::{CompileOptions, RuntimeInjection, rule_lab::RuleLabPreview};
 use singbox_manager::{
     ClashApiClient, ManagedKernelProcess, TelemetryEvent, allocate_loopback_port,
     check_latest_singbox_release, download_and_install_singbox, generate_session_secret,
@@ -44,6 +44,7 @@ use tokio::sync::{Mutex, Notify, RwLock, broadcast, watch};
 use tun_provider::{LaunchdTunProvider, TunComponentStatus, TunProvider};
 
 use crate::vault::{VaultPaths, VaultState};
+pub use crate::subscription::RuleSetSyncReport;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiagnosticBundle {
@@ -461,7 +462,7 @@ impl Orchestrator {
                 tick.tick().await;
                 // Serialize rotation with TUN preparation and manual history clearing.
                 let _op = orch.op_lock.lock().await;
-                let dir = {
+                let (paths, profiles, overrides) = {
                     let mut data = orch.data.write().await;
                     let now = Utc::now();
                     if let Some(kernel) = &data.active_kernel {
@@ -486,9 +487,27 @@ impl Orchestrator {
                     if data.last_guard_event.as_ref().map(|e| &e.id) != last.as_ref() {
                         orch.publish_eval_locked(&mut data);
                     }
-                    data.paths.run_dir.clone()
+                    (
+                        data.paths.clone(),
+                        data.state.profiles.clone(),
+                        data.state.overrides.clone(),
+                    )
                 };
-                let _ = tokio::task::spawn_blocking(move || retention::sweep(&dir)).await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    retention::sweep(&paths.run_dir);
+                    let referenced =
+                        collect_referenced_rule_set_filenames(&paths, &profiles, &overrides);
+                    let removed = subscription::prune_orphaned_rule_sets(
+                        &subscription::rule_sets_dir(&paths),
+                        &referenced,
+                        None,
+                        Some(std::time::Duration::from_secs(300)),
+                    );
+                    if removed > 0 {
+                        tracing::info!(removed, "Pruned orphaned Shadowrocket rule-set cache files");
+                    }
+                })
+                .await;
             }
         })
     }
@@ -1030,15 +1049,19 @@ impl Orchestrator {
         let source_kind = singbox_compiler::detect_source_kind(&raw_content);
         let raw_clone = raw_content.clone();
         let id_clone = id.clone();
+        let rule_sets_dir = subscription::rule_sets_dir(&paths);
         let compilation = tokio::task::spawn_blocking(move || {
-            singbox_compiler::compile_profile(
+            singbox_compiler::compile_profile_with_options(
                 &id_clone,
                 &raw_clone,
                 source_kind,
                 &overrides,
                 &settings,
-                None,
-                None,
+                CompileOptions {
+                    runtime: None,
+                    previous_compiled: None,
+                    rule_set_cache_dir: Some(&rule_sets_dir),
+                },
             )
         })
         .await
@@ -1089,10 +1112,54 @@ impl Orchestrator {
         url: String,
         use_local_proxy: bool,
     ) -> RouteResult<ProfileMeta> {
+        let (normalized_url, remark) = subscription::normalize_subscription_url(&url)?;
+        let resolved_name = if !name.trim().is_empty() {
+            name.trim().to_string()
+        } else if let Some(r) = remark.filter(|s| !s.trim().is_empty()) {
+            r
+        } else {
+            url::Url::parse(&normalized_url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+                .unwrap_or_else(|| "Imported Subscription".to_string())
+        };
+
         let proxy_addr = self.data.read().await.subscription_proxy(use_local_proxy)?;
-        let fetched = crate::subscription::fetch_subscription(&url, proxy_addr.as_deref()).await?;
-        self.import_profile(name, fetched.body, Some(url), fetched.userinfo)
+        let fetched = subscription::fetch_subscription(&url, proxy_addr.as_deref()).await?;
+        let first_ua = fetched.used_user_agent;
+
+        match self
+            .import_profile(
+                resolved_name.clone(),
+                fetched.body,
+                Some(normalized_url.clone()),
+                fetched.userinfo,
+            )
             .await
+        {
+            Ok(meta) => Ok(meta),
+            Err(first_err) if first_err.stage == FailureStage::ParseSource => {
+                let alt_ua = subscription::alternate_user_agent(first_ua);
+                let Ok(alt_fetched) = subscription::fetch_subscription_with_ua(
+                    &normalized_url,
+                    proxy_addr.as_deref(),
+                    alt_ua,
+                )
+                .await
+                else {
+                    return Err(first_err);
+                };
+                self.import_profile(
+                    resolved_name,
+                    alt_fetched.body,
+                    Some(normalized_url),
+                    alt_fetched.userinfo,
+                )
+                .await
+                .or(Err(first_err))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub async fn refresh_subscription(
@@ -1101,7 +1168,7 @@ impl Orchestrator {
         use_local_proxy: bool,
     ) -> RouteResult<CompilationOutput> {
         let account = format!("sub-url-{profile_id}");
-        let (url, proxy_addr, timestamp) = {
+        let (url, proxy_addr, timestamp, prefer_shadowrocket) = {
             let guard = self.data.read().await;
             let profile = guard.profile(profile_id)?;
             let proxy = guard.subscription_proxy(use_local_proxy)?;
@@ -1111,100 +1178,159 @@ impl Orchestrator {
                     "Profile has no stored remote subscription URL",
                 )
             })?;
-            (url, proxy, profile.last_updated_at)
-        };
-        let fetched = crate::subscription::fetch_subscription(&url, proxy_addr.as_deref()).await?;
-        let _op = self.op_lock.lock().await;
-        let (prev_compiled, overrides, settings, paths, kernel_bin) = {
-            let guard = self.data.read().await;
-            let profile = guard.profile(profile_id)?;
-            if profile.last_updated_at != timestamp
-                || sync_backup::load_secret(&guard.paths.root, &account)?.as_deref()
-                    != Some(url.as_str())
-            {
-                return Err(RouteError::new(
-                    FailureStage::SubscriptionFetch,
-                    "拉取期间订阅已修改，已放弃本次更新",
-                ));
-            }
-            let prev_compiled =
-                std::fs::read_to_string(guard.paths.profile_compiled_path(profile_id))
+            let prefer_sr = profile.source_kind == SourceKind::ClashYaml
+                && std::fs::read_to_string(guard.paths.profile_raw_path(profile_id))
                     .ok()
-                    .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-            let kernel_bin = guard
-                .state
-                .active_kernel_id
-                .as_ref()
-                .and_then(|id| guard.state.kernels.iter().find(|k| &k.id == id))
-                .map(|k| PathBuf::from(&k.path));
-            (
-                prev_compiled,
-                guard.state.overrides.clone(),
-                guard.state.settings.clone(),
-                guard.paths.clone(),
-                kernel_bin,
-            )
+                    .is_some_and(|raw| {
+                        singbox_compiler::shadowrocket::looks_like_shadowrocket_conf(&raw)
+                    });
+            (url, proxy, profile.last_updated_at, prefer_sr)
         };
 
-        let source_kind = singbox_compiler::detect_source_kind(&fetched.body);
-        let pid_owned = profile_id.to_string();
-        let body_clone = fetched.body.clone();
+        let mut fetched = subscription::fetch_subscription_preferring_shadowrocket(
+            &url,
+            proxy_addr.as_deref(),
+            prefer_shadowrocket,
+        )
+        .await?;
+        let mut retried_alt_ua = false;
 
-        let output = tokio::task::spawn_blocking(move || {
-            singbox_compiler::compile_profile(
-                &pid_owned,
-                &body_clone,
-                source_kind,
-                &overrides,
-                &settings,
-                None,
-                prev_compiled.as_ref(),
-            )
-        })
-        .await
-        .map_err(|e| RouteError::new(FailureStage::CompileOverride, e.to_string()))??;
-
-        if let Some(bin) = kernel_bin {
-            let candidate = retention::stage(&paths.run_dir, &output, retention::Sink::Inherit, None)?;
-            preflight_check_config(&bin, candidate.path()).await?;
-        }
-
-        vault::write_bytes_atomic(&paths.profile_raw_path(profile_id), fetched.body.as_bytes())?;
-        vault::write_bytes_atomic(
-            &paths.profile_compiled_path(profile_id),
-            output.compiled_pretty.as_bytes(),
-        )?;
-
-        let proxy_count = output
-            .compiled_json
-            .get("outbounds")
-            .and_then(|v| v.as_array())
-            .map(|a| a.len())
-            .unwrap_or(0);
-
-        let should_hot_reload = {
-            let mut guard = self.data.write().await;
-            guard.compile_cache.clear();
-            guard.edit_profile(profile_id, |p| {
-                p.source_kind = source_kind;
-                p.last_updated_at = Some(Utc::now());
-                p.last_compiled_hash = Some(output.sha256.clone());
-                if let Some(ui) = fetched.userinfo {
-                    p.subscription_userinfo = Some(ui);
+        loop {
+            let _op = self.op_lock.lock().await;
+            let (prev_compiled, overrides, settings, paths, kernel_bin) = {
+                let guard = self.data.read().await;
+                let profile = guard.profile(profile_id)?;
+                if profile.last_updated_at != timestamp
+                    || sync_backup::load_secret(&guard.paths.root, &account)?.as_deref()
+                        != Some(url.as_str())
+                {
+                    return Err(RouteError::new(
+                        FailureStage::SubscriptionFetch,
+                        "拉取期间订阅已修改，已放弃本次更新",
+                    ));
                 }
-                p.proxy_count = proxy_count;
-                p.rule_count = output.provenance.len();
-            })?;
-            guard
-                .active_kernel
-                .as_ref()
-                .is_some_and(|k| k.profile_id == profile_id)
-        };
+                let prev_compiled =
+                    std::fs::read_to_string(guard.paths.profile_compiled_path(profile_id))
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+                let kernel_bin = guard
+                    .state
+                    .active_kernel_id
+                    .as_ref()
+                    .and_then(|id| guard.state.kernels.iter().find(|k| &k.id == id))
+                    .map(|k| PathBuf::from(&k.path));
+                (
+                    prev_compiled,
+                    guard.state.overrides.clone(),
+                    guard.state.settings.clone(),
+                    guard.paths.clone(),
+                    kernel_bin,
+                )
+            };
 
-        if should_hot_reload {
-            self.start_profile_locked(profile_id).await?;
+            let source_kind = singbox_compiler::detect_source_kind(&fetched.body);
+            let pid_owned = profile_id.to_string();
+            let body_clone = fetched.body.clone();
+            let cache_dir = subscription::rule_sets_dir(&paths);
+
+            let compile_res = tokio::task::spawn_blocking(move || {
+                singbox_compiler::compile_profile_with_options(
+                    &pid_owned,
+                    &body_clone,
+                    source_kind,
+                    &overrides,
+                    &settings,
+                    CompileOptions {
+                        runtime: None,
+                        previous_compiled: prev_compiled.as_ref(),
+                        rule_set_cache_dir: Some(&cache_dir),
+                    },
+                )
+            })
+            .await
+            .map_err(|e| RouteError::new(FailureStage::CompileOverride, e.to_string()))?;
+
+            let output = match compile_res {
+                Ok(out) => out,
+                Err(first_err)
+                    if first_err.stage == FailureStage::ParseSource && !retried_alt_ua =>
+                {
+                    drop(_op);
+                    retried_alt_ua = true;
+                    let alt_ua = subscription::alternate_user_agent(fetched.used_user_agent);
+                    match subscription::fetch_subscription_with_ua(
+                        &url,
+                        proxy_addr.as_deref(),
+                        alt_ua,
+                    )
+                    .await
+                    {
+                        Ok(alt_fetched) => {
+                            fetched = alt_fetched;
+                            continue;
+                        }
+                        Err(_) => return Err(first_err),
+                    }
+                }
+                Err(err) => return Err(err),
+            };
+
+            if let Some(bin) = kernel_bin {
+                let candidate =
+                    retention::stage(&paths.run_dir, &output, retention::Sink::Inherit, None)?;
+                preflight_check_config(&bin, candidate.path()).await?;
+            }
+
+            let prev_raw_candidates = std::fs::read_to_string(paths.profile_raw_path(profile_id))
+                .ok()
+                .map(|raw| collect_rule_set_filenames_from_text(&raw))
+                .unwrap_or_default();
+
+            vault::write_bytes_atomic(&paths.profile_raw_path(profile_id), fetched.body.as_bytes())?;
+            vault::write_bytes_atomic(
+                &paths.profile_compiled_path(profile_id),
+                output.compiled_pretty.as_bytes(),
+            )?;
+
+            let proxy_count = output
+                .compiled_json
+                .get("outbounds")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+
+            let (should_hot_reload, profiles_snap, overrides_snap) = {
+                let mut guard = self.data.write().await;
+                guard.compile_cache.clear();
+                guard.edit_profile(profile_id, |p| {
+                    p.source_kind = source_kind;
+                    p.last_updated_at = Some(Utc::now());
+                    p.last_compiled_hash = Some(output.sha256.clone());
+                    if let Some(ui) = fetched.userinfo {
+                        p.subscription_userinfo = Some(ui);
+                    }
+                    p.proxy_count = proxy_count;
+                    p.rule_count = output.provenance.len();
+                })?;
+                (
+                    guard
+                        .active_kernel
+                        .as_ref()
+                        .is_some_and(|k| k.profile_id == profile_id),
+                    guard.state.profiles.clone(),
+                    guard.state.overrides.clone(),
+                )
+            };
+
+            if should_hot_reload {
+                self.start_profile_locked(profile_id).await?;
+            }
+            if !prev_raw_candidates.is_empty() {
+                prune_candidates_in_vault(paths, profiles_snap, overrides_snap, prev_raw_candidates)
+                    .await;
+            }
+            return Ok(output);
         }
-        Ok(output)
     }
 
     pub async fn set_profile_update_interval(
@@ -1233,15 +1359,33 @@ impl Orchestrator {
             ));
         }
         let _op = self.op_lock.lock().await;
-        let mut guard = self.data.write().await;
-        let mut layers = guard.state.overrides.clone();
-        if let Some(existing) = layers.iter_mut().find(|o| o.id == layer.id) {
-            *existing = layer;
-        } else {
-            layers.push(layer);
+        let (result, gc_info) = {
+            let mut guard = self.data.write().await;
+            let mut layers = guard.state.overrides.clone();
+            let mut old_candidates = std::collections::HashSet::new();
+            if let Some(existing) = layers.iter_mut().find(|o| o.id == layer.id) {
+                if is_shadowrocket_override(existing) {
+                    old_candidates = collect_rule_set_filenames_from_text(&existing.content);
+                }
+                *existing = layer;
+            } else {
+                layers.push(layer);
+            }
+            guard.save_overrides(layers)?;
+            let gc = (!old_candidates.is_empty()).then(|| {
+                (
+                    guard.paths.clone(),
+                    guard.state.profiles.clone(),
+                    guard.state.overrides.clone(),
+                    old_candidates,
+                )
+            });
+            (guard.state.overrides.clone(), gc)
+        };
+        if let Some((paths, profiles, overrides, candidates)) = gc_info {
+            prune_candidates_in_vault(paths, profiles, overrides, candidates).await;
         }
-        guard.save_overrides(layers)?;
-        Ok(guard.state.overrides.clone())
+        Ok(result)
     }
 
     /// Reorder only if the list is still what the UI saw. Content stays server-owned.
@@ -1271,11 +1415,30 @@ impl Orchestrator {
 
     pub async fn delete_override(&self, id: &str) -> RouteResult<Vec<OverrideLayer>> {
         let _op = self.op_lock.lock().await;
-        let mut guard = self.data.write().await;
-        let mut layers = guard.state.overrides.clone();
-        layers.retain(|o| o.id != id);
-        guard.save_overrides(layers)?;
-        Ok(guard.state.overrides.clone())
+        let (result, gc_info) = {
+            let mut guard = self.data.write().await;
+            let mut layers = guard.state.overrides.clone();
+            let removed_candidates = layers
+                .iter()
+                .find(|o| o.id == id && is_shadowrocket_override(o))
+                .map(|o| collect_rule_set_filenames_from_text(&o.content))
+                .unwrap_or_default();
+            layers.retain(|o| o.id != id);
+            guard.save_overrides(layers)?;
+            let gc = (!removed_candidates.is_empty()).then(|| {
+                (
+                    guard.paths.clone(),
+                    guard.state.profiles.clone(),
+                    guard.state.overrides.clone(),
+                    removed_candidates,
+                )
+            });
+            (guard.state.overrides.clone(), gc)
+        };
+        if let Some((paths, profiles, overrides, candidates)) = gc_info {
+            prune_candidates_in_vault(paths, profiles, overrides, candidates).await;
+        }
+        Ok(result)
     }
 
     /// Imports a remote YAML / JSON / JS override script from a URL and persists it as an OverrideLayer.
@@ -1357,46 +1520,166 @@ impl Orchestrator {
                         "This override has no remote URL to refresh",
                     )
                 })?;
-            (url, guard.subscription_proxy(use_local_proxy)?, ov.clone())
+            (
+                url,
+                guard.subscription_proxy(use_local_proxy)?,
+                ov.clone(),
+            )
         };
 
         let fetched = crate::subscription::fetch_subscription(&url, proxy_addr.as_deref()).await?;
         let detected_kind = detect_override_kind(&url, &fetched.body);
 
         let _op = self.op_lock.lock().await;
-        let mut guard = self.data.write().await;
-        let mut layers = guard.state.overrides.clone();
-        let ov = layers
-            .iter_mut()
-            .find(|o| o.id == id)
-            .filter(|o| **o == previous)
-            .ok_or_else(|| {
-                RouteError::new(
-                    FailureStage::SubscriptionFetch,
-                    "拉取期间覆写已修改或删除，已放弃本次更新",
+        let (updated, gc_info) = {
+            let mut guard = self.data.write().await;
+            let mut layers = guard.state.overrides.clone();
+            let old_candidates = if is_shadowrocket_override(&previous) {
+                collect_rule_set_filenames_from_text(&previous.content)
+            } else {
+                std::collections::HashSet::new()
+            };
+            let ov = layers
+                .iter_mut()
+                .find(|o| o.id == id)
+                .filter(|o| **o == previous)
+                .ok_or_else(|| {
+                    RouteError::new(
+                        FailureStage::SubscriptionFetch,
+                        "拉取期间覆写已修改或删除，已放弃本次更新",
+                    )
+                })?;
+            if detected_kind == OverrideKind::JsScript
+                && (ov.kind != detected_kind || ov.content != fetched.body)
+            {
+                ov.enabled = false;
+            }
+            ov.content = fetched.body;
+            ov.kind = detected_kind;
+            ov.updated_at = Utc::now();
+            let updated = ov.clone();
+            guard.save_overrides(layers)?;
+            let gc = (!old_candidates.is_empty()).then(|| {
+                (
+                    guard.paths.clone(),
+                    guard.state.profiles.clone(),
+                    guard.state.overrides.clone(),
+                    old_candidates,
                 )
-            })?;
-        if detected_kind == OverrideKind::JsScript
-            && (ov.kind != detected_kind || ov.content != fetched.body)
-        {
-            ov.enabled = false;
+            });
+            (updated, gc)
+        };
+        if let Some((paths, profiles, overrides, candidates)) = gc_info {
+            prune_candidates_in_vault(paths, profiles, overrides, candidates).await;
         }
-        ov.content = fetched.body;
-        ov.kind = detected_kind;
-        ov.updated_at = Utc::now();
-        let updated = ov.clone();
-        guard.save_overrides(layers)?;
         Ok(updated)
     }
 
-    /// Memoized preview compilation.
+    /// Explicitly fetches and converts remote `.list` / `DOMAIN-SET` rule-sets referenced by a
+    /// Shadowrocket Rules override layer into local sing-box `version: 3` source JSON files.
+    pub async fn sync_override_rule_sets(
+        &self,
+        id: &str,
+        use_local_proxy: bool,
+    ) -> RouteResult<RuleSetSyncReport> {
+        let (content, proxy_addr, rule_sets_dir) = {
+            let guard = self.data.read().await;
+            let ov = guard
+                .state
+                .overrides
+                .iter()
+                .find(|o| o.id == id)
+                .ok_or_else(|| RouteError::new(FailureStage::ParseSource, "Override not found"))?;
+            (
+                ov.content.clone(),
+                guard.subscription_proxy(use_local_proxy)?,
+                subscription::rule_sets_dir(&guard.paths),
+            )
+        };
+        let items = singbox_compiler::shadowrocket::extract_remote_text_rule_set_urls(&content);
+        let report = subscription::sync_shadowrocket_rule_sets(
+            &rule_sets_dir,
+            &items,
+            proxy_addr.as_deref(),
+            true,
+        )
+        .await?;
+        if report.synced > 0 {
+            self.data.write().await.compile_cache.clear();
+        }
+        Ok(report)
+    }
+
+    /// Explicitly fetches and converts remote `.list` / `DOMAIN-SET` rule-sets referenced by a
+    /// profile (if Shadowrocket `.conf`) and its enabled Shadowrocket rule override layers.
+    pub async fn sync_profile_rule_sets(
+        &self,
+        profile_id: &str,
+        use_local_proxy: bool,
+    ) -> RouteResult<RuleSetSyncReport> {
+        let (source_kind, raw, overrides, proxy_addr, rule_sets_dir) = {
+            let guard = self.data.read().await;
+            let profile = guard.profile(profile_id)?;
+            let raw =
+                std::fs::read_to_string(guard.paths.profile_raw_path(profile_id)).map_err(|e| {
+                    RouteError::new(FailureStage::StorageIo, "Failed reading raw profile")
+                        .with_detail(e.to_string())
+                })?;
+            (
+                profile.source_kind,
+                raw,
+                guard.state.overrides.clone(),
+                guard.subscription_proxy(use_local_proxy)?,
+                subscription::rule_sets_dir(&guard.paths),
+            )
+        };
+
+        let mut seen = std::collections::HashSet::new();
+        let mut items = Vec::new();
+        if source_kind == SourceKind::ClashYaml
+            && singbox_compiler::shadowrocket::looks_like_shadowrocket_conf(&raw)
+        {
+            for item in singbox_compiler::shadowrocket::extract_remote_text_rule_set_urls(&raw) {
+                if seen.insert(item.url.clone()) {
+                    items.push(item);
+                }
+            }
+        }
+        for layer in overrides.iter().filter(|o| {
+            o.enabled
+                && is_shadowrocket_override(o)
+                && (o.scope == OverrideScope::Global || o.profile_id.as_deref() == Some(profile_id))
+        }) {
+            for item in
+                singbox_compiler::shadowrocket::extract_remote_text_rule_set_urls(&layer.content)
+            {
+                if seen.insert(item.url.clone()) {
+                    items.push(item);
+                }
+            }
+        }
+
+        let report = subscription::sync_shadowrocket_rule_sets(
+            &rule_sets_dir,
+            &items,
+            proxy_addr.as_deref(),
+            true,
+        )
+        .await?;
+        if report.synced > 0 {
+            self.data.write().await.compile_cache.clear();
+        }
+        Ok(report)
+    }
+
+    /// Memoized offline preview compilation (never performs network I/O).
     pub async fn preview_compile(&self, profile_id: &str) -> RouteResult<CompilationOutput> {
         let arc = self.preview_compile_cached(profile_id).await?;
         Ok(arc.output().clone())
     }
 
     async fn preview_compile_cached(&self, profile_id: &str) -> RouteResult<Arc<RuleLabPreview>> {
-        let (source_kind, raw, prev_path, overrides, settings) = {
+        let (source_kind, raw, prev_path, rule_sets_dir, overrides, settings) = {
             let guard = self.data.read().await;
             let profile = guard.profile(profile_id)?;
             let raw =
@@ -1408,6 +1691,7 @@ impl Orchestrator {
                 profile.source_kind,
                 raw,
                 guard.paths.profile_lkg_path(profile_id),
+                subscription::rule_sets_dir(&guard.paths),
                 guard.state.overrides.clone(),
                 guard.state.settings.clone(),
             )
@@ -1427,6 +1711,14 @@ impl Orchestrator {
             })
             .unwrap_or((0, 0));
 
+        let rule_sets_stamp = compute_rule_sets_stamp(
+            &rule_sets_dir,
+            profile_id,
+            source_kind,
+            &raw,
+            &overrides,
+        );
+
         let cache_key = compute_compile_cache_key(
             profile_id,
             source_kind,
@@ -1434,6 +1726,7 @@ impl Orchestrator {
             &overrides,
             &settings,
             lkg_stamp,
+            &rule_sets_stamp,
         )?;
         {
             let guard = self.data.read().await;
@@ -1447,14 +1740,17 @@ impl Orchestrator {
             let prev = std::fs::read_to_string(prev_path)
                 .ok()
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-            singbox_compiler::compile_profile(
+            singbox_compiler::compile_profile_with_options(
                 &pid_owned,
                 &raw,
                 source_kind,
                 &overrides,
                 &settings,
-                None,
-                prev.as_ref(),
+                CompileOptions {
+                    runtime: None,
+                    previous_compiled: prev.as_ref(),
+                    rule_set_cache_dir: Some(&rule_sets_dir),
+                },
             )
         })
         .await
@@ -1504,19 +1800,28 @@ impl Orchestrator {
 
         let pid_owned = profile_id.to_string();
         let raw_clone = raw_content.clone();
+        let rule_sets_dir = subscription::rule_sets_dir(&paths);
         let compiled = tokio::task::spawn_blocking(move || {
-            singbox_compiler::compile_profile(
+            singbox_compiler::compile_profile_with_options(
                 &pid_owned,
                 &raw_clone,
                 source_kind,
                 &overrides,
                 &settings,
-                None,
-                None,
+                CompileOptions {
+                    runtime: None,
+                    previous_compiled: None,
+                    rule_set_cache_dir: Some(&rule_sets_dir),
+                },
             )
         })
         .await
         .map_err(|e| RouteError::new(FailureStage::CompileOverride, e.to_string()))??;
+
+        let prev_raw_candidates = std::fs::read_to_string(paths.profile_raw_path(profile_id))
+            .ok()
+            .map(|raw| collect_rule_set_filenames_from_text(&raw))
+            .unwrap_or_default();
 
         vault::write_bytes_atomic(&paths.profile_raw_path(profile_id), raw_content.as_bytes())?;
         vault::write_bytes_atomic(
@@ -1531,16 +1836,27 @@ impl Orchestrator {
             .map(|a| a.len())
             .unwrap_or(0);
 
-        let mut guard = self.data.write().await;
-        guard.compile_cache.clear();
-        let saved = guard.edit_profile(profile_id, |p| {
-            p.source_kind = source_kind;
-            p.last_updated_at = Some(Utc::now());
-            p.last_compiled_hash = Some(compiled.sha256);
-            p.proxy_count = proxy_count;
-            p.rule_count = compiled.provenance.len();
-        })?;
-        self.publish_locked(&mut guard);
+        let (saved, profiles_snap, overrides_snap) = {
+            let mut guard = self.data.write().await;
+            guard.compile_cache.clear();
+            let saved = guard.edit_profile(profile_id, |p| {
+                p.source_kind = source_kind;
+                p.last_updated_at = Some(Utc::now());
+                p.last_compiled_hash = Some(compiled.sha256);
+                p.proxy_count = proxy_count;
+                p.rule_count = compiled.provenance.len();
+            })?;
+            self.publish_locked(&mut guard);
+            (
+                saved,
+                guard.state.profiles.clone(),
+                guard.state.overrides.clone(),
+            )
+        };
+        if !prev_raw_candidates.is_empty() {
+            prune_candidates_in_vault(paths, profiles_snap, overrides_snap, prev_raw_candidates)
+                .await;
+        }
         Ok(saved)
     }
 
@@ -1556,7 +1872,12 @@ impl Orchestrator {
         let root = guard.paths.root.clone();
 
         let account = format!("sub-url-{profile_id}");
-        let changed = remote_url.as_deref().map(str::trim);
+        let normalized_opt: Option<String> = match remote_url.as_deref().map(str::trim) {
+            Some("") => Some(String::new()),
+            Some(url) => Some(subscription::normalize_subscription_url(url)?.0),
+            None => None,
+        };
+        let changed = normalized_opt.as_deref();
         let previous = if let Some(url) = changed.filter(|url| !url.is_empty()) {
             let old = sync_backup::load_secret(&root, &account)?;
             sync_backup::store_secret(&root, &account, url)?;
@@ -1613,6 +1934,16 @@ impl Orchestrator {
                 "此配置正在使用，请先停止内核或 TUN，或切换到其他配置",
             ));
         }
+        let removed_candidates = if guard.profile(profile_id)?.source_kind == SourceKind::ClashYaml
+        {
+            std::fs::read_to_string(guard.paths.profile_raw_path(profile_id))
+                .ok()
+                .filter(|raw| singbox_compiler::shadowrocket::looks_like_shadowrocket_conf(raw))
+                .map(|raw| collect_rule_set_filenames_from_text(&raw))
+                .unwrap_or_default()
+        } else {
+            std::collections::HashSet::new()
+        };
         let mut profiles = guard.state.profiles.clone();
         profiles.retain(|p| p.id != profile_id);
         // Never destroy backing files before committing a new index.
@@ -1626,6 +1957,8 @@ impl Orchestrator {
         }
         self.publish_locked(&mut guard);
         let paths = guard.paths.clone();
+        let profiles_snap = guard.state.profiles.clone();
+        let overrides_snap = guard.state.overrides.clone();
         drop(guard);
         sync_backup::delete_secret(&paths.root, &format!("sub-url-{profile_id}"));
         if let Err(error) = std::fs::remove_dir_all(paths.profile_dir(profile_id))
@@ -1636,6 +1969,9 @@ impl Orchestrator {
                 "配置已从列表移除，本地文件清理失败",
             )
             .with_detail(error.to_string()));
+        }
+        if !removed_candidates.is_empty() {
+            prune_candidates_in_vault(paths, profiles_snap, overrides_snap, removed_candidates).await;
         }
         Ok(())
     }
@@ -1986,15 +2322,19 @@ impl Orchestrator {
 
         let tun_client = ClashApiClient::new(&rt_inj.clash_api_addr, rt_inj.clash_api_secret.clone())?;
         let pid_owned = profile_id.clone();
+        let rule_sets_dir = subscription::rule_sets_dir(&paths);
         let compiled = tokio::task::spawn_blocking(move || {
-            singbox_compiler::compile_profile(
+            singbox_compiler::compile_profile_with_options(
                 &pid_owned,
                 &raw,
                 source_kind,
                 &overrides,
                 &settings,
-                Some(&rt_inj),
-                None,
+                CompileOptions {
+                    runtime: Some(&rt_inj),
+                    previous_compiled: None,
+                    rule_set_cache_dir: Some(&rule_sets_dir),
+                },
             )
         })
         .await
@@ -2908,15 +3248,23 @@ impl Orchestrator {
     }
 }
 
+fn is_shadowrocket_override(layer: &OverrideLayer) -> bool {
+    layer.kind == OverrideKind::YamlPatch
+        && singbox_compiler::shadowrocket::looks_like_shadowrocket_rules(&layer.content)
+}
+
 fn detect_override_kind(url: &str, body: &str) -> OverrideKind {
-    let lower_path = url.split('?').next().unwrap_or(url).to_lowercase();
+    let lower_path = url.split(['?', '#']).next().unwrap_or(url).to_lowercase();
     if lower_path.ends_with(".js") || lower_path.ends_with(".mjs") {
         return OverrideKind::JsScript;
     }
     if lower_path.ends_with(".json") {
         return OverrideKind::JsonPatch;
     }
-    let trimmed = body.trim_start();
+    if lower_path.ends_with(".conf") || lower_path.ends_with(".list") {
+        return OverrideKind::YamlPatch;
+    }
+    let trimmed = body.trim_start_matches('\u{feff}').trim_start();
     if trimmed.starts_with('{') && serde_json::from_str::<Value>(trimmed).is_ok() {
         return OverrideKind::JsonPatch;
     }
@@ -2933,6 +3281,58 @@ fn infer_override_name_from_url(url: &str) -> String {
         .unwrap_or_else(|| "Remote Override".to_string())
 }
 
+fn compute_rule_sets_stamp(
+    rule_sets_dir: &Path,
+    profile_id: &str,
+    source_kind: SourceKind,
+    raw: &str,
+    overrides: &[OverrideLayer],
+) -> Vec<(String, u64, u128)> {
+    let mut urls = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if source_kind == SourceKind::ClashYaml
+        && singbox_compiler::shadowrocket::looks_like_shadowrocket_conf(raw)
+    {
+        for item in singbox_compiler::shadowrocket::extract_remote_text_rule_set_urls(raw) {
+            if seen.insert(item.url.clone()) {
+                urls.push(item.url);
+            }
+        }
+    }
+    for layer in overrides.iter().filter(|o| {
+        o.enabled
+            && is_shadowrocket_override(o)
+            && (o.scope == OverrideScope::Global || o.profile_id.as_deref() == Some(profile_id))
+    }) {
+        for item in
+            singbox_compiler::shadowrocket::extract_remote_text_rule_set_urls(&layer.content)
+        {
+            if seen.insert(item.url.clone()) {
+                urls.push(item.url);
+            }
+        }
+    }
+    urls.into_iter()
+        .map(|url| {
+            let filename = singbox_compiler::shadowrocket::cached_rule_set_filename(&url);
+            let path = rule_sets_dir.join(&filename);
+            let (len, mtime) = std::fs::metadata(path)
+                .ok()
+                .map(|m| {
+                    let mtime = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    (m.len(), mtime)
+                })
+                .unwrap_or((0, 0));
+            (filename, len, mtime)
+        })
+        .collect()
+}
+
 fn compute_compile_cache_key(
     profile_id: &str,
     source_kind: SourceKind,
@@ -2940,6 +3340,7 @@ fn compute_compile_cache_key(
     overrides: &[OverrideLayer],
     settings: &AppSettings,
     lkg_stamp: (u64, u128),
+    rule_sets_stamp: &[(String, u64, u128)],
 ) -> RouteResult<String> {
     let mut hasher = Sha256::new();
     let mut hash_bytes = |bytes: &[u8]| {
@@ -2948,13 +3349,15 @@ fn compute_compile_cache_key(
     };
 
     let settings_key =
-        serde_json::to_vec(&(source_kind, settings, lkg_stamp)).map_err(|error| {
-            RouteError::new(
-                FailureStage::CompileOverride,
-                "Failed fingerprinting compiler settings",
-            )
-            .with_detail(error.to_string())
-        })?;
+        serde_json::to_vec(&(source_kind, settings, lkg_stamp, rule_sets_stamp)).map_err(
+            |error| {
+                RouteError::new(
+                    FailureStage::CompileOverride,
+                    "Failed fingerprinting compiler settings",
+                )
+                .with_detail(error.to_string())
+            },
+        )?;
     hash_bytes(profile_id.as_bytes());
     hash_bytes(raw.as_bytes());
     hash_bytes(&settings_key);
@@ -2977,4 +3380,252 @@ fn compute_compile_cache_key(
         hash_bytes(layer.content.as_bytes());
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+fn collect_rule_set_filenames_from_text(raw: &str) -> std::collections::HashSet<String> {
+    singbox_compiler::shadowrocket::extract_remote_text_rule_set_urls(raw)
+        .into_iter()
+        .map(|item| singbox_compiler::shadowrocket::cached_rule_set_filename(&item.url))
+        .collect()
+}
+
+fn collect_referenced_rule_set_filenames(
+    paths: &VaultPaths,
+    profiles: &[ProfileMeta],
+    overrides: &[OverrideLayer],
+) -> std::collections::HashSet<String> {
+    let mut referenced = std::collections::HashSet::new();
+
+    for profile in profiles
+        .iter()
+        .filter(|p| p.source_kind == SourceKind::ClashYaml)
+    {
+        let raw_path = paths.profile_raw_path(&profile.id);
+        if std::fs::symlink_metadata(&raw_path)
+            .is_ok_and(|m| !vault::unsafe_link(&m) && m.is_file())
+            && let Ok(raw) = std::fs::read_to_string(raw_path)
+            && singbox_compiler::shadowrocket::looks_like_shadowrocket_conf(&raw)
+        {
+            referenced.extend(collect_rule_set_filenames_from_text(&raw));
+        }
+    }
+
+    // Preserve cache files for ALL overrides (including temporarily disabled layers).
+    for layer in overrides.iter().filter(|o| is_shadowrocket_override(o)) {
+        referenced.extend(collect_rule_set_filenames_from_text(&layer.content));
+    }
+
+    // Preserve any local rule-set file referenced by active runtime or TUN configs.
+    if let Ok(entries) = std::fs::read_dir(&paths.run_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !(name.ends_with(".runtime.json")
+                || name.ends_with(".tun.json")
+                || name.ends_with(".tun-exit.json"))
+            {
+                continue;
+            }
+            let path = entry.path();
+            if std::fs::symlink_metadata(&path)
+                .is_ok_and(|m| !vault::unsafe_link(&m) && m.is_file())
+                && let Ok(text) = std::fs::read_to_string(path)
+                && let Ok(doc) = serde_json::from_str::<Value>(&text)
+                && let Some(arr) = doc.pointer("/route/rule_set").and_then(Value::as_array)
+            {
+                for rs in arr {
+                    if rs.get("type").and_then(Value::as_str) == Some("local")
+                        && let Some(p) = rs.get("path").and_then(Value::as_str)
+                        && let Some(fname) = Path::new(p).file_name().and_then(|f| f.to_str())
+                        && subscription::is_managed_shadowrocket_rule_set_filename(fname)
+                    {
+                        referenced.insert(fname.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    referenced
+}
+
+async fn prune_candidates_in_vault(
+    paths: VaultPaths,
+    profiles: Vec<ProfileMeta>,
+    overrides: Vec<OverrideLayer>,
+    candidates: std::collections::HashSet<String>,
+) {
+    if candidates.is_empty() {
+        return;
+    }
+    let _ = tokio::task::spawn_blocking(move || {
+        let referenced = collect_referenced_rule_set_filenames(&paths, &profiles, &overrides);
+        let _ = subscription::prune_orphaned_rule_sets(
+            &subscription::rule_sets_dir(&paths),
+            &referenced,
+            Some(&candidates),
+            None,
+        );
+    })
+    .await;
+}
+
+#[cfg(test)]
+mod shadowrocket_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn b64(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        let mut i = 0;
+        while i < input.len() {
+            let b0 = input[i] as u32;
+            let b1 = if i + 1 < input.len() { input[i + 1] as u32 } else { 0 };
+            let b2 = if i + 2 < input.len() { input[i + 2] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(if i + 1 < input.len() { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+            out.push(if i + 2 < input.len() { TABLE[(n & 63) as usize] as char } else { '=' });
+            i += 3;
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn shadowrocket_sub_link_ssrf_rejection_offline_cache_and_gc() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let rule_hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&rule_hits);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    while !buf.ends_with(b"\r\n\r\n") && buf.len() < 8192 {
+                        let Ok(b) = stream.read_u8().await else { return };
+                        buf.push(b);
+                    }
+                    let req = String::from_utf8_lossy(&buf);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (status, body) = match path {
+                        "/sr-sub" if req.contains("Shadowrocket/") => (
+                            "200 OK",
+                            "[General]\ndns-server = 223.5.5.5\n[Proxy]\nHK = vless, 198.51.100.20, 443, username=11111111-2222-3333-4444-555555555555, tls=true, sni=hk.example.com\n[Rule]\nFINAL,PROXY\n",
+                        ),
+                        // Dual-format provider: returns Clash YAML on Clash UA to test refresh UA retention
+                        "/sr-sub" => (
+                            "200 OK",
+                            "proxies:\n  - { name: ClashOnly, type: ss, server: 198.51.100.21, port: 8388, cipher: aes-256-gcm, password: pw }\nproxy-groups:\n  - { name: ClashGroup, type: select, proxies: [ClashOnly] }\nrules:\n  - MATCH,ClashGroup\n",
+                        ),
+                        _ => {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            ("200 OK", "DOMAIN-SUFFIX,openai.com\n")
+                        }
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = VaultPaths::from_root(tmp.path().join("vault")).unwrap();
+        let orch = Orchestrator::open_with_paths(paths.clone()).unwrap();
+
+        let sub_link = format!("sub://{}#MyRocket", b64(format!("http://{addr}/sr-sub").as_bytes()));
+        let meta = orch.import_profile_url(String::new(), sub_link, false).await.unwrap();
+        assert_eq!(meta.name, "MyRocket");
+
+        // Refreshing a `sub://`-imported Shadowrocket profile must preserve Shadowrocket UA
+        // instead of silently switching to Clash YAML on dual-format providers.
+        let refreshed = orch.refresh_subscription(&meta.id, false).await.unwrap();
+        assert!(
+            refreshed.compiled_json["outbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o["tag"] == "HK"),
+            "refresh_subscription switched away from Shadowrocket format"
+        );
+
+        let openai_url = format!("http://{addr}/rules/OpenAI.list");
+        let apple_url = format!("http://{addr}/rules/Apple.domain");
+        orch.save_override(OverrideLayer {
+            id: "ov-sr-sync".into(),
+            name: "SR Rules".into(),
+            scope: OverrideScope::Global,
+            profile_id: None,
+            kind: OverrideKind::YamlPatch,
+            enabled: true,
+            order: 1,
+            content: format!("[Rule]\nRULE-SET,{openai_url},PROXY\nDOMAIN-SET,{apple_url},DIRECT\n"),
+            remote_url: None,
+            updated_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+
+        let before = orch.preview_compile(&meta.id).await.unwrap();
+        assert_eq!(rule_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(before.warnings.len(), 2);
+
+        let blocked = orch.sync_override_rule_sets("ov-sr-sync", false).await.unwrap();
+        assert_eq!(blocked.failed, 2);
+        assert_eq!(rule_hits.load(Ordering::SeqCst), 0);
+
+        let rs_dir = subscription::rule_sets_dir(&paths);
+        let openai_file = rs_dir.join(singbox_compiler::shadowrocket::cached_rule_set_filename(&openai_url));
+        let apple_file = rs_dir.join(singbox_compiler::shadowrocket::cached_rule_set_filename(&apple_url));
+        let (openai_json, _) = singbox_compiler::shadowrocket::convert_text_rule_set_to_singbox_source(
+            "DOMAIN-SUFFIX,openai.com\nDOMAIN,chatgpt.com\n",
+        )
+        .unwrap();
+        let (apple_json, _) = singbox_compiler::shadowrocket::convert_text_rule_set_to_singbox_source(
+            ".apple.com\nicloud.com\n",
+        )
+        .unwrap();
+        vault::write_bytes_atomic(&openai_file, &serde_json::to_vec(&openai_json).unwrap()).unwrap();
+        vault::write_bytes_atomic(&apple_file, &serde_json::to_vec(&apple_json).unwrap()).unwrap();
+
+        let orch = Orchestrator::open_with_paths(paths.clone()).unwrap();
+        let after = orch.preview_compile(&meta.id).await.unwrap();
+        assert!(after.warnings.is_empty(), "warnings: {:?}", after.warnings);
+        assert_eq!(after.compiled_json["route"]["rule_set"].as_array().unwrap().len(), 2);
+
+        orch.save_override(OverrideLayer {
+            id: "ov-sr-disabled".into(),
+            name: "Keep Apple".into(),
+            scope: OverrideScope::Global,
+            profile_id: None,
+            kind: OverrideKind::YamlPatch,
+            enabled: false,
+            order: 2,
+            content: format!("DOMAIN-SET,{apple_url},DIRECT\n"),
+            remote_url: None,
+            updated_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+        orch.delete_override("ov-sr-sync").await.unwrap();
+        assert!(!openai_file.exists());
+        assert!(apple_file.is_file());
+
+        orch.delete_override("ov-sr-disabled").await.unwrap();
+        assert!(!apple_file.exists());
+        server.abort();
+    }
 }

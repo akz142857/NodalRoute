@@ -13,6 +13,7 @@ import {
   ClipboardPaste,
   Code2,
   Copy,
+  Download,
   Eye,
   FolderInput,
   Globe,
@@ -25,10 +26,11 @@ import {
   SlidersHorizontal,
   Sparkles,
   Trash2,
+  Upload,
   Zap,
 } from "lucide-react";
 import type { CompilationOutput, OverrideLayer, ProfileMeta, RuleSetStatus } from "../types";
-import { api, formatError, hasAiLabel } from "../api";
+import { api, formatError, hasAiLabel, type RuleSetSyncReport } from "../api";
 import { copyTextToClipboard } from "../utils/clipboard";
 import { AppleSheet } from "../components/AppleSheet";
 
@@ -231,10 +233,25 @@ function tryParseYamlToVisualRule(content: string): VisualRuleDraft | null {
   return compileVisualRuleToYaml(draft, values) === trimmed ? draft : null;
 }
 
+function isShadowrocketRules(content: string): boolean {
+  const clean = content.replace(/^\uFEFF/, "");
+  const trimmed = clean.trim();
+  if (!trimmed || trimmed.startsWith("{")) return false;
+  return /^(?:\[(?:General|Proxy|Proxy[\s_-]Group|Rules?|Hosts?)\]|(?:DOMAIN(?:-SUFFIX|-KEYWORD|-REGEX|-WILDCARD|-SET)?|HOST(?:-SUFFIX|-KEYWORD|-WILDCARD)?|RULE-SET|IP-CIDR6?|DEST-IP-CIDR|SRC-IP(?:-CIDR)?|GEOIP|GEOSITE|DST-PORT|DEST-PORT|SRC-PORT|PROCESS-NAME|PROCESS-PATH|NETWORK|PROTOCOL|USER-AGENT|URL-REGEX|AND|OR|NOT|FINAL|MATCH),)/im.test(
+    clean,
+  );
+}
+
 function summarizeLayer(ov: OverrideLayer): {
   label: string;
   toneClass: string;
 } {
+  if (ov.kind === "yaml_patch" && isShadowrocketRules(ov.content)) {
+    return {
+      label: "Shadowrocket",
+      toneClass: "bg-[var(--ds-amber)]/14 text-[var(--ds-amber)]",
+    };
+  }
   if (ov.kind === "js_script") {
     return {
       label: tr("JS 沙箱脚本"),
@@ -304,6 +321,10 @@ export const OverridesPage: React.FC<Props> = React.memo(({
   const [ovContent, setOvContent] = useState(
     "route:\n  +rules:\n    - domain_suffix: [\"openai.com\"]\n      outbound: Proxy",
   );
+  const ovFileInputRef = React.useRef<HTMLInputElement>(null);
+  const [syncingOvId, setSyncingOvId] = useState<string | null>(null);
+  const [syncingProfileRules, setSyncingProfileRules] = useState(false);
+  const [syncUseProxy, setSyncUseProxy] = useState(false);
 
   const [preview, setPreview] = useState<CompilationOutput | null>(null);
   const [ruleSets, setRuleSets] = useState<RuleSetStatus[]>([]);
@@ -327,6 +348,16 @@ export const OverridesPage: React.FC<Props> = React.memo(({
   const previewRequest = React.useRef(0);
   const currentPid = React.useRef(effectivePid);
   currentPid.current = effectivePid;
+
+  const hasShadowrocketLayers = overrides.some(
+    (ov) => ov.kind === "yaml_patch" && isShadowrocketRules(ov.content),
+  );
+  const hasUnsyncedRuleSetWarning =
+    preview?.warnings.some((w) => /^Skipped (?:RULE-SET|DOMAIN-SET) 'https?:\/\//.test(w)) ?? false;
+  const hasSyncedShadowrocketRuleSets = ruleSets.some(
+    (rs) => rs.source_type === "local" && rs.tag.startsWith("sr-"),
+  );
+  const showWarningSyncControl = hasShadowrocketLayers || hasUnsyncedRuleSetWarning;
 
   const availableGroups = useMemo(
     () => extractAvailableProxyGroups(preview?.compiled_json),
@@ -533,6 +564,77 @@ export const OverridesPage: React.FC<Props> = React.memo(({
     }
   };
 
+  const formatSyncReport = (report: RuleSetSyncReport, forLayer: boolean) => {
+    if (report.total === 0) {
+      return forLayer
+        ? tr("该规则层未引用外部文本规则集")
+        : tr("当前配置未引用外部文本规则集");
+    }
+    if (report.failed > 0) {
+      const base = tr(
+        "规则集同步完成：成功 {0}，缓存 {1}，失败 {2}",
+        report.synced,
+        report.cached,
+        report.failed,
+      );
+      return report.failed_sources[0] ? `${base} · ${report.failed_sources[0]}` : base;
+    }
+    return tr("外部规则集同步完成：新增/更新 {0} 个，复用缓存 {1} 个", report.synced, report.cached);
+  };
+
+  const handleSyncOverrideRuleSets = async (ov: OverrideLayer) => {
+    if (syncingOvId || syncingProfileRules) return;
+    setSyncingOvId(ov.id);
+    try {
+      const report = await api.syncOverrideRuleSets(ov.id, syncUseProxy);
+      await runPreview(effectivePid);
+      onNotify(formatSyncReport(report, true));
+    } catch (e) {
+      onNotify(formatError(e));
+    } finally {
+      setSyncingOvId(null);
+    }
+  };
+
+  const handleSyncAllProfileRuleSets = async () => {
+    if (!effectivePid || syncingProfileRules || syncingOvId) return;
+    setSyncingProfileRules(true);
+    try {
+      const report = await api.syncProfileRuleSets(effectivePid, syncUseProxy);
+      await runPreview(effectivePid);
+      onNotify(formatSyncReport(report, false));
+    } catch (e) {
+      onNotify(formatError(e));
+    } finally {
+      setSyncingProfileRules(false);
+    }
+  };
+
+  const handleLoadOverrideFile = async (file: File) => {
+    if (file.size > 16 * 1024 * 1024) {
+      onNotify(tr("文件超过 16 MiB 安全限制"));
+      return;
+    }
+    try {
+      const text = await file.text();
+      setOvContent(text);
+      const lower = file.name.toLowerCase();
+      if (lower.endsWith(".json")) {
+        setOvKind("json_patch");
+      } else if (lower.endsWith(".js") || lower.endsWith(".mjs")) {
+        setOvKind("js_script");
+      } else {
+        setOvKind("yaml_patch");
+      }
+      const stem = file.name.replace(/\.[^.]+$/, "").trim();
+      if (stem && (!ovName.trim() || ovName === tr("自定义高级规则"))) {
+        setOvName(stem);
+      }
+    } catch (e) {
+      onNotify(formatError(e));
+    }
+  };
+
   const handleEditOverride = (ov: OverrideLayer) => {
     if (ov.scope === "profile" && ov.profile_id) setSelectedPid(ov.profile_id);
     setEditingOvId(ov.id);
@@ -589,9 +691,15 @@ export const OverridesPage: React.FC<Props> = React.memo(({
     }
   };
 
-  const applyCodeTemplate = (tpl: "prepend_rule" | "block_ads" | "js_main") => {
+  const applyCodeTemplate = (tpl: "shadowrocket" | "prepend_rule" | "block_ads" | "js_main") => {
     setEditingOvId(null);
-    if (tpl === "prepend_rule") {
+    if (tpl === "shadowrocket") {
+      setOvName("Shadowrocket [Rule]");
+      setOvKind("yaml_patch");
+      setOvContent(
+        "[Rule]\nDOMAIN-SUFFIX,openai.com,PROXY\nDOMAIN-SUFFIX,anthropic.com,PROXY\nGEOIP,CN,DIRECT\nFINAL,PROXY",
+      );
+    } else if (tpl === "prepend_rule") {
       setOvName(tr("公司内网直连前置"));
       setOvKind("yaml_patch");
       setOvContent(
@@ -958,18 +1066,18 @@ export const OverridesPage: React.FC<Props> = React.memo(({
             ) : (
               /* Power-User Code / Script Editor */
               <div className="hig-card space-y-3 rounded-2xl p-4">
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
                   <input
                     value={ovName}
                     onChange={(e) => setOvName(e.target.value)}
                     placeholder={tr("覆写层名称")}
-                    className="hig-input min-w-0 flex-1 rounded-xl px-3 py-1.5 text-[12px]"
+                    className="hig-input min-w-[140px] flex-1 rounded-xl px-3 py-1.5 text-[12px]"
                   />
                   <select
                     aria-label={tr("作用域")}
                     value={ovScope}
                     onChange={(e) => setOvScope(e.target.value as "global" | "profile")}
-                    className="hig-input rounded-xl px-2.5 py-1.5 text-[11.5px]"
+                    className="hig-input shrink-0 rounded-xl px-2.5 py-1.5 text-[11.5px]"
                   >
                     <option value="global">{tr("全局")}</option>
                     <option value="profile">{tr("当前订阅")}</option>
@@ -980,9 +1088,9 @@ export const OverridesPage: React.FC<Props> = React.memo(({
                     onChange={(e) =>
                       setOvKind(e.target.value as "yaml_patch" | "json_patch" | "js_script")
                     }
-                    className="hig-input rounded-xl px-2.5 py-1.5 text-[11.5px]"
+                    className="hig-input shrink-0 rounded-xl px-2.5 py-1.5 text-[11.5px]"
                   >
-                    <option value="yaml_patch">YAML</option>
+                    <option value="yaml_patch">YAML / Shadowrocket</option>
                     <option value="json_patch">JSON</option>
                     <option value="js_script">{tr("JS 沙箱")}</option>
                   </select>
@@ -997,6 +1105,13 @@ export const OverridesPage: React.FC<Props> = React.memo(({
 
                 <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--ds-text-secondary)]">
                   <span>{tr("语法示例：")}</span>
+                  <button
+                    type="button"
+                    onClick={() => applyCodeTemplate("shadowrocket")}
+                    className="hig-bezel rounded-md px-2 py-0.5 text-[11px]"
+                  >
+                    Shadowrocket [Rule]
+                  </button>
                   <button
                     type="button"
                     onClick={() => applyCodeTemplate("prepend_rule")}
@@ -1018,6 +1133,25 @@ export const OverridesPage: React.FC<Props> = React.memo(({
                   >
                     JS main(config)
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => ovFileInputRef.current?.click()}
+                    className="hig-bezel inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-[var(--ds-accent)]"
+                  >
+                    <Upload className="h-3 w-3" />
+                    {tr("从文件读取")}
+                  </button>
+                  <input
+                    ref={ovFileInputRef}
+                    type="file"
+                    accept=".conf,.list,.yaml,.yml,.json,.js,.txt"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = "";
+                      if (file) void handleLoadOverrideFile(file);
+                    }}
+                  />
                 </div>
 
                 <div className="flex items-center gap-2">
@@ -1045,11 +1179,23 @@ export const OverridesPage: React.FC<Props> = React.memo(({
 
           {/* Active Rules Grouped List */}
           <section aria-labelledby="sec-ov-layers">
-            <div className="mb-2 flex items-center justify-between px-1">
+            <div className="mb-2 flex items-center justify-between gap-2 px-1">
               <h2 id="sec-ov-layers" className="hig-section-header tabular-nums">
                 {tr("已保存的个人规则 (")}{overrides.length})
               </h2>
-              <span className="text-[11px] text-[var(--ds-text-secondary)]">{tr("自上而下依次生效")}</span>
+              <div className="flex items-center gap-2.5 text-[11px] text-[var(--ds-text-secondary)]">
+                {hasShadowrocketLayers && (
+                  <label className="inline-flex cursor-pointer items-center gap-1">
+                    <input
+                      type="checkbox"
+                      checked={syncUseProxy}
+                      onChange={(e) => setSyncUseProxy(e.target.checked)}
+                    />
+                    {tr("经代理拉取")}
+                  </label>
+                )}
+                <span>{tr("自上而下依次生效")}</span>
+              </div>
             </div>
 
             <div className="hig-card overflow-hidden rounded-2xl">
@@ -1080,16 +1226,16 @@ export const OverridesPage: React.FC<Props> = React.memo(({
                                 {ov.name}
                               </span>
                             </div>
-                            <div className="mt-0.5 flex items-center gap-1.5 text-[10.5px]">
+                            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10.5px]">
                               <span
-                                className={`rounded-full px-1.5 py-0.2 font-medium ${summary.toneClass}`}
+                                className={`whitespace-nowrap shrink-0 rounded-full px-1.5 py-0.2 font-medium ${summary.toneClass}`}
                               >
                                 {summary.label}
                               </span>
                               {ov.remote_url && (
-                                <span className="text-[var(--ds-accent)]">{tr("远程脚本")}</span>
+                                <span className="whitespace-nowrap shrink-0 text-[var(--ds-accent)]">{tr("远程脚本")}</span>
                               )}
-                              <span className="text-[var(--ds-text-secondary)]">
+                              <span className="whitespace-nowrap shrink-0 text-[var(--ds-text-secondary)]">
                                 {ov.scope === "global" ? tr("全部订阅") : profileNames.get(ov.profile_id ?? "") ?? tr("未绑定订阅")}
                               </span>
                             </div>
@@ -1097,6 +1243,19 @@ export const OverridesPage: React.FC<Props> = React.memo(({
                         </div>
 
                         <div className="flex shrink-0 items-center gap-0.5">
+                          {ov.kind === "yaml_patch" && isShadowrocketRules(ov.content) && (
+                            <button
+                              type="button"
+                              disabled={syncingOvId === ov.id || syncingProfileRules}
+                              onClick={() => handleSyncOverrideRuleSets(ov)}
+                              className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--ds-text-secondary)] hover:bg-[var(--ds-control-bg)] hover:text-[var(--ds-accent)] disabled:opacity-40"
+                              title={tr("同步外部规则集")}
+                            >
+                              <Download
+                                className={`h-3 w-3 ${syncingOvId === ov.id ? "animate-pulse text-[var(--ds-accent)]" : ""}`}
+                              />
+                            </button>
+                          )}
                           {ov.remote_url && (
                             <button
                               type="button"
@@ -1234,11 +1393,34 @@ export const OverridesPage: React.FC<Props> = React.memo(({
 
                 {preview.warnings.length > 0 && (
                   <div className="border-b border-[var(--ds-amber)]/25 bg-[var(--ds-amber)]/10 px-4 py-2.5 text-[11.5px]">
-                    <div className="mb-1 flex items-center gap-1.5 font-medium text-[var(--ds-amber)]">
-                      <AlertTriangle className="h-3.5 w-3.5" />
-                      {tr("编译提示 (")}{preview.warnings.length})
+                    <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 font-medium text-[var(--ds-amber)]">
+                        <AlertTriangle className="h-3.5 w-3.5" />
+                        {tr("编译提示 (")}{preview.warnings.length})
+                      </div>
+                      {showWarningSyncControl && (
+                        <div className="flex items-center gap-2">
+                          <label className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-[var(--ds-text-secondary)]">
+                            <input
+                              type="checkbox"
+                              checked={syncUseProxy}
+                              onChange={(e) => setSyncUseProxy(e.target.checked)}
+                            />
+                            {tr("经代理拉取")}
+                          </label>
+                          <button
+                            type="button"
+                            disabled={syncingProfileRules || !!syncingOvId}
+                            onClick={handleSyncAllProfileRuleSets}
+                            className="inline-flex h-6 items-center gap-1 rounded-md bg-[var(--ds-accent)] px-2.5 text-[11px] font-medium text-[var(--ds-on-accent)] transition hover:opacity-90 disabled:opacity-45"
+                          >
+                            <Download className={`h-3 w-3 ${syncingProfileRules ? "animate-pulse" : ""}`} />
+                            {syncingProfileRules ? tr("同步规则集中...") : tr("同步外部规则集")}
+                          </button>
+                        </div>
+                      )}
                     </div>
-                    <ul className="space-y-0.5 text-[var(--ds-text-primary)]/90">
+                    <ul className="max-h-40 space-y-0.5 overflow-auto text-[var(--ds-text-primary)]/90">
                       {preview.warnings.map((w, i) => (
                         <li key={i}>• {w}</li>
                       ))}
@@ -1275,6 +1457,32 @@ export const OverridesPage: React.FC<Props> = React.memo(({
 
                   {previewTab === "ruleset" && (
                     <div className="max-h-[36rem] divide-y divide-[var(--ds-separator)] overflow-auto rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-card-cell)] text-[11.5px]">
+                      {hasSyncedShadowrocketRuleSets && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 bg-[var(--ds-surface)]/45 px-3.5 py-2">
+                          <span className="text-[11px] text-[var(--ds-text-secondary)]">
+                            Shadowrocket ({ruleSets.filter((rs) => rs.source_type === "local" && rs.tag.startsWith("sr-")).length})
+                          </span>
+                          <div className="flex items-center gap-2">
+                            <label className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-[var(--ds-text-secondary)]">
+                              <input
+                                type="checkbox"
+                                checked={syncUseProxy}
+                                onChange={(e) => setSyncUseProxy(e.target.checked)}
+                              />
+                              {tr("经代理拉取")}
+                            </label>
+                            <button
+                              type="button"
+                              disabled={syncingProfileRules || !!syncingOvId}
+                              onClick={handleSyncAllProfileRuleSets}
+                              className="hig-bezel inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] font-medium text-[var(--ds-accent)] disabled:opacity-45"
+                            >
+                              <Download className={`h-3 w-3 ${syncingProfileRules ? "animate-pulse" : ""}`} />
+                              {syncingProfileRules ? tr("同步规则集中...") : tr("同步外部规则集")}
+                            </button>
+                          </div>
+                        </div>
+                      )}
                       <ManagedRules key={effectivePid} profileId={effectivePid} sources={ruleSets}>
                         {(managed) => ruleSets.map((rs) => (
                           <div
@@ -1396,7 +1604,7 @@ export const OverridesPage: React.FC<Props> = React.memo(({
                 if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                 if (e.key === "Enter") handleImportRemoteOverride();
               }}
-              placeholder="https://example.com/override.yaml"
+              placeholder="https://example.com/rules.conf"
               className="hig-input mono min-w-0 flex-1 rounded-xl px-3 py-2 text-[12px]"
             />
             <button

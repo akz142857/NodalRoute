@@ -13,6 +13,7 @@ import {
   Plus,
   RefreshCw,
   Sparkles,
+  Upload,
 } from "lucide-react";
 import type { ProfileMeta } from "../types";
 import { api, formatBytes, formatError } from "../api";
@@ -79,6 +80,7 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
   const [createOpen, setCreateOpen] = useState(false);
   const [newName, setNewName] = useState("Local Profile");
   const [newText, setNewText] = useState("");
+  const localFileInputRef = React.useRef<HTMLInputElement>(null);
 
   // Edit info sheet
   const [editInfoTarget, setEditInfoTarget] = useState<ProfileMeta | null>(null);
@@ -104,20 +106,56 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
     if (!u || importing) return;
     setImporting(true);
     try {
-      let hostLabel = "Remote Profile";
-      try {
-        hostLabel = new URL(u).hostname;
-      } catch {
-        // keep fallback label
+      const lower = u.toLowerCase();
+      const isInlineConfigOrNode =
+        u.includes("\n") ||
+        u.startsWith("{") ||
+        u.startsWith("[") ||
+        /^(?:vless|vmess|ss|ssr|trojan(?:-go)?|hy2|hysteria2?|tuic|anytls|socks5?h?):\/\//i.test(u) ||
+        (lower.startsWith("shadowrocket://add/") &&
+          !lower.startsWith("shadowrocket://add/sub://") &&
+          !lower.startsWith("shadowrocket://add/http://") &&
+          !lower.startsWith("shadowrocket://add/https://"));
+      if (!isInlineConfigOrNode) {
+        let hostLabel = "";
+        if (lower.startsWith("http://") || lower.startsWith("https://")) {
+          try {
+            hostLabel = new URL(u).hostname;
+          } catch {
+            hostLabel = "Remote Profile";
+          }
+        }
+        await api.importProfileUrl(hostLabel, u, useProxy);
+        setUrlInput("");
+        await onRefreshData();
+        onNotify(tr("订阅导入并编译校验通过"));
+      } else {
+        await api.importProfileText(tr("本地配置"), u);
+        setUrlInput("");
+        await onRefreshData();
+        onNotify(tr("本地配置导入成功"));
       }
-      await api.importProfileUrl(hostLabel, u, useProxy);
-      setUrlInput("");
-      await onRefreshData();
-      onNotify(tr("订阅导入并编译校验通过"));
     } catch (e) {
       onNotify(formatError(e));
     } finally {
       setImporting(false);
+    }
+  };
+
+  const handleLoadLocalProfileFile = async (file: File) => {
+    if (file.size > 16 * 1024 * 1024) {
+      onNotify(tr("文件超过 16 MiB 安全限制"));
+      return;
+    }
+    try {
+      const text = await file.text();
+      setNewText(text);
+      const stem = file.name.replace(/\.[^.]+$/, "").trim();
+      if (stem && (!newName.trim() || newName === "Local Profile")) {
+        setNewName(stem);
+      }
+    } catch (e) {
+      onNotify(formatError(e));
     }
   };
 
@@ -573,8 +611,29 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
               className="hig-input w-full rounded-xl px-3 py-2 text-[12.5px]"
             />
           </label>
-          <label className="block space-y-1.5 text-[12px]">
-            <span className="font-medium text-[var(--ds-text-secondary)]">{tr("配置内容")}</span>
+          <div className="space-y-1.5 text-[12px]">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-medium text-[var(--ds-text-secondary)]">{tr("配置内容")}</span>
+              <button
+                type="button"
+                onClick={() => localFileInputRef.current?.click()}
+                className="hig-bezel inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] font-medium text-[var(--ds-accent)]"
+              >
+                <Upload className="h-3 w-3" />
+                {tr("从文件读取")}
+              </button>
+              <input
+                ref={localFileInputRef}
+                type="file"
+                accept=".conf,.yaml,.yml,.json,.txt,.list"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = "";
+                  if (file) void handleLoadLocalProfileFile(file);
+                }}
+              />
+            </div>
             <textarea
               rows={9}
               value={newText}
@@ -582,7 +641,7 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
               placeholder={tr("粘贴 Clash YAML / sing-box JSON / vless:// / hysteria2:// 链接...")}
               className="hig-input mono w-full rounded-xl p-3 text-[11.5px]"
             />
-          </label>
+          </div>
         </div>
       </AppleSheet>
 

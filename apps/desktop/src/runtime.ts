@@ -1,7 +1,7 @@
 import { snapshotOrder } from "./snapshotOrder";
 import { tr } from "./interface";
 import { useCallback, useEffect, useState } from "react";
-import type { AiServiceReadiness, ProxyConflict, RuntimeSnapshot } from "./types";
+import type { AiServiceReadiness, ProxyConflict, RuntimeSnapshot, TailscaleStatusReport } from "./types";
 
 export const routingModes = [
   ["rule", "规则分流", "按配置和覆写规则选择出口。可在「分流覆写」中查看顺序和规则集。"],
@@ -63,6 +63,11 @@ export function telemetrySession(snapshot: RuntimeSnapshot) {
 export function runningSession(snapshot: RuntimeSnapshot) {
   if (snapshot.tun.status === "active" && !snapshot.tun_proxy_ready) return null;
   return telemetrySession(snapshot);
+}
+
+export function tailscaleStateLabel(report: TailscaleStatusReport) {
+  if (report.error) return tr("状态未知");
+  return report.backend_state === "Stopped" ? tr("已停止") : report.backend_state;
 }
 
 export function tunWarning(snapshot: RuntimeSnapshot) {

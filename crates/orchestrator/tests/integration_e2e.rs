@@ -1185,8 +1185,9 @@ async fn macos_coexistence_read_only() {
     let doctor = app.doctor_with_plan().await.unwrap();
     let doctor = serde_json::to_value(doctor).unwrap();
     eprintln!(
-        "CLI installed={} running={} exit_in_use={} warnings={} doctor_checks={}",
+        "CLI installed={} state={} running={} exit_in_use={} warnings={} doctor_checks={}",
         report.installed,
+        report.backend_state,
         report.running,
         report.active_exit_node_id.is_some(),
         report.conflict_warnings.len(),
@@ -1195,6 +1196,11 @@ async fn macos_coexistence_read_only() {
     assert!(doctor["repair"].is_null());
     assert!(!paths.recovery_ledger.exists());
     assert!(report.installed && report.error.is_none());
+    if report.backend_state == "Stopped" {
+        assert!(report.active_exit_node_id.is_none());
+    }
+    let preflight = local_net::tailscale::check_tun_conflict(&report);
+    assert_eq!(preflight.is_err(), report.active_exit_node_id.is_some());
     let after = app.list_network_services().await.unwrap();
     assert_eq!(before.len(), after.len());
     assert!(

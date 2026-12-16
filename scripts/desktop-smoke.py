@@ -104,7 +104,8 @@ window.__TAURI_INTERNALS__ = {
       case "revoke_exit": window.exitLease = null; return exitState();
       case "check_embedded_support": return {version:"1.14.9",accepted:true};
       case "inspect_local_network": return {hostname:"test",routes:[],dns_servers:[],interfaces:[],mitm_check:{status:"ok",summary:"ok"}};
-      case "inspect_tailscale": return {installed:false,running:false,conflict_warnings:[],peers:[],self_ips:[]};
+      case "inspect_tailscale": return window.tsReport || {installed:false,running:false,conflict_warnings:[],peers:[],self_ips:[]};
+      case "enable_tun": throw window.tunError || Error("unexpected TUN startup");
       case "managed_rule_status": return {sources:[{identity:"sample",tag:"geoip-cn",host:"example.org",proxy:false}],
         running:false,loaded:false,record:null,route:0,tun_busy:false};
       case "get_settings":
@@ -380,6 +381,37 @@ def check_overview_signal(page, capture):
     page.emulate_media(color_scheme="dark", reduced_motion="reduce")
 
 
+def check_tailscale_guard(page):
+    page.set_viewport_size({"width": 1080, "height": 920})
+    page.goto("https://app.test/")
+    page.wait_for_function("calls.includes('get_snapshot')")
+    page.evaluate("""() => {
+      window.tunError = {stage:"TunStart",message:"重试后仍无法确认 Tailscale 出口状态，TUN 未启动。",
+        detail:"查询 Tailscale 状态超时，请检查本机服务。"};
+      window.tsReport = {installed:true,running:false,backend_state:"Stopped",conflict_warnings:[],
+        self_ips:[],peers:[],online_peer_count:0,exit_node_candidates:[]};
+    }""")
+    tun = page.get_by_role("switch", name="TUN 虚拟网卡增强")
+    tun.click()
+    notice = page.get_by_role("region", name="系统通知")
+    expect(notice).to_contain_text("重试后仍无法确认 Tailscale 出口状态，TUN 未启动。")
+    expect(notice).to_contain_text("查询 Tailscale 状态超时，请检查本机服务。")
+    expect(notice).not_to_contain_text("[TunStart]")
+    expect(tun).not_to_be_checked()
+    page.evaluate("""publish('tun-start-error', {stage:'TunStart',
+        message:'正在使用 Tailscale Exit Node。启用 TUN 前请先取消出口节点。'})""")
+    expect(notice).to_contain_text("正在使用 Tailscale Exit Node。启用 TUN 前请先取消出口节点。")
+    assert page.evaluate("calls.filter(cmd => cmd === 'enable_tun').length") == 1
+    page.keyboard.press("Meta+6")
+    page.get_by_text("Tailscale 组网", exact=True).first.click()
+    stopped = page.get_by_text("Tailscale 已停止，当前未使用出口节点。", exact=True)
+    expect(stopped).to_be_visible()
+    page.evaluate("window.tsReport = {...tsReport,backend_state:'Unknown',error:tunError.detail}")
+    page.get_by_role("button", name="刷新 Tailscale").click()
+    expect(page.get_by_text("状态未知", exact=True)).to_be_visible()
+    expect(stopped).to_have_count(0)
+
+
 def check_tun_controls(page):
     page.set_viewport_size({"width": 1080, "height": 920})
     page.goto("https://app.test/")
@@ -397,17 +429,10 @@ def check_tun_controls(page):
     tun = page.get_by_role("switch", name="TUN 虚拟网卡增强")
     expect(tun).to_be_checked()
     sidebar = page.locator("aside.hig-sidebar")
+    expect(sidebar).to_have_css("width", "152px")
     status = sidebar.get_by_text("TUN 已启动", exact=True)
     expect(status).to_be_visible()
-    for mb in ("18.3", "1023.9"):
-        page.evaluate("mb => publish('telemetry',{kind:'memory',inuse:Math.round(mb * 1048576)})", mb)
-        memory = sidebar.get_by_text(f"{mb} MB", exact=True)
-        expect(memory).to_be_visible()
-        for label in (status, memory):
-            assert label.evaluate("""el => el.scrollWidth <= el.clientWidth &&
-                el.clientHeight <= Math.ceil(parseFloat(getComputedStyle(el).lineHeight))""")
-        left, right = status.bounding_box(), memory.bounding_box()
-        assert left["x"] + left["width"] + 8 <= right["x"] and abs(left["y"] - right["y"]) <= 1, (left, right)
+    assert status.evaluate("el => el.scrollWidth <= el.clientWidth")
     expect(page.get_by_text("默认 DNS 未指向 TUN", exact=True)).to_be_visible()
     expect(page.get_by_role("button", name="关闭 TUN", exact=True)).to_be_visible()
     expect(page.get_by_role("button", name="启动代理", exact=True)).to_have_count(0)
@@ -417,6 +442,9 @@ def check_tun_controls(page):
     expect(page.get_by_text("TUN 已启动，但无法核实当前的出口保护规则。", exact=False)).to_be_visible()
     page.evaluate("setTun(true)")
     expect(page.get_by_role("heading", name="仅提示，不拦截")).to_be_visible()
+    page.evaluate("publish('telemetry',{kind:'memory',inuse:Math.round(26.6 * 1048576)})")
+    expect(page.locator("header[data-tauri-drag-region]")).to_contain_text("26.6 MB")
+    expect(sidebar).not_to_contain_text("26.6 MB")
     expect(page.get_by_role("button", name="确认", exact=True)).to_be_disabled()
     expect(page.get_by_text("代理路径", exact=True)).to_have_count(4)
     page.evaluate("setTun(true, true)")
@@ -851,7 +879,7 @@ def check_workspace_layout(page):
     page.goto("https://app.test/")
     divider = page.get_by_role("separator", name="调整侧栏宽度")
     sidebar = page.locator("aside.hig-sidebar")
-    expect(sidebar).to_have_css("width", "188px")
+    expect(sidebar).to_have_css("width", "152px")
     for current, available in [("1.0.10", "1.0.11"), ("1.10.10", "1.10.11")]:
         page.evaluate("([current, version]) => setUpdate({current, version, phase:'available'})", [current, available])
         version = sidebar.get_by_role("button", name=f"当前版本 · {current} · 可更新至 {available}")
@@ -860,7 +888,7 @@ def check_workspace_layout(page):
             text = sidebar.get_by_text(label, exact=True)
             expect(text).to_be_visible()
             assert text.evaluate("el => el.scrollWidth <= el.clientWidth"), label
-    page.mouse.move(188, 240)
+    page.mouse.move(152, 240)
     page.mouse.down()
     page.mouse.move(280, 240, steps=4)
     page.mouse.up()
@@ -891,11 +919,11 @@ def check_workspace_layout(page):
     divider.press("ArrowLeft")
     expect(sidebar).to_have_css("width", "272px")
     divider.press("Home")
-    expect(sidebar).to_have_css("width", "188px")
+    expect(sidebar).to_have_css("width", "152px")
     divider.press("End")
     expect(sidebar).to_have_css("width", "320px")
     divider.dblclick()
-    expect(sidebar).to_have_css("width", "188px")
+    expect(sidebar).to_have_css("width", "152px")
     page.set_viewport_size({"width": 880, "height": 600})
 
 
@@ -1511,6 +1539,7 @@ if __name__ == "__main__":
         page.add_init_script(MOCK + ACTIVITY)
         try:
             smoke(page)
+            check_tailscale_guard(page)
             check_tun_controls(page)
             check_smooth_traffic(page)
             check_traffic_continuity(page)

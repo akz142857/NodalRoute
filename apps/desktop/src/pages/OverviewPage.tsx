@@ -28,7 +28,7 @@ import type {
   TailscaleStatusReport,
 } from "../types";
 import { formatBytes, maskIp } from "../api";
-import { proxyChangeSummary, routingModes, runningSession, runtimeTitle, serviceStatus, telemetrySession, tunWarning } from "../runtime";
+import { proxyChangeSummary, routingModes, runningSession, runtimeTitle, serviceStatus, tailscaleStateLabel, telemetrySession, tunWarning } from "../runtime";
 import { summarizeLink, timingAdvice } from "../quality";
 import { useMemoryBytes } from "../telemetryStore";
 import { useEvalState } from "../evalStore";
@@ -806,7 +806,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
                     {tailscaleSummary?.installed
                       ? tailscaleSummary.running
                         ? tr("在线 · {0} 节点", tailscaleSummary.online_peer_count)
-                        : tailscaleSummary.backend_state
+                        : tailscaleStateLabel(tailscaleSummary)
                       : tailscaleSummary ? tr("未安装") : tr("待检测")}
                   </span>
                 </div>

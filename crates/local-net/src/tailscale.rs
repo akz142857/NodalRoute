@@ -1,4 +1,6 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Output;
+use std::time::Duration;
 
 use chrono::Utc;
 use core_model::{
@@ -35,15 +37,17 @@ pub fn find_tailscale_cli() -> Option<PathBuf> {
 }
 
 // The local daemon may be stalled. Never leave a child running past the UI deadline.
-async fn run_cli(
-    cli: &std::path::Path,
-    args: &[&str],
-    seconds: u64,
-) -> std::io::Result<std::process::Output> {
+async fn run_cli(cli: &Path, args: &[&str], seconds: u64) -> std::io::Result<Output> {
     let mut cmd = tokio::process::Command::new(cli);
     cmd.args(args).kill_on_drop(true);
-    tokio::time::timeout(std::time::Duration::from_secs(seconds), cmd.output()).await?
+    tokio::time::timeout(Duration::from_secs(seconds), cmd.output()).await?
 }
+
+const READ_FAILED: &str = "未能读取 Tailscale 状态，请检查本机服务。";
+const TIMED_OUT: &str = "查询 Tailscale 状态超时，请检查本机服务。";
+const ACCESS_DENIED: &str = "无法执行 Tailscale 状态查询，请检查应用权限。";
+const INVALID_STATUS: &str = "无法识别 Tailscale 状态。";
+const UNSETTLED: &str = "Tailscale 状态尚未确定，请稍后重试。";
 
 fn unavailable(
     cli_path: Option<String>,
@@ -88,34 +92,75 @@ pub async fn inspect_tailscale(
     let Some(cli) = find_tailscale_cli() else {
         return unavailable(None, None, None);
     };
-    let path = Some(cli.to_string_lossy().to_string());
-    let (status, version) = tokio::join!(
-        run_cli(&cli, &["status", "--json"], 3),
-        run_cli(&cli, &["version"], 2)
-    );
-    let version = version
-        .ok()
-        .filter(|out| out.status.success())
-        .and_then(|out| {
-            String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .next()
-                .map(|s| s.trim().to_owned())
-        });
-    match status {
-        Ok(out) if out.status.success() || !out.stdout.is_empty() => parse_tailscale_status_json(
-            &String::from_utf8_lossy(&out.stdout),
-            path,
-            version,
-            settings,
-            snapshot,
-        ),
-        _ => unavailable(
-            path,
-            version,
-            Some("未能读取 Tailscale 状态，请检查本机服务。".into()),
-        ),
+    inspect_with_cli(&cli, settings, snapshot).await
+}
+
+// An ordinary "tailscale status" prints this exact line and exits 1 when
+// stopped. An unreachable daemon, an empty response or a timeout proves nothing.
+fn explicitly_stopped(out: &Output) -> bool {
+    matches!(out.status.code(), Some(0 | 1))
+        && out.stdout.trim_ascii() == b"Tailscale is stopped."
+        && out.stderr.trim_ascii().is_empty()
+}
+
+async fn inspect_with_cli(
+    cli: &Path,
+    settings: &AppSettings,
+    snapshot: &RuntimeSnapshot,
+) -> TailscaleStatusReport {
+    let path = Some(cli.to_string_lossy().into_owned());
+    let failed = |reason: &str| unavailable(path.clone(), None, Some(reason.into()));
+    let stopped = || TailscaleStatusReport {
+        backend_state: "Stopped".into(),
+        ..unavailable(path.clone(), None, None)
+    };
+    let probe = async |timeout_secs| {
+        let out = match run_cli(cli, &["status", "--json"], timeout_secs).await {
+            Ok(out) if explicitly_stopped(&out) => return stopped(),
+            Ok(out) => out,
+            Err(err) => {
+                return failed(match err.kind() {
+                    std::io::ErrorKind::TimedOut => TIMED_OUT,
+                    std::io::ErrorKind::PermissionDenied => ACCESS_DENIED,
+                    _ => READ_FAILED,
+                });
+            }
+        };
+        if out.stdout.trim_ascii().is_empty() {
+            return failed(READ_FAILED);
+        }
+        let Ok(raw) = std::str::from_utf8(&out.stdout) else {
+            return failed(INVALID_STATUS);
+        };
+        let report = parse_tailscale_status_json(raw, path.clone(), None, settings, snapshot);
+        if !out.status.success()
+            && report.active_exit_node_id.is_none()
+            && !(out.status.code() == Some(1) && report.backend_state == "Stopped")
+        {
+            return failed(READ_FAILED);
+        }
+        report
+    };
+
+    // Retry only read-only probes. Never repeat TUN startup, a privilege
+    // prompt or a Tailscale configuration change. At most 6.5 s in total.
+    let mut report = probe(3).await;
+    for delay_ms in [150, 350] {
+        if report.error.is_none() {
+            return report;
+        }
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        report = probe(1).await;
     }
+
+    // Only an explicit stop can settle an inconclusive JSON query.
+    if report.error.is_some()
+        && let Ok(out) = run_cli(cli, &["status"], 1).await
+        && explicitly_stopped(&out)
+    {
+        return stopped();
+    }
+    report
 }
 
 pub fn parse_tailscale_status_json(
@@ -126,15 +171,25 @@ pub fn parse_tailscale_status_json(
     snapshot: &RuntimeSnapshot,
 ) -> TailscaleStatusReport {
     let Ok(Value::Object(json)) = serde_json::from_str::<Value>(raw) else {
-        return unavailable(cli_path, version, Some("无法识别 Tailscale 状态。".into()));
+        return unavailable(cli_path, version, Some(INVALID_STATUS.into()));
     };
     let json = Value::Object(json);
+    // Status already includes the daemon version. Avoid launching another
+    // copy of the macOS app concurrently with a time-sensitive status query.
+    let version = version.or_else(|| {
+        json.get("Version")?
+            .as_str()?
+            .split("-t")
+            .next()
+            .map(str::to_owned)
+    });
     let backend_state = json
         .get("BackendState")
         .and_then(|v| v.as_str())
         .unwrap_or("Unknown")
         .to_string();
     let running = backend_state == "Running";
+    let stopped = backend_state == "Stopped";
 
     let tailnet_name = json
         .pointer("/CurrentTailnet/Name")
@@ -171,14 +226,21 @@ pub fn parse_tailscale_status_json(
     let mut active_exit_node_id = json
         .pointer("/ExitNodeStatus/ID")
         .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .filter(|s| !s.is_empty());
+        .map(str::trim)
+        .filter(|s| !stopped && !s.is_empty())
+        .map(str::to_owned);
+    // A stopped backend can still return the last selected exit and peer
+    // flags. Only a live backend can currently be routing through that exit.
+    let mut invalid_exit = !json["ExitNodeStatus"].is_null() && active_exit_node_id.is_none()
+        || !(json["Peer"].is_null() || json["Peer"].is_object());
 
     let mut primary_routes = std::collections::BTreeSet::new();
     let mut peers = Vec::new();
     let mut active_exit_node_name = None;
     if let Some(peer_map) = json.get("Peer").and_then(|v| v.as_object()) {
         for (key, pv) in peer_map {
+            invalid_exit |=
+                !pv.is_object() || pv.get("ExitNode").is_some_and(|flag| !flag.is_boolean());
             let id = pv
                 .get("ID")
                 .and_then(|v| v.as_str())
@@ -223,11 +285,8 @@ pub fn parse_tailscale_status_json(
                 .get("ExitNodeOption")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let is_exit_node = pv
-                .get("ExitNode")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-                || active_exit_node_id.as_deref() == Some(id.as_str());
+            let is_exit_node = !stopped
+                && (pv["ExitNode"] == true || active_exit_node_id.as_deref() == Some(id.as_str()));
             if let Some(routes) = pv.get("PrimaryRoutes").and_then(Value::as_array) {
                 for route in routes.iter().filter_map(Value::as_str) {
                     primary_routes.insert(route.to_owned());
@@ -266,6 +325,17 @@ pub fn parse_tailscale_status_json(
         }
     }
 
+    if !stopped && active_exit_node_id.is_none() {
+        if invalid_exit || backend_state == "Unknown" || backend_state.is_empty() {
+            return unavailable(cli_path, version, Some(INVALID_STATUS.into()));
+        }
+        if !matches!(
+            backend_state.as_str(),
+            "Running" | "NeedsLogin" | "NeedsMachineAuth"
+        ) {
+            return unavailable(cli_path, version, Some(UNSETTLED.into()));
+        }
+    }
     peers.sort_by(|a, b| {
         b.is_exit_node
             .cmp(&a.is_exit_node)
@@ -299,12 +369,12 @@ pub fn parse_tailscale_status_json(
         && has_bypass("*.ts.net")
         && (!settings.enable_ipv6 || has_bypass("fd7a:115c:a1e0::/48"));
 
-    if !cgnat_bypassed {
+    if running && !cgnat_bypassed {
         conflict_warnings.push(
             "未开启 Tailscale CGNAT (100.64.0.0/10) 直连绕过：全局代理或 TUN 模式下可能导致 Tailnet 节点失联".into(),
         );
     }
-    if !sys_bypass_ts {
+    if running && !sys_bypass_ts {
         conflict_warnings.push("系统代理绕过列表未覆盖 Tailscale 网段及域名。".into());
     }
     if running && active_exit_node_id.is_some() && matches!(snapshot.tun, TunState::Active { .. }) {
@@ -482,18 +552,21 @@ pub fn assess_network(
 }
 
 pub fn check_tun_conflict(report: &TailscaleStatusReport) -> RouteResult<()> {
+    if report.backend_state == "Stopped" && report.error.is_none() && !report.running {
+        return Ok(());
+    }
     if report.active_exit_node_id.is_some() {
         return Err(RouteError::new(
             FailureStage::TunStart,
             "正在使用 Tailscale Exit Node。启用 TUN 前请先取消出口节点。",
         ));
     }
-    // Invariant I22: Fail closed when Tailscale is installed but its status could not be read.
-    if report.installed && report.error.is_some() {
+    if let Some(reason) = &report.error {
         return Err(RouteError::new(
             FailureStage::TunStart,
-            "无法确认 Tailscale Exit Node 状态，为避免双隧道路由环路已阻止启动 TUN。",
-        ));
+            "重试后仍无法确认 Tailscale 出口状态，TUN 未启动。",
+        )
+        .with_detail(reason));
     }
     Ok(())
 }
@@ -715,6 +788,165 @@ mod tests {
         assert!(check_tun_conflict(&report).is_err());
         assert_eq!(report.primary_routes, ["10.8.0.0/16"]);
         assert!(!report.coexistence_ready);
+    }
+
+    fn status(raw: &str) -> TailscaleStatusReport {
+        parse_tailscale_status_json(
+            raw,
+            Some("test-cli".into()),
+            None,
+            &AppSettings::default(),
+            &RuntimeSnapshot::default(),
+        )
+    }
+
+    #[test]
+    fn stopped_ignores_remembered_exit_but_running_still_blocks_it() {
+        let raw = r#"{
+          "BackendState":"Stopped","Version":"1.107.209-t123-gabc",
+          "ExitNodeStatus":{"ID":"old"},
+          "Peer":{"key":{"ID":"old","HostName":"remembered","ExitNode":true,"ExitNodeOption":true}}
+        }"#;
+        let stopped = status(raw);
+        assert_eq!(stopped.version.as_deref(), Some("1.107.209"));
+        assert!(!stopped.running && !stopped.coexistence_ready);
+        assert!(stopped.active_exit_node_id.is_none() && stopped.active_exit_node_name.is_none());
+        assert!(!stopped.peers[0].is_exit_node && stopped.peers[0].exit_node_option);
+        assert!(stopped.conflict_warnings.is_empty());
+        check_tun_conflict(&stopped).unwrap();
+        let active = status(&raw.replace("Stopped", "Running"));
+        assert!(check_tun_conflict(&active).is_err());
+        let candidate =
+            status(r#"{"BackendState":"Running","Peer":{"a":{"ExitNodeOption":true}}}"#);
+        check_tun_conflict(&candidate).unwrap();
+        check_tun_conflict(&unavailable(None, None, None)).unwrap();
+    }
+
+    #[test]
+    fn malformed_and_unsettled_states_never_count_as_stopped() {
+        for raw in [
+            "",
+            "not json",
+            "{}",
+            r#"{"BackendState":"Starting"}"#,
+            r#"{"BackendState":"NoState"}"#,
+            r#"{"BackendState":"Unknown"}"#,
+            r#"{"BackendState":"Running","ExitNodeStatus":{}}"#,
+            r#"{"BackendState":"Running","Peer":[]}"#,
+            r#"{"BackendState":"Running","Peer":{"a":{"ExitNode":"true"}}}"#,
+        ] {
+            let report = status(raw);
+            assert!(report.error.is_some(), "{raw}");
+            let err = check_tun_conflict(&report).unwrap_err();
+            assert_eq!(err.stage, FailureStage::TunStart);
+            assert_eq!(err.detail, report.error);
+        }
+    }
+
+    // Exercise the real process runner with a private fake CLI, without changing
+    // PATH or touching a running Tailscale instance.
+    #[cfg(unix)]
+    async fn scripted_cli(script: &str, calls: &[&str]) -> TailscaleStatusReport {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let cli = temp.path().join("tailscale");
+        std::fs::write(
+            &cli,
+            format!("#!/bin/sh\necho \"$*\" >> \"$0.log\"\n{script}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let report =
+            inspect_with_cli(&cli, &AppSettings::default(), &RuntimeSnapshot::default()).await;
+        let log = std::fs::read_to_string(cli.with_extension("log")).unwrap();
+        assert_eq!(log.lines().collect::<Vec<_>>(), calls);
+        report
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn conclusive_status_needs_only_one_query() {
+        for raw in [
+            r#"{"BackendState":"Stopped","ExitNodeStatus":{"ID":"old"}}"#,
+            r#"{"BackendState":"Running","ExitNodeStatus":null}"#,
+        ] {
+            let report = scripted_cli(&format!("echo '{raw}'"), &["status --json"]).await;
+            check_tun_conflict(&report).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn transient_failures_retry_until_stopped() {
+        let report = scripted_cli(
+            r#"
+            case $(wc -l < "$0.log" | tr -d ' ') in
+              1) exit 1 ;;
+              2) echo '{}' ;;
+              3) echo '{"BackendState":"Stopped"}'; exit 1 ;;
+            esac"#,
+            &["status --json"; 3],
+        )
+        .await;
+        assert_eq!(report.backend_state, "Stopped");
+        check_tun_conflict(&report).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retry_stops_immediately_on_positive_conflict() {
+        let report = scripted_cli(
+            r#"
+            if [ ! -f "$0.first" ]; then touch "$0.first"; echo 'invalid'; exit 0; fi
+            echo '{"BackendState":"Running","ExitNodeStatus":{"ID":"actual"}}'
+            exit 1"#,
+            &["status --json"; 2],
+        )
+        .await;
+        assert_eq!(report.active_exit_node_id.as_deref(), Some("actual"));
+        let err = check_tun_conflict(&report).unwrap_err();
+        assert!(err.message.contains("正在使用"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hung_probe_times_out_without_authorizing_tun() {
+        let report = scripted_cli(
+            r#"
+            case $(wc -l < "$0.log" | tr -d ' ') in
+              3) exec sleep 10 ;;
+              *) exit 1 ;;
+            esac"#,
+            &["status --json", "status --json", "status --json", "status"],
+        )
+        .await;
+        let err = check_tun_conflict(&report).unwrap_err();
+        assert_eq!(err.detail.as_deref(), Some(TIMED_OUT));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn plain_status_fallback_requires_exact_confirmation() {
+        let calls = ["status --json", "status --json", "status --json", "status"];
+        let report = scripted_cli(
+            r#"
+            if [ "$#" = 1 ]; then echo 'Tailscale is stopped.'; fi
+            exit 1"#,
+            &calls,
+        )
+        .await;
+        assert_eq!(report.backend_state, "Stopped");
+        check_tun_conflict(&report).unwrap();
+
+        let failed = scripted_cli(
+            r#"
+            echo 'cannot tell whether Tailscale is stopped.' >&2
+            exit 1"#,
+            &calls,
+        )
+        .await;
+        assert_eq!(failed.error.as_deref(), Some(READ_FAILED));
+        assert!(check_tun_conflict(&failed).is_err());
     }
 
     #[test]

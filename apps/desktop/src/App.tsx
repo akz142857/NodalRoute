@@ -53,7 +53,6 @@ import {
   pushMemorySample,
   pushTrafficSample,
   resetTelemetryStore,
-  useMemoryBytes,
   useTelemetry,
 } from "./telemetryStore";
 
@@ -92,17 +91,6 @@ const HeaderTelemetryPill: React.FC = React.memo(() => {
     <span className="mono pointer-events-none text-[11px] text-[var(--ds-text-secondary)]">
       {stale ? tr("等待流量采样") : `↓${formatBytes(downPerSec)}/s · ↑${formatBytes(upPerSec)}/s`}
       {memoryBytes > 0 ? ` · ${formatBytes(memoryBytes)}` : ""}
-    </span>
-  );
-});
-
-const SidebarMemoryPill: React.FC = React.memo(() => {
-  useLanguage();
-  const memoryBytes = useMemoryBytes();
-  if (memoryBytes <= 0) return null;
-  return (
-    <span className="mono text-[10px] text-[var(--ds-text-secondary)]">
-      {formatBytes(memoryBytes)}
     </span>
   );
 });
@@ -316,6 +304,7 @@ export default function App() {
     let unSnap: (() => void) | undefined;
     let unTel: (() => void) | undefined;
     let unNav: (() => void) | undefined;
+    let unTunStartError: (() => void) | undefined;
 
     let overviewRequest = 0;
     const refreshLocalOverview = () => {
@@ -342,6 +331,14 @@ export default function App() {
       })
       .catch(() => {})
       .finally(() => { if (!disposed) void refreshData(); });
+
+    api
+      .onTunStartError((error) => { if (!disposed) notify(formatError(error)); })
+      .then((fn) => {
+        if (disposed) fn();
+        else unTunStartError = fn;
+      })
+      .catch(() => {});
 
     api
       .onNavigate((tab) => {
@@ -483,6 +480,7 @@ export default function App() {
       unTel?.();
       unLogs?.();
       unNav?.();
+      unTunStartError?.();
       disposeEvalStore();
       clearKeycaps();
       document.removeEventListener("visibilitychange", onVisChange);
@@ -825,22 +823,19 @@ export default function App() {
                   NodalRoute
                 </span>
               </div>
-              <div className="flex items-center justify-between gap-2 whitespace-nowrap">
-                <span className="flex min-w-0 items-center gap-1.5 font-medium">
-                  <span
-                    className={`h-2 w-2 shrink-0 rounded-full ${
-                      snapshot.tun_issue ? "bg-[var(--ds-amber)]" : connectionSession
-                        ? "bg-[var(--ds-green)]"
-                        : "bg-[var(--ds-text-secondary)]/50"
-                    }`}
-                  />
-                  <span className="truncate">
-                    {snapshot.kernel.status === "running"
-                      ? `v${snapshot.kernel.kernel_version.replace(/^sing-box\s+/i, "").replace(/^v/i, "")}`
-                      : snapshot.tun.status === "active" ? runtimeTitle(snapshot) : tr("待机")}
-                  </span>
+              <div className="flex items-center gap-1.5 font-medium">
+                <span
+                  className={`h-2 w-2 shrink-0 rounded-full ${
+                    snapshot.tun_issue ? "bg-[var(--ds-amber)]" : connectionSession
+                      ? "bg-[var(--ds-green)]"
+                      : "bg-[var(--ds-text-secondary)]/50"
+                  }`}
+                />
+                <span className="truncate">
+                  {snapshot.kernel.status === "running"
+                    ? `v${snapshot.kernel.kernel_version.replace(/^sing-box\s+/i, "").replace(/^v/i, "")}`
+                    : snapshot.tun.status === "active" ? runtimeTitle(snapshot) : tr("待机")}
                 </span>
-                <SidebarMemoryPill />
               </div>
               <div className="mt-1.5 flex items-center gap-1.5 text-[10px]">
                 <span

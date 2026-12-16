@@ -32,11 +32,7 @@ if installed != build:
 '@ | python - $exe.FullName target/release/nodalroute-desktop.exe
 if ($LASTEXITCODE) { throw 'Installed file differs from build' }
 $installedHash = (Get-FileHash $exe.FullName).Hash
-$local = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
-$local.Start()
-$port = $local.LocalEndpoint.Port
-$local.Stop()
-$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$port --remote-debugging-address=127.0.0.1"
+$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--force-renderer-accessibility'
 $app = Start-Process $exe.FullName -PassThru
 try {
     for ($i = 0; $i -lt 45; $i++) {
@@ -47,7 +43,7 @@ try {
         if ($web -and $app.MainWindowHandle -ne 0 -and (Test-Path "$env:NODAL_ROUTE_HOME\profiles")) { break }
     }
     if ($i -eq 45) { throw "Main window, WebView2 or vault initialization failed" }
-    node scripts/test-windows-webview.mjs $port $version
+    powershell.exe -NoProfile -NonInteractive -File scripts/test-windows-ui.ps1 -AppId $app.Id -AppVersion $version
     $webFailed = $LASTEXITCODE -ne 0
     $second = Start-Process $exe.FullName -PassThru
     if (!$second.WaitForExit(10000) -or $second.ExitCode -ne 0 -or $app.HasExited) {

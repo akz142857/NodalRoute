@@ -23,6 +23,8 @@ build() {
   export MACOSX_DEPLOYMENT_TARGET=13.0 CARGO_TARGET_DIR="$out/target"
   pnpm --dir apps/desktop install --frozen-lockfile
   pnpm --dir apps/desktop build
+  # Strip alone retains the builder's home in panic and source locations.
+  export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=/build"
   cargo build --locked --release -p nodalroute-desktop --features tauri/custom-protocol \
     --target aarch64-apple-darwin --target x86_64-apple-darwin
   mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
@@ -34,6 +36,9 @@ build() {
   python3 - "$app" "$out/icon.plist" "$revision" <<'PY'
 import json, pathlib, plistlib, sys
 app, icons, revision = sys.argv[1:]
+executable = pathlib.Path(app) / 'Contents/MacOS/NodalRoute'
+if (str(pathlib.Path.home()) + '/').encode() in executable.read_bytes():
+    raise SystemExit("Release binary contains the local home directory")
 config = json.loads(pathlib.Path('apps/desktop/src-tauri/tauri.conf.json').read_text())
 info = plistlib.loads(pathlib.Path(icons).read_bytes())
 info.update(

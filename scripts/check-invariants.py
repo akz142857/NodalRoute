@@ -657,3 +657,36 @@ ssrf_dns = variables("Bool", "literalBogon b1 b2") + """
 check("I51 literal-only validation dialed a name whose first answer is a bogon", ssrf_dns,
       "oldDialsBogon", True)
 check("I51 public-only resolver never dials a bogon answer", ssrf_dns, "newDialsBogon")
+
+# I52. TLS inspection. chainOk is the s_client verdict, which never checks the
+# host name on LibreSSL. The x509 step either produced fields (parsed) or failed.
+# Model: k = index of the first SAN that matches the host, n = SAN count, and a
+# 12-name display cap. IP targets may match only IP SANs.
+tls = variables("Bool", "chainOk parsed hostIsIp ipSanMatch cnMatch") + \
+      variables("Int", "k n") + """
+(assert (and (>= n 0) (or (= k (- 1)) (and (<= 0 k) (< k n)))))
+(define-fun dnsMatch () Bool (>= k 0))
+(define-fun dnsMatchTruncated () Bool (and (>= k 0) (< k 12)))
+; Old: `-ext` failed on LibreSSL, so nothing was parsed; DNS SANs were capped.
+(define-fun oldOk () Bool (and chainOk parsed (not hostIsIp) dnsMatchTruncated))
+(define-fun trueMatch () Bool (ite hostIsIp ipSanMatch (or dnsMatch (and (= n 0) cnMatch))))
+(define-fun newOk () Bool (and chainOk parsed trueMatch))
+"""
+check("I52 old check rejected a valid certificate (parse failure, IP target or SAN past 12)", tls,
+      "(and chainOk trueMatch parsed (not oldOk))", True)
+check("I52 old check rejected every certificate because `-ext` never parsed", tls,
+      "(and chainOk trueMatch (not parsed) (not oldOk))", True)
+check("I52 verdict is exactly chain validity plus RFC 6125 name match", tls,
+      "(distinct (and parsed newOk) (and parsed chainOk trueMatch))")
+
+# I53. WebDAV basic auth. The password is sent with every request and, under the
+# default policy, with every same-origin redirect hop.
+dav = variables("Bool", "https local redirected sameOrigin") + """
+(define-fun oldCleartext () Bool (and (not https) (not local)))
+(define-fun newSends () Bool (and (or https local) (not redirected)))
+(define-fun newCleartextPublic () Bool (and newSends (not https) (not local)))
+"""
+check("I53 old client sent the password in cleartext to a public http host", dav,
+      "oldCleartext", True)
+check("I53 credentials reach only https or local hosts, never through a redirect", dav,
+      "(or newCleartextPublic (and newSends redirected))")

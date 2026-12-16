@@ -13,7 +13,7 @@
 
 ## 不变量、反例与实现对应
 
-[Z3 脚本](../scripts/check-invariants.py)合计 109 个查询，其中 54 个 SAT（符合预期的反例）、55 个 UNSAT（在模型前提下不存在违规输入）。回归用例另行检查实现。没有对整个 Rust、WebView、操作系统或外部网络做形式化验证。
+[Z3 脚本](../scripts/check-invariants.py)合计 114 个查询，其中 57 个 SAT（符合预期的反例）、57 个 UNSAT（在模型前提下不存在违规输入）。回归用例另行检查实现。没有对整个 Rust、WebView、操作系统或外部网络做形式化验证。
 
 | 编号 | 反例或边界 | 修复与证据 |
 | --- | --- | --- |
@@ -38,6 +38,8 @@
 | I49 | 详情请求进行中，同一线路上的周期评估换了 CF 机房或地理数据来源，后置检查把它当成线路变化并报错。 | [详情缓存](../crates/orchestrator/src/service_detail.rs)只在线路或端口变化时拒绝结果。展示层只在结果 IP 等于预期出口时显示。新增同线路换报告的回归用例。 |
 | I50 | panic 兜底在拿不到写锁时异步复位 `eval_running`，但单飞许可先释放。下一轮可能先置 `running=true`，再被迟到的复位清掉。 | [评估调度](../crates/orchestrator/src/evaluation.rs)让 `RunningGuard` 持有单飞许可，复位发布后才释放。`publish_eval_locked` 改为接收 `&mut OrchestratorData`，由类型系统保证所有发布者都持有写锁，修订号单调。 |
 | I51 | 策略包 URL 校验只看字面量。公网样式的域名解析到 `127.0.0.1` 或 `169.254.169.254` 仍可直连（DNS rebinding）。 | [HTTP 客户端](../crates/net-probe/src/lib.rs)提供只解析公网地址的解析器，每一跳重定向都过滤。经本机代理时由代理解析目标。 |
+| I52 | macOS 自带 LibreSSL 3.3.6 的 `x509` 不支持 `-ext`，证书解析整体失败：主题、签发者、有效期和 SAN 全部为空，主机名校验因此对所有目标失败，每次 TLS 检查都提示「可能存在 MITM」。修好解析后仍有两个反例：SAN 只取前 12 个，后面才匹配的证书会误报；IP 目标从不收集 `IP Address:` SAN。 | [TLS 检查](../crates/local-net/src/toolbox.rs)改用 `-text`，只读取 SAN 扩展那一行；匹配用完整列表，展示仍截 12 项；IP 目标只比对 IP SAN。用真实主机验证：YouTube（证书 CN 为 `*.google.com`）、`1.1.1.1`、example.com 通过，`wrong.host.badssl.com` 和自签名证书被拒绝。 |
+| I53 | WebDAV 接受公网 `http://` 地址，Basic Auth 密码明文发送，而且默认跟随重定向。 | [备份同步](../crates/sync-backup/src/lib.rs)公网地址只允许 HTTPS；本机、私有网段、`.local`、`.lan`、`.home.arpa` 可以继续用 HTTP（常见 NAS）。关闭重定向。 |
 
 模型假设实例 ID 唯一、已知旧实例先被观测过、版本可被 JS 精确表示、线路计数不回绕、操作锁覆盖建模的写入。缓存命中假设项目仍在缓存中，没有被驱逐。时间比较假设输入可解析。查询计数假设任务遵守许可约束。按键复用无法发现系统未通知的外部节点变化。持续不断的切网通知可能推迟自动复测。仅靠这些性质不能保证任意网络条件下的完成时间。
 

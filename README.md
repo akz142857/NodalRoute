@@ -1,0 +1,127 @@
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/nodalroute-lockup-dark.svg">
+    <img src="docs/brand/nodalroute-lockup.svg" width="360" alt="NodalRoute">
+  </picture>
+</h1>
+
+<p align="center">
+  基于 sing-box 的 macOS 代理客户端<br>
+  推演域名会走哪条线路，核对实际连接，为 AI 服务设置出口保护。
+</p>
+
+<p align="center">
+  <a href="https://github.com/akz142857/NodalRoute/releases/latest"><strong>下载 macOS 版</strong></a> ·
+  <a href="#核心特性">核心特性</a> ·
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#快捷键">快捷键</a> ·
+  <a href="#本地开发">本地开发</a> ·
+  <a href="https://github.com/akz142857/NodalRoute/issues">反馈问题</a>
+</p>
+
+## 核心特性
+
+### 分流规则与实际连接对照
+
+- **分流与 DNS 推演**　输入域名，按需补充端口、协议和进程名，查看命中的规则、DNS 服务器和出站路径。若结果与预期不符，可以对照最近的活动连接，检查预览配置与内核正在使用的配置是否一致。
+- **订阅与自定义规则分开管理**　导入 Clash YAML、sing-box JSON 或节点链接后，可为单个订阅或全部订阅添加覆写。比如把 GitHub 和软件包仓库交给指定策略组，刷新订阅时仍保留自己的规则。
+- **规则集更新与回退**　为托管规则集指定两个测试域名，一个应当命中，另一个不应命中。新版通过检查后，再决定是否应用。若分流结果不符合预期，可回退到上一版。
+
+### AI 服务选路与出口保护
+
+- **按服务评估线路**　分别查看 Claude、GPT / Codex、Gemini 和 Antigravity 的端点响应、延迟与近期表现，区分无响应、需要验证和请求受限。端点有响应不代表账号一定可以访问该服务。
+- **专属策略组自动切换**　按组授权后，同一服务连续出现传输异常时，NodalRoute 会比较候选节点的实测记录。只考虑至少有 3 次有效采样、平均分领先当前节点至少 10 分的候选节点。切换后复测未改善会回退，手动选点会暂停自动切换。
+- **[出口保护](docs/AI-EXIT-PROTECTION.md)**　当指定服务可能直连时，默认只提示。也可以选择「确认」或「拦截」，先拒绝有风险的新连接。「确认」模式允许临时放行单项服务 5 分钟，TUN 下不支持临时放行。保护范围限于经过当前内核且能识别服务域名的新连接。
+
+### 在不同网络间切换
+
+- **系统代理与 TUN**　分别查看内核是否就绪、macOS 系统代理是否已接管、TUN 是否运行。遇到断网时，网络医生会检查端口和代理归属。确认存在本应用遗留的代理设置后，可预览恢复范围并还原。
+- **内网 DNS 与 Tailscale**　为公司、家庭等场景分别配置域名后缀和内网 DNS。新场景生效后，内核会阻止对其他场景独有域名的解析和连接。使用外部 Tailscale 客户端时，还可检查 MagicDNS、路由重叠和设备连接路径。
+- **Wi-Fi 自动化**　按 Wi-Fi 名称切换订阅、分流模式或系统代理。例如，连上办公室网络时自动使用工作配置，回家后切回个人配置。
+- **WebDAV 加密备份**　换机时可将订阅和覆写规则在本机用 AES-256-GCM 加密，上传到自己的 WebDAV 服务器，再在另一台 Mac 上用同一口令恢复。
+
+## 界面预览
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/overview-dark.png">
+  <img src="docs/screenshots/overview-light.png" width="100%" alt="NodalRoute 全局概览，显示分流模式、实时流量、系统代理、TUN 和网络检测结果">
+</picture>
+
+<p align="center"><sub><a href="docs/releases/1.0.3.md">NodalRoute 1.0.3</a> 全局概览 · 截图使用模拟数据</sub></p>
+
+在「全局概览」查看实时流量，切换规则分流、全局代理或全局直连。界面支持中英文和浅色、深色外观。拖动侧栏分隔线可调整宽度，双击可恢复默认宽度。
+
+## 快速开始
+
+支持 **macOS 13 及以上版本**。Apple Silicon 和 Intel Mac 使用同一个 Universal 安装包。请自备订阅或节点配置。
+
+1. **安装应用。** 在 [GitHub Releases](https://github.com/akz142857/NodalRoute/releases/latest) 下载以 `_universal.dmg` 结尾的文件，打开后将 NodalRoute 拖入「应用程序」，再从那里启动。
+2. **准备内核。** 在「全局概览」下载官方 sing-box 内核。如果已有本地可执行文件，可在「偏好设置 → 内核管理」指定路径。
+3. **导入配置。** 按 `⌘3` 打开「订阅服务」，输入订阅网址。也可以选择「手动新建」，粘贴 Clash YAML、sing-box JSON 或多行节点链接。
+4. **启动并验证。** 回到「全局概览」点击「启动代理」。如果系统代理已关闭且流量尚未接管，NodalRoute 会尝试自动接管 macOS 系统代理。确认「流量接管」中的状态后，打开一个网页，按 `⌘7` 到「实时连接」查看它走了哪个出口。
+
+内核、系统代理和 TUN 各有独立状态。若内核已启动但看不到应用的连接，先检查该应用是否遵循系统代理设置。需要接管更多流量时可选用 TUN，启用时需要管理员授权。请避免多个客户端同时管理系统代理。
+
+## 先试一次分流推演
+
+没有订阅也可以查看规则如何生效。打开「订阅服务 → 示例配置」，再到「网络活动 → 分流推演」选择 `Demo Clash YAML`，输入 `api.openai.com`，端口填 `443`，协议选 `TCP`。点击「推演分流与 DNS」，即可查看匹配的规则、DNS 服务器和出站路径。
+
+在默认设置下，示例路径为 `Proxy → SG-Demo`。`SG-Demo` 指向本机 `127.0.0.1:1080`，仅用于演示。**推演不会访问目标**，只有确认实测后才会向目标发送 HTTP(S) 请求。
+
+## 快捷键
+
+按 `⌘K` 搜索页面和操作，按 `⌘,` 打开偏好设置。关闭主窗口后，仍可从 macOS 菜单栏管理代理。
+
+| 快捷键 | 页面 | 快捷键 | 页面 |
+| --- | --- | --- | --- |
+| `⌘1` | 全局概览 | `⌘5` | 网络检测 |
+| `⌘2` | 代理节点 | `⌘6` | 本地网络 |
+| `⌘3` | 订阅服务 | `⌘7` | 网络活动 |
+| `⌘4` | 分流覆写 | `⌘9` | 出口保护 |
+
+## 更新与恢复
+
+- **应用更新**　从 1.0.1 起，可在「偏好设置 → 应用更新」查看发行说明并确认下载安装。正式版默认启动时检查更新，开发版需手动检查。安装前请保存修改、关闭系统代理和 TUN，并停止内核。1.0.0 用户请先[通过 DMG 升级](docs/releases/1.0.1.md)。
+- **版本提示**　从 1.0.3 起，点击窗口左上角的应用版本号即可打开更新页。发现新版时，版本号旁会出现蓝点，侧栏底部会显示可更新的版本。运行时左下角状态卡中的版本号属于 sing-box，可在「偏好设置 → 内核管理」单独更新。
+- **网络异常**　打开「网络活动 → 网络医生」检查本地监听端口、系统代理归属和 DNS。若发现其他代理工具已接管网络，先确认要保留哪一套设置，再决定是否还原。
+
+## 本地开发
+
+桌面端使用 Tauri 2、React 和 TypeScript，后端使用 Rust 工作区。在 macOS 上准备 Xcode 命令行工具、Rust、Node.js 和 pnpm。[CI](.github/workflows/ci.yml) 使用 Rust 1.95.0、Node.js 24 和 pnpm 10.32.1。
+
+在仓库根目录运行以下命令。示例将开发数据放在单独的目录里，避免与已安装版本共用订阅和设置。
+
+```sh
+pnpm --dir apps/desktop install --frozen-lockfile
+NODAL_ROUTE_HOME="$HOME/Library/Application Support/NodalRoute-Dev" pnpm --dir apps/desktop exec tauri dev
+```
+
+### 命令行工具
+
+使用本地配置文件推演路由，无需启动桌面端。将 `./profile.yaml` 换成自己的文件路径。
+
+```sh
+cargo run --locked -p cli -- --help
+cargo run --locked -p cli -- test api.openai.com --port 443 --file ./profile.yaml
+```
+
+### 构建与测试
+
+```sh
+pnpm --dir apps/desktop build
+cargo test --locked --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
+```
+
+桌面回归测试使用模拟 IPC 数据。先安装 Python Playwright、Chromium 和 WebKit，完成前端构建后运行以下命令。
+
+```sh
+python3 -B scripts/desktop-smoke.py
+BROWSER=webkit python3 -B scripts/desktop-smoke.py
+```
+
+## 项目文档
+
+- [开发方案](DEVELOPMENT.md) · [架构与内核控制](docs/adr/001-architecture-and-singbox-control.md) · [系统代理与 TUN](docs/adr/002-macos-system-proxy-and-tun.md)
+- [网络功能与验证范围](docs/NETWORK-INTELLIGENCE-STATUS.md) · [运行时不变量](docs/INVARIANTS.md)
+- [macOS 发布流程](docs/RELEASING.md) · [品牌与图标资源](docs/brand/README.md)

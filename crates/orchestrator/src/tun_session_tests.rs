@@ -1,0 +1,706 @@
+use super::*;
+use serde_json::json;
+use std::sync::Mutex as StdMutex;
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+
+#[derive(Default)]
+struct Services(StdMutex<NetworkServiceProxy>);
+
+impl SystemProxyBackend for Services {
+    fn list_services(&self) -> RouteResult<Vec<NetworkServiceProxy>> {
+        Ok(vec![self.0.lock().unwrap().clone()])
+    }
+    fn apply_service_proxy(
+        &self,
+        _: Option<&NetworkServiceProxy>,
+        target: &NetworkServiceProxy,
+    ) -> RouteResult<()> {
+        *self.0.lock().unwrap() = target.clone();
+        Ok(())
+    }
+}
+
+#[test]
+fn saved_api_must_be_private_and_separate_from_mixed() {
+    for (addr, accepted) in [
+        ("127.0.0.1:2345", true),
+        ("localhost:2345", false),
+        ("127.0.0.1:0", false),
+        ("127.0.0.1:7890", false),
+        ("192.0.2.1:2345", false),
+    ] {
+        let mut doc = json!({"experimental":{"clash_api":{"external_controller":addr,"secret":generate_session_secret()}}});
+        assert_eq!(saved_controller(&doc, 7890).is_some(), accepted);
+        doc["experimental"]["clash_api"]["secret"] = json!("");
+        assert!(saved_controller(&doc, 7890).is_none());
+    }
+}
+
+// Only the privileged inbound is replaced after real sing-box preflight.
+// A loopback direct inbound tagged tun-in feeds TCP DNS through the same rules.
+// The original private .tun.json remains untouched for reattachment tests.
+struct TestDaemon(std::process::Child);
+impl Drop for TestDaemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+async fn start(app: &Orchestrator, dns: bool) -> (RuntimeSnapshot, TestDaemon, u16) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let snap = app
+        .enable_tun_with(move |bin, config, run| {
+            let mut doc: Value = vault::load_json_or_default(config)?;
+            let tun = doc["inbounds"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|v| v["type"] == "tun")
+                .unwrap();
+            let listen = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listen.local_addr().unwrap().port();
+            let (address, destination) = if dns {
+                ("127.0.0.1", 53)
+            } else {
+                ("192.0.2.15", 443)
+            };
+            *tun = json!({
+                "type":"direct", "tag":"tun-in", "network":"tcp",
+                "listen":"127.0.0.1", "listen_port":port,
+                "override_address":address, "override_port":destination
+            });
+            // The staged file uses a documentation address to opt into the
+            // managed DNS check. Only local UDP fixtures may receive packets.
+            if let Some(servers) = doc["dns"]["servers"].as_array_mut() {
+                for server in servers {
+                    if server["server"] == "192.0.2.53" {
+                        server["server"] = json!("127.0.0.1");
+                    }
+                }
+            }
+            let path = run.join("loopback.json");
+            vault::save_json_atomic(&path, &doc)?;
+            drop(listen);
+            let child = std::process::Command::new(bin)
+                .args(["run", "-c"])
+                .arg(path)
+                .current_dir(run)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            assert!(tx.send((TestDaemon(child), port)).is_ok());
+            Ok(TunState::Active {
+                pid: Some(pid),
+                interface_name: "utun-test".into(),
+                provider: "loopback".into(),
+                stack: "mixed".into(),
+                mixed_port: None,
+                profile_id: None,
+            })
+        })
+        .await
+        .unwrap();
+    assert!(snap.tun_proxy_ready && !snap.kernel_ready && snap.traffic_routed);
+    let (daemon, port) = rx.await.unwrap();
+    (snap, daemon, port)
+}
+
+async fn query_dns(port: u16, id: u8) -> (TcpStream, Vec<u8>) {
+    let mut dns = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut query =
+        b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x05probe\x07invalid\x00\x00\x01\x00\x01"
+            .to_vec();
+    query[13] = id;
+    dns.write_u16(query.len() as u16).await.unwrap();
+    dns.write_all(&query).await.unwrap();
+    (dns, query)
+}
+
+async fn check_dns(port: u16, local: &UdpSocket, remote: &UdpSocket, expected_local: bool, id: u8) {
+    let (mut dns, query) = query_dns(port, id).await;
+    let (mut a, mut b) = ([0u8; 1024], [0u8; 1024]);
+    let (packet, peer, socket, tag) = tokio::select! {
+        Ok((_,peer)) = local.recv_from(&mut a) => (a,peer,local,41),
+        Ok((_,peer)) = remote.recv_from(&mut b) => (b,peer,remote,42),
+    };
+    assert_eq!(tag, if expected_local { 41 } else { 42 });
+    let mut reply = query;
+    reply[..2].copy_from_slice(&packet[..2]);
+    reply[2..4].copy_from_slice(&[0x81, 0x80]);
+    reply[7] = 1;
+    reply.extend_from_slice(b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x7f\x00\x00");
+    reply.push(tag);
+    socket.send_to(&reply, peer).await.unwrap();
+    let mut answer = vec![0; dns.read_u16().await.unwrap() as usize];
+    dns.read_exact(&mut answer).await.unwrap();
+    assert!(answer.ends_with(&[127, 0, 0, tag]));
+}
+
+async fn check_route(
+    app: &Orchestrator,
+    sinks: &[TcpListener; 3],
+    from_tun: Option<u16>,
+    expected: usize,
+) {
+    let port = from_tun.unwrap_or(app.effective_mixed_port().await);
+    let mut req = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    if from_tun.is_none() {
+        req.write_all(b"CONNECT 192.0.2.15:443 HTTP/1.1\r\nHost: 192.0.2.15:443\r\n\r\n")
+            .await
+            .unwrap();
+    } else {
+        req.write_all(b"test").await.unwrap();
+    }
+    let (observed, mut sink) = tokio::select! {
+        Ok((s,_)) = sinks[0].accept() => (0,s),
+        Ok((s,_)) = sinks[1].accept() => (1,s),
+        Ok((s,_)) = sinks[2].accept() => (2,s),
+    };
+    assert_eq!(observed, expected);
+    sink.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        .await
+        .unwrap();
+    assert!(app.get_connection_count().await.unwrap() > 0);
+    if from_tun.is_some() {
+        let id = app.get_snapshot().await.active_profile_id.unwrap();
+        let report = app
+            .inspect_path(
+                &id,
+                RuleLabInput {
+                    target: "192.0.2.15".into(),
+                    port: Some(443),
+                    network: "tcp".into(),
+                    process_name: None,
+                },
+            )
+            .await
+            .unwrap();
+        let report = serde_json::to_value(report).unwrap();
+        assert!(report["evidence"]["applied"].is_string());
+        assert_eq!(report["evidence"]["status"], "observed");
+        assert_eq!(
+            report["evidence"]["chains"][0],
+            ["rule-node", "GLOBAL", "direct"][expected]
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires NODAL_ROUTE_TEST_SING_BOX and local loopback sockets"]
+async fn real_tun_proxy_modes_dns_and_handoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = VaultPaths::from_root(dir.path().to_owned()).unwrap();
+    let mut app = Orchestrator::open_with_paths(paths.clone()).unwrap();
+    let original = NetworkServiceProxy {
+        service_id: "test".into(),
+        service_name: "Wi-Fi".into(),
+        is_active: true,
+        ..Default::default()
+    };
+    let services = Arc::new(Services(StdMutex::new(original.clone())));
+    app.proxy_backend = services.clone();
+    let live = || services.0.lock().unwrap().clone();
+    app.register_kernel(
+        "test".into(),
+        std::env::var("NODAL_ROUTE_TEST_SING_BOX").unwrap(),
+        KernelSource::CustomBinary,
+    )
+    .await
+    .unwrap();
+    let mut settings = app.get_settings().await;
+    settings.mixed_port = allocate_loopback_port().unwrap();
+    settings.sniff.enabled = false;
+    settings.ai_core_stability = false;
+    settings.tailscale.enabled = false;
+    app.update_settings(settings).await.unwrap();
+    let listener = || TcpListener::bind("127.0.0.1:0");
+    let sinks = [
+        listener().await.unwrap(),
+        listener().await.unwrap(),
+        listener().await.unwrap(),
+    ];
+    let sink = |i: usize, tag: &str| json!({"type":"http","tag":tag,"server":"127.0.0.1","server_port":sinks[i].local_addr().unwrap().port()});
+    let local = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let raw = json!({
+        "outbounds":[sink(0,"rule-node"),sink(1,"GLOBAL"),sink(2,"direct")],
+        "route":{"final":"rule-node","rules":[]},
+        "dns":{"servers":[
+            {"tag":"remote-dns","type":"udp","server":"127.0.0.1","server_port":remote.local_addr().unwrap().port()},
+            {"tag":"local-dns","type":"udp","server":"127.0.0.1","server_port":local.local_addr().unwrap().port()}
+        ],"final":"remote-dns","rules":[{"domain_suffix":"invalid","server":"local-dns"}]}
+    });
+    let profile = app
+        .import_profile_text("test".into(), raw.to_string(), None)
+        .await
+        .unwrap();
+    let wifi = || vec!["Wi-Fi".to_string()];
+    let modes = [RoutingMode::Rule, RoutingMode::Global, RoutingMode::Direct];
+    timeout(Duration::from_secs(30), async {
+        app.start_or_reload_profile(&profile.id).await.unwrap();
+        for system in [false, true] {
+            if system {
+                app.enable_system_proxy(wifi()).await.unwrap();
+            }
+            for (i, mode) in modes.into_iter().enumerate() {
+                let snap = app.set_routing_mode(mode).await.unwrap();
+                assert_eq!(snap.traffic_routed, system);
+                assert_eq!(live().http_enabled, system);
+                check_route(&app, &sinks, None, i).await;
+            }
+        }
+        let prior = live().http_port.unwrap();
+        let (snap, daemon, dns_port) = start(&app, true).await;
+        let port = app.effective_mixed_port().await;
+        assert_eq!(snap.routing_mode, RoutingMode::Direct);
+        assert_ne!(port, prior);
+        assert_eq!(
+            [live().http_port, live().https_port, live().socks_port],
+            [Some(port); 3]
+        );
+        let mut events = app.subscribe_telemetry();
+        let status = TunComponentStatus {
+            provider: "test".into(),
+            installed: true,
+            plist_path: String::new(),
+            running_pid: Some(daemon.0.id()),
+            active_utun: vec!["utun-test".into()],
+            verified_binary_path: None,
+        };
+        // A new GUI must attach without a single undo/reapply cycle. Keep
+        // the original ledger so turning off the proxy restores pre-TUN Wi-Fi.
+        let lease = std::fs::read(&paths.recovery_ledger).unwrap();
+        let mut reopened = Orchestrator::open_with_paths(paths.clone()).unwrap();
+        reopened.proxy_backend = services.clone();
+        let observed = status.clone();
+        let resumed = reopened.initialize_with_tun(move || observed.clone()).await.unwrap();
+        assert!(resumed.tun_proxy_ready && resumed.traffic_routed);
+        assert!(matches!(resumed.system_proxy, SystemProxyState::Active {mixed_port, ..} if mixed_port == port));
+        assert_eq!(std::fs::read(&paths.recovery_ledger).unwrap(), lease);
+        assert_eq!(live().http_port, Some(port));
+        for task in reopened.data.write().await.tun_tasks.drain(..) {
+            task.abort();
+        }
+        let pid = daemon.0.id();
+        let inspect = |s: &TunComponentStatus, ok| health(pid, "utun-test", s, ok);
+        let mut observed = status.clone();
+        observed.active_utun.clear();
+        let lost = inspect(&observed, true);
+        assert_eq!(lost, Health::Degraded(TunIssue::Interface));
+        reopened.publish_tun_health(&resumed.tun, lost).await;
+        let partial = reopened.get_snapshot().await;
+        assert!(partial.tun_proxy_ready && partial.traffic_routed);
+        assert!(reopened.exit_protection().await.uncertain);
+        observed.running_pid = None;
+        assert_eq!(inspect(&observed, false), Health::Gone);
+        observed.running_pid = Some(pid + 1);
+        let changed = inspect(&observed, true);
+        assert_eq!(changed, Health::Degraded(TunIssue::Identity));
+        let stuck = inspect(&status, false);
+        assert_eq!(stuck, Health::Degraded(TunIssue::Unresponsive));
+        for problem in [changed, stuck] {
+            reopened.publish_tun_health(&resumed.tun, problem).await;
+            let failed = reopened.get_snapshot().await;
+            assert!(!failed.tun_proxy_ready && !failed.traffic_routed);
+            assert_eq!(live().http_port, Some(port));
+        }
+        reopened.publish_tun_health(&resumed.tun, inspect(&status, true)).await;
+        reopened.publish_tun_health(&TunState::Disabled, Health::Gone).await;
+        let healthy = reopened.get_snapshot().await;
+        assert!(healthy.tun_issue.is_none() && healthy.tun_proxy_ready && healthy.traffic_routed);
+        assert!(!reopened.exit_protection().await.uncertain);
+        assert_eq!(std::fs::read(&paths.recovery_ledger).unwrap(), lease);
+        let recovered = app.recover_tun(Some(status), "mixed".into()).await.unwrap();
+        let (client, mode) = recovered.controller.unwrap();
+        assert_eq!(mode, RoutingMode::Direct);
+        let original_paths = app.exit_protection().await.paths;
+        app.data.write().await.exit.tun = None;
+        assert!(app.exit_protection().await.uncertain);
+        let mut data = app.data.write().await;
+        app.attach_tun_protection(&mut data, &client, recovered.plan.unwrap());
+        drop(data);
+        let status = app.exit_protection().await;
+        assert!(status.tun && !status.uncertain && status.applied.is_some());
+        assert_eq!(status.paths, original_paths);
+        for system in [true, false] {
+            if !system {
+                app.disable_system_proxy().await.unwrap();
+                assert_eq!(live(), original);
+            }
+            for (i, mode) in modes.into_iter().enumerate() {
+                let snap = app.set_routing_mode(mode).await.unwrap();
+                assert!(snap.traffic_routed && snap.tun_proxy_ready);
+                assert_eq!(live().http_enabled, system);
+                check_route(&app, &sinks, None, i).await;
+                check_dns(
+                    dns_port,
+                    &local,
+                    &remote,
+                    mode != RoutingMode::Global,
+                    b'a' + i as u8 + 3 * u8::from(system),
+                )
+                .await;
+            }
+        }
+        while !matches!(events.recv().await.unwrap(), TelemetryEvent::Traffic { .. }) {}
+        app.enable_system_proxy(wifi()).await.unwrap();
+        assert_eq!(live().socks_port, Some(port));
+        assert!(
+            app.stop_tun_locked(true, || Err(RouteError::new(
+                FailureStage::TunStop,
+                "cancelled"
+            )))
+            .await
+            .is_err()
+        );
+        assert!(app.get_snapshot().await.tun_proxy_ready);
+        assert_eq!(live().http_port, Some(port));
+        app.set_routing_mode(RoutingMode::Global).await.unwrap();
+        let snap = app
+            .stop_tun_locked(true, move || {
+                drop(daemon);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(snap.kernel_ready && !snap.tun_proxy_ready && snap.traffic_routed);
+        assert_eq!(live().http_port, Some(app.effective_mixed_port().await));
+        assert_eq!(snap.routing_mode, RoutingMode::Global);
+        check_route(&app, &sinks, None, 1).await;
+        app.stop_kernel().await.unwrap();
+        assert_eq!(live(), original);
+        assert!(!paths.recovery_ledger.exists());
+
+        // TUN first. The same sinks now see a non-DNS flow from tun-in.
+        let (_, daemon, forward) = start(&app, false).await;
+        for system in [false, true] {
+            if system {
+                app.enable_system_proxy(wifi()).await.unwrap();
+            }
+            for (i, mode) in modes.into_iter().enumerate() {
+                app.set_routing_mode(mode).await.unwrap();
+                assert_eq!(live().http_enabled, system);
+                check_route(&app, &sinks, Some(forward), i).await;
+            }
+        }
+        // A third party changed the proxy between toggles. Do not overwrite it.
+        services.0.lock().unwrap().http_port = Some(1234);
+        let result = app
+            .stop_tun_locked(true, move || {
+                drop(daemon);
+                Ok(())
+            })
+            .await;
+        assert!(result.is_err());
+        assert_eq!(live().http_port, Some(1234));
+        app.stop_kernel().await.unwrap();
+        assert_eq!(live().http_port, Some(1234));
+    })
+    .await
+    .expect("timed out waiting for loopback traffic");
+}
+
+#[tokio::test]
+#[ignore = "requires NODAL_ROUTE_TEST_SING_BOX and local loopback sockets"]
+async fn real_tun_proxy_managed_dns_and_fake_ip() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app =
+        Orchestrator::open_with_paths(VaultPaths::from_root(dir.path().to_owned()).unwrap())
+            .unwrap();
+    app.proxy_backend = Arc::new(Services::default());
+    app.register_kernel(
+        "test".into(),
+        std::env::var("NODAL_ROUTE_TEST_SING_BOX").unwrap(),
+        KernelSource::CustomBinary,
+    )
+    .await
+    .unwrap();
+    let local = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut settings = app.get_settings().await;
+    settings.mixed_port = allocate_loopback_port().unwrap();
+    settings.sniff.enabled = false;
+    settings.tailscale.enabled = false;
+    settings.dns_override.enabled = true;
+    settings.dns_override.direct_dns = format!("192.0.2.53:{}", local.local_addr().unwrap().port());
+    settings.dns_override.remote_dns =
+        format!("192.0.2.53:{}", remote.local_addr().unwrap().port());
+    settings.dns_override.custom_hosts = vec![core_model::HostEntry {
+        domain: "probe.invalid".into(),
+        ips: vec!["127.0.0.99".into()],
+    }];
+    let raw = json!({"outbounds":[{"type":"direct","tag":"direct"}]});
+    app.import_profile_text("dns".into(), raw.to_string(), None)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(20), async {
+        for kind in [core_model::DnsMode::RealIp, core_model::DnsMode::FakeIp] {
+            settings.dns_override.mode = kind;
+            app.update_settings(settings.clone()).await.unwrap();
+            let (_, daemon, port) = start(&app, true).await;
+            for (id, mode) in [
+                (b'a', RoutingMode::Rule),
+                (b'b', RoutingMode::Global),
+                (b'c', RoutingMode::Direct),
+            ] {
+                app.set_routing_mode(mode).await.unwrap();
+                let mut health = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                let query = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x11nodalroute-health\x07invalid\x00\x00\x01\x00\x01";
+                health.write_u16(query.len() as u16).await.unwrap();
+                health.write_all(query).await.unwrap();
+                let mut reply = vec![0; health.read_u16().await.unwrap() as usize];
+                health.read_exact(&mut reply).await.unwrap();
+                assert!(reply.ends_with(&[192, 0, 2, 1]), "{reply:?}");
+                let (mut hosts, _) = query_dns(port, b'p').await;
+                let mut answer = vec![0; hosts.read_u16().await.unwrap() as usize];
+                hosts.read_exact(&mut answer).await.unwrap();
+                assert!(answer.ends_with(&[127, 0, 0, 99]));
+                if kind == core_model::DnsMode::FakeIp && mode == RoutingMode::Rule {
+                    let (mut dns, _) = query_dns(port, id).await;
+                    let mut answer = vec![0; dns.read_u16().await.unwrap() as usize];
+                    dns.read_exact(&mut answer).await.unwrap();
+                    let ip = &answer[answer.len() - 4..];
+                    assert!(ip[0] == 198 && (ip[1] == 18 || ip[1] == 19));
+                } else {
+                    check_dns(port, &local, &remote, mode == RoutingMode::Direct, id).await;
+                }
+            }
+            let snap = app
+                .stop_tun_locked(true, move || {
+                    drop(daemon);
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            assert!(!snap.kernel_ready && !snap.traffic_routed && !snap.tun_proxy_ready);
+        }
+    })
+    .await
+    .expect("DNS reply timed out");
+}
+
+#[tokio::test]
+#[ignore = "requires NODAL_ROUTE_TEST_SING_BOX and local loopback sockets"]
+async fn real_tun_policy_reload_preserves_open_streams() {
+    use crate::exit_protection::{Mode, Policy, Service};
+    let dir = tempfile::tempdir().unwrap();
+    let paths = VaultPaths::from_root(dir.path().to_owned()).unwrap();
+    let mut app = Orchestrator::open_with_paths(paths.clone()).unwrap();
+    app.proxy_backend = Arc::new(Services::default());
+    app.register_kernel(
+        "test".into(),
+        std::env::var("NODAL_ROUTE_TEST_SING_BOX").unwrap(),
+        KernelSource::CustomBinary,
+    )
+    .await
+    .unwrap();
+    let mut settings = app.get_settings().await;
+    settings.sniff.enabled = false;
+    settings.ai_core_stability = false;
+    settings.mixed_port = allocate_loopback_port().unwrap();
+    app.update_settings(settings).await.unwrap();
+    let sink = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let raw = json!({"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct","rules":[
+        {"domain_suffix":["openai.com","anthropic.com"],"action":"route","outbound":"direct","override_address":"127.0.0.1","override_port":sink.local_addr().unwrap().port()},
+        {"network":"tcp","action":"reject"}
+    ]}});
+    app.import_profile_text("guard".into(), raw.to_string(), None)
+        .await
+        .unwrap();
+    let (snap, daemon, _) = start(&app, false).await;
+    let port = app.effective_mixed_port().await;
+    async fn connect(port: u16, name: &str) -> TcpStream {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        stream
+            .write_all(
+                format!("CONNECT {name}:443 HTTP/1.1\r\nHost: {name}:443\r\n\r\n").as_bytes(),
+            )
+            .await
+            .unwrap();
+        stream
+    }
+    timeout(Duration::from_secs(22), async {
+        let mut original = connect(port, "api.openai.com").await;
+        let (mut peer, _) = sink.accept().await.unwrap();
+        let mut headers = [0u8; 1024];
+        let n = original.read(&mut headers).await.unwrap();
+        assert!(String::from_utf8_lossy(&headers[..n]).contains("200"));
+        let status = app.exit_protection().await;
+        assert!(status.tun_live_policy && !status.uncertain);
+        let policy = Policy {
+            mode: Mode::Confirm,
+            services: [Service::Openai].into(),
+        };
+        assert!(
+            app.set_exit_protection(policy.clone(), status.revision, false)
+                .await
+                .is_err()
+        );
+        let status = app
+            .set_exit_protection(policy.clone(), status.revision, true)
+            .await
+            .unwrap();
+        assert_eq!(status.applied, Some(policy));
+        assert!(app.allow_exit(status.route, Service::Openai).await.is_err());
+        assert_eq!(app.get_snapshot().await.tun, snap.tun);
+        let mut blocked = connect(port, "api.openai.com").await;
+        let _ = blocked.read(&mut headers).await;
+        assert!(
+            timeout(Duration::from_millis(100), sink.accept())
+                .await
+                .is_err()
+        );
+        let _allowed = connect(port, "api.anthropic.com").await;
+        let _ = sink.accept().await.unwrap();
+        let status = app
+            .set_exit_protection(
+                Policy {
+                    mode: Mode::Block,
+                    ..Default::default()
+                },
+                status.revision,
+                true,
+            )
+            .await
+            .unwrap();
+        let mut blocked = connect(port, "api.anthropic.com").await;
+        let _ = blocked.read(&mut headers).await;
+        assert!(
+            timeout(Duration::from_millis(100), sink.accept())
+                .await
+                .is_err()
+        );
+        let status = app
+            .set_exit_protection(Policy::default(), status.revision, true)
+            .await
+            .unwrap();
+        assert!(!status.uncertain);
+        let _again = connect(port, "api.openai.com").await;
+        let _ = sink.accept().await.unwrap();
+        original.write_all(b"open").await.unwrap();
+        let mut msg = [0u8; 4];
+        peer.read_exact(&mut msg).await.unwrap();
+        assert_eq!(&msg, b"open");
+        // Fail the final preference commit after the live switch. Both the
+        // loaded rule set and the displayed status must revert to Notify.
+        let preference = paths.root.join("ai-exit-policy.json");
+        std::fs::rename(&preference, paths.root.join("backup.json")).unwrap();
+        std::fs::create_dir(&preference).unwrap();
+        let block = Policy {
+            mode: Mode::Block,
+            ..Default::default()
+        };
+        assert!(
+            app.set_exit_protection(block.clone(), status.revision, true)
+                .await
+                .is_err()
+        );
+        let status = app.exit_protection().await;
+        assert_eq!(status.applied, Some(Policy::default()));
+        assert!(!status.uncertain);
+        let _rolled_back = connect(port, "api.openai.com").await;
+        let _ = sink.accept().await.unwrap();
+        let guard_file = app
+            .data
+            .read()
+            .await
+            .exit
+            .tun
+            .as_ref()
+            .unwrap()
+            .live_path
+            .clone()
+            .unwrap();
+        vault::save_json_atomic(&guard_file, &json!({"version":3,"rules":[]})).unwrap();
+        assert!(
+            app.set_exit_protection(block, status.revision, true)
+                .await
+                .is_err()
+        );
+        assert!(app.exit_protection().await.uncertain);
+        app.stop_tun_locked(false, move || {
+            drop(daemon);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(!guard_file.exists());
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn only_a_persistent_identity_mismatch_retires_the_session() {
+    let identity = Health::Degraded(TunIssue::Identity);
+    let mut streak = 0;
+    for expected in [identity, identity, Health::Replaced] {
+        let (next, result) = escalate(streak, identity);
+        assert_eq!(result, expected);
+        streak = next;
+    }
+    // A single healthy or different observation restarts the count.
+    for other in [Health::Ready, Health::Degraded(TunIssue::Interface)] {
+        assert_eq!(escalate(2, other), (0, other));
+    }
+    assert_eq!(escalate(0, identity), (1, identity));
+}
+
+// A TUN started without a verified controller must still notice that the
+// daemon exited, but a single missed sample must not end the session.
+#[tokio::test(start_paused = true)]
+async fn controllerless_session_detects_exit_after_two_gone_samples() {
+    use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
+    let dir = tempfile::TempDir::new().unwrap();
+    let app =
+        Orchestrator::open_with_paths(VaultPaths::from_root(dir.path().to_owned()).unwrap())
+            .unwrap();
+    // 0 = alive, 1 = one gone sample then alive, 2 = gone.
+    let phase = std::sync::Arc::new(AtomicU8::new(0));
+    let observed = phase.clone();
+    let inspect = move || {
+        let state = observed.load(SeqCst);
+        if state == 1 {
+            observed.store(0, SeqCst);
+        }
+        let up = state == 0;
+        TunComponentStatus {
+            provider: "launchd-singbox-tun".into(),
+            installed: true,
+            plist_path: String::new(),
+            running_pid: up.then_some(42),
+            active_utun: if up { vec!["utun-test".into()] } else { vec![] },
+            verified_binary_path: None,
+        }
+    };
+    let session = TunState::Active {
+        interface_name: "utun-test".into(),
+        stack: "mixed".into(),
+        provider: "launchd-singbox-tun".into(),
+        pid: Some(42),
+        mixed_port: Some(7890),
+        profile_id: None,
+    };
+    {
+        let mut data = app.data.write().await;
+        data.snapshot.tun = session.clone();
+        app.publish_locked(&mut data);
+        app.watch_tun_presence(&mut data, inspect);
+    }
+    let first = app.get_snapshot().await;
+    assert_eq!(first.tun_issue, Some(TunIssue::Unresponsive));
+    assert!(!first.tun_proxy_ready && !first.traffic_routed);
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    phase.store(1, SeqCst);
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    // The single gone sample was observed and did not end the session.
+    assert_eq!(phase.load(SeqCst), 0);
+    assert_eq!(app.get_snapshot().await.tun, session);
+    phase.store(2, SeqCst);
+    tokio::time::sleep(Duration::from_secs(13)).await;
+    let gone = app.get_snapshot().await;
+    assert!(matches!(gone.tun, TunState::ResidualDetected { .. }));
+    assert!(gone.tun_issue.is_none() && app.data.read().await.tun_tasks.is_empty());
+}

@@ -43,4 +43,4 @@ pub use profile::{
     SourceKind, SubscriptionUserInfo, TailscaleCoexistenceSettings, TunSettings,
     default_system_proxy_bypass, default_tun_exclude_cidrs,
 };
-pub use state::{KernelState, RoutingMode, RuntimeSnapshot, SystemProxyState, TunState};
+pub use state::{KernelState, RoutingMode, RuntimeSnapshot, SystemProxyState, TunIssue, TunState};

@@ -104,27 +104,43 @@ impl Orchestrator {
         let (epoch, mode, client, config, boundary, paths, initial_status) = {
             let g = self.data.read().await;
             g.profile(profile_id)?;
-            let (kernel, boundary, status) = match &g.snapshot.kernel {
-                KernelState::Running {
-                    profile_id: id,
-                    started_at,
-                    ..
-                } if id == profile_id => (
-                    g.active_kernel.as_ref(),
+            let (client, config, boundary, status) = match (&g.snapshot.tun, &g.snapshot.kernel) {
+                (
+                    TunState::Active {
+                        profile_id: Some(id),
+                        ..
+                    },
+                    _,
+                ) if id == profile_id && g.snapshot.tun_proxy_ready => (
+                    g.exit.tun_client.clone(),
+                    Some(g.paths.run_dir.join(format!("{id}.tun.json"))),
+                    g.route_changed_at,
+                    "unavailable",
+                ),
+                (TunState::Active { .. }, _) => (None, None, g.route_changed_at, "unavailable"),
+                (
+                    _,
+                    KernelState::Running {
+                        profile_id: id,
+                        started_at,
+                        ..
+                    },
+                ) if id == profile_id => (
+                    g.active_kernel.as_ref().map(|k| k.api_client.clone()),
+                    g.active_kernel.as_ref().map(|k| k.config_path.clone()),
                     g.route_changed_at.max(*started_at),
                     "unavailable",
                 ),
-                KernelState::Running { .. } => (None, g.route_changed_at, "other_profile"),
-                _ if matches!(g.snapshot.tun, TunState::Active { .. }) => {
-                    (None, g.route_changed_at, "unavailable")
+                (_, KernelState::Running { .. }) => {
+                    (None, None, g.route_changed_at, "other_profile")
                 }
-                _ => (None, g.route_changed_at, "offline"),
+                _ => (None, None, g.route_changed_at, "offline"),
             };
             (
                 g.eval_route,
                 g.snapshot.routing_mode,
-                kernel.map(|k| k.api_client.clone()),
-                kernel.map(|k| k.config_path.clone()),
+                client,
+                config,
                 boundary,
                 g.paths.clone(),
                 status,

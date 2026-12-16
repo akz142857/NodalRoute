@@ -30,3 +30,7 @@ nix.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
+
+[dev-dependencies]
+# Virtual time for health-loop tests.
+tokio = { workspace = true, features = ["test-util"] }

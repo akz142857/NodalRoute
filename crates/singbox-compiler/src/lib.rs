@@ -2,6 +2,7 @@ mod chain;
 pub mod clash_translator;
 pub mod diff_and_guard;
 mod internal_dns;
+pub mod ir;
 mod managed_dns;
 pub use internal_dns::{
     RuntimeProtectedDns, is_private_dns_name, is_protected_dns_name, protected_in_runtime,
@@ -11,7 +12,11 @@ pub use managed_dns::validate_dns_settings;
 pub mod js_sandbox;
 pub mod override_engine;
 pub mod rule_lab;
+pub mod shadowrocket;
 pub mod uri_parser;
+pub(crate) use ir::{rule_emitter, singbox_emitter};
+
+use std::path::Path;
 
 use core_model::profile::{TUN_IPV4, TUN_IPV6};
 use core_model::{
@@ -35,11 +40,22 @@ pub struct RuntimeInjection {
     pub routing_mode: RoutingMode,
 }
 
-/// Automatically detects whether raw text is sing-box JSON, Clash YAML, or URI subscription.
+#[derive(Debug, Clone, Default)]
+pub struct CompileOptions<'a> {
+    pub runtime: Option<&'a RuntimeInjection>,
+    pub previous_compiled: Option<&'a Value>,
+    pub rule_set_cache_dir: Option<&'a Path>,
+}
+
+/// Automatically detects whether raw text is sing-box JSON, Shadowrocket `.conf`,
+/// Clash YAML, or a URI subscription.
 pub fn detect_source_kind(raw: &str) -> SourceKind {
-    let trimmed = raw.trim();
+    let trimmed = raw.trim_start_matches('\u{feff}').trim();
     if trimmed.starts_with('{') {
         return SourceKind::SingBoxJson;
+    }
+    if shadowrocket::looks_like_shadowrocket_conf(trimmed) {
+        return SourceKind::ClashYaml;
     }
     if trimmed.contains("proxies:")
         || trimmed.contains("proxy-groups:")
@@ -47,16 +63,42 @@ pub fn detect_source_kind(raw: &str) -> SourceKind {
     {
         return SourceKind::ClashYaml;
     }
-    if trimmed.contains("vless://")
-        || trimmed.contains("vmess://")
-        || trimmed.contains("hy2://")
-        || trimmed.contains("hysteria2://")
-        || trimmed.contains("trojan://")
-        || trimmed.contains("ss://")
-        || trimmed.contains("tuic://")
-        || trimmed.contains("socks5://")
-        || trimmed.contains("socks://")
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("vless://")
+        || lower.contains("vmess://")
+        || lower.contains("hy2://")
+        || lower.contains("hysteria2://")
+        || lower.contains("hysteria://")
+        || lower.contains("trojan://")
+        || lower.contains("trojan-go://")
+        || lower.contains("ss://")
+        || lower.contains("ssr://")
+        || lower.contains("tuic://")
+        || lower.contains("anytls://")
+        || lower.contains("socks5://")
+        || lower.contains("socks5h://")
+        || lower.contains("socks://")
+        || lower.contains("shadowrocket://add/")
     {
+        return SourceKind::UriList;
+    }
+    // Plain HTTP/HTTPS proxy URI list (e.g. `http://user:pass@host:8080#tag`)
+    let mut http_proxy_lines = 0usize;
+    let mut all_http_proxy_lines = true;
+    for line in trimmed.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') || l.starts_with(';') || l.starts_with("//") {
+            continue;
+        }
+        let ll = l.to_ascii_lowercase();
+        if (ll.starts_with("http://") || ll.starts_with("https://")) && !ll.contains('<') {
+            http_proxy_lines += 1;
+        } else {
+            all_http_proxy_lines = false;
+            break;
+        }
+    }
+    if http_proxy_lines > 0 && all_http_proxy_lines {
         return SourceKind::UriList;
     }
     // Base64 URI list check (supports single-line and 76-col wrapped base64)
@@ -83,14 +125,42 @@ pub fn compile_profile(
     runtime: Option<&RuntimeInjection>,
     previous_compiled: Option<&Value>,
 ) -> RouteResult<CompilationOutput> {
+    compile_profile_with_options(
+        profile_id,
+        raw_source,
+        source_kind,
+        overrides,
+        settings,
+        CompileOptions {
+            runtime,
+            previous_compiled,
+            rule_set_cache_dir: None,
+        },
+    )
+}
+
+/// Compiles raw profile with explicit [`CompileOptions`] (including an optional offline local
+/// rule-set cache directory for synced Shadowrocket `.list` / `DOMAIN-SET` sources).
+pub fn compile_profile_with_options(
+    profile_id: &str,
+    raw_source: &str,
+    source_kind: SourceKind,
+    overrides: &[OverrideLayer],
+    settings: &AppSettings,
+    options: CompileOptions<'_>,
+) -> RouteResult<CompilationOutput> {
+    let runtime = options.runtime;
+    let previous_compiled = options.previous_compiled;
+    let rule_set_cache_dir = options.rule_set_cache_dir;
     let mut warnings = Vec::new();
 
     let (mut doc, default_origin) = match source_kind {
         SourceKind::SingBoxJson => {
-            let val: Value = serde_json::from_str(raw_source).map_err(|e| {
-                RouteError::new(FailureStage::ParseSource, "Invalid sing-box JSON profile")
-                    .with_detail(e.to_string())
-            })?;
+            let val: Value =
+                serde_json::from_str(raw_source.trim_start_matches('\u{feff}')).map_err(|e| {
+                    RouteError::new(FailureStage::ParseSource, "Invalid sing-box JSON profile")
+                        .with_detail(e.to_string())
+                })?;
             if !val.is_object() {
                 return Err(RouteError::new(
                     FailureStage::ParseSource,
@@ -105,8 +175,18 @@ pub fn compile_profile(
             )
         }
         SourceKind::ClashYaml => {
-            let (val, report) = clash_translator::translate_clash_yaml(raw_source)?;
-            warnings.extend(report.warnings);
+            let val = if shadowrocket::looks_like_shadowrocket_conf(raw_source) {
+                let (val, report) = shadowrocket::translate_shadowrocket_conf_with_cache(
+                    raw_source,
+                    rule_set_cache_dir,
+                )?;
+                warnings.extend(report.warnings);
+                val
+            } else {
+                let (val, report) = clash_translator::translate_clash_yaml(raw_source)?;
+                warnings.extend(report.warnings);
+                val
+            };
             (
                 val,
                 ProvenanceOrigin::TranslatedFromClash {
@@ -171,6 +251,16 @@ pub fn compile_profile(
         };
 
         match layer.kind {
+            OverrideKind::YamlPatch if shadowrocket::looks_like_shadowrocket_rules(&layer.content) => {
+                let ov_warnings = shadowrocket::apply_shadowrocket_rules_override_with_cache(
+                    &mut doc,
+                    &layer.content,
+                    &origin,
+                    &mut injected_rules,
+                    rule_set_cache_dir,
+                )?;
+                warnings.extend(ov_warnings);
+            }
             OverrideKind::YamlPatch | OverrideKind::JsonPatch => {
                 let patch = override_engine::parse_patch_text(&layer.content)?;
                 record_override_rule_signatures(&patch, &origin, &mut injected_rules);
@@ -2778,5 +2868,51 @@ rules:
         let ss = obs.iter().find(|o| o["tag"] == "SS").unwrap();
         assert_eq!(ss["server"], "198.51.100.3");
         assert_eq!(ss["password"], "p@ss");
+    }
+
+    #[test]
+    fn detects_and_compiles_shadowrocket_conf_and_rules_override_on_uri_profile() {
+        let bom_conf = "\u{feff}[General]\ndns-server = 223.5.5.5\n[Proxy]\nHK = ss, 198.51.100.9, 8388, encrypt-method=aes-256-gcm, password=pw\n[Rule]\nDOMAIN-SUFFIX,openai.com,PROXY\nFINAL,PROXY\n";
+        assert_eq!(detect_source_kind(bom_conf), SourceKind::ClashYaml);
+        let conf_out = compile_profile(
+            "sr-1",
+            bom_conf,
+            SourceKind::ClashYaml,
+            &[],
+            &AppSettings::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(diff_and_guard::verify_referential_integrity(&conf_out.compiled_json).is_ok());
+
+        let uri_sub = "vless://11111111-2222-3333-4444-555555555555@198.51.100.10:443?security=tls&sni=example.com#NodeA";
+        let layer = OverrideLayer {
+            id: "ov-sr".into(),
+            name: "SR Rules".into(),
+            scope: OverrideScope::Global,
+            profile_id: None,
+            kind: OverrideKind::YamlPatch,
+            enabled: true,
+            order: 0,
+            content: "DOMAIN-SUFFIX,anthropic.com,PROXY\nDOMAIN,ads.example.com,REJECT\n".into(),
+            remote_url: None,
+            updated_at: chrono::Utc::now(),
+        };
+        let uri_out = compile_profile(
+            "uri-1",
+            uri_sub,
+            SourceKind::UriList,
+            &[layer],
+            &AppSettings::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(diff_and_guard::verify_referential_integrity(&uri_out.compiled_json).is_ok());
+        assert!(uri_out.provenance.iter().any(|p| {
+            matches!(&p.origin, ProvenanceOrigin::GlobalOverride { layer_id, .. } if layer_id == "ov-sr")
+                && p.summary.contains("anthropic.com")
+        }));
     }
 }

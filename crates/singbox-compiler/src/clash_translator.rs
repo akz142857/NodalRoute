@@ -4,6 +4,13 @@ use core_model::{FailureStage, RouteError, RouteResult};
 use serde_json::{Map, Value, json};
 use serde_yaml_ng::Value as YamlValue;
 
+use crate::ir::{
+    ProxyNode, ProxyProtocol, RealityConfig, TlsConfig, TransportConfig, normalize_ss_plugin,
+    normalize_vless_flow, parse_mbps, parse_server_ports,
+};
+use crate::rule_emitter::{CommonMatchOutcome, populate_common_rule_matcher};
+use crate::singbox_emitter::{emit_proxy_node, sanitize_detours};
+
 #[derive(Debug, Default)]
 pub struct ClashTranslationReport {
     pub warnings: Vec<String>,
@@ -15,7 +22,8 @@ pub struct ClashTranslationReport {
 /// Translates a Clash / Mihomo YAML document into modern `sing-box` 1.12/1.13+ JSON
 /// while enforcing referential integrity (every outbound and rule_set reference resolves).
 pub fn translate_clash_yaml(yaml_text: &str) -> RouteResult<(Value, ClashTranslationReport)> {
-    let root: YamlValue = serde_yaml_ng::from_str(yaml_text).map_err(|e| {
+    let clean_yaml = yaml_text.trim_start_matches('\u{feff}');
+    let root: YamlValue = serde_yaml_ng::from_str(clean_yaml).map_err(|e| {
         RouteError::new(FailureStage::ParseSource, "Failed to parse Clash YAML")
             .with_detail(e.to_string())
     })?;
@@ -145,52 +153,7 @@ pub fn translate_clash_yaml(yaml_text: &str) -> RouteResult<(Value, ClashTransla
     let default_proxy_tag = primary_group_tag.unwrap_or_else(|| "direct".to_string());
 
     // Referential integrity & DAG acyclicity for `dialer-proxy` -> `detour`
-    let mut detour_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    for ob in &mut outbounds {
-        let own_tag = ob
-            .get("tag")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        if let Some(detour) = ob
-            .get("detour")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-        {
-            if detour == own_tag || !known_tags.contains(&detour) {
-                report.warnings.push(format!(
-                    "Removed invalid dialer-proxy/detour '{detour}' on outbound '{own_tag}'"
-                ));
-                if let Some(map) = ob.as_object_mut() {
-                    map.remove("detour");
-                }
-            } else {
-                // Check cycle via detour_map before accepting
-                let mut cur = detour.as_str();
-                let mut creates_cycle = false;
-                for _ in 0..=detour_map.len() {
-                    if cur == own_tag {
-                        creates_cycle = true;
-                        break;
-                    }
-                    match detour_map.get(cur) {
-                        Some(next) => cur = next.as_str(),
-                        None => break,
-                    }
-                }
-                if creates_cycle {
-                    report.warnings.push(format!(
-                        "Removed cyclic dialer-proxy/detour '{detour}' on outbound '{own_tag}'"
-                    ));
-                    if let Some(map) = ob.as_object_mut() {
-                        map.remove("detour");
-                    }
-                } else {
-                    detour_map.insert(own_tag, detour);
-                }
-            }
-        }
-    }
+    sanitize_detours(&mut outbounds, &known_tags, None, &mut report.warnings);
 
     // 2. Pre-register explicit rule-providers (sing-box native .srs only; warn on incompatible .mrs/yaml/text)
     let mut rule_sets: BTreeMap<String, Value> = BTreeMap::new();
@@ -349,308 +312,290 @@ fn translate_proxy(p: &serde_yaml_ng::Mapping) -> Result<Option<Value>, String> 
     let server = get_str(p, "server").ok_or_else(|| format!("Proxy '{name}' missing server"))?;
     let port = get_u16(p, "port").ok_or_else(|| format!("Proxy '{name}' missing port"))?;
 
-    let mut outbound = match p_type.as_str() {
+    let protocol = match p_type.as_str() {
         "vless" => {
             let uuid = get_str(p, "uuid").ok_or_else(|| format!("VLESS '{name}' missing uuid"))?;
-            let mut obj = json!({
-                "type": "vless",
-                "tag": name,
-                "server": server,
-                "server_port": port,
-                "uuid": uuid
-            });
-            if let Some(flow) = get_str(p, "flow")
-                && !flow.is_empty() {
-                    obj["flow"] = Value::String(flow);
-                }
-            if let Some(pe) = get_str(p, "packet-encoding") {
-                obj["packet_encoding"] = Value::String(pe);
+            let flow = get_str(p, "flow").and_then(|f| normalize_vless_flow(&f));
+            let has_reality = p
+                .get(YamlValue::from("reality-opts"))
+                .and_then(|v| v.as_mapping())
+                .and_then(|m| get_str(m, "public-key"))
+                .is_some();
+            let tls_on = get_bool(p, "tls").unwrap_or(false) || has_reality;
+            ProxyProtocol::Vless {
+                uuid,
+                flow,
+                packet_encoding: get_str(p, "packet-encoding"),
+                tls: tls_on.then(|| build_tls_ir(p)),
+                transport: build_transport_ir(p),
             }
-            if let Some(tls) = build_tls(p) {
-                obj["tls"] = tls;
-            }
-            if let Some(transport) = build_transport(p) {
-                obj["transport"] = transport;
-            }
-            obj
         }
         "hysteria2" => {
             let password = get_str(p, "password")
                 .ok_or_else(|| format!("Hysteria2 '{name}' missing password"))?;
-            let mut obj = json!({
-                "type": "hysteria2",
-                "tag": name,
-                "server": server,
-                "server_port": port,
-                "password": password
-            });
-            if let Some(up) = get_u64_mbps(p, "up") {
-                obj["up_mbps"] = json!(up);
+            let server_ports = get_str(p, "ports")
+                .or_else(|| get_str(p, "mport"))
+                .map(|raw| parse_server_ports(&raw))
+                .unwrap_or_default();
+            ProxyProtocol::Hysteria2 {
+                password,
+                up_mbps: get_u64_mbps(p, "up"),
+                down_mbps: get_u64_mbps(p, "down"),
+                server_ports,
+                obfs_type: get_str(p, "obfs"),
+                obfs_password: get_str(p, "obfs-password"),
+                tls: build_tls_ir(p),
             }
-            if let Some(down) = get_u64_mbps(p, "down") {
-                obj["down_mbps"] = json!(down);
-            }
-            if let Some(obfs) = get_str(p, "obfs") {
-                let mut o = json!({ "type": obfs });
-                if let Some(pw) = get_str(p, "obfs-password") {
-                    o["password"] = Value::String(pw);
-                }
-                obj["obfs"] = o;
-            }
-            if let Some(tls) = build_tls_force(p, true) {
-                obj["tls"] = tls;
-            }
-            obj
         }
-        "socks5" => {
-            let mut obj = json!({
-                "type": "socks",
-                "tag": name,
-                "server": server,
-                "server_port": port
-            });
-            if let Some(u) = get_str(p, "username") {
-                obj["username"] = Value::String(u);
-            }
-            if let Some(pw) = get_str(p, "password") {
-                obj["password"] = Value::String(pw);
-            }
-            if get_bool(p, "tls").unwrap_or(false)
-                && let Some(tls) = build_tls(p) {
-                    obj["tls"] = tls;
-                }
-            obj
-        }
-        "http" => {
-            let mut obj = json!({
-                "type": "http",
-                "tag": name,
-                "server": server,
-                "server_port": port
-            });
-            if let Some(u) = get_str(p, "username") {
-                obj["username"] = Value::String(u);
-            }
-            if let Some(pw) = get_str(p, "password") {
-                obj["password"] = Value::String(pw);
-            }
-            if get_bool(p, "tls").unwrap_or(false)
-                && let Some(tls) = build_tls(p) {
-                    obj["tls"] = tls;
-                }
-            obj
-        }
+        "hysteria" => ProxyProtocol::Hysteria {
+            auth_str: get_str(p, "auth-str").or_else(|| get_str(p, "auth_str")),
+            up_mbps: get_u64_mbps(p, "up").unwrap_or(50),
+            down_mbps: get_u64_mbps(p, "down").unwrap_or(100),
+            obfs: get_str(p, "obfs"),
+            tls: build_tls_ir(p),
+        },
+        "socks5" => ProxyProtocol::Socks {
+            username: get_str(p, "username"),
+            password: get_str(p, "password"),
+        },
+        "http" => ProxyProtocol::Http {
+            username: get_str(p, "username"),
+            password: get_str(p, "password"),
+            tls: get_bool(p, "tls").unwrap_or(false).then(|| build_tls_ir(p)),
+        },
         "ss" => {
             let method = get_str(p, "cipher").ok_or_else(|| format!("SS '{name}' missing cipher"))?;
             let password =
                 get_str(p, "password").ok_or_else(|| format!("SS '{name}' missing password"))?;
-            let mut obj = json!({
-                "type": "shadowsocks",
-                "tag": name,
-                "server": server,
-                "server_port": port,
-                "method": method,
-                "password": password
-            });
-            if get_bool(p, "udp-over-tcp").unwrap_or(false) {
-                obj["udp_over_tcp"] = Value::Bool(true);
+            let (plugin, plugin_opts) = extract_clash_ss_plugin(p);
+            ProxyProtocol::Shadowsocks {
+                method,
+                password,
+                udp_over_tcp: get_bool(p, "udp-over-tcp").unwrap_or(false),
+                plugin,
+                plugin_opts,
             }
-            obj
         }
         "trojan" => {
             let password =
                 get_str(p, "password").ok_or_else(|| format!("Trojan '{name}' missing password"))?;
-            let mut obj = json!({
-                "type": "trojan",
-                "tag": name,
-                "server": server,
-                "server_port": port,
-                "password": password
-            });
-            if let Some(tls) = build_tls_force(p, true) {
-                obj["tls"] = tls;
+            ProxyProtocol::Trojan {
+                password,
+                tls: build_tls_ir(p),
+                transport: build_transport_ir(p),
             }
-            if let Some(transport) = build_transport(p) {
-                obj["transport"] = transport;
-            }
-            obj
         }
         "vmess" => {
             let uuid = get_str(p, "uuid").ok_or_else(|| format!("VMess '{name}' missing uuid"))?;
             let security = get_str(p, "cipher").unwrap_or_else(|| "auto".to_string());
-            let mut obj = json!({
-                "type": "vmess",
-                "tag": name,
-                "server": server,
-                "server_port": port,
-                "uuid": uuid,
-                "security": security,
-                "alter_id": get_u16(p, "alterId").unwrap_or(0)
-            });
-            if let Some(tls) = build_tls(p) {
-                obj["tls"] = tls;
+            ProxyProtocol::Vmess {
+                uuid,
+                security,
+                alter_id: u64::from(get_u16(p, "alterId").unwrap_or(0)),
+                tls: get_bool(p, "tls").unwrap_or(false).then(|| build_tls_ir(p)),
+                transport: build_transport_ir(p),
             }
-            if let Some(transport) = build_transport(p) {
-                obj["transport"] = transport;
-            }
-            obj
         }
         "tuic" => {
             let uuid = get_str(p, "uuid").ok_or_else(|| format!("TUIC '{name}' missing uuid"))?;
             let password =
                 get_str(p, "password").ok_or_else(|| format!("TUIC '{name}' missing password"))?;
-            let mut obj = json!({
-                "type": "tuic",
-                "tag": name,
-                "server": server,
-                "server_port": port,
-                "uuid": uuid,
-                "password": password,
-                "congestion_control": get_str(p, "congestion-controller").unwrap_or_else(|| "bbr".to_string())
-            });
-            if let Some(tls) = build_tls_force(p, true) {
-                obj["tls"] = tls;
+            ProxyProtocol::Tuic {
+                uuid,
+                password,
+                congestion_control: get_str(p, "congestion-controller")
+                    .unwrap_or_else(|| "bbr".to_string()),
+                udp_relay_mode: get_str(p, "udp-relay-mode"),
+                zero_rtt_handshake: get_bool(p, "reduce-rtt").unwrap_or(false),
+                tls: build_tls_ir(p),
             }
-            obj
+        }
+        "anytls" => {
+            let password =
+                get_str(p, "password").ok_or_else(|| format!("AnyTLS '{name}' missing password"))?;
+            ProxyProtocol::AnyTls {
+                password,
+                tls: build_tls_ir(p),
+            }
         }
         other => {
             return Err(format!("Unsupported proxy protocol '{other}' for '{name}'"));
         }
     };
 
-    if let Some(dialer) = get_str(p, "dialer-proxy")
-        && !dialer.trim().is_empty()
-        && !dialer.trim().eq_ignore_ascii_case("DIRECT")
-    {
-        outbound["detour"] = Value::String(dialer.trim().to_string());
-    }
-
-    Ok(Some(outbound))
-}
-
-fn build_tls(p: &serde_yaml_ng::Mapping) -> Option<Value> {
-    build_tls_force(p, get_bool(p, "tls").unwrap_or(false))
-}
-
-fn build_tls_force(p: &serde_yaml_ng::Mapping, enabled: bool) -> Option<Value> {
-    if !enabled {
-        return None;
-    }
-    let mut tls = Map::new();
-    tls.insert("enabled".to_string(), Value::Bool(true));
-
-    if let Some(sni) = get_str(p, "servername").or_else(|| get_str(p, "sni")) {
-        tls.insert("server_name".to_string(), Value::String(sni));
-    }
-    let has_custom_ca = if let Some(ca_str) = get_str(p, "ca-str")
-        && !ca_str.trim().is_empty()
-    {
-        tls.insert("certificate".to_string(), Value::String(ca_str));
-        true
-    } else if let Some(ca_path) = get_str(p, "ca")
-        && !ca_path.trim().is_empty()
-    {
-        tls.insert("certificate_path".to_string(), Value::String(ca_path));
-        true
-    } else {
-        false
+    let node = ProxyNode {
+        tag: name,
+        server,
+        server_port: port,
+        detour: get_str(p, "dialer-proxy"),
+        protocol,
     };
-    let has_cert_fingerprint = get_str(p, "fingerprint")
-        .is_some_and(|fp| !fp.trim().is_empty());
+    Ok(Some(emit_proxy_node(&node)))
+}
+
+fn extract_clash_ss_plugin(p: &serde_yaml_ng::Mapping) -> (Option<String>, Option<String>) {
+    let Some(raw_plugin) = get_str(p, "plugin") else {
+        return (None, None);
+    };
+    let Some(plugin) = normalize_ss_plugin(&raw_plugin) else {
+        return (None, None);
+    };
+    let opts = p
+        .get("plugin-opts")
+        .and_then(|v| v.as_mapping())
+        .map(|opts| {
+            let mut parts = Vec::new();
+            match plugin {
+                "obfs-local" => {
+                    if let Some(mode) = get_str(opts, "mode") {
+                        parts.push(format!("obfs={mode}"));
+                    }
+                    if let Some(host) = get_str(opts, "host") {
+                        parts.push(format!("obfs-host={host}"));
+                    }
+                }
+                "v2ray-plugin" => {
+                    if let Some(mode) = get_str(opts, "mode") {
+                        parts.push(format!("mode={mode}"));
+                    }
+                    if get_bool(opts, "tls").unwrap_or(false) {
+                        parts.push("tls".to_string());
+                    }
+                    if let Some(host) = get_str(opts, "host") {
+                        parts.push(format!("host={host}"));
+                    }
+                    if let Some(path) = get_str(opts, "path") {
+                        parts.push(format!("path={path}"));
+                    }
+                }
+                _ => {}
+            }
+            parts.join(";")
+        })
+        .filter(|s| !s.is_empty());
+    (Some(plugin.to_string()), opts)
+}
+
+fn build_tls_ir(p: &serde_yaml_ng::Mapping) -> TlsConfig {
+    let certificate = get_str(p, "ca-str").filter(|s| !s.trim().is_empty());
+    let certificate_path = if certificate.is_none() {
+        get_str(p, "ca").filter(|s| !s.trim().is_empty())
+    } else {
+        None
+    };
+    let has_custom_ca = certificate.is_some() || certificate_path.is_some();
+    let has_cert_fingerprint = get_str(p, "fingerprint").is_some_and(|fp| !fp.trim().is_empty());
     // Clash Meta / Mihomo uses `fingerprint` (full X.509 cert SHA-256) to pin self-signed certs
     // even when `skip-cert-verify: false`. sing-box 1.14 does not yet support full-cert
     // `certificate_sha256` (only SPKI `certificate_public_key_sha256`), so enable `insecure`
     // unless a custom CA certificate was provided.
-    if get_bool(p, "skip-cert-verify").unwrap_or(false)
-        || (has_cert_fingerprint && !has_custom_ca)
-    {
-        tls.insert("insecure".to_string(), Value::Bool(true));
-    }
-    if let Some(alpn) = p.get(YamlValue::from("alpn")).and_then(|v| v.as_sequence()) {
-        let items: Vec<Value> = alpn
-            .iter()
-            .filter_map(|x| x.as_str().map(|s| Value::String(s.to_string())))
-            .collect();
-        if !items.is_empty() {
-            tls.insert("alpn".to_string(), Value::Array(items));
-        }
-    }
-    if let Some(fp) = get_str(p, "client-fingerprint") {
-        tls.insert("utls".to_string(), json!({ "enabled": true, "fingerprint": fp }));
-    }
-    if let Some(reality) = p
+    let insecure =
+        get_bool(p, "skip-cert-verify").unwrap_or(false) || (has_cert_fingerprint && !has_custom_ca);
+
+    let alpn = p
+        .get(YamlValue::from("alpn"))
+        .and_then(|v| v.as_sequence())
+        .map(|seq| {
+            seq.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let reality = p
         .get(YamlValue::from("reality-opts"))
         .and_then(|v| v.as_mapping())
-        && let Some(pk) = get_str(reality, "public-key") {
-            let mut r = json!({ "enabled": true, "public_key": pk });
-            if let Some(sid) = get_str(reality, "short-id") {
-                r["short_id"] = Value::String(sid);
-            }
-            tls.insert("reality".to_string(), r);
-        }
-    Some(Value::Object(tls))
+        .and_then(|r| {
+            let public_key = get_str(r, "public-key")?;
+            Some(RealityConfig {
+                public_key,
+                short_id: get_str(r, "short-id"),
+            })
+        });
+
+    TlsConfig {
+        server_name: get_str(p, "servername").or_else(|| get_str(p, "sni")),
+        insecure,
+        alpn,
+        certificate,
+        certificate_path,
+        utls_fingerprint: get_str(p, "client-fingerprint"),
+        reality,
+    }
 }
 
-fn build_transport(p: &serde_yaml_ng::Mapping) -> Option<Value> {
+fn build_transport_ir(p: &serde_yaml_ng::Mapping) -> Option<TransportConfig> {
     let net = get_str(p, "network")?.to_lowercase();
     match net.as_str() {
         "ws" => {
-            let mut obj = json!({ "type": "ws" });
+            let mut path = None;
+            let mut headers = BTreeMap::new();
             if let Some(ws) = p.get(YamlValue::from("ws-opts")).and_then(|v| v.as_mapping()) {
-                if let Some(path) = get_str(ws, "path") {
-                    obj["path"] = Value::String(path);
-                }
-                if let Some(headers) = ws.get(YamlValue::from("headers")).and_then(|v| v.as_mapping())
-                    && let Ok(json_h) = serde_json::to_value(headers) {
-                        obj["headers"] = json_h;
-                    }
+                path = get_str(ws, "path");
+                collect_yaml_headers(ws, &mut headers);
             }
-            Some(obj)
+            Some(TransportConfig::Ws { path, headers })
         }
         "grpc" => {
-            let mut obj = json!({ "type": "grpc" });
-            if let Some(grpc) = p.get(YamlValue::from("grpc-opts")).and_then(|v| v.as_mapping())
-                && let Some(svc) = get_str(grpc, "grpc-service-name") {
-                    obj["service_name"] = Value::String(svc);
-                }
-            Some(obj)
+            let service_name = p
+                .get(YamlValue::from("grpc-opts"))
+                .and_then(|v| v.as_mapping())
+                .and_then(|g| get_str(g, "grpc-service-name"));
+            Some(TransportConfig::Grpc { service_name })
         }
         "httpupgrade" => {
-            let mut obj = json!({ "type": "httpupgrade" });
+            let mut path = None;
+            let mut headers = BTreeMap::new();
             if let Some(ws) = p.get(YamlValue::from("ws-opts")).and_then(|v| v.as_mapping()) {
-                if let Some(path) = get_str(ws, "path") {
-                    obj["path"] = Value::String(path);
-                }
-                if let Some(headers) = ws.get(YamlValue::from("headers")).and_then(|v| v.as_mapping())
-                    && let Ok(json_h) = serde_json::to_value(headers) {
-                        obj["headers"] = json_h;
-                    }
+                path = get_str(ws, "path");
+                collect_yaml_headers(ws, &mut headers);
             }
-            Some(obj)
+            Some(TransportConfig::HttpUpgrade {
+                path,
+                host: None,
+                headers,
+            })
         }
         "h2" | "http" => {
-            let mut obj = json!({ "type": "http" });
+            let mut path = None;
+            let mut hosts = Vec::new();
             if let Some(h2) = p
                 .get(YamlValue::from("h2-opts"))
                 .or_else(|| p.get(YamlValue::from("http-opts")))
                 .and_then(|v| v.as_mapping())
             {
-                if let Some(path) = get_str(h2, "path") {
-                    obj["path"] = Value::String(path);
-                }
-                if let Some(hosts) = h2.get(YamlValue::from("host")).and_then(|v| v.as_sequence()) {
-                    let items: Vec<Value> = hosts
+                path = get_str(h2, "path");
+                if let Some(seq) = h2.get(YamlValue::from("host")).and_then(|v| v.as_sequence()) {
+                    hosts = seq
                         .iter()
-                        .filter_map(|x| x.as_str().map(|s| Value::String(s.to_string())))
+                        .filter_map(|x| x.as_str().map(str::to_string))
                         .collect();
-                    if !items.is_empty() {
-                        obj["host"] = Value::Array(items);
-                    }
                 }
             }
-            Some(obj)
+            Some(TransportConfig::Http { path, hosts })
         }
         _ => None,
+    }
+}
+
+fn collect_yaml_headers(map: &serde_yaml_ng::Mapping, out: &mut BTreeMap<String, String>) {
+    if let Some(headers) = map
+        .get(YamlValue::from("headers"))
+        .and_then(|v| v.as_mapping())
+    {
+        for (k, v) in headers {
+            if let Some(ks) = k.as_str() {
+                match v {
+                    YamlValue::String(s) => {
+                        out.insert(ks.to_string(), s.clone());
+                    }
+                    YamlValue::Number(n) => {
+                        out.insert(ks.to_string(), n.to_string());
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 }
 
@@ -721,19 +666,6 @@ enum RuleTranslation {
     Skip(Option<String>),
 }
 
-fn parse_port_range(raw: &str) -> Option<String> {
-    let (a, b) = raw.split_once('-')?;
-    if b.contains('-') {
-        return None;
-    }
-    let start: u16 = a.trim().parse().ok()?;
-    let end: u16 = b.trim().parse().ok()?;
-    if start > end {
-        return None;
-    }
-    Some(format!("{start}:{end}"))
-}
-
 fn translate_rule(
     rule_str: &str,
     default_proxy: &str,
@@ -788,104 +720,25 @@ fn translate_rule(
     let outbound = map_target(raw_target);
 
     let mut obj = Map::new();
-    match r_type.as_str() {
-        "DOMAIN" => {
-            obj.insert("domain".to_string(), json!([payload]));
-        }
-        "DOMAIN-SUFFIX" => {
-            obj.insert("domain_suffix".to_string(), json!([payload]));
-        }
-        "DOMAIN-KEYWORD" => {
-            obj.insert("domain_keyword".to_string(), json!([payload]));
-        }
-        "DOMAIN-REGEX" => {
-            obj.insert("domain_regex".to_string(), json!([payload]));
-        }
-        "IP-CIDR" | "IP-CIDR6" => {
-            obj.insert("ip_cidr".to_string(), json!([payload]));
-        }
-        "SRC-IP-CIDR" => {
-            obj.insert("source_ip_cidr".to_string(), json!([payload]));
-        }
-        "NETWORK" => {
-            obj.insert("network".to_string(), json!([payload.to_lowercase()]));
-        }
-        "DST-PORT" => {
-            if let Some(range) = parse_port_range(payload) {
-                obj.insert("port_range".to_string(), json!([range]));
-            } else if let Ok(p) = payload.parse::<u16>() {
-                obj.insert("port".to_string(), json!([p]));
-            } else {
-                return RuleTranslation::Skip(Some(format!("Invalid DST-PORT rule: {rule_str}")));
-            }
-        }
-        "SRC-PORT" => {
-            if let Some(range) = parse_port_range(payload) {
-                obj.insert("source_port_range".to_string(), json!([range]));
-            } else if let Ok(p) = payload.parse::<u16>() {
-                obj.insert("source_port".to_string(), json!([p]));
-            } else {
-                return RuleTranslation::Skip(Some(format!("Invalid SRC-PORT rule: {rule_str}")));
-            }
-        }
-        "PROCESS-NAME" => {
-            obj.insert("process_name".to_string(), json!([payload]));
-        }
-        "PROCESS-PATH" => {
-            obj.insert("process_path".to_string(), json!([payload]));
-        }
-        "GEOIP" => {
-            let code = payload.to_lowercase();
-            if code == "lan" || code == "private" {
-                obj.insert("ip_is_private".to_string(), Value::Bool(true));
-            } else {
-                let tag = format!("geoip-{code}");
-                rule_sets.entry(tag.clone()).or_insert_with(|| {
-                    let mut rs = json!({
-                        "tag": tag,
-                        "type": "remote",
-                        "format": "binary",
-                        "url": format!("https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/{tag}.srs")
-                    });
-                    if default_proxy != "direct" {
-                        rs["http_client"] = json!({ "detour": default_proxy });
-                    }
-                    rs
-                });
-                obj.insert("rule_set".to_string(), json!([tag]));
-            }
-        }
-        "GEOSITE" => {
-            let site = payload.to_lowercase();
-            let tag = format!("geosite-{site}");
-            rule_sets.entry(tag.clone()).or_insert_with(|| {
-                let mut rs = json!({
-                    "tag": tag,
-                    "type": "remote",
-                    "format": "binary",
-                    "url": format!("https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/{tag}.srs")
-                });
-                if default_proxy != "direct" {
-                    rs["http_client"] = json!({ "detour": default_proxy });
+    match populate_common_rule_matcher(&r_type, payload, default_proxy, rule_sets, &mut obj) {
+        CommonMatchOutcome::Matched => {}
+        CommonMatchOutcome::Skip(warn) => return RuleTranslation::Skip(warn),
+        CommonMatchOutcome::Unhandled => match r_type.as_str() {
+            "RULE-SET" => {
+                if rule_sets.contains_key(payload) {
+                    obj.insert("rule_set".to_string(), json!([payload]));
+                } else {
+                    return RuleTranslation::Skip(Some(format!(
+                        "Skipped RULE-SET '{payload}' because no compatible .srs provider was defined"
+                    )));
                 }
-                rs
-            });
-            obj.insert("rule_set".to_string(), json!([tag]));
-        }
-        "RULE-SET" => {
-            if rule_sets.contains_key(payload) {
-                obj.insert("rule_set".to_string(), json!([payload]));
-            } else {
+            }
+            other => {
                 return RuleTranslation::Skip(Some(format!(
-                    "Skipped RULE-SET '{payload}' because no compatible .srs provider was defined"
+                    "Skipped unsupported Clash rule type '{other}': {rule_str}"
                 )));
             }
-        }
-        other => {
-            return RuleTranslation::Skip(Some(format!(
-                "Skipped unsupported Clash rule type '{other}': {rule_str}"
-            )));
-        }
+        },
     }
 
     if is_reject {
@@ -1058,9 +911,7 @@ fn get_u16(m: &serde_yaml_ng::Mapping, k: &str) -> Option<u16> {
 }
 
 fn get_u64_mbps(m: &serde_yaml_ng::Mapping, k: &str) -> Option<u64> {
-    let s = get_str(m, k)?;
-    let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse::<u64>().ok()
+    parse_mbps(&get_str(m, k)?)
 }
 
 fn get_bool(m: &serde_yaml_ng::Mapping, k: &str) -> Option<bool> {

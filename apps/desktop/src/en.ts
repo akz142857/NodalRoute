@@ -1,5 +1,10 @@
 // UI copy only. Keep subscription content, logs and protocol values verbatim.
 export const english = {
+  "请先还原系统代理并停止内核。": "Restore the system proxy and stop the core first.",
+  "此版本没有适用于 Windows x64 的更新包。": "No update is available for Windows x64 in this release.",
+  "请从安装目录打开 NodalRoute 后再更新。": "Open NodalRoute from its installation folder and try again.",
+  "将关闭 Windows 系统代理，包括其他工具配置的代理。": "This will turn off the Windows system proxy, including proxies set by other apps.",
+  "复制 PowerShell 代理环境变量": "Copy PowerShell proxy environment variables",
   "恶意代码": "Malware",
   "机房 / 数据中心": "Hosting / Data center",
   "住宅 / 宽带 ISP": "Residential / ISP",

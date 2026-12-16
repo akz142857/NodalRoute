@@ -1,3 +1,4 @@
+import { primaryKey } from "../platform";
 import { tr, useLanguage } from "../interface";
 import { memo, useEffect, useRef, useState } from "react";
 import type {
@@ -65,7 +66,7 @@ export const ActivityPage = memo(function ActivityPage({
   useEffect(() => {
     if (!visible) return;
     const find = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || !event.metaKey || event.altKey || event.ctrlKey || event.shiftKey ||
+      if (event.defaultPrevented || !primaryKey(event) || event.altKey || event.shiftKey ||
           event.isComposing || event.keyCode === 229 || event.key.toLowerCase() !== "f" ||
           document.querySelector('dialog:modal, .activity [role="menu"]')) return;
       const input = root.current?.querySelector<HTMLInputElement>(".act-search input");

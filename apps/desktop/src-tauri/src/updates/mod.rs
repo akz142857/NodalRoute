@@ -329,7 +329,9 @@ pub async fn install_app_update(window: WebviewWindow) -> Result<(), &'static st
 pub async fn open_app_releases(window: WebviewWindow) -> Result<(), &'static str> {
     main_window(&window)?;
     #[cfg(windows)]
-    let opener = std::path::PathBuf::from(std::env::var_os("SystemRoot").ok_or("missing Windows folder")?).join("explorer.exe");
+    let opener =
+        std::path::PathBuf::from(std::env::var_os("SystemRoot").ok_or("missing Windows folder")?)
+            .join("explorer.exe");
     #[cfg(not(windows))]
     let opener = "/usr/bin/open";
     let status = tokio::process::Command::new(opener)

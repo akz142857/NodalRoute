@@ -15,6 +15,9 @@ use std::time::Duration;
 use core_model::{FailureStage, IpGeoSummary, RouteError, RouteResult};
 use serde_json::Value;
 
+#[cfg(windows)]
+pub const PROBE_USER_AGENT: &str = concat!("NodalRoute-Probe/", env!("CARGO_PKG_VERSION"), " (Windows)");
+#[cfg(not(windows))]
 pub const PROBE_USER_AGENT: &str = concat!("NodalRoute-Probe/", env!("CARGO_PKG_VERSION"), " (macOS)");
 
 // These endpoints return small metadata documents, never throughput payloads.

@@ -180,8 +180,10 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let mut child = Command::new("cmd")
-            .args(["/C", "clip"])
+        use std::os::windows::process::CommandExt;
+        let system = std::env::var_os("SystemRoot").ok_or("Missing Windows folder")?;
+        let mut child = Command::new(Path::new(&system).join("System32/clip.exe"))
+            .creation_flags(0x08000000)
             .stdin(Stdio::piped())
             .spawn()
             .map_err(|e| format!("Failed launching clip: {e}"))?;
@@ -488,8 +490,10 @@ pub async fn rebuild_tray_menu(
     // System proxy & TUN check items
     let sys_active = matches!(snap.system_proxy, SystemProxyState::Active { .. });
     let proxy_changed = matches!(snap.system_proxy, SystemProxyState::Conflict { .. });
+    #[cfg(not(windows))]
     let tun_active = matches!(snap.tun, TunState::Active { .. });
     let sys_enabled = snap.kernel_ready || sys_active;
+    #[cfg(not(windows))]
     let tun_enabled = snap.active_profile_id.is_some() || tun_active;
 
     if proxy_changed {
@@ -506,6 +510,7 @@ pub async fn rebuild_tray_menu(
     ) {
         let _ = menu.append(&item);
     }
+    #[cfg(not(windows))]
     if let Ok(item) = CheckMenuItem::with_id(
         app,
         "toggle_tun",

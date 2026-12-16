@@ -523,7 +523,7 @@ mod tests {
     use super::*;
 
     #[test]
-#[cfg(unix)]
+    #[cfg(unix)]
     fn private_fallback_is_atomic_and_rejects_symlinks() {
         use std::os::unix::fs::{PermissionsExt, symlink};
         let vault = tempfile::tempdir().unwrap();

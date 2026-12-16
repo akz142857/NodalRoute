@@ -729,6 +729,56 @@ mod tests {
         assert!(verify_archive(b"abc", None).is_err());
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "uses the pinned upstream Windows archive on disposable CI runners"]
+    async fn windows_official_core_lifecycle() {
+        use crate::{
+            ManagedKernelProcess, allocate_loopback_port, generate_session_secret,
+            preflight_check_config,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let asset = format!("sing-box-1.14.9-{}", current_arch_suffix());
+        let bytes = std::fs::read(std::env::var_os("NODALROUTE_TEST_ARCHIVE").unwrap()).unwrap();
+        verify_archive(
+            &bytes,
+            Some("sha256:51fe912f6b357aca1863a747e9e521603c922fdc1557eecbef5f1271186c76f1"),
+        )
+        .unwrap();
+        let core = extract_and_verify_archive(dir.path(), "1.14.9", &asset, &bytes).unwrap();
+        assert_eq!(
+            kernel_sha256(&dir.path().join(KERNEL_FILENAME)).unwrap(),
+            core.sha256
+        );
+        let port = allocate_loopback_port().unwrap();
+        let controller = format!("127.0.0.1:{}", allocate_loopback_port().unwrap());
+        let secret = generate_session_secret();
+        let config = dir.path().join("test config.json");
+        let doc = serde_json::json!({
+            "inbounds":[{"type":"mixed","listen":"127.0.0.1","listen_port":port}],
+            "outbounds":[{"type":"direct"}],
+            "experimental":{"clash_api":{"external_controller":controller,"secret":secret}}
+        });
+        std::fs::write(&config, doc.to_string()).unwrap();
+        let binary = PathBuf::from(core.path);
+        preflight_check_config(&binary, &config).await.unwrap();
+        let mut process = ManagedKernelProcess::spawn_and_probe(
+            "windows-test".into(),
+            binary,
+            config,
+            dir.path().into(),
+            controller,
+            secret,
+            port,
+        )
+        .await
+        .unwrap();
+        assert!(process.pid().is_some());
+        process.shutdown().await.unwrap();
+        assert!(process.pid().is_none());
+        assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_ok());
+    }
+
     #[test]
     fn selects_non_legacy_macos_arm64_asset() {
         let release = json!({

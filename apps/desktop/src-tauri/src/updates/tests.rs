@@ -7,6 +7,15 @@ use tauri_plugin_updater::UpdaterExt;
 use super::*;
 
 fn updater(current: &str, exe: &Path, key: Option<String>) -> tauri_plugin_updater::Updater {
+    build_updater(current, exe, key, None)
+}
+
+fn build_updater(
+    current: &str,
+    exe: &Path,
+    key: Option<String>,
+    target: Option<&str>,
+) -> tauri_plugin_updater::Updater {
     let mut ctx = mock_context(noop_assets());
     let config: serde_json::Value =
         serde_json::from_str(include_str!("../../tauri.conf.json")).unwrap();
@@ -17,6 +26,9 @@ fn updater(current: &str, exe: &Path, key: Option<String>) -> tauri_plugin_updat
         .build(ctx)
         .unwrap();
     let mut builder = app.updater_builder().executable_path(exe);
+    if let Some(target) = target {
+        builder = builder.target(target);
+    }
     if let Some(key) = key {
         builder = builder.pubkey(key);
     }
@@ -32,12 +44,14 @@ fn stable_only_and_no_untrusted_download_locations() {
     );
     let release = |version: &str, url: &str| {
         let entry = json!({"url":url, "signature":"placeholder"});
-        let value =
-            json!({"version":version, "platforms":{"darwin-aarch64":entry, "darwin-x86_64":entry, "windows-x86_64":entry}});
+        let value = json!({"version":version, "platforms":{"darwin-aarch64":entry, "darwin-x86_64":entry, "windows-x86_64":entry}});
         source::select(&client, &serde_json::to_vec(&value).unwrap())
     };
     #[cfg(windows)]
-    let url = format!("{}/download/v1.2.0/NodalRoute_1.2.0_x64-setup.exe", source::RELEASES);
+    let url = format!(
+        "{}/download/v1.2.0/NodalRoute_1.2.0_x64-setup.exe",
+        source::RELEASES
+    );
     #[cfg(not(windows))]
     let url = format!("{}/download/v1.2.0/NodalRoute.app.tar.gz", source::RELEASES);
     for v in ["1.0.0", "1.1.0", "1.1.0+other", "1.2.0-rc.1"] {
@@ -175,4 +189,47 @@ fn signed_archive_round_trip() {
         info.as_dictionary().unwrap()["CFBundleShortVersionString"].as_string(),
         Some(update.version.as_str())
     );
+}
+
+/// On a signing host, verify the exact release bytes with the embedded key.
+/// The disposable Windows runner also exercises NSIS handoff using a test key.
+#[test]
+#[ignore = "requires a signed Windows installer"]
+fn signed_windows_installer() {
+    let out = std::path::PathBuf::from(std::env::var_os("NODALROUTE_UPDATE_DIR").unwrap());
+    let key = std::env::var("NODALROUTE_TEST_PUBLIC_KEY").ok();
+    let exe = std::env::current_exe().unwrap();
+    let client = build_updater("0.0.0", &exe, key.clone(), Some("windows-x86_64"));
+    let manifest = fs::read(out.join("latest-windows.json")).unwrap();
+    let update = client
+        .restore_update(serde_json::from_slice(&manifest).unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(update.version, env!("CARGO_PKG_VERSION"));
+    let name = format!("NodalRoute_{}_x64-setup.exe", update.version);
+    let url = format!("{}/download/v{}/{}", source::RELEASES, update.version, name);
+    assert_eq!(update.download_url.as_str(), url);
+    let mut bytes = fs::read(out.join(&name)).unwrap();
+    assert!(bytes.len() <= source::MAX_PACKAGE);
+    assert_eq!(
+        fs::read_to_string(out.join(format!("{name}.sig")))
+            .unwrap()
+            .trim(),
+        update.signature
+    );
+    update.verify(&bytes).unwrap();
+    let mut wrong = update.clone();
+    wrong.version = "99.0.0".into();
+    assert!(wrong.verify(&bytes).is_err());
+    bytes[0] ^= 1;
+    assert!(update.verify(&bytes).is_err());
+    bytes[0] ^= 1;
+    #[cfg(windows)]
+    if key.is_some() && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
+        let client = updater("0.0.0", &exe, key);
+        let candidate = source::select(&client, &manifest).unwrap().unwrap();
+        package::validate(&bytes, &candidate.version, "com.claycosmos.nodalroute").unwrap();
+        candidate.install(&bytes).unwrap();
+        panic!("successful NSIS handoff must exit the test process");
+    }
 }

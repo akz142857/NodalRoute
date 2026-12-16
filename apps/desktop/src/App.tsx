@@ -1,3 +1,4 @@
+import { isWindows, modifier, primaryKey, shortcut } from "./platform";
 import { ConfirmSheet } from "./components/ConfirmSheet";
 import { tr, useLanguage } from "./interface";
 import { proxyChangeSummary, recoveryMessage, runningSession, useIpPrivacy, useRuntimeSnapshot } from "./runtime";
@@ -112,7 +113,7 @@ const PageLoadingFallback = () => (
   </div>
 );
 
-const mainNavItems = [
+const mainNavItems = ([
   { key: "overview", label: "全局概览", kbd: "⌘1", icon: <LayoutDashboard className="h-4 w-4" /> },
   { key: "proxies", label: "代理节点", kbd: "⌘2", icon: <Network className="h-4 w-4" /> },
   { key: "subscriptions", label: "订阅服务", kbd: "⌘3", icon: <FileText className="h-4 w-4" /> },
@@ -121,7 +122,7 @@ const mainNavItems = [
   { key: "local", label: "本地网络", kbd: "⌘6", icon: <Radar className="h-4 w-4" /> },
   { key: "activity", label: "网络活动", kbd: "⌘7", icon: <Activity className="h-4 w-4" /> },
   { key: "exit", label: "出口保护", kbd: "⌘9", icon: <ShieldHalf className="h-4 w-4" /> },
-] as const;
+] as const).filter(item => !isWindows || item.key !== "local");
 
 const buddyTab = { key: "buddies", label: "路由伙伴", kbd: "⌘8" } as const;
 const navShortcuts = [...mainNavItems, buddyTab];
@@ -318,6 +319,7 @@ export default function App() {
     let unNav: (() => void) | undefined;
 
     const refreshLocalOverview = () => {
+      if (isWindows) return;
       api
         .getLocalOverviewBundle()
         .then((bundle) => {
@@ -426,7 +428,7 @@ export default function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (settingsOpenRef.current || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       // Allow ⌘K to toggle CommandPalette closed even while its modal dialog is open.
-      if (cmdOpenRef.current && e.metaKey && !e.repeat && !e.altKey && !e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === "k") {
+      if (cmdOpenRef.current && primaryKey(e) && !e.repeat && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setCmdOpen(false);
         return;
@@ -436,10 +438,10 @@ export default function App() {
         setCmdOpen(false);
         return;
       }
-      if (e.key === "Meta" && !cmdHoldTimer.current) {
+      if (e.key === modifier && !cmdHoldTimer.current) {
         cmdHoldTimer.current = window.setTimeout(() => setShowKeycaps(true), 120);
       }
-      if (!e.metaKey || e.repeat || e.altKey || e.ctrlKey || e.shiftKey) return;
+      if (!primaryKey(e) || e.repeat || e.altKey || e.shiftKey) return;
 
       const lower = e.key.toLowerCase();
       const target = navShortcuts.find(item => item.kbd === `⌘${lower}`);
@@ -465,7 +467,7 @@ export default function App() {
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.key === "Meta") clearKeycaps();
+      if (e.key === modifier) clearKeycaps();
     };
 
     window.addEventListener("keydown", onKeyDown);
@@ -772,7 +774,7 @@ export default function App() {
                     if (item.key === "buddies" && active && buddy) choose(buddy.id);
                     else goTab(item.key);
                   }}
-                  aria-keyshortcuts={`Meta+${item.kbd.slice(1)}`}
+                  aria-keyshortcuts={`${modifier}+${item.kbd.slice(1)}`}
                   aria-current={active ? "page" : undefined}
                   className={`flex h-8 w-full items-center justify-between rounded-lg px-2.5 text-[13px] font-medium transition ${
                     active
@@ -792,7 +794,7 @@ export default function App() {
                       showKeycaps ? "opacity-80" : "opacity-0"
                     }`}
                   >
-                    {item.kbd}
+                    {shortcut(item.kbd)}
                   </span>
                 </button>
               );
@@ -854,7 +856,7 @@ export default function App() {
             <button
               ref={settingsButton}
               onClick={openSettings}
-              aria-keyshortcuts="Meta+,"
+              aria-keyshortcuts={modifier + "+,"}
               className="flex h-8 w-full items-center justify-between rounded-lg px-2.5 text-[13px] font-medium text-[var(--ds-text-secondary)] hover:bg-black/5 hover:text-[var(--ds-text-primary)] dark:hover:bg-white/8"
             >
               <span className="flex items-center gap-2.5">
@@ -862,7 +864,7 @@ export default function App() {
                 {tr("偏好设置")}
               </span>
               <span className={`mono text-[10px] ${showKeycaps ? "opacity-80" : "opacity-0"}`}>
-                ⌘,
+                {shortcut("⌘,")}
               </span>
             </button>
           </div>
@@ -904,14 +906,14 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setCmdOpen(true)}
-                aria-keyshortcuts="Meta+K"
+                aria-keyshortcuts={modifier + "+K"}
                 title={tr("打开命令面板 (⌘K)")}
                 className="hig-toolbar-search mr-1"
               >
                 <Search aria-hidden="true" className="h-[13px] w-[13px] opacity-80" />
                 <span>{tr("搜索")}</span>
                 <kbd className="mono ml-1 rounded bg-black/6 px-1 py-0.5 text-[10px] leading-none text-[var(--ds-text-secondary)] dark:bg-white/10">
-                  ⌘K
+                  {shortcut("⌘K")}
                 </kbd>
               </button>
 
@@ -975,7 +977,7 @@ export default function App() {
               localNetSummary={localNetSummary}
               tailscaleSummary={tailscaleSummary}
               stealthSummary={stealthSummary}
-              onGoLocalNetwork={openLocalNetwork}
+              onGoLocalNetwork={isWindows ? undefined : openLocalNetwork}
             />
           </div>
 
@@ -1129,7 +1131,7 @@ export default function App() {
               section: tr("页面导航"),
               label: tr("前往 {0}", tr(item.label)),
               keywords: item.key,
-              shortcut: item.kbd,
+              shortcut: shortcut(item.kbd),
               icon: item.icon,
               run: () => goTab(item.key),
             })),
@@ -1171,7 +1173,7 @@ export default function App() {
             {
               id: "copy-proxy-env",
               section: tr("VPN 快捷控制"),
-              label: tr("复制终端代理环境变量 (export https_proxy / all_proxy)"),
+              label: isWindows ? tr("复制 PowerShell 代理环境变量") : tr("复制终端代理环境变量 (export https_proxy / all_proxy)"),
               keywords: tr("env export proxy clipboard 环境变量 复制"),
               run: () => {
                 api
@@ -1263,7 +1265,7 @@ export default function App() {
               section: tr("系统与应急"),
               label: tr("打开偏好设置"),
               keywords: tr("settings preferences 设置"),
-              shortcut: "⌘,",
+              shortcut: shortcut("⌘,"),
               run: openSettings,
             },
             {
@@ -1288,7 +1290,7 @@ export default function App() {
               danger: true,
               run: () => requestPanicReset(),
             },
-          ],
+          ].filter(item => !isWindows || (item.id !== "toggle-tun" && !item.id.startsWith("local-"))),
           [
             language,
             navItems,
@@ -1349,7 +1351,7 @@ export default function App() {
           </>
         }
       >
-        <p className="text-[13px]">{tr("关闭 macOS 系统代理并停止 NodalRoute 的 TUN。其他工具配置的系统代理也可能被关闭。")}</p>
+        <p className="text-[13px]">{isWindows ? tr("将关闭 Windows 系统代理，包括其他工具配置的代理。") : tr("关闭 macOS 系统代理并停止 NodalRoute 的 TUN。其他工具配置的系统代理也可能被关闭。")}</p>
         {resetError && <p role="alert" className="mt-3 text-[13px] text-[var(--ds-red)]">{resetError}</p>}
       </AppleSheet>
 

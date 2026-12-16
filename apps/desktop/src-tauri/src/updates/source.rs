@@ -91,7 +91,10 @@ pub(super) fn select(updater: &Updater, bytes: &[u8]) -> Result<Option<Update>, 
     })?;
     if let Some(candidate) = &update {
         #[cfg(windows)]
-        let expected = format!("{RELEASES}/download/v{0}/NodalRoute_{0}_x64-setup.exe", candidate.version);
+        let expected = format!(
+            "{RELEASES}/download/v{0}/NodalRoute_{0}_x64-setup.exe",
+            candidate.version
+        );
         #[cfg(not(windows))]
         let expected = format!(
             "{RELEASES}/download/v{}/NodalRoute.app.tar.gz",

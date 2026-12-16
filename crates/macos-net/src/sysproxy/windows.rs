@@ -215,4 +215,22 @@ fn windows_proxy_roundtrip() {
     assert_eq!(during.http_port, Some(57890));
     assert!(during.http_enabled && during.https_enabled && !during.pac_enabled);
     assert!(!path.exists());
+
+    // Simulate another application's change. Restore must relinquish ownership.
+    controller.enable_system_proxy(&path, &[], 57890).unwrap();
+    let mut outside = query().unwrap();
+    manage(&mut outside, 57891);
+    NativeSystemProxyBackend
+        .apply_service_proxy(Some(&during), &outside)
+        .unwrap();
+    let changed = query().unwrap();
+    let report = controller.restore_from_ledger(&path).unwrap();
+    let preserved = query().unwrap();
+    NativeSystemProxyBackend
+        .apply_service_proxy(Some(&preserved), &before)
+        .unwrap();
+    assert_eq!(query().unwrap(), before);
+    assert!(!report.conflicts.is_empty());
+    assert_eq!(changed, preserved);
+    assert_eq!(preserved.http_port, Some(57891));
 }

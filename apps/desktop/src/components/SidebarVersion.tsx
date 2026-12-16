@@ -1,3 +1,4 @@
+import { isWindows } from "../platform";
 import type { AppUpdateController } from "../hooks/useAppUpdate";
 import { tr } from "../interface";
 
@@ -9,7 +10,7 @@ export function SidebarVersion({ update, onOpen }: { update: AppUpdateController
   ].join(" · ");
 
   return (
-    <div data-tauri-drag-region className="flex h-[48px] shrink-0 items-center pl-[84px] pr-1.5">
+    <div data-tauri-drag-region className={`flex h-[48px] shrink-0 items-center pr-1.5 ${isWindows ? "pl-3" : "pl-[84px]"}`}>
       <button type="button" onClick={onOpen} title={label} aria-label={label}
         className="flex h-6 min-w-0 items-center gap-[3px] rounded-md text-[11px] font-medium tracking-tight text-[var(--ds-text-secondary)] hover:bg-[var(--ds-row-hover)] hover:text-[var(--ds-text-primary)]">
         <span className="truncate">v{currentVersion}</span>

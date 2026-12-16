@@ -1,8 +1,10 @@
+#[cfg(unix)]
 use std::process::Command;
 
 use chrono::Utc;
 use core_model::{CheckStatus, DoctorCheckItem, DoctorReport, RuntimeSnapshot};
 
+#[cfg(unix)]
 fn detect_wifi_bsd_device() -> String {
     if let Ok(out) = Command::new("/usr/sbin/networksetup")
         .arg("-listallhardwareports")
@@ -16,9 +18,7 @@ fn detect_wifi_bsd_device() -> String {
             if let Some(port) = trimmed.strip_prefix("Hardware Port:") {
                 is_wifi = port.to_ascii_lowercase().contains("wi-fi")
                     || port.to_ascii_lowercase().contains("airport");
-            } else if is_wifi
-                && let Some(dev) = trimmed.strip_prefix("Device:")
-            {
+            } else if is_wifi && let Some(dev) = trimmed.strip_prefix("Device:") {
                 let dev = dev.trim();
                 if !dev.is_empty() {
                     return dev.to_string();
@@ -29,6 +29,12 @@ fn detect_wifi_bsd_device() -> String {
     "en0".to_string()
 }
 
+#[cfg(windows)]
+pub fn current_wifi_ssid() -> Option<String> {
+    None
+}
+
+#[cfg(unix)]
 /// Reads the current Wi-Fi SSID on macOS if connected.
 pub fn current_wifi_ssid() -> Option<String> {
     let dev = detect_wifi_bsd_device();
@@ -78,7 +84,11 @@ pub fn inspect(
         } else {
             Warning
         },
-        "已启用网络服务且存在 IPv4 默认接口",
+        if cfg!(windows) {
+            "WinINet"
+        } else {
+            "已启用网络服务且存在 IPv4 默认接口"
+        },
         if !has_network {
             "无法确认活动网络服务"
         } else {
@@ -188,39 +198,43 @@ pub fn inspect(
         hint,
     );
 
-    let dns = read_scutil_dns_summary();
-    check(
-        "dns",
-        "系统 DNS 配置",
-        if dns.is_empty() { Warning } else { Pass },
-        "存在解析器，连通性需单独验证",
-        if dns.is_empty() {
-            "无法确认解析器配置"
-        } else {
-            &dns
-        },
-        None,
-    );
+    #[cfg(unix)]
+    {
+        let dns = read_scutil_dns_summary();
+        check(
+            "dns",
+            "系统 DNS 配置",
+            if dns.is_empty() { Warning } else { Pass },
+            "存在解析器，连通性需单独验证",
+            if dns.is_empty() {
+                "无法确认解析器配置"
+            } else {
+                &dns
+            },
+            None,
+        );
 
-    let utuns = list_active_utun_with_ipv4();
-    let (status, actual) = match (&snapshot.tun, utuns) {
-        (_, None) => (Warning, "无法读取网卡状态"),
-        (TunState::Active { interface_name, .. }, Some(list)) if list.contains(interface_name) => {
-            (Pass, "已找到对应网卡和 IPv4 地址")
-        }
-        (TunState::Active { .. }, _) => (Error, "未找到对应网卡或 IPv4 地址"),
-        (TunState::Disabled, _) => (Pass, "本应用未启用 TUN"),
-        _ => (Warning, "请检查虚拟网卡状态"),
-    };
-    check(
-        "tun",
-        "TUN 虚拟网卡",
-        status,
-        "网卡名称和运行状态一致",
-        actual,
-        None,
-    );
-
+        let utuns = list_active_utun_with_ipv4();
+        let (status, actual) = match (&snapshot.tun, utuns) {
+            (_, None) => (Warning, "无法读取网卡状态"),
+            (TunState::Active { interface_name, .. }, Some(list))
+                if list.contains(interface_name) =>
+            {
+                (Pass, "已找到对应网卡和 IPv4 地址")
+            }
+            (TunState::Active { .. }, _) => (Error, "未找到对应网卡或 IPv4 地址"),
+            (TunState::Disabled, _) => (Pass, "本应用未启用 TUN"),
+            _ => (Warning, "请检查虚拟网卡状态"),
+        };
+        check(
+            "tun",
+            "TUN 虚拟网卡",
+            status,
+            "网卡名称和运行状态一致",
+            actual,
+            None,
+        );
+    }
     let overall = if checks.iter().any(|c| c.status == CheckStatus::Error) {
         CheckStatus::Error
     } else if checks.iter().any(|c| c.status == CheckStatus::Warning) {
@@ -271,6 +285,7 @@ pub fn owned(
         })
 }
 
+#[cfg(unix)]
 fn read_scutil_dns_summary() -> String {
     let Ok(out) = Command::new("scutil").arg("--dns").output() else {
         return String::new();
@@ -295,6 +310,7 @@ fn read_scutil_dns_summary() -> String {
     servers.join(", ")
 }
 
+#[cfg(unix)]
 fn list_active_utun_with_ipv4() -> Option<Vec<String>> {
     let out = Command::new("ifconfig").output().ok()?;
     if !out.status.success() {

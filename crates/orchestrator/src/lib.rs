@@ -1858,6 +1858,9 @@ impl Orchestrator {
     }
 
     pub async fn enable_tun(&self) -> RouteResult<RuntimeSnapshot> {
+        if cfg!(windows) {
+            return Err(RouteError::new(FailureStage::TunStart, "TUN is unavailable on Windows"));
+        }
         let _op = self.op_lock.lock().await;
         if matches!(self.snapshot_rx.borrow().tun, TunState::Active { .. }) {
             return Ok(self.get_snapshot().await);

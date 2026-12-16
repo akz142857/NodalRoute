@@ -65,6 +65,20 @@ export function linkExpiry(health: LinkHealth) {
   return Date.parse(health.checked_at) + (health.condition === "checking" ? 20_000 : 90_000);
 }
 
+/** Next wall-clock delay (ms) until either relative-time copy changes or `expires` is crossed. */
+export function nextLinkTickMs(health: LinkHealth | null, state: string, now: number, expires: number) {
+  if (!health || !expires) return 0;
+  const remaining = expires - now + 1;
+  if (remaining <= 0) return 0;
+  // Only healthy samples display formatRelativeTime; other states only transition at expiry.
+  if (state !== "healthy") return remaining;
+  const elapsed = now - Date.parse(health.checked_at);
+  if (!Number.isFinite(elapsed)) return remaining;
+  if (elapsed < 15_000) return Math.min(remaining, Math.max(50, 15_000 - elapsed + 50));
+  if (elapsed < 60_000) return Math.min(remaining, Math.min(10_000, Math.max(50, 60_000 - elapsed + 50)));
+  return remaining;
+}
+
 // Runtime and evaluation snapshots can arrive in either order. A port can
 // belong to a new process before the corresponding monitor event arrives.
 function sameSession({ tun, tun_proxy_ready, kernel }: RuntimeSnapshot, { port, source }: LinkHealth) {

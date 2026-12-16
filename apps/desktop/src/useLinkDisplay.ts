@@ -2,36 +2,63 @@ import { useEffect, useState } from "react";
 import { formatRelativeTime } from "./api";
 import { useEvalState } from "./evalStore";
 import { tr, useExperience, useLanguage } from "./interface";
-import { linkExpiry, linkState, linkQuality } from "./quality";
+import { linkExpiry, linkState, linkQuality, nextLinkTickMs } from "./quality";
 import { tunWarning } from "./runtime";
 import type { RuntimeSnapshot } from "./types";
+
+function useLinkClock(visible: boolean, health: ReturnType<typeof useEvalState>["linkHealth"], state: string, expires: number) {
+  const [, tick] = useState(0);
+  useEffect(() => {
+    if (!visible || !expires) return;
+    let timer: number | undefined;
+    const schedule = () => {
+      window.clearTimeout(timer);
+      if (document.hidden) return;
+      const delay = nextLinkTickMs(health, state, Date.now(), expires);
+      if (delay > 0) {
+        timer = window.setTimeout(() => {
+          tick(n => n + 1);
+          schedule();
+        }, delay);
+      }
+    };
+    const onVisibility = () => {
+      if (!document.hidden) {
+        tick(n => n + 1);
+        schedule();
+      } else {
+        window.clearTimeout(timer);
+      }
+    };
+    schedule();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [visible, health, state, expires]);
+}
+
+export function useLinkComparison(snapshot: RuntimeSnapshot, visible = true) {
+  const { linkHealth: health, linkEnabled, instance, linkCheck } = useEvalState();
+  const now = Date.now();
+  const state = linkState(snapshot, linkEnabled, health, now, instance);
+  const expires = health && state === health.condition ? linkExpiry(health) : 0;
+  // Comparison text has no relative-time seconds; only wake on expiry.
+  useLinkClock(visible, health, state === "healthy" ? "comparison" : state, expires);
+  const tun = snapshot.tun.status === "active";
+  const direct = snapshot.routing_mode === "direct";
+  return expires && state !== "unknown" && !tun && !direct ? linkCheck : null;
+}
 
 export function useLinkDisplay(snapshot: RuntimeSnapshot, visible = true) {
   useLanguage();
   const policy = useExperience();
   const { linkHealth: health, linkEnabled, instance, linkCheck } = useEvalState();
-  const [, tick] = useState(0);
   const now = Date.now();
   const state = linkState(snapshot, linkEnabled, health, now, instance);
   const expires = health && state === health.condition ? linkExpiry(health) : 0;
-  useEffect(() => {
-    if (!visible || !expires) return;
-    let timer: number | undefined;
-    const sync = () => {
-      window.clearTimeout(timer);
-      if (!document.hidden) {
-        tick(n => n + 1);
-        const remaining = expires - Date.now() + 1;
-        if (remaining > 0) timer = window.setTimeout(sync, Math.min(10_000, remaining));
-      }
-    };
-    sync();
-    document.addEventListener("visibilitychange", sync);
-    return () => {
-      window.clearTimeout(timer);
-      document.removeEventListener("visibilitychange", sync);
-    };
-  }, [visible, expires]);
+  useLinkClock(visible, health, state, expires);
 
   const direct = snapshot.routing_mode === "direct";
   const tun = snapshot.tun.status === "active";

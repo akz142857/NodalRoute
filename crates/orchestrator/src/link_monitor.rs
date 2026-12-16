@@ -7,8 +7,27 @@ use core_model::probe::{LinkCheck, LinkCondition, LinkHealth, LinkSource, LinkSt
 use hyper_util::client::legacy::connect::HttpInfo;
 use singbox_compiler::exit_protection::PathKind;
 use singbox_manager::clash_api::ProbeConnection;
-use std::{collections::HashMap, net::SocketAddr, time::Duration};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
 use tokio::time::{Instant, sleep, timeout};
+
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(6);
+const CLIENT_REUSE_GUARD: Duration = Duration::from_secs(7);
+
+fn host_matches(observed: &str, expected: &str) -> bool {
+    observed.trim_end_matches('.').eq_ignore_ascii_case(expected)
+}
+
+fn ip_matches(observed: &str, expected: IpAddr) -> bool {
+    observed
+        .parse::<IpAddr>()
+        .ok()
+        .map(|ip| ip.to_canonical())
+        == Some(expected.to_canonical())
+}
 
 #[derive(Clone, Copy)]
 struct Target {
@@ -58,6 +77,7 @@ impl OrchestratorData {
 
     pub(super) fn reset_link(&mut self) {
         self.link_epoch = self.link_epoch.wrapping_add(1);
+        let _ = self.link_epoch_tx.send(self.link_epoch);
         self.link_check = None;
         self.link_health = self.link_port().and_then(|port| {
             let source = match (&self.snapshot.tun, &self.snapshot.kernel) {
@@ -124,9 +144,14 @@ impl LinkPaths {
             rules.iter().find(|r| {
                 r["clash_mode"] == "global"
                     && (r["action"].is_null() || r["action"] == "route")
+                    && (r["invert"].is_null() || r["invert"] == false)
                     && r.as_object().is_some_and(|obj| {
-                        obj.keys()
-                            .all(|key| matches!(key.as_str(), "clash_mode" | "action" | "outbound"))
+                        obj.keys().all(|key| {
+                            matches!(
+                                key.as_str(),
+                                "clash_mode" | "action" | "outbound" | "invert"
+                            )
+                        })
                     })
             })?["outbound"]
                 .as_str()
@@ -155,18 +180,19 @@ impl Request {
             m.network.eq_ignore_ascii_case("tcp")
                 && m.destination_port == 443
                 && m.source_port == self.local.port()
-                && m.source_ip.parse() == Ok(self.local.ip())
+                && ip_matches(&m.source_ip, self.local.ip())
                 && if tun {
                     inbound.eq_ignore_ascii_case("tun")
                         && match m.host.as_deref() {
-                            Some("") | None => {
-                                m.destination_ip.as_deref().and_then(|s| s.parse().ok())
-                                    == Some(self.remote.ip())
-                            }
-                            Some(host) => host.eq_ignore_ascii_case(self.host),
+                            Some("") | None => m
+                                .destination_ip
+                                .as_deref()
+                                .is_some_and(|ip| ip_matches(ip, self.remote.ip())),
+                            Some(host) => host_matches(host, self.host),
                         }
                 } else {
-                    inbound.eq_ignore_ascii_case("mixed") && m.host.as_deref() == Some(self.host)
+                    inbound.eq_ignore_ascii_case("mixed")
+                        && m.host.as_deref().is_some_and(|h| host_matches(h, self.host))
                 }
         });
         let chain = matched.next()?.chains.as_deref()?;
@@ -174,22 +200,39 @@ impl Request {
     }
 }
 
-struct Clients {
-    routed: reqwest::Client,
+struct ClientSlot {
+    client: reqwest::Client,
+    last_used: Option<Instant>,
+}
+
+impl ClientSlot {
+    fn is_fresh(&self, now: Instant) -> bool {
+        self.last_used
+            .is_none_or(|used| now.saturating_duration_since(used) >= CLIENT_REUSE_GUARD)
+    }
+}
+
+/// Reuses TLS root stores across polls and route switches while proving zero
+/// stale pooled-socket reuse: `POOL_IDLE_TIMEOUT (6s) < CLIENT_REUSE_GUARD (7s)`.
+#[derive(Default)]
+struct ClientCache {
+    routed_key: Option<(u16, Option<String>)>,
+    routed: [Option<ClientSlot>; 2],
     direct: Option<reqwest::Client>,
 }
 
-impl Clients {
-    fn new(port: u16, interface: Option<&str>, compare: bool) -> Option<Self> {
-        let base = || {
-            reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(4))
-        };
-        // Keep this round's sockets open until the single /connections read.
-        // Expire them before the next poll. A retry uses a fresh client.
-        let mut builder = base().pool_idle_timeout(Duration::from_secs(6));
+impl ClientCache {
+    fn base_builder() -> reqwest::ClientBuilder {
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(4))
+    }
+
+    fn build_routed(port: u16, interface: Option<&str>) -> Option<reqwest::Client> {
+        // Keep this round's sockets open until the single /connections read,
+        // and expire them before CLIENT_REUSE_GUARD allows slot reuse.
+        let mut builder = Self::base_builder().pool_idle_timeout(POOL_IDLE_TIMEOUT);
         if let Some(interface) = interface {
             // A normal system request could miss the tunnel. Never silently
             // fall back to the default interface when binding isn't supported.
@@ -205,14 +248,72 @@ impl Clients {
         } else {
             builder = builder.proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).ok()?);
         }
-        Some(Self {
-            routed: builder.build().ok()?,
-            direct: if compare && interface.is_none() {
-                base().pool_max_idle_per_host(0).build().ok()
-            } else {
-                None
-            },
-        })
+        builder.build().ok()
+    }
+
+    fn acquire(
+        &mut self,
+        port: u16,
+        interface: Option<&str>,
+        need_direct: bool,
+        now: Instant,
+    ) -> Option<(usize, reqwest::Client, Option<reqwest::Client>)> {
+        let key_matches = self
+            .routed_key
+            .as_ref()
+            .is_some_and(|(p, iface)| *p == port && iface.as_deref() == interface);
+        if !key_matches {
+            self.routed_key = Some((port, interface.map(str::to_owned)));
+            self.routed = [None, None];
+        }
+        let slot_idx = if self.routed[0].as_ref().is_some_and(|s| s.is_fresh(now)) {
+            0
+        } else if self.routed[1].as_ref().is_some_and(|s| s.is_fresh(now)) {
+            1
+        } else {
+            // Prefer replacing an empty or older slot.
+            let target = match (&self.routed[0], &self.routed[1]) {
+                (None, _) => 0,
+                (_, None) => 1,
+                (Some(a), Some(b)) if a.last_used <= b.last_used => 0,
+                _ => 1,
+            };
+            let client = Self::build_routed(port, interface)?;
+            self.routed[target] = Some(ClientSlot {
+                client,
+                last_used: None,
+            });
+            target
+        };
+        let routed = self.routed[slot_idx].as_ref()?.client.clone();
+        let direct = if need_direct && interface.is_none() {
+            if self.direct.is_none() {
+                self.direct = Self::base_builder().pool_max_idle_per_host(0).build().ok();
+            }
+            self.direct.clone()
+        } else {
+            None
+        };
+        Some((slot_idx, routed, direct))
+    }
+
+    fn mark_used(&mut self, slot_idx: usize, at: Instant) {
+        if let Some(slot) = self.routed[slot_idx].as_mut() {
+            slot.last_used = Some(at);
+        }
+    }
+}
+
+/// Stamps `last_used` even if `tokio::select!` cancels `monitor_route` mid-probe,
+/// proving zero stale socket reuse across route switches under cancellation.
+struct SlotUseGuard<'a> {
+    cache: &'a mut ClientCache,
+    slot_idx: usize,
+}
+
+impl Drop for SlotUseGuard<'_> {
+    fn drop(&mut self) {
+        self.cache.mark_used(self.slot_idx, Instant::now());
     }
 }
 
@@ -230,6 +331,9 @@ async fn request(client: &reqwest::Client, target: Target) -> Probe {
         return Probe::Unavailable;
     };
     if response.status().as_u16() != target.status {
+        return Probe::Inconclusive;
+    }
+    if response.content_length().is_some_and(|n| n > 8192) {
         return Probe::Inconclusive;
     }
     let Some(info) = response.extensions().get::<HttpInfo>() else {
@@ -340,6 +444,7 @@ fn evaluate(
         PathKind::Proxy
     };
     let mut direct = false;
+    let mut proxy_seen = false;
     let primary = match mode {
         RoutingMode::Rule => paths.rule.as_ref(),
         RoutingMode::Global => paths.global.as_ref(),
@@ -362,6 +467,7 @@ fn evaluate(
             continue;
         }
         direct |= kind == PathKind::Direct;
+        proxy_seen |= kind == PathKind::Proxy;
         if kind == wanted {
             let measured = Outcome {
                 measurement: Some(Measurement {
@@ -383,7 +489,7 @@ fn evaluate(
     if let Some(verified) = fallback {
         return verified;
     }
-    Outcome::empty(if direct {
+    Outcome::empty(if direct && !proxy_seen {
         LinkCondition::DirectOnly
     } else {
         LinkCondition::Unverified
@@ -437,37 +543,49 @@ impl History {
     }
 }
 
-impl Orchestrator {
-    async fn link_changed(&self, epoch: u64) {
-        let mut rx = self.watch_eval_state();
-        while self.data.read().await.link_epoch == epoch {
-            if rx.changed().await.is_err() {
-                return;
-            }
+enum SampleStatus {
+    Ready(Outcome),
+    /// Transient contention (e.g. operation lock held during startup/settings).
+    Deferred,
+    /// Policy-denied targets or unsupported TUN interface binding.
+    Ineligible,
+}
+
+/// Sleep for `total`, waking in <=5s slices so macOS sleep/wake or wall-clock
+/// jumps are detected promptly without busy-looping for short durations.
+async fn sleep_with_wake_check(total: Duration) -> bool {
+    let mono_start = Instant::now();
+    let wall_start = Utc::now();
+    let mut remaining = total;
+    while !remaining.is_zero() {
+        let step = remaining.min(Duration::from_secs(5));
+        sleep(step).await;
+        remaining = remaining.saturating_sub(step);
+        let mono_ms = mono_start.elapsed().as_millis() as i64;
+        let wall_ms = (Utc::now() - wall_start).num_milliseconds();
+        if (wall_ms - mono_ms).abs() > 4_000 {
+            return false;
         }
     }
+    true
+}
 
-    async fn link_allowed(&self, epoch: u64, port: u16, target: Target) -> bool {
-        let Ok((_, Some(active))) = self.public_probe_context(target.host).await else {
-            return false;
-        };
-        let data = self.data.read().await;
-        active == port
-            && data.link_epoch == epoch
-            && data.link_port() == Some(port)
-            && data.check_ai_probe(Some(target.host), Some(port)).is_ok()
+impl Orchestrator {
+    async fn link_changed(&self, epoch: u64) {
+        let mut rx = self.link_epoch_tx.subscribe();
+        let _ = rx.wait_for(|&current| current != epoch).await;
     }
 
     async fn sample_link(
         &self,
         epoch: u64,
-        clients: &mut Option<Clients>,
+        cache: &mut ClientCache,
         checks: Checks,
-    ) -> Option<Outcome> {
+    ) -> SampleStatus {
         let (port, mode, interface, controller, paths) = {
             let data = self.data.read().await;
             if data.link_epoch != epoch {
-                return None;
+                return SampleStatus::Deferred;
             }
             let (interface, plan) = match &data.snapshot.tun {
                 TunState::Active { interface_name, .. } => {
@@ -475,11 +593,17 @@ impl Orchestrator {
                 }
                 _ => (None, data.exit.user.as_ref()),
             };
+            let Some(port) = data.link_port() else {
+                return SampleStatus::Deferred;
+            };
+            let Ok(controller) = data.proxy_client() else {
+                return SampleStatus::Deferred;
+            };
             (
-                data.link_port()?,
+                port,
                 data.snapshot.routing_mode,
                 interface,
-                data.proxy_client().ok()?,
+                controller,
                 plan.map(|p| p.link_paths.clone()),
             )
         };
@@ -487,7 +611,7 @@ impl Orchestrator {
             timeout(Duration::from_secs(1), tun_session::mixed_ready(port)).await,
             Ok(Some(()))
         ) {
-            return Some(Outcome::empty(LinkCondition::PortUnavailable));
+            return SampleStatus::Ready(Outcome::empty(LinkCondition::PortUnavailable));
         }
         let tun = interface.is_some();
         let compare = !tun && mode != RoutingMode::Direct;
@@ -496,27 +620,44 @@ impl Orchestrator {
         } else {
             GOOGLE
         };
-        // public_probe_context uses try_lock. Check sequentially to avoid self contention.
-        let a = checks.health && self.link_allowed(epoch, port, first).await;
-        let b = checks.health && self.link_allowed(epoch, port, CLOUDFLARE).await;
-        let apple = checks.comparison && compare && self.link_allowed(epoch, port, APPLE).await;
-        if (checks.health && !a && !b) || (!checks.health && !apple) {
-            return None;
+        let requested = [
+            checks.health.then_some(first.host),
+            checks.health.then_some(CLOUDFLARE.host),
+            (checks.comparison && compare).then_some(APPLE.host),
+        ];
+        // Single batched DNS/context check (1 op_lock, 1 stat per config file).
+        let Ok((_, active_port, mut allowed)) = self.public_probe_hosts(requested).await else {
+            return SampleStatus::Deferred;
+        };
+        if active_port != Some(port) {
+            return SampleStatus::Deferred;
         }
-        if clients.is_none() {
-            *clients = Clients::new(port, interface.as_deref(), compare);
-        }
-        let clients = clients.as_ref()?;
-        // Any of the previous checks can yield across a route or settings change.
         {
             let data = self.data.read().await;
             if data.link_epoch != epoch || data.link_port() != Some(port) {
-                return None;
+                return SampleStatus::Deferred;
+            }
+            for (slot, host) in allowed.iter_mut().zip(requested) {
+                if *slot
+                    && host.is_some_and(|h| data.check_ai_probe(Some(h), Some(port)).is_err())
+                {
+                    *slot = false;
+                }
             }
         }
+        let [a, b, apple] = allowed;
+        if (checks.health && !a && !b) || (!checks.health && !apple) {
+            return SampleStatus::Ineligible;
+        }
+        let Some((slot_idx, routed, direct_client)) =
+            cache.acquire(port, interface.as_deref(), apple, Instant::now())
+        else {
+            return SampleStatus::Ineligible;
+        };
+        let _slot_guard = SlotUseGuard { cache, slot_idx };
         let pair = async {
-            if apple && let Some(direct) = &clients.direct {
-                let (d, p) = tokio::join!(request(direct, APPLE), request(&clients.routed, APPLE));
+            if apple && let Some(direct) = &direct_client {
+                let (d, p) = tokio::join!(request(direct, APPLE), request(&routed, APPLE));
                 return classify(d, p);
             }
             None
@@ -525,9 +666,9 @@ impl Orchestrator {
             if !checks.health {
                 return Outcome::empty(LinkCondition::Unknown);
             }
-            let probe = async |allowed, target| {
-                if allowed {
-                    request(&clients.routed, target).await
+            let probe = async |ok, target| {
+                if ok {
+                    request(&routed, target).await
                 } else {
                     Probe::Inconclusive
                 }
@@ -547,16 +688,28 @@ impl Orchestrator {
             let Some(paths) = paths else {
                 return Outcome::empty(LinkCondition::Unverified);
             };
-            let Ok(Ok(rows)) =
-                timeout(Duration::from_secs(1), controller.probe_connections()).await
+            let mut ports = [0u16; 2];
+            let mut port_count = 0;
+            for p in [&one, &two] {
+                if let Probe::VerifiedResponse(req) = p {
+                    ports[port_count] = req.local.port();
+                    port_count += 1;
+                }
+            }
+            let Ok(Ok(rows)) = timeout(
+                Duration::from_secs(1),
+                controller.probe_connections_for(&ports[..port_count]),
+            )
+            .await
             else {
                 return Outcome::empty(LinkCondition::Unverified);
             };
             evaluate(mode, tun, &[one, two], &rows, &paths)
         };
         let (mut result, comparison) = tokio::join!(measure, pair);
+        drop(_slot_guard);
         result.comparison = comparison;
-        Some(result)
+        SampleStatus::Ready(result)
     }
 
     async fn publish_link(&self, epoch: u64, history: &mut History, result: Option<Outcome>) {
@@ -567,8 +720,8 @@ impl Orchestrator {
         let Some(health) = data.link_health.as_mut() else {
             return;
         };
-        // A busy operation lock isn't a network result. Keep the last
-        // sample, including its original expiry, until we can try again.
+        // An ineligible probe transitions initial Checking -> Unknown, while
+        // preserving an existing sample's original expiry on later polls.
         let result = match result {
             Some(result) => result,
             None if health.condition == LinkCondition::Checking => {
@@ -587,48 +740,49 @@ impl Orchestrator {
         self.publish_eval_locked(&mut data);
     }
 
-    async fn monitor_route(&self, epoch: u64) {
+    async fn monitor_route(&self, epoch: u64, cache: &mut ClientCache) {
         // Coalesce bursts of network/selector changes, with no polling when stopped.
         sleep(Duration::from_millis(600)).await;
-        let mut clients = None;
-        // Separate pools guarantee a fresh TCP/TLS connection for a retry
-        // without rebuilding the TLS root store every time a site is down.
-        let mut retry_clients = None;
         let mut history = History::default();
         loop {
-            let started = Utc::now();
-            let mut result = self.sample_link(epoch, &mut clients, Checks::ALL).await;
-            if let Some(first) = result {
-                let retry = first.retry();
-                result = Some(if retry.health || retry.comparison {
-                    sleep(Duration::from_secs(3)).await;
-                    first.confirm(self.sample_link(epoch, &mut retry_clients, retry).await)
-                } else {
-                    first
-                });
-            }
+            let mono_started = Instant::now();
+            let wall_started = Utc::now();
+            let sample = self.sample_link(epoch, cache, Checks::ALL).await;
+            let final_sample = match sample {
+                SampleStatus::Ready(first) => {
+                    let retry = first.retry();
+                    if retry.health || retry.comparison {
+                        sleep(Duration::from_secs(3)).await;
+                        let second = match self.sample_link(epoch, cache, retry).await {
+                            SampleStatus::Ready(outcome) => Some(outcome),
+                            SampleStatus::Deferred | SampleStatus::Ineligible => None,
+                        };
+                        SampleStatus::Ready(first.confirm(second))
+                    } else {
+                        SampleStatus::Ready(first)
+                    }
+                }
+                other => other,
+            };
             // Do not publish a request that straddled sleep or a wall-clock jump.
-            if !(0..=18).contains(&(Utc::now() - started).num_seconds()) {
+            let mono_ms = mono_started.elapsed().as_millis() as i64;
+            let wall_ms = (Utc::now() - wall_started).num_milliseconds();
+            if (wall_ms - mono_ms).abs() > 5_000 {
                 return;
             }
-            // Retry early only when no external request could be made.
-            let deferred = result.is_none();
-            self.publish_link(epoch, &mut history, result).await;
-            let seconds = if deferred {
-                10
-            } else if history.stable >= 3 {
-                60
-            } else {
-                30
-            };
-            // macOS monotonic timers pause during sleep. Notice wake even when
-            // Wi-Fi and DNS are unchanged and the OS sent no network event.
-            let start = Utc::now();
-            for i in 1..=seconds / 5 {
-                sleep(Duration::from_secs(5)).await;
-                if ((Utc::now() - start).num_seconds() - 5 * i).abs() > 4 {
-                    return;
+            let wait = match final_sample {
+                SampleStatus::Deferred => Duration::from_secs(2),
+                SampleStatus::Ineligible => {
+                    self.publish_link(epoch, &mut history, None).await;
+                    Duration::from_secs(10)
                 }
+                SampleStatus::Ready(outcome) => {
+                    self.publish_link(epoch, &mut history, Some(outcome)).await;
+                    Duration::from_secs(if history.stable >= 3 { 60 } else { 30 })
+                }
+            };
+            if !sleep_with_wake_check(wait).await {
+                return;
             }
         }
     }
@@ -636,6 +790,7 @@ impl Orchestrator {
     pub fn spawn_link_monitor(&self) -> tokio::task::JoinHandle<()> {
         let app = self.clone();
         tokio::spawn(async move {
+            let mut cache = ClientCache::default();
             loop {
                 let (epoch, enabled) = {
                     let data = app.data.read().await;
@@ -644,7 +799,7 @@ impl Orchestrator {
                 tokio::select! {
                     biased;
                     _ = app.link_changed(epoch) => {},
-                    _ = app.monitor_route(epoch), if enabled => {
+                    _ = app.monitor_route(epoch, &mut cache), if enabled => {
                         let mut data = app.data.write().await;
                         if data.link_epoch == epoch {
                             data.reset_link();
@@ -944,5 +1099,81 @@ mod tests {
         assert!(!app.latest_eval_state().link_monitor_enabled);
         app.set_eval_interval(5).await.unwrap();
         assert!(!app.latest_eval_state().link_monitor_enabled);
+    }
+
+    #[test]
+    fn canonicalizes_ipv4_mapped_ipv6_and_mixed_host_case_and_global_proxy_seen() {
+        let paths = LinkPaths::from_config(&json!({
+            "route":{"final":"main","rules":[
+                {"clash_mode":"global","invert":false,"outbound":"global-out"}
+            ]},
+            "outbounds":[
+                {"type":"direct","tag":"dir"},
+                {"type":"socks","tag":"main"},
+                {"type":"socks","tag":"global-out"}
+            ]
+        }));
+        // Counterexample I1: dual-stack sing-box reports ::ffff:127.0.0.1 and mixed-case rooted host.
+        let mut mapped = row(11, "mixed/in", "global-out");
+        let meta = mapped.metadata.as_mut().unwrap();
+        meta.source_ip = "::ffff:127.0.0.1".into();
+        meta.host = Some("WWW.GSTATIC.COM.".into());
+        assert_eq!(
+            evaluate(
+                RoutingMode::Global,
+                false,
+                &[Probe::VerifiedResponse(request_at(11)), Probe::Unavailable],
+                &[mapped],
+                &paths,
+            )
+            .condition,
+            LinkCondition::Healthy
+        );
+
+        // Counterexample I2: in Global mode, if one probe traversed a non-global proxy
+        // and the other traversed direct, we must report Unverified (NOT DirectOnly).
+        let probes = [
+            Probe::VerifiedResponse(request_at(11)),
+            Probe::VerifiedResponse(request_at(12)),
+        ];
+        let rows = [row(11, "mixed/in", "main"), row(12, "mixed/in", "dir")];
+        assert_eq!(
+            evaluate(RoutingMode::Global, false, &probes, &rows, &paths).condition,
+            LinkCondition::Unverified
+        );
+    }
+
+    #[test]
+    fn client_cache_reuses_fresh_slots_and_separates_recent_ones() {
+        let mut cache = ClientCache::default();
+        let t0 = Instant::now();
+        let (s0, _, d0) = cache.acquire(7890, None, true, t0).unwrap();
+        assert_eq!(s0, 0);
+        assert!(d0.is_some());
+        cache.mark_used(s0, t0);
+        // Immediate retry (t0 + 3s < 7s guard) MUST use slot 1, never stale slot 0.
+        let (s1, _, _) = cache
+            .acquire(7890, None, false, t0 + Duration::from_secs(3))
+            .unwrap();
+        assert_eq!(s1, 1);
+        cache.mark_used(s1, t0 + Duration::from_secs(3));
+        // After guard expires (t0 + 8s >= 7s), slot 0 is reused without rebuilding.
+        let (s2, _, _) = cache
+            .acquire(7890, None, false, t0 + Duration::from_secs(8))
+            .unwrap();
+        assert_eq!(s2, 0);
+        // Port change invalidates routed slots while keeping the direct client cached.
+        let (s3, _, d3) = cache
+            .acquire(7891, None, true, t0 + Duration::from_secs(8))
+            .unwrap();
+        assert_eq!(s3, 0);
+        assert!(d3.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sleep_with_wake_check_handles_short_durations_without_busy_loop() {
+        let start = Instant::now();
+        assert!(sleep_with_wake_check(Duration::from_secs(2)).await);
+        assert_eq!(start.elapsed(), Duration::from_secs(2));
     }
 }

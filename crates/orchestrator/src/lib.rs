@@ -97,6 +97,7 @@ struct OrchestratorData {
     link_check: Option<core_model::probe::LinkCheck>,
     link_health: Option<core_model::probe::LinkHealth>,
     link_epoch: u64,
+    link_epoch_tx: watch::Sender<u64>,
     eval_completed_at: Option<(tokio::time::Instant, RouteResult<()>)>,
     // A node switch can change the exit without changing the kernel PID or port.
     eval_route: u64,
@@ -229,6 +230,7 @@ pub struct Orchestrator {
     ai_report_tx: broadcast::Sender<core_model::AiReadinessReport>,
     eval_state_tx: broadcast::Sender<EvalStateSnapshot>,
     latest_eval: watch::Sender<Arc<EvalStateSnapshot>>,
+    link_epoch_tx: watch::Sender<u64>,
     eval_history_cache: Arc<std::sync::RwLock<Option<eval_engine::CachedEvalHistory>>>,
     runtime_dns_cache: Arc<local_ops::RuntimeDnsCache>,
     eval_inflight: Arc<Mutex<()>>,
@@ -282,6 +284,7 @@ impl Orchestrator {
         let (telemetry_tx, telemetry_keepalive) = broadcast::channel(32);
         let (ai_report_tx, _) = broadcast::channel(16);
         let (eval_state_tx, _) = broadcast::channel(32);
+        let (link_epoch_tx, _) = watch::channel(0u64);
         let data = OrchestratorData {
             exit: exit_protection::State::load(&paths)?,
             paths,
@@ -306,6 +309,7 @@ impl Orchestrator {
             link_check: None,
             link_health: None,
             link_epoch: 0,
+            link_epoch_tx: link_epoch_tx.clone(),
             eval_completed_at: None,
             eval_route: 0,
             route_changed_at: Utc::now(),
@@ -330,6 +334,7 @@ impl Orchestrator {
             embedded_check: Arc::new(Mutex::new(())),
             data: Arc::new(RwLock::new(data)),
             latest_eval,
+            link_epoch_tx,
             eval_history_cache: Arc::new(std::sync::RwLock::new(None)),
             runtime_dns_cache: Arc::new(local_ops::RuntimeDnsCache::default()),
             snapshot_tx,

@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { resolveExperience, repeatAdvisory } from "../src/experience.ts";
-import { recordSample, linkQuality, linkState, fresh } from "../src/quality.ts";
+import { recordSample, linkQuality, linkState, linkExpiry, nextLinkTickMs, fresh } from "../src/quality.ts";
 import { snapshotOrder } from "../src/snapshotOrder.ts";
 
 const daily = resolveExperience(null);
@@ -136,4 +136,26 @@ test("I42 shrinking eval interval prunes stale tail samples from history chain",
   const pruned = recordSample(history, probe(20, 200), 5);
   assert.equal(pruned.length, 1);
   assert.equal(pruned[0].latency, 200);
+});
+
+test("nextLinkTickMs schedules only meaningful relative-time and expiry boundaries", () => {
+  const t0 = Date.parse(time(0));
+  const healthy = { condition: "healthy", checked_at: time(0), mode: "rule", port: 7890,
+    source: { kind: "kernel", pid: 1, started_at: time(-1) }, host: "www.gstatic.com", samples: [timing(80)] };
+  const exp = linkExpiry(healthy);
+  // Healthy at t=0: wakes at 15s boundary (not 10s while text stays "刚刚更新").
+  assert.equal(nextLinkTickMs(healthy, "healthy", t0, exp), 15_050);
+  // Healthy at t=20s: wakes every 10s until 60s boundary.
+  assert.equal(nextLinkTickMs(healthy, "healthy", t0 + 20_000, exp), 10_000);
+  // Healthy at t=55s: wakes at 60s boundary ("1 分钟前").
+  assert.equal(nextLinkTickMs(healthy, "healthy", t0 + 55_000, exp), 5_050);
+  // Healthy at t=61s: wakes once at expiry (90s + 1ms), skipping intermediate ticks.
+  assert.equal(nextLinkTickMs(healthy, "healthy", t0 + 61_000, exp), 29_001);
+  // Non-healthy states don't display relative time; they wake once at expiry.
+  const checking = { ...healthy, condition: "checking" };
+  const checkExp = linkExpiry(checking);
+  assert.equal(nextLinkTickMs(checking, "checking", t0, checkExp), 20_001);
+  assert.equal(nextLinkTickMs(healthy, "failed", t0, exp), 90_001);
+  // Already expired -> no timer.
+  assert.equal(nextLinkTickMs(healthy, "healthy", exp + 5, exp), 0);
 });

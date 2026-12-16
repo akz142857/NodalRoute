@@ -46,9 +46,21 @@ async fn read_json<T: serde::de::DeserializeOwned + Send + 'static>(
     context: &'static str,
 ) -> RouteResult<T> {
     let bytes = read_response(resp, limit).await?;
+    parse_json_bytes(bytes, context, |raw| serde_json::from_slice(raw)).await
+}
+
+async fn parse_json_bytes<T, F>(
+    bytes: Vec<u8>,
+    context: &'static str,
+    parser: F,
+) -> RouteResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&[u8]) -> serde_json::Result<T> + Send + 'static,
+{
     let large = bytes.len() >= 1024 * 1024;
     let parse = move || {
-        serde_json::from_slice(&bytes).map_err(|e| {
+        parser(&bytes).map_err(|e| {
             RouteError::new(FailureStage::ApiProbe, context).with_detail(e.to_string())
         })
     };
@@ -61,17 +73,26 @@ async fn read_json<T: serde::de::DeserializeOwned + Send + 'static>(
     }
 }
 
+fn port_from_str(s: &str) -> Option<u16> {
+    s.parse::<u16>().ok().filter(|p| *p > 0)
+}
+
+fn port_from_u64(n: u64) -> Option<u16> {
+    u16::try_from(n).ok().filter(|p| *p > 0)
+}
+
+#[cfg(test)]
+fn port_number(v: &Value) -> Option<u16> {
+    v.as_str()
+        .and_then(port_from_str)
+        .or_else(|| v.as_u64().and_then(port_from_u64))
+}
+
+#[cfg(test)]
 fn connection_port(meta: &Value) -> String {
     port_number(&meta["destinationPort"])
         .map(|p| p.to_string())
         .unwrap_or_default()
-}
-
-fn port_number(v: &Value) -> Option<u16> {
-    v.as_str()
-        .and_then(|s| s.parse::<u16>().ok())
-        .or_else(|| v.as_u64().and_then(|n| u16::try_from(n).ok()))
-        .filter(|p| *p > 0)
 }
 
 // Visit one record at a time. The overview never builds the metadata tree or chains.
@@ -84,13 +105,13 @@ struct Summary {
 
 // Only the fields needed to identify a monitor socket. Do not copy process
 // names, traffic counters or routing rules into the monitor.
-#[derive(serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct ProbeConnection {
     pub metadata: Option<ProbeMetadata>,
     pub chains: Option<Vec<String>>,
 }
 
-#[derive(Default, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ProbeMetadata {
     pub network: String,
@@ -107,9 +128,306 @@ pub struct ProbeMetadata {
     pub destination_port: u16,
 }
 
+macro_rules! ignore_non_matching {
+    ($val:ty, $default:expr; $($skip:ident),*) => {
+        $(ignore_non_matching!(@one $val, $default, $skip);)*
+    };
+    (@one $val:ty, $default:expr, unit) => {
+        fn visit_unit<E>(self) -> Result<$val, E> { Ok($default) }
+        fn visit_none<E>(self) -> Result<$val, E> { Ok($default) }
+        fn visit_some<D2: serde::Deserializer<'de>>(self, d: D2) -> Result<$val, D2::Error> { d.deserialize_any(self) }
+    };
+    (@one $val:ty, $default:expr, bool) => {
+        fn visit_bool<E>(self, _: bool) -> Result<$val, E> { Ok($default) }
+    };
+    (@one $val:ty, $default:expr, ints) => {
+        fn visit_i64<E>(self, _: i64) -> Result<$val, E> { Ok($default) }
+        fn visit_u64<E>(self, _: u64) -> Result<$val, E> { Ok($default) }
+    };
+    (@one $val:ty, $default:expr, float) => {
+        fn visit_f64<E>(self, _: f64) -> Result<$val, E> { Ok($default) }
+    };
+    (@one $val:ty, $default:expr, str) => {
+        fn visit_str<E>(self, _: &str) -> Result<$val, E> { Ok($default) }
+    };
+    (@one $val:ty, $default:expr, seq) => {
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<$val, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok($default)
+        }
+    };
+    (@one $val:ty, $default:expr, map) => {
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<$val, A::Error> {
+            while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+            Ok($default)
+        }
+    };
+}
+
+/// Zero-allocation port visitor accepting JSON numbers or strings without `serde_json::Value`.
 fn read_port<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
-    let value = <Value as serde::Deserialize>::deserialize(d)?;
-    Ok(port_number(&value).unwrap_or(0))
+    struct PortVisitor;
+    impl<'de> serde::de::Visitor<'de> for PortVisitor {
+        type Value = u16;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("port number, numeric string, or null")
+        }
+        fn visit_u64<E>(self, v: u64) -> Result<u16, E> {
+            Ok(port_from_u64(v).unwrap_or(0))
+        }
+        fn visit_i64<E>(self, v: i64) -> Result<u16, E> {
+            Ok(u64::try_from(v).ok().and_then(port_from_u64).unwrap_or(0))
+        }
+        fn visit_str<E>(self, v: &str) -> Result<u16, E> {
+            Ok(port_from_str(v).unwrap_or(0))
+        }
+        ignore_non_matching!(u16, 0; unit, bool, float, seq, map);
+    }
+    d.deserialize_any(PortVisitor)
+}
+
+fn read_opt_string<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<std::borrow::Cow<'de, str>>, D::Error> {
+    struct OptStr;
+    impl<'de> serde::de::Visitor<'de> for OptStr {
+        type Value = Option<std::borrow::Cow<'de, str>>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("optional string")
+        }
+        fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+            Ok(Some(std::borrow::Cow::Borrowed(v)))
+        }
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(std::borrow::Cow::Owned(v.to_owned())))
+        }
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(std::borrow::Cow::Owned(v)))
+        }
+        ignore_non_matching!(Option<std::borrow::Cow<'de, str>>, None; unit, bool, ints, float, seq, map);
+    }
+    d.deserialize_any(OptStr)
+}
+
+fn read_opt_u64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    struct OptU64;
+    impl<'de> serde::de::Visitor<'de> for OptU64 {
+        type Value = u64;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("optional u64")
+        }
+        fn visit_u64<E>(self, v: u64) -> Result<u64, E> {
+            Ok(v)
+        }
+        fn visit_i64<E>(self, v: i64) -> Result<u64, E> {
+            Ok(u64::try_from(v).unwrap_or(0))
+        }
+        ignore_non_matching!(u64, 0; unit, bool, float, str, seq, map);
+    }
+    d.deserialize_any(OptU64)
+}
+
+fn read_string_vec<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    struct StrVec;
+    impl<'de> serde::de::Visitor<'de> for StrVec {
+        type Value = Vec<String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("string array or null")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(item) = seq.next_element::<OptStringOnly>()? {
+                if let Some(s) = item.0 {
+                    out.push(s);
+                }
+            }
+            Ok(out)
+        }
+        ignore_non_matching!(Vec<String>, Vec::new(); unit, bool, ints, float, str, map);
+    }
+    struct OptStringOnly(Option<String>);
+    impl<'de> serde::Deserialize<'de> for OptStringOnly {
+        fn deserialize<D2: serde::Deserializer<'de>>(d: D2) -> Result<Self, D2::Error> {
+            Ok(Self(read_opt_string(d)?.map(|c| c.into_owned())))
+        }
+    }
+    d.deserialize_any(StrVec)
+}
+
+/// Zero-copy streaming filter over `/connections` JSON: skips `chains` and all
+/// unrelated rows with zero heap allocations when `source_ports` is non-empty.
+fn parse_probe_connections_for(
+    bytes: &[u8],
+    source_ports: &[u16],
+) -> serde_json::Result<Vec<ProbeConnection>> {
+    use std::borrow::Cow;
+
+    #[derive(Default, serde::Deserialize)]
+    #[serde(default, rename_all = "camelCase")]
+    struct BorrowedMeta<'a> {
+        #[serde(borrow, deserialize_with = "read_opt_string")]
+        network: Option<Cow<'a, str>>,
+        #[serde(borrow, rename = "type", deserialize_with = "read_opt_string")]
+        inbound: Option<Cow<'a, str>>,
+        #[serde(borrow, deserialize_with = "read_opt_string")]
+        host: Option<Cow<'a, str>>,
+        #[serde(borrow, rename = "destinationIP", deserialize_with = "read_opt_string")]
+        destination_ip: Option<Cow<'a, str>>,
+        #[serde(borrow, rename = "sourceIP", deserialize_with = "read_opt_string")]
+        source_ip: Option<Cow<'a, str>>,
+        #[serde(deserialize_with = "read_port")]
+        source_port: u16,
+        #[serde(deserialize_with = "read_port")]
+        destination_port: u16,
+    }
+
+    impl<'a> BorrowedMeta<'a> {
+        fn matches_ports(&self, ports: &[u16]) -> bool {
+            ports.is_empty()
+                || (self.destination_port == 443
+                    && ports.contains(&self.source_port)
+                    && self
+                        .network
+                        .as_deref()
+                        .is_some_and(|n| n.eq_ignore_ascii_case("tcp")))
+        }
+
+        fn into_owned(self) -> ProbeMetadata {
+            ProbeMetadata {
+                network: self.network.map(Cow::into_owned).unwrap_or_default(),
+                inbound: self.inbound.map(Cow::into_owned).unwrap_or_default(),
+                host: self.host.map(Cow::into_owned),
+                destination_ip: self.destination_ip.map(Cow::into_owned),
+                source_ip: self.source_ip.map(Cow::into_owned).unwrap_or_default(),
+                source_port: self.source_port,
+                destination_port: self.destination_port,
+            }
+        }
+    }
+
+    struct RowSeed<'p>(&'p [u16]);
+    impl<'de, 'p> serde::de::DeserializeSeed<'de> for RowSeed<'p> {
+        type Value = Option<ProbeConnection>;
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            struct RowVisitor<'p>(&'p [u16]);
+            impl<'de, 'p> serde::de::Visitor<'de> for RowVisitor<'p> {
+                type Value = Option<ProbeConnection>;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("connection object")
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut meta: Option<BorrowedMeta<'de>> = None;
+                    let mut rejected = false;
+                    let mut chains: Option<Vec<String>> = None;
+                    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                        match key.as_ref() {
+                            "metadata" => {
+                                let m: Option<BorrowedMeta<'de>> = map.next_value()?;
+                                if let Some(m) = m {
+                                    if m.matches_ports(self.0) {
+                                        meta = Some(m);
+                                    } else {
+                                        rejected = true;
+                                        chains = None;
+                                    }
+                                } else if !self.0.is_empty() {
+                                    rejected = true;
+                                    chains = None;
+                                }
+                            }
+                            "chains" if !rejected => {
+                                chains = map.next_value()?;
+                            }
+                            _ => {
+                                map.next_value::<serde::de::IgnoredAny>()?;
+                            }
+                        }
+                    }
+                    if rejected || (!self.0.is_empty() && meta.is_none()) {
+                        return Ok(None);
+                    }
+                    Ok(Some(ProbeConnection {
+                        metadata: meta.map(BorrowedMeta::into_owned),
+                        chains,
+                    }))
+                }
+            }
+            d.deserialize_map(RowVisitor(self.0))
+        }
+    }
+
+    struct ListSeed<'p>(&'p [u16]);
+    impl<'de, 'p> serde::de::DeserializeSeed<'de> for ListSeed<'p> {
+        type Value = Vec<ProbeConnection>;
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            struct ListVisitor<'p>(&'p [u16]);
+            impl<'de, 'p> serde::de::Visitor<'de> for ListVisitor<'p> {
+                type Value = Vec<ProbeConnection>;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("connection list or null")
+                }
+                fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                    Ok(Vec::new())
+                }
+                fn visit_none<E>(self) -> Result<Self::Value, E> {
+                    Ok(Vec::new())
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut rows = Vec::new();
+                    while let Some(item) = seq.next_element_seed(RowSeed(self.0))? {
+                        if let Some(conn) = item {
+                            rows.push(conn);
+                        }
+                    }
+                    Ok(rows)
+                }
+            }
+            d.deserialize_any(ListVisitor(self.0))
+        }
+    }
+
+    struct RootSeed<'p>(&'p [u16]);
+    impl<'de, 'p> serde::de::DeserializeSeed<'de> for RootSeed<'p> {
+        type Value = Vec<ProbeConnection>;
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            struct RootVisitor<'p>(&'p [u16]);
+            impl<'de, 'p> serde::de::Visitor<'de> for RootVisitor<'p> {
+                type Value = Vec<ProbeConnection>;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("connections response object")
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut rows = Vec::new();
+                    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                        if key == "connections" {
+                            rows = map.next_value_seed(ListSeed(self.0))?;
+                        } else {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                    Ok(rows)
+                }
+            }
+            d.deserialize_map(RootVisitor(self.0))
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let out = serde::de::DeserializeSeed::deserialize(RootSeed(source_ports), &mut de)?;
+    de.end()?;
+    Ok(out)
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -134,17 +452,31 @@ fn count_connections<'de, D: serde::Deserializer<'de>>(d: D) -> Result<usize, D:
         fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<usize, A::Error> {
             let mut n = 0;
             while let Some(row) = seq.next_element::<Row>()? {
-                n += usize::from(row.id.is_string() && row.has_metadata);
+                n += usize::from(row.id_is_string && row.has_metadata);
             }
             Ok(n)
         }
     }
     #[derive(serde::Deserialize)]
     struct Row {
-        #[serde(default)]
-        id: Value,
+        #[serde(default, rename = "id", deserialize_with = "is_string")]
+        id_is_string: bool,
         #[serde(default, rename = "metadata", deserialize_with = "present")]
         has_metadata: bool,
+    }
+    fn is_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+        struct IsStr;
+        impl<'de> serde::de::Visitor<'de> for IsStr {
+            type Value = bool;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E>(self, _: &str) -> Result<bool, E> {
+                Ok(true)
+            }
+            ignore_non_matching!(bool, false; unit, bool, ints, float, seq, map);
+        }
+        d.deserialize_any(IsStr)
     }
     fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
         <serde::de::IgnoredAny as serde::Deserialize>::deserialize(d).map(|_| true)
@@ -155,6 +487,71 @@ fn count_connections<'de, D: serde::Deserializer<'de>>(d: D) -> Result<usize, D:
 fn read_connections<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Vec<ConnectionRecord>, D::Error> {
+    use std::borrow::Cow;
+
+    #[derive(Default, serde::Deserialize)]
+    #[serde(default)]
+    struct RawMeta<'a> {
+        #[serde(borrow, deserialize_with = "read_opt_string")]
+        host: Option<Cow<'a, str>>,
+        #[serde(borrow, rename = "destinationIP", deserialize_with = "read_opt_string")]
+        destination_ip: Option<Cow<'a, str>>,
+        #[serde(rename = "destinationPort", deserialize_with = "read_port")]
+        destination_port: u16,
+        #[serde(borrow, deserialize_with = "read_opt_string")]
+        network: Option<Cow<'a, str>>,
+        #[serde(borrow, rename = "processPath", deserialize_with = "read_opt_string")]
+        process_path: Option<Cow<'a, str>>,
+        #[serde(borrow, deserialize_with = "read_opt_string")]
+        process: Option<Cow<'a, str>>,
+    }
+
+    // `metadata: null` is still a present metadata key in Clash API responses.
+    fn present_meta<'de, D2: serde::Deserializer<'de>>(
+        d: D2,
+    ) -> Result<Option<RawMeta<'de>>, D2::Error> {
+        struct MetaOrNull;
+        impl<'de> serde::de::Visitor<'de> for MetaOrNull {
+            type Value = Option<RawMeta<'de>>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("metadata object or null")
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(Some(RawMeta::default()))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let meta = serde::Deserialize::deserialize(
+                    serde::de::value::MapAccessDeserializer::new(map),
+                )?;
+                Ok(Some(meta))
+            }
+        }
+        d.deserialize_any(MetaOrNull)
+    }
+
+    #[derive(serde::Deserialize)]
+    struct RawConn<'a> {
+        #[serde(default, borrow, deserialize_with = "read_opt_string")]
+        id: Option<Cow<'a, str>>,
+        #[serde(default, borrow, deserialize_with = "present_meta")]
+        metadata: Option<RawMeta<'a>>,
+        #[serde(default, borrow, deserialize_with = "read_opt_string")]
+        rule: Option<Cow<'a, str>>,
+        #[serde(default, borrow, rename = "rulePayload", deserialize_with = "read_opt_string")]
+        rule_payload: Option<Cow<'a, str>>,
+        #[serde(default, deserialize_with = "read_string_vec")]
+        chains: Vec<String>,
+        #[serde(default, deserialize_with = "read_opt_u64")]
+        upload: u64,
+        #[serde(default, deserialize_with = "read_opt_u64")]
+        download: u64,
+        #[serde(default, borrow, deserialize_with = "read_opt_string")]
+        start: Option<Cow<'a, str>>,
+    }
+
     struct Read;
     impl<'de> serde::de::Visitor<'de> for Read {
         type Value = Vec<ConnectionRecord>;
@@ -169,10 +566,47 @@ fn read_connections<'de, D: serde::Deserializer<'de>>(
             mut seq: A,
         ) -> Result<Self::Value, A::Error> {
             let mut rows = Vec::new();
-            while let Some(c) = seq.next_element::<Value>()? {
-                if let Some(record) = connection_record(&c) {
-                    rows.push(record);
-                }
+            while let Some(raw) = seq.next_element::<RawConn<'de>>()? {
+                let (Some(id), Some(meta)) = (raw.id, raw.metadata) else {
+                    continue;
+                };
+                let host = meta
+                    .host
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or(meta.destination_ip.as_deref())
+                    .unwrap_or("-")
+                    .to_owned();
+                let destination_ip = meta.destination_ip.map(Cow::into_owned).unwrap_or_default();
+                let destination_port = if meta.destination_port > 0 {
+                    meta.destination_port.to_string()
+                } else {
+                    String::new()
+                };
+                let network = meta
+                    .network
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let process = meta
+                    .process_path
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| meta.process.filter(|s| !s.is_empty()))
+                    .map(Cow::into_owned);
+                rows.push(ConnectionRecord {
+                    id: id.into_owned(),
+                    host,
+                    destination_ip,
+                    destination_port,
+                    network,
+                    process,
+                    rule: raw.rule.map(Cow::into_owned).unwrap_or_default(),
+                    rule_payload: raw.rule_payload.map(Cow::into_owned).unwrap_or_default(),
+                    chains: raw.chains,
+                    upload: raw.upload,
+                    download: raw.download,
+                    start: raw.start.map(Cow::into_owned).unwrap_or_default(),
+                });
             }
             Ok(rows)
         }
@@ -180,6 +614,7 @@ fn read_connections<'de, D: serde::Deserializer<'de>>(
     d.deserialize_any(Read)
 }
 
+#[cfg(test)]
 fn connection_record(c: &Value) -> Option<ConnectionRecord> {
     let id = c.get("id")?.as_str()?.to_string();
     let meta = c.get("metadata")?;
@@ -458,12 +893,19 @@ impl ClashApiClient {
     }
 
     pub async fn probe_connections(&self) -> RouteResult<Vec<ProbeConnection>> {
-        #[derive(serde::Deserialize)]
-        struct Rows {
-            connections: Option<Vec<ProbeConnection>>,
-        }
-        let rows: Rows = self.fetch_connections().await?;
-        Ok(rows.connections.unwrap_or_default())
+        self.probe_connections_for(&[]).await
+    }
+
+    pub async fn probe_connections_for(
+        &self,
+        source_ports: &[u16],
+    ) -> RouteResult<Vec<ProbeConnection>> {
+        let bytes = self.fetch_connections_bytes().await?;
+        let ports = source_ports.to_vec();
+        parse_json_bytes(bytes, "Invalid /connections JSON", move |raw| {
+            parse_probe_connections_for(raw, &ports)
+        })
+        .await
     }
 
     pub async fn get_connections(&self) -> RouteResult<ConnectionsSnapshot> {
@@ -475,9 +917,7 @@ impl ClashApiClient {
         })
     }
 
-    async fn fetch_connections<T: serde::de::DeserializeOwned + Send + 'static>(
-        &self,
-    ) -> RouteResult<T> {
+    async fn fetch_connections_bytes(&self) -> RouteResult<Vec<u8>> {
         let resp = self
             .http
             .get(format!("{}/connections", self.base_url))
@@ -495,7 +935,17 @@ impl ClashApiClient {
                 format!("/connections returned HTTP {}", resp.status()),
             ));
         }
-        read_json(resp, 64 * 1024 * 1024, "Invalid /connections JSON").await
+        read_response(resp, 64 * 1024 * 1024).await
+    }
+
+    async fn fetch_connections<T: serde::de::DeserializeOwned + Send + 'static>(
+        &self,
+    ) -> RouteResult<T> {
+        let bytes = self.fetch_connections_bytes().await?;
+        parse_json_bytes(bytes, "Invalid /connections JSON", |raw| {
+            serde_json::from_slice(raw)
+        })
+        .await
     }
 
     pub async fn close_connection(&self, id: &str) -> RouteResult<()> {
@@ -681,13 +1131,91 @@ mod tests {
             times.sort();
             times[5]
         };
+        let probe_full = || parse_probe_connections_for(&raw, &[]).unwrap().len();
+        let probe_filtered = || parse_probe_connections_for(&raw, &[54321, 54322]).unwrap().len();
+        let run_usize = |f: &dyn Fn() -> usize| {
+            let mut times = (0..11)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    std::hint::black_box(f());
+                    start.elapsed()
+                })
+                .collect::<Vec<_>>();
+            times.sort();
+            times[5]
+        };
         eprintln!(
-            "1000 connections, median parse + encode: {:?} -> {:?}, IPC bytes: {} -> {}",
+            "1000 connections, median parse + encode: {:?} -> {:?}, IPC bytes: {} -> {}, probe parse: {:?} -> {:?}",
             run(&full),
             run(&summary),
             full().len(),
-            summary().len()
+            summary().len(),
+            run_usize(&probe_full),
+            run_usize(&probe_filtered),
         );
+    }
+
+    #[test]
+    fn streaming_probe_filter_handles_any_field_order_and_matches_full_parse() {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "connections": [
+                {
+                    "chains": ["NodeA", "Proxy"],
+                    "metadata": {
+                        "network": "TCP",
+                        "type": "mixed/in",
+                        "sourceIP": "127.0.0.1",
+                        "sourcePort": "54321",
+                        "destinationPort": 443,
+                        "host": "www.gstatic.com",
+                        "destinationIP": "142.250.1.1"
+                    }
+                },
+                {
+                    "metadata": {
+                        "network": "tcp",
+                        "type": "tun/utun8",
+                        "sourceIP": "::ffff:127.0.0.1",
+                        "sourcePort": 54322,
+                        "destinationPort": "443",
+                        "host": "www.cloudflare.com"
+                    },
+                    "chains": ["NodeB", "Proxy"]
+                },
+                {
+                    "metadata": {
+                        "network": "udp",
+                        "type": "mixed/in",
+                        "sourceIP": "127.0.0.1",
+                        "sourcePort": 54321,
+                        "destinationPort": 443,
+                        "host": "www.gstatic.com"
+                    },
+                    "chains": ["NodeUDP"]
+                },
+                {
+                    "metadata": {
+                        "network": "tcp",
+                        "type": "mixed/in",
+                        "sourceIP": "127.0.0.1",
+                        "sourcePort": 9999,
+                        "destinationPort": 443,
+                        "host": "other.example"
+                    },
+                    "chains": ["Ignored"]
+                },
+                {"metadata": null, "chains": ["NullMeta"]}
+            ]
+        }))
+        .unwrap();
+        let filtered = parse_probe_connections_for(&body, &[54321, 54322]).unwrap();
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].chains.as_deref(), Some(&["NodeA".into(), "Proxy".into()][..]));
+        assert_eq!(filtered[0].metadata.as_ref().unwrap().source_port, 54321);
+        assert_eq!(filtered[1].chains.as_deref(), Some(&["NodeB".into(), "Proxy".into()][..]));
+        assert_eq!(filtered[1].metadata.as_ref().unwrap().source_port, 54322);
+        assert_eq!(parse_probe_connections_for(&body, &[]).unwrap().len(), 5);
+        assert!(parse_probe_connections_for(br#"{"connections":null}"#, &[54321]).unwrap().is_empty());
     }
 
     #[test]

@@ -670,6 +670,105 @@ impl Orchestrator {
         local_net::toolbox::inspect_tls_cert(&host, port.unwrap_or(443)).await
     }
 
+    pub(super) async fn public_probe_hosts<const N: usize>(
+        &self,
+        hosts: [Option<&str>; N],
+    ) -> Result<(u64, Option<u16>, [bool; N]), ()> {
+        let _op = self.op_lock.try_lock().map_err(|_| ())?;
+        let (epoch, port, files, mut allowed) = {
+            let g = self.data.read().await;
+            let mut allowed = [false; N];
+            let mut any_allowed = false;
+            for (slot, host) in allowed.iter_mut().zip(hosts) {
+                if let Some(host) = host
+                    && !singbox_compiler::is_protected_dns_name(&g.state.settings, host)
+                {
+                    *slot = true;
+                    any_allowed = true;
+                }
+            }
+            if !any_allowed {
+                return Ok((g.eval_route, self.active_mixed_port_nonblocking(), allowed));
+            }
+            let mut files = Vec::new();
+            if let Some(kernel) = &g.active_kernel {
+                files.push(kernel.config_path.clone());
+            }
+            match &g.snapshot.tun {
+                TunState::Active { profile_id, .. } => {
+                    let id = profile_id
+                        .as_deref()
+                        .or(g.state.active_profile_id.as_deref())
+                        .ok_or(())?;
+                    g.paths.validate_profile(id).map_err(|_| ())?;
+                    files.push(g.paths.run_dir.join(format!("{id}.tun.json")));
+                }
+                TunState::Installing | TunState::ResidualDetected { .. } => return Err(()),
+                _ => {}
+            }
+            (
+                g.eval_route,
+                self.active_mixed_port_nonblocking(),
+                files,
+                allowed,
+            )
+        };
+        if !files.is_empty() {
+            let mut misses = Vec::new();
+            for path in files {
+                let stamp = FileStamp::of(&path).map_err(|_| ())?;
+                if let Some(dns) = self.runtime_dns_cache.get_if_unchanged(&path, stamp) {
+                    for (slot, host) in allowed.iter_mut().zip(hosts) {
+                        if *slot && host.is_some_and(|h| dns.is_protected(h)) {
+                            *slot = false;
+                        }
+                    }
+                } else {
+                    misses.push((path, stamp));
+                }
+            }
+            if !misses.is_empty() && allowed.iter().any(|&ok| ok) {
+                let names: [Option<String>; N] =
+                    std::array::from_fn(|i| allowed[i].then(|| hosts[i].unwrap().to_owned()));
+                let cache = self.runtime_dns_cache.clone();
+                let blocked: [bool; N] = tokio::task::spawn_blocking(move || {
+                    let mut blocked = [false; N];
+                    for (path, _) in misses {
+                        let mut file = std::fs::File::open(&path).map_err(|_| ())?;
+                        let before = FileStamp::from_metadata(&file.metadata().map_err(|_| ())?);
+                        let mut bytes = Vec::with_capacity(before.len as usize);
+                        std::io::Read::read_to_end(&mut file, &mut bytes).map_err(|_| ())?;
+                        let after = FileStamp::from_metadata(&file.metadata().map_err(|_| ())?);
+                        let dns = Arc::new(
+                            singbox_compiler::RuntimeProtectedDns::from_bytes(&bytes)
+                                .ok_or(())?,
+                        );
+                        for (flag, name) in blocked.iter_mut().zip(&names) {
+                            if !*flag && name.as_deref().is_some_and(|h| dns.is_protected(h)) {
+                                *flag = true;
+                            }
+                        }
+                        if before == after {
+                            cache.insert(path, before, dns);
+                        }
+                    }
+                    Ok::<_, ()>(blocked)
+                })
+                .await
+                .map_err(|_| ())??;
+                for (slot, deny) in allowed.iter_mut().zip(blocked) {
+                    if deny {
+                        *slot = false;
+                    }
+                }
+            }
+        }
+        if self.data.read().await.eval_route != epoch {
+            return Err(());
+        }
+        Ok((epoch, port, allowed))
+    }
+
     pub(super) async fn public_probe_context(&self, host: &str) -> RouteResult<(u64, Option<u16>)> {
         let denied = || {
             RouteError::new(
@@ -683,72 +782,12 @@ impl Orchestrator {
                 "Network changed during comparison. Run again.",
             )
         };
-        let _op = self.op_lock.try_lock().map_err(|_| changed())?;
-        let (epoch, port, files) = {
-            let g = self.data.read().await;
-            if singbox_compiler::is_protected_dns_name(&g.state.settings, host) {
-                return Err(denied());
-            }
-            let mut files = Vec::new();
-            if let Some(kernel) = &g.active_kernel {
-                files.push(kernel.config_path.clone());
-            }
-            match &g.snapshot.tun {
-                TunState::Active { profile_id, .. } => {
-                    let id = profile_id
-                        .as_deref()
-                        .or(g.state.active_profile_id.as_deref())
-                        .ok_or_else(changed)?;
-                    g.paths.validate_profile(id)?;
-                    files.push(g.paths.run_dir.join(format!("{id}.tun.json")));
-                }
-                TunState::Installing | TunState::ResidualDetected { .. } => return Err(changed()),
-                _ => {}
-            }
-            (g.eval_route, self.active_mixed_port_nonblocking(), files)
-        };
-        if !files.is_empty() {
-            let mut misses = Vec::new();
-            for path in files {
-                let stamp = FileStamp::of(&path).map_err(|_| changed())?;
-                if let Some(dns) = self.runtime_dns_cache.get_if_unchanged(&path, stamp) {
-                    if dns.is_protected(host) {
-                        return Err(denied());
-                    }
-                } else {
-                    misses.push((path, stamp));
-                }
-            }
-            if !misses.is_empty() {
-                let name = host.to_owned();
-                let cache = self.runtime_dns_cache.clone();
-                tokio::task::spawn_blocking(move || {
-                    for (path, _) in misses {
-                        let mut file = std::fs::File::open(&path).map_err(|_| changed())?;
-                        let before = FileStamp::from_metadata(&file.metadata().map_err(|_| changed())?);
-                        let mut bytes = Vec::with_capacity(before.len as usize);
-                        std::io::Read::read_to_end(&mut file, &mut bytes).map_err(|_| changed())?;
-                        let after = FileStamp::from_metadata(&file.metadata().map_err(|_| changed())?);
-                        let dns = Arc::new(
-                            singbox_compiler::RuntimeProtectedDns::from_bytes(&bytes)
-                                .ok_or_else(changed)?,
-                        );
-                        let protected = dns.is_protected(&name);
-                        if before == after {
-                            cache.insert(path, before, dns);
-                        }
-                        if protected {
-                            return Err(denied());
-                        }
-                    }
-                    Ok(())
-                })
-                .await
-                .map_err(|_| changed())??;
-            }
-        }
-        if self.data.read().await.eval_route != epoch {
-            return Err(changed());
+        let (epoch, port, [allowed]) = self
+            .public_probe_hosts([Some(host)])
+            .await
+            .map_err(|_| changed())?;
+        if !allowed {
+            return Err(denied());
         }
         Ok((epoch, port))
     }

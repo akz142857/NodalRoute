@@ -32,7 +32,7 @@ import { proxyChangeSummary, routingModes, runningSession, runtimeTitle, service
 import { summarizeLink, timingAdvice } from "../quality";
 import { useMemoryBytes } from "../telemetryStore";
 import { useEvalState } from "../evalStore";
-import { useLinkDisplay } from "../useLinkDisplay";
+import { useLinkComparison } from "../useLinkDisplay";
 import { EvalControlBar } from "../components/EvalControlBar";
 import type { AiServiceId } from "../components/AiServiceDetailView";
 import { OverviewSignal } from "../components/OverviewSignal";
@@ -65,6 +65,18 @@ function LinkComparison({ check }: { check: LinkCheck }) {
     </span>
   );
 }
+
+const LinkComparisonSlot = React.memo(function LinkComparisonSlot({
+  snapshot,
+  visible,
+}: {
+  snapshot: RuntimeSnapshot;
+  visible: boolean;
+}) {
+  useLanguage();
+  const check = useLinkComparison(snapshot, visible);
+  return check ? <LinkComparison check={check} /> : null;
+});
 
 const badgeTone = {
   red: "bg-[var(--ds-red)]/14 text-[var(--ds-red)]",
@@ -199,7 +211,6 @@ export const OverviewPage: React.FC<Props> = React.memo(({
   useLanguage();
   const { detailed } = useExperience();
   const { report, previousReport, running: evaluating, lastError } = useEvalState();
-  const health = useLinkDisplay(snapshot, visible);
   const evalReport = report ?? previousReport;
   const stale = !report && !!previousReport;
   const hero = React.useRef<HTMLElement>(null);
@@ -236,7 +247,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
       {/* Hero Apple Status Card */}
       <article ref={hero} className="hig-card overview-hero rounded-2xl px-6">
         <div className={`flex items-center justify-between gap-4 ${needsKernel && needsProfile ? "overview-setup" : ""}`}>
-          <OverviewSignal snapshot={snapshot} visible={animate} health={health} onGoDoctor={onGoDoctor}>
+          <OverviewSignal snapshot={snapshot} visible={visible} animate={animate} onGoDoctor={onGoDoctor}>
             <p className="mt-0.5 truncate text-[12px] text-[var(--ds-text-secondary)]" title={activeProfile?.name}>
               {snapshot.tun.status === "active" && session ? (
                 <>TUN · 127.0.0.1:{snapshot.tun.mixed_port}<OverviewMemoryTag /></>
@@ -387,7 +398,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
           <h2 id="sec-takeover" className="hig-section-header shrink-0">
             {tr("流量接管")}
           </h2>
-          {health.comparison && <LinkComparison check={health.comparison} />}
+          <LinkComparisonSlot snapshot={snapshot} visible={visible} />
           {snapshot.tun_issue ? (
             <span role="status" className="text-[11px] font-medium text-[var(--ds-amber)]">{runtimeTitle(snapshot)}</span>
           ) : (sysProxyActive || tunActive) && (

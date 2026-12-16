@@ -1,3 +1,4 @@
+import { isWindows } from "../platform";
 import { tr, useLanguage } from "../interface";
 import { RuleList } from "../components/RuleList";
 import { ManagedRules } from "../components/ManagedRules";
@@ -103,7 +104,7 @@ const MATCH_FIELD_OPTIONS: ReadonlyArray<{
     value: "process_name",
     get label() { return tr("本机应用进程"); },
     get placeholder() { return tr("例如：Cursor, Antigravity, Slack"); },
-    get hint() { return tr("按发起请求的进程名称匹配（建议开启 TUN）"); },
+    get hint() { return tr(isWindows ? "按发起请求的进程名称匹配" : "按发起请求的进程名称匹配（建议开启 TUN）"); },
   },
 ];
 

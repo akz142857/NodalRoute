@@ -1,5 +1,11 @@
 // UI copy only. Keep subscription content, logs and protocol values verbatim.
 export const english = {
+  "sing-box 已启动，系统代理接管失败。请在「流量接管」中重试。{0}": "sing-box started. Try enabling the system proxy again in Traffic Control. {0}",
+  "此配置正在使用，请先停止内核或切换到其他配置。": "Stop the core or switch to a different profile first.",
+  "无法确认内核当前执行的规则。请重新启动内核。": "Cannot confirm the active rules. Restart the core.",
+  "按发起请求的进程名称匹配": "Match the requesting process name",
+  "仅保护进入内核的查询。保存后重载内核，场景间隔离缓存。切换网络时请手动选择场景。": "Covers queries reaching the core. Reload after saving. Caches are isolated by context. Select a context manually after changing networks.",
+  "请先停止当前配置，再取消托管。": "Stop the active profile before removing managed rules.",
   "请先还原系统代理并停止内核。": "Restore the system proxy and stop the core first.",
   "此版本没有适用于 Windows x64 的更新包。": "No update is available for Windows x64 in this release.",
   "请从安装目录打开 NodalRoute 后再更新。": "Open NodalRoute from its installation folder and try again.",

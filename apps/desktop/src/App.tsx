@@ -584,7 +584,7 @@ export default function App() {
           } catch (proxyErr) {
             await refreshData();
             notify(
-              tr("sing-box 内核已启动，但接管系统代理未完成：{0}（可手动开启系统代理或 TUN）", formatError(proxyErr)),
+              tr(isWindows ? "sing-box 已启动，系统代理接管失败。请在「流量接管」中重试。{0}" : "sing-box 内核已启动，但接管系统代理未完成：{0}（可手动开启系统代理或 TUN）", formatError(proxyErr)),
             );
             return;
           }
@@ -841,7 +841,7 @@ export default function App() {
                 >
                   {tr("系统代理")}
                 </span>
-                <span
+                {!isWindows && <span
                   className={`rounded px-1.5 py-0.5 ${
                     snapshot.tun.status === "active"
                       ? "bg-[var(--ds-green)]/15 text-[var(--ds-green)]"
@@ -849,7 +849,7 @@ export default function App() {
                   }`}
                 >
                   TUN
-                </span>
+                </span>}
               </div>
             </div>
 

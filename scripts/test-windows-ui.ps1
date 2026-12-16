@@ -29,7 +29,7 @@ for ($i = 0; $i -lt 45; $i++) {
     if ($last -ne $summary) { Write-Host $summary; $last = $summary }
     if (!$opened) {
         if (!$versionButton -or !($names -like '*Windows*')) { continue }
-        if ($names -like '*TUN*') { throw 'Unexpected TUN control in Windows overview' }
+        if ($names -match '\bTUN\b') { throw ("Unexpected TUN in overview: " + ($names -match '\bTUN\b')) }
         $action = $versionButton.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
         $action.Invoke()
         $opened = $true

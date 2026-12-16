@@ -48,7 +48,7 @@ try {
     }
     if ($i -eq 45) { throw "Main window, WebView2 or vault initialization failed" }
     node scripts/test-windows-webview.mjs $port $version
-    if ($LASTEXITCODE) { throw 'WebView verification failed' }
+    $webFailed = $LASTEXITCODE -ne 0
     $second = Start-Process $exe.FullName -PassThru
     if (!$second.WaitForExit(10000) -or $second.ExitCode -ne 0 -or $app.HasExited) {
         throw 'Duplicate launch did not preserve the original instance'
@@ -84,3 +84,4 @@ for ($i = 0; $i -lt 20 -and (Test-Path $exe.FullName); $i++) { Start-Sleep 1 }
 if (Test-Path $exe.FullName) { throw 'Uninstall left the executable behind' }
 Get-FileHash $installer.FullName | Format-List
 Get-AuthenticodeSignature $installer.FullName | Select-Object Status
+if ($webFailed) { throw "WebView verification failed" }

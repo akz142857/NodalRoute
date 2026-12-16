@@ -7,13 +7,21 @@ const [, , port, version] = process.argv;
 assert.equal(process.env.GITHUB_ACTIONS, "true");
 assert.match(port, /^\d+$/);
 const base = "127.0.0.1:" + port;
-const timeout = setTimeout(() => { throw new Error("Timed out waiting for the NodalRoute main WebView"); }, 45000);
+let last = "";
+function progress(data) {
+  const status = JSON.stringify(data);
+  if (status !== last) console.log("WebView2", status);
+  last = status;
+}
+const timeout = setTimeout(() => { throw new Error("Timed out waiting for NodalRoute: " + last); }, 45000);
 let verified = false;
+let announced = false;
 while (!verified) {
   await wait(500);
   const pages = await fetch("http://" + base + "/json/list").then(r => r.json()).catch(() => []);
-  const page = pages.find(p => p.type === "page" && /^https?:\/\/tauri\.localhost\//.test(p.url) && !p.url.includes("window=tray"));
-  if (!page) continue;
+  const page = pages.find(p => p.type === "page" && new URL(p.url).hostname === "tauri.localhost" && !p.url.includes("window=tray"));
+  if (!page) { progress(pages.map(p => [p.type, p.url])); continue; }
+  if (!announced) { console.log("Inspecting WebView2 page", page.url); announced = true; }
   const address = new URL(page.webSocketDebuggerUrl);
   assert.equal(address.host, base);
   const socket = new WebSocket(address);
@@ -26,8 +34,14 @@ while (!verified) {
       awaitPromise: true,
       returnByValue: true,
       expression: `(async () => {
-        if (!document.querySelector("nav button") || !window.__TAURI_INTERNALS__) return null;
-        const invoke = window.__TAURI_INTERNALS__.invoke;
+        if (!document.querySelector("nav button") || !window.__TAURI_INTERNALS__) {
+          return { url: location.href, title: document.title, root: document.body.innerText.slice(0, 90),
+            elements: document.querySelectorAll("*").length, ipc: !!window.__TAURI_INTERNALS__ };
+        }
+        const invoke = (key) => Promise.race([
+          window.__TAURI_INTERNALS__.invoke(key),
+          new Promise((_, reject) => setTimeout(() => reject(new Error("IPC timeout " + key)), 12000))
+        ]);
         const state = await invoke("app_update_status");
         const settings = await invoke("get_settings");
         const services = await invoke("list_network_services");
@@ -44,8 +58,9 @@ while (!verified) {
   const [event] = await receive;
   socket.close();
   const reply = JSON.parse(event.data);
-  assert.ok(!reply.error && !reply.result.exceptionDetails, "WebView2 IPC failed");
+  assert.ok(!reply.error && !reply.result.exceptionDetails, JSON.stringify(reply.error ?? reply.result.exceptionDetails));
   const value = reply.result.result.value;
+  progress(value);
   if (value == null || !value.proxy) continue;
   assert.deepEqual(value, { version, platform: "Windows", startupCheck: false, control: true, proxy: true, tun: false });
   verified = true;

@@ -125,7 +125,64 @@ fn query() -> RouteResult<NetworkServiceProxy> {
     })
 }
 
+// WinINet takes wildcard host patterns, not CIDR strings. A partial octet
+// needs at most 128 entries. Never widen e.g. 172.16/12 to all of 172/8.
+fn windows_bypass(host: &str) -> Vec<String> {
+    if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+        return vec![format!("[{ip}]")];
+    }
+    if let Some((address, bits)) = host.split_once('/')
+        && let (Ok(ip), Ok(bits)) = (address.parse::<std::net::Ipv4Addr>(), bits.parse::<usize>())
+        && bits <= 32
+    {
+        let octets = ip.octets();
+        let full = bits / 8;
+        let prefix = octets[..full]
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(".");
+        if full == 4 {
+            return vec![prefix];
+        }
+        let prefix = if prefix.is_empty() {
+            prefix
+        } else {
+            format!("{prefix}.")
+        };
+        if bits % 8 == 0 {
+            return vec![format!("{prefix}*")];
+        }
+        let count = 1u8 << (8 - bits % 8);
+        let start = octets[full] & !(count - 1);
+        let suffix = if full == 3 { "" } else { ".*" };
+        return (0..count)
+            .map(|i| format!("{prefix}{}{suffix}", start + i))
+            .collect();
+    }
+    vec![host.to_owned()]
+}
+
+#[test]
+fn windows_bypass_keeps_prefix_boundaries() {
+    assert_eq!(windows_bypass("10.0.0.0/8"), ["10.*"]);
+    let private = windows_bypass("172.16.0.0/12");
+    assert_eq!(private.len(), 16);
+    assert_eq!(private[0], "172.16.*");
+    assert_eq!(private[15], "172.31.*");
+    assert_eq!(
+        windows_bypass("192.0.2.255/31"),
+        ["192.0.2.254", "192.0.2.255"]
+    );
+    assert_eq!(windows_bypass("::1"), ["[::1]"]);
+}
+
 pub(super) fn manage(target: &mut NetworkServiceProxy, port: u16) {
+    target.bypass_domains = target
+        .bypass_domains
+        .iter()
+        .flat_map(|s| windows_bypass(s))
+        .collect();
     target.socks_enabled = false;
     target.socks_host = None;
     target.socks_port = None;
@@ -211,6 +268,13 @@ fn windows_proxy_roundtrip() {
     let path = dir.path().join("ledger.json");
     let controller = crate::SystemProxyController::new(NativeSystemProxyBackend);
     let before = query().unwrap();
+    controller
+        .enable_system_proxy_with_bypass(&path, &[], 57890, &["localhost".into()])
+        .expect("minimal WinINet settings");
+    controller
+        .restore_from_ledger(&path)
+        .expect("restore original WinINet settings");
+    assert_eq!(query().unwrap(), before);
     controller.enable_system_proxy(&path, &[], 57890).unwrap();
     let during = query().unwrap();
     controller.restore_from_ledger(&path).unwrap();

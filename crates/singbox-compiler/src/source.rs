@@ -18,20 +18,47 @@ pub fn check_size(raw: &str) -> RouteResult<()> {
     if raw.trim().is_empty() {
         return Err(invalid("Empty input"));
     }
-    if raw.as_bytes().contains(&0) || raw.contains('\u{fffd}') {
-        return Err(invalid("Invalid text encoding"));
-    }
-    if raw.lines().take(MAX_LINES + 1).count() > MAX_LINES {
-        return Err(invalid("Input exceeds 200000 lines"));
+    let bytes = raw.as_bytes();
+    let mut lines = 1usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0 {
+            return Err(invalid("Invalid text encoding"));
+        }
+        if b == b'\n' {
+            if i + 1 < bytes.len() {
+                lines += 1;
+                if lines > MAX_LINES {
+                    return Err(invalid("Input exceeds 200000 lines"));
+                }
+            }
+        } else if b == 0xEF
+            && i + 2 < bytes.len()
+            && bytes[i + 1] == 0xBF
+            && bytes[i + 2] == 0xBD
+        {
+            return Err(invalid("Invalid text encoding"));
+        }
+        i += 1;
     }
     Ok(())
 }
 
-pub(crate) fn without_prefix<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+/// ASCII case-insensitive prefix strip that is safe across arbitrary UTF-8 boundaries (I54).
+pub fn without_prefix<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    let n = prefix.len();
     input
-        .get(..prefix.len())?
-        .eq_ignore_ascii_case(prefix)
-        .then(|| &input[prefix.len()..])
+        .as_bytes()
+        .get(..n)?
+        .eq_ignore_ascii_case(prefix.as_bytes())
+        .then(|| &input[n..])
+}
+
+pub fn is_http_url(input: &str) -> bool {
+    !input.contains(['\r', '\n'])
+        && (without_prefix(input, "http://").is_some()
+            || without_prefix(input, "https://").is_some())
 }
 
 pub fn is_wrapped(input: &str) -> bool {
@@ -46,21 +73,21 @@ pub fn unwrap_subscription(input: &str) -> RouteResult<(String, Url)> {
     if input.len() > 65536 || input.contains(['\r', '\n']) {
         return Err(invalid("Invalid subscription URL length"));
     }
-    let input = without_prefix(input.trim(), "shadowrocket://add/").unwrap_or(input.trim());
+    let trimmed = input.trim();
+    let input = without_prefix(trimmed, "shadowrocket://add/").unwrap_or(trimmed);
     let data = without_prefix(input, "sub://")
         .ok_or_else(|| invalid("Expected sub://"))?
         .split(['?', '#'])
         .next()
         .unwrap_or_default();
-    let decoded =
-        crate::uri_parser::decode_base64_flexible(&crate::uri_parser::percent_decode(data))
-            .ok_or_else(|| invalid("Invalid sub:// Base64"))?;
-    if decoded.chars().any(char::is_control)
-        || !decoded.trim().to_ascii_lowercase().starts_with("https://")
-    {
+    let decoded_data = crate::uri_parser::percent_decode_cow(data);
+    let decoded = crate::uri_parser::decode_base64_flexible(&decoded_data)
+        .ok_or_else(|| invalid("Invalid sub:// Base64"))?;
+    let inner = decoded.trim();
+    if decoded.chars().any(char::is_control) || without_prefix(inner, "https://").is_none() {
         return Err(invalid("sub:// requires a public HTTPS subscription"));
     }
-    let mut url = Url::parse(decoded.trim()).map_err(|_| invalid("Invalid sub:// URL"))?;
+    let mut url = Url::parse(inner).map_err(|_| invalid("Invalid sub:// URL"))?;
     if !url.has_host() || !url.username().is_empty() || url.password().is_some() {
         return Err(invalid("sub:// URL cannot contain credentials"));
     }
@@ -70,6 +97,96 @@ pub fn unwrap_subscription(input: &str) -> RouteResult<(String, Url)> {
         return Err(invalid("Invalid subscription URL length"));
     }
     Ok((format!("sub://{encoded}"), url))
+}
+
+#[inline]
+fn is_conf_section(head: &str) -> bool {
+    const SECTIONS: &[&str] = &[
+        "general",
+        "proxy",
+        "proxy group",
+        "proxy-group",
+        "host",
+        "hosts",
+        "rule",
+        "rules",
+        "mitm",
+        "script",
+        "url rewrite",
+    ];
+    SECTIONS.iter().any(|s| head.eq_ignore_ascii_case(s))
+}
+
+#[inline]
+fn has_uri_scheme(s: &str) -> bool {
+    let Some((scheme, _)) = s.split_once("://") else {
+        return false;
+    };
+    !scheme.is_empty()
+        && scheme
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'+'))
+}
+
+#[inline]
+fn is_rule_line(s: &str) -> bool {
+    s.starts_with("rules:")
+        || s.starts_with("payload:")
+        || s.split_once(',').is_some_and(|(k, _)| {
+            !k.is_empty()
+                && k.bytes()
+                    .all(|c| c.is_ascii_alphabetic() || c == b'-' || c.is_ascii_digit())
+        })
+}
+
+/// Fast Base64 URI-list sniff without allocating/decoding 16 MiB twice.
+fn looks_like_base64_uri_list(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut non_ws = 0usize;
+    let mut sample = [0u8; 512];
+    let mut sample_len = 0usize;
+    for &b in bytes {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')) {
+            return false;
+        }
+        non_ws += 1;
+        if sample_len < sample.len() {
+            sample[sample_len] = b;
+            sample_len += 1;
+        }
+    }
+    if non_ws < 4 {
+        return false;
+    }
+    if non_ws <= sample.len() {
+        let s = std::str::from_utf8(&sample[..sample_len]).unwrap_or("");
+        return crate::uri_parser::decode_base64_flexible(s).is_some_and(|d| d.contains("://"));
+    }
+    // Decode only the aligned 512-byte prefix (384 decoded bytes) first.
+    let prefix_len = sample_len & !3;
+    let prefix = std::str::from_utf8(&sample[..prefix_len]).unwrap_or("");
+    if let Some(decoded) = crate::uri_parser::decode_base64_flexible(prefix) {
+        if decoded.contains("://") {
+            return true;
+        }
+        // Leading comments/metadata before first URI: fall back to full decode.
+        if decoded.lines().all(|l| {
+            let t = l.trim();
+            t.is_empty()
+                || t.starts_with(['#', ';'])
+                || t.starts_with("//")
+                || without_prefix(t, "status=").is_some()
+                || without_prefix(t, "remarks=").is_some()
+                || without_prefix(t, "max=").is_some()
+        }) {
+            return crate::uri_parser::decode_base64_flexible(text)
+                .is_some_and(|d| d.contains("://"));
+        }
+    }
+    false
 }
 
 pub fn detect_source_kind(raw: &str) -> RouteResult<SourceKind> {
@@ -82,51 +199,48 @@ pub fn detect_source_kind(raw: &str) -> RouteResult<SourceKind> {
     let mut uri = false;
     let mut rules = false;
     for line in text.lines() {
+        let indented = line.starts_with([' ', '\t']);
         let s = line.trim();
         if s.is_empty() || s.starts_with(['#', ';']) || s.starts_with("//") {
             continue;
         }
-        if s.starts_with('[')
-            && let Some((head, _)) = s.split_once(']')
-            && head.len() < 100
+        if !indented
+            && let Some(rest) = s.strip_prefix('[')
+            && let Some((head, _)) = rest.split_once(']')
+            && head.len() < 32
+            && is_conf_section(head.trim())
         {
-            match format!("{}]", head.to_ascii_lowercase()).as_str() {
-                "[general]" | "[proxy]" | "[proxy group]" | "[proxy-group]" | "[host]"
-                | "[hosts]" | "[rule]" | "[rules]" | "[mitm]" | "[script]" | "[url rewrite]" => {
-                    return Err(invalid(
-                        "Shadowrocket .conf is not supported. Use a subscription or node list.",
-                    ));
-                }
-                _ => {}
+            return Err(invalid(
+                "Shadowrocket .conf is not supported. Use a subscription or node list.",
+            ));
+        }
+        if !yaml
+            && !indented
+            && (s.starts_with("proxies:")
+                || s.starts_with("proxy-groups:")
+                || s.starts_with("proxy-providers:"))
+        {
+            yaml = true;
+            if uri {
+                return Err(invalid("Mixed input formats"));
             }
-        }
-        if s.starts_with("proxies:")
-            || s.starts_with("proxy-groups:")
-            || s.starts_with("proxy-providers:")
-        {
-            yaml = true
-        }
-        if yaml && !s.contains("://") {
             continue;
         }
-        if s.starts_with("rules:")
-            || s.starts_with("payload:")
-            || s.split_once(',').is_some_and(|(k, _)| {
-                k.bytes()
-                    .all(|c| c.is_ascii_alphabetic() || c == b'-' || c.is_ascii_digit())
-            })
-        {
-            rules = true
+        // Inside a YAML document, indented lines (such as `url: https://...` or
+        // `- https://1.1.1.1/dns-query`) are YAML values, never standalone URI lines (I54).
+        if yaml {
+            if !indented && has_uri_scheme(s) {
+                return Err(invalid("Mixed input formats"));
+            }
+            continue;
         }
-        if s.split_once("://").is_some_and(|(k, _)| {
-            k.bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'+'))
-        }) {
-            uri = true
+        if has_uri_scheme(s) {
+            uri = true;
+            continue;
         }
-    }
-    if yaml && uri {
-        return Err(invalid("Mixed input formats"));
+        if !rules && is_rule_line(s) {
+            rules = true;
+        }
     }
     if yaml {
         return Ok(SourceKind::ClashYaml);
@@ -134,7 +248,7 @@ pub fn detect_source_kind(raw: &str) -> RouteResult<SourceKind> {
     if rules {
         return Err(invalid("Rule lists cannot be imported as subscriptions"));
     }
-    if uri || crate::uri_parser::decode_base64_flexible(text).is_some_and(|d| d.contains("://")) {
+    if uri || looks_like_base64_uri_list(text) {
         return Ok(SourceKind::UriList);
     }
     Err(invalid(
@@ -155,6 +269,33 @@ pub fn proxy_count(doc: &Value) -> usize {
         .count()
 }
 
+pub(crate) fn is_valid_utls_fingerprint(fp: &str) -> bool {
+    matches!(
+        fp,
+        "chrome"
+            | "firefox"
+            | "edge"
+            | "safari"
+            | "ios"
+            | "android"
+            | "360"
+            | "qq"
+            | "random"
+            | "randomized"
+    )
+}
+
+pub(crate) fn is_valid_reality_public_key(key: &str) -> bool {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(key)
+        .ok()
+        .is_some_and(|v| v.len() == 32 && v.iter().any(|&b| b != 0))
+}
+
+pub(crate) fn is_valid_reality_short_id(sid: &str) -> bool {
+    sid.len() <= 16 && sid.len().is_multiple_of(2) && sid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 // Shared semantic checks, independent of the source syntax.
 pub(crate) fn validate_node(ob: &mut Value) -> Result<bool, &'static str> {
     if ob["server_port"]
@@ -164,12 +305,19 @@ pub(crate) fn validate_node(ob: &mut Value) -> Result<bool, &'static str> {
     {
         return Err("invalid host or port");
     }
-    if matches!(
-        ob["type"].as_str(),
-        Some("trojan" | "hysteria2" | "shadowsocks")
-    ) && ob["password"].as_str().is_none_or(str::is_empty)
-    {
-        return Err("missing password");
+    match ob["type"].as_str() {
+        Some("trojan" | "hysteria2" | "shadowsocks") => {
+            if ob["password"].as_str().is_none_or(str::is_empty) {
+                return Err("missing password");
+            }
+            if ob["type"] == "shadowsocks" && ob["method"].as_str().is_none_or(str::is_empty) {
+                return Err("missing cipher");
+            }
+        }
+        Some("vless" | "vmess" | "tuic") if ob["uuid"].as_str().is_none_or(str::is_empty) => {
+            return Err("missing uuid");
+        }
+        _ => {}
     }
     if ob["type"] == "vless"
         && ob
@@ -178,42 +326,28 @@ pub(crate) fn validate_node(ob: &mut Value) -> Result<bool, &'static str> {
     {
         return Err("invalid VLESS flow or TLS");
     }
-    if ob.get("tls").is_none() {
+    let Some(tls) = ob.get_mut("tls") else {
         return Ok(false);
-    }
-    let tls = &mut ob["tls"];
+    };
     if let Some(fp) = tls.pointer("/utls/fingerprint").and_then(Value::as_str)
-        && !matches!(
-            fp,
-            "chrome"
-                | "firefox"
-                | "edge"
-                | "safari"
-                | "ios"
-                | "android"
-                | "360"
-                | "qq"
-                | "random"
-                | "randomized"
-        )
+        && !is_valid_utls_fingerprint(fp)
     {
         return Err("unsupported uTLS fingerprint");
     }
-    if let Some(r) = tls.get("reality") {
-        if tls["insecure"] == true {
+    if let Some(r) = tls.get("reality")
+        && r["enabled"] != false
+    {
+        if tls["enabled"] != true || tls["insecure"] == true {
             return Err("insecure conflicts with Reality");
         }
         let key = r["public_key"].as_str().unwrap_or_default();
-        if base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(key)
-            .ok()
-            .is_none_or(|v| v.len() != 32 || v.iter().all(|b| *b == 0))
-        {
+        if !is_valid_reality_public_key(key) {
             return Err("invalid Reality public key");
         }
-        if r.get("short_id").and_then(Value::as_str).is_some_and(|s| {
-            s.len() > 16 || s.len() % 2 != 0 || !s.bytes().all(|b| b.is_ascii_hexdigit())
-        }) {
+        if r.get("short_id")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !is_valid_reality_short_id(s))
+        {
             return Err("invalid Reality short ID");
         }
         if tls.get("utls").is_none() {
@@ -228,12 +362,15 @@ pub(crate) fn validate_node(ob: &mut Value) -> Result<bool, &'static str> {
 // edge types together, iteratively, so deeply nested input cannot overflow.
 pub fn validate_graph(outbounds: &[Value]) -> RouteResult<()> {
     use std::collections::HashMap;
-    let index: HashMap<_, _> = outbounds
-        .iter()
-        .enumerate()
-        .filter_map(|(i, o)| Some((o["tag"].as_str()?, i)))
-        .collect();
-    if index.len() != outbounds.iter().filter(|o| o["tag"].is_string()).count() {
+    let mut index = HashMap::with_capacity(outbounds.len());
+    let mut tagged = 0usize;
+    for (i, o) in outbounds.iter().enumerate() {
+        if let Some(tag) = o["tag"].as_str() {
+            tagged += 1;
+            index.insert(tag, i);
+        }
+    }
+    if index.len() != tagged {
         return Err(invalid("Duplicate outbound tag"));
     }
     let mut edges = vec![Vec::new(); outbounds.len()];

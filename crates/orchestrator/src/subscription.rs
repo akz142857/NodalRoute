@@ -216,7 +216,7 @@ async fn request(
         }
         bytes.extend_from_slice(&chunk);
     }
-    let body = String::from_utf8_lossy(&bytes).into_owned();
+    let body = String::from_utf8(bytes).map_err(|_| invalid("Invalid text encoding"))?;
 
     Ok(FetchedSubscription { body, userinfo })
 }
@@ -267,6 +267,19 @@ pub fn mask_url(url: &str) -> String {
         return format!("{}/***", parsed.origin().ascii_serialization());
     }
     "***".to_string()
+}
+
+/// Safe human-readable host label for default profile names (never contains tokens or paths).
+pub(super) fn host_label(url: &str) -> Option<String> {
+    if is_wrapped(url) {
+        return unwrap_subscription(url)
+            .ok()
+            .and_then(|(_, u)| u.host_str().map(str::to_owned));
+    }
+    url::Url::parse(url)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .and_then(|u| u.host_str().map(str::to_owned))
 }
 
 #[cfg(test)]

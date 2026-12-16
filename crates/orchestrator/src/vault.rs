@@ -377,23 +377,47 @@ pub fn scan_clash_party_directory(dir: &Path) -> RouteResult<ClashPartyImport> {
 
 // A single undo record is sufficient under op_lock. Paths are derived from a
 // validated ID, never from serialized filenames. Refresh never writes Keychain.
+// v2 stores raw backup files in `.refresh-undo/` (avoiding JSON-escaping tens
+// of MiB of compiled configs) and commits a small manifest at `refresh-undo.json`.
+// v1 inline manifests remain readable for seamless recovery across upgrades.
 #[derive(Serialize, serde::Deserialize)]
-struct RefreshUndo {
-    id: String,
-    raw: String,
-    compiled: String,
-    lkg: Option<String>,
-    index: String,
+#[serde(untagged)]
+enum RefreshUndo {
+    V2 {
+        version: u8,
+        id: String,
+        has_lkg: bool,
+    },
+    V1 {
+        id: String,
+        raw: String,
+        compiled: String,
+        lkg: Option<String>,
+        index: String,
+    },
 }
 
 fn refresh_record(paths: &VaultPaths) -> PathBuf {
     paths.root.join("refresh-undo.json")
 }
 
+fn refresh_backup_dir(paths: &VaultPaths) -> PathBuf {
+    paths.root.join(".refresh-undo")
+}
+
+fn copy_private_file(src: &Path, dst: &Path) -> RouteResult<()> {
+    reject_symlink(src)?;
+    reject_symlink(dst)?;
+    let bytes = fs::read(src).map_err(io_error)?;
+    write_bytes_atomic(dst, &bytes)
+}
+
 pub(super) fn begin_refresh(paths: &VaultPaths, id: &str) -> RouteResult<()> {
     paths.validate_profile(id)?;
     let record = refresh_record(paths);
+    let dir = refresh_backup_dir(paths);
     reject_symlink(&record)?;
+    reject_symlink(&dir)?;
     reject_symlink(&paths.profiles_index)?;
     if record.try_exists().map_err(io_error)? {
         return Err(RouteError::new(
@@ -401,30 +425,46 @@ pub(super) fn begin_refresh(paths: &VaultPaths, id: &str) -> RouteResult<()> {
             "Unfinished refresh. Restart to recover before writing.",
         ));
     }
+    if dir.try_exists().map_err(io_error)? {
+        fs::remove_dir_all(&dir).map_err(io_error)?;
+    }
+    private_dir(&dir)?;
+    copy_private_file(&paths.profile_raw_path(id), &dir.join("raw.txt"))?;
+    copy_private_file(&paths.profile_compiled_path(id), &dir.join("compiled.json"))?;
     let lkg = paths.profile_lkg_path(id);
-    let undo = RefreshUndo {
+    let has_lkg = lkg.try_exists().map_err(io_error)?;
+    if has_lkg {
+        copy_private_file(&lkg, &dir.join("lkg.json"))?;
+    }
+    copy_private_file(&paths.profiles_index, &dir.join("profiles.json"))?;
+    let manifest = RefreshUndo::V2 {
+        version: 2,
         id: id.to_owned(),
-        raw: fs::read_to_string(paths.profile_raw_path(id)).map_err(io_error)?,
-        compiled: fs::read_to_string(paths.profile_compiled_path(id)).map_err(io_error)?,
-        lkg: lkg
-            .try_exists()
-            .map_err(io_error)?
-            .then(|| fs::read_to_string(lkg))
-            .transpose()
-            .map_err(io_error)?,
-        index: fs::read_to_string(&paths.profiles_index).map_err(io_error)?,
+        has_lkg,
     };
-    save_json_atomic(&record, &undo)
+    save_json_atomic(&record, &manifest)
 }
 
 pub(super) fn finish_refresh(paths: &VaultPaths) -> RouteResult<()> {
-    fs::remove_file(refresh_record(paths)).map_err(io_error)
+    let record = refresh_record(paths);
+    fs::remove_file(&record).map_err(io_error)?;
+    let dir = refresh_backup_dir(paths);
+    if dir.try_exists().map_err(io_error)? {
+        let _ = fs::remove_dir_all(&dir);
+    }
+    Ok(())
 }
 
 pub(super) fn recover_refresh(paths: &VaultPaths) -> RouteResult<()> {
     if refresh_record(paths).try_exists().map_err(io_error)? {
         restore_refresh(paths)?;
         finish_refresh(paths)?;
+    } else {
+        let dir = refresh_backup_dir(paths);
+        if dir.try_exists().map_err(io_error)? {
+            reject_symlink(&dir)?;
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
     Ok(())
 }
@@ -442,19 +482,54 @@ pub(super) fn restore_refresh(paths: &VaultPaths) -> RouteResult<()> {
                 "Invalid refresh recovery record. Preserve the vault for recovery.",
             )
         })?;
-    paths.validate_profile(&undo.id)?;
-    reject_symlink(&paths.profiles_index)?;
-    write_bytes_atomic(&paths.profile_raw_path(&undo.id), undo.raw.as_bytes())?;
-    write_bytes_atomic(
-        &paths.profile_compiled_path(&undo.id),
-        undo.compiled.as_bytes(),
-    )?;
-    let path = paths.profile_lkg_path(&undo.id);
-    if let Some(lkg) = undo.lkg {
-        write_bytes_atomic(&path, lkg.as_bytes())?
-    } else if path.try_exists().map_err(io_error)? {
-        fs::remove_file(path).map_err(io_error)?
+    match undo {
+        RefreshUndo::V2 {
+            version: 2,
+            id,
+            has_lkg,
+        } => {
+            paths.validate_profile(&id)?;
+            reject_symlink(&paths.profiles_index)?;
+            let dir = refresh_backup_dir(paths);
+            reject_symlink(&dir)?;
+            copy_private_file(&dir.join("raw.txt"), &paths.profile_raw_path(&id))?;
+            copy_private_file(
+                &dir.join("compiled.json"),
+                &paths.profile_compiled_path(&id),
+            )?;
+            let lkg_dst = paths.profile_lkg_path(&id);
+            if has_lkg {
+                copy_private_file(&dir.join("lkg.json"), &lkg_dst)?;
+            } else if lkg_dst.try_exists().map_err(io_error)? {
+                fs::remove_file(&lkg_dst).map_err(io_error)?;
+            }
+            copy_private_file(&dir.join("profiles.json"), &paths.profiles_index)?;
+        }
+        RefreshUndo::V2 { .. } => {
+            return Err(RouteError::new(
+                FailureStage::StorageIo,
+                "Invalid refresh recovery record. Preserve the vault for recovery.",
+            ));
+        }
+        RefreshUndo::V1 {
+            id,
+            raw,
+            compiled,
+            lkg,
+            index,
+        } => {
+            paths.validate_profile(&id)?;
+            reject_symlink(&paths.profiles_index)?;
+            write_bytes_atomic(&paths.profile_raw_path(&id), raw.as_bytes())?;
+            write_bytes_atomic(&paths.profile_compiled_path(&id), compiled.as_bytes())?;
+            let path = paths.profile_lkg_path(&id);
+            if let Some(lkg) = lkg {
+                write_bytes_atomic(&path, lkg.as_bytes())?
+            } else if path.try_exists().map_err(io_error)? {
+                fs::remove_file(path).map_err(io_error)?
+            }
+            write_bytes_atomic(&paths.profiles_index, index.as_bytes())?;
+        }
     }
-    write_bytes_atomic(&paths.profiles_index, undo.index.as_bytes())?;
     Ok(())
 }

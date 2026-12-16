@@ -202,17 +202,27 @@ pub fn compile_profile(
 
     let provenance = diff_and_guard::build_rule_provenance(&doc, &default_origin, &injected_rules);
     let diff_from_previous = diff_and_guard::compute_semantic_diff(previous_compiled, &doc);
-    let compiled_pretty = serde_json::to_string_pretty(&doc).map_err(|e| {
+    let est_bytes = doc["outbounds"]
+        .as_array()
+        .map_or(4096, |a| a.len().saturating_mul(256).saturating_add(4096));
+    let mut pretty_buf = Vec::with_capacity(est_bytes.min(32 * 1024 * 1024));
+    serde_json::to_writer_pretty(&mut pretty_buf, &doc).map_err(|e| {
         RouteError::new(
             FailureStage::CompileOverride,
             "Failed serializing compiled sing-box JSON",
         )
         .with_detail(e.to_string())
     })?;
-
     let mut hasher = Sha256::new();
-    hasher.update(compiled_pretty.as_bytes());
+    hasher.update(&pretty_buf);
     let sha256 = hex::encode(hasher.finalize());
+    let compiled_pretty = String::from_utf8(pretty_buf).map_err(|e| {
+        RouteError::new(
+            FailureStage::CompileOverride,
+            "Failed serializing compiled sing-box JSON",
+        )
+        .with_detail(e.to_string())
+    })?;
 
     Ok(CompilationOutput {
         compiled_json: doc,

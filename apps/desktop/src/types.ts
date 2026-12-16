@@ -94,6 +94,7 @@ export interface ImportPreview {
 
 export interface ProfileMeta {
   wrapped?: boolean;
+  pending_activation?: boolean;
   migration_notice?: string | null;
   download_via_proxy?: boolean | null;
   refresh_notice?: string | null;

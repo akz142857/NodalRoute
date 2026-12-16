@@ -386,3 +386,87 @@ async fn wrapped_source_uses_proxy_connect_without_exposing_path() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn i56_fixable_save_error_preserves_preview_token_until_valid_commit() {
+    let (_temp, _paths, app) = setup();
+    let preview = app
+        .preview_import(NODE.into(), false, false)
+        .await
+        .unwrap();
+    let token = preview.token.unwrap();
+    // Fixable name error must NOT consume the single-use preview token.
+    assert!(
+        app.save_import(&token, "https://bad-label".into(), true, false)
+            .await
+            .is_err()
+    );
+    let saved = app
+        .save_import(&token, "Clean Label".into(), true, false)
+        .await
+        .unwrap();
+    assert_eq!(saved.name, "Clean Label");
+    // Replay after valid commit must still be rejected.
+    assert!(
+        app.save_import(&token, "Replay".into(), true, false)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn i58_legacy_audit_persists_checked_state_across_restarts() {
+    let (_temp, paths, app) = setup();
+    let p = app
+        .import_profile_text("legacy".into(), NODE.into(), None)
+        .await
+        .unwrap();
+    // Simulate a v1.0.7 profiles.json lacking `source_checked`.
+    let mut legacy = serde_json::to_value(&p).unwrap();
+    legacy.as_object_mut().unwrap().remove("source_checked");
+    vault::save_json_atomic(&paths.profiles_index, &[legacy]).unwrap();
+
+    let reopened = Orchestrator::open_with_paths(paths.clone()).unwrap();
+    let listed = reopened.list_profiles().await;
+    assert!(listed[0].source_checked);
+
+    // Reopen again and inspect raw profiles.json before calling list_profiles:
+    // source_checked must already be persisted on disk.
+    let on_disk: Vec<ProfileMeta> = vault::load_json_or_default(&paths.profiles_index).unwrap();
+    assert!(on_disk[0].source_checked);
+}
+
+#[tokio::test]
+async fn i54_multibyte_http_host_is_recognized_as_remote_preview() {
+    let (_temp, _paths, app) = setup();
+    let preview = app
+        .preview_import("http://中文.example/sub".into(), false, false)
+        .await
+        .unwrap();
+    assert!(preview.origin.is_some());
+    assert!(preview.token.is_none());
+}
+
+#[tokio::test]
+async fn v1_inline_refresh_undo_record_recovers_cleanly_on_open() {
+    let (_temp, paths, app) = setup();
+    let p = app
+        .import_profile_text("v1-undo".into(), NODE.into(), None)
+        .await
+        .unwrap();
+    let orig_raw = fs::read_to_string(paths.profile_raw_path(&p.id)).unwrap();
+    let orig_compiled = fs::read_to_string(paths.profile_compiled_path(&p.id)).unwrap();
+    let orig_index = fs::read_to_string(&paths.profiles_index).unwrap();
+    let v1_record = json!({
+        "id": p.id,
+        "raw": orig_raw,
+        "compiled": orig_compiled,
+        "lkg": null,
+        "index": orig_index
+    });
+    vault::save_json_atomic(&paths.root.join("refresh-undo.json"), &v1_record).unwrap();
+    vault::write_bytes_atomic(&paths.profile_raw_path(&p.id), b"corrupted").unwrap();
+    let recovered = Orchestrator::open_with_paths(paths.clone()).unwrap();
+    assert_eq!(recovered.get_profile_raw(&p.id).await.unwrap(), orig_raw);
+    assert!(!paths.root.join("refresh-undo.json").exists());
+}

@@ -690,3 +690,107 @@ check("I53 old client sent the password in cleartext to a public http host", dav
       "oldCleartext", True)
 check("I53 credentials reach only https or local hosts, never through a redirect", dav,
       "(or newCleartextPublic (and newSends redirected))")
+
+# I54. UTF-8 byte-prefix HTTP detection & explicit format classification.
+# Slicing an ASCII prefix with a fixed byte length larger than the prefix
+# (e.g. 8 on "http://中") can split a multi-byte UTF-8 character and fail.
+prefix = variables("Bool", "startsHttp hasMultibyteAt7 isConf isYaml hasYamlUrl isRule isUri") + """
+(define-fun oldRemote () Bool (and startsHttp (not hasMultibyteAt7)))
+(define-fun newRemote () Bool startsHttp)
+(define-fun oldMixedYaml () Bool (and isYaml hasYamlUrl))
+(define-fun newAcceptedYaml () Bool (and (not isConf) isYaml (not isUri)))
+"""
+check("I54 fixed-width byte slice misclassifies http:// with multibyte host", prefix,
+      "(and startsHttp hasMultibyteAt7 (not oldRemote))", True)
+check("I54 YAML value URL triggers false mixed-format error", prefix,
+      "(and isYaml hasYamlUrl (not isUri) oldMixedYaml)", True)
+check("I54 byte-prefix HTTP check and non-conf YAML classification are sound", prefix, """
+  (or (and startsHttp (not newRemote))
+      (and isConf newAcceptedYaml)
+      (and (not isConf) isYaml (not isUri) hasYamlUrl (not newAcceptedYaml)))""")
+
+# I55. Refresh security: scoped chain preservation and protocol TLS floor.
+# Global chain_proxies rules belong to specific landing/transit tags and may
+# not apply to other profiles. A refresh may not break an applied chain or
+# introduce plaintext nodes on a protocol whose prior nodes all required TLS.
+refresh_sec = variables("Bool", "oldChainApplied newChainApplied oldProtoAllTls newNodeHasTls nodeRenamed") + """
+(define-fun oldBlocksChain () Bool (not newChainApplied))
+(define-fun newBlocksChain () Bool (and oldChainApplied (not newChainApplied)))
+(define-fun oldMissedRenamedPlain () Bool (and nodeRenamed oldProtoAllTls (not newNodeHasTls)))
+(define-fun newBlocksPlain () Bool (and oldProtoAllTls (not newNodeHasTls)))
+"""
+check("I55 global chain rule blocked unrelated profile refresh", refresh_sec,
+      "(and (not oldChainApplied) (not newChainApplied) oldBlocksChain)", True)
+check("I55 renamed node bypassed mixed-TLS downgrade check", refresh_sec,
+      "oldMissedRenamedPlain", True)
+check("I55 scoped chain guard preserves unrelated profiles and blocks TLS floor drop", refresh_sec, """
+  (or (and (not oldChainApplied) newBlocksChain)
+      (and oldChainApplied (not newChainApplied) (not newBlocksChain))
+      (and oldProtoAllTls (not newNodeHasTls) (not newBlocksPlain)))""")
+
+# I56. Single-use import preview token conservation.
+# Fixable input validation errors (e.g. invalid name or missing skip opt-in)
+# must not destroy a valid, unexpired preview; expired tokens are purged and
+# committed tokens can never replay.
+tok = variables("Bool", "matches expired validInput committed") + """
+(define-fun oldConsumes () Bool matches)
+(define-fun newPurges () Bool (and matches expired))
+(define-fun newCommits () Bool (and matches (not expired) validInput))
+(define-fun newTokenRemains () Bool (and matches (not newPurges) (not newCommits)))
+"""
+check("I56 old save_import destroyed valid preview on fixable input error", tok,
+      "(and matches (not expired) (not validInput) oldConsumes)", True)
+check("I56 token preserved on fixable error, purged on expiry, consumed once on commit", tok, """
+  (or (and matches (not expired) (not validInput) (not newTokenRemains))
+      (and matches expired newTokenRemains)
+      (and newCommits newTokenRemains)
+      (and newCommits (or expired (not validInput) (not matches))))""")
+
+# I57. No-op refresh fast path soundness.
+# Skipping recompilation/preflight/undo-file-write is valid iff cleaned raw
+# bytes match old_raw AND the profile was already audited with no pending
+# migration notice. Determinism of compile_profile then implies old == new.
+noop = variables("Bool", "rawEq sourceChecked hasNotice fastPath needsAudit compiledDiff") + """
+(assert (=> rawEq (not compiledDiff)))
+(define-fun oldUnsafeSkip () Bool rawEq)
+(define-fun newFastPath () Bool (and rawEq sourceChecked (not hasNotice)))
+"""
+check("I57 raw equality alone skips unverified legacy migration audit", noop,
+      "(and rawEq (or (not sourceChecked) hasNotice) oldUnsafeSkip)", True)
+check("I57 fast path implies deterministic equality and completed legacy audit", noop, """
+  (and newFastPath (or compiledDiff (not sourceChecked) hasNotice))""")
+
+# I58. Legacy source audit persistence across restarts.
+audit = variables("Bool", "wasChecked persistedOnDisk restarted") + """
+(define-fun oldCheckedAfterRestart () Bool (ite restarted wasChecked true))
+(define-fun newCheckedAfterRestart () Bool (ite restarted (or wasChecked persistedOnDisk) true))
+"""
+check("I58 in-memory-only audit reparsed every legacy profile on restart", audit,
+      "(and (not wasChecked) restarted (not oldCheckedAfterRestart))", True)
+check("I58 persisted audit stays checked across restarts", audit,
+      "(and persistedOnDisk restarted (not newCheckedAfterRestart))")
+
+# I59. Optional empty alias normalization vs genuine security alias conflict.
+alias = variables("Bool", "aNonEmpty bNonEmpty valuesEq") + """
+(define-fun oldConflict () Bool (and (or aNonEmpty bNonEmpty) (not valuesEq)))
+(define-fun newConflict () Bool (and aNonEmpty bNonEmpty (not valuesEq)))
+"""
+check("I59 empty optional alias falsely conflicted with explicit value", alias,
+      "(and aNonEmpty (not bNonEmpty) (not valuesEq) oldConflict)", True)
+check("I59 conflict holds iff two distinct non-empty values disagree", alias, """
+  (or (and aNonEmpty bNonEmpty (not valuesEq) (not newConflict))
+      (and newConflict (or (not aNonEmpty) (not bNonEmpty) valuesEq)))""")
+
+# I60. Refresh control-plane lock isolation.
+# Loopback Clash API queries (get_proxies) must execute before acquiring
+# op_lock, with post-lock stamp verification rejecting any concurrent switch.
+lock_iso = variables("Bool", "holdsOpLockDuringHttp stateChangedBeforeLock stampMatches") + """
+(assert (=> stateChangedBeforeLock (not stampMatches)))
+(define-fun oldDeadlockRisk () Bool holdsOpLockDuringHttp)
+(define-fun newHoldsDuringHttp () Bool false)
+(define-fun newCommits () Bool stampMatches)
+"""
+check("I60 old refresh performed Clash API HTTP while holding op_lock", lock_iso,
+      "oldDeadlockRisk", True)
+check("I60 lock-free probe plus post-lock stamp prevents both lock stalls and stale commits", lock_iso, """
+  (or newHoldsDuringHttp (and stateChangedBeforeLock newCommits))""")

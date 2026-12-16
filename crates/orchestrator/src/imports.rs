@@ -20,6 +20,15 @@ pub struct Preview {
     pub issues: Vec<String>,
     pub format: Option<SourceKind>,
 }
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 pub(super) struct Pending {
     token: String,
     until: Instant,
@@ -29,6 +38,7 @@ pub(super) struct Pending {
     userinfo: Option<core_model::SubscriptionUserInfo>,
     blocked: bool,
     skip: bool,
+    _expiry: Option<AbortOnDrop>,
 }
 
 pub(super) fn clean(raw: String, kind: SourceKind, skip: bool) -> RouteResult<String> {
@@ -45,7 +55,16 @@ pub(super) fn clean(raw: String, kind: SourceKind, skip: bool) -> RouteResult<St
 impl Orchestrator {
     // Audit legacy files once per loaded version, without fetching, changing
     // source text, running user scripts or opening every Keychain entry.
+    // Serialized via `audit_lock` and persisted to `profiles.json` (Invariant I58).
     pub(super) async fn audit_legacy_sources(&self) {
+        let has_unchecked = {
+            let g = self.data.read().await;
+            g.state.profiles.iter().any(|p| !p.source_checked)
+        };
+        if !has_unchecked {
+            return;
+        }
+        let _audit = self.audit_lock.lock().await;
         let (paths, legacy) = {
             let g = self.data.read().await;
             let pending: Vec<_> = g
@@ -99,14 +118,21 @@ impl Orchestrator {
         };
         let _op = self.op_lock.lock().await;
         let mut g = self.data.write().await;
-        for p in &mut g.state.profiles {
+        let mut updated = false;
+        let mut next = g.state.profiles.clone();
+        for p in &mut next {
             if !p.source_checked
                 && let Some((version, notice)) = results.get(&p.id)
                 && p.last_updated_at == *version
             {
                 p.migration_notice = notice.clone();
                 p.source_checked = true;
+                updated = true;
             }
+        }
+        if updated {
+            let _ = vault::save_json_atomic(&g.paths.profiles_index, &next);
+            g.state.profiles = next;
         }
     }
 
@@ -121,12 +147,8 @@ impl Orchestrator {
         }
         let input = input.trim().trim_start_matches('\u{feff}');
         let wrapped = source::is_wrapped(input);
-        let remote = wrapped
-            || (!input.contains(['\r', '\n'])
-                && input.get(..8.min(input.len())).is_some_and(|s| {
-                    let s = s.to_ascii_lowercase();
-                    s.starts_with("http://") || s.starts_with("https://")
-                }));
+        // Byte-prefix check avoids slicing into multi-byte UTF-8 hosts like `http://中` (I54).
+        let remote = wrapped || source::is_http_url(input);
         let source = remote.then(|| subscription::normalize(input)).transpose()?;
         let credentialed = remote
             && !wrapped
@@ -153,7 +175,7 @@ impl Orchestrator {
         } else {
             (input.to_owned(), None)
         };
-        let (preview, candidate) = tokio::task::spawn_blocking(move || {
+        let (preview, mut candidate) = tokio::task::spawn_blocking(move || {
             let kind = singbox_compiler::detect_source_kind(&raw)?;
             if wrapped && kind != SourceKind::UriList {
                 return Err(invalid(
@@ -202,20 +224,21 @@ impl Orchestrator {
                 userinfo,
                 blocked: preview.blocked != 0,
                 skip: preview.unsupported != 0,
+                _expiry: None,
             };
             Ok((preview, pending))
         })
         .await
         .map_err(|_| invalid("Import preview failed"))??;
         let expires = candidate.until;
-        *self.imports.lock().await = Some(candidate);
         let slot = Arc::downgrade(&self.imports);
-        tokio::spawn(async move {
+        candidate._expiry = Some(AbortOnDrop(tokio::spawn(async move {
             tokio::time::sleep_until(expires.into()).await;
             if let Some(slot) = slot.upgrade() {
                 slot.lock().await.take_if(|p| p.until <= Instant::now());
             }
-        });
+        })));
+        *self.imports.lock().await = Some(candidate);
         Ok(preview)
     }
 
@@ -233,35 +256,45 @@ impl Orchestrator {
         local: bool,
         accept_skip: bool,
     ) -> RouteResult<ProfileMeta> {
-        let p = self
-            .imports
-            .lock()
-            .await
-            .take_if(|p| p.token == token)
-            .ok_or_else(|| invalid("Preview changed. Preview again."))?;
-        if p.until <= Instant::now()
-            || ((p.blocked || p.skip) && !accept_skip)
-            || (p.blocked && !local)
-        {
-            return Err(invalid(
-                "Preview expired or selection requires explicit confirmation",
-            ));
-        }
-        let url = if local { None } else { p.source };
-        let label = if name.trim().is_empty() {
-            url.as_deref()
-                .map(subscription::mask_url)
-                .unwrap_or_else(|| "Local Profile".into())
-        } else {
-            name.trim().to_owned()
+        // Validate fixable inputs before consuming the single-use preview token (I56).
+        // Expired tokens are purged immediately; valid tokens are consumed once on commit.
+        let (p, label) = {
+            let mut slot = self.imports.lock().await;
+            let Some(pending) = slot.as_ref().filter(|p| p.token == token) else {
+                return Err(invalid("Preview changed. Preview again."));
+            };
+            if pending.until <= Instant::now() {
+                slot.take();
+                return Err(invalid(
+                    "Preview expired or selection requires explicit confirmation",
+                ));
+            }
+            if ((pending.blocked || pending.skip) && !accept_skip) || (pending.blocked && !local) {
+                return Err(invalid(
+                    "Preview expired or selection requires explicit confirmation",
+                ));
+            }
+            let url_ref = if local {
+                None
+            } else {
+                pending.source.as_deref()
+            };
+            let label = if name.trim().is_empty() {
+                url_ref
+                    .and_then(subscription::host_label)
+                    .or_else(|| url_ref.map(subscription::mask_url))
+                    .unwrap_or_else(|| "Local Profile".into())
+            } else {
+                name.trim().to_owned()
+            };
+            if label.contains("://")
+                && url_ref.is_none_or(|s| label != subscription::mask_url(s))
+            {
+                return Err(invalid("Use a name without links"));
+            }
+            (slot.take().expect("checked above"), label)
         };
-        if label.contains("://")
-            && url
-                .as_deref()
-                .is_none_or(|s| label != subscription::mask_url(s))
-        {
-            return Err(invalid("Use a name without links"));
-        }
+        let url = if local { None } else { p.source };
         let pref = url.as_ref().map(|_| p.via);
         self.import_profile(
             label,

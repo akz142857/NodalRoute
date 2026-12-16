@@ -224,6 +224,7 @@ impl OrchestratorData {
 pub struct Orchestrator {
     proxy_backend: Arc<dyn SystemProxyBackend>,
     op_lock: Arc<Mutex<()>>,
+    audit_lock: Arc<Mutex<()>>,
     imports: Arc<Mutex<Option<imports::Pending>>>,
     refreshes: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     rule_check: Arc<Mutex<()>>,
@@ -339,6 +340,7 @@ impl Orchestrator {
         Ok(Self {
             proxy_backend: Arc::new(NativeSystemProxyBackend),
             op_lock: Arc::new(Mutex::new(())),
+            audit_lock: Arc::new(Mutex::new(())),
             imports: Default::default(),
             refreshes: Default::default(),
             rule_check: Arc::new(Mutex::new(())),

@@ -3,9 +3,12 @@ import { tr, useLanguage } from "../interface";
 import { ConfirmSheet } from "../components/ConfirmSheet";
 import React, { useState } from "react";
 import {
+  AlertTriangle,
   Check,
   ClipboardPaste,
   Clock,
+  Eye,
+  EyeOff,
   FileText,
   Globe,
   Link2,
@@ -13,6 +16,7 @@ import {
   Plus,
   RefreshCw,
   Sparkles,
+  Upload,
 } from "lucide-react";
 import type { ProfileMeta, ImportPreview } from "../types";
 import { api, formatBytes, formatError } from "../api";
@@ -70,6 +74,7 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
   useLanguage();
   const [deleting, setDeleting] = useState<ProfileMeta | null>(null);
   const [urlInput, setUrlInput] = useState("");
+  const [showUrl, setShowUrl] = useState(false);
   const [useProxy, setUseProxy] = useState(false);
   const [importing, setImporting] = useState(false);
   const [refreshingId, setRefreshingId] = useState<string | null>(null);
@@ -81,12 +86,17 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
   const [createOpen, setCreateOpen] = useState(false);
   const [newName, setNewName] = useState("");
   const [newText, setNewText] = useState("");
+  const [pickedFileName, setPickedFileName] = useState<string | null>(null);
+  const fileInputRef = React.useRef<HTMLInputElement>(null);
 
   // Edit info sheet
   const [editInfoTarget, setEditInfoTarget] = useState<ProfileMeta | null>(null);
   const [editName, setEditName] = useState("");
   const [editUrl, setEditUrl] = useState("");
+  const [showEditUrl, setShowEditUrl] = useState(false);
   const [editInterval, setEditInterval] = useState<string>("");
+  const [editVia, setEditVia] = useState("");
+  const editDefaultsRef = React.useRef<{ interval: string; via: string }>({ interval: "", via: "" });
 
   // Edit raw source sheet
   const [editRawTarget, setEditRawTarget] = useState<ProfileMeta | null>(null);
@@ -105,7 +115,6 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
   const [activation, setActivation] = useState<ProfileMeta | null>(null);
   const [enableProxy, setEnableProxy] = useState(false);
   const [choice, setChoice] = useState<{ id: string; message: string; ticket: string } | null>(null);
-  const [editVia, setEditVia] = useState("");
   const generation = React.useRef(0);
   const cancelPreview = () => {
     generation.current++;
@@ -120,30 +129,41 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
   };
   const save = async (item: ImportPreview, local: boolean) => {
     if (!item.token) return;
+    const fromCreate = createOpen;
     setImporting(true);
     try {
-      const saved = await api.saveImport(item.token, createOpen ? newName : "", local, !!(item.blocked || item.unsupported));
+      const saved = await api.saveImport(item.token, fromCreate ? newName : "", local, !!(item.blocked || item.unsupported));
       setPreview(null);
-      setCreateOpen(false);
-      setNewText("");
-      setUrlInput("");
+      if (fromCreate) {
+        setCreateOpen(false);
+        setNewName("");
+        setNewText("");
+        setPickedFileName(null);
+      } else {
+        setUrlInput("");
+        setShowUrl(false);
+      }
       await onRefreshData();
       onNotify(tr("已保存，未启用"));
       if (hasKernel) activate(saved);
     } catch (e) {
-      setPreview(null);
-      onNotify(formatError(e));
+      const msg = formatError(e);
+      if (!msg.includes("Use a name without links")) {
+        setPreview(null);
+      }
+      onNotify(msg);
     } finally { setImporting(false); }
   };
 
-  const inspect = async (fetch = false) => {
+  const inspect = async (fetch = false, proxyOverride?: boolean) => {
     if (importing) return;
     const input = (createOpen ? newText : urlInput).trim();
     if (!input) return;
+    const via = proxyOverride ?? useProxy;
     const gen = ++generation.current;
     setImporting(true);
     try {
-      let result = await api.previewImport(input, useProxy, fetch);
+      let result = await api.previewImport(input, via, fetch);
       if (gen !== generation.current) {
         if (result.token) void api.discardImport(result.token);
         return;
@@ -151,7 +171,7 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
       // The existing Import button authorizes a normal HTTP(S) subscription.
       // Wrapped or ambiguous links always require a second, explicit action.
       if (result.origin && !result.wrapped && !result.credentialed && !result.token && !createOpen) {
-        result = await api.previewImport(input, useProxy, true);
+        result = await api.previewImport(input, via, true);
       }
       if (gen !== generation.current) {
         if (result.token) void api.discardImport(result.token);
@@ -234,11 +254,15 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
         id: "edit-info",
         label: tr("编辑信息与自动刷新"),
         onSelect: () => {
+          const initialVia = p.download_via_proxy == null ? "" : String(p.download_via_proxy);
+          const initialInterval = p.update_interval_secs ? String(p.update_interval_secs) : "";
+          editDefaultsRef.current = { interval: initialInterval, via: initialVia };
           setEditInfoTarget(p);
           setEditName(p.name);
           setEditUrl("");
-          setEditVia(p.download_via_proxy == null ? "" : String(p.download_via_proxy));
-          setEditInterval(p.update_interval_secs ? String(p.update_interval_secs) : "");
+          setShowEditUrl(false);
+          setEditVia(initialVia);
+          setEditInterval(initialInterval);
         },
       },
       {
@@ -330,9 +354,16 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
         <div className="hig-card flex flex-wrap items-center gap-2 rounded-2xl p-2 pl-3.5">
           <Link2 className="h-4 w-4 shrink-0 text-[var(--ds-accent)]" />
           <input
-            aria-label={tr("订阅网址")} spellCheck={false} autoComplete="off" disabled={importing}
-            type="password"
-            onPaste={e => { e.preventDefault(); setUrlInput(e.clipboardData.getData("text").trim()); }}
+            aria-label={tr("订阅网址")} spellCheck={false} autoComplete="new-password" disabled={importing}
+            type={showUrl ? "text" : "password"}
+            onPaste={e => {
+              const target = e.currentTarget;
+              const replacesAll = target.selectionStart === 0 && target.selectionEnd === target.value.length;
+              if (!target.value || replacesAll) {
+                e.preventDefault();
+                setUrlInput(e.clipboardData.getData("text").trim());
+              }
+            }}
             value={urlInput}
             onChange={(e) => setUrlInput(e.target.value)}
             onKeyDown={(e) => {
@@ -348,11 +379,23 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
           />
 
           <div className="flex shrink-0 items-center gap-1.5">
+            {urlInput.length > 0 && (
+              <button
+                type="button"
+                disabled={importing}
+                onClick={() => setShowUrl((v) => !v)}
+                aria-label={showUrl ? tr("隐藏链接") : tr("显示链接")}
+                className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--ds-text-secondary)] hover:bg-[var(--ds-control-bg)] hover:text-[var(--ds-text-primary)] disabled:opacity-45"
+                title={showUrl ? tr("隐藏链接") : tr("显示链接")}
+              >
+                {showUrl ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+              </button>
+            )}
             <button
               type="button"
               disabled={importing}
               onClick={handlePasteUrl}
-              className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--ds-text-secondary)] hover:bg-[var(--ds-control-bg)] hover:text-[var(--ds-text-primary)]"
+              className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--ds-text-secondary)] hover:bg-[var(--ds-control-bg)] hover:text-[var(--ds-text-primary)] disabled:opacity-45"
               title={tr("从剪贴板粘贴")}
             >
               <ClipboardPaste className="h-3.5 w-3.5" />
@@ -465,7 +508,15 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
                             <span className="shrink-0 rounded-full bg-[var(--ds-accent)]/14 px-2 py-0.5 text-[10px] font-medium text-[var(--ds-accent)]">
                               {tr("当前使用")}
                             </span>
-                          ) : <span className="shrink-0 text-[10px] text-[var(--ds-text-secondary)]">{hasKernel ? tr("已保存，未启用") : tr("待内核验证")}</span>}
+                          ) : !hasKernel ? (
+                            <span className="shrink-0 rounded-full bg-black/5 px-2 py-0.5 text-[10px] font-medium text-[var(--ds-text-secondary)] dark:bg-white/8">
+                              {tr("待内核验证")}
+                            </span>
+                          ) : p.pending_activation ? (
+                            <span className="shrink-0 rounded-full bg-black/5 px-2 py-0.5 text-[10px] font-medium text-[var(--ds-text-secondary)] dark:bg-white/8">
+                              {tr("已保存，未启用")}
+                            </span>
+                          ) : null}
                         </div>
 
                         <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] text-[var(--ds-text-secondary)] tabular-nums">
@@ -484,20 +535,50 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
                           </span>
                         </div>
 
-                        {p.migration_notice && <p role="alert" className="mt-2 max-h-28 overflow-auto text-[12px] text-[var(--ds-text-secondary)]">
-                          {tr("请在「编辑源码」中移除不兼容的节点，或向服务商索取新版配置。不要关闭证书校验。")} {p.migration_notice}
-                        </p>}
-                        {p.refresh_notice && <p className="mt-2 text-[12px] text-[var(--ds-text-secondary)]" role="status">
-                          {p.refresh_paused && tr("定时刷新已暂停。")}
-                          {p.refresh_notice === "tun_rebuild" ? tr("TUN 仍使用旧配置，请重新开启 TUN。") : p.refresh_notice}
-                          {p.retry_after && tr("下次重试 {0}", new Date(p.retry_after).toLocaleTimeString())}
-                        </p>}
+                        {p.migration_notice && (
+                          <div
+                            role="alert"
+                            className="relative z-10 mt-2 max-h-28 overflow-auto rounded-lg border border-[var(--ds-amber)]/35 bg-[var(--ds-amber)]/10 px-2.5 py-1.5 text-[11.5px] leading-relaxed text-[var(--ds-text-primary)]/90 select-text"
+                          >
+                            <div className="flex items-start gap-1.5">
+                              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--ds-amber)]" />
+                              <span>
+                                {tr("请在「编辑源码」中移除不兼容的节点，或向服务商索取新版配置。不要关闭证书校验。")} {p.migration_notice}
+                              </span>
+                            </div>
+                          </div>
+                        )}
+                        {p.refresh_notice && (
+                          <p
+                            role="status"
+                            className="relative z-10 mt-2 rounded-lg border border-[var(--ds-separator)] bg-[var(--ds-control-bg)] px-2.5 py-1.5 text-[11.5px] leading-relaxed text-[var(--ds-text-secondary)] select-text"
+                          >
+                            {[
+                              p.refresh_paused ? tr("定时刷新已暂停。") : null,
+                              p.refresh_notice === "tun_rebuild"
+                                ? tr("TUN 仍使用旧配置，请重新开启 TUN。")
+                                : p.refresh_notice,
+                              p.retry_after
+                                ? tr("下次重试 {0}", new Date(p.retry_after).toLocaleTimeString())
+                                : null,
+                            ]
+                              .filter(Boolean)
+                              .join(" ")}
+                          </p>
+                        )}
                         {p.has_remote_url && (
-                          <div className="mt-1.5 inline-flex items-center gap-1 rounded-md bg-black/5 px-1.5 py-0.5 text-[10.5px] text-[var(--ds-text-secondary)] dark:bg-white/8">
-                            <Clock className="h-3 w-3" />
-                            {p.update_interval_secs
-                              ? tr("订阅每 {0}刷新", p.update_interval_secs % 3600 === 0 ? tr("{0} 小时", p.update_interval_secs / 3600) : tr("{0} 分钟", Math.round(p.update_interval_secs / 60)))
-                              : tr("订阅仅手动刷新")}
+                          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                            <div className="inline-flex items-center gap-1 rounded-md bg-black/5 px-1.5 py-0.5 text-[10.5px] text-[var(--ds-text-secondary)] dark:bg-white/8">
+                              <Clock className="h-3 w-3" />
+                              {p.update_interval_secs
+                                ? tr("订阅每 {0}刷新", p.update_interval_secs % 3600 === 0 ? tr("{0} 小时", p.update_interval_secs / 3600) : tr("{0} 分钟", Math.round(p.update_interval_secs / 60)))
+                                : tr("订阅仅手动刷新")}
+                            </div>
+                            {p.download_via_proxy != null && (
+                              <span className="inline-flex items-center rounded-md bg-black/5 px-1.5 py-0.5 text-[10.5px] text-[var(--ds-text-secondary)] dark:bg-white/8">
+                                {p.download_via_proxy ? tr("经代理") : tr("直连")}
+                              </span>
+                            )}
                           </div>
                         )}
                       </div>
@@ -574,31 +655,125 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
 
       <AppleSheet open={!!preview} title={tr("预览导入")} subtitle={preview?.origin ?? tr("本地快照")}
         onClose={() => { if (!importing || !preview?.token) cancelPreview(); }} footer={<>
-          <button type="button" className="hig-bezel rounded-lg px-3 py-1.5 text-[12px]" disabled={importing && !!preview?.token} onClick={cancelPreview}>{tr("取消")}</button>
+          <button type="button" className="hig-bezel rounded-lg px-3.5 py-1.5 text-[12px] font-medium disabled:opacity-40" disabled={importing && !!preview?.token} onClick={cancelPreview}>{tr("取消")}</button>
           {preview?.token && preview.origin && !preview.blocked &&
-            <button disabled={importing} className="hig-bezel rounded-lg px-3 py-1.5 text-[12px]" onClick={() => save(preview, true)}>{tr("另存本地快照")}</button>}
-          {preview && <button type="button" disabled={importing} className="rounded-lg bg-[var(--ds-accent)] px-4 py-1.5 text-[12px] text-[var(--ds-on-accent)]"
-            onClick={() => preview.token ? save(preview, !!preview.blocked || !preview.origin) : inspect(true)}>
-            {!preview.token ? tr("拉取并预览") : preview.blocked ? tr("移除问题项并保存快照") : preview.unsupported ? tr("跳过不支持项并保存") : tr("保存配置")}
+            <button type="button" disabled={importing} className="hig-bezel rounded-lg px-3.5 py-1.5 text-[12px] font-medium disabled:opacity-40" onClick={() => save(preview, true)}>{tr("另存本地快照")}</button>}
+          {preview && <button type="button" disabled={importing} className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--ds-accent)] px-4 py-1.5 text-[12px] font-medium text-[var(--ds-on-accent)] disabled:opacity-40"
+            onClick={() => preview.token ? save(preview, !!preview.blocked || !preview.origin) : inspect(true, useProxy)}>
+            {importing && <RefreshCw className="h-3.5 w-3.5 animate-spin" />}
+            {!preview.token
+              ? (importing ? tr("拉取中...") : tr("拉取并预览"))
+              : preview.blocked ? tr("移除问题项并保存快照") : preview.unsupported ? tr("跳过不支持项并保存") : tr("保存配置")}
           </button>}
         </>}>
-        <div className="space-y-3 text-[13px]">
-          {preview?.origin && <p>{useProxy ? tr("经本地代理下载，实际出口由路由决定。") : tr("直连下载")}</p>}
-          {preview?.credentialed && <p>{tr("链接含凭据。仅当它确实是订阅时才拉取，HTTP 节点分享暂不支持。")}</p>}
-          {preview?.wrapped && <p>{tr("仅迁移节点，保留本机网络设置。默认关闭自动刷新。")}</p>}
-          {preview?.token && <p>{tr("可导入 {0} 个节点，不支持 {1} 项，阻断 {2} 项。", preview.nodes, preview.unsupported, preview.blocked)}</p>}
-          <ul className="max-h-48 overflow-y-auto text-[12px] text-[var(--ds-text-secondary)]">{preview?.issues.map((entry, i) => <li key={i}>{entry}</li>)}</ul>
+        <div className="space-y-3 text-[12.5px]">
+          {preview?.origin && !preview.token && (
+            <div className="space-y-2 rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-control-bg)] p-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[12px] font-medium text-[var(--ds-text-secondary)]">{tr("订阅下载路径")}</span>
+                <div className="inline-flex rounded-lg border border-[var(--ds-separator)] bg-black/5 p-0.5 dark:bg-white/6">
+                  <button
+                    type="button"
+                    disabled={importing}
+                    onClick={() => setUseProxy(false)}
+                    className={`rounded-md px-2.5 py-1 text-[11.5px] font-medium transition ${
+                      !useProxy
+                        ? "bg-[var(--ds-accent)] text-[var(--ds-on-accent)] shadow-xs"
+                        : "text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
+                    }`}
+                  >
+                    {tr("直连下载")}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={importing}
+                    onClick={() => setUseProxy(true)}
+                    className={`rounded-md px-2.5 py-1 text-[11.5px] font-medium transition ${
+                      useProxy
+                        ? "bg-[var(--ds-accent)] text-[var(--ds-on-accent)] shadow-xs"
+                        : "text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
+                    }`}
+                  >
+                    {tr("经本地代理下载")}
+                  </button>
+                </div>
+              </div>
+              <p className="text-[11.5px] text-[var(--ds-text-secondary)]">
+                {useProxy ? tr("经本地代理下载，实际出口由路由决定。") : tr("仅显示脱敏来源，原始链接与凭据不会回显")}
+              </p>
+            </div>
+          )}
+          {preview?.origin && preview.token && (
+            <p className="text-[12px] text-[var(--ds-text-secondary)]">
+              {useProxy ? tr("经本地代理下载，实际出口由路由决定。") : tr("直连下载")}
+            </p>
+          )}
+          {preview?.credentialed && (
+            <p className="rounded-lg border border-[var(--ds-amber)]/35 bg-[var(--ds-amber)]/10 px-2.5 py-2 text-[12px]">
+              {tr("链接含凭据。仅当它确实是订阅时才拉取，HTTP 节点分享暂不支持。")}
+            </p>
+          )}
+          {preview?.wrapped && <p className="text-[12px] text-[var(--ds-text-secondary)]">{tr("仅迁移节点，保留本机网络设置。默认关闭自动刷新。")}</p>}
+          {preview?.token && (
+            <div className="space-y-2">
+              <div className="grid grid-cols-3 gap-2 tabular-nums">
+                <div className="rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-control-bg)] px-3 py-2">
+                  <div className="text-[10.5px] text-[var(--ds-text-secondary)]">{tr("可导入")}</div>
+                  <div className="mt-0.5 text-[16px] font-semibold text-[var(--ds-accent)]">{preview.nodes}</div>
+                </div>
+                <div className="rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-control-bg)] px-3 py-2">
+                  <div className="text-[10.5px] text-[var(--ds-text-secondary)]">{tr("不支持")}</div>
+                  <div className={`mt-0.5 text-[16px] font-semibold ${preview.unsupported > 0 ? "text-[var(--ds-amber)]" : "text-[var(--ds-text-secondary)]"}`}>{preview.unsupported}</div>
+                </div>
+                <div className="rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-control-bg)] px-3 py-2">
+                  <div className="text-[10.5px] text-[var(--ds-text-secondary)]">{tr("阻断")}</div>
+                  <div className={`mt-0.5 text-[16px] font-semibold ${preview.blocked > 0 ? "text-[var(--ds-red)]" : "text-[var(--ds-text-secondary)]"}`}>{preview.blocked}</div>
+                </div>
+              </div>
+              <p className="sr-only">{tr("可导入 {0} 个节点，不支持 {1} 项，阻断 {2} 项。", preview.nodes, preview.unsupported, preview.blocked)}</p>
+            </div>
+          )}
+          {preview && preview.issues.length > 0 && (
+            <ul className="max-h-48 space-y-1 overflow-y-auto rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-control-bg)] p-2.5 text-[11.5px] leading-relaxed text-[var(--ds-text-secondary)]">
+              {preview.issues.map((entry, i) => (
+                <li key={i} className="flex items-start gap-1.5">
+                  <span className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-[var(--ds-text-secondary)]/60" />
+                  <span className="min-w-0 break-words">{entry}</span>
+                </li>
+              ))}
+            </ul>
+          )}
         </div>
       </AppleSheet>
 
-      <AppleSheet open={!!activation} title={tr("启用此配置")} subtitle={activation?.name} onClose={() => setActivation(null)}
+      <AppleSheet
+        open={!!activation}
+        title={activation && inUse && activation.id === activeProfileId ? tr("重新加载此配置") : tr("启用此配置")}
+        subtitle={activation?.name}
+        onClose={() => setActivation(null)}
         footer={<>
-          <button type="button" className="hig-bezel rounded-lg px-3 py-1.5 text-[12px]" onClick={() => setActivation(null)}>{tr("取消")}</button>
-          <button type="button" className="rounded-lg bg-[var(--ds-accent)] px-4 py-1.5 text-[12px] text-[var(--ds-on-accent)]" disabled={busy}
-            onClick={() => { if (activation) onStartProfile(activation.id, offerProxy && enableProxy); setActivation(null); }}>{tr("启用此配置")}</button>
+          <button type="button" className="hig-bezel rounded-lg px-3.5 py-1.5 text-[12px] font-medium" onClick={() => setActivation(null)}>{tr("取消")}</button>
+          <button type="button" className="rounded-lg bg-[var(--ds-accent)] px-4 py-1.5 text-[12px] font-medium text-[var(--ds-on-accent)] disabled:opacity-40" disabled={busy}
+            onClick={() => { if (activation) onStartProfile(activation.id, offerProxy && enableProxy); setActivation(null); }}>
+            {activation && inUse && activation.id === activeProfileId ? tr("重新加载此配置") : tr("启用此配置")}
+          </button>
         </>}>
-        <p className="text-[13px]">{tr("将检查并启动普通内核。切换可能中断现有连接，不会开启 TUN。")}</p>
-        {offerProxy && <label className="mt-3 flex gap-2 text-[13px]"><input type="checkbox" checked={enableProxy} onChange={e => setEnableProxy(e.target.checked)}/>{tr("同时开启系统代理")}</label>}
+        <p className="text-[13px] leading-relaxed">
+          {activation && inUse && activation.id === activeProfileId
+            ? tr("此配置正在运行。重新加载将检查配置并重启内核，可能短暂中断现有连接，不会开启 TUN。")
+            : tr("将检查并启动普通内核。切换可能中断现有连接，不会开启 TUN。")}
+        </p>
+        {offerProxy && (
+          <label className="mt-3 flex cursor-pointer items-center gap-2 text-[13px]">
+            <input
+              type="checkbox"
+              className="h-3.5 w-3.5 accent-[var(--ds-accent)]"
+              checked={enableProxy}
+              onChange={e => setEnableProxy(e.target.checked)}
+            />
+            <span>{tr("同时开启系统代理")}</span>
+          </label>
+        )}
       </AppleSheet>
 
       {choice && <ConfirmSheet title={tr("当前节点已移除")} destructive={false} action={tr("确认切换")}
@@ -657,30 +832,60 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
               className="hig-input w-full rounded-xl px-3 py-2 text-[12.5px]"
             />
           </label>
-          <label className="block space-y-1.5 text-[12px]">
-            <span className="font-medium text-[var(--ds-text-secondary)]">{tr("配置内容")}</span>
-          </label>
-          <input type="file" aria-label={tr("打开本地文本文件")} disabled={importing} className="block w-full text-[12px]" onChange={async e => {
-            const file = e.target.files?.[0];
-            if (!file) return;
-            if (file.size > 16 * 1024 * 1024) return onNotify(tr("文件超过 16 MiB"));
-            const gen = ++generation.current;
-            try {
-              const text = await file.text();
-              if (gen === generation.current) setNewText(text);
-            } catch (error) { onNotify(formatError(error)); }
-          }}/>
-          <label className="block" aria-label={tr("配置内容")}>
+          <div className="space-y-1.5 text-[12px]">
+            <div className="flex items-center justify-between gap-2">
+              <label htmlFor="sub-create-text" className="font-medium text-[var(--ds-text-secondary)]">
+                {tr("配置内容")}
+              </label>
+              <div className="flex items-center gap-2">
+                {pickedFileName && (
+                  <span className="max-w-[180px] truncate text-[11px] text-[var(--ds-text-secondary)]" title={pickedFileName}>
+                    {tr("已选择文件：{0}", pickedFileName)}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  disabled={importing}
+                  onClick={() => fileInputRef.current?.click()}
+                  className="hig-bezel inline-flex h-6.5 items-center gap-1 rounded-md px-2 text-[11px] font-medium disabled:opacity-45"
+                >
+                  <Upload className="h-3 w-3" />
+                  {tr("打开本地文本文件")}
+                </button>
+              </div>
+              <input
+                ref={fileInputRef}
+                type="file"
+                aria-label={tr("打开本地文本文件")}
+                disabled={importing}
+                className="sr-only"
+                onChange={async e => {
+                  const file = e.target.files?.[0];
+                  e.currentTarget.value = "";
+                  if (!file) return;
+                  if (file.size > 16 * 1024 * 1024) return onNotify(tr("文件超过 16 MiB"));
+                  const gen = ++generation.current;
+                  try {
+                    const text = await file.text();
+                    if (gen === generation.current) {
+                      setNewText(text);
+                      setPickedFileName(file.name);
+                    }
+                  } catch (error) { onNotify(formatError(error)); }
+                }}
+              />
+            </div>
             <textarea
+              id="sub-create-text"
               disabled={importing}
               spellCheck={false}
               rows={9}
               value={newText}
-              onChange={(e) => { generation.current++; setNewText(e.target.value); }}
+              onChange={(e) => { generation.current++; setNewText(e.target.value); setPickedFileName(null); }}
               placeholder={tr("粘贴 Clash YAML / sing-box JSON / vless:// / hysteria2:// 链接...")}
               className="hig-input mono w-full rounded-xl p-3 text-[11.5px]"
             />
-          </label>
+          </div>
         </div>
       </AppleSheet>
 
@@ -740,18 +945,49 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
             <span className="font-medium text-[var(--ds-text-secondary)]">
               {tr("更新订阅链接（留空保持原链接不变）")}
             </span>
-            <input
-              value={editUrl}
-              type="password" autoComplete="off" spellCheck={false}
-              onChange={(e) => { setEditUrl(e.target.value); setEditInterval(""); setEditVia(""); }}
-              placeholder={editInfoTarget?.remote_url_display ?? "https://..."}
-              className="hig-input mono h-9 w-full rounded-xl px-3 text-[12px]"
-            />
+            <div className="relative flex items-center">
+              <input
+                value={editUrl}
+                type={showEditUrl ? "text" : "password"} autoComplete="new-password" spellCheck={false}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  const hadUrl = !!editUrl.trim();
+                  const hasUrl = !!next.trim();
+                  setEditUrl(next);
+                  if (!hadUrl && hasUrl) {
+                    setEditInterval("");
+                    setEditVia("");
+                  } else if (hadUrl && !hasUrl) {
+                    setEditInterval(editDefaultsRef.current.interval);
+                    setEditVia(editDefaultsRef.current.via);
+                  }
+                }}
+                placeholder={editInfoTarget?.remote_url_display ?? "https://..."}
+                className="hig-input mono h-9 w-full rounded-xl pr-9 pl-3 text-[12px]"
+              />
+              {editUrl.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowEditUrl((v) => !v)}
+                  aria-label={showEditUrl ? tr("隐藏链接") : tr("显示链接")}
+                  title={showEditUrl ? tr("隐藏链接") : tr("显示链接")}
+                  className="absolute right-1.5 flex h-6.5 w-6.5 items-center justify-center rounded-md text-[var(--ds-text-secondary)] hover:bg-[var(--ds-control-bg)] hover:text-[var(--ds-text-primary)]"
+                >
+                  {showEditUrl ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                </button>
+              )}
+            </div>
           </label>
           {(editInfoTarget?.has_remote_url || !!editUrl.trim()) && <label className="block space-y-1.5 text-[12px]">
             <span className="font-medium text-[var(--ds-text-secondary)]">{tr("订阅下载路径")}</span>
-            <select className="hig-input h-9 w-full rounded-xl px-3" value={editVia} onChange={e => setEditVia(e.target.value)}>
-              {editVia === "" && <option value="">{tr("沿用原设置")}</option>}
+            <select className="hig-input h-9 w-full rounded-xl px-3 text-[12.5px]" value={editVia} onChange={e => setEditVia(e.target.value)}>
+              {editVia === "" && (
+                <option value="">
+                  {(editInfoTarget?.wrapped && editInfoTarget.download_via_proxy == null) || !!editUrl.trim()
+                    ? tr("请选择下载路径")
+                    : tr("沿用原设置")}
+                </option>
+              )}
               <option value="false">{tr("直连下载")}</option>
               <option value="true">{tr("经本地代理下载")}</option>
             </select>

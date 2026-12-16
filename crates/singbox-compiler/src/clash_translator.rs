@@ -1,5 +1,5 @@
 use crate::source::{invalid, validate_node};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use core_model::{FailureStage, RouteError, RouteResult};
 use serde_json::{Map, Value, json};
@@ -34,48 +34,54 @@ pub fn translate_clash_yaml(yaml_text: &str) -> RouteResult<(Value, ClashTransla
     let mode = get_str(mapping, "mode").unwrap_or_else(|| "rule".to_string());
 
     // 1. Outbounds: proxies (deduplicated) + proxy-groups + direct
-    let mut outbounds: Vec<Value> = Vec::new();
-    let mut known_tags: BTreeSet<String> = BTreeSet::new();
+    let raw_proxies = mapping.get("proxies").and_then(|v| v.as_sequence());
+    let est_proxies = raw_proxies.map_or(0, Vec::len);
+    let mut outbounds: Vec<Value> = Vec::with_capacity(est_proxies + 16);
+    let mut known_tags: HashSet<String> = HashSet::with_capacity(est_proxies + 16);
     let mut tag_counts: HashMap<String, usize> = HashMap::new();
 
     known_tags.insert("direct".to_string());
 
-    if let Some(proxies) = mapping.get("proxies").and_then(|v| v.as_sequence()) {
+    if let Some(proxies) = raw_proxies {
         for (i, p) in proxies.iter().enumerate() {
             let n = i + 1;
             if let Some(p_map) = p.as_mapping() {
                 match translate_proxy(p_map) {
                     Ok(Some(mut ob)) => {
-                        if validate_node(&mut ob).map_err(|e| invalid(format!("Proxy {n}: {e}")))? {
+                        if validate_node(&mut ob).map_err(|e| invalid(format!("Proxy {n}: {e}")))?
+                            && report.warnings.len() < crate::source::MAX_ISSUES
+                        {
                             report
                                 .warnings
                                 .push(format!("Proxy {n}: Reality defaults to chrome (uTLS)"));
                         }
-                        if let Some(raw_tag) = ob
-                            .get("tag")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string())
-                        {
-                            let unique_tag = if !known_tags.contains(&raw_tag) {
-                                tag_counts.insert(raw_tag.clone(), 1);
-                                raw_tag
+                        if let Some(raw_tag) = ob.get("tag").and_then(|v| v.as_str()) {
+                            if !known_tags.contains(raw_tag) {
+                                known_tags.insert(raw_tag.to_owned());
                             } else {
-                                let count = tag_counts.entry(raw_tag.clone()).or_insert(1);
-                                loop {
+                                let raw_owned = raw_tag.to_owned();
+                                let count = tag_counts.entry(raw_owned.clone()).or_insert(1);
+                                let unique_tag = loop {
                                     *count += 1;
-                                    let cand = format!("{raw_tag} #{count}");
+                                    let cand = format!("{raw_owned} #{count}");
                                     if !known_tags.contains(&cand) {
-                                        report.warnings.push(format!(
-                                            "Proxy {n}: Duplicate or reserved proxy tag renamed"
-                                        ));
+                                        if report.warnings.len() < crate::source::MAX_ISSUES {
+                                            report.warnings.push(format!(
+                                                "Proxy {n}: Duplicate or reserved proxy tag renamed"
+                                            ));
+                                        }
                                         break cand;
                                     }
-                                }
-                            };
-                            ob["tag"] = Value::String(unique_tag.clone());
-                            known_tags.insert(unique_tag);
+                                };
+                                ob["tag"] = Value::String(unique_tag.clone());
+                                known_tags.insert(unique_tag);
+                            }
                         }
-                        if ob["tls"]["insecure"] == true
+                        if ob
+                            .get("tls")
+                            .and_then(|t| t.get("insecure"))
+                            .and_then(Value::as_bool)
+                            == Some(true)
                             && report.warnings.len() < crate::source::MAX_ISSUES
                         {
                             report.warnings.push(format!(
@@ -183,10 +189,7 @@ pub fn translate_clash_yaml(yaml_text: &str) -> RouteResult<(Value, ClashTransla
     if mapping.get("rules").is_some_and(|v| !v.is_sequence()) {
         return Err(invalid("Invalid rules list"));
     }
-    if let Some(rules_seq) = mapping
-        .get(YamlValue::from("rules"))
-        .and_then(|v| v.as_sequence())
-    {
+    if let Some(rules_seq) = mapping.get("rules").and_then(|v| v.as_sequence()) {
         for r in rules_seq {
             let Some(rule_str) = r.as_str() else {
                 return Err(invalid("Invalid rule"));
@@ -282,11 +285,18 @@ pub fn translate_clash_yaml(yaml_text: &str) -> RouteResult<(Value, ClashTransla
     Ok((result, report))
 }
 
+fn is_present_nonempty(p: &serde_yaml_ng::Mapping, k: &str) -> bool {
+    match p.get(k) {
+        None | Some(YamlValue::Null) => false,
+        Some(YamlValue::String(s)) => !s.trim().is_empty(),
+        Some(_) => true,
+    }
+}
+
 fn translate_proxy(p: &serde_yaml_ng::Mapping) -> Result<Option<Value>, String> {
     let name = get_str(p, "name").ok_or_else(|| "Proxy missing name".to_string())?;
-    let p_type = get_str(p, "type")
-        .ok_or_else(|| "Proxy missing type".to_string())?
-        .to_lowercase();
+    let p_type_raw = get_str_ref(p, "type").ok_or_else(|| "Proxy missing type".to_string())?;
+    let p_type = p_type_raw.to_ascii_lowercase();
     if p_type == "hysteria" {
         return Err("Hysteria v1 is unsupported".into());
     }
@@ -297,82 +307,94 @@ fn translate_proxy(p: &serde_yaml_ng::Mapping) -> Result<Option<Value>, String> 
         return Err("missing name".into());
     }
 
-    if p_type == "ss" && get_bool(p, "tls") == Some(true) {
+    let tls_present = p.get("tls").is_some_and(|v| !v.is_null());
+    let tls_bool = get_bool(p, "tls");
+    if tls_present && tls_bool.is_none() {
+        return Err("invalid TLS flag".into());
+    }
+    if p_type == "ss" && tls_bool == Some(true) {
         return Err("SS TLS unsupported".into());
     }
     if p_type == "hysteria2"
-        && (p.contains_key("obfs") || p.contains_key("obfs-password"))
-        && (get_str(p, "obfs").as_deref() != Some("salamander")
-            || get_str(p, "obfs-password").is_none_or(|v| v.is_empty()))
+        && (is_present_nonempty(p, "obfs") || is_present_nonempty(p, "obfs-password"))
+        && (!get_str_ref(p, "obfs").is_some_and(|v| v.eq_ignore_ascii_case("salamander"))
+            || get_str_ref(p, "obfs-password").is_none_or(str::is_empty))
     {
         return Err("invalid Hysteria2 obfs".into());
     }
-    if p.contains_key("plugin") || p.contains_key("plugin-opts") {
+    if is_present_nonempty(p, "plugin") || is_present_nonempty(p, "plugin-opts") {
         return Err("unsupported plugin".into());
     }
-    if p.keys()
-        .filter_map(YamlValue::as_str)
-        .any(|k| k.eq_ignore_ascii_case("fingerprint") || k.eq_ignore_ascii_case("pinSHA256"))
-    {
-        return Err("certificate fingerprint unsupported".into());
+    for (k, v) in p {
+        if let Some(ks) = k.as_str()
+            && (ks.eq_ignore_ascii_case("fingerprint") || ks.eq_ignore_ascii_case("pinSHA256"))
+            && !matches!(v, YamlValue::Null)
+            && !matches!(v, YamlValue::String(s) if s.trim().is_empty())
+        {
+            return Err("certificate fingerprint unsupported".into());
+        }
     }
-    if p.get("alpn").is_some_and(|v| {
-        v.as_sequence().is_none_or(|items| {
+    if let Some(alpn_val) = p.get("alpn")
+        && !alpn_val.is_null()
+        && alpn_val.as_sequence().is_none_or(|items| {
             items
                 .iter()
                 .any(|item| item.as_str().is_none_or(str::is_empty))
         })
-    }) {
+    {
         return Err("invalid TLS ALPN".into());
     }
-    if p.contains_key("tls") && get_bool(p, "tls").is_none() {
-        return Err("invalid TLS flag".into());
-    }
-    if p_type == "socks5" && get_bool(p, "tls") == Some(true) {
+    if p_type == "socks5" && tls_bool == Some(true) {
         return Err("SOCKS TLS unsupported".into());
     }
-    if p.contains_key("transport")
-        || p.contains_key("xhttp-opts")
-        || p.contains_key("kcp-opts")
-        || p.contains_key("quic-opts")
+    if is_present_nonempty(p, "transport")
+        || is_present_nonempty(p, "xhttp-opts")
+        || is_present_nonempty(p, "kcp-opts")
+        || is_present_nonempty(p, "quic-opts")
     {
         return Err("unsupported transport".into());
     }
-    if p.contains_key("network")
-        && get_str(p, "network").is_none_or(|v| {
-            !v.eq_ignore_ascii_case("tcp")
-                && (!matches!(p_type.as_str(), "vmess" | "vless" | "trojan")
-                    || build_transport(p).is_none())
-        })
-    {
-        return Err("unsupported transport network".into());
-    }
-    if p.contains_key("reality-opts")
+    let transport = if is_present_nonempty(p, "network") {
+        let net = get_str_ref(p, "network").ok_or_else(|| "unsupported transport network".to_string())?;
+        if net.eq_ignore_ascii_case("tcp") {
+            None
+        } else if matches!(p_type.as_str(), "vmess" | "vless" | "trojan") {
+            let built = build_transport(p, net)
+                .ok_or_else(|| "unsupported transport network".to_string())?;
+            Some(built)
+        } else {
+            return Err("unsupported transport network".into());
+        }
+    } else {
+        None
+    };
+    let reality_val = p.get("reality-opts").filter(|v| !v.is_null());
+    if let Some(r_val) = reality_val
         && (p_type != "vless"
-            || get_bool(p, "tls") == Some(false)
-            || p.get("reality-opts")
-                .and_then(YamlValue::as_mapping)
-                .and_then(|m| get_str(m, "public-key"))
-                .is_none())
+            || tls_bool == Some(false)
+            || r_val
+                .as_mapping()
+                .and_then(|m| get_str_ref(m, "public-key"))
+                .is_none_or(str::is_empty))
     {
         return Err("missing Reality public key or conflicting TLS setting".into());
     }
-    if get_bool(p, "tls") == Some(false)
-        && matches!(p_type.as_str(), "trojan" | "hysteria2" | "tuic")
-    {
+    if tls_bool == Some(false) && matches!(p_type.as_str(), "trojan" | "hysteria2" | "tuic") {
         return Err("conflicting TLS setting".into());
     }
-    if get_str(p, "sni")
-        .zip(get_str(p, "servername"))
-        .is_some_and(|(a, b)| a != b)
+    let sni_a = get_str_ref(p, "sni").filter(|s| !s.is_empty());
+    let sni_b = get_str_ref(p, "servername").filter(|s| !s.is_empty());
+    if let (Some(a), Some(b)) = (sni_a, sni_b)
+        && a != b
     {
         return Err("conflicting SNI".into());
     }
-    if p.contains_key("dialer-proxy")
-        && get_str(p, "dialer-proxy").is_none_or(|s| s.trim().is_empty())
-    {
-        return Err("invalid dialer-proxy".into());
-    }
+    let dialer = match p.get("dialer-proxy") {
+        None | Some(YamlValue::Null) => None,
+        Some(YamlValue::String(s)) if s.trim().is_empty() => None,
+        Some(YamlValue::String(s)) => Some(s.trim()),
+        Some(_) => return Err("invalid dialer-proxy".into()),
+    };
     let mut outbound = match p_type.as_str() {
         "vless" => {
             let uuid = get_str(p, "uuid").ok_or_else(|| "VLESS missing uuid".to_string())?;
@@ -383,19 +405,19 @@ fn translate_proxy(p: &serde_yaml_ng::Mapping) -> Result<Option<Value>, String> 
                 "server_port": port,
                 "uuid": uuid
             });
-            if let Some(flow) = get_str(p, "flow")
+            if let Some(flow) = get_str_ref(p, "flow")
                 && !flow.is_empty()
             {
-                obj["flow"] = Value::String(flow);
+                obj["flow"] = Value::String(flow.to_owned());
             }
-            if let Some(pe) = get_str(p, "packet-encoding") {
-                obj["packet_encoding"] = Value::String(pe);
+            if let Some(pe) = get_str_ref(p, "packet-encoding") {
+                obj["packet_encoding"] = Value::String(pe.to_owned());
             }
-            if let Some(tls) = build_tls(p) {
+            if let Some(tls) = build_tls_force(p, tls_bool.unwrap_or(reality_val.is_some())) {
                 obj["tls"] = tls;
             }
-            if let Some(transport) = build_transport(p) {
-                obj["transport"] = transport;
+            if let Some(tr) = transport {
+                obj["transport"] = tr;
             }
             obj
         }
@@ -415,10 +437,10 @@ fn translate_proxy(p: &serde_yaml_ng::Mapping) -> Result<Option<Value>, String> 
             if let Some(down) = get_u64_mbps(p, "down") {
                 obj["down_mbps"] = json!(down);
             }
-            if let Some(obfs) = get_str(p, "obfs") {
-                let mut o = json!({ "type": obfs });
-                if let Some(pw) = get_str(p, "obfs-password") {
-                    o["password"] = Value::String(pw);
+            if let Some(obfs) = get_str_ref(p, "obfs").filter(|s| !s.is_empty()) {
+                let mut o = json!({ "type": obfs.to_ascii_lowercase() });
+                if let Some(pw) = get_str_ref(p, "obfs-password") {
+                    o["password"] = Value::String(pw.to_owned());
                 }
                 obj["obfs"] = o;
             }
@@ -440,11 +462,6 @@ fn translate_proxy(p: &serde_yaml_ng::Mapping) -> Result<Option<Value>, String> 
             if let Some(pw) = get_str(p, "password") {
                 obj["password"] = Value::String(pw);
             }
-            if get_bool(p, "tls").unwrap_or(false)
-                && let Some(tls) = build_tls(p)
-            {
-                obj["tls"] = tls;
-            }
             obj
         }
         "http" => {
@@ -460,8 +477,8 @@ fn translate_proxy(p: &serde_yaml_ng::Mapping) -> Result<Option<Value>, String> 
             if let Some(pw) = get_str(p, "password") {
                 obj["password"] = Value::String(pw);
             }
-            if get_bool(p, "tls").unwrap_or(false)
-                && let Some(tls) = build_tls(p)
+            if tls_bool.unwrap_or(false)
+                && let Some(tls) = build_tls_force(p, true)
             {
                 obj["tls"] = tls;
             }
@@ -497,14 +514,14 @@ fn translate_proxy(p: &serde_yaml_ng::Mapping) -> Result<Option<Value>, String> 
             if let Some(tls) = build_tls_force(p, true) {
                 obj["tls"] = tls;
             }
-            if let Some(transport) = build_transport(p) {
-                obj["transport"] = transport;
+            if let Some(tr) = transport {
+                obj["transport"] = tr;
             }
             obj
         }
         "vmess" => {
             let uuid = get_str(p, "uuid").ok_or_else(|| "VMess missing uuid".to_string())?;
-            let security = get_str(p, "cipher").unwrap_or_else(|| "auto".to_string());
+            let security = get_str_ref(p, "cipher").unwrap_or("auto");
             let mut obj = json!({
                 "type": "vmess",
                 "tag": name,
@@ -514,11 +531,11 @@ fn translate_proxy(p: &serde_yaml_ng::Mapping) -> Result<Option<Value>, String> 
                 "security": security,
                 "alter_id": get_u16(p, "alterId").unwrap_or(0)
             });
-            if let Some(tls) = build_tls(p) {
+            if let Some(tls) = build_tls_force(p, tls_bool.unwrap_or(false)) {
                 obj["tls"] = tls;
             }
-            if let Some(transport) = build_transport(p) {
-                obj["transport"] = transport;
+            if let Some(tr) = transport {
+                obj["transport"] = tr;
             }
             obj
         }
@@ -533,7 +550,7 @@ fn translate_proxy(p: &serde_yaml_ng::Mapping) -> Result<Option<Value>, String> 
                 "server_port": port,
                 "uuid": uuid,
                 "password": password,
-                "congestion_control": get_str(p, "congestion-controller").unwrap_or_else(|| "bbr".to_string())
+                "congestion_control": get_str_ref(p, "congestion-controller").unwrap_or("bbr")
             });
             if let Some(tls) = build_tls_force(p, true) {
                 obj["tls"] = tls;
@@ -545,46 +562,44 @@ fn translate_proxy(p: &serde_yaml_ng::Mapping) -> Result<Option<Value>, String> 
         }
     };
 
-    if let Some(dialer) = get_str(p, "dialer-proxy")
-        && !dialer.trim().is_empty()
-        && !dialer.trim().eq_ignore_ascii_case("DIRECT")
+    if let Some(dialer) = dialer
+        && !dialer.eq_ignore_ascii_case("DIRECT")
     {
-        outbound["detour"] = Value::String(dialer.trim().to_string());
+        outbound["detour"] = Value::String(dialer.to_owned());
     }
 
     Ok(Some(outbound))
-}
-
-fn build_tls(p: &serde_yaml_ng::Mapping) -> Option<Value> {
-    build_tls_force(
-        p,
-        get_bool(p, "tls").unwrap_or(p.contains_key("reality-opts")),
-    )
 }
 
 fn build_tls_force(p: &serde_yaml_ng::Mapping, enabled: bool) -> Option<Value> {
     if !enabled {
         return None;
     }
-    let mut tls = Map::new();
+    let mut tls = Map::with_capacity(6);
     tls.insert("enabled".to_string(), Value::Bool(true));
 
-    if let Some(sni) = get_str(p, "servername").or_else(|| get_str(p, "sni")) {
-        tls.insert("server_name".to_string(), Value::String(sni));
+    if let Some(sni) = get_str_ref(p, "servername")
+        .filter(|s| !s.is_empty())
+        .or_else(|| get_str_ref(p, "sni").filter(|s| !s.is_empty()))
+    {
+        tls.insert("server_name".to_string(), Value::String(sni.to_owned()));
     }
-    if let Some(ca_str) = get_str(p, "ca-str")
+    if let Some(ca_str) = get_str_ref(p, "ca-str")
         && !ca_str.trim().is_empty()
     {
-        tls.insert("certificate".to_string(), Value::String(ca_str));
-    } else if let Some(ca_path) = get_str(p, "ca")
+        tls.insert("certificate".to_string(), Value::String(ca_str.to_owned()));
+    } else if let Some(ca_path) = get_str_ref(p, "ca")
         && !ca_path.trim().is_empty()
     {
-        tls.insert("certificate_path".to_string(), Value::String(ca_path));
+        tls.insert(
+            "certificate_path".to_string(),
+            Value::String(ca_path.to_owned()),
+        );
     }
     if get_bool(p, "skip-cert-verify").unwrap_or(false) {
         tls.insert("insecure".to_string(), Value::Bool(true));
     }
-    if let Some(alpn) = p.get(YamlValue::from("alpn")).and_then(|v| v.as_sequence()) {
+    if let Some(alpn) = p.get("alpn").and_then(|v| v.as_sequence()) {
         let items: Vec<Value> = alpn
             .iter()
             .filter_map(|x| x.as_str().map(|s| Value::String(s.to_string())))
@@ -593,104 +608,82 @@ fn build_tls_force(p: &serde_yaml_ng::Mapping, enabled: bool) -> Option<Value> {
             tls.insert("alpn".to_string(), Value::Array(items));
         }
     }
-    if let Some(fp) = get_str(p, "client-fingerprint") {
+    if let Some(fp) = get_str_ref(p, "client-fingerprint").filter(|s| !s.is_empty()) {
         tls.insert(
             "utls".to_string(),
             json!({ "enabled": true, "fingerprint": fp }),
         );
     }
-    if let Some(reality) = p
-        .get(YamlValue::from("reality-opts"))
-        .and_then(|v| v.as_mapping())
-        && let Some(pk) = get_str(reality, "public-key")
+    if let Some(reality) = p.get("reality-opts").and_then(|v| v.as_mapping())
+        && let Some(pk) = get_str_ref(reality, "public-key")
     {
         let mut r = json!({ "enabled": true, "public_key": pk });
-        if let Some(sid) = get_str(reality, "short-id") {
-            r["short_id"] = Value::String(sid);
+        if let Some(sid) = get_str_ref(reality, "short-id").filter(|s| !s.is_empty()) {
+            r["short_id"] = Value::String(sid.to_owned());
         }
         tls.insert("reality".to_string(), r);
     }
     Some(Value::Object(tls))
 }
 
-fn build_transport(p: &serde_yaml_ng::Mapping) -> Option<Value> {
-    let net = get_str(p, "network")?.to_lowercase();
-    match net.as_str() {
-        "ws" => {
-            let mut obj = json!({ "type": "ws" });
-            if let Some(ws) = p
-                .get(YamlValue::from("ws-opts"))
-                .and_then(|v| v.as_mapping())
+fn build_transport(p: &serde_yaml_ng::Mapping, net: &str) -> Option<Value> {
+    if net.eq_ignore_ascii_case("ws") {
+        let mut obj = json!({ "type": "ws" });
+        if let Some(ws) = p.get("ws-opts").and_then(|v| v.as_mapping()) {
+            if let Some(path) = get_str_ref(ws, "path") {
+                obj["path"] = Value::String(path.to_owned());
+            }
+            if let Some(headers) = ws.get("headers").and_then(|v| v.as_mapping())
+                && let Ok(json_h) = serde_json::to_value(headers)
             {
-                if let Some(path) = get_str(ws, "path") {
-                    obj["path"] = Value::String(path);
-                }
-                if let Some(headers) = ws
-                    .get(YamlValue::from("headers"))
-                    .and_then(|v| v.as_mapping())
-                    && let Ok(json_h) = serde_json::to_value(headers)
-                {
-                    obj["headers"] = json_h;
+                obj["headers"] = json_h;
+            }
+        }
+        Some(obj)
+    } else if net.eq_ignore_ascii_case("grpc") {
+        let mut obj = json!({ "type": "grpc" });
+        if let Some(grpc) = p.get("grpc-opts").and_then(|v| v.as_mapping())
+            && let Some(svc) = get_str_ref(grpc, "grpc-service-name")
+        {
+            obj["service_name"] = Value::String(svc.to_owned());
+        }
+        Some(obj)
+    } else if net.eq_ignore_ascii_case("httpupgrade") {
+        let mut obj = json!({ "type": "httpupgrade" });
+        if let Some(ws) = p.get("ws-opts").and_then(|v| v.as_mapping()) {
+            if let Some(path) = get_str_ref(ws, "path") {
+                obj["path"] = Value::String(path.to_owned());
+            }
+            if let Some(headers) = ws.get("headers").and_then(|v| v.as_mapping())
+                && let Ok(json_h) = serde_json::to_value(headers)
+            {
+                obj["headers"] = json_h;
+            }
+        }
+        Some(obj)
+    } else if net.eq_ignore_ascii_case("h2") || net.eq_ignore_ascii_case("http") {
+        let mut obj = json!({ "type": "http" });
+        if let Some(h2) = p
+            .get("h2-opts")
+            .or_else(|| p.get("http-opts"))
+            .and_then(|v| v.as_mapping())
+        {
+            if let Some(path) = get_str_ref(h2, "path") {
+                obj["path"] = Value::String(path.to_owned());
+            }
+            if let Some(hosts) = h2.get("host").and_then(|v| v.as_sequence()) {
+                let items: Vec<Value> = hosts
+                    .iter()
+                    .filter_map(|x| x.as_str().map(|s| Value::String(s.to_string())))
+                    .collect();
+                if !items.is_empty() {
+                    obj["host"] = Value::Array(items);
                 }
             }
-            Some(obj)
         }
-        "grpc" => {
-            let mut obj = json!({ "type": "grpc" });
-            if let Some(grpc) = p
-                .get(YamlValue::from("grpc-opts"))
-                .and_then(|v| v.as_mapping())
-                && let Some(svc) = get_str(grpc, "grpc-service-name")
-            {
-                obj["service_name"] = Value::String(svc);
-            }
-            Some(obj)
-        }
-        "httpupgrade" => {
-            let mut obj = json!({ "type": "httpupgrade" });
-            if let Some(ws) = p
-                .get(YamlValue::from("ws-opts"))
-                .and_then(|v| v.as_mapping())
-            {
-                if let Some(path) = get_str(ws, "path") {
-                    obj["path"] = Value::String(path);
-                }
-                if let Some(headers) = ws
-                    .get(YamlValue::from("headers"))
-                    .and_then(|v| v.as_mapping())
-                    && let Ok(json_h) = serde_json::to_value(headers)
-                {
-                    obj["headers"] = json_h;
-                }
-            }
-            Some(obj)
-        }
-        "h2" | "http" => {
-            let mut obj = json!({ "type": "http" });
-            if let Some(h2) = p
-                .get(YamlValue::from("h2-opts"))
-                .or_else(|| p.get(YamlValue::from("http-opts")))
-                .and_then(|v| v.as_mapping())
-            {
-                if let Some(path) = get_str(h2, "path") {
-                    obj["path"] = Value::String(path);
-                }
-                if let Some(hosts) = h2
-                    .get(YamlValue::from("host"))
-                    .and_then(|v| v.as_sequence())
-                {
-                    let items: Vec<Value> = hosts
-                        .iter()
-                        .filter_map(|x| x.as_str().map(|s| Value::String(s.to_string())))
-                        .collect();
-                    if !items.is_empty() {
-                        obj["host"] = Value::Array(items);
-                    }
-                }
-            }
-            Some(obj)
-        }
-        _ => None,
+        Some(obj)
+    } else {
+        None
     }
 }
 
@@ -707,7 +700,7 @@ fn translate_group(g: &serde_yaml_ng::Mapping) -> Result<Option<Value>, String> 
         return Err("Invalid group reference".into());
     }
     let members: Vec<Value> = g
-        .get(YamlValue::from("proxies"))
+        .get("proxies")
         .and_then(|v| v.as_sequence())
         .map(|seq| {
             seq.iter()
@@ -968,13 +961,10 @@ fn translate_dns(
     }
     let mut dns_rules = Vec::new();
 
-    if let Some(dns_map) = mapping
-        .get(YamlValue::from("dns"))
-        .and_then(|v| v.as_mapping())
-    {
+    if let Some(dns_map) = mapping.get("dns").and_then(|v| v.as_mapping()) {
         if let Some(first_local) = dns_map
-            .get(YamlValue::from("direct-nameserver"))
-            .or_else(|| dns_map.get(YamlValue::from("default-nameserver")))
+            .get("direct-nameserver")
+            .or_else(|| dns_map.get("default-nameserver"))
             .and_then(|v| v.as_sequence())
             .and_then(|s| s.first())
             .and_then(|v| v.as_str())
@@ -986,7 +976,7 @@ fn translate_dns(
         // Translate common `nameserver-policy` keys (e.g. `geosite:cn`, `+.example.com`),
         // respecting whether each policy points to a local/direct DNS or a remote/proxy DNS.
         if let Some(policy) = dns_map
-            .get(YamlValue::from("nameserver-policy"))
+            .get("nameserver-policy")
             .and_then(|v| v.as_mapping())
         {
             for (k, v) in policy {
@@ -1091,6 +1081,10 @@ fn map_target(raw: &str) -> String {
     } else {
         raw.to_string()
     }
+}
+
+fn get_str_ref<'a>(m: &'a serde_yaml_ng::Mapping, k: &str) -> Option<&'a str> {
+    m.get(k).and_then(YamlValue::as_str)
 }
 
 fn get_str(m: &serde_yaml_ng::Mapping, k: &str) -> Option<String> {

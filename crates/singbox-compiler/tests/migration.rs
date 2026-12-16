@@ -154,3 +154,105 @@ fn all_group_edges_and_rule_targets_must_resolve() {
     let explicit = compile(&format!("{base}rules: ['MATCH,DIRECT']")).unwrap();
     assert_eq!(explicit.compiled_json["route"]["final"], "direct");
 }
+
+#[test]
+fn i54_utf8_prefix_and_yaml_url_values_do_not_misclassify() {
+    assert!(source::is_http_url("http://中文.example/sub"));
+    assert!(source::is_http_url("HTTPS://例え.jp/sub"));
+    assert!(!source::is_http_url("http://a.com\nhttps://b.com"));
+
+    let yaml_with_urls = r#"
+dns:
+  enable: true
+  nameserver:
+    - https://1.1.1.1/dns-query
+proxies:
+  - name: SG-01
+    type: trojan
+    server: 198.51.100.1
+    port: 443
+    password: pw
+proxy-groups:
+  - name: Auto
+    type: url-test
+    url: https://www.gstatic.com/generate_204
+    proxies: [SG-01]
+"#;
+    assert_eq!(
+        detect_source_kind(yaml_with_urls).unwrap(),
+        SourceKind::ClashYaml
+    );
+    compile(yaml_with_urls).unwrap();
+
+    // Base64 subscription with leading comment lines before the first URI.
+    let commented = format!(
+        "# {}\ntrojan://pw@198.51.100.1:443#A\n",
+        "comment ".repeat(60)
+    );
+    let b64 = BASE64.encode(commented.as_bytes());
+    assert_eq!(detect_source_kind(&b64).unwrap(), SourceKind::UriList);
+    assert_eq!(source::proxy_count(&compile(&b64).unwrap().compiled_json), 1);
+}
+
+#[test]
+fn i59_optional_empty_aliases_and_variants_handle_edge_cases_safely() {
+    let key = BASE64.encode([7u8; 32]);
+    // Empty optional alias `&sni=` alongside `&peer=example.org` must not conflict.
+    let t = compile("trojan://pw@198.51.100.1:443?peer=example.org&sni=#A").unwrap();
+    assert_eq!(t.compiled_json["outbounds"][1]["tls"]["server_name"], "example.org");
+
+    // Case-insensitive security & encryption values work.
+    let v = compile(&format!(
+        "vless://11111111-2222-3333-4444-555555555555@198.51.100.1:443?security=REALITY&encryption=NONE&pbk={key}#R"
+    ))
+    .unwrap();
+    assert_eq!(v.compiled_json["outbounds"][1]["tls"]["reality"]["enabled"], true);
+
+    // Shadowrocket VMess with query params (including `?type=kcp`) is classified as unsupported, not blocked.
+    let sr_vmess = format!(
+        "trojan://pw@198.51.100.1:443#OK\nvmess://{}?remarks=HK&obfs=websocket&tls=1&type=kcp",
+        BASE64.encode("auto:11111111-2222-3333-4444-555555555555@198.51.100.2:443")
+    );
+    let rev = uri_parser::review_uri_list(&sr_vmess).unwrap();
+    assert_eq!((rev.blocked, rev.unsupported), (0, 1));
+
+    // V2RayN VMess preserves alpn/fp/httpupgrade and rejects invalid fp.
+    let good_vmess = format!(
+        "vmess://{}",
+        BASE64.encode(r#"{"add":"198.51.100.2","port":443,"id":"11111111-2222-3333-4444-555555555555","tls":"tls","sni":"v.example.org","alpn":"h2,http/1.1","fp":"chrome","net":"httpupgrade","path":"/ws","host":"v.example.org","ps":"VM"}"#)
+    );
+    let vm = compile(&good_vmess).unwrap();
+    assert_eq!(vm.compiled_json["outbounds"][1]["tls"]["utls"]["fingerprint"], "chrome");
+    assert_eq!(vm.compiled_json["outbounds"][1]["transport"]["type"], "httpupgrade");
+    let bad_vmess = format!(
+        "vmess://{}",
+        BASE64.encode(r#"{"add":"198.51.100.2","port":443,"id":"11111111-2222-3333-4444-555555555555","tls":"tls","fp":"bogus"}"#)
+    );
+    assert!(compile(&bad_vmess).is_err());
+
+    // Clash YAML with explicit null / empty optional keys succeeds; empty uuid still fails.
+    let clash_nulls = r#"
+proxies:
+  - name: Clean
+    type: vless
+    server: 198.51.100.1
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    tls: true
+    servername: example.org
+    sni: ""
+    fingerprint: ""
+    plugin: null
+    dialer-proxy: ""
+    network: tcp
+    reality-opts: null
+"#;
+    assert_eq!(
+        source::proxy_count(&compile(clash_nulls).unwrap().compiled_json),
+        1
+    );
+    assert!(
+        compile("proxies: [{name: bad, type: vless, server: 198.51.100.1, port: 443, uuid: ''}]")
+            .is_err()
+    );
+}

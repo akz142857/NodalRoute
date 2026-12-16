@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod managed_rules;
+#[cfg(target_os = "macos")]
+mod titlebar;
 mod tray;
 mod updates;
 
@@ -1555,7 +1557,20 @@ fn main() {
         .expect("Failed building NodalRoute Tauri application");
 
     let shutdown_once = std::sync::atomic::AtomicBool::new(false);
+    #[cfg(target_os = "macos")]
+    let mut titlebar = None;
     app.run(move |app_handle, event| {
+        #[cfg(target_os = "macos")]
+        match &event {
+            tauri::RunEvent::Ready => {
+                titlebar = app_handle
+                    .get_webview_window("main")
+                    .and_then(|w| titlebar::Observers::install(&w));
+            }
+            tauri::RunEvent::Exit => drop(titlebar.take()),
+            _ => {}
+        }
+
         #[cfg(target_os = "macos")]
         update_dock_icon(app_handle, &event);
 

@@ -637,7 +637,7 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
               autoFocus
               value={editName}
               onChange={(e) => setEditName(e.target.value)}
-              className="hig-input w-full rounded-xl px-3 py-2 text-[12.5px]"
+              className="hig-input h-9 w-full rounded-xl px-3 text-[12.5px]"
             />
           </label>
           <label className="block space-y-1.5 text-[12px]">
@@ -648,7 +648,7 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
               value={editUrl}
               onChange={(e) => setEditUrl(e.target.value)}
               placeholder={editInfoTarget?.remote_url_display ?? "https://..."}
-              className="hig-input mono w-full rounded-xl px-3 py-2 text-[12px]"
+              className="hig-input mono h-9 w-full rounded-xl px-3 text-[12px]"
             />
           </label>
           <label className="block space-y-1.5 text-[12px]">
@@ -656,7 +656,7 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
             <select
               value={editInterval}
               onChange={(e) => setEditInterval(e.target.value)}
-              className="hig-input w-full rounded-xl px-3 py-2 text-[12.5px]"
+              className="hig-input h-9 w-full rounded-xl px-3 text-[12.5px]"
             >
               <option value="">{tr("关闭（仅手动刷新）")}</option>
               <option value="3600">{tr("每 1 小时")}</option>

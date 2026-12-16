@@ -1,4 +1,5 @@
-import { tr, useLanguage } from "./interface";
+import { useLinkDisplay } from "./useLinkDisplay";
+import { tr, useExperience, useLanguage } from "./interface";
 import { routingModes, runtimeTitle, serviceStatus, useIpPrivacy, useRuntimeSnapshot } from "./runtime";
 import React, { useCallback, useEffect, useState } from "react";
 import {
@@ -47,8 +48,11 @@ const PopoverSpeedStrip = React.memo(function PopoverSpeedStrip() {
 export const TrayPopover: React.FC = () => {
   useLanguage();
   const [snapshot, setSnapshot] = useRuntimeSnapshot();
+  const link = useLinkDisplay(snapshot);
+  const { detailed } = useExperience();
   const [profiles, setProfiles] = useState<ProfileMeta[]>([]);
-  const { report: evalReport, running: evaluating } = useEvalState();
+  const { report: currentReport, previousReport, running: evaluating } = useEvalState();
+  const evalReport = currentReport ?? previousReport;
   const [defaultPort, setDefaultPort] = useState<number>(7890);
   const [busy, setBusy] = useState(false);
   const [copiedEnv, setCopiedEnv] = useState(false);
@@ -64,7 +68,6 @@ export const TrayPopover: React.FC = () => {
       api.getSettings(),
     ]);
     if (version !== refreshVersion.current) return;
-    void refreshEvalStateFromBackend();
     if (sRes.status === "fulfilled") {
       setSnapshot(sRes.value);
     }
@@ -74,7 +77,6 @@ export const TrayPopover: React.FC = () => {
 
   useEffect(() => {
     initEvalStore();
-    refreshAll();
     let disposed = false;
     let unSnap: (() => void) | undefined;
     let unTel: (() => void) | undefined;
@@ -89,7 +91,8 @@ export const TrayPopover: React.FC = () => {
         if (disposed) fn();
         else unSnap = fn;
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => { if (!disposed) void refreshAll(); });
 
     api
       .onTelemetry((evt) => {
@@ -108,6 +111,7 @@ export const TrayPopover: React.FC = () => {
       .onTrayOpened(() => {
         if (disposed) return;
         setErrorMsg(null);
+        void refreshEvalStateFromBackend();
         refreshAll();
       })
       .then((fn) => {
@@ -387,17 +391,21 @@ export const TrayPopover: React.FC = () => {
           >
             <div className="min-w-0">
               <div className="flex items-center gap-2 text-[12px] font-semibold">
-                <span>{tr("出口网络综合")}</span>
+                <span className="truncate">{tr("出口网络综合")}</span>
                 <span
-                  className="mono text-[12px] font-bold"
+                  className="mono shrink-0 text-[12px] font-bold"
                   style={{ color: scoreColor(evalReport?.network_score ?? null) }}
                 >
                   {evalReport ? tr("{0}分", evalReport.network_score) : "--"}
                 </span>
+                {link.running && (
+                  <span className="signal-label" data-signal-tone={link.tone} title={link.details}
+                    aria-label={tr("链路质量 · {0}", link.label)}>{link.label}</span>
+                )}
               </div>
               <div className="mono mt-0.5 truncate text-[10.5px] text-[var(--ds-text-secondary)]">
-                {evalReport?.exit_geo
-                  ? `${maskIp(evalReport.exit_geo.ip, hideIp)} · ${evalReport.exit_geo.country_code ?? "-"}${evalReport.cloudflare_colo ? ` · CF ${evalReport.cloudflare_colo}` : ""}`
+                {!currentReport && previousReport ? tr("上次结果 · 待更新") : evalReport?.exit_geo
+                  ? `${maskIp(evalReport.exit_geo.ip, hideIp)} · ${evalReport.exit_geo.country_code ?? "-"}${detailed && evalReport.cloudflare_colo ? ` · CF ${evalReport.cloudflare_colo}` : ""}`
                   : evaluating
                     ? tr("实测双出口与 AI 就绪度...")
                     : tr("点击刷新核心网络评分")}

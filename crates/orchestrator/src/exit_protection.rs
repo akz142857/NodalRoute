@@ -266,13 +266,6 @@ impl OrchestratorData {
 }
 
 impl Orchestrator {
-    pub(super) async fn ai_probe_port(&self) -> RouteResult<Option<u16>> {
-        let data = self.data.read().await;
-        let port = self.active_mixed_port_nonblocking();
-        data.check_ai_probe(None, port)?;
-        Ok(port)
-    }
-
     pub fn subscribe_exit_denials(&self) -> broadcast::Receiver<Denial> {
         self.exit_denials.subscribe()
     }
@@ -310,7 +303,11 @@ impl Orchestrator {
                 return Err(error("修改保护规则需要确认重载内核。"));
             }
             vault::save_json_atomic(&data.paths.root.join(FILE), &policy)?;
-            data.exit.policy = policy.clone();
+            if data.exit.policy != policy {
+                data.exit.policy = policy.clone();
+                self.invalidate_eval_route(&mut data);
+                self.notify_eval_auto_locked(&data);
+            }
             if !change_rules {
                 if let Some(plan) = &mut data.exit.user {
                     plan.policy = policy;
@@ -398,6 +395,7 @@ impl Orchestrator {
         }
         let mut data = self.data.write().await;
         self.invalidate_eval_route(&mut data);
+        self.notify_eval_auto_locked(&data);
         self.publish_locked(&mut data);
         Ok(data.exit_status())
     }
@@ -439,12 +437,14 @@ impl Orchestrator {
         if !restored || !closed {
             if !data.exit.uncertain {
                 data.exit.uncertain = true;
+                self.invalidate_eval_route(&mut data);
                 self.publish_locked(&mut data);
             }
             return Err(error("无法确认临时放行已结束，正在重试。请检查内核。"));
         }
         data.exit.reset_lease();
         self.invalidate_eval_route(&mut data);
+        self.notify_eval_auto_locked(&data);
         self.publish_locked(&mut data);
         Ok(())
     }

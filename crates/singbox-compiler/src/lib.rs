@@ -4,7 +4,8 @@ pub mod diff_and_guard;
 mod internal_dns;
 mod managed_dns;
 pub use internal_dns::{
-    is_private_dns_name, is_protected_dns_name, protected_in_runtime, validate_internal_dns,
+    RuntimeProtectedDns, is_private_dns_name, is_protected_dns_name, protected_in_runtime,
+    validate_internal_dns,
 };
 pub use managed_dns::validate_dns_settings;
 pub mod js_sandbox;

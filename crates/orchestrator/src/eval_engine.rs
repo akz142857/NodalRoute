@@ -1,12 +1,14 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+#[cfg(test)]
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use core_model::{
-    AiServiceDetailReport, AutoGuardEvent, EvalHistoryPoint, EvalHistorySnapshot,
-    EvalStateSnapshot, FailureStage, NodeEvalStats, RouteError, RouteResult, ScoringPolicy,
-    ScoringPolicyDocument, ScoringProfileMode,
+    AutoGuardEvent, EvalHistoryPoint, EvalHistorySnapshot, EvalStateSnapshot, FailureStage,
+    NodeEvalStats, RouteError, RouteResult, ScoringPolicy, ScoringPolicyDocument,
+    ScoringProfileMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -15,7 +17,11 @@ use crate::{Orchestrator, vault};
 const MAX_HISTORY_POINTS: usize = 300;
 const MAX_GUARD_EVENTS: usize = 50;
 const HISTORY_WINDOW_HOURS: i64 = 24;
-const SERVICE_DETAIL_CACHE_TTL_SECS: u64 = 120;
+
+pub(crate) struct CachedEvalHistory {
+    pub(crate) next_expiry: Option<DateTime<Utc>>,
+    pub(crate) snapshot: Arc<EvalHistorySnapshot>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub(crate) struct StoredEvalHistory {
@@ -49,31 +55,58 @@ pub(crate) fn load_eval_history(path: &Path) -> StoredEvalHistory {
     hist
 }
 
+/// Single-pass retention + chronological sort: parses each RFC 3339 timestamp once,
+/// skips sorting when already ordered, and returns the earliest retained UTC instant.
+fn prune_series<T>(
+    items: &mut Vec<T>,
+    max_len: usize,
+    cutoff: DateTime<Utc>,
+    now: DateTime<Utc>,
+    ts_of: impl Fn(&T) -> &str,
+) -> Option<DateTime<Utc>> {
+    let mut keyed: Vec<(DateTime<Utc>, T)> = Vec::with_capacity(items.len());
+    let mut sorted = true;
+    let mut prev: Option<DateTime<Utc>> = None;
+    for item in items.drain(..) {
+        if let Ok(dt) = DateTime::parse_from_rfc3339(ts_of(&item)) {
+            let utc = dt.with_timezone(&Utc);
+            if utc >= cutoff && utc <= now {
+                if let Some(p) = prev
+                    && utc < p
+                {
+                    sorted = false;
+                }
+                prev = Some(utc);
+                keyed.push((utc, item));
+            }
+        }
+    }
+    if !sorted {
+        keyed.sort_by_key(|(utc, _)| *utc);
+    }
+    let start = keyed.len().saturating_sub(max_len);
+    let earliest = keyed.get(start).map(|(utc, _)| *utc);
+    items.extend(keyed.into_iter().skip(start).map(|(_, item)| item));
+    earliest
+}
+
 pub(crate) fn prune_history(hist: &mut StoredEvalHistory, now: DateTime<Utc>) {
     let before = (hist.points.len(), hist.guard_events.len());
     let cutoff = now - chrono::Duration::hours(HISTORY_WINDOW_HOURS);
-    hist.points.retain(|p| {
-        DateTime::parse_from_rfc3339(&p.timestamp)
-            .map(|dt| dt >= cutoff && dt <= now)
-            .unwrap_or(false)
-    });
-    // Sort chronologically so capacity pruning always drops the oldest samples.
-    hist.points.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
-    if hist.points.len() > MAX_HISTORY_POINTS {
-        let drop_n = hist.points.len() - MAX_HISTORY_POINTS;
-        hist.points.drain(0..drop_n);
-    }
-
-    hist.guard_events.retain(|e| {
-        DateTime::parse_from_rfc3339(&e.timestamp)
-            .map(|dt| dt >= cutoff && dt <= now)
-            .unwrap_or(false)
-    });
-    hist.guard_events.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
-    if hist.guard_events.len() > MAX_GUARD_EVENTS {
-        let drop_n = hist.guard_events.len() - MAX_GUARD_EVENTS;
-        hist.guard_events.drain(0..drop_n);
-    }
+    prune_series(
+        &mut hist.points,
+        MAX_HISTORY_POINTS,
+        cutoff,
+        now,
+        |p| &p.timestamp,
+    );
+    prune_series(
+        &mut hist.guard_events,
+        MAX_GUARD_EVENTS,
+        cutoff,
+        now,
+        |e| &e.timestamp,
+    );
     hist.pending_prune |= before != (hist.points.len(), hist.guard_events.len());
 }
 
@@ -101,38 +134,55 @@ pub(crate) fn expire(data: &mut crate::OrchestratorData, now: DateTime<Utc>) -> 
 }
 
 pub(crate) fn compute_node_eval_stats(points: &[EvalHistoryPoint]) -> Vec<NodeEvalStats> {
-    struct Acc {
-        exit_ip: Option<String>,
+    struct Acc<'a> {
+        exit_ip: Option<&'a str>,
         count: usize,
         sum_ai: u64,
         sum_net: u64,
         waf_hits: usize,
         last_ai: u8,
-        last_seen: String,
+        last_seen: &'a str,
+        last_time: DateTime<Utc>,
     }
 
-    let mut map: HashMap<(String, String), Acc> = HashMap::new();
+    let mut map: HashMap<(&str, &str), Acc<'_>> = HashMap::new();
     for p in points {
         // Legacy and direct points stay on the trend line. They do not identify a node.
-        let (Some(node_key), Some(key)) = (p.node_key.clone(), p.active_ai_node.clone()) else {
+        let (Some(node_key), Some(node_name)) =
+            (p.node_key.as_deref(), p.active_ai_node.as_deref())
+        else {
             continue;
         };
         // A dedicated group can handle only a subset of the four services.
-        let verified = p.samples.iter().filter(|s| s.verified);
-        let count = verified.clone().count();
+        let Ok(timestamp) = DateTime::parse_from_rfc3339(&p.timestamp) else {
+            continue;
+        };
+        let utc = timestamp.with_timezone(&Utc);
+        let mut count = 0usize;
+        let mut sum_score = 0usize;
+        let mut challenge = false;
+        for s in &p.samples {
+            if s.verified {
+                count += 1;
+                sum_score += usize::from(s.score);
+                if s.phase == "challenge" {
+                    challenge = true;
+                }
+            }
+        }
         if count == 0 {
             continue;
         }
-        let challenge = verified.clone().any(|s| s.phase == "challenge");
-        let avg_ai = (verified.map(|s| usize::from(s.score)).sum::<usize>() / count) as u8;
-        let entry = map.entry((node_key, key)).or_insert_with(|| Acc {
-            exit_ip: p.exit_ip.clone(),
+        let avg_ai = (sum_score / count) as u8;
+        let entry = map.entry((node_key, node_name)).or_insert_with(|| Acc {
+            exit_ip: p.exit_ip.as_deref(),
             count: 0,
             sum_ai: 0,
             sum_net: 0,
             waf_hits: 0,
             last_ai: avg_ai,
-            last_seen: p.timestamp.clone(),
+            last_seen: p.timestamp.as_str(),
+            last_time: utc,
         });
         entry.count += 1;
         entry.sum_ai += u64::from(avg_ai);
@@ -140,24 +190,27 @@ pub(crate) fn compute_node_eval_stats(points: &[EvalHistoryPoint]) -> Vec<NodeEv
         if challenge {
             entry.waf_hits += 1;
         }
-        if p.timestamp >= entry.last_seen {
-            entry.exit_ip = p.exit_ip.clone().or_else(|| entry.exit_ip.clone());
+        if utc >= entry.last_time {
+            entry.last_time = utc;
+            if let Some(ip) = p.exit_ip.as_deref() {
+                entry.exit_ip = Some(ip);
+            }
             entry.last_ai = avg_ai;
-            entry.last_seen = p.timestamp.clone();
+            entry.last_seen = p.timestamp.as_str();
         }
     }
 
     let mut stats: Vec<NodeEvalStats> = map
         .into_iter()
         .map(|((_, node_name), acc)| NodeEvalStats {
-            node_name,
-            exit_ip: acc.exit_ip,
+            node_name: node_name.to_owned(),
+            exit_ip: acc.exit_ip.map(str::to_owned),
             sample_count: acc.count,
             avg_ai_score: (acc.sum_ai / acc.count.max(1) as u64) as u8,
             avg_network_score: (acc.sum_net / acc.count.max(1) as u64) as u8,
             waf_trigger_rate: acc.waf_hits as f64 / acc.count.max(1) as f64,
             last_ai_score: acc.last_ai,
-            last_seen: acc.last_seen,
+            last_seen: acc.last_seen.to_owned(),
         })
         .collect();
 
@@ -168,6 +221,33 @@ pub(crate) fn compute_node_eval_stats(points: &[EvalHistoryPoint]) -> Vec<NodeEv
             .then_with(|| a.node_name.cmp(&b.node_name))
     });
     stats
+}
+
+/// Validates a remote scoring policy URL on both the initial request and every redirect hop (I45).
+pub(crate) fn validate_remote_policy_url(parsed: &url::Url) -> Result<(), &'static str> {
+    if parsed.scheme() != "https" {
+        return Err("远程策略包必须使用 https:// 地址");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("远程策略包 URL 不允许包含身份凭据");
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err("策略包 URL 缺少有效主机名");
+    };
+    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized == "localhost"
+        || normalized.ends_with(".localhost")
+        || normalized.ends_with(".local")
+        || normalized.ends_with(".internal")
+        || normalized
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(net_probe::is_bogon_ip)
+    {
+        return Err("远程策略包地址不允许指向本机或内网保留地址");
+    }
+    Ok(())
 }
 
 impl Orchestrator {
@@ -193,16 +273,14 @@ impl Orchestrator {
             updated_at: Some(Utc::now().to_rfc3339()),
         };
 
-        let eval_state = {
+        {
             let _op = self.op_lock.lock().await;
             let mut guard = self.data.write().await;
             vault::save_json_atomic(&guard.paths.scoring_policy_file, &doc)?;
             guard.scoring_policy = doc.clone();
             self.invalidate_eval_route(&mut guard);
-            Self::build_eval_state_locked(&guard)
-        };
-        let _ = self.eval_state_tx.send(eval_state);
-        self.eval_trigger.notify_one();
+            self.notify_eval_auto_locked(&guard);
+        }
         Ok(doc)
     }
 
@@ -216,44 +294,36 @@ impl Orchestrator {
             RouteError::new(FailureStage::SchemaGuard, "策略包 URL 格式非法")
                 .with_detail(e.to_string())
         })?;
-        if parsed.scheme() != "https" {
-            return Err(RouteError::new(
-                FailureStage::SchemaGuard,
-                "远程策略包必须使用 https:// 地址",
-            ));
-        }
-        if let Some(host) = parsed.host_str() {
-            let lower = host.to_ascii_lowercase();
-            if lower == "localhost"
-                || lower.ends_with(".local")
-                || host
-                    .trim_matches(['[', ']'])
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(net_probe::is_bogon_ip)
-            {
-                return Err(RouteError::new(
-                    FailureStage::SchemaGuard,
-                    "远程策略包地址不允许指向本机或内网保留地址",
-                ));
-            }
-        }
+        validate_remote_policy_url(&parsed)
+            .map_err(|msg| RouteError::new(FailureStage::SchemaGuard, msg))?;
 
         let proxy_port = if use_local_proxy {
-            self.active_mixed_port_nonblocking()
+            Some(self.active_mixed_port_nonblocking().ok_or_else(|| {
+                RouteError::new(
+                    FailureStage::NetProbe,
+                    "请先启动内核，或关闭「经代理拉取」后重试",
+                )
+            })?)
         } else {
             None
         };
-        let client = net_probe::build_http_client(proxy_port, 12)?;
+        // Validate every redirect hop before reqwest sends a request to it (I45).
+        let redirect = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("远程策略包重定向次数过多");
+            }
+            match validate_remote_policy_url(attempt.url()) {
+                Ok(()) => attempt.follow(),
+                Err(msg) => attempt.error(msg),
+            }
+        });
+        let client = net_probe::build_public_http_client(proxy_port, 12, redirect)?;
         let mut resp = client.get(&trimmed).send().await.map_err(|e| {
             RouteError::new(FailureStage::NetProbe, "拉取远程评分策略包失败")
                 .with_detail(e.without_url().to_string())
         })?;
-        if resp.url().scheme() != "https" {
-            return Err(RouteError::new(
-                FailureStage::SchemaGuard,
-                "远程策略包重定向降级到非 HTTPS 地址，已拒绝",
-            ));
-        }
+        validate_remote_policy_url(resp.url())
+            .map_err(|msg| RouteError::new(FailureStage::SchemaGuard, msg))?;
         if !resp.status().is_success() {
             return Err(RouteError::new(
                 FailureStage::NetProbe,
@@ -297,18 +367,15 @@ impl Orchestrator {
             updated_at: Some(Utc::now().to_rfc3339()),
         };
 
-        let eval_state = {
+        {
             let _op = self.op_lock.lock().await;
             let mut guard = self.data.write().await;
             vault::save_json_atomic(&guard.paths.scoring_policy_file, &doc)?;
             guard.scoring_policy = doc.clone();
             self.invalidate_eval_route(&mut guard);
-            guard.state.settings.scoring_policy_url = Some(trimmed);
-            vault::save_json_atomic(&guard.paths.settings_file, &guard.state.settings)?;
-            Self::build_eval_state_locked(&guard)
-        };
-        let _ = self.eval_state_tx.send(eval_state);
-        self.eval_trigger.notify_one();
+            self.notify_eval_auto_locked(&guard);
+            guard.edit_settings(|s| s.scoring_policy_url = Some(trimmed))?;
+        }
         Ok(doc)
     }
 
@@ -319,18 +386,18 @@ impl Orchestrator {
             remote_url: None,
             updated_at: None,
         };
-        let eval_state = {
+        {
             let _op = self.op_lock.lock().await;
             let mut guard = self.data.write().await;
-            if guard.paths.scoring_policy_file.exists() {
-                let _ = std::fs::remove_file(&guard.paths.scoring_policy_file);
+            if let Err(err) = std::fs::remove_file(&guard.paths.scoring_policy_file)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(RouteError::new(FailureStage::StorageIo, err.to_string()));
             }
             guard.scoring_policy = doc.clone();
             self.invalidate_eval_route(&mut guard);
-            Self::build_eval_state_locked(&guard)
-        };
-        let _ = self.eval_state_tx.send(eval_state);
-        self.eval_trigger.notify_one();
+            self.notify_eval_auto_locked(&guard);
+        }
         Ok(doc)
     }
 
@@ -340,24 +407,66 @@ impl Orchestrator {
     ) -> RouteResult<EvalStateSnapshot> {
         let _op = self.op_lock.lock().await;
         let mut settings = self.get_settings().await;
-        settings.scoring_profile_mode = mode;
-        self.update_settings_locked(settings).await?;
-        let state = self.get_eval_state().await;
-        let _ = self.eval_state_tx.send(state.clone());
-        self.eval_trigger.notify_one();
-        Ok(state)
+        if settings.scoring_profile_mode != mode {
+            settings.scoring_profile_mode = mode;
+            self.update_settings_locked(settings).await?;
+        }
+        Ok(self.get_eval_state().await)
+    }
+
+    pub(crate) fn invalidate_eval_history_cache(&self) {
+        if let Ok(mut slot) = self.eval_history_cache.write() {
+            *slot = None;
+        }
+    }
+
+    pub async fn latest_eval_history(&self) -> Arc<EvalHistorySnapshot> {
+        let now = Utc::now();
+        if let Ok(slot) = self.eval_history_cache.read()
+            && let Some(cached) = slot.as_ref()
+            && cached.next_expiry.is_none_or(|exp| now < exp)
+        {
+            return cached.snapshot.clone();
+        }
+        // Hold the read lock across build + cache store so a concurrent writer
+        // cannot invalidate the cache before this older snapshot is installed.
+        let data = self.data.read().await;
+        let now = Utc::now();
+        let cutoff = now - chrono::Duration::hours(HISTORY_WINDOW_HOURS);
+        let mut points = data.eval_history.points.clone();
+        let mut guard_events = data.eval_history.guard_events.clone();
+        let earliest_pt = prune_series(&mut points, MAX_HISTORY_POINTS, cutoff, now, |p| {
+            &p.timestamp
+        });
+        let earliest_ev = prune_series(
+            &mut guard_events,
+            MAX_GUARD_EVENTS,
+            cutoff,
+            now,
+            |e| &e.timestamp,
+        );
+        let earliest = match (earliest_pt, earliest_ev) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let next_expiry = earliest.map(|t| t + chrono::Duration::hours(HISTORY_WINDOW_HOURS));
+        let node_stats = compute_node_eval_stats(&points);
+        let snapshot = Arc::new(EvalHistorySnapshot {
+            points,
+            node_stats,
+            guard_events,
+        });
+        if let Ok(mut slot) = self.eval_history_cache.write() {
+            *slot = Some(CachedEvalHistory {
+                next_expiry,
+                snapshot: snapshot.clone(),
+            });
+        }
+        snapshot
     }
 
     pub async fn get_eval_history(&self) -> EvalHistorySnapshot {
-        // Manual mode can leave the last sample in memory for longer than a day.
-        let mut history = self.data.read().await.eval_history.clone();
-        prune_history(&mut history, Utc::now());
-        let node_stats = compute_node_eval_stats(&history.points);
-        EvalHistorySnapshot {
-            points: history.points,
-            node_stats,
-            guard_events: history.guard_events,
-        }
+        self.latest_eval_history().await.as_ref().clone()
     }
 
     pub async fn clear_eval_history(&self) -> RouteResult<EvalHistorySnapshot> {
@@ -366,94 +475,13 @@ impl Orchestrator {
         let mut cleared = StoredEvalHistory::default();
         cleared.persist(&guard.paths.eval_history_file)?;
         guard.eval_history = cleared;
+        guard.previous_ai_report = None;
         guard.last_guard_event = None;
         guard.ai_guard.advice = None;
         guard.consecutive_guard_breaches = 0;
-        let eval_state = Self::build_eval_state_locked(&guard);
-        let _ = self.eval_state_tx.send(eval_state);
+        self.invalidate_eval_history_cache();
+        self.publish_eval_locked(&mut guard);
         Ok(EvalHistorySnapshot::default())
-    }
-
-    /// Deep per-service empirical detail report (RDAP native/broadcast IP, RIPEstat RPKI & BGP
-    /// upstream topology, 13-source DNSBL matrix, multi-source geo, and live DNS/UDP leaks).
-    /// Cached per exit-IP + proxy-port for 120s so switching between models is instantaneous.
-    pub async fn probe_ai_service_detail(
-        &self,
-        service_id: String,
-        force: bool,
-    ) -> RouteResult<AiServiceDetailReport> {
-        let port = self.ai_probe_port().await?;
-        let (route, exit_ip, cached_geo, cf_cc, cf_colo) = {
-            let guard = self.data.read().await;
-            let rep = guard.cached_ai_report.as_ref();
-            let svc = rep.and_then(|r| r.services.iter().find(|s| s.id == service_id));
-            let ip = svc
-                .and_then(|s| s.exit_ip.clone())
-                .or_else(|| rep.and_then(|r| r.exit_geo.as_ref().map(|g| g.ip.clone())));
-            let geo = rep.and_then(|r| {
-                r.exit_geo
-                    .as_ref()
-                    .filter(|g| ip.as_deref().is_none_or(|x| x == g.ip))
-                    .cloned()
-            });
-            let cc = svc
-                .and_then(|s| s.exit_country_code.clone())
-                .or_else(|| geo.as_ref().and_then(|g| g.country_code.clone()));
-            let colo = svc
-                .and_then(|s| s.exit_colo.clone())
-                .or_else(|| rep.and_then(|r| r.cloudflare_colo.clone()));
-            (guard.eval_route, ip, geo, cc, colo)
-        };
-
-        let cache_key = format!(
-            "r{route}:{}:{}",
-            exit_ip.as_deref().unwrap_or("auto"),
-            port.unwrap_or(0)
-        );
-        if !force {
-            let guard = self.data.read().await;
-            if let Some((ts, cached)) = guard.service_detail_cache.get(&cache_key)
-                && ts.elapsed() < Duration::from_secs(SERVICE_DETAIL_CACHE_TTL_SECS)
-            {
-                let mut cloned = cached.clone();
-                cloned.service_id = service_id;
-                return Ok(cloned);
-            }
-        }
-
-        let report = net_probe::intel::probe_ai_service_detail(
-            &service_id,
-            exit_ip.as_deref(),
-            cached_geo.as_ref(),
-            cf_cc.as_deref(),
-            cf_colo.as_deref(),
-            port,
-            true,
-        )
-        .await?;
-
-        {
-            let mut guard = self.data.write().await;
-            if guard.eval_route != route {
-                return Err(RouteError::new(
-                    FailureStage::NetProbe,
-                    "Network route changed during evaluation",
-                ));
-            }
-            let actual_key = format!(
-                "{}:{}",
-                report.exit_ip.as_deref().unwrap_or("auto"),
-                port.unwrap_or(0)
-            );
-            guard
-                .service_detail_cache
-                .insert(actual_key, (Instant::now(), report.clone()));
-            guard.service_detail_cache.retain(|_, (ts, _)| {
-                ts.elapsed() < Duration::from_secs(SERVICE_DETAIL_CACHE_TTL_SECS)
-            });
-        }
-
-        Ok(report)
     }
 
     /// This shortcut is manual. Never guess a proxy group from its name or latency.
@@ -488,6 +516,40 @@ impl Orchestrator {
 mod tests {
     use super::*;
     use core_model::RoutingMode;
+
+    #[tokio::test]
+    async fn network_burst_retains_only_a_display_copy_and_requests_one_retest() {
+        use macos_net::watcher::NetworkChangeEvent::InterfaceOrWifiChanged;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::vault::VaultPaths::from_root(dir.path().into()).unwrap();
+        let app = Orchestrator::open_with_paths(paths).unwrap();
+        let report = serde_json::from_value(serde_json::json!({
+            "via_proxy": true, "network_score": 84, "services": [],
+            "risk_score": 0, "risk_label": "", "risk_reasons": [],
+            "env_consistency": {"notes":[]}, "generated_at": "2026-12-16T06:34:11Z"
+        }))
+        .unwrap();
+        app.data.write().await.cached_ai_report = Some(report);
+        for key in ["State:/Network/Global/DNS", "State:/Network/Global/IPv4"] {
+            app.handle_network_change(InterfaceOrWifiChanged(vec![key.into()]))
+                .await;
+            let state = app.get_eval_state().await;
+            assert!(state.report.is_none());
+            assert_eq!(state.previous_report.unwrap().network_score, 84);
+            assert!(app.get_cached_ai_readiness().await.is_none());
+        }
+        let wait = || tokio::time::timeout(Duration::from_millis(20), app.eval_trigger.notified());
+        assert!(wait().await.is_ok());
+        assert!(wait().await.is_err());
+        app.set_eval_interval(0).await.unwrap();
+        // Consume the settings notification before checking manual-only mode.
+        assert!(wait().await.is_ok());
+        app.handle_network_change(InterfaceOrWifiChanged(vec![]))
+            .await;
+        assert!(wait().await.is_err());
+        app.clear_eval_history().await.unwrap();
+        assert!(app.get_eval_state().await.previous_report.is_none());
+    }
 
     #[tokio::test]
     async fn route_generation_ignores_unrelated_snapshots_but_tracks_round_trips() {
@@ -619,5 +681,148 @@ mod tests {
         assert_eq!(stats[0].waf_trigger_rate, 0.0);
         assert_eq!(stats[1].node_name, "SG-01");
         assert_eq!(stats[1].waf_trigger_rate, 1.0);
+
+        let mut older = hist.points[0].clone();
+        let mut newer = older.clone();
+        older.timestamp = "2026-12-16T15:00:00+08:00".into();
+        newer.timestamp = "2026-12-16T07:00:00.100Z".into();
+        hist.points = vec![newer.clone(), older];
+        prune_history(&mut hist, "2026-12-16T08:00:00Z".parse().unwrap());
+        assert_eq!(hist.points.last().unwrap().timestamp, newer.timestamp);
+        hist.points.reverse();
+        assert_eq!(
+            compute_node_eval_stats(&hist.points)[0].last_seen,
+            newer.timestamp
+        );
+    }
+
+    #[tokio::test]
+    async fn required_policy_proxy_never_falls_back_to_direct() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = vault::VaultPaths::from_root(dir.path().into()).unwrap();
+        let app = Orchestrator::open_with_paths(paths).unwrap();
+        let err = app
+            .update_scoring_policy_from_url("https://example.invalid/policy".into(), true)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("请先启动内核"));
+    }
+
+    #[test]
+    fn remote_policy_url_validator_blocks_ssrf_and_downgrade_vectors() {
+        for bad in [
+            "http://example.com/policy.json",
+            "https://localhost/policy.json",
+            "https://localhost./policy.json",
+            "https://api.localhost/policy.json",
+            "https://printer.local/policy.json",
+            "https://meta.internal/policy.json",
+            "https://127.0.0.1/policy.json",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[::1]/policy.json",
+            "https://[::ffff:127.0.0.1]/policy.json",
+            "https://[::ffff:169.254.169.254]/policy.json",
+            "https://user:pass@example.com/policy.json",
+        ] {
+            let parsed = url::Url::parse(bad).unwrap();
+            assert!(
+                validate_remote_policy_url(&parsed).is_err(),
+                "expected rejection for {bad}"
+            );
+        }
+        let ok = url::Url::parse("https://cdn.example.com/policy.json").unwrap();
+        assert!(validate_remote_policy_url(&ok).is_ok());
+    }
+
+    #[tokio::test]
+    #[ignore = "manual CPU microbenchmark, run with --release --ignored --nocapture"]
+    async fn bench_eval_history() {
+        use std::hint::black_box;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = vault::VaultPaths::from_root(dir.path().into()).unwrap();
+        let app = Orchestrator::open_with_paths(paths).unwrap();
+        let now = Utc::now();
+        {
+            let mut data = app.data.write().await;
+            data.eval_history.points = (0..300)
+                .map(|i| {
+                    let node = format!("SG-{:02}", i % 5);
+                    EvalHistoryPoint {
+                        timestamp: (now - chrono::Duration::minutes(300 - i)).to_rfc3339(),
+                        exit_ip: Some(format!("203.0.113.{}", (i % 5) + 1)),
+                        country_code: Some("SG".into()),
+                        node_key: Some(format!("key-{node}")),
+                        active_ai_node: Some(node),
+                        network_score: 88,
+                        claude_score: 86,
+                        gpt_score: 89,
+                        gemini_score: 85,
+                        antigravity_score: 90,
+                        avg_latency_ms: Some(180),
+                        cf_challenged: i % 17 == 0,
+                        scoring_mode: ScoringProfileMode::Balanced,
+                        samples: ["claude", "openai", "gemini", "antigravity"]
+                            .map(|svc| core_model::probe::ServiceSample {
+                                service: svc.into(),
+                                score: 87,
+                                phase: if i % 17 == 0 { "challenge" } else { "http" }.into(),
+                                reachable: 3,
+                                total: 3,
+                                p50_ms: Some(180),
+                                p95_ms: Some(210),
+                                verified: true,
+                            })
+                            .into(),
+                    }
+                })
+                .collect();
+            app.invalidate_eval_history_cache();
+        }
+        let warm = app.latest_eval_history().await;
+        let baseline_bytes = {
+            let mut history = app.data.read().await.eval_history.clone();
+            prune_history(&mut history, Utc::now());
+            let node_stats = compute_node_eval_stats(&history.points);
+            serde_json::to_vec(&EvalHistorySnapshot {
+                points: history.points,
+                node_stats,
+                guard_events: history.guard_events,
+            })
+            .unwrap()
+        };
+        assert_eq!(baseline_bytes, serde_json::to_vec(warm.as_ref()).unwrap());
+
+        const N: u128 = 2_000;
+        let mut timings = [Vec::new(), Vec::new()];
+        for round in 0..9 {
+            for j in 0..2 {
+                let path = (round + j) % 2;
+                let start = std::time::Instant::now();
+                for _ in 0..N {
+                    if path == 0 {
+                        let mut history = app.data.read().await.eval_history.clone();
+                        prune_history(&mut history, Utc::now());
+                        let node_stats = compute_node_eval_stats(&history.points);
+                        black_box(EvalHistorySnapshot {
+                            points: history.points,
+                            node_stats,
+                            guard_events: history.guard_events,
+                        });
+                    } else {
+                        black_box(app.latest_eval_history().await);
+                    }
+                }
+                timings[path].push(start.elapsed().as_nanos() as f64 / N as f64);
+            }
+        }
+        let [before, after] = timings.map(|mut v| {
+            v.sort_by(f64::total_cmp);
+            v[4]
+        });
+        println!(
+            "eval_history bytes={} before={before:.1}ns after={after:.1}ns ratio={:.2}",
+            baseline_bytes.len(),
+            before / after
+        );
     }
 }

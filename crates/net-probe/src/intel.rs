@@ -103,7 +103,7 @@ pub async fn probe_ip_intel(
         if bogon {
             None
         } else {
-            probe_rdap(&ip_str, proxy_port).await.ok()
+            probe_rdap_with_client(&client, &ip_str).await.ok()
         }
     };
     let dnsbl_fut = async {
@@ -116,7 +116,7 @@ pub async fn probe_ip_intel(
     let (geo, ptr, rdap, dnsbl) = tokio::join!(geo_fut, ptr_fut, rdap_fut, dnsbl_fut);
 
     let dnsbl_listed_count = dnsbl.iter().filter(|d| d.listed).count();
-    let dnsbl_total_count = dnsbl.len();
+    let dnsbl_total_count = answered(&dnsbl);
 
     let mut score: i32 = 92;
     if bogon {
@@ -168,6 +168,14 @@ pub async fn probe_ip_intel(
 
 /// Queries standard IANA RDAP (`rdap.org`) for a domain, IPv4/IPv6 address, or ASN (e.g. `AS15169`).
 pub async fn probe_rdap(query: &str, proxy_port: Option<u16>) -> RouteResult<RdapLookupReport> {
+    let client = build_http_client(proxy_port, 12)?;
+    probe_rdap_with_client(&client, query).await
+}
+
+async fn probe_rdap_with_client(
+    client: &reqwest::Client,
+    query: &str,
+) -> RouteResult<RdapLookupReport> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return Err(RouteError::new(
@@ -177,7 +185,6 @@ pub async fn probe_rdap(query: &str, proxy_port: Option<u16>) -> RouteResult<Rda
     }
 
     let (kind, url) = classify_rdap_query(trimmed);
-    let client = build_http_client(proxy_port, 12)?;
     let resp = client
         .get(&url)
         .header("Accept", "application/rdap+json, application/json")
@@ -389,18 +396,45 @@ fn extract_vcard_field(entity: &Value, field_name: &str) -> Option<String> {
     None
 }
 
+pub(crate) const DNSBL_COUNT: usize = DNSBL_SOURCES.len();
+
+pub(crate) fn answered(entries: &[DnsblEntry]) -> usize {
+    entries.iter().filter(|e| e.error.is_none()).count()
+}
+
+// Across all simultaneous exits and windows. Include time spent waiting for
+// a permit in the former two-resolver budget (10 seconds per resolver).
+static DNSBL_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+
+async fn bounded_dnsbl<T>(
+    deadline: tokio::time::Instant,
+    query: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::time::timeout_at(deadline, async {
+        let _permit = DNSBL_SLOTS.acquire().await.expect("static DNSBL semaphore");
+        query.await
+    })
+    .await
+    .map_err(|_| "DNSBL timeout".to_string())?
+}
+
 pub(crate) async fn check_all_dnsbl(client: &reqwest::Client, ipv4: Ipv4Addr) -> Vec<DnsblEntry> {
     let rev = reverse_ipv4(ipv4);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
     join_all(DNSBL_SOURCES.iter().map(|src| {
         let qname = format!("{rev}.{}", src.zone);
         async move {
             let start = Instant::now();
-            match doh_query_json(client, &qname, "A").await {
+            match bounded_dnsbl(deadline, doh_query_json(client, &qname, "A")).await {
                 Ok(answers) => {
                     // Valid DNSBL hits return 127.0.0.x (excluding Spamhaus error codes 127.255.255.x)
-                    let hit = answers
-                        .into_iter()
-                        .find(|a| a.starts_with("127.") && !a.starts_with("127.255.255."));
+                    let denied = answers.iter().any(|a| a.starts_with("127.255.255."));
+                    let hit = answers.into_iter().find(|a| {
+                        !a.starts_with("127.255.255.")
+                            && a.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+                    });
+                    let error =
+                        (denied && hit.is_none()).then(|| "DNSBL refused query".to_string());
                     DnsblEntry {
                         name: src.name.to_string(),
                         zone: src.zone.to_string(),
@@ -408,7 +442,7 @@ pub(crate) async fn check_all_dnsbl(client: &reqwest::Client, ipv4: Ipv4Addr) ->
                         listed: hit.is_some(),
                         return_code: hit,
                         latency_ms: start.elapsed().as_millis() as u64,
-                        error: None,
+                        error,
                     }
                 }
                 Err(e) => DnsblEntry {
@@ -475,14 +509,15 @@ async fn doh_query_json(
     rrtype: &str,
 ) -> Result<Vec<String>, String> {
     let endpoints = [
-        format!("https://cloudflare-dns.com/dns-query?name={name}&type={rrtype}"),
-        format!("https://dns.google/resolve?name={name}&type={rrtype}"),
+        "https://cloudflare-dns.com/dns-query",
+        "https://dns.google/resolve",
     ];
 
     let mut last_err = "DoH 查询失败".to_string();
-    for url in endpoints {
+    for endpoint in endpoints {
         match client
-            .get(&url)
+            .get(endpoint)
+            .query(&[("name", name), ("type", rrtype)])
             .header("Accept", "application/dns-json")
             .send()
             .await
@@ -517,7 +552,7 @@ async fn doh_query_json(
                 last_err = format!("HTTP {}", resp.status().as_u16());
             }
             Err(e) => {
-                last_err = e.to_string();
+                last_err = e.without_url().to_string();
             }
         }
     }
@@ -752,7 +787,7 @@ pub async fn probe_ai_service_detail(
     };
     let rdap_fut = async {
         match ip_for_net.as_deref() {
-            Some(ip_s) if !bogon => probe_rdap(ip_s, proxy_port).await.ok(),
+            Some(ip_s) if !bogon => probe_rdap_with_client(&client, ip_s).await.ok(),
             _ => None,
         }
     };
@@ -819,7 +854,7 @@ pub async fn probe_ai_service_detail(
     }
 
     let dnsbl_listed_count = dnsbl.iter().filter(|d| d.listed).count();
-    let dnsbl_total_count = dnsbl.len();
+    let dnsbl_total_count = answered(&dnsbl);
     let rpki_status = bgp_topology.as_ref().map(|b| b.rpki_status.clone());
 
     Ok(AiServiceDetailReport {
@@ -849,6 +884,50 @@ pub async fn probe_ai_service_detail(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dnsbl_fanout_is_bounded_and_timeouts_release_slots() {
+        use std::cell::Cell;
+        let active = Cell::new(0);
+        let peak = Cell::new(0);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        let results = join_all((0..4 * DNSBL_COUNT).map(|_| {
+            bounded_dnsbl(deadline, async {
+                active.set(active.get() + 1);
+                peak.set(peak.get().max(active.get()));
+                tokio::task::yield_now().await;
+                active.set(active.get() - 1);
+                Ok(())
+            })
+        }))
+        .await;
+        assert!(results.iter().all(Result::is_ok));
+        assert_eq!(peak.get(), 8);
+        assert!(
+            bounded_dnsbl::<()>(tokio::time::Instant::now(), std::future::pending())
+                .await
+                .is_err()
+        );
+        assert_eq!(DNSBL_SLOTS.available_permits(), 8);
+    }
+
+    #[test]
+    fn failures_are_neither_hits_nor_clean_answers() {
+        let entries =
+            [(true, None), (false, None), (false, Some("timeout"))].map(|(listed, error)| {
+                DnsblEntry {
+                    name: "test".into(),
+                    zone: "example.invalid".into(),
+                    category: "test".into(),
+                    listed,
+                    return_code: None,
+                    latency_ms: 10,
+                    error: error.map(String::from),
+                }
+            });
+        let hits = entries.iter().filter(|d| d.listed).count();
+        assert_eq!(answered(&entries) - hits, 1);
+    }
 
     #[test]
     fn reverses_ipv4_and_classifies_rdap() {

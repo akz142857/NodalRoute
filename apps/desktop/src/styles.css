@@ -509,7 +509,8 @@ dialog.hig-sheet::backdrop {
   margin-top: calc(var(--overview-pad) * 1.4);
   padding-top: calc(var(--overview-pad) * 1.15);
 }
-.overview-signal { --gem: var(--ds-text-secondary); container: signal / inline-size; }
+.overview-signal { container: signal / inline-size; }
+[data-signal-tone="neutral"] { --gem: var(--ds-text-secondary); }
 .signal-short { display: none; }
 @container signal (max-width: 267px) {
   .signal-full { display: none; }
@@ -519,11 +520,12 @@ dialog.hig-sheet::backdrop {
   :lang(en).signal-full { display: none; }
   :lang(en).signal-short { display: inline; }
 }
-.overview-signal[data-grade="5"] { --gem: #00aa70; --shine: #a2ffdc; }
-.overview-signal[data-grade="4"] { --gem: #39c860; --shine: #d6ff9f; }
-.overview-signal[data-grade="3"] { --gem: #a6c62a; --shine: #f3ffac; }
-.overview-signal[data-grade="2"] { --gem: #f2b713; --shine: #fff5ae; }
-.overview-signal[data-grade="1"] { --gem: #ff4842; --shine: #ffb294; }
+[data-signal-tone="emerald"] { --gem: #00aa70; --shine: #a2ffdc; }
+[data-signal-tone="green"] { --gem: #39c860; --shine: #d6ff9f; }
+[data-signal-tone="lime"] { --gem: #a6c62a; --shine: #f3ffac; }
+[data-signal-tone="amber"] { --gem: #f2b713; --shine: #fff5ae; }
+[data-signal-tone="red"] { --gem: #ff4842; --shine: #ffb294; }
+[data-signal-tone="teal"] { --gem: #16ae9c; --shine: #b1fff2; }
 .signal-icon {
   display: grid;
   place-items: center;
@@ -546,6 +548,7 @@ dialog.hig-sheet::backdrop {
 }
 .signal-icon .lit { stroke: var(--gem); }
 .signal-label {
+  transition: color .5s, background-color .5s;
   flex: none;
   font-size: 11.5px;
   padding: 2px 7px;

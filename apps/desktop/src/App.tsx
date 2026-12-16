@@ -47,7 +47,7 @@ import { CommandPalette, type CommandPaletteItem } from "./components/CommandPal
 import { NotificationHistoryButton, ToastViewport } from "./components/ToastViewport";
 import { recentLogs } from "./logRetention";
 import { pushToast } from "./toastStore";
-import { disposeEvalStore, initEvalStore } from "./evalStore";
+import { disposeEvalStore, initEvalStore, refreshEvalStateFromBackend } from "./evalStore";
 import {
   pushMemorySample,
   pushTrafficSample,
@@ -310,18 +310,19 @@ export default function App() {
   }, [missingKernel, missingProfile, refreshData]);
 
   useEffect(() => {
-    refreshData();
-    initEvalStore({ enableBootFallback: true });
+    initEvalStore({ enableGuardToasts: true });
     let disposed = false;
     let unSnap: (() => void) | undefined;
     let unTel: (() => void) | undefined;
     let unNav: (() => void) | undefined;
 
+    let overviewRequest = 0;
     const refreshLocalOverview = () => {
+      const request = ++overviewRequest;
       api
         .getLocalOverviewBundle()
         .then((bundle) => {
-          if (disposed) return;
+          if (disposed || request !== overviewRequest) return;
           setLocalNetSummary(bundle.local_net);
           setTailscaleSummary(bundle.tailscale);
           setStealthSummary(bundle.stealth);
@@ -337,7 +338,8 @@ export default function App() {
         if (disposed) fn();
         else unSnap = fn;
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => { if (!disposed) void refreshData(); });
 
     api
       .onNavigate((tab) => {
@@ -377,7 +379,10 @@ export default function App() {
       const visible = !document.hidden;
       windowVisibleRef.current = visible;
       setWindowVisible(visible);
-      if (visible) refreshLocalOverview();
+      if (visible) {
+        refreshLocalOverview();
+        void refreshEvalStateFromBackend();
+      }
     };
     document.addEventListener("visibilitychange", onVisChange);
 
@@ -1031,6 +1036,7 @@ export default function App() {
             {visitedTabs.diagnostics && (
               <div className={nav === "diagnostics" ? pageScrollClass : "hidden"}>
                 <DiagnosticsPage
+                  visible={nav === "diagnostics" && windowVisible && !settingsOpen}
                   hideIp={hideIp}
                   onToggleHideIp={toggleHideIp}
                   activeProfileId={snapshot.active_profile_id ?? profiles[0]?.id ?? null}

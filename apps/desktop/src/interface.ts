@@ -1,11 +1,14 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useSyncExternalStore } from "react";
+import { resolveExperience } from "./experience";
 import type { english as EnglishCatalog } from "./en";
 
 type EnglishDict = typeof EnglishCatalog;
 type Appearance = "system" | "light" | "dark";
 type Language = "zh-CN" | "en";
+const experienceKey = "nodalroute.experience";
+let experience = resolveExperience(null);
 const appearanceKey = "nodalroute.appearance";
 const languageKey = "nodalroute.language";
 const system = window.matchMedia("(prefers-color-scheme: dark)");
@@ -47,6 +50,12 @@ export function useLanguage() {
   return language;
 }
 
+export function getExperience() { return experience; }
+
+export function useExperience() {
+  return useSyncExternalStore(subscribe, getExperience);
+}
+
 export function useAppearance() {
   return useSyncExternalStore(subscribe, () => appearance);
 }
@@ -79,17 +88,20 @@ function applyTheme() {
   document.documentElement.classList.toggle("dark", dark);
 }
 
-function apply(theme: string | null, locale: string | null, initial = false) {
+function apply(theme: string | null, locale: string | null, mode: string | null, initial = false) {
   const nextTheme = theme === "dark" || theme === "light" ? theme : "system";
   const nextLocale = locale === "en" ? "en" : "zh-CN";
   if (nextLocale === "en") ensureEnglishLoaded();
-  if (!initial && appearance === nextTheme && language === nextLocale) return;
+  const nextExperience = resolveExperience(mode);
+  const nativeChanged = initial || appearance !== nextTheme || language !== nextLocale;
+  if (!nativeChanged && experience === nextExperience) return;
+  experience = nextExperience;
   appearance = nextTheme;
   language = nextLocale;
   document.documentElement.lang = language;
   applyTheme();
   notifyAll();
-  if (isTauri() && new URLSearchParams(location.search).get("window") !== "tray") {
+  if (nativeChanged && isTauri() && new URLSearchParams(location.search).get("window") !== "tray") {
     void invoke("set_interface_preferences", { appearance, english: language === "en" })
       .catch(error => console.warn("Unable to update native appearance", error));
   }
@@ -97,9 +109,9 @@ function apply(theme: string | null, locale: string | null, initial = false) {
 
 function restore(initial = false) {
   try {
-    apply(localStorage.getItem(appearanceKey), localStorage.getItem(languageKey), initial);
+    apply(localStorage.getItem(appearanceKey), localStorage.getItem(languageKey), localStorage.getItem(experienceKey), initial);
   } catch {
-    if (initial) apply(null, null, true);
+    if (initial) apply(null, null, null, true);
   }
 }
 
@@ -109,9 +121,11 @@ function update(key: string, value: string) {
   } catch {
     // Storage may be unavailable. Keep the selection for this window.
   }
-  apply(key === appearanceKey ? value : appearance, key === languageKey ? value : language);
+  apply(key === appearanceKey ? value : appearance, key === languageKey ? value : language,
+    key === experienceKey ? value : experience.id);
 }
 
+export function setExperience(value: string) { update(experienceKey, resolveExperience(value).id); }
 export function setAppearance(value: string) { update(appearanceKey, value); }
 export function setLanguage(value: string) { update(languageKey, value); }
 
@@ -125,6 +139,6 @@ export function initializeInterface() {
   restore(true);
   system.addEventListener("change", applyTheme);
   window.addEventListener("storage", event => {
-    if (event.key === null || event.key === appearanceKey || event.key === languageKey) restore();
+    if (event.key === null || event.key === appearanceKey || event.key === languageKey || event.key === experienceKey) restore();
   });
 }

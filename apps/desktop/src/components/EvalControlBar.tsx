@@ -1,4 +1,4 @@
-import { tr, useLanguage } from "../interface";
+import { tr, useExperience, useLanguage } from "../interface";
 import React, { useEffect, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { formatRelativeTime } from "../api";
@@ -32,7 +32,10 @@ export const EvalControlBar: React.FC<EvalControlBarProps> = React.memo(
     rightSlot,
   }) => {
     useLanguage();
-    const { running, intervalMins, engineVersion, profileMode, report } = useEvalState();
+    const { detailed } = useExperience();
+    const { running, intervalMins, engineVersion, profileMode, report: current, previousReport } = useEvalState();
+    const report = current ?? previousReport;
+    const stale = !current && !!previousReport;
     const [nowMs, setNowMs] = useState(() => Date.now());
 
     useEffect(() => {
@@ -84,22 +87,22 @@ export const EvalControlBar: React.FC<EvalControlBarProps> = React.memo(
           <div className="flex flex-wrap items-center gap-2 text-[12px] text-[var(--ds-text-secondary)]">
             {intervalMins > 0 ? (
               <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--ds-green)]/12 px-2.5 py-0.5 text-[11px] font-medium text-[var(--ds-green)]">
-                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--ds-green)]" />
-                {tr("每 ")}{intervalMins}{tr(" 分钟全局自动评估（切节点/模式自动复测）")}
+                <span className="h-1.5 w-1.5 motion-safe:animate-pulse rounded-full bg-[var(--ds-green)]" />
+                {detailed ? <>{tr("每 ")}{intervalMins}{tr(" 分钟全局自动评估（切节点/模式自动复测）")}</> : tr("自动监测")}
               </span>
             ) : (
               <span>{tr("已暂停定时自动评估（手动触发模式）")}</span>
             )}
-            <span
+            {detailed && <span
               className="mono rounded-full bg-black/6 px-2 py-0.5 text-[10px] font-medium text-[var(--ds-text-secondary)] dark:bg-white/10"
               title={tr("版本化评分引擎（支持策略包热更新、场景权重与智能守护闭环）")}
             >
               Engine {version}
               {modeTag ? ` · ${modeTag}` : ""}
-            </span>
+            </span>}
             {report?.generated_at && (
               <span className="text-[11px] tabular-nums">
-                {tr("上次评估：")}{formatRelativeTime(report.generated_at, nowMs)}
+                {stale ? tr("上次结果 · 待更新") + " · " : tr("上次评估：")}{formatRelativeTime(report.generated_at, nowMs)}
               </span>
             )}
           </div>
@@ -124,7 +127,7 @@ export const EvalControlBar: React.FC<EvalControlBarProps> = React.memo(
               onClick={handleRefresh}
               className="inline-flex h-7 items-center gap-1.5 rounded-full bg-[var(--ds-accent)] px-3.5 text-[11.5px] font-medium text-[var(--ds-on-accent)] transition hover:opacity-90 disabled:opacity-50"
             >
-              <RefreshCw className={`h-3.5 w-3.5 ${isBusy ? "animate-spin" : ""}`} />
+              <RefreshCw className={`h-3.5 w-3.5 ${isBusy ? "motion-safe:animate-spin" : ""}`} />
               {isBusy ? tr("评估中...") : tr("立即刷新")}
             </button>
             {rightSlot}
@@ -141,16 +144,16 @@ export const EvalControlBar: React.FC<EvalControlBarProps> = React.memo(
               {title}
             </h2>
           )}
-          <span
+          {detailed && <span
             className="mono rounded-full bg-black/5 px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--ds-text-secondary)] dark:bg-white/8"
             title={tr("版本化评分引擎")}
           >
             {version}
             {modeTag ? ` · ${modeTag}` : ""}
-          </span>
+          </span>}
           {(intervalMins > 0 || report?.generated_at) && (
             <span className="inline-flex items-center gap-1.5 text-[11px] text-[var(--ds-text-secondary)]">
-              {intervalMins > 0 ? <>
+              {stale ? <span className="text-[var(--ds-amber)]">{tr("上次结果 · 待更新")}</span> : intervalMins > 0 ? <>
                 <span className="h-1.5 w-1.5 rounded-full bg-[var(--ds-green)]" />
                 {tr("自动监测")}
               </> : tr("上次检测")}
@@ -184,7 +187,7 @@ export const EvalControlBar: React.FC<EvalControlBarProps> = React.memo(
             className="hig-bezel inline-flex h-6 items-center gap-1.5 rounded-md px-2.5 text-[11px] font-medium disabled:opacity-50"
           >
             <RefreshCw
-              className={`h-3 w-3 text-[var(--ds-accent)] ${isBusy ? "animate-spin" : ""}`}
+              className={`h-3 w-3 text-[var(--ds-accent)] ${isBusy ? "motion-safe:animate-spin" : ""}`}
             />
             {isBusy ? tr("评估中") : tr("刷新")}
           </button>

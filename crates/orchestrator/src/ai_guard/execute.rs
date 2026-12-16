@@ -181,9 +181,10 @@ impl Orchestrator {
             };
         }
         save_event(&mut data, event.clone());
+        self.invalidate_eval_history_cache();
         if crate::eval_engine::persist_history(&mut data).is_err() {
             data.last_eval_error = Some("未能保存自动切换记录".into());
         }
-        self.eval_trigger.notify_one();
+        self.notify_eval_auto_locked(&data);
     }
 }

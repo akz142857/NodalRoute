@@ -375,6 +375,11 @@ if (cmd === 'run') {{
       res.end();
       return;
     }}
+    if (req.method === 'GET' && path === '/configs') {{
+      res.writeHead(200, {{ 'content-type': 'application/json' }});
+      res.end(JSON.stringify({{mode:cfg.experimental.clash_api.default_mode}}));
+      return;
+    }}
     if (req.method === 'PATCH' && path === '/configs') {{
       res.writeHead(cfg.fail_mode ? 500 : 204);
       res.end();
@@ -473,6 +478,10 @@ async fn e2e_kernel_forwarding_cjk_api_rollback_and_crash_watchdog() {
     // Verify connections recorded & CJK/Emoji Clash API percent-encoding works
     let conns = orch.get_connections().await.unwrap();
     assert_eq!(conns.connections.len(), 1);
+    let before = orch.get_snapshot().await;
+    let unchanged = orch.set_routing_mode(before.routing_mode).await.unwrap();
+    assert_eq!(unchanged.revision, before.revision);
+    assert_eq!(orch.get_connections().await.unwrap().connections.len(), 1);
     assert_eq!(orch.get_connection_count().await.unwrap(), 1);
     orch.select_proxy("🚀 节点选择", "🇭🇰 香港 / 01")
         .await
@@ -495,6 +504,9 @@ async fn e2e_kernel_forwarding_cjk_api_rollback_and_crash_watchdog() {
             .is_err()
     );
     assert_eq!(orch.get_snapshot().await.routing_mode, before_mode);
+    // Ambiguous mode changes must not turn the next matching request into a no-op.
+    assert!(orch.exit_protection().await.uncertain);
+    assert!(orch.set_routing_mode(before_mode).await.is_err());
 
     // 4. Preflight failure must keep current running kernel untouched
     let bad_check_json = serde_json::json!({

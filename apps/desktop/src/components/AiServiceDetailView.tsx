@@ -31,6 +31,7 @@ import type {
 export type AiServiceId = "claude" | "openai" | "gemini" | "antigravity";
 
 interface Props {
+  visible: boolean;
   serviceId: AiServiceId;
   hideIp: boolean;
   onToggleHideIp: () => void;
@@ -376,6 +377,7 @@ const BgpTopologyGraph: React.FC<{ topology: BgpTopologyReport }> = React.memo((
 export const AiServiceDetailView: React.FC<Props> = React.memo(
   ({
     serviceId,
+    visible,
     hideIp,
     onToggleHideIp,
     onSelectService,
@@ -387,8 +389,8 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
     onNotify,
   }) => {
     const language = useLanguage();
-    const { report: aiReport, running: evalRunning } = useEvalState();
-    const [detail, setDetail] = useState<AiServiceDetailReport | null>(null);
+    const { report: aiReport, previousReport, running: evalRunning, hydrated } = useEvalState();
+    const [loaded, setDetail] = useState<AiServiceDetailReport | null>(null);
     const [detailLoading, setDetailLoading] = useState(false);
     const [repairBusy, setRepairBusy] = useState<string | null>(null);
     const [dnsblFilter, setDnsblFilter] = useState<string>("all");
@@ -398,9 +400,27 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
     const meta = SERVICE_META[serviceId];
     const svc = aiReport?.services.find((s) => s.id === serviceId) ?? null;
 
+    const expectedExit = svc?.exit_ip ?? aiReport?.exit_geo?.ip;
+    const detail = !expectedExit || loaded?.exit_ip === expectedExit ? loaded : null;
+    // Split-route services must not inherit the default exit IP's geo/ASN/abuse fields (I46).
+    const sameExitAsDefault = !svc?.exit_ip || !aiReport?.exit_geo?.ip || svc.exit_ip === aiReport.exit_geo.ip;
+    const svcGeo = sameExitAsDefault ? aiReport?.exit_geo ?? null : null;
+    const detailGeo = detail?.geo_sources[0] ?? null;
+    const svcCountry = svcGeo?.country ?? detailGeo?.country ?? detail?.rdap_country ?? svc?.exit_country_code ?? null;
+    const svcCity = svcGeo?.city ?? detailGeo?.city ?? null;
+    const svcAsn = svcGeo?.asn ?? (detail?.bgp_topology ? `AS${detail.bgp_topology.source_asn}` : null);
+    const svcOrg = svcGeo?.org ?? detail?.bgp_topology?.source_name ?? detail?.rdap_name ?? null;
+    const svcIpapiAbuser = sameExitAsDefault ? aiReport?.ipapi_abuser : undefined;
+    const svcAbuseConfidence = sameExitAsDefault ? aiReport?.abuseipdb_confidence : undefined;
+    const dnsblHits = detail?.dnsbl_listed_count ?? svc?.dnsbl_hits ?? 0;
+    const dnsblAnswers = detail?.dnsbl_total_count ?? svc?.dnsbl_total ?? 0;
+    // DNSBL zones cover IPv4 only. An IPv6 exit is not applicable, not incomplete.
+    const dnsblApplicable = detail ? detail.dnsbl.length > 0 : !expectedExit?.includes(":");
+    const incomplete = dnsblApplicable && (!dnsblAnswers || dnsblAnswers < (detail?.dnsbl.length ?? 13));
     const requestGenRef = React.useRef(0);
     const mountedRef = React.useRef(true);
     const refreshingAllRef = React.useRef(false);
+    const loadedForReportRef = React.useRef<string | null>(null);
 
     useEffect(() => {
       mountedRef.current = true;
@@ -421,7 +441,10 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
           ]);
           if (!mountedRef.current || requestGenRef.current !== gen) return;
           if (dRes.status === "fulfilled") setDetail(dRes.value);
-          else onNotify(formatError(dRes.reason));
+          else {
+            loadedForReportRef.current = null;
+            onNotify(formatError(dRes.reason));
+          }
           if (hRes.status === "fulfilled") setHistory(hRes.value);
         } finally {
           if (mountedRef.current && requestGenRef.current === gen) {
@@ -432,16 +455,22 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
       [serviceId, onNotify],
     );
 
+    const cacheTag = `${serviceId}:${aiReport?.generated_at ?? ""}`;
     useEffect(() => {
-      if (refreshingAllRef.current) return;
+      if (!visible || !hydrated || refreshingAllRef.current || (!aiReport && (previousReport || evalRunning))) return;
+      if (loadedForReportRef.current === cacheTag) return;
+      loadedForReportRef.current = cacheTag;
       void loadDetail(false);
-    }, [loadDetail, aiReport?.generated_at]);
+    }, [loadDetail, visible, hydrated, cacheTag, !!previousReport, evalRunning]);
 
     const handleRefreshAll = async () => {
       refreshingAllRef.current = true;
       try {
-        await triggerGlobalEval();
-        await loadDetail(true);
+        const report = await triggerGlobalEval();
+        if (mountedRef.current && report) {
+          loadedForReportRef.current = `${serviceId}:${report.generated_at}`;
+          await loadDetail(true);
+        }
       } finally {
         refreshingAllRef.current = false;
       }
@@ -797,9 +826,9 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
             </div>
             <div className="mt-1 truncate text-[11px] text-[var(--ds-text-secondary)]">
               {[
-                aiReport?.exit_geo?.country ?? exitCountryCode,
+                svcCountry,
                 svc?.exit_colo ? `CF ${svc.exit_colo}` : null,
-                aiReport?.exit_geo?.org,
+                svcOrg,
               ]
                 .filter(Boolean)
                 .join(" · ") || "-"}
@@ -905,7 +934,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
               <div className="flex items-center justify-between gap-2 py-1.5">
                 <span className="text-[var(--ds-text-secondary)]">{tr("地区 / 城市")}</span>
                 <span className="truncate font-medium">
-                  {[aiReport?.exit_geo?.country ?? exitCountryCode, aiReport?.exit_geo?.city]
+                  {[svcCountry, svcCity]
                     .filter(Boolean)
                     .join(" · ") || "-"}
                 </span>
@@ -943,14 +972,14 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
               <div className="flex items-center justify-between gap-2 py-1.5">
                 <span className="text-[var(--ds-text-secondary)]">ASN / RIR</span>
                 <span className="mono truncate">
-                  {aiReport?.exit_geo?.asn ?? (detail?.bgp_topology ? `AS${detail.bgp_topology.source_asn}` : "-")}
+                  {svcAsn ?? "-"}
                   {detail?.rdap_rir ? ` · ${detail.rdap_rir}` : ""}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2 py-1.5">
                 <span className="shrink-0 text-[var(--ds-text-secondary)]">{tr("运营商")}</span>
-                <span className="truncate font-medium" title={aiReport?.exit_geo?.org ?? undefined}>
-                  {aiReport?.exit_geo?.org ?? detail?.rdap_name ?? "-"}
+                <span className="truncate font-medium" title={svcOrg ?? undefined}>
+                  {svcOrg ?? "-"}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2 py-1.5">
@@ -1025,30 +1054,34 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                 <span className="text-[var(--ds-text-secondary)]">{tr("全球黑名单 (DNSBL)")}</span>
                 <span
                   className={`mono rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
-                    (detail?.dnsbl_listed_count ?? svc?.dnsbl_hits ?? 0) > 0
+                    dnsblHits > 0
                       ? "bg-[var(--ds-red)]/14 text-[var(--ds-red)]"
-                      : "bg-[var(--ds-green)]/14 text-[var(--ds-green)]"
+                      : !dnsblApplicable
+                        ? "bg-black/6 text-[var(--ds-text-secondary)] dark:bg-white/10"
+                      : incomplete
+                        ? "bg-[var(--ds-amber)]/15 text-[var(--ds-amber)]"
+                        : "bg-[var(--ds-green)]/14 text-[var(--ds-green)]"
                   }`}
                 >
-                  {(detail?.dnsbl_listed_count ?? svc?.dnsbl_hits ?? 0) > 0
-                    ? tr("命中 {0} 项", detail?.dnsbl_listed_count ?? svc?.dnsbl_hits)
-                    : tr("0/{0} 纯净", detail?.dnsbl_total_count || svc?.dnsbl_total || 13)}
+                  {dnsblHits > 0
+                    ? tr("命中 {0} 项", dnsblHits)
+                    : !dnsblApplicable ? tr("不适用 (IPv6)") : incomplete ? tr("检查未完成") : tr("0/{0} 纯净", dnsblAnswers)}
                 </span>
               </div>
               <div className="flex items-center justify-between py-1.5">
                 <span className="text-[var(--ds-text-secondary)]">{tr("滥用记录 (BYOK)")}</span>
                 <span
                   className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
-                    aiReport?.ipapi_abuser || (aiReport?.abuseipdb_confidence ?? 0) >= 15
+                    svcIpapiAbuser || (svcAbuseConfidence ?? 0) >= 15
                       ? "bg-[var(--ds-red)]/14 text-[var(--ds-red)]"
                       : "bg-[var(--ds-green)]/14 text-[var(--ds-green)]"
                   }`}
                 >
-                  {aiReport?.ipapi_abuser
+                  {svcIpapiAbuser
                     ? tr("ipapi 滥用标记")
-                    : aiReport?.abuseipdb_confidence !== null &&
-                        aiReport?.abuseipdb_confidence !== undefined
-                      ? `AbuseIPDB ${aiReport.abuseipdb_confidence}%`
+                    : svcAbuseConfidence !== null &&
+                        svcAbuseConfidence !== undefined
+                      ? `AbuseIPDB ${svcAbuseConfidence}%`
                       : tr("无记录")}
                 </span>
               </div>
@@ -1331,12 +1364,12 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
 
               <div className="flex items-center gap-2 text-center">
                 <div className="rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-surface)]/75 px-3 py-1.5">
-                  <div className="mono text-[14px] font-bold">{detail.dnsbl_total_count}</div>
+                  <div className="mono text-[14px] font-bold">{detail.dnsbl_total_count}/{detail.dnsbl.length}</div>
                   <div className="text-[9.5px] text-[var(--ds-text-secondary)]">{tr("检测源")}</div>
                 </div>
                 <div className="rounded-xl border border-[var(--ds-green)]/30 bg-[var(--ds-green)]/10 px-3 py-1.5">
                   <div className="mono text-[14px] font-bold text-[var(--ds-green)]">
-                    {detail.dnsbl_total_count - detail.dnsbl_listed_count}
+                    {Math.max(0, detail.dnsbl_total_count - detail.dnsbl_listed_count)}
                   </div>
                   <div className="text-[9.5px] text-[var(--ds-green)]">{tr("纯净")}</div>
                 </div>
@@ -1370,7 +1403,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                             : "bg-[var(--ds-green)]/14 text-[var(--ds-green)]"
                       }`}
                     >
-                      {entry.listed ? tr("命中") : entry.error ? tr("超时") : tr("纯净")}
+                      {entry.listed ? tr("命中") : entry.error ? tr("检查未完成") : tr("纯净")}
                     </span>
                   </div>
                   <div className="mono mt-0.5 truncate text-[10px] text-[var(--ds-text-secondary)]">

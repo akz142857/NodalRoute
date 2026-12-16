@@ -120,7 +120,8 @@ window.__TAURI_INTERNALS__ = {
       case "get_intel_api_keys_status": return {has_ipapi_is_key:false, has_abuseipdb_key:false};
       case "set_intel_api_keys": return {has_ipapi_is_key:!!arg.ipapiIsKey, has_abuseipdb_key:!!arg.abuseipdbKey};
       case "set_webdav_password": return;
-      case "get_eval_state": return {running:false, interval_mins:0};
+      case "get_eval_state": return window.latestEval || {running:false, interval_mins:0};
+      case "probe_ai_readiness": throw {stage:"NetProbe", message:"模拟请求中断"};
       case "probe_service_statuses": return {degraded_count:0, services:[]};
       case "get_eval_history": return window.historyFixture || {points:[], node_stats:[], guard_events:[]};
       case "list_profiles": return snap.active_profile_id ? [...profiles] : [];
@@ -210,6 +211,67 @@ def check_setup_alignment(*buttons):
     assert all(a["x"] + a["width"] < b["x"] for a, b in zip(boxes, boxes[1:])), boxes
 
 
+def check_daily_signal(page, capture):
+    signal = page.locator(".overview-signal")
+    page.evaluate("""() => {
+      const now = Date.now();
+      window.dailySample = (route, i, ms, jitter, status="reachable") => {
+        const generated_at = new Date(now - 45000 * (3-i)).toISOString();
+        publish("eval-state", {route, running:false, interval_mins:5, link_check:{status,since:generated_at},
+          report:{generated_at, via_proxy:true, avg_latency_ms:ms, jitter_ms:jitter, network_score:81,
+            claude_score:82,gpt_score:87,gemini_score:81,antigravity_score:83,
+            exit_geo:{ip:"203.0.113.99",country_code:"SG",org:"Example Network"},
+            services:["claude","openai","gemini","antigravity"].map(id=>({
+              id,region_supported:true,exit_country_code:"SG",ip_type:"机房 / Hosting",
+              endpoints:[{reachable:true,status_code:200,latency_ms:ms}]}))}});
+      };
+      dailySample(5, 0, 1065, 225);
+    }""")
+    expect(signal).to_contain_text("正常")
+    expect(signal).to_contain_text("响应稍慢")
+    expect(signal.locator(".signal-icon")).to_have_attribute("title", re.compile("响应 1065 ms · 边缘波动 225 ms"))
+    capture("daily-spike")
+    page.evaluate("dailySample(5, 0, 1065, 225)")
+    expect(signal).not_to_contain_text("加权平均")
+    page.evaluate("dailySample(5, 1, 900, 175)")
+    expect(signal).to_contain_text("有波动")
+    expect(signal).to_contain_text("近期加权平均 966 ms")
+    page.evaluate("dailySample(6, 2, 1065, 225)")
+    expect(signal).to_contain_text("正常")
+    expect(signal).not_to_contain_text("加权平均")
+    page.evaluate("dailySample(6, 2, 1065, 225, 'port_unavailable')")
+    expect(signal).to_contain_text("代理端口无响应")
+    expect(signal).to_have_attribute("data-grade", "1")
+    page.evaluate("dailySample(6, 3, 220, 5)")
+    expect(signal).to_contain_text("畅快")
+
+
+def check_eval_transition(page):
+    signal = page.locator(".overview-signal")
+    panel = page.locator('section[aria-labelledby="sec-ai-eval"]')
+    page.evaluate("""() => {
+      const report = window.lastReport;
+      window.evalSample = (status, stale, running) => publish("eval-state", {
+        running, interval_mins:5, report:stale ? null : report, previous_report:stale ? report : null,
+        link_check:{status, since:new Date().toISOString()}
+      });
+      evalSample("proxy_failed", true, true);
+    }""")
+    # Confirmed failure takes precedence even while the report is pending.
+    expect(signal).to_contain_text("代理测试失败")
+    page.evaluate('evalSample("reachable", true, true)')
+    expect(signal).to_contain_text("待更新")
+    page.evaluate('evalSample("proxy_failed", true, true)')
+    expect(panel).to_contain_text("上次结果")
+    expect(page.get_by_text("直连正常，经代理端口访问失败", exact=False)).to_be_visible()
+    for score in ["85", "52", "66", "73", "76"]:
+        expect(panel.get_by_text(score, exact=True)).to_be_visible()
+    page.evaluate('evalSample("reachable", false, false)')
+    expect(signal).to_have_attribute("data-grade", "1")
+    expect(panel).not_to_contain_text("上次结果")
+    expect(page.get_by_text("直连和代理端口均可访问测试站点", exact=False)).to_be_visible()
+
+
 def check_overview_signal(page, capture):
     signal = page.locator(".overview-signal")
     chart = page.locator(".traffic-chart")
@@ -239,12 +301,16 @@ def check_overview_signal(page, capture):
     page.set_viewport_size({"width":1080,"height":920})
     capture("quality-wave")
     def check_curve():
-        assert chart.locator("svg defs path").evaluate_all("""paths => paths.length===2 && paths.every(p => {
-          const width = p.ownerSVGElement.getBoundingClientRect().width, length=p.getTotalLength();
-          const positions = Array.from({length:100}, (_,i)=>p.getPointAtLength(i*length/99).x);
-          return positions[0] >= 0 && Math.abs(positions[99] - (width - 7)) < 0.1
-            && positions.every((x,i) => !i || x >= positions[i-1]);
-        })""")
+        # ResizeObserver commits the new SVG width after the viewport changes.
+        page.wait_for_function("""() => {
+          const paths = [...document.querySelectorAll(".traffic-chart svg defs path")];
+          return paths.length===2 && paths.every(p => {
+            const width = p.ownerSVGElement.getBoundingClientRect().width, length=p.getTotalLength();
+            const positions = Array.from({length:100}, (_,i)=>p.getPointAtLength(i*length/99).x);
+            return positions[0] >= 0 && Math.abs(positions[99] - (width - 7)) < 0.1
+              && positions.every((x,i) => !i || x >= positions[i-1]);
+          });
+        }""")
     check_curve()
     signal.locator("button").click()
     expect(signal).to_contain_text("127.0.0.1:7891")
@@ -423,6 +489,7 @@ def check_interface(page, capture):
     root = page.locator("html")
     theme = page.get_by_role("combobox", name="外观", exact=True)
     expect(theme).to_have_value("system")
+    expect(page.get_by_role("radio", name="日常模式")).to_be_checked()
     expect(root).to_have_css("color-scheme", "dark")
     theme.select_option("light")
     expect(root).to_have_css("color-scheme", "light")
@@ -493,6 +560,18 @@ def check_interface(page, capture):
         expect(tray.locator("html")).to_have_css("color-scheme", "dark")
         if len(sys.argv) > 1:
             tray.screenshot(path=Path(sys.argv[1]) / "tray-en-dark.png")
+        tray.evaluate("""() => {
+          publish("snapshot",{...snap,revision:2,kernel_ready:true,kernel:{status:"running",mixed_port:7890}});
+          publish("eval-state",{running:false,interval_mins:5,report:{
+            generated_at:new Date().toISOString(),via_proxy:true,network_score:80,
+            avg_latency_ms:1065,jitter_ms:225,services:[{id:"openai",endpoints:[{reachable:true,latency_ms:1065}]}]}});
+        }""")
+        expect(tray.locator(".signal-label")).to_have_text("OK")
+        page.get_by_text("Professional", exact=True).click()
+        expect(tray.locator(".signal-label")).to_have_text("Bad")
+        expect(page.get_by_role("radio", name="Professional")).to_be_checked()
+        page.get_by_text("Daily", exact=True).click()
+        expect(tray.locator(".signal-label")).to_have_text("OK")
         theme.select_option("system")
         expect(root).to_have_css("color-scheme", "light")
         expect(tray.locator("html")).to_have_css("color-scheme", "light")
@@ -811,12 +890,14 @@ def smoke(page):
     page.evaluate("""Promise.all(document.getAnimations()
       .filter(a=>a.effect?.getTiming().iterations !== Infinity).map(a=>a.finished.catch(()=>{})))""")
     capture("running-dark")
+    page.get_by_role("button", name="关闭通知", exact=True).evaluate_all("buttons => buttons.forEach(el => el.click())")
+    check_daily_signal(page, capture)
     page.evaluate("""() => {
       publish("snapshot", {...snap,revision:4,kernel:{status:"running",pid:6,
         started_at:"t",kernel_version:"1.14.9",mixed_port:7891},kernel_ready:true,
         routing_mode:"global",traffic_routed:true,system_proxy:{status:"active",services:["Wi-Fi"]}});
       publish("telemetry",{kind:"traffic",up:11542,down:51200});
-      publish("eval-state", {running:false,interval_mins:5,report:{
+      publish("eval-state", {running:false,interval_mins:5,report:window.lastReport={
         generated_at:new Date().toISOString(), network_score:85, claude_score:52, via_proxy:true,
         gpt_score:66, gemini_score:73, antigravity_score:76, avg_latency_ms:777, jitter_ms:214,
         cloudflare_colo:"SIN", proxycheck_risk:33,
@@ -832,11 +913,26 @@ def smoke(page):
     expect(page.get_by_text("有响应", exact=True)).to_be_visible()
     expect(page.get_by_text("无响应", exact=True)).to_be_visible()
     expect(page.get_by_text("请求受限", exact=True)).to_be_visible()
+    signal = page.locator(".overview-signal")
+    expect(signal).to_have_attribute("data-grade", "3")
+    expect(signal).to_contain_text("部分端点无响应")
+    expect(signal.locator(".signal-label")).to_have_attribute("title", re.compile("边缘波动 214 ms"))
+    expect(page.get_by_text("边缘响应波动较大", exact=False)).to_have_count(0)
+    capture("daily")
+    before = {cmd: count(cmd) for cmd in ("probe_ai_readiness", "update_settings", "restart_kernel", "set_scoring_profile_mode")}
+    nav(",")
+    page.get_by_text("专业模式", exact=True).click()
+    page.get_by_role("button", name="返回应用", exact=True).click()
+    expect(signal).to_have_attribute("data-grade", "1")
+    expect(signal).to_contain_text("响应 777 ms")
+    assert page.evaluate("localStorage.getItem('nodalroute.experience')") == "professional"
+    assert before == {cmd: count(cmd) for cmd in before}
     expect(page.get_by_text("本次 3/4 个 AI 端点", exact=False)).to_be_visible()
     expect(page.get_by_role("button", name="全局代理", pressed=True)).to_be_visible()
     expect(page.get_by_text("边缘响应波动较大", exact=False)).to_be_visible()
     page.get_by_role("button", name="关闭通知", exact=True).evaluate_all("buttons => buttons.forEach(el => el.click())")
     page.mouse.move(0, 0)
+    check_eval_transition(page)
     for w, h in [(1080,920), (1060,720), (1024,680), (880,600)]:
         page.set_viewport_size({"width":w,"height":h})
         capture(f"overview-{w}")
@@ -844,6 +940,25 @@ def smoke(page):
           el.scrollWidth-el.clientWidth, el.scrollHeight-el.clientHeight]""")
         assert bounds == [0, 0], (w, h, bounds)
     check_overview_signal(page, capture)
+    # An older IPC reply, a restart, then a delayed event from the retired process.
+    page.evaluate("""() => {
+      const send = (instance_id, revision, running) => {
+        const s = {instance_id, revision, running, interval_mins:5, report:window.lastReport};
+        publish("eval-state", s);
+        return s;
+      };
+      send("A", 10, true);
+      window.latestEval = send("B", 0, false);
+      send("A", 11, true);
+      send("B", 0, true);
+    }""")
+    panel = page.locator('section[aria-labelledby="sec-ai-eval"]')
+    refresh = panel.get_by_role("button", name="刷新", exact=True)
+    expect(refresh).to_be_enabled()
+    refresh.click()
+    expect(page.get_by_role("region", name="系统通知").get_by_text("模拟请求中断", exact=False)).to_be_visible()
+    expect(refresh).to_be_enabled()
+    expect(panel.get_by_text("85", exact=True)).to_be_visible()
     page.set_viewport_size({"width":880,"height":600})
     page.goto("https://app.test/")
     expect(start).to_be_visible()
@@ -1117,6 +1232,7 @@ def smoke(page):
       routing_mode:"global",traffic_routed:true,system_proxy:{status:"active"}});
       publish("telemetry",{kind:"traffic",up:11542,down:51200});
       publish("eval-state",{running:false,interval_mins:5,report:{
+        generated_at:new Date().toISOString(),via_proxy:true,avg_latency_ms:450,jitter_ms:18,
         network_score:80,gpt_score:65,claude_score:50,antigravity_score:75,gemini_score:72,
         exit_geo:{ip:"203.0.113.12",country_code:"SG"},cloudflare_colo:"SIN",
         services:["claude","openai","gemini","antigravity"].map(id=>({

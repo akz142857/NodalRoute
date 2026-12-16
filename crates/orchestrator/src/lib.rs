@@ -3,10 +3,13 @@ pub mod exit_protection;
 mod backup;
 pub mod diagnostics;
 pub mod eval_engine;
+mod evaluation;
 mod lifecycle;
+mod link_monitor;
 pub mod local_ops;
 pub mod managed_rules;
 mod retention;
+mod service_detail;
 pub mod subscription;
 pub mod vault;
 
@@ -86,6 +89,10 @@ struct OrchestratorData {
     watchdog_task: Option<tokio::task::JoinHandle<()>>,
     compile_cache: HashMap<String, Arc<RuleLabPreview>>,
     cached_ai_report: Option<core_model::AiReadinessReport>,
+    previous_ai_report: Option<core_model::AiReadinessReport>,
+    link_check: Option<core_model::probe::LinkCheck>,
+    link_epoch: u64,
+    eval_completed_at: Option<(tokio::time::Instant, RouteResult<()>)>,
     // A node switch can change the exit without changing the kernel PID or port.
     eval_route: u64,
     route_changed_at: chrono::DateTime<Utc>,
@@ -98,7 +105,7 @@ struct OrchestratorData {
     ai_guard: ai_guard::GuardState,
     exit: exit_protection::State,
     last_guard_event: Option<core_model::AutoGuardEvent>,
-    service_detail_cache: HashMap<String, (std::time::Instant, core_model::AiServiceDetailReport)>,
+    service_detail_cache: service_detail::DetailCache,
     local_cache: LocalTelemetryCache,
     last_applied_ssid: Option<String>,
 }
@@ -217,6 +224,9 @@ pub struct Orchestrator {
     _telemetry_keepalive: Arc<broadcast::Receiver<TelemetryEvent>>,
     ai_report_tx: broadcast::Sender<core_model::AiReadinessReport>,
     eval_state_tx: broadcast::Sender<EvalStateSnapshot>,
+    latest_eval: watch::Sender<Arc<EvalStateSnapshot>>,
+    eval_history_cache: Arc<std::sync::RwLock<Option<eval_engine::CachedEvalHistory>>>,
+    runtime_dns_cache: Arc<local_ops::RuntimeDnsCache>,
     eval_inflight: Arc<Mutex<()>>,
     eval_trigger: Arc<Notify>,
 }
@@ -265,43 +275,52 @@ impl Orchestrator {
         let (telemetry_tx, telemetry_keepalive) = broadcast::channel(32);
         let (ai_report_tx, _) = broadcast::channel(16);
         let (eval_state_tx, _) = broadcast::channel(32);
+        let data = OrchestratorData {
+            exit: exit_protection::State::load(&paths)?,
+            paths,
+            state: VaultState {
+                profiles,
+                overrides,
+                kernels,
+                settings,
+                active_profile_id,
+                active_kernel_id,
+                previous_kernel_id: None,
+            },
+            snapshot,
+            active_kernel: None,
+            telemetry_tasks: Vec::new(),
+            watchdog_task: None,
+            compile_cache: HashMap::new(),
+            cached_ai_report: None,
+            previous_ai_report: None,
+            link_check: None,
+            link_epoch: 0,
+            eval_completed_at: None,
+            eval_route: 0,
+            route_changed_at: Utc::now(),
+            pending_repair: None,
+            eval_running: false,
+            last_eval_error: None,
+            scoring_policy,
+            eval_history,
+            consecutive_guard_breaches: 0,
+            ai_guard: ai_guard::GuardState::default(),
+            last_guard_event,
+            service_detail_cache: Default::default(),
+            local_cache: LocalTelemetryCache::default(),
+            last_applied_ssid: None,
+        };
+        let (latest_eval, _) = watch::channel(Arc::new(Self::build_eval_state_locked(&data, 0)));
 
         Ok(Self {
             op_lock: Arc::new(Mutex::new(())),
             rule_check: Arc::new(Mutex::new(())),
             embedded_check: Arc::new(Mutex::new(())),
-            data: Arc::new(RwLock::new(OrchestratorData {
-                exit: exit_protection::State::load(&paths)?,
-                paths,
-                state: VaultState {
-                    profiles,
-                    overrides,
-                    kernels,
-                    settings,
-                    active_profile_id,
-                    active_kernel_id,
-                    previous_kernel_id: None,
-                },
-                snapshot,
-                active_kernel: None,
-                telemetry_tasks: Vec::new(),
-                watchdog_task: None,
-                compile_cache: HashMap::new(),
-                cached_ai_report: None,
-                eval_route: 0,
-                route_changed_at: Utc::now(),
-                pending_repair: None,
-                eval_running: false,
-                last_eval_error: None,
-                scoring_policy,
-                eval_history,
-                consecutive_guard_breaches: 0,
-                ai_guard: ai_guard::GuardState::default(),
-                last_guard_event,
-                service_detail_cache: HashMap::new(),
-                local_cache: LocalTelemetryCache::default(),
-                last_applied_ssid: None,
-            })),
+            data: Arc::new(RwLock::new(data)),
+            latest_eval,
+            eval_history_cache: Arc::new(std::sync::RwLock::new(None)),
+            runtime_dns_cache: Arc::new(local_ops::RuntimeDnsCache::default()),
             snapshot_tx,
             snapshot_rx,
             events,
@@ -313,22 +332,6 @@ impl Orchestrator {
             eval_inflight: Arc::new(Mutex::new(())),
             eval_trigger: Arc::new(Notify::new()),
         })
-    }
-
-    pub(crate) fn build_eval_state_locked(data: &OrchestratorData) -> EvalStateSnapshot {
-        EvalStateSnapshot {
-            running: data.eval_running,
-            interval_mins: data.state.settings.auto_eval_interval_mins,
-            engine_version: data.scoring_policy.policy.version.clone(),
-            profile_mode: data.state.settings.scoring_profile_mode,
-            policy_source: data.scoring_policy.source.clone(),
-            guard: data.state.settings.ai_guard.clone(),
-            consecutive_breaches: data.consecutive_guard_breaches,
-            last_guard_event: data.last_guard_event.clone(),
-            guard_advice: data.ai_guard.advice.clone(),
-            report: data.cached_ai_report.clone(),
-            last_error: data.last_eval_error.clone(),
-        }
     }
 
     pub fn subscribe_snapshots(&self) -> broadcast::Receiver<RuntimeSnapshot> {
@@ -352,14 +355,17 @@ impl Orchestrator {
     }
 
     pub async fn get_eval_state(&self) -> EvalStateSnapshot {
-        let guard = self.data.read().await;
-        Self::build_eval_state_locked(&guard)
+        self.latest_eval_state().as_ref().clone()
     }
 
     pub async fn set_eval_interval(&self, interval_mins: u32) -> RouteResult<EvalStateSnapshot> {
+        // Serialize read/modify/write too. A stale copy can revert a guard decision.
+        let _op = self.op_lock.lock().await;
         let mut settings = self.get_settings().await;
-        settings.auto_eval_interval_mins = interval_mins;
-        self.update_settings(settings).await?;
+        if settings.auto_eval_interval_mins != interval_mins {
+            settings.auto_eval_interval_mins = interval_mins;
+            self.update_settings_locked(settings).await?;
+        }
         Ok(self.get_eval_state().await)
     }
 
@@ -445,8 +451,24 @@ impl Orchestrator {
                     if let Some(kernel) = &data.active_kernel {
                         kernel.expire_logs(now - chrono::Duration::hours(24));
                     }
+                    let last = data.last_guard_event.as_ref().map(|e| e.id.clone());
+                    let before_counts = (
+                        data.eval_history.points.len(),
+                        data.eval_history.guard_events.len(),
+                    );
                     if let Err(error) = eval_engine::expire(&mut data, now) {
                         tracing::warn!(%error,"Could not prune assessment history");
+                    }
+                    if before_counts
+                        != (
+                            data.eval_history.points.len(),
+                            data.eval_history.guard_events.len(),
+                        )
+                    {
+                        orch.invalidate_eval_history_cache();
+                    }
+                    if data.last_guard_event.as_ref().map(|e| &e.id) != last.as_ref() {
+                        orch.publish_eval_locked(&mut data);
                     }
                     data.paths.run_dir.clone()
                 };
@@ -522,70 +544,6 @@ impl Orchestrator {
                     && info.has_update
                 {
                     let _ = orch.download_latest_kernel(use_proxy).await;
-                }
-            }
-        })
-    }
-
-    /// Continuous background evaluator for Network / Claude / GPT readiness.
-    /// Runs an initial check shortly after startup, re-evaluates on a configurable interval
-    /// (`AppSettings.auto_eval_interval_mins`, default 5 min), and debounces event-driven
-    /// triggers (kernel start/reload, node switch, routing mode switch, hardening).
-    pub fn spawn_ai_readiness_monitor(&self) -> tokio::task::JoinHandle<()> {
-        let orch = self.clone();
-        tokio::spawn(async move {
-            // Brief settling delay so initialize_and_reconcile / auto-start kernel finish first
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            if orch
-                .data
-                .read()
-                .await
-                .state
-                .settings
-                .auto_eval_interval_mins
-                > 0
-            {
-                let _ = orch.probe_ai_readiness().await;
-            }
-            loop {
-                let interval_mins = orch
-                    .data
-                    .read()
-                    .await
-                    .state
-                    .settings
-                    .auto_eval_interval_mins;
-                if interval_mins == 0 {
-                    // Auto-evaluation paused; wait until settings re-enable it
-                    orch.eval_trigger.notified().await;
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                    if orch
-                        .data
-                        .read()
-                        .await
-                        .state
-                        .settings
-                        .auto_eval_interval_mins
-                        > 0
-                    {
-                        let _ = orch.probe_ai_readiness().await;
-                    }
-                    continue;
-                }
-                let sleep_dur = std::time::Duration::from_secs((interval_mins as u64).max(1) * 60);
-                tokio::select! {
-                    _ = tokio::time::sleep(sleep_dur) => {
-                        if orch.data.read().await.state.settings.auto_eval_interval_mins > 0 {
-                            let _ = orch.probe_ai_readiness().await;
-                        }
-                    }
-                    _ = orch.eval_trigger.notified() => {
-                        // Debounce rapid bursts (e.g. clicking multiple nodes or reloading)
-                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                        if orch.data.read().await.state.settings.auto_eval_interval_mins > 0 {
-                            let _ = orch.probe_ai_readiness().await;
-                        }
-                    }
                 }
             }
         })
@@ -803,7 +761,12 @@ impl Orchestrator {
         let _op = self.op_lock.lock().await;
         // This form has no guard approval. A stale settings view must not re-arm
         // an automation paused by a manual choice or overwrite a newer decision.
-        settings.ai_guard = self.data.read().await.state.settings.ai_guard.clone();
+        {
+            let data = self.data.read().await;
+            settings.ai_guard = data.state.settings.ai_guard.clone();
+            settings.scoring_profile_mode = data.state.settings.scoring_profile_mode;
+            settings.scoring_policy_url = data.state.settings.scoring_policy_url.clone();
+        }
         self.update_settings_locked(settings).await
     }
 
@@ -824,27 +787,33 @@ impl Orchestrator {
         }
         settings.tun_stack = settings.tun.stack.clone();
         singbox_compiler::validate_dns_settings(&settings)?;
-        let (interval_changed, bypass_changed) = {
-            let mut guard = self.data.write().await;
-            let iv_changed =
-                guard.state.settings.auto_eval_interval_mins != settings.auto_eval_interval_mins;
-            let bp_changed =
-                guard.state.settings.system_proxy_bypass != settings.system_proxy_bypass;
-            let scoring_changed =
-                guard.state.settings.scoring_profile_mode != settings.scoring_profile_mode;
-            guard.edit_settings(|current| current.clone_from(&settings))?;
-            if scoring_changed {
-                self.invalidate_eval_route(&mut guard);
+        let bypass_changed = {
+            let mut data = self.data.write().await;
+            let old = &data.state.settings;
+            let interval = old.auto_eval_interval_mins != settings.auto_eval_interval_mins;
+            let bypass = old.system_proxy_bypass != settings.system_proxy_bypass;
+            let scoring = old.scoring_profile_mode != settings.scoring_profile_mode;
+            let guard = old.ai_guard != settings.ai_guard;
+            data.edit_settings(|current| current.clone_from(&settings))?;
+            // The settings commit is durable even if applying the bypass later fails.
+            if interval {
+                data.link_epoch += 1;
+                data.link_check = None;
             }
-            (iv_changed, bp_changed)
+            if scoring || guard {
+                self.invalidate_eval_route(&mut data);
+            } else if interval {
+                self.publish_eval_locked(&mut data);
+            }
+            if interval {
+                self.eval_trigger.notify_one();
+            } else if scoring || guard {
+                self.notify_eval_auto_locked(&data);
+            }
+            bypass
         };
         if bypass_changed {
             self.reconcile_active_system_proxy_bypass().await?;
-        }
-        if interval_changed {
-            let state = self.get_eval_state().await;
-            let _ = self.eval_state_tx.send(state);
-            self.eval_trigger.notify_one();
         }
         Ok(settings)
     }
@@ -2103,13 +2072,13 @@ impl Orchestrator {
     async fn select_proxy_locked(&self, group: &str, node: &str) -> RouteResult<()> {
         self.revoke_exit_locked().await?;
         let client = self.active_api_client().await?;
-        client.select_proxy(group, node).await?;
         self.pause_manual_group(group).await?;
+        let selected = client.select_proxy(group, node).await;
         let mut guard = self.data.write().await;
         self.invalidate_eval_route(&mut guard);
         self.publish_locked(&mut guard);
-        self.eval_trigger.notify_one();
-        Ok(())
+        self.notify_eval_auto_locked(&guard);
+        selected
     }
 
     pub async fn test_proxy_delay(&self, name: &str) -> RouteResult<u64> {
@@ -2305,6 +2274,17 @@ impl Orchestrator {
 
     pub async fn set_routing_mode(&self, mode: RoutingMode) -> RouteResult<RuntimeSnapshot> {
         let _op = self.op_lock.lock().await;
+        // All entry points (including tray and Wi-Fi rules) share this lock.
+        // A second click must not revoke a lease or close live connections.
+        {
+            let data = self.data.read().await;
+            if data.snapshot.routing_mode == mode
+                && !data.exit.uncertain
+                && !data.exit.tun_unverified
+            {
+                return Ok(data.snapshot.clone());
+            }
+        }
         self.revoke_exit_locked().await?;
         let client_opt = {
             let guard = self.data.read().await;
@@ -2317,11 +2297,22 @@ impl Orchestrator {
             }
         };
         if let Some(client) = client_opt {
-            client.set_mode(mode).await?;
+            if let Err(err) = client.set_mode(mode).await {
+                // A PATCH may have landed even when its acknowledgement was lost.
+                let mut data = self.data.write().await;
+                data.exit.uncertain = true;
+                self.invalidate_eval_route(&mut data);
+                self.publish_locked(&mut data);
+                return Err(err);
+            }
             // Drop stale keep-alive connections so browsers/apps switch routes immediately
             let _ = client.close_all_connections().await;
         }
         let mut guard = self.data.write().await;
+        // Recovery can restore the same nominal mode after an ambiguous PATCH.
+        if guard.snapshot.routing_mode == mode {
+            self.invalidate_eval_route(&mut guard);
+        }
         guard.snapshot.routing_mode = mode;
         if guard.exit.lease.is_none() {
             guard.exit.uncertain = false;
@@ -2378,8 +2369,8 @@ impl Orchestrator {
     }
 
     pub async fn probe_exit_summary(&self) -> RouteResult<core_model::ExitSummaryReport> {
-        let port = self.ai_probe_port().await?;
-        net_probe::exit::probe_exit_summary(port).await
+        self.run_diagnostic(true, net_probe::exit::probe_exit_summary)
+            .await
     }
 
     pub async fn verify_rule_lab_live(
@@ -2403,15 +2394,15 @@ impl Orchestrator {
     pub async fn probe_connectivity_matrix(
         &self,
     ) -> RouteResult<core_model::ConnectivityMatrixReport> {
-        let port = self.ai_probe_port().await?;
-        net_probe::connectivity::probe_connectivity_matrix(port).await
+        self.run_diagnostic(true, net_probe::connectivity::probe_connectivity_matrix)
+            .await
     }
 
     pub async fn probe_cloudflare_diagnostics(
         &self,
     ) -> RouteResult<core_model::CloudflareDiagnosticsReport> {
-        let port = self.active_mixed_port_nonblocking();
-        net_probe::cloudflare::probe_cloudflare_diagnostics(port).await
+        self.run_diagnostic(false, net_probe::cloudflare::probe_cloudflare_diagnostics)
+            .await
     }
 
     pub async fn run_cloudflare_speedtest(
@@ -2419,93 +2410,10 @@ impl Orchestrator {
         download_mb: u32,
         upload_mb: u32,
     ) -> RouteResult<core_model::SpeedTestResult> {
-        let port = self.active_mixed_port_nonblocking();
-        net_probe::cloudflare::run_cloudflare_speedtest(port, download_mb, upload_mb).await
-    }
-
-    pub async fn probe_ai_readiness(&self) -> RouteResult<core_model::AiReadinessReport> {
-        // Single-flight lock so concurrent periodic ticks, node switches, and manual clicks
-        // never stampede rate-limited upstream threat intelligence APIs simultaneously.
-        let _inflight = self.eval_inflight.lock().await;
-        let (root, policy, mode, port, route) = {
-            let mut guard = self.data.write().await;
-            let port = self.active_mixed_port_nonblocking();
-            guard.check_ai_probe(None, port)?;
-            guard.eval_running = true;
-            guard.last_eval_error = None;
-            let state = Self::build_eval_state_locked(&guard);
-            let _ = self.eval_state_tx.send(state);
-            (
-                guard.paths.root.clone(),
-                guard.scoring_policy.policy.clone(),
-                guard.state.settings.scoring_profile_mode,
-                port,
-                guard.eval_route,
-            )
-        };
-        let keys = net_probe::ai::ThreatIntelKeys {
-            ipapi_is_key: sync_backup::load_secret(&root, "intel-ipapi-is-key")
-                .ok()
-                .flatten()
-                .filter(|s| !s.trim().is_empty()),
-            abuseipdb_key: sync_backup::load_secret(&root, "intel-abuseipdb-key")
-                .ok()
-                .flatten()
-                .filter(|s| !s.trim().is_empty()),
-        };
-        let mut path = self.guard_path(route).await;
-        let result = ai_guard::observe(
-            &mut path,
-            net_probe::ai::probe_ai_readiness_with_options(port, &keys, &policy, mode),
-        )
-        .await;
-        let mut guard = self.data.write().await;
-        if guard.eval_route != route {
-            // Never publish, persist or run Smart Guard on a different route's samples.
-            guard.eval_running = false;
-            let _ = self
-                .eval_state_tx
-                .send(Self::build_eval_state_locked(&guard));
-            return Err(RouteError::new(
-                FailureStage::NetProbe,
-                "Network route changed during evaluation",
-            ));
-        }
-        match result {
-            Ok(mut report) => {
-                let samples = ai_guard::samples(&report, path.as_ref());
-                if let Some(ref prev) = guard.cached_ai_report {
-                    let engine =
-                        net_probe::scoring::ScoringEngine::with_policy_and_mode(policy, mode);
-                    engine.stabilize_same_ip_report(prev, &mut report);
-                }
-                guard.cached_ai_report = Some(report.clone());
-                guard.last_eval_error = None;
-                drop(guard);
-                // Engine v3.0: persist 24h trend sample & execute Smart Guard closed loop
-                self.record_history_and_run_guard(&report, route, path, samples)
-                    .await;
-                let mut guard = self.data.write().await;
-                guard.eval_running = false;
-                let _ = self
-                    .eval_state_tx
-                    .send(Self::build_eval_state_locked(&guard));
-                if guard.eval_route == route {
-                    let _ = self.ai_report_tx.send(report.clone());
-                }
-                Ok(report)
-            }
-            Err(err) => {
-                guard.eval_running = false;
-                guard.ai_guard.advice = None;
-                guard.consecutive_guard_breaches = 0;
-                guard.last_eval_error = Some(err.message.clone());
-                let _ = self
-                    .eval_state_tx
-                    .send(Self::build_eval_state_locked(&guard));
-                Err(err)
-            }
-        }
+        self.run_diagnostic(false, |port| {
+            net_probe::cloudflare::run_cloudflare_speedtest(port, download_mb, upload_mb)
+        })
+        .await
     }
 
     pub async fn get_intel_api_keys_status(&self) -> IntelApiKeysStatus {
@@ -2618,26 +2526,28 @@ impl Orchestrator {
     pub async fn probe_service_statuses(
         &self,
     ) -> RouteResult<core_model::ServiceStatusBoardReport> {
-        let port = self.ai_probe_port().await?;
-        net_probe::ai::probe_service_statuses(port).await
+        self.run_diagnostic(true, net_probe::ai::probe_service_statuses)
+            .await
     }
 
     pub async fn probe_leaks(&self) -> RouteResult<core_model::LeakDiagnosticsReport> {
-        let port = self.active_mixed_port_nonblocking();
-        net_probe::leaks::probe_leaks(port).await
+        self.run_diagnostic(false, net_probe::leaks::probe_leaks)
+            .await
     }
 
     pub async fn probe_ip_intel(
         &self,
         query: Option<String>,
     ) -> RouteResult<core_model::IpIntelReport> {
-        let port = self.active_mixed_port_nonblocking();
-        net_probe::intel::probe_ip_intel(query.as_deref(), port).await
+        self.run_diagnostic(false, |port| {
+            net_probe::intel::probe_ip_intel(query.as_deref(), port)
+        })
+        .await
     }
 
     pub async fn probe_rdap(&self, query: String) -> RouteResult<core_model::RdapLookupReport> {
-        let port = self.active_mixed_port_nonblocking();
-        net_probe::intel::probe_rdap(&query, port).await
+        self.run_diagnostic(false, |port| net_probe::intel::probe_rdap(&query, port))
+            .await
     }
 
     pub async fn export_redacted_diagnostics(&self) -> RouteResult<DiagnosticBundle> {
@@ -2891,6 +2801,7 @@ impl Orchestrator {
         guard.local_cache.invalidate();
         guard.ai_guard = ai_guard::GuardState::default();
         self.invalidate_eval_route(guard);
+        self.notify_eval_auto_locked(guard);
     }
 
     fn invalidate_eval_route(&self, guard: &mut OrchestratorData) {
@@ -2900,16 +2811,20 @@ impl Orchestrator {
         guard.ai_guard.advice = None;
         guard.consecutive_guard_breaches = 0;
         guard.service_detail_cache.clear();
-        guard.cached_ai_report = None;
+        // Keep exactly one display-only result, even across a burst of changes.
+        if let Some(report) = guard.cached_ai_report.take() {
+            guard.previous_ai_report = Some(report);
+        }
+        guard.eval_completed_at = None;
+        guard.link_check = None;
         guard.last_eval_error = None;
-        let _ = self
-            .eval_state_tx
-            .send(Self::build_eval_state_locked(guard));
+        self.publish_eval_locked(guard);
     }
 
     fn publish_locked(&self, guard: &mut OrchestratorData) -> RuntimeSnapshot {
         if !matches!(guard.snapshot.tun, TunState::Active { .. }) {
             guard.exit.tun = None;
+            guard.exit.tun_unverified = false;
             guard.exit.tun_client = None;
             if let Some(task) = guard.exit.tun_observer.take() {
                 task.abort();
@@ -2939,6 +2854,9 @@ impl Orchestrator {
         };
         if changed {
             self.invalidate_eval_route(guard);
+            if guard.snapshot.kernel_ready || tun_active {
+                self.notify_eval_auto_locked(guard);
+            }
         }
         guard.snapshot.updated_at = Utc::now();
         let snap = guard.snapshot.clone();

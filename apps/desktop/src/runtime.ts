@@ -1,3 +1,4 @@
+import { snapshotOrder } from "./snapshotOrder";
 import { tr } from "./interface";
 import { useCallback, useEffect, useState } from "react";
 import type { AiServiceReadiness, ProxyConflict, RuntimeSnapshot } from "./types";
@@ -38,15 +39,10 @@ const initial: RuntimeSnapshot = {
 
 export function useRuntimeSnapshot() {
   const [snapshot, update] = useState(initial);
+  const [acceptRevision] = useState(snapshotOrder);
   const accept = useCallback((next: RuntimeSnapshot) => {
-    update(previous => {
-      // Invariant I30: Reset revision monotonicity cleanly when backend instance_id changes.
-      if (previous.instance_id && next.instance_id && previous.instance_id !== next.instance_id) {
-        return next;
-      }
-      return previous.revision > next.revision ? previous : next;
-    });
-  }, []);
+    if (acceptRevision(next)) update(next);
+  }, [acceptRevision]);
   return [snapshot, accept] as const;
 }
 

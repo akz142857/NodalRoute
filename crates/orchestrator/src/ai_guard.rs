@@ -378,9 +378,7 @@ impl Orchestrator {
             advice.reason = if cfg.enabled { "stable" } else { "off" }.into();
             advice.candidate = None;
         }
-        let state = Self::build_eval_state_locked(&data);
-        let _ = self.eval_state_tx.send(state.clone());
-        Ok(state)
+        Ok(self.publish_eval_locked(&mut data).as_ref().clone())
     }
 
     pub(crate) async fn pause_manual_group(&self, group: &str) -> RouteResult<()> {
@@ -464,6 +462,7 @@ impl Orchestrator {
         if let Some(e) = &event {
             save_event(&mut data, e.clone());
         }
+        self.invalidate_eval_history_cache();
         if crate::eval_engine::persist_history(&mut data).is_err() {
             data.last_eval_error = Some("未能保存评估记录，已跳过自动切换".into());
             if let Some(state) = &mut data.ai_guard.advice {

@@ -372,3 +372,288 @@ check("I30 backend restart locks out snapshots", fe_sync,
       "(and (distinct instPrev instNext) (< revNext revPrev) (not oldAcceptSnap))", True)
 check("I30 stale request cannot commit and restart resets revision", fe_sync,
       "(or (and (< reqGen activeGen) newCommitAsync) (and (distinct instPrev instNext) (not newAcceptSnap)))")
+
+# I31. Strengthen I30 for delivery A -> B -> delayed A. Model only versioned
+# events from previously observed processes with unique, non-reused ids.
+delivery = fe_sync + variables("Bool", "retired pending confirmed") + """
+(define-fun accept () Bool
+  (and (not retired) (or (distinct instPrev instNext) (> revNext revPrev))))
+(define-fun nextRev () Int (ite accept revNext revPrev))
+(define-fun busyAfterFinally () Bool (or confirmed (and pending (distinct reqGen activeGen))))
+"""
+check("I31 retired process accepted by I30", delivery,
+      "(and retired (distinct instPrev instNext) newAcceptSnap)", True)
+check("I31 retired, duplicate or regressing event", delivery, """
+  (or (and retired accept)
+      (and (= instPrev instNext) (or (< nextRev revPrev) (and (= revNext revPrev) accept))))""")
+check("I31 failed invoke at unchanged revision releases manual busy", delivery,
+      "(and (= reqGen activeGen) (not confirmed) pending busyAfterFinally)")
+
+# I32. A context is an exact tuple, including optional fields. Evidence is an
+# injective identifier for (exit IP, geo summary, country, colo), not a hash.
+cache = variables("Int", "route other port otherPort evidence otherEvidence age") + """
+(declare-datatype Key ((mk (r Int) (p Int) (e Int))))
+(assert (and (>= route 0) (>= age 0)))
+(define-fun sameKey () Bool (= (mk route port evidence) (mk other otherPort otherEvidence)))
+(declare-const force Bool)
+(declare-const successWithIP Bool)
+(declare-const pending Bool)
+(define-fun reuse () Bool (and sameKey
+  (or pending (and (not force) successWithIP (< age 120)))))
+"""
+check("I32 old write cannot match its own read", cache, """
+  (let ((written "203.0.113.12:7890"))
+    (and (= route 7) (distinct written (str.++ "r" (str.from_int route) ":" written))))""", True)
+check("I32 no cross-context, expired, failed or forced completed hit", cache, """
+  (and reuse (or (distinct route other) (distinct port otherPort)
+    (distinct evidence otherEvidence)
+    (and (not pending) (or force (not successWithIP) (>= age 120)))))""")
+check("I32 retained matching flight or fresh result reused", cache, """
+  (and (= route other) (= port otherPort) (= evidence otherEvidence)
+       (or pending (and successWithIP (< age 120) (not force))) (not reuse))""")
+
+# I33. A queued interval writer reads an unrelated field before or after lock.
+settings = variables("Int", "initial concurrent interval") + variables("Bool", "writerFirst auto") + """
+(define-fun oldFinal () Int (ite writerFirst concurrent initial))
+(define-fun readUnderLock () Int (ite writerFirst initial concurrent))
+(define-fun finalValue () Int (ite writerFirst concurrent readUnderLock))
+(define-fun starts () Bool (or (not auto) (> interval 0)))
+"""
+check("I33 stale settings overwrite", settings, "(distinct oldFinal concurrent)", True)
+check("I33 preserve unrelated field and recheck pause", settings,
+      "(or (distinct finalValue concurrent) (and (= interval 0) auto starts))")
+
+# I34. None is -1. Inductive step on invalidation, including a return to the
+# same port. Only matching generations can enter history or install a result.
+route_model = variables("Int", "live previous start changed duringGuard result") + """
+(assert (and (>= live (- 1)) (>= previous (- 1)) (>= result 0)
+             (> changed start) (>= duringGuard 0)))
+(define-fun fallback ((current Int) (old Int)) Int (ite (>= current 0) current old))
+(define-fun once () Int (fallback live previous))
+(define-fun twice () Int (fallback (- 1) once))
+(define-fun finish () Int (+ changed duringGuard))
+(define-fun install ((token Int)) Int (ite (= token finish) result (- 1)))
+"""
+check("I34 invalidation retains the last display report", route_model,
+      "(or (distinct once twice) (and (>= live 0) (distinct twice live)) (and (= live (- 1)) (distinct twice previous)))")
+check("I34 pre-change and pre-guard tokens cannot install", route_model,
+      "(or (>= (install start) 0) (and (> duringGuard 0) (>= (install changed) 0)))")
+
+# I35. Only a verified same-mode command can skip the control operation.
+mode = variables("Bool", "same uncertain tunUnverified client ok") + """
+(define-fun skip () Bool (and same (not uncertain) (not tunUnverified)))
+(define-fun close () Bool (and (not skip) client ok))
+"""
+check("I35 old duplicate mode closed sessions", mode, "(and skip client ok)", True)
+check("I35 idempotence and uncertain recovery", mode, """
+  (or (and same (not uncertain) (not tunUnverified) close)
+      (and skip (or uncertain tunUnverified (not same))))""")
+
+# I36. Required local proxy and link comparison startup/publication gates.
+link = variables("Bool", "required listening auto ready tun") + variables("Int", "r1 r2 active s1 s2") + """
+(define-fun mayFetch () Bool (or (not required) listening))
+(define-fun startComparison () Bool (and auto ready (not tun)))
+(define-fun warn () Bool (and startComparison (= r1 active) (= r1 r2) (= s1 s2) (distinct s1 0)))
+"""
+check("I36 legacy absent port became direct", link, "(and required (not listening))", True)
+check("I36 proxy required, no tunnel comparison or mixed warning", link, """
+  (or (and mayFetch required (not listening)) (and tun startComparison)
+      (and warn (or (not auto) (not ready) (distinct r2 active) (distinct s1 s2) (= s2 0))))""")
+
+# I37. Two timestamps with offsets, measured in milliseconds on the same date.
+times = variables("Int", "localA localB offA offB") + """
+(assert (and (<= 0 localA 86399999) (<= 0 localB 86399999)
+             (<= (- 720) offA 840) (<= (- 720) offB 840)))
+(define-fun a () Int (- localA (* offA 60000)))
+(define-fun b () Int (- localB (* offB 60000)))
+(define-fun latest () Int (ite (>= b a) b a))
+"""
+check("I37 wall clock reverses order", times, "(and (> localA localB) (< a b))", True)
+check("I37 UTC maximum is independent of input order", times,
+      "(or (< latest a) (< latest b) (distinct latest (ite (>= a b) a b)))")
+
+# I38. Base busy=0. Acquire, finish (including cancellation/timeout), or wait.
+slots = variables("Int", "busy exits") + variables("Bool", "acquire release") + """
+(assert (and (<= 0 busy 8) (<= 1 exits 4) (not (and acquire release))))
+(define-fun next () Int
+  (ite (and acquire (< busy 8)) (+ busy 1)
+    (ite (and release (> busy 0)) (- busy 1) busy)))
+"""
+check("I38 unbounded join raises burst above budget", slots,
+      "(and (= exits 4) (= (* exits 13) 52) (> (* exits 13) 8))", True)
+check("I38 DNSBL permit conservation", slots,
+      "(or (< next 0) (> next 8) (and release (> busy 0) (>= next busy)))")
+
+# I39. Each query yields a hit, a negative response or an error.
+answers = variables("Int", "hits negatives failures") + """
+(assert (and (>= hits 0) (>= negatives 0) (>= failures 0)))
+(define-fun total () Int (+ hits negatives failures))
+(define-fun answered () Int (+ hits negatives))
+(define-fun clear () Bool (and (> answered 0) (= answered total) (= hits 0)))
+"""
+check("I39 old clean count includes failures", answers,
+      "(and (= total 13) (= failures 13) (> (- total hits) 0))", True)
+check("I39 failed answers never count as clean", answers,
+      "(or (distinct (- answered hits) negatives) (and clear (or (> failures 0) (> hits 0) (= total 0))))")
+
+# I40. Count starts of the backup, not polls. Racing branches may resume
+# an already started future. Ties are resolved by the select winner.
+hedge = variables("Bool", "delayWon primaryWonRace primaryFailed") + """
+(define-fun started () Int (ite delayWon 1 0))
+(define-fun oldStarts () Int (+ started (ite (and primaryWonRace primaryFailed) 1 0)))
+(define-fun starts () Int (+ started (ite (and (not delayWon) primaryFailed) 1 0)))
+"""
+check("I40 late primary failure duplicates the backup", hedge, "(> oldStarts 1)", True)
+check("I40 single backup start on delay or early failure", hedge,
+      "(or (> starts 1) (and primaryFailed (= starts 0)) (and (not delayWon) (not primaryFailed) (> starts 0)))")
+
+# I41. Atomic snapshotOrder gate: a rejected or malformed message must never
+# retire a live instance or mutate revision monotonicity.
+gate = variables("Int", "instPrev instNext revPrev revNext") + variables("Bool", "hasInstPrev hasInstNext hasRev validRev retired") + """
+(assert (and (>= revPrev 0) (=> hasInstPrev (>= instPrev 0)) (=> hasInstNext (>= instNext 0))))
+(define-fun switching () Bool (and hasInstNext (or (not hasInstPrev) (distinct instPrev instNext))))
+(define-fun oldMutated () Bool (and (not retired) (not (and hasInstPrev (not hasInstNext))) switching))
+(define-fun oldAccepted () Bool
+  (and (not retired) (not (and hasInstPrev (not hasInstNext)))
+       (ite (not hasRev) (and (not hasInstPrev) (not hasInstNext))
+            (and validRev (or switching (> revNext revPrev))))))
+(define-fun newAccepted () Bool
+  (and (not retired)
+       (not (and hasInstPrev (not hasInstNext)))
+       (ite (not hasRev) (and (not hasInstPrev) (not hasInstNext))
+            (and validRev (>= revNext 0)
+                 (or switching (> revNext revPrev) (and (not hasInstPrev) (not hasInstNext) (= revNext revPrev)))))))
+(define-fun newRetiredPrev () Bool (and newAccepted switching hasInstPrev))
+(define-fun newInst () Int (ite (and newAccepted switching) instNext instPrev))
+(define-fun newRev () Int (ite (and newAccepted hasRev) revNext revPrev))
+"""
+check("I41 old gate retired live instance on rejected versionless message", gate,
+      "(and hasInstPrev hasInstNext (distinct instPrev instNext) (not hasRev) oldMutated (not oldAccepted))", True)
+check("I41 rejected message never mutates instance, retired set, or revision", gate, """
+  (or (and (not newAccepted) (or newRetiredPrev (distinct newInst instPrev) (distinct newRev revPrev)))
+      (and newAccepted hasRev (or (not validRev) (< revNext 0)))
+      (and newAccepted hasInstPrev (not switching) (<= newRev revPrev)))""")
+
+# I42. Error-gap isolation: an intermediate running=true snapshot carrying the
+# pre-error report R0 must not resurrect R0 into active samples.
+err_gap = variables("Int", "r0 rNext") + variables("Bool", "prevHadErr nextHasErr prevCleared") + """
+(assert (>= r0 0))
+(assert (>= rNext 0))
+(define-fun oldResurrects () Bool (and prevHadErr (not nextHasErr) (= rNext r0)))
+(define-fun newErroredAt () Int (ite nextHasErr rNext (ite (and prevCleared (= rNext r0)) r0 (- 1))))
+(define-fun newIngests () Bool (and (not nextHasErr) (distinct newErroredAt rNext)))
+"""
+check("I42 old store resurrected pre-error report when running=true cleared lastError", err_gap,
+      "oldResurrects", True)
+check("I42 error-gap prevents resurrecting pre-error report while accepting fresh report", err_gap, """
+  (or (and nextHasErr newIngests)
+      (and prevCleared (not nextHasErr) (= rNext r0) newIngests)
+      (and prevCleared (not nextHasErr) (distinct rNext r0) (not newIngests)))""")
+
+# I43. Settle causality, bounded delay, and panic-safe eval_running invariant.
+sched = variables("Int", "tStart tFail tTrig tNow settleMax") + variables("Bool", "panicked cancelled") + """
+(assert (and (= settleMax 8) (<= 0 tStart) (< tStart tFail) (< tFail tTrig) (<= tTrig tNow)))
+(define-fun oldRequested () Int tStart)
+(define-fun newRequested () Int tTrig)
+(define-fun oldCoalescedToStaleFail () Bool (>= tFail oldRequested))
+(define-fun newCoalescedToStaleFail () Bool (>= tFail newRequested))
+(define-fun waitDur () Int (ite (> (- tNow tStart) settleMax) settleMax (- tNow tStart)))
+(define-fun oldRunningAfter () Bool panicked)
+(define-fun newRunningAfter () Bool false)
+"""
+check("I43 old monitor coalesced post-failure trigger onto stale failure", sched,
+      "oldCoalescedToStaleFail", True)
+check("I43 panic stranded eval_running=true", sched, "oldRunningAfter", True)
+check("I43 updated requested avoids stale failure, settle is bounded, and running always resets", sched,
+      "(or newCoalescedToStaleFail (> waitDur settleMax) newRunningAfter)")
+
+# I44. Force refresh of an existing key at MAX_KEYS capacity never evicts another entry.
+evict = variables("Int", "len maxKeys otherCount") + variables("Bool", "exists force completed") + """
+(assert (and (= maxKeys 16) (<= 0 len maxKeys) (= otherCount (ite exists (- len 1) len))))
+(define-fun oldEvictsOther () Bool (and exists force completed (>= len maxKeys) (> otherCount 0)))
+(define-fun afterRemove () Int (ite exists (- len 1) len))
+(define-fun newEvictsOther () Bool (and (>= afterRemove maxKeys) (> otherCount 0)))
+(define-fun newLen () Int (+ (ite newEvictsOther (- afterRemove 1) afterRemove) 1))
+"""
+check("I44 old reserve evicted an unrelated entry on force-overwrite at capacity", evict,
+      "oldEvictsOther", True)
+check("I44 removing existing key first preserves unrelated entries and capacity bound", evict,
+      "(or (and exists newEvictsOther) (> newLen maxKeys))")
+
+# I45. Remote scoring policy redirect chain: every hop must pass HTTPS + non-bogon
+# validation BEFORE sending the request.
+ssrf = variables("Bool", "hop0Https hop0Safe hop1Https hop1Safe") + """
+(define-fun oldFollowsUnsafe () Bool (and hop0Https hop0Safe (or (not hop1Https) (not hop1Safe))))
+(define-fun newFollowsHop1 () Bool (and hop0Https hop0Safe hop1Https hop1Safe))
+"""
+check("I45 old default redirect policy sent requests to non-HTTPS or bogon redirect targets", ssrf,
+      "oldFollowsUnsafe", True)
+check("I45 per-hop policy blocks any non-HTTPS or bogon redirect before dispatch", ssrf,
+      "(and newFollowsHop1 (or (not hop0Https) (not hop0Safe) (not hop1Https) (not hop1Safe)))")
+
+# I46. Split-route service detail attribution: default exit metadata may only be
+# displayed when service exit IP matches default exit IP (or service has no distinct IP).
+attr = variables("Int", "defaultIp svcIp") + variables("Bool", "hasDefault hasSvc") + """
+(define-fun sameExit () Bool (or (not hasSvc) (not hasDefault) (= svcIp defaultIp)))
+(define-fun oldUsesDefault () Bool hasDefault)
+(define-fun newUsesDefault () Bool (and hasDefault sameExit))
+"""
+check("I46 old detail view attributed default exit metadata to split-route service", attr,
+      "(and hasDefault hasSvc (distinct svcIp defaultIp) oldUsesDefault)", True)
+check("I46 split-route service never inherits mismatched default exit metadata", attr,
+      "(and hasDefault hasSvc (distinct svcIp defaultIp) newUsesDefault)")
+
+# I48. DNSBL classification over (queried, answered, hits). queried = 0 means the
+# exit is IPv6 or absent (zones cover IPv4 only). A timed-out IPv4 check is
+# incomplete, never "IPv6", and never clean.
+dnsbl = variables("Int", "queried answered hits") + """
+(assert (and (or (= queried 0) (= queried 13)) (<= 0 hits answered queried)))
+(define-fun oldSaysIpv6 () Bool (= answered 0))
+(define-fun newSaysIpv6 () Bool (= queried 0))
+(define-fun newIncomplete () Bool (and (> queried 0) (< answered queried)))
+(define-fun newClean () Bool (and (= hits 0) (> queried 0) (= answered queried)))
+"""
+check("I48 old label called a fully timed-out IPv4 check IPv6", dnsbl,
+      "(and (= queried 13) oldSaysIpv6)", True)
+check("I48 IPv6 label iff not applicable; clean only with every source answering", dnsbl, """
+  (or (and newSaysIpv6 (> queried 0)) (and (= queried 0) (not newSaysIpv6))
+      (and newClean (< answered 13)) (and newIncomplete newClean))""")
+
+# I49. Detail post-check. Evidence e (IP, geo source, colo) may change on the same
+# route when a periodic report lands. Only route/port changes invalidate. The view
+# shows a result only when its IP equals the expected exit, so a stale-evidence
+# result can never be attributed to another IP.
+detail = variables("Int", "route0 route1 port0 port1 ev0 ev1 resultIp expectedIp") + """
+(define-fun oldAccepts () Bool (and (= route0 route1) (= port0 port1) (= ev0 ev1)))
+(define-fun newAccepts () Bool (and (= route0 route1) (= port0 port1)))
+(define-fun shown () Bool (and newAccepts (= resultIp expectedIp)))
+"""
+check("I49 old post-check failed a same-route request when a newer report landed", detail,
+      "(and (= route0 route1) (= port0 port1) (distinct ev0 ev1) (not oldAccepts))", True)
+check("I49 accepted results stay on the same route/port and are shown only for their IP", detail,
+      "(or (and newAccepts (distinct route0 route1)) (and shown (distinct resultIp expectedIp)))")
+
+# I50. Panic-path reset of eval_running. Event times: reset r, permit release p,
+# next run's running=true at n. The next run needs the permit: n > p.
+guard = variables("Int", "r p n") + """
+(assert (> n p))
+"""
+check("I50 old order admits reset after the next run started", guard,
+      "(and (< p n) (< n r))", True)
+check("I50 holding the permit until reset orders reset before any next run", guard,
+      "(and (< r p) (< n r))")
+
+# I51. SSRF via DNS. The URL validator sees only the host string. A public-looking
+# name can resolve to loopback/metadata. Model two answers in resolver order with
+# bogon flags. The old connector tries the first answer; the filtered resolver
+# offers only public answers and fails when none remain. Through the local
+# proxy, the proxy resolves the target, so no local answer is used.
+ssrf_dns = variables("Bool", "literalBogon b1 b2") + """
+(define-fun urlOk () Bool (not literalBogon))
+(define-fun oldDialsBogon () Bool (and urlOk b1))
+(define-fun newDials () Bool (and urlOk (or (not b1) (not b2))))
+(define-fun newDialsBogon () Bool (and newDials (ite (not b1) b1 b2)))
+"""
+check("I51 literal-only validation dialed a name whose first answer is a bogon", ssrf_dns,
+      "oldDialsBogon", True)
+check("I51 public-only resolver never dials a bogon answer", ssrf_dns, "newDialsBogon")

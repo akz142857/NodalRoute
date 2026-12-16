@@ -1,4 +1,4 @@
-import { statusLabel, tr, useLanguage } from "../interface";
+import { statusLabel, tr, useExperience, useLanguage } from "../interface";
 import React from "react";
 import {
   Download,
@@ -18,6 +18,7 @@ import {
   Wifi,
 } from "lucide-react";
 import type {
+  LinkCheck,
   LocalNetworkSnapshot,
   ProfileMeta,
   RoutingMode,
@@ -27,13 +28,41 @@ import type {
 } from "../types";
 import { formatBytes, maskIp } from "../api";
 import { proxyChangeSummary, routingModes, runningSession, serviceStatus } from "../runtime";
-import { summarizeLink } from "../quality";
+import { summarizeLink, timingAdvice } from "../quality";
 import { useMemoryBytes } from "../telemetryStore";
 import { useEvalState } from "../evalStore";
 import { EvalControlBar } from "../components/EvalControlBar";
 import type { AiServiceId } from "../components/AiServiceDetailView";
 import { OverviewSignal } from "../components/OverviewSignal";
 import { OverviewTraffic } from "../components/OverviewTraffic";
+
+function AssessmentSummary({ responses, endpoints }: { responses: number; endpoints: number }) {
+  const policy = useExperience();
+  const { samples } = useEvalState();
+  if (!policy.detailed) return tr("本次 {0}/{1} 个 AI 端点有响应。点击服务查看详情。", responses, endpoints);
+  const hint = timingAdvice(policy, samples[0]);
+  return tr("本次 {0}/{1} 个 AI 端点有响应（含需验证的请求）。{2}", responses, endpoints, tr(hint));
+}
+
+function LinkComparison({ check }: { check: LinkCheck }) {
+  const messages = {
+    reachable: tr("直连和代理端口均可访问测试站点"),
+    port_unavailable: tr("本机代理端口无响应，请检查内核"),
+    proxy_failed: tr("直连正常，经代理端口访问失败，请检查节点或分流规则"),
+    direct_failed: tr("代理端口可用，直连测试失败，请检查本地网络或 DNS"),
+    both_failed: tr("直连和代理测试均失败，请检查本地网络或测试站点"),
+  };
+  const parsed = new Date(check.since);
+  const since = Number.isNaN(parsed.getTime()) ? "" : " · " + tr("自 {0} 起", parsed.toLocaleTimeString());
+  return (
+    <span role="status"
+      className={`min-w-0 flex-1 truncate text-[11px] ${check.status === "reachable" ? "text-[var(--ds-text-secondary)]" : "text-[var(--ds-amber)]"}`}
+      title={messages[check.status] + since + "\n" +
+        tr("自动监测开启时，约每 30 秒对比直连和经代理端口访问 www.apple.com 的结果。实际出口取决于分流规则。")}>
+      {messages[check.status]}
+    </span>
+  );
+}
 
 const badgeTone = {
   red: "bg-[var(--ds-red)]/14 text-[var(--ds-red)]",
@@ -164,7 +193,10 @@ export const OverviewPage: React.FC<Props> = React.memo(({
   onGoLocalNetwork,
 }) => {
   useLanguage();
-  const { report: evalReport, running: evaluating, lastError, intervalMins } = useEvalState();
+  const { detailed } = useExperience();
+  const { report, previousReport, running: evaluating, lastError, intervalMins, linkCheck } = useEvalState();
+  const evalReport = report ?? previousReport;
+  const stale = !report && !!previousReport;
   const hero = React.useRef<HTMLElement>(null);
   const [inView, setInView] = React.useState(true);
   React.useEffect(() => {
@@ -176,11 +208,6 @@ export const OverviewPage: React.FC<Props> = React.memo(({
   const animate = visible && inView;
   const link = React.useMemo(() => summarizeLink(evalReport), [evalReport]);
   const { endpoints, responses, hasServiceTiming } = link;
-  const timingHint = (evalReport?.jitter_ms ?? 0) > 80
-    ? tr("边缘响应波动较大，建议复测。")
-    : (evalReport?.avg_latency_ms ?? 0) > 900
-      ? tr("响应较慢，可切换节点后对比。")
-      : tr("点击服务查看访问限制。");
   const profileId = snapshot.active_profile_id;
   const activeProfile = profiles.find((p) => p.id === profileId);
   const sysProxyActive = snapshot.system_proxy.status === "active";
@@ -203,7 +230,6 @@ export const OverviewPage: React.FC<Props> = React.memo(({
       <article ref={hero} className="hig-card overview-hero rounded-2xl px-6">
         <div className={`flex items-center justify-between gap-4 ${needsKernel && needsProfile ? "overview-setup" : ""}`}>
           <OverviewSignal snapshot={snapshot} visible={animate}
-            link={lastError ? null : link} intervalMins={intervalMins}
             heading={tunActive ? tr("TUN 已启动") : snapshot.kernel_ready
               ? snapshot.traffic_routed
                 ? tr("NodalRoute 正在保护网络")
@@ -346,12 +372,15 @@ export const OverviewPage: React.FC<Props> = React.memo(({
 
       {/* Section 1: Apple System Settings Grouped Takeover Controls */}
       <section aria-labelledby="sec-takeover">
-        <div className="mb-2 flex items-center justify-between px-1">
-          <h2 id="sec-takeover" className="hig-section-header">
+        <div className="mb-2 flex items-center justify-between gap-2 px-1">
+          <h2 id="sec-takeover" className="hig-section-header shrink-0">
             {tr("流量接管")}
           </h2>
+          {intervalMins > 0 && snapshot.kernel_ready && !tunActive && linkCheck && (
+            <LinkComparison check={linkCheck} />
+          )}
           {(sysProxyActive || tunActive) && (
-            <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--ds-green)]">
+            <span className="inline-flex shrink-0 items-center gap-1.5 text-[11px] font-medium text-[var(--ds-green)]">
               <span className="h-1.5 w-1.5 rounded-full bg-[var(--ds-green)]" />
               {sysProxyActive && tunActive
                 ? tr("系统代理 + TUN 双重接管中")
@@ -522,19 +551,19 @@ export const OverviewPage: React.FC<Props> = React.memo(({
             <div className="flex shrink-0 items-center gap-4">
               {evalReport && (
                 <div className="hidden items-center gap-4 text-right @min-[560px]:flex">
-                  {evalReport.cloudflare_colo && (
+                  {detailed && evalReport.cloudflare_colo && (
                     <div>
                       <div className="text-[10px] text-[var(--ds-text-secondary)]">{tr("边缘")}</div>
                       <div className="mono text-[11.5px] font-medium">CF {evalReport.cloudflare_colo}</div>
                     </div>
                   )}
-                  {evalReport.avg_latency_ms != null && (
+                  {detailed && evalReport.avg_latency_ms != null && (
                     <div title={hasServiceTiming ? tr("有响应的 AI 探测端点平均耗时，包含连接建立时间") : tr("没有可用的 AI 端点耗时，显示 Cloudflare 探测耗时")}>
                       <div className="text-[10px] text-[var(--ds-text-secondary)]">{hasServiceTiming ? tr("平均响应") : tr("边缘响应")}</div>
                       <div className="mono text-[11.5px] font-medium">{evalReport.avg_latency_ms} ms</div>
                     </div>
                   )}
-                  {evalReport.jitter_ms != null && (
+                  {detailed && evalReport.jitter_ms != null && (
                     <div title={tr("预热后两次 Cloudflare 请求的耗时差，越小越稳定")}>
                       <div className="text-[10px] text-[var(--ds-text-secondary)]">{tr("边缘波动")}</div>
                       <div className="mono text-[11.5px] font-medium">{evalReport.jitter_ms} ms</div>
@@ -638,7 +667,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
                           </span>
                           <span>·</span>
                           <span className="truncate">{statusLabel(svc.ip_type)}</span>
-                          {apiEp?.reachable && apiEp.latency_ms !== null && (
+                          {detailed && apiEp?.reachable && apiEp.latency_ms !== null && (
                             <>
                               <span>·</span>
                               <span className="mono shrink-0">{apiEp.latency_ms} ms</span>
@@ -665,7 +694,9 @@ export const OverviewPage: React.FC<Props> = React.memo(({
           {lastError && !evaluating
             ? evalReport ? tr("刷新失败，仍显示上次检测结果。请稍后重试。") : tr("检测失败，请检查网络后刷新。")
             : endpoints
-              ? tr("本次 {0}/{1} 个 AI 端点有响应（含需验证的请求）。{2}", responses, endpoints, timingHint)
+              ? stale
+                ? tr("当前显示上次检测结果，新评估完成后将自动更新。")
+                : <AssessmentSummary responses={responses} endpoints={endpoints} />
               : tr("点击服务查看响应时间、地区支持和访问限制。")}
         </p>
       </section>

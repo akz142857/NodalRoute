@@ -258,6 +258,9 @@ impl Orchestrator {
         let (config_path, profile, client, port, epoch) = {
             let data = self.data.read().await;
             if data.eval_route != route
+                || data.exit.uncertain
+                || data.exit.tun_unverified
+                || data.exit.lease.is_some()
                 || data.snapshot.routing_mode != RoutingMode::Rule
                 || !data.snapshot.kernel_ready
             {

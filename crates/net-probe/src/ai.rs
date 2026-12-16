@@ -129,7 +129,10 @@ struct IpApiIsInfo {
 struct IpThreatBundle {
     ptr: Option<String>,
     dnsbl_hits: usize,
+    /// Sources that returned an answer (not timed out or refused).
     dnsbl_total: usize,
+    /// Sources queried. Zero means DNSBL does not apply (IPv6 or no IP).
+    dnsbl_queried: usize,
     tor_exit: bool,
     proxycheck: Option<ProxyCheckInfo>,
     ipapi_is: Option<IpApiIsInfo>,
@@ -145,7 +148,10 @@ async fn fetch_cf_trace_once(client: &reqwest::Client, url: &str) -> Option<CfTr
         return None;
     }
     Some(CfTraceInfo {
-        ip: map.get("ip").cloned(),
+        ip: map
+            .get("ip")
+            .and_then(|s| s.parse::<IpAddr>().ok())
+            .map(|ip| ip.to_string()),
         loc: map.get("loc").map(|s| s.to_ascii_uppercase()),
         colo: map.get("colo").cloned(),
         latency_ms: start.elapsed().as_millis() as u64,
@@ -316,12 +322,17 @@ pub async fn probe_ai_readiness_with_options(
     mode: ScoringProfileMode,
 ) -> RouteResult<AiReadinessReport> {
     let client = build_http_client(proxy_port, 10)?;
-    let direct_client = build_http_client(None, 6)?;
+    let direct_client = proxy_port.map(|_| build_http_client(None, 6)).transpose()?;
     // Cap concurrent TLS handshakes to prevent self-inflicted timeout bursts on high-RTT links
     let sem = Arc::new(Semaphore::new(6));
 
     let geo_fut = fetch_ip_geo(&client, None);
-    let direct_geo_fut = fetch_ip_geo(&direct_client, None);
+    let direct_geo_fut = async {
+        match direct_client.as_ref() {
+            Some(client) => fetch_ip_geo(client, None).await,
+            None => None,
+        }
+    };
     let cf_default_fut =
         fetch_cf_trace_with_jitter(&client, "https://www.cloudflare.com/cdn-cgi/trace");
     let claude_trace_fut = fetch_cf_trace(&client, "https://claude.ai/cdn-cgi/trace");
@@ -381,6 +392,11 @@ pub async fn probe_ai_readiness_with_options(
         openai_status_fut
     );
 
+    let direct_exit = if proxy_port.is_some() {
+        direct_exit
+    } else {
+        exit_geo.clone()
+    };
     let default_ip = exit_geo.as_ref().map(|g| g.ip.clone());
     let mut extra_ips: Vec<String> = Vec::new();
     for tr in [&cf_default, &claude_trace, &gpt_trace] {
@@ -391,16 +407,10 @@ pub async fn probe_ai_readiness_with_options(
             extra_ips.push(ip.to_string());
         }
     }
-    let extra_geos_vec = join_all(extra_ips.iter().map(|ip| async {
+    let geo_requests = join_all(extra_ips.iter().map(|ip| async {
         let g = fetch_ip_geo(&client, Some(ip)).await;
         (ip.clone(), g)
-    }))
-    .await;
-    let mut extra_geos: HashMap<String, IpGeoSummary> = extra_geos_vec
-        .into_iter()
-        .filter_map(|(k, v)| v.map(|g| (k, g)))
-        .collect();
-
+    }));
     let mut all_ips: Vec<String> = Vec::new();
     if let Some(ref ip) = default_ip {
         all_ips.push(ip.clone());
@@ -412,7 +422,7 @@ pub async fn probe_ai_readiness_with_options(
     }
 
     // Concurrent multi-source threat intelligence for every unique observed exit IP
-    let intel_vec = join_all(all_ips.iter().map(|ip_s| {
+    let intel_requests = join_all(all_ips.iter().map(|ip_s| {
         let client_ref = &client;
         let ipapi_key = keys.ipapi_is_key.clone();
         let abuse_key = keys.abuseipdb_key.clone();
@@ -452,7 +462,8 @@ pub async fn probe_ai_readiness_with_options(
             let (ptr, dnsbl_entries, proxycheck, ipapi_is, abuseipdb_confidence) =
                 tokio::join!(ptr_fut, dnsbl_fut, pc_fut, ipapi_fut, abuse_fut);
 
-            let dnsbl_total = dnsbl_entries.len();
+            let dnsbl_total = crate::intel::answered(&dnsbl_entries);
+            let dnsbl_queried = dnsbl_entries.len();
             let dnsbl_hits = dnsbl_entries.iter().filter(|d| d.listed).count();
             let tor_exit = dnsbl_entries
                 .iter()
@@ -465,6 +476,7 @@ pub async fn probe_ai_readiness_with_options(
                     ptr,
                     dnsbl_hits,
                     dnsbl_total,
+                    dnsbl_queried,
                     tor_exit,
                     proxycheck,
                     ipapi_is,
@@ -472,8 +484,14 @@ pub async fn probe_ai_readiness_with_options(
                 },
             )
         }
-    }))
-    .await;
+    }));
+    // Both sets depend on exit addresses, neither depends on the other's results.
+    let (extra_geos_vec, intel_vec) = tokio::join!(geo_requests, intel_requests);
+
+    let mut extra_geos: HashMap<String, IpGeoSummary> = extra_geos_vec
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|g| (k, g)))
+        .collect();
 
     let mut intel_map: HashMap<String, IpThreatBundle> = HashMap::new();
     for (ip_s, bundle) in intel_vec {
@@ -524,9 +542,8 @@ pub async fn probe_ai_readiness_with_options(
             if let Some(g) = extra_geos.get(ip) {
                 return Some(g.clone());
             }
-            if exit_geo.as_ref().map(|g| g.ip.as_str()) == Some(ip) {
-                return exit_geo.clone();
-            }
+            // A split-route service must not inherit the default IP's ASN or region.
+            return exit_geo.as_ref().filter(|g| g.ip == ip).cloned();
         }
         exit_geo.clone()
     };
@@ -840,12 +857,18 @@ fn evaluate_network_score(
 
     evidence.push(EvidenceItem {
         label: "国际 DNSBL / Tor 黑名单".to_string(),
-        value: if bundle.dnsbl_total == 0 {
+        value: if bundle.dnsbl_queried == 0 {
             if bundle.tor_exit {
                 "IPv6 / 未覆盖 DNSBL · 含 Tor 出口".to_string()
             } else {
                 "IPv6 / 未覆盖 DNSBL".to_string()
             }
+        } else if bundle.dnsbl_total == 0 {
+            format!(
+                "{} 个源均未应答，检查未完成{}",
+                bundle.dnsbl_queried,
+                if bundle.tor_exit { " · 含 Tor 出口" } else { "" }
+            )
         } else {
             format!(
                 "命中 {}/{} 项{}",
@@ -860,7 +883,7 @@ fn evaluate_network_score(
         },
         status: if bundle.dnsbl_hits > 0 || bundle.tor_exit {
             CheckStatus::Error
-        } else if bundle.dnsbl_total == 0 {
+        } else if bundle.dnsbl_total < crate::intel::DNSBL_COUNT {
             CheckStatus::Warning
         } else {
             CheckStatus::Ok
@@ -1466,6 +1489,7 @@ mod tests {
             ptr: Some("c-73-15-20-1.hsd1.ca.comcast.net".into()),
             dnsbl_hits: 0,
             dnsbl_total: 13,
+            dnsbl_queried: 13,
             tor_exit: false,
             proxycheck: Some(ProxyCheckInfo {
                 risk_score: Some(0),
@@ -1521,6 +1545,7 @@ mod tests {
             ptr: Some("149.28.155.247.vultrusercontent.com".into()),
             dnsbl_hits: 0,
             dnsbl_total: 13,
+            dnsbl_queried: 13,
             tor_exit: false,
             proxycheck: Some(ProxyCheckInfo {
                 risk_score: Some(33),

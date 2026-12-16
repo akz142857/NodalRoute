@@ -1,4 +1,4 @@
-import { statusLabel, tr, useLanguage } from "../interface";
+import { statusLabel, tr, useExperience, useLanguage } from "../interface";
 import React, { Suspense, lazy, useEffect, useRef, useState } from "react";
 import {
   Activity,
@@ -95,6 +95,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
   onNotify,
 }) => {
   useLanguage();
+  const { assessment } = useExperience();
   const [section, setSection] = useState<ProbeSection>(initialSection ?? "ai");
   const [selectedAiService, setSelectedAiService] = useState<AiServiceId | null>(
     initialServiceId ?? null,
@@ -104,10 +105,14 @@ export const NetworkProbePanel: React.FC<Props> = ({
 
   // Unified global evaluation state (shared with Overview & Tray Popover)
   const {
-    report: aiReport,
+    routeKey,
+    report: currentReport,
+    previousReport,
     running: evalRunning,
     intervalMins: autoEvalIntervalMins,
   } = useEvalState();
+
+  const aiReport = currentReport ?? previousReport;
 
   // Cached probe results (stay alive across section switches)
   const [exitReport, setExitReport] = useState<ExitSummaryReport | null>(null);
@@ -265,17 +270,37 @@ export const NetworkProbePanel: React.FC<Props> = ({
 
   const autoProbedRef = useRef<Set<string>>(new Set());
 
+  // Invalidate in-flight callbacks before paint. Leave expensive tests (including
+  // bandwidth) idle until the user explicitly starts them again.
+  const lastRoute = useRef(routeKey);
+  React.useLayoutEffect(() => {
+    const old = lastRoute.current;
+    lastRoute.current = routeKey;
+    if (!old || old === routeKey) return;
+    requests.current.clear();
+    autoProbedRef.current.clear();
+    setLoading({});
+    setExitReport(null);
+    setMatrixReport(null);
+    setStatusBoard(null);
+    setCfReport(null);
+    setSpeedResult(null);
+    setLeakReport(null);
+    setIntelReport(null);
+    setRdapReport(null);
+  }, [routeKey]);
+
   // Auto-load Statuspage board once AI report is populated
   useEffect(() => {
-    if (visible && (!embedded || section === "ai") && aiReport && !statusBoard && !autoProbedRef.current.has("status")) {
+    if (visible && section === "ai" && !selectedAiService && currentReport && !statusBoard && !autoProbedRef.current.has("status")) {
       autoProbedRef.current.add("status");
       runTask("status", () => api.probeServiceStatuses(), setStatusBoard);
     }
-  }, [aiReport, statusBoard, visible, embedded, section]);
+  }, [currentReport, statusBoard, visible, section, selectedAiService]);
 
   // Auto-probe lightweight diagnostic tabs on first visit instead of showing empty boxes
   useEffect(() => {
-    if (!visible || autoProbedRef.current.has(section)) return;
+    if (!visible || !routeKey || autoProbedRef.current.has(section)) return;
     if (section === "exit" && !exitReport && !loading.exit) {
       autoProbedRef.current.add("exit");
       runExit();
@@ -289,7 +314,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
       autoProbedRef.current.add("leaks");
       runLeaks();
     }
-  }, [section, visible]);
+  }, [section, visible, routeKey]);
 
   useEffect(() => {
     if (initialSection) setSection(initialSection);
@@ -686,6 +711,8 @@ export const NetworkProbePanel: React.FC<Props> = ({
       {section === "ai" && selectedAiService && (
         <Suspense fallback={<div className="hig-card rounded-2xl p-8 text-center text-[12px] text-[var(--ds-text-secondary)]">{tr("正在检查…")}</div>}>
         <AiServiceDetailView
+          key={routeKey + "/" + selectedAiService}
+          visible={visible}
           serviceId={selectedAiService}
           hideIp={hideIp}
           onToggleHideIp={onToggleHideIp}
@@ -725,9 +752,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
                 <RefreshCw className="h-4 w-4 animate-spin text-[var(--ds-accent)]" />
               )}
               <span>
-                {evalRunning || autoEvalIntervalMins > 0
-                  ? tr("正在后台自动执行 5 层实证检测（WAF 挑战 / 商业风险库 / PTR / 13 源 DNSBL / 延迟抖动）...")
-                  : tr("已关闭自动评估，点击上方「立即刷新」手动执行一次 5 层实证体检。")}
+                {tr(evalRunning || autoEvalIntervalMins > 0 ? assessment.checking : assessment.manual)}
               </span>
             </div>
           )}
@@ -1890,12 +1915,15 @@ export const NetworkProbePanel: React.FC<Props> = ({
                         className={
                           intelReport.dnsbl_listed_count > 0
                             ? "text-[var(--ds-red)]"
-                            : "text-[var(--ds-green)]"
+                            : intelReport.dnsbl_total_count < intelReport.dnsbl.length
+                              ? "text-[var(--ds-amber)]"
+                              : "text-[var(--ds-green)]"
                         }
                       >
                         {intelReport.dnsbl_listed_count}
                       </span>{" "}
                       / {intelReport.dnsbl_total_count}）
+                      {intelReport.dnsbl_total_count < intelReport.dnsbl.length && <>{" · "}{tr("检查未完成")}</>}
                     </h2>
                     <div className="inline-flex rounded-lg bg-black/6 p-0.5 text-[11px] dark:bg-white/8">
                       {(["all", "垃圾邮件", "声誉", "僵尸网络", "代理/Tor"] as const).map((cat) => (
@@ -1938,7 +1966,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
                                     : "bg-[var(--ds-green)]/14 text-[var(--ds-green)]"
                               }`}
                             >
-                              {d.listed ? tr("命中 {0}", d.return_code ?? "") : d.error ? tr("超时") : tr("纯净")}
+                              {d.listed ? tr("命中 {0}", d.return_code ?? "") : d.error ? tr("检查未完成") : tr("纯净")}
                             </span>
                           </div>
                         ))}

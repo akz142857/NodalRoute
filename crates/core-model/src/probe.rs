@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::observability::CheckStatus;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct IpGeoSummary {
     pub ip: String,
     pub country: Option<String>,
@@ -526,9 +526,32 @@ pub struct ScoreBreakdown {
     pub deductions: Vec<String>,
 }
 
+/// A reachability comparison, independent of AI scoring and routing decisions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkStatus {
+    Reachable,
+    PortUnavailable,
+    ProxyFailed,
+    DirectFailed,
+    BothFailed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinkCheck {
+    pub status: LinkStatus,
+    pub since: chrono::DateTime<chrono::Utc>,
+}
+
 /// Unified global evaluation state broadcast across all desktop windows & tray surfaces.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalStateSnapshot {
+    #[serde(default)]
+    pub instance_id: String,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub route: u64,
     pub running: bool,
     pub interval_mins: u32,
     pub engine_version: String,
@@ -545,6 +568,11 @@ pub struct EvalStateSnapshot {
     #[serde(default)]
     pub guard_advice: Option<GuardAdvice>,
     pub report: Option<AiReadinessReport>,
+    /// Display only. Never use as input to diagnostics, guard or exit protection.
+    #[serde(default)]
+    pub previous_report: Option<AiReadinessReport>,
+    #[serde(default)]
+    pub link_check: Option<LinkCheck>,
     pub last_error: Option<String>,
 }
 
@@ -704,6 +732,7 @@ pub struct IpIntelReport {
     pub trust_score: u8,
     pub trust_label: String,
     pub dnsbl_listed_count: usize,
+    /// Successful answers only. The full list also includes failed queries.
     pub dnsbl_total_count: usize,
     pub dnsbl: Vec<DnsblEntry>,
     pub rdap_handle: Option<String>,
@@ -806,6 +835,7 @@ pub struct AiServiceDetailReport {
     pub geo_sources: Vec<GeoSourcePoint>,
     pub dnsbl: Vec<DnsblEntry>,
     pub dnsbl_listed_count: usize,
+    /// Successful answers only. The full list also includes failed queries.
     pub dnsbl_total_count: usize,
     pub leaks: Option<LeakDiagnosticsReport>,
     pub generated_at: String,

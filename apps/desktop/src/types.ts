@@ -691,7 +691,17 @@ export interface ScoreBreakdown {
   deductions: string[];
 }
 
+export interface LinkCheck {
+  status: "reachable" | "port_unavailable" | "proxy_failed" | "direct_failed" | "both_failed";
+  since: string;
+}
+
 export interface EvalStateSnapshot {
+  instance_id?: string;
+  revision?: number;
+  route?: number;
+  previous_report?: AiReadinessReport | null;
+  link_check?: LinkCheck | null;
   running: boolean;
   interval_mins: number;
   engine_version: string;

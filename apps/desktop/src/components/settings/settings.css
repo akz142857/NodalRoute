@@ -61,6 +61,9 @@
   min-width: 0;
   padding: 12px 16px;
 }
+.pref-commands.pref-chain {
+  align-items: flex-end;
+}
 .pref-list li {
   display: flex;
   align-items: center;

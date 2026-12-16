@@ -12,7 +12,7 @@ export function useLinkDisplay(snapshot: RuntimeSnapshot, visible = true) {
   const policy = useExperience();
   const { samples, intervalMins, previousReport, running: evaluating, linkCheck, lastError } = useEvalState();
   const [, tick] = useState(0);
-  const running = snapshot.kernel_ready || snapshot.tun.status === "active";
+  const running = !snapshot.tun_issue && (snapshot.kernel_ready || snapshot.tun.status === "active");
   const viaPort = snapshot.kernel_ready || (snapshot.tun.status === "active" && snapshot.tun.mixed_port != null);
   const now = Date.now();
   const current = running && !lastError && samples[0]?.viaProxy === viaPort && fresh(samples[0], intervalMins, now)

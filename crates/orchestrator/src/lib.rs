@@ -11,6 +11,7 @@ pub mod managed_rules;
 mod retention;
 mod service_detail;
 pub mod subscription;
+mod tun_session;
 pub mod vault;
 
 use std::collections::HashMap;
@@ -25,7 +26,7 @@ use core_model::{
     OverrideKind, OverrideLayer, OverrideScope, ProfileMeta, ProxiesSnapshot, RecoveryReport,
     RouteError, RouteResult, RoutingMode, RuleLabInput, RuleLabTrace, RuleSetStatus,
     RuntimeSnapshot, SocketsSnapshot, SourceKind, StealthAuditReport, SystemProxyState,
-    TailscaleStatusReport, TunState,
+    TailscaleStatusReport, TunIssue, TunState,
 };
 use macos_net::SystemProxyController;
 use macos_net::sysproxy::{NativeSystemProxyBackend, SystemProxyBackend};
@@ -84,8 +85,11 @@ struct OrchestratorData {
     paths: VaultPaths,
     state: VaultState,
     snapshot: RuntimeSnapshot,
+    // Honor the kernel's cached mode only until this session has a choice.
+    mode_initialized: bool,
     active_kernel: Option<ManagedKernelProcess>,
     telemetry_tasks: Vec<tokio::task::JoinHandle<()>>,
+    tun_tasks: Vec<tokio::task::JoinHandle<()>>,
     watchdog_task: Option<tokio::task::JoinHandle<()>>,
     compile_cache: HashMap<String, Arc<RuleLabPreview>>,
     cached_ai_report: Option<core_model::AiReadinessReport>,
@@ -126,9 +130,7 @@ impl OrchestratorData {
         if !requested {
             return Ok(None);
         }
-        if let KernelState::Running { mixed_port, .. } = self.snapshot.kernel
-            && self.snapshot.kernel_ready
-        {
+        if let Some(mixed_port) = self.proxy_port() {
             return Ok(Some(format!("127.0.0.1:{mixed_port}")));
         }
         Err(RouteError::new(
@@ -212,6 +214,7 @@ impl OrchestratorData {
 /// - `compile_cache` shares preview and Rule Lab compilation outputs by content hash.
 #[derive(Clone)]
 pub struct Orchestrator {
+    proxy_backend: Arc<dyn SystemProxyBackend>,
     op_lock: Arc<Mutex<()>>,
     rule_check: Arc<Mutex<()>>,
     embedded_check: Arc<Mutex<()>>,
@@ -288,8 +291,10 @@ impl Orchestrator {
                 previous_kernel_id: None,
             },
             snapshot,
+            mode_initialized: false,
             active_kernel: None,
             telemetry_tasks: Vec::new(),
+            tun_tasks: Vec::new(),
             watchdog_task: None,
             compile_cache: HashMap::new(),
             cached_ai_report: None,
@@ -314,6 +319,7 @@ impl Orchestrator {
         let (latest_eval, _) = watch::channel(Arc::new(Self::build_eval_state_locked(&data, 0)));
 
         Ok(Self {
+            proxy_backend: Arc::new(NativeSystemProxyBackend),
             op_lock: Arc::new(Mutex::new(())),
             rule_check: Arc::new(Mutex::new(())),
             embedded_check: Arc::new(Mutex::new(())),
@@ -549,9 +555,16 @@ impl Orchestrator {
         })
     }
 
-    /// Startup self-healing: restores any unclosed RecoveryLedger left after crash/SIGKILL,
-    /// discovers bundled/managed/system kernels, and checks live TUN status.
+    /// Check the independent launchd session before deciding whether its
+    /// proxy lease is stale. Never interrupt a verified dual takeover on restart.
     pub async fn initialize_and_reconcile(&self) -> RouteResult<RuntimeSnapshot> {
+        self.initialize_with_tun(|| LaunchdTunProvider.status()).await
+    }
+
+    async fn initialize_with_tun(
+        &self,
+        inspect: impl Fn() -> TunComponentStatus + Clone + Send + Sync + 'static,
+    ) -> RouteResult<RuntimeSnapshot> {
         let _op = self.op_lock.lock().await;
         let (ledger_path, cores_dir, kernels_empty, tun_stack) = {
             let guard = self.data.read().await;
@@ -561,19 +574,6 @@ impl Orchestrator {
                 guard.state.kernels.is_empty(),
                 guard.state.settings.tun_stack.clone(),
             )
-        };
-
-        let restore_res = if ledger_path.exists() {
-            Some(
-                tokio::task::spawn_blocking(move || {
-                    SystemProxyController::new(NativeSystemProxyBackend)
-                        .restore_from_ledger(&ledger_path)
-                })
-                .await
-                .map_err(|e| RouteError::new(FailureStage::SystemProxyRestore, e.to_string()))?,
-            )
-        } else {
-            None
         };
 
         let discovered_kernel = if kernels_empty {
@@ -657,32 +657,34 @@ impl Orchestrator {
             None
         };
 
-        let tun_status = tokio::task::spawn_blocking(|| LaunchdTunProvider.status())
-            .await
-            .ok();
-
+        let tun_status = tokio::task::spawn_blocking(inspect.clone()).await.ok();
+        let recovered = self.recover_tun(tun_status, tun_stack).await;
+        let verified_port = recovered.as_ref().and_then(|tun| match tun.state {
+            TunState::Active { mixed_port, .. } if tun.controller.is_some() => mixed_port,
+            _ => None,
+        });
+        let backend = self.proxy_backend.clone();
+        let proxy = tokio::task::spawn_blocking(move || -> RouteResult<SystemProxyState> {
+            let controller = SystemProxyController::new(backend);
+            if let Some(mixed_port) = verified_port
+                && let Some(services) = controller.resume_tun_proxy(&ledger_path, mixed_port)?
+            {
+                return Ok(SystemProxyState::Active { services, mixed_port, verified_at: Utc::now() });
+            }
+            let report = controller.restore_from_ledger(&ledger_path)?;
+            Ok(if report.conflicts.is_empty() {
+                SystemProxyState::Disabled
+            } else {
+                SystemProxyState::Conflict { conflicts: report.conflicts }
+            })
+        }).await.map_err(|e| RouteError::new(FailureStage::SystemProxyRestore, e.to_string()))?;
         let (snap, maybe_auto_profile) = {
             let mut guard = self.data.write().await;
-
-            if let Some(res) = restore_res {
-                match res {
-                    Ok(report) => {
-                        guard.snapshot.system_proxy = if report.conflicts.is_empty() {
-                            SystemProxyState::Disabled
-                        } else {
-                            SystemProxyState::Conflict {
-                                conflicts: report.conflicts,
-                            }
-                        };
-                    }
-                    Err(e) => {
-                        guard.snapshot.system_proxy = SystemProxyState::Error {
-                            message: e.to_string(),
-                        };
-                        guard.snapshot.last_error = Some(e);
-                    }
-                }
-            }
+            guard.snapshot.system_proxy = proxy.unwrap_or_else(|err| {
+                let message = err.to_string();
+                guard.snapshot.last_error = Some(err);
+                SystemProxyState::Error { message }
+            });
 
             if let Some(rec) = discovered_kernel
                 && let Err(error) = guard.commit_kernels(vec![rec])
@@ -690,43 +692,25 @@ impl Orchestrator {
                 guard.snapshot.last_error = Some(error);
             }
 
-            if let Some(ts) = tun_status
-                && let Some(pid) = ts.running_pid
-            {
-                guard.snapshot.tun = match ts.active_utun.into_iter().next() {
-                    Some(interface_name) => {
-                        let saved = guard.state.active_profile_id.as_ref().and_then(|id| {
-                            guard.paths.validate_profile(id).ok()?;
-                            let config = guard.paths.run_dir.join(format!("{id}.tun.json"));
-                            vault::load_json_or_default::<Value>(&config).ok()
-                        });
-                        let inbound = |kind: &str| {
-                            saved
-                                .as_ref()?
-                                .get("inbounds")?
-                                .as_array()?
-                                .iter()
-                                .find(|entry| entry["type"] == kind)
-                        };
-                        TunState::Active {
-                            interface_name,
-                            stack: inbound("tun")
-                                .and_then(|v| v["stack"].as_str())
-                                .map(str::to_owned)
-                                .unwrap_or(tun_stack),
-                            provider: ts.provider,
-                            pid: Some(pid),
-                            mixed_port: inbound("mixed")
-                                .and_then(|v| v["listen_port"].as_u64())
-                                .and_then(|p| u16::try_from(p).ok())
-                                .filter(|&p| p != 0),
-                            profile_id: guard.state.active_profile_id.clone(),
-                        }
+            if let Some(tun) = recovered {
+                guard.snapshot.tun = tun.state;
+                if let TunState::Active {
+                    profile_id: Some(id),
+                    ..
+                } = &guard.snapshot.tun
+                {
+                    let id = id.clone();
+                    guard.state.active_profile_id = Some(id.clone());
+                    guard.snapshot.active_profile_id = Some(id);
+                }
+                if let Some((client, mode)) = tun.controller {
+                    if let Some(plan) = tun.plan {
+                        self.attach_tun_protection(&mut guard, &client, plan);
                     }
-                    None => TunState::ResidualDetected {
-                        detail: "TUN 服务正在运行，但没有找到对应的虚拟网卡。".into(),
-                    },
-                };
+                    self.attach_tun_controller(&mut guard, client, mode);
+                } else {
+                    self.watch_tun_presence(&mut guard, inspect);
+                }
             }
 
             let auto_profile = if guard.state.settings.auto_start_kernel
@@ -1682,36 +1666,42 @@ impl Orchestrator {
             !matches!(guard.snapshot.tun, TunState::Disabled)
         };
         if tun_needs_stop {
-            let _ = self.disable_tun().await;
+            let _op = self.op_lock.lock().await;
+            let _ = self
+                .stop_tun_locked(false, || LaunchdTunProvider.stop())
+                .await;
         }
     }
 
     pub async fn enable_system_proxy(&self, services: Vec<String>) -> RouteResult<RuntimeSnapshot> {
         let _op = self.op_lock.lock().await;
         self.revoke_exit_locked().await?;
-        let (kernel_ready, ledger_path, mixed_port, bypass_domains) = {
+        let (ledger_path, mixed_port, bypass_domains, tun) = {
             let guard = self.data.read().await;
-            let live_port = match &guard.snapshot.kernel {
-                KernelState::Running { mixed_port, .. } => *mixed_port,
-                _ => guard.state.settings.mixed_port,
-            };
+            let port = guard.proxy_port().ok_or_else(|| {
+                RouteError::new(
+                    FailureStage::SystemProxyWrite,
+                    "本机代理端口未就绪，请检查内核或重新开启 TUN。",
+                )
+            })?;
             (
-                guard.snapshot.kernel_ready,
                 guard.paths.recovery_ledger.clone(),
-                live_port,
+                port,
                 guard.state.settings.system_proxy_bypass.clone(),
+                guard.exit.tun_client.clone(),
             )
         };
-
-        if !kernel_ready {
+        if let Some(client) = tun
+            && tun_session::probe(&client, mixed_port).await.is_none()
+        {
             return Err(RouteError::new(
                 FailureStage::SystemProxyWrite,
-                "Cannot enable system proxy before sing-box kernel is ready",
+                "无法确认 TUN 代理端口，系统代理未更改。",
             ));
         }
-
+        let backend = self.proxy_backend.clone();
         let res = tokio::task::spawn_blocking(move || {
-            SystemProxyController::new(NativeSystemProxyBackend).enable_system_proxy_with_bypass(
+            SystemProxyController::new(backend).enable_system_proxy_with_bypass(
                 &ledger_path,
                 &services,
                 mixed_port,
@@ -1831,8 +1821,13 @@ impl Orchestrator {
             return Err(RouteError::new(FailureStage::TunStart, "TUN is unavailable on Windows"));
         }
         let _op = self.op_lock.lock().await;
-        if matches!(self.snapshot_rx.borrow().tun, TunState::Active { .. }) {
-            return Ok(self.get_snapshot().await);
+        let snapshot = self.get_snapshot().await;
+        match snapshot.tun {
+            TunState::Active { .. } => return Ok(snapshot),
+            TunState::ResidualDetected { detail } => {
+                return Err(RouteError::new(FailureStage::TunStart, detail));
+            }
+            _ => {}
         }
         // A cached report may predate an exit-node change in the external client.
         // Reject before creating a snapshot, prompting for privileges or touching routes.
@@ -1846,7 +1841,7 @@ impl Orchestrator {
 
     async fn enable_tun_with(
         &self,
-        launch: fn(&Path, &Path, &Path) -> RouteResult<TunState>,
+        launch: impl FnOnce(&Path, &Path, &Path) -> RouteResult<TunState> + Send + 'static,
     ) -> RouteResult<RuntimeSnapshot> {
         self.revoke_exit_locked().await?;
         let result = self.start_tun_locked(launch).await;
@@ -1860,6 +1855,14 @@ impl Orchestrator {
                     } else {
                         configured.trim().to_owned()
                     };
+                }
+                if !matches!(tun, TunState::Active { .. }) {
+                    let error =
+                        RouteError::new(FailureStage::TunStart, "TUN 未就绪，请检查虚拟网卡状态。");
+                    guard.snapshot.tun = tun;
+                    guard.snapshot.last_error = Some(error.clone());
+                    self.publish_locked(&mut guard);
+                    return Err(error);
                 }
                 guard.snapshot.tun = tun;
                 guard.snapshot.last_error = None;
@@ -1888,7 +1891,7 @@ impl Orchestrator {
 
     async fn start_tun_locked(
         &self,
-        launch: fn(&Path, &Path, &Path) -> RouteResult<TunState>,
+        launch: impl FnOnce(&Path, &Path, &Path) -> RouteResult<TunState> + Send + 'static,
     ) -> RouteResult<TunState> {
         let (profile_id, kernel_rec, raw, source_kind, overrides, settings, paths) = {
             let mut guard = self.data.write().await;
@@ -1953,7 +1956,10 @@ impl Orchestrator {
 
         let mixed_port = resolve_adaptive_mixed_port(settings.mixed_port, settings.allow_lan)?;
         let api_port = lifecycle::separate_api_port(mixed_port)?;
-        let current_mode = self.data.read().await.snapshot.routing_mode;
+        let (current_mode, initialized) = {
+            let data = self.data.read().await;
+            (data.snapshot.routing_mode, data.mode_initialized)
+        };
         let rt_inj = RuntimeInjection {
             mixed_port,
             allow_lan: settings.allow_lan,
@@ -1985,21 +1991,37 @@ impl Orchestrator {
         let tun_cfg_path = paths.run_dir.join(format!("{profile_id}.tun.json"));
         let policy = self.data.read().await.exit.policy.clone();
         let mut plan = exit_protection::Plan::prepare(&compiled.compiled_json, policy, true);
+        plan.stage_live(&paths.run_dir, &compiled.compiled_json, tun_client.secret())?;
+        // A rejected candidate must not leave a live rule set without a config.
+        let staged_live = plan.live_path.clone();
+        let discard = |err: RouteError| {
+            if let Some(file) = &staged_live {
+                let _ = std::fs::remove_file(file);
+            }
+            err
+        };
         let candidate = retention::stage(
             &paths.run_dir,
             &compiled,
             retention::Sink::Inherit,
             Some(&mut plan),
-        )?;
-        preflight_check_config(&bin_path, candidate.path()).await?;
+        )
+        .map_err(discard)?;
+        preflight_check_config(&bin_path, candidate.path())
+            .await
+            .map_err(discard)?;
 
-        paths.purge_tun_configs();
+        paths.purge_old_tun_configs(plan.live_path.as_deref());
         vault::commit_file(candidate, &tun_cfg_path)?;
         let run_dir = paths.run_dir.clone();
+        let live_path = plan.live_path.clone();
         let mut tun = tokio::task::spawn_blocking(move || {
             let result = launch(&bin_path, &tun_cfg_path, &run_dir);
             if result.is_err() {
                 let _ = std::fs::remove_file(&tun_cfg_path);
+                if let Some(file) = live_path {
+                    let _ = std::fs::remove_file(file);
+                }
             }
             result
         })
@@ -2013,63 +2035,39 @@ impl Orchestrator {
         {
             *port = Some(mixed_port);
             *tun_profile_id = Some(profile_id);
-            let live_mode = exit_protection::Plan::live_mode(&tun_client).await;
+            let live_mode = tun_session::wait_ready(
+                &tun_client,
+                mixed_port,
+                initialized.then_some(current_mode),
+                tun_session::START_WAIT,
+            )
+            .await;
+            let guard_verified = live_mode.is_some() && plan.verify_live(&tun_client, mixed_port).await;
             let mut data = self.data.write().await;
+            data.snapshot.tun = tun.clone();
             if let Some(mode) = live_mode {
-                data.snapshot.routing_mode = mode;
+                self.attach_tun_controller(&mut data, tun_client.clone(), mode);
+            } else {
+                self.watch_tun_presence(&mut data, || LaunchdTunProvider.status());
             }
             data.exit.tun_unverified = live_mode.is_none();
-            data.exit.tun_observer = plan.observer(self.exit_denials.clone()).map(|observer| {
-                singbox_manager::telemetry::observe_only(&tun_client, self.telemetry_tx.clone(), observer)
-            });
-            data.exit.tun = Some(plan);
-            data.exit.tun_client = Some(tun_client);
+            if guard_verified {
+                self.attach_tun_protection(&mut data, &tun_client, plan);
+            }
         }
         Ok(tun)
     }
 
-    async fn retire_kernel_for_tun(&self) -> RouteResult<()> {
-        if matches!(
-            self.snapshot_rx.borrow().system_proxy,
-            SystemProxyState::Active { .. }
-        ) {
-            self.restore_proxy_locked().await?;
-        }
-        let (old_kernel, paths) = {
-            let mut guard = self.data.write().await;
-            let old = guard.detach_kernel();
-            guard.snapshot.kernel = KernelState::Stopped;
-            self.publish_locked(&mut guard);
-            (old, guard.paths.clone())
-        };
-        if let Some(mut old) = old_kernel {
-            old.shutdown().await?;
-            paths.purge_kernel_configs();
-        }
-
-        Ok(())
-    }
-
     pub async fn disable_tun(&self) -> RouteResult<RuntimeSnapshot> {
         let _op = self.op_lock.lock().await;
-        tokio::task::spawn_blocking(|| LaunchdTunProvider.stop())
+        self.stop_tun_locked(true, || LaunchdTunProvider.stop())
             .await
-            .map_err(|e| RouteError::new(FailureStage::TunStop, e.to_string()))??;
-        let mut guard = self.data.write().await;
-        guard.paths.purge_tun_configs();
-        guard.snapshot.tun = TunState::Disabled;
-        Ok(self.publish_locked(&mut guard))
     }
 
     pub async fn uninstall_tun(&self) -> RouteResult<RuntimeSnapshot> {
         let _op = self.op_lock.lock().await;
-        tokio::task::spawn_blocking(|| LaunchdTunProvider.uninstall())
+        self.stop_tun_locked(false, || LaunchdTunProvider.uninstall())
             .await
-            .map_err(|e| RouteError::new(FailureStage::TunUninstall, e.to_string()))??;
-        let mut guard = self.data.write().await;
-        guard.paths.purge_tun_configs();
-        guard.snapshot.tun = TunState::Disabled;
-        Ok(self.publish_locked(&mut guard))
     }
 
     pub async fn get_proxies(&self) -> RouteResult<ProxiesSnapshot> {
@@ -2097,11 +2095,7 @@ impl Orchestrator {
     pub async fn test_proxy_delay(&self, name: &str) -> RouteResult<u64> {
         let (client, test_url, timeout_ms) = {
             let guard = self.data.read().await;
-            let client = guard
-                .active_kernel
-                .as_ref()
-                .map(|k| k.api_client.clone())
-                .ok_or_else(|| RouteError::new(FailureStage::ApiProbe, "Kernel is not running"))?;
+            let client = guard.proxy_client()?;
             (
                 client,
                 guard.state.settings.default_test_url.clone(),
@@ -2119,11 +2113,7 @@ impl Orchestrator {
     ) -> RouteResult<HashMap<String, Option<u64>>> {
         let (client, test_url, timeout_ms) = {
             let guard = self.data.read().await;
-            let client = guard
-                .active_kernel
-                .as_ref()
-                .map(|k| k.api_client.clone())
-                .ok_or_else(|| RouteError::new(FailureStage::ApiProbe, "Kernel is not running"))?;
+            let client = guard.proxy_client()?;
             (
                 client,
                 guard.state.settings.default_test_url.clone(),
@@ -2290,11 +2280,13 @@ impl Orchestrator {
         // All entry points (including tray and Wi-Fi rules) share this lock.
         // A second click must not revoke a lease or close live connections.
         {
-            let data = self.data.read().await;
+            let mut data = self.data.write().await;
             if data.snapshot.routing_mode == mode
                 && !data.exit.uncertain
+                && data.snapshot.tun_issue.is_none()
                 && !data.exit.tun_unverified
             {
+                data.mode_initialized = true;
                 return Ok(data.snapshot.clone());
             }
         }
@@ -2302,15 +2294,21 @@ impl Orchestrator {
         let client_opt = {
             let guard = self.data.read().await;
             if matches!(guard.snapshot.tun, TunState::Active { .. }) {
-                Some(guard.exit.tun_client.clone().ok_or_else(|| {
-                    RouteError::new(FailureStage::ApiProbe, "请重新启动 TUN 再切换分流模式。")
-                })?)
+                Some(guard.proxy_client()?)
             } else {
                 guard.active_kernel.as_ref().map(|k| k.api_client.clone())
             }
         };
         if let Some(client) = client_opt {
-            if let Err(err) = client.set_mode(mode).await {
+            let applied = match client.set_mode(mode).await {
+                Ok(()) if exit_protection::Plan::live_mode(&client).await == Some(mode) => Ok(()),
+                Ok(()) => Err(RouteError::new(
+                    FailureStage::ApiProbe,
+                    "内核未确认分流模式，请重试。",
+                )),
+                Err(err) => Err(err),
+            };
+            if let Err(err) = applied {
                 // A PATCH may have landed even when its acknowledgement was lost.
                 let mut data = self.data.write().await;
                 data.exit.uncertain = true;
@@ -2326,6 +2324,7 @@ impl Orchestrator {
         if guard.snapshot.routing_mode == mode {
             self.invalidate_eval_route(&mut guard);
         }
+        guard.mode_initialized = true;
         guard.snapshot.routing_mode = mode;
         if guard.exit.lease.is_none() {
             guard.exit.uncertain = false;
@@ -2375,7 +2374,7 @@ impl Orchestrator {
         match &snap.kernel {
             KernelState::Running { mixed_port, .. } => Some(*mixed_port),
             _ => match snap.tun {
-                TunState::Active { mixed_port, .. } => mixed_port,
+                TunState::Active { mixed_port, .. } if snap.tun_proxy_ready => mixed_port,
                 _ => None,
             },
         }
@@ -2681,11 +2680,12 @@ impl Orchestrator {
                     return;
                 }
                 let ledger_for_cleanup = ledger_path.clone();
+                let backend = self.proxy_backend.clone();
                 let inspected = tokio::task::spawn_blocking(move || {
                     let Some(ledger) = macos_net::ledger::load_ledger(&ledger_path)? else {
                         return Ok::<_, RouteError>(None);
                     };
-                    let live = NativeSystemProxyBackend.list_services()?;
+                    let live = backend.list_services()?;
                     let plan = macos_net::ledger::compute_recovery_plan(&ledger, &live);
                     // Recovery may skip services already back at the original value.
                     // They are no longer owned, even when another service still is.
@@ -2732,6 +2732,7 @@ impl Orchestrator {
                 self.publish_locked(&mut guard);
             }
             NetworkChangeEvent::InterfaceOrWifiChanged(keys) => {
+                self.refresh_tun_dns().await;
                 {
                     let _op = self.op_lock.lock().await;
                     let _ = self.revoke_exit_locked().await;
@@ -2800,14 +2801,7 @@ impl Orchestrator {
     }
 
     async fn active_api_client(&self) -> RouteResult<ClashApiClient> {
-        let guard = self.data.read().await;
-        guard
-            .active_kernel
-            .as_ref()
-            .map(|k| k.api_client.clone())
-            .ok_or_else(|| {
-                RouteError::new(FailureStage::ApiProbe, "sing-box kernel is not running")
-            })
+        self.data.read().await.proxy_client()
     }
 
     fn invalidate_eval_network(&self, guard: &mut OrchestratorData) {
@@ -2836,9 +2830,14 @@ impl Orchestrator {
 
     fn publish_locked(&self, guard: &mut OrchestratorData) -> RuntimeSnapshot {
         if !matches!(guard.snapshot.tun, TunState::Active { .. }) {
+            guard.snapshot.tun_dns_ready = None;
+            guard.snapshot.tun_issue = None;
             guard.exit.tun = None;
             guard.exit.tun_unverified = false;
             guard.exit.tun_client = None;
+            for task in guard.tun_tasks.drain(..) {
+                task.abort();
+            }
             if let Some(task) = guard.exit.tun_observer.take() {
                 task.abort();
             }
@@ -2846,19 +2845,23 @@ impl Orchestrator {
         guard.snapshot.revision += 1;
         guard.snapshot.kernel_ready = matches!(guard.snapshot.kernel, KernelState::Running { .. })
             && guard.active_kernel.is_some();
-        let sys_active = matches!(
-            (&guard.snapshot.system_proxy, &guard.snapshot.kernel),
-            (SystemProxyState::Active { mixed_port: proxy, .. }, KernelState::Running { mixed_port, .. })
-                if proxy == mixed_port && guard.snapshot.kernel_ready
-        );
         let tun_active = matches!(guard.snapshot.tun, TunState::Active { .. });
-        guard.snapshot.traffic_routed = sys_active || tun_active;
+        if tun_active && guard.exit.tun_client.is_none() {
+            guard.snapshot.tun_issue = Some(TunIssue::Unresponsive);
+        }
+        guard.snapshot.tun_proxy_ready = tun_active && guard.proxy_port().is_some();
+        let sys_active = matches!(
+            guard.snapshot.system_proxy,
+            SystemProxyState::Active { mixed_port, .. } if Some(mixed_port) == guard.proxy_port()
+        );
+        guard.snapshot.traffic_routed = sys_active || (tun_active && guard.snapshot.tun_issue.is_none());
         let changed = {
             let prev = self.snapshot_tx.borrow();
-            if prev.system_proxy != guard.snapshot.system_proxy || prev.tun != guard.snapshot.tun {
+            let health_changed = prev.tun_issue != guard.snapshot.tun_issue;
+            if health_changed || prev.system_proxy != guard.snapshot.system_proxy || prev.tun != guard.snapshot.tun {
                 guard.local_cache.invalidate();
             }
-            prev.routing_mode != guard.snapshot.routing_mode
+            health_changed || prev.routing_mode != guard.snapshot.routing_mode
                 || prev.system_proxy != guard.snapshot.system_proxy
                 || prev.kernel_ready != guard.snapshot.kernel_ready
                 || (prev.kernel_ready && prev.kernel != guard.snapshot.kernel)

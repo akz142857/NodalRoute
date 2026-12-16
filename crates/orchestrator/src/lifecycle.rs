@@ -352,11 +352,19 @@ impl Orchestrator {
         error: Option<RouteError>,
     ) -> RouteResult<RuntimeSnapshot> {
         let port = handle.mixed_port;
-        // sing-box can restore a cached mode instead of its configured default.
-        let live_mode = exit_protection::Plan::live_mode(&handle.api_client).await;
+        // The TUN and child caches can contain different modes.
+        let requested = {
+            let data = self.data.read().await;
+            data.mode_initialized.then_some(data.snapshot.routing_mode)
+        };
+        let live_mode = match requested {
+            Some(mode) => exit_protection::Plan::ensure_mode(&handle.api_client, mode).await,
+            None => exit_protection::Plan::live_mode(&handle.api_client).await,
+        };
         let reconcile = self.update_owned_proxy_locked(Some(port)).await;
         let mut guard = self.data.write().await;
         if let Some(mode) = live_mode {
+            guard.mode_initialized = true;
             guard.snapshot.routing_mode = mode;
         } else {
             guard.exit.uncertain = true;
@@ -419,8 +427,9 @@ impl Orchestrator {
 
     pub(super) async fn restore_proxy_locked(&self) -> RouteResult<RecoveryReport> {
         let ledger = self.data.read().await.paths.recovery_ledger.clone();
+        let backend = self.proxy_backend.clone();
         let result = tokio::task::spawn_blocking(move || {
-            SystemProxyController::new(NativeSystemProxyBackend).restore_from_ledger(&ledger)
+            SystemProxyController::new(backend).restore_from_ledger(&ledger)
         })
         .await
         .map_err(|e| RouteError::new(FailureStage::SystemProxyRestore, e.to_string()))
@@ -450,9 +459,6 @@ impl Orchestrator {
             else {
                 return Ok(());
             };
-            if new_port == Some(*mixed_port) {
-                return Ok(());
-            }
             (
                 guard.paths.recovery_ledger.clone(),
                 services.clone(),
@@ -460,8 +466,9 @@ impl Orchestrator {
                 guard.state.settings.system_proxy_bypass.clone(),
             )
         };
+        let backend = self.proxy_backend.clone();
         let result = tokio::task::spawn_blocking(move || {
-            SystemProxyController::new(NativeSystemProxyBackend)
+            SystemProxyController::new(backend)
                 .update_owned_proxy(&ledger, &services, port, &bypass)
         })
         .await

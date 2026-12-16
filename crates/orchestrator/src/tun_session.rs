@@ -1,0 +1,486 @@
+//! A launchd TUN already has a mixed inbound. Move our proxy lease to that
+//! listener instead of starting a second, competing user-mode kernel.
+use super::*;
+use exit_protection::Plan;
+use std::net::{Ipv4Addr, SocketAddrV4};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::time::{Duration, sleep, timeout};
+
+impl OrchestratorData {
+    pub(super) fn proxy_port(&self) -> Option<u16> {
+        if let TunState::Active { mixed_port, .. } = self.snapshot.tun {
+            return mixed_port.filter(|&p| {
+                p != 0
+                    && self.exit.tun_client.is_some()
+                    && matches!(self.snapshot.tun_issue, None | Some(TunIssue::Interface))
+            });
+        }
+        self.active_kernel.as_ref().map(|k| k.mixed_port)
+    }
+
+    pub(super) fn proxy_client(&self) -> RouteResult<ClashApiClient> {
+        if matches!(self.snapshot.tun, TunState::Active { .. }) {
+            self.proxy_port().and(self.exit.tun_client.clone())
+        } else {
+            self.active_kernel.as_ref().map(|k| k.api_client.clone())
+        }
+        .ok_or_else(|| RouteError::new(FailureStage::ApiProbe, "本机代理控制接口尚未就绪。"))
+    }
+}
+
+pub(super) async fn probe(client: &ClashApiClient, port: u16) -> Option<RoutingMode> {
+    timeout(Duration::from_secs(2), async {
+        let mode = Plan::live_mode(client).await?;
+        // Require a working unauthenticated SOCKS5 handshake, without sending an
+        // external request. A listening socket alone might belong to another app.
+        let mut socket = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .ok()?;
+        socket.write_all(&[5, 1, 0]).await.ok()?;
+        let mut reply = [0; 2];
+        socket.read_exact(&mut reply).await.ok()?;
+        (reply == [5, 0]).then_some(mode)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+pub(super) async fn wait_ready(
+    client: &ClashApiClient,
+    port: u16,
+    desired: Option<RoutingMode>,
+    limit: Duration,
+) -> Option<RoutingMode> {
+    timeout(limit, async {
+        loop {
+            if let Some(mode) = probe(client, port).await {
+                return match desired {
+                    Some(target) if target != mode => Plan::ensure_mode(client, target).await,
+                    _ => Some(mode),
+                };
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+pub(super) struct RecoveredTun {
+    pub(super) state: TunState,
+    pub(super) controller: Option<(ClashApiClient, RoutingMode)>,
+    pub(super) plan: Option<Plan>,
+}
+
+fn saved_controller(config: &Value, port: u16) -> Option<ClashApiClient> {
+    let api = config.pointer("/experimental/clash_api")?;
+    let addr: SocketAddrV4 = api["external_controller"].as_str()?.parse().ok()?;
+    let secret = api["secret"].as_str()?;
+    if *addr.ip() != Ipv4Addr::LOCALHOST
+        || addr.port() == 0
+        || addr.port() == port
+        || secret.len() != 64
+        || !secret.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    ClashApiClient::new(&addr.to_string(), secret).ok()
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum Health {
+    Ready,
+    Degraded(TunIssue),
+    Gone,
+    /// launchd kept reporting another process. It will not heal by itself.
+    Replaced,
+}
+
+pub(super) const START_WAIT: Duration = Duration::from_secs(5);
+const RECOVER_WAIT: Duration = Duration::from_millis(1500);
+
+/// Consecutive confirmed identity mismatches before giving up (~18 s).
+const IDENTITY_LIMIT: u32 = 3;
+
+fn health(pid: u32, interface: &str, observed: &TunComponentStatus, proxy_ok: bool) -> Health {
+    let up = observed.active_utun.iter().any(|name| name == interface);
+    if observed.running_pid.is_none() && !up && !proxy_ok {
+        Health::Gone
+    } else if observed.running_pid != Some(pid) {
+        Health::Degraded(TunIssue::Identity)
+    } else if !proxy_ok {
+        Health::Degraded(TunIssue::Unresponsive)
+    } else if !up {
+        Health::Degraded(TunIssue::Interface)
+    } else {
+        Health::Ready
+    }
+}
+
+/// Count confirmed identity mismatches. Any other result resets the streak.
+fn escalate(streak: u32, result: Health) -> (u32, Health) {
+    if result != Health::Degraded(TunIssue::Identity) {
+        return (0, result);
+    }
+    let streak = streak + 1;
+    (streak, if streak >= IDENTITY_LIMIT { Health::Replaced } else { result })
+}
+
+impl Orchestrator {
+    // Ignore observations that raced a stop or a new handoff. Only a confirmed
+    // disappearance may trigger the conflict-aware restoration of our lease.
+    async fn publish_tun_health(&self, session: &TunState, health: Health) {
+        let _op = self.op_lock.lock().await;
+        let mut data = self.data.write().await;
+        if data.snapshot.tun != *session {
+            return;
+        }
+        if matches!(health, Health::Gone | Health::Replaced) {
+            if matches!(data.snapshot.system_proxy, SystemProxyState::Active { .. }) {
+                drop(data);
+                let _ = self.restore_proxy_locked().await;
+                data = self.data.write().await;
+            }
+            data.snapshot.tun = TunState::ResidualDetected {
+                detail: if health == Health::Gone {
+                    "TUN 服务已退出，请关闭 TUN 后重试。"
+                } else {
+                    "TUN 进程已变化，请关闭 TUN 后重新开启。"
+                }
+                .into(),
+            };
+        } else {
+            let issue = if let Health::Degraded(issue) = health {
+                Some(issue)
+            } else {
+                None
+            };
+            if data.snapshot.tun_issue == issue {
+                return;
+            }
+            data.snapshot.tun_issue = issue;
+        }
+        self.publish_locked(&mut data);
+    }
+
+    pub(super) async fn recover_tun(
+        &self,
+        status: Option<TunComponentStatus>,
+        tun_stack: String,
+    ) -> Option<RecoveredTun> {
+        let status = status?;
+        let pid = status.running_pid?;
+        let Some(interface_name) = status.active_utun.into_iter().next() else {
+            return Some(RecoveredTun {
+                state: TunState::ResidualDetected {
+                    detail: "TUN 服务正在运行，但没有找到对应的虚拟网卡。".into(),
+                },
+                controller: None,
+                plan: None,
+            });
+        };
+        let guard = self.data.read().await;
+        let saved = guard.state.profiles.iter().find_map(|profile| {
+            let id = &profile.id;
+            guard.paths.validate_profile(id).ok()?;
+            let path = guard.paths.run_dir.join(format!("{id}.tun.json"));
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            if !meta.is_file() || vault::unsafe_link(&meta) {
+                return None;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.mode() & 0o077 != 0 || meta.nlink() != 1 {
+                    return None;
+                }
+            }
+            Some((
+                id.clone(),
+                vault::load_json_or_default::<Value>(&path).ok()?,
+            ))
+        });
+        let policy = guard.exit.policy.clone();
+        let run_dir = guard.paths.run_dir.clone();
+        drop(guard);
+        let Some((profile_id, saved)) = saved else {
+            return Some(RecoveredTun {
+                state: TunState::ResidualDetected {
+                    detail: "检测到 TUN 服务，但无法确认它使用的配置。".into(),
+                },
+                controller: None,
+                plan: None,
+            });
+        };
+        let inbound = |kind: &str| {
+            saved
+                .get("inbounds")?
+                .as_array()?
+                .iter()
+                .find(|i| i["type"] == kind)
+        };
+        let stack = inbound("tun")
+            .and_then(|v| v["stack"].as_str())
+            .map(str::to_owned)
+            .unwrap_or(tun_stack);
+        let mixed_port = inbound("mixed")
+            .and_then(|v| v["listen_port"].as_u64())
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|&p| p != 0);
+        let controller = if let Some(port) = mixed_port
+            && inbound("tun").is_some()
+            && let Some(client) = saved_controller(&saved, port)
+        {
+            // The daemon predates this process. It needs no cold start, and a
+            // stuck one must not hold the operation lock for long.
+            wait_ready(&client, port, None, RECOVER_WAIT)
+                .await
+                .map(|mode| (client, mode))
+        } else {
+            None
+        };
+        let mut plan = if controller.is_some() {
+            tokio::task::spawn_blocking(move || Plan::recover_tun(saved, policy, &run_dir))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        if let (Some(plan_ref), Some((client, _)), Some(port)) = (&plan, &controller, mixed_port)
+            && !plan_ref.verify_live(client, port).await
+        {
+            plan = None;
+        }
+        Some(RecoveredTun {
+            state: TunState::Active {
+                interface_name,
+                stack,
+                provider: status.provider,
+                pid: Some(pid),
+                mixed_port,
+                profile_id: Some(profile_id),
+            },
+            controller,
+            plan,
+        })
+    }
+
+    pub(super) fn attach_tun_protection(
+        &self,
+        data: &mut OrchestratorData,
+        client: &ClashApiClient,
+        mut plan: Plan,
+    ) {
+        if let Some(task) = data.exit.tun_observer.take() {
+            task.abort();
+        }
+        data.exit.tun_observer = plan.observer(self.exit_denials.clone()).map(|observer| {
+            singbox_manager::telemetry::observe_only(client, self.telemetry_tx.clone(), observer)
+        });
+        data.exit.tun = Some(plan);
+    }
+
+    /// A session without a verified controller still needs exit detection.
+    /// Watch only launchd and the interface. Any other observation leaves the
+    /// existing Unresponsive state alone. Attaching a controller aborts this.
+    pub(super) fn watch_tun_presence(
+        &self,
+        data: &mut OrchestratorData,
+        inspect: impl Fn() -> TunComponentStatus + Clone + Send + Sync + 'static,
+    ) {
+        let session = data.snapshot.tun.clone();
+        let TunState::Active {
+            pid: Some(pid),
+            interface_name,
+            ..
+        } = &session
+        else {
+            return;
+        };
+        let (pid, interface) = (*pid, interface_name.clone());
+        let app = self.clone();
+        data.tun_tasks.push(tokio::spawn(async move {
+            let gone = || async {
+                let status = tokio::task::spawn_blocking(inspect.clone()).await.ok();
+                status.is_some_and(|s| health(pid, &interface, &s, false) == Health::Gone)
+            };
+            loop {
+                sleep(Duration::from_secs(5)).await;
+                if gone().await && {
+                    sleep(Duration::from_secs(1)).await;
+                    gone().await
+                } {
+                    app.publish_tun_health(&session, Health::Gone).await;
+                    return;
+                }
+            }
+        }));
+    }
+
+    pub(super) async fn refresh_tun_dns(&self) {
+        let session = self.data.read().await.snapshot.tun.clone();
+        if !matches!(&session, TunState::Active { provider, .. } if provider == "launchd-singbox-tun")
+        {
+            return;
+        }
+        let observed = tokio::task::spawn_blocking(tun_provider::dns::default_resolver_is_tun)
+            .await
+            .ok()
+            .flatten();
+        let mut data = self.data.write().await;
+        if data.snapshot.tun == session && data.snapshot.tun_dns_ready != observed {
+            data.snapshot.tun_dns_ready = observed;
+            self.publish_locked(&mut data);
+        }
+    }
+
+    pub(super) fn attach_tun_controller(
+        &self,
+        data: &mut OrchestratorData,
+        client: ClashApiClient,
+        mode: RoutingMode,
+    ) {
+        data.mode_initialized = true;
+        data.snapshot.routing_mode = mode;
+        data.snapshot.tun_issue = None;
+        data.exit.tun_client = Some(client.clone());
+        for task in data.tun_tasks.drain(..) {
+            task.abort();
+        }
+        data.tun_tasks =
+            singbox_manager::telemetry::spawn_metrics(&client, self.telemetry_tx.clone());
+        if !matches!(&data.snapshot.tun, TunState::Active { provider, .. } if provider == "launchd-singbox-tun")
+        {
+            return;
+        }
+        let app = self.clone();
+        data.tun_tasks.push(tokio::spawn(async move {
+            // The dynamic store may still be publishing the new DNS service.
+            sleep(Duration::from_millis(750)).await;
+            app.refresh_tun_dns().await;
+            let mut checked_dns = tokio::time::Instant::now();
+            let mut identity = 0;
+            loop {
+                sleep(Duration::from_secs(5)).await;
+                let session = app.data.read().await.snapshot.tun.clone();
+                let TunState::Active {
+                    pid: Some(pid),
+                    ref interface_name,
+                    mixed_port: Some(port),
+                    ..
+                } = session
+                else {
+                    return;
+                };
+                let sample = || async {
+                    let (status, mode) = tokio::join!(app.tun_status(), probe(&client, port));
+                    health(pid, interface_name, &status, mode.is_some())
+                };
+                let mut result = sample().await;
+                if result != Health::Ready {
+                    sleep(Duration::from_secs(1)).await;
+                    let second = sample().await;
+                    if second == Health::Gone && result != Health::Gone {
+                        continue;
+                    }
+                    result = second;
+                }
+                (identity, result) = escalate(identity, result);
+                app.publish_tun_health(&session, result).await;
+                if matches!(result, Health::Gone | Health::Replaced) {
+                    return;
+                }
+                if checked_dns.elapsed() >= Duration::from_secs(15) {
+                    app.refresh_tun_dns().await;
+                    checked_dns = tokio::time::Instant::now();
+                }
+            }
+        }));
+    }
+
+    pub(super) async fn retire_kernel_for_tun(&self) -> RouteResult<()> {
+        let port = self.data.read().await.proxy_port();
+        let rebind = if let Some(port) = port {
+            self.update_owned_proxy_locked(Some(port)).await
+        } else {
+            self.restore_proxy_locked().await.and_then(|_| {
+                Err(RouteError::new(
+                    FailureStage::TunStart,
+                    "TUN 已启动，但无法确认代理端口或路由模式。请关闭 TUN 后重试。",
+                ))
+            })
+        };
+        let (old, paths) = {
+            let mut guard = self.data.write().await;
+            let old = guard.detach_kernel();
+            guard.snapshot.kernel = KernelState::Stopped;
+            (old, guard.paths.clone())
+        };
+        if let Some(mut old) = old {
+            old.shutdown().await?;
+            paths.purge_kernel_configs();
+        }
+        rebind
+    }
+
+    pub(super) async fn stop_tun_locked(
+        &self,
+        resume_proxy: bool,
+        stop: impl FnOnce() -> RouteResult<()> + Send + 'static,
+    ) -> RouteResult<RuntimeSnapshot> {
+        // A cancelled authorization must leave the existing route and ledger intact.
+        tokio::task::spawn_blocking(stop).await.map_err(|e| {
+            RouteError::new(
+                if resume_proxy {
+                    FailureStage::TunStop
+                } else {
+                    FailureStage::TunUninstall
+                },
+                e.to_string(),
+            )
+        })??;
+        let mut guard = self.data.write().await;
+        let owned = matches!(guard.snapshot.system_proxy, SystemProxyState::Active { .. })
+            && guard.active_kernel.is_none();
+        let resume = match &guard.snapshot.tun {
+            TunState::Active { profile_id, .. } if resume_proxy && owned => profile_id.clone(),
+            _ => None,
+        };
+        guard.paths.purge_tun_configs();
+        guard.snapshot.tun = TunState::Disabled;
+        guard.snapshot.last_error = None;
+        let snap = self.publish_locked(&mut guard);
+        drop(guard);
+        if !owned {
+            return Ok(snap);
+        }
+        if let Some(id) = resume {
+            match self.start_profile_locked(&id).await {
+                Ok(snap) => return Ok(snap),
+                Err(err) => {
+                    if matches!(
+                        self.get_snapshot().await.system_proxy,
+                        SystemProxyState::Active { .. }
+                    ) {
+                        let restored = self.restore_proxy_locked().await;
+                        let mut data = self.data.write().await;
+                        self.publish_locked(&mut data);
+                        restored?;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        let result = self.restore_proxy_locked().await;
+        let mut data = self.data.write().await;
+        let snap = self.publish_locked(&mut data);
+        result.map(|_| snap)
+    }
+}
+
+#[cfg(test)]
+#[path = "tun_session_tests.rs"]
+mod tests;

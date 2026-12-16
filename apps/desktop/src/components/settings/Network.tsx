@@ -1,7 +1,8 @@
+import { chainChoices, chainNodes, isGroup, reachable, type ChainNode } from "../../chain";
 import { PrivateDns } from "./PrivateDns";
 import { tr } from "../../interface";
 import { useEffect, useMemo, useState } from "react";
-import { Plus } from "lucide-react";
+import { ArrowRight, Plus } from "lucide-react";
 import { api } from "../../api";
 import type { ChainProxyRule, TunComponentStatus } from "../../types";
 import { Group, Row, Toggle, ListEditor, Remove, ConfirmAction, type SettingsEditor } from "./Controls";
@@ -203,18 +204,17 @@ export function BypassSettings({ settings, change, active }: SettingsEditor & { 
 export function ChainSettings({ settings: { chain_proxies: rules }, change, profileId, savedRules }: SettingsEditor & {
   profileId: string | null; savedRules?: ChainProxyRule[];
 }) {
-  const [nodes, setNodes] = useState<Map<string, string | undefined> | null>(null);
+  const [nodes, setNodes] = useState<Map<string, ChainNode> | null>(null);
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     let live = true;
     setNodes(null);
     setFailed(false);
-    if (!profileId || !savedRules?.some(rule => rule.enabled)) return;
+    if (!profileId) return;
     // Only inspect saved output for the current profile. A preview cannot prove a live connection.
     api.previewCompile(profileId).then(({ compiled_json }) => {
       if (!live) return;
-      const { outbounds } = compiled_json as { outbounds?: { tag: string; detour?: string }[] };
-      setNodes(new Map((outbounds ?? []).map(node => [node.tag, node.detour])));
+      setNodes(chainNodes(compiled_json));
     }).catch(() => { if (live) setFailed(true); });
     return () => { live = false; };
   }, [profileId, savedRules]);
@@ -228,14 +228,22 @@ export function ChainSettings({ settings: { chain_proxies: rules }, change, prof
     if (failed) return tr("无法检查当前配置");
     if (!nodes) return tr("正在检查当前配置…");
     if (!nodes.has(rule.landing_tag) || !nodes.has(rule.transit_tag)) return tr("当前配置中缺少节点，请核对名称");
-    if (nodes.get(rule.landing_tag) !== rule.transit_tag) return tr("未写入当前配置，请检查节点类型、循环引用和覆写规则");
+    if (nodes.get(rule.landing_tag)?.detour !== rule.transit_tag) return tr("未写入当前配置，请检查节点类型、循环引用和覆写规则");
     return tr("已写入配置预览，启动或重载内核后使用");
   }
-  const [landing, setLanding] = useState("");
-  const [transit, setTransit] = useState("");
-  const landing_tag = landing.trim();
-  const transit_tag = transit.trim();
+  const [landing_tag, setLanding] = useState("");
+  const [transit_tag, setTransit] = useState("");
+  const { relays, exits, forward, reverse } = useMemo(() => chainChoices(nodes, expected, rules), [nodes, expected, rules]);
+  const blockedExits = reachable(forward, transit_tag);
+  const blockedRelays = reachable(reverse, landing_tag);
+  const valid = exits.some(n => n.tag === landing_tag) && relays.some(n => n.tag === transit_tag)
+    && !blockedExits.has(landing_tag);
+  const hint = !profileId ? tr("请先选择订阅配置") : failed ? tr("无法检查当前配置")
+    : !nodes ? tr("正在检查当前配置…") : !exits.length || relays.length < 2 ? tr("当前配置没有可搭配的节点")
+    : (transit_tag && exits.every(n => blockedExits.has(n.tag))) || (landing_tag && relays.every(n => blockedRelays.has(n.tag)))
+      ? tr("没有可搭配的节点，请更换选择以避免循环。") : "";
   function addRule() {
+    if (!valid) return;
     const other = rules.filter(rule => rule.landing_tag !== landing_tag);
     change({ chain_proxies: [...other, { id: `chain-${landing_tag}`, enabled: true, landing_tag, transit_tag }] });
     setLanding("");
@@ -243,13 +251,30 @@ export function ChainSettings({ settings: { chain_proxies: rules }, change, prof
   }
   return <>
     <Group title={tr("添加转发规则")} note={tr("选中落地节点时，连接先经过中转节点，网站看到的是落地节点的出口 IP。适合需要固定出口的线路，多一跳可能增加延迟。同一落地节点只保留一条规则。")}>
-      <div className="pref-commands">
-        <input className="pref-field flex-1" aria-label={tr("中转节点")} placeholder={tr("中转节点，例如 SG-02")} value={transit} onChange={e => setTransit(e.target.value)} />
-        <span aria-hidden>→</span>
-        <input className="pref-field flex-1" aria-label={tr("落地节点")} placeholder={tr("落地节点，例如 US-01")} value={landing} onChange={e => setLanding(e.target.value)} />
-        <button className="pref-button" disabled={!landing_tag || !transit_tag || landing_tag === transit_tag} onClick={addRule}>
+      <div className="pref-commands pref-chain">
+        <label className="min-w-0 flex-1">
+          <span className="mb-1.5 block text-[11px] text-[var(--ds-text-secondary)]">{tr("中转节点")}</span>
+          <select className="pref-field w-full truncate" aria-label={tr("中转节点")} value={transit_tag}
+            disabled={!relays.length} onChange={e => setTransit(e.target.value)}>
+            <option value="">{tr("选择中转节点")}</option>
+            {relays.map(n => <option key={n.tag} value={n.tag} disabled={blockedRelays.has(n.tag)}>
+              {isGroup(n) ? tr("{0}（策略组）", n.tag) : n.tag}
+            </option>)}
+          </select>
+        </label>
+        <ArrowRight aria-hidden className="h-[29px] w-4 shrink-0 text-[var(--ds-text-secondary)]" />
+        <label className="min-w-0 flex-1">
+          <span className="mb-1.5 block text-[11px] text-[var(--ds-text-secondary)]">{tr("落地节点")}</span>
+          <select className="pref-field w-full truncate" aria-label={tr("落地节点")} value={landing_tag}
+            disabled={!exits.length} onChange={e => setLanding(e.target.value)}>
+            <option value="">{tr("选择落地节点")}</option>
+            {exits.map(n => <option key={n.tag} value={n.tag} disabled={blockedExits.has(n.tag)}>{n.tag}</option>)}
+          </select>
+        </label>
+        <button className="pref-button" disabled={!valid} onClick={addRule}>
           <Plus className="size-3.5" aria-hidden />{tr("添加")}
         </button>
+        {hint && <p role="status" className="pref-hint w-full">{hint}</p>}
       </div>
     </Group>
     {rules.length > 0 && <Group title={tr("转发规则")}>

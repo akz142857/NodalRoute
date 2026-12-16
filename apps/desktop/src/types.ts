@@ -65,6 +65,9 @@ export interface RuntimeSnapshot {
   active_profile_id: string | null;
   active_kernel_id: string | null;
   kernel_ready: boolean;
+  tun_proxy_ready?: boolean;
+  tun_issue?: "identity" | "interface" | "unresponsive" | null;
+  tun_dns_ready?: boolean | null;
   traffic_routed: boolean;
   last_error: RouteError | null;
   updated_at: string;
@@ -1247,6 +1250,7 @@ export interface ExitStatus {
   revision: number;
   routing_mode: RoutingMode;
   tun: boolean;
+  tun_live_policy?: boolean;
   lease: {service: ExitService; until: string} | null;
   domains: Record<ExitService, string[]>;
   uncertain: boolean;

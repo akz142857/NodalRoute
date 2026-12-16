@@ -1,11 +1,10 @@
-import { isWindows } from "../platform";
 import { Bell, Bot, CircleHelp, Hand, LockKeyhole, Orbit, ShieldCheck, ShieldAlert, ShieldHalf, Sparkles, TimerReset, TriangleAlert, Waypoints } from "lucide-react";
 import { useState } from "react";
 import { api, formatError } from "../api";
 import { ConfirmSheet } from "../components/ConfirmSheet";
 import { describe, different, modes, serviceNames, services, type useExitProtection } from "../exitProtection";
 import { tr, useLanguage } from "../interface";
-import { routingModes } from "../runtime";
+import { routingModes, runtimeTitle, tunWarning } from "../runtime";
 import type { ExitPolicy, ExitService, ExitStatus, RuntimeSnapshot } from "../types";
 
 const icons = { openai: Bot, claude: Orbit, gemini: Sparkles, antigravity: Waypoints };
@@ -48,6 +47,7 @@ export default function ExitProtectionPage({ protection, snapshot, onRules, onOv
   const running = !!applied;
   const direct = risks.some(p => p.path === "direct");
   const mode = applied?.mode ?? policy.mode;
+  const tunReadOnly = tun && (!status.tun_live_policy || uncertain || pending);
   const canAllow = mode === "confirm" && running && !lease && !tun && !uncertain && !pending;
   const warning = uncertain || pending || risks.length > 0;
   const Icon = uncertain || pending ? TriangleAlert : lease ? TimerReset : !running ? ShieldHalf :
@@ -58,7 +58,9 @@ export default function ExitProtectionPage({ protection, snapshot, onRules, onOv
     !running ? tr("等待内核启动") : lease ? tr("临时放行至 {0}", clock(lease.until)) :
     risks.length ? mode === "notify" ? tr("存在直连风险 · 仅提示") : canAllow ? tr("风险连接需确认") : tr("已启用直连拦截") :
     mode === "notify" ? tr("仅提示，不拦截") : tr("已启用直连保护");
-  const reason = uncertain ? tr(isWindows ? "无法确认内核当前执行的规则。请重新启动内核。" : "无法确认内核当前执行的规则。请重新启动内核或 TUN。") :
+  const reason = snapshot.tun_issue ? tunWarning(snapshot) : uncertain ? (tun
+    ? tr("TUN 已启动，但无法核实当前的出口保护规则。请在全局概览中关闭再开启 TUN。")
+    : tr("无法确认内核当前执行的规则。请重新启动内核。")) :
     pending ? tr("当前仍执行「{0}」。请重新应用策略。", tr(modes[mode])) :
     !running ? tr("策略已保存在本机。启动内核后，只检查经 NodalRoute 转发的连接。") :
     lease ? tr("仅允许 {0} 临时直连。网络或分流模式变化时将结束放行。", serviceNames[lease.service]) :
@@ -77,6 +79,14 @@ export default function ExitProtectionPage({ protection, snapshot, onRules, onOv
     const reload = !!applied && different(next, applied) && (applied.mode !== "notify" || next.mode !== "notify");
     const save = () => api.setExitProtection(next, revision, reload);
     if (!reload) { void run(save); return; }
+    if (tun) {
+      setDialog({
+        title: tr("在 TUN 中应用「{0}」？", tr(modes[next.mode])),
+        message: tr("对 {0} 的新连接生效。现有连接保持不变，TUN 下不支持临时放行。", next.services.map(s => serviceNames[s]).join("、")),
+        action: tr("应用到 TUN"), run: save,
+      });
+      return;
+    }
     setDialog({
       title: tr("应用「{0}」并重载内核？", tr(modes[next.mode])),
       message: tr("将应用于 {0}。重载会断开现有连接并结束临时放行。", next.services.map(s => serviceNames[s]).join("、")),
@@ -105,7 +115,7 @@ export default function ExitProtectionPage({ protection, snapshot, onRules, onOv
             <p className={detail}>{reason}</p>
           </div>
           <div className="flex flex-wrap gap-2">
-            {!running && !uncertain && <button className={bezel} onClick={onOverview}>{tr("前往全局概览")}</button>}
+            {(!running || uncertain) && <button className={bezel} onClick={onOverview}>{tr("前往全局概览")}</button>}
             {pending && !tun && <button className={bezel} onClick={() => update(policy)}>{tr("重新应用")}</button>}
             {lease && <button className={bezel} disabled={busy} onClick={() => run(api.revokeExit)}>{tr("结束放行")}</button>}
             {!pending && !uncertain && !lease && risks.length > 0 && (status.routing_mode === "direct" && !tun ?
@@ -115,7 +125,8 @@ export default function ExitProtectionPage({ protection, snapshot, onRules, onOv
         </div>
         {running && <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 border-t border-[var(--ds-separator)] pt-2.5 text-[11.5px] text-[var(--ds-text-secondary)]">
           <span>{tr(routingModes.find(m => m[0] === status.routing_mode)![1])}</span>
-          <span>{tun ? tr("TUN 已激活") : snapshot.traffic_routed ? tr("系统代理已接管") : tr("仅代理端口 · 系统流量未接管")}</span>
+          <span>{snapshot.tun_issue ? runtimeTitle(snapshot) : tun ? snapshot.system_proxy.status === "active" ? tr("系统代理 + TUN 双重接管中") : tr("TUN 已激活")
+            : snapshot.traffic_routed ? tr("系统代理已接管") : tr("仅代理端口 · 系统流量未接管")}</span>
           <span className="ml-auto">{tr("已选 {0} 项服务", applied.services.length)}</span>
         </div>}
         {error && <p role="alert" className="mt-2 break-words text-xs text-[var(--ds-red)]">{error}</p>}
@@ -126,7 +137,7 @@ export default function ExitProtectionPage({ protection, snapshot, onRules, onOv
           {options.map(([key, Symbol, text]) => {
             const selected = policy.mode === key;
             return <button type="button" key={key} aria-pressed={selected} aria-label={tr(modes[key])}
-              disabled={tun || busy} onClick={() => !selected && update({...policy, mode:key})}
+              disabled={tunReadOnly || busy} onClick={() => !selected && update({...policy, mode:key})}
               style={selected ? { boxShadow: "inset 0 0 0 1.5px var(--ds-accent)", borderColor:"transparent",
                 backgroundColor:"color-mix(in srgb, var(--ds-accent) 6%, var(--ds-card-bg))" } : undefined}
               className={`hig-card flex min-w-0 flex-col gap-1.5 rounded-xl p-3 text-left disabled:opacity-65 ${selected ?
@@ -137,11 +148,13 @@ export default function ExitProtectionPage({ protection, snapshot, onRules, onOv
                 <span aria-hidden className={`ml-auto size-3.5 rounded-full ${selected ?
                   "border-[4px] border-[var(--ds-accent)]" : "border border-[var(--ds-text-secondary)]/50"}`} />
               </span>
-              <span className={detail}>{tr(text)}</span>
+              <span className={detail}>{tun && key === "confirm" ? tr("TUN 下拒绝风险连接，无法临时放行。") : tr(text)}</span>
             </button>;
           })}
         </div>
-        {tun && <p className="hig-footnote mt-2">{tr("TUN 运行时不支持临时放行。请先关闭 TUN 再更改策略。")}</p>}
+        {tun && <p className="hig-footnote mt-2">{tunReadOnly
+          ? tr("当前 TUN 会话无法在线修改保护规则。请重新开启 TUN 后检查。")
+          : tr("更改仅影响新连接。TUN 下「确认」与「拦截」都会拒绝风险连接。")}</p>}
       </section>
       <section>
         <div className={`flex items-center justify-between ${heading}`}>
@@ -181,7 +194,7 @@ export default function ExitProtectionPage({ protection, snapshot, onRules, onOv
                 aria-label={tr("临时放行 {0}", serviceNames[id])}
                 onClick={() => allow(id)}>{tr("临时放行…")}</button>}
               <button role="switch" className="hig-switch" aria-label={serviceNames[id]} aria-checked={selected}
-                title={last ? tr("请保留至少一项服务") : serviceNames[id]} disabled={busy || tun || last}
+                title={last ? tr("请保留至少一项服务") : serviceNames[id]} disabled={busy || tunReadOnly || last}
                 onClick={() => update({...policy, services: selected ? policy.services.filter(s => s !== id) : [...policy.services,id]})}>
                 <span className="hig-switch-thumb" />
               </button>

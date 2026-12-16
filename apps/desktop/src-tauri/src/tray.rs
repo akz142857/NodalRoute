@@ -1,3 +1,5 @@
+mod status;
+
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
@@ -33,7 +35,7 @@ pub fn is_quitting() -> bool {
 
 #[derive(Default)]
 pub struct TrayMenuRegistry {
-    english: AtomicBool,
+    english: tokio::sync::watch::Sender<bool>,
     popover_visible: AtomicBool,
     last_blur: Mutex<Option<Instant>>,
     rebuild_notify: Arc<tokio::sync::Notify>,
@@ -48,7 +50,7 @@ pub struct TrayMenuRegistry {
 
 impl TrayMenuRegistry {
     pub fn set_english(&self, english: bool) -> bool {
-        self.english.swap(english, Ordering::Relaxed) != english
+        self.english.send_replace(english) != english
     }
 
     pub fn is_popover_visible(&self) -> bool {
@@ -432,7 +434,7 @@ pub async fn rebuild_tray_menu(
     let snap = orch.get_snapshot().await;
     let profiles = orch.list_profiles().await;
     let port = orch.effective_mixed_port().await;
-    let proxies_snap = if snap.kernel_ready {
+    let proxies_snap = if snap.kernel_ready || snap.tun_proxy_ready {
         orch.get_proxies().await.ok()
     } else {
         None
@@ -445,7 +447,7 @@ pub async fn rebuild_tray_menu(
         return;
     };
 
-    let english = reg.english.load(Ordering::Relaxed);
+    let english = *reg.english.borrow();
     let label = |zh: &'static str, en: &'static str| if english { en } else { zh };
     let show_item = MenuItem::with_id(app, "show", label("显示主窗口", "Show Main Window"), true, None::<&str>);
     if let Ok(item) = show_item {
@@ -465,6 +467,10 @@ pub async fn rebuild_tray_menu(
         let _ = menu.append(&item);
     }
 
+    let tun_active = matches!(
+        snap.tun,
+        TunState::Active { .. } | TunState::ResidualDetected { .. }
+    );
     // Routing mode check items (mutually exclusive)
     for (id, label, mode) in [
         ("mode_rule", label("规则分流", "Rule"), RoutingMode::Rule),
@@ -475,7 +481,7 @@ pub async fn rebuild_tray_menu(
             app,
             id,
             label,
-            true,
+            !tun_active || snap.tun_proxy_ready,
             snap.routing_mode == mode,
             None::<&str>,
         ) {
@@ -490,9 +496,7 @@ pub async fn rebuild_tray_menu(
     // System proxy & TUN check items
     let sys_active = matches!(snap.system_proxy, SystemProxyState::Active { .. });
     let proxy_changed = matches!(snap.system_proxy, SystemProxyState::Conflict { .. });
-    #[cfg(not(windows))]
-    let tun_active = matches!(snap.tun, TunState::Active { .. });
-    let sys_enabled = snap.kernel_ready || sys_active;
+    let sys_enabled = snap.kernel_ready || snap.tun_proxy_ready || sys_active;
     #[cfg(not(windows))]
     let tun_enabled = snap.active_profile_id.is_some() || tun_active;
 
@@ -585,7 +589,7 @@ pub async fn rebuild_tray_menu(
         if let Ok(sep) = PredefinedMenuItem::separator(app) {
             let _ = menu.append(&sep);
         }
-        if let Ok(sub) = Submenu::new(app, label("订阅配置", "Profiles"), true) {
+        if let Ok(sub) = Submenu::new(app, label("订阅配置", "Profiles"), !tun_active) {
             for (i, prof) in profiles.iter().take(20).enumerate() {
                 let id = format!("prof_{i}");
                 let checked = snap.active_profile_id.as_deref() == Some(prof.id.as_str());
@@ -689,12 +693,14 @@ pub fn setup_tray(
         ],
     )?;
 
-    let icon = tauri::include_image!("icons/route/tray.png");
+    let snapshots = orch.watch_snapshots();
+    let evaluations = orch.watch_eval_state();
+    let initial = status::Indicator::from_snapshot(&snapshots.borrow());
     let reg_click = reg.clone();
     let reg_events = reg.clone();
 
-    TrayIconBuilder::with_id(TRAY_ID)
-        .icon_templated(icon)
+    let tray = TrayIconBuilder::with_id(TRAY_ID)
+        .icon_templated(initial.image(None))
         .menu(&initial_menu)
         .show_menu_on_left_click(false)
         .on_tray_icon_event(move |tray, event| {
@@ -765,7 +771,10 @@ pub fn setup_tray(
                 "toggle_tun" => {
                     tauri::async_runtime::spawn(async move {
                         let snap = o.get_snapshot().await;
-                        if matches!(snap.tun, TunState::Active { .. }) {
+                        if matches!(
+                            snap.tun,
+                            TunState::Active { .. } | TunState::ResidualDetected { .. }
+                        ) {
                             let _ = o.disable_tun().await;
                         } else {
                             let _ = o.enable_tun().await;
@@ -820,5 +829,6 @@ pub fn setup_tray(
         })
         .build(app)?;
 
+    status::watch(tray, snapshots, evaluations, reg.english.subscribe(), initial);
     Ok(())
 }

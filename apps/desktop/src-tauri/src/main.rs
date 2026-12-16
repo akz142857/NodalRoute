@@ -1477,30 +1477,8 @@ fn main() {
             let mut eval_rx = o1.watch_eval_state();
             let eval_handle = app_handle.clone();
             tauri::async_runtime::spawn(async move {
-                // Most publishes (running flag, link checks) leave the tooltip unchanged.
-                // Skip the main-thread AppKit hop unless the text actually differs.
-                let mut last_tip = String::new();
                 while eval_rx.changed().await.is_ok() {
-                    // Never hold a watch borrow while calling AppKit or serializing IPC.
                     let state = eval_rx.borrow_and_update().clone();
-                    let tip = match &state.report {
-                        Some(report) => format!(
-                            "NodalRoute ({}) · Net {} · Claude {} · GPT {} · Gemini {} · AGY {}",
-                            state.engine_version,
-                            report.network_score,
-                            report.claude_score,
-                            report.gpt_score,
-                            report.gemini_score,
-                            report.antigravity_score
-                        ),
-                        None => "NodalRoute".to_owned(),
-                    };
-                    if tip != last_tip
-                        && let Some(tray) = eval_handle.tray_by_id("nodalroute-tray")
-                    {
-                        let _ = tray.set_tooltip(Some(&tip));
-                        last_tip = tip;
-                    }
                     let _ = eval_handle.emit("nodalroute://eval-state", state);
                 }
             });

@@ -31,10 +31,11 @@ window.calls = [];
 window.exitPolicy = {mode:"notify", services:["claude","openai","gemini","antigravity"]};
 window.exitState = () => ({
   domains:{openai:["openai.com"],claude:["anthropic.com"],gemini:["gemini.google.com"],antigravity:["antigravity.google"]},
-  policy:exitPolicy, applied:snap.kernel_ready ? exitPolicy : null,
-  revision:snap.revision, route:snap.revision, routing_mode:snap.routing_mode, tun:false,
-  uncertain:false, lease:window.exitLease || null,
-  paths:snap.kernel_ready ? ["claude","openai","gemini","antigravity"].map((service,i)=>({
+  policy:exitPolicy, applied:snap.kernel_ready || snap.tun_proxy_ready ? exitPolicy : null,
+  revision:snap.revision, route:snap.revision, routing_mode:snap.routing_mode, tun:snap.tun.status==="active",
+  tun_live_policy:!!snap.liveGuard,
+  uncertain:snap.tun.status==="active" && !snap.tun_proxy_ready, lease:window.exitLease || null,
+  paths:snap.kernel_ready || snap.tun_proxy_ready ? ["claude","openai","gemini","antigravity"].map((service,i)=>({
     service, host:["api.anthropic.com","api.openai.com","generativelanguage.googleapis.com","cloudcode-pa.googleapis.com"][i],
     path:snap.routing_mode==="direct"?"direct":"proxy"
   })):[],
@@ -146,11 +147,11 @@ window.__TAURI_INTERNALS__ = {
         if (arg.profileId === "p0" && window.delayFirst) {
           await new Promise(resolve => window.finishFirst = resolve);
         }
-        return {compiled_json:{outbounds:[]}, compiled_pretty:"{}", warnings:[], diff_from_previous:[],
+        return {compiled_json:{outbounds:window.chainNodes ?? []}, compiled_pretty:"{}", warnings:[], diff_from_previous:[],
           provenance:Array.from({length:window.largeList ? 10000 : 1}, (_,i) =>
             ({index:i,section:"route.rules",summary:i ? "item-"+i : "rule-"+arg.profileId,origin:{origin:"raw_profile"}}))};
       }
-      case "get_connection_count": return 0;
+      case "get_connection_count": return snap.tun_proxy_ready ? 12 : 0;
       case "get_connections": return {connections:[], upload_total:0, download_total:0};
       case "get_proxies": return {groups:[], nodes:{}};
       case "stop_kernel": throw {message:"模拟停止失败 " + "x".repeat(400)};
@@ -158,7 +159,13 @@ window.__TAURI_INTERNALS__ = {
       case "abandon_system_proxy_conflict":
         if (window.failKeep) throw {message:"failed",detail:"private.example"};
         return {...snap, revision:snap.revision+1, system_proxy:{status:"disabled"}};
+      case "set_routing_mode":
+        return window.snap = {...snap, revision:snap.revision+1, routing_mode:arg.mode};
+      case "disable_system_proxy":
+        return [window.snap = {...snap, revision:snap.revision+1, system_proxy:{status:"disabled"}}, {}];
       case "enable_system_proxy":
+        if (snap.tun_proxy_ready) return window.snap = {...snap, revision:snap.revision+1,
+          system_proxy:{status:"active",services:["Wi-Fi"],mixed_port:snap.tun.mixed_port}};
         return {...snap, revision:snap.revision+1, traffic_routed:true,
           system_proxy:{status:"active",services:["Wi-Fi"],mixed_port:7891}};
       case "delete_profile": {
@@ -371,6 +378,180 @@ def check_overview_signal(page, capture):
     page.evaluate('publish("eval-state",{interval_mins:5,running:true,report:null})')
     expect(signal).to_have_attribute("data-grade", "0")
     page.emulate_media(color_scheme="dark", reduced_motion="reduce")
+
+
+def check_tun_controls(page):
+    page.set_viewport_size({"width": 1080, "height": 920})
+    page.goto("https://app.test/")
+    page.wait_for_function("calls.includes('get_snapshot')")
+    page.evaluate("""() => {
+      window.setTun = (ready, liveGuard=false, tun_issue=null) => {
+        window.snap = {...snap,revision:snap.revision+1,traffic_routed:true,tun_proxy_ready:ready,
+          tun_dns_ready:liveGuard, liveGuard, tun_issue,
+          tun:{status:"active",interface_name:"utun8",pid:1024,mixed_port:7891,stack:"mixed",profile_id:"p0"}};
+        publish("snapshot", snap);
+      };
+      setTun(false);
+    }""")
+    proxy = page.get_by_role("switch", name="接管 macOS 系统代理")
+    tun = page.get_by_role("switch", name="TUN 虚拟网卡增强")
+    expect(tun).to_be_checked()
+    expect(page.get_by_text("默认 DNS 未指向 TUN", exact=True)).to_be_visible()
+    expect(page.get_by_role("button", name="关闭 TUN", exact=True)).to_be_visible()
+    expect(page.get_by_role("button", name="启动代理", exact=True)).to_have_count(0)
+    expect(proxy).to_be_disabled()
+    page.keyboard.press("Meta+9")
+    expect(page.get_by_role("heading", name="保护状态待核实")).to_be_visible()
+    expect(page.get_by_text("TUN 已启动，但无法核实当前的出口保护规则。", exact=False)).to_be_visible()
+    page.evaluate("setTun(true)")
+    expect(page.get_by_role("heading", name="仅提示，不拦截")).to_be_visible()
+    expect(page.get_by_role("button", name="确认", exact=True)).to_be_disabled()
+    expect(page.get_by_text("代理路径", exact=True)).to_have_count(4)
+    page.evaluate("setTun(true, true)")
+    block = page.get_by_role("button", name="拦截", exact=True)
+    expect(block).to_be_enabled()
+    block.click()
+    expect(page.get_by_role("dialog")).to_contain_text("现有连接保持不变")
+    page.get_by_role("button", name="应用到 TUN").click()
+    expect(block).to_have_attribute("aria-pressed", "true")
+    expect(page.get_by_role("switch", name="Claude · Claude Code")).to_be_enabled()
+    page.get_by_role("button", name="提示", exact=True).click()
+    page.get_by_role("button", name="应用到 TUN").click()
+    expect(page.get_by_role("heading", name="仅提示，不拦截")).to_be_visible()
+    page.keyboard.press("Meta+1")
+    expect(page.get_by_text("默认 DNS 指向 TUN", exact=True)).to_be_visible()
+    expect(proxy).to_be_enabled()
+    expect(page.locator(".traffic-values")).to_contain_text("12 个活跃连接")
+    page.evaluate('publish("telemetry", {kind:"traffic", up:0, down:2048})')
+    expect(page.locator(".traffic-values")).to_contain_text("2.0 KB/s")
+    proxy.click()
+    expect(proxy).to_be_checked()
+    expect(page.get_by_text("系统代理 + TUN 双重接管中", exact=True)).to_be_visible()
+    page.evaluate('for(let i=1;i<=8;i++) publish("telemetry", {kind:"traffic", up:i*500, down:i*1000})')
+    line = page.locator(".traffic-down defs path")
+    expect(line).to_have_count(1)
+    segments = line.get_attribute("d").count("C")
+    assert segments >= 7
+    for issue in ("interface", "identity", "unresponsive"):
+        page.evaluate("issue => setTun(issue === 'interface', true, issue)", issue)
+        expect(page.locator(".overview-signal")).to_contain_text("TUN 连接异常")
+        expect(page.get_by_text("系统代理 + TUN 双重接管中", exact=True)).to_have_count(0)
+        expect(page.get_by_role("button", name="关闭 TUN", exact=True)).to_be_enabled()
+        expect(proxy).to_be_enabled()
+    page.evaluate("setTun(true, true)")
+    expect(page.get_by_text("系统代理 + TUN 双重接管中", exact=True)).to_be_visible()
+    expect(line).to_have_count(1)
+    assert line.get_attribute("d").count("C") == segments
+    for height in (890, 920, 840):
+        page.set_viewport_size({"width":1080, "height":height})
+        margins = page.locator(".overview-scroll").evaluate("""el => {
+          const outer=el.getBoundingClientRect(), inner=el.querySelector(".overview-content").getBoundingClientRect();
+          return [inner.left-outer.left, outer.right-inner.right, outer.bottom-inner.bottom];
+        }""")
+        assert all(abs(m - 24) < 1 for m in margins), (height, margins)
+    for name in ["全局代理", "全局直连", "规则分流"]:
+        button = page.get_by_role("button", name=name, exact=True)
+        button.click()
+        expect(button).to_have_attribute("aria-pressed", "true")
+        expect(tun).to_be_checked()
+        expect(proxy).to_be_checked()
+    page.keyboard.press("Meta+9")
+    expect(page.get_by_role("heading", name="仅提示，不拦截")).to_be_visible()
+    expect(page.get_by_text("系统代理 + TUN 双重接管中", exact=True).last).to_be_visible()
+    page.keyboard.press("Meta+1")
+    proxy.click()
+    expect(proxy).not_to_be_checked()
+    expect(tun).to_be_checked()
+    assert page.evaluate("!calls.includes('start_profile')")
+
+
+def check_smooth_traffic(page):
+    page.emulate_media(reduced_motion="no-preference")
+    page.goto("https://app.test/")
+    page.wait_for_function("calls.includes('get_snapshot')")
+    page.evaluate("""() => {
+      publish("snapshot", {...snap, revision:2, kernel_ready:true,
+        kernel:{status:"running",pid:42,started_at:"now",kernel_version:"1.14",mixed_port:7891}});
+      window.sampleRate = n => publish("telemetry",{kind:"traffic",up:n,down:2*n});
+    }""")
+    expect(page.get_by_role("button", name="停止", exact=True)).to_be_visible()
+    page.evaluate("for (let i=1; i<=48; i++) sampleRate(i*1024)")
+    expect(page.locator(".traffic-values")).to_contain_text("96.0 KB/s")
+    positions = page.evaluate("""async () => {
+      const frame = () => new Promise(requestAnimationFrame);
+      await frame(); await frame();
+      const chart = document.querySelector(".traffic-chart");
+      const line = chart.querySelector(".traffic-down defs path");
+      const dot = chart.querySelector(".traffic-down circle");
+      const step = (chart.getBoundingClientRect().width - 14) / 47;
+      const measure = () => [line.getPointAtLength(0).x / step, dot.getBoundingClientRect().x];
+      const before = measure();
+      sampleRate(500*1024*1024);
+      const start = performance.now(), list = [];
+      for (const ms of [100, 490, 870]) {
+        while (performance.now()-start < ms) await frame();
+        list.push(measure());
+      }
+      return [before, ...list];
+    }""")
+    # The old curve stopped after 420 ms, and moved its dot off the right edge.
+    assert all(abs(x - positions[0][1]) < 0.5 for _, x in positions), positions
+    a, b, c = (p[0] for p in positions[1:])
+    assert 0.23 < a - b < 0.55 and 0.23 < b - c < 0.55, positions
+
+
+def check_traffic_continuity(page):
+    page.set_viewport_size({"width": 1080, "height": 920})
+    page.clock.install()
+    page.goto("https://app.test/")
+    page.emulate_media(reduced_motion="reduce")
+    page.wait_for_function("calls.includes('get_snapshot')")
+    page.evaluate("""() => {
+      window.runCore = id => publish("snapshot", {...snap, revision:id, kernel_ready:true,
+        kernel:{status:"running",pid:id,started_at:String(id),kernel_version:"1.14",mixed_port:7891}});
+      window.sample = kb => publish("telemetry", {kind:"traffic",up:kb*512,down:kb*1024});
+      window.hideView = hidden => {
+        Object.defineProperty(document,"hidden",{value:hidden,configurable:true});
+        document.dispatchEvent(new Event("visibilitychange"));
+      };
+      runCore(2);
+    }""")
+    chart = page.locator(".traffic-chart")
+    values = page.locator(".traffic-values")
+    line = chart.locator(".traffic-down defs path")
+    expect(page.get_by_role("button", name="停止", exact=True)).to_be_visible()
+    page.evaluate("sample(1); sample(2); hideView(true)")
+    expect(chart.locator("svg")).to_have_count(0)
+    for kb in range(3, 11):
+        page.clock.fast_forward(1000)
+        page.evaluate("kb => sample(kb)", kb)
+    page.evaluate("hideView(false)")
+    expect(values).to_contain_text("10.0 KB/s")
+    assert line.get_attribute("d").count("C") == 9
+
+    # Missing samples invalidate the speed without erasing or fabricating data.
+    page.clock.fast_forward(6000)
+    expect(values).to_contain_text("等待流量采样")
+    # ResizeObserver can change SVG coordinates when the speed label changes.
+    assert line.get_attribute("d").count("C") == 9
+    expect(chart.locator("circle")).to_have_count(0)
+    page.evaluate("sample(0); sample(11)")
+    expect(values).to_contain_text("11.0 KB/s")
+    assert line.get_attribute("d").count("M") == 2
+    chart.click()
+    slider = page.get_by_role("slider", name="历史采样位置")
+    expect(slider).to_have_attribute("max", "11")
+    page.keyboard.press("Home")
+    expect(values).to_contain_text("1.0 KB/s")
+    page.keyboard.press("Escape")
+    page.evaluate("for(let i=0;i<48;i++) sample(0)")
+    expect(chart).to_be_disabled()
+    page.evaluate("sample(12)")
+    expect(chart).to_be_enabled()
+    assert line.get_attribute("d").count("C") == 47
+    page.evaluate("runCore(3)")
+    expect(line).to_have_count(0)
+    expect(chart).to_be_disabled()
 
 
 def check_exit_guard(page, capture):
@@ -929,13 +1110,14 @@ def smoke(page):
     assert before == {cmd: count(cmd) for cmd in before}
     expect(page.get_by_text("本次 3/4 个 AI 端点", exact=False)).to_be_visible()
     expect(page.get_by_role("button", name="全局代理", pressed=True)).to_be_visible()
+    expect(page.locator("#proxy-status")).to_contain_text("全局代理仅覆盖使用系统代理或代理端口的连接")
     expect(page.get_by_text("边缘响应波动较大", exact=False)).to_be_visible()
     page.get_by_role("button", name="关闭通知", exact=True).evaluate_all("buttons => buttons.forEach(el => el.click())")
     page.mouse.move(0, 0)
     check_eval_transition(page)
-    for w, h in [(1080,920), (1060,720), (1024,680), (880,600)]:
+    for w, h in [(1080,890), (1080,920), (1060,720), (1024,680), (880,600)]:
         page.set_viewport_size({"width":w,"height":h})
-        capture(f"overview-{w}")
+        capture(f"overview-{w}-{h}" if h == 890 else f"overview-{w}")
         bounds = page.locator(".overview-scroll").evaluate("""el => [
           el.scrollWidth-el.clientWidth, el.scrollHeight-el.clientHeight]""")
         assert bounds == [0, 0], (w, h, bounds)
@@ -1182,13 +1364,38 @@ def smoke(page):
     settings.get_by_role("button", name="检查更新").click()
     expect(settings.get_by_role("alert")).to_have_text("GitHub 暂时限制了更新请求。请在本地时间 09:10:11 后重试。")
     capture("settings-kernel")
+    page.evaluate("""window.chainNodes = [
+      {type:"direct",tag:"DIRECT"},{type:"block",tag:"Block"},{type:"dns",tag:"DNS"},
+      {type:"selector",tag:"Asia",outbounds:["Auto"]},{type:"urltest",tag:"Auto",outbounds:["SG-02"]},
+      {type:"socks",tag:"SG-02"},{type:"vless",tag:"US-01"}]""")
     sidebar.get_by_role("button", name="链式代理").click()
-    settings.get_by_label("中转节点").fill("SG-02")
-    settings.get_by_label("落地节点").fill("missing")
+    relay = settings.get_by_role("combobox", name="中转节点")
+    exit_node = settings.get_by_role("combobox", name="落地节点")
+    expect(relay.locator("option")).to_have_count(5)
+    expect(exit_node.locator("option")).to_have_count(3)
+    # WebKit's default popup button can ignore min-height and shrink to 20px.
+    controls = settings.locator(".pref-chain select, .pref-chain button").evaluate_all("""els => els.map(el => {
+      const rect = el.getBoundingClientRect();
+      return [rect.top, rect.height, getComputedStyle(el).borderRadius];
+    })""")
+    assert len(controls) == 3 and all(c == controls[0] for c in controls), controls
+    assert controls[0][1:] == [29, "8px"], controls
+    relay.select_option("Asia")
+    expect(exit_node.locator('option[value="SG-02"]')).to_have_js_property("disabled", True)
+    relay.select_option("SG-02")
+    expect(exit_node.locator('option[value="SG-02"]')).to_have_js_property("disabled", True)
+    exit_node.select_option("US-01")
+    capture("chain-selected")
     settings.get_by_role("button", name="添加", exact=True).click()
     expect(settings.get_by_text("保存后检查")).to_be_visible()
+    relay.select_option("US-01")
+    expect(exit_node.locator('option[value="SG-02"]')).to_have_js_property("disabled", True)
+    capture("chain-options")
+    page.evaluate('window.chainNodes = window.chainNodes.filter(n => n.tag !== "SG-02")')
     nav("s")
     expect(settings.get_by_text("当前配置中缺少节点，请核对名称")).to_be_visible()
+    expect(relay.locator('option[value="SG-02"]')).to_have_count(0)
+    assert page.evaluate("settings.chain_proxies.length === 1 && settings.chain_proxies[0].transit_tag === 'SG-02' && settings.chain_proxies[0].landing_tag === 'US-01'")
     back.click()
     page.wait_for_function("!window.loginListening()")
     names = ["全局概览", "代理节点", "订阅服务", "分流覆写", "网络检测", "本地网络", "网络活动"]
@@ -1277,6 +1484,9 @@ if __name__ == "__main__":
         page.add_init_script(MOCK + ACTIVITY)
         try:
             smoke(page)
+            check_tun_controls(page)
+            check_smooth_traffic(page)
+            check_traffic_continuity(page)
             assert not errors, errors
             print("Desktop smoke passed with mocked IPC")
         finally:

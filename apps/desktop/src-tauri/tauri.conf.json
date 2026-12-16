@@ -22,7 +22,7 @@
         "title": "NodalRoute",
         "devtools": false,
         "width": 1080,
-        "height": 920,
+        "height": 890,
         "center": true,
         "preventOverflow": { "width": 32, "height": 32 },
         "minWidth": 880,

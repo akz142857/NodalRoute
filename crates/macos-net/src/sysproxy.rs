@@ -30,6 +30,20 @@ pub trait SystemProxyBackend: Send + Sync {
     ) -> RouteResult<()>;
 }
 
+impl<B: SystemProxyBackend + ?Sized> SystemProxyBackend for std::sync::Arc<B> {
+    fn list_services(&self) -> RouteResult<Vec<NetworkServiceProxy>> {
+        (**self).list_services()
+    }
+
+    fn apply_service_proxy(
+        &self,
+        current: Option<&NetworkServiceProxy>,
+        target: &NetworkServiceProxy,
+    ) -> RouteResult<()> {
+        (**self).apply_service_proxy(current, target)
+    }
+}
+
 /// Builds the target proxy state for enabling local mixed-port system proxy on a service.
 /// When `custom_bypass` is non-empty, applies those bypass entries (the service's pre-existing
 /// `original.bypass_domains` remains preserved in the RecoveryLedger for restoration).

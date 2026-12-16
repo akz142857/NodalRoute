@@ -284,6 +284,57 @@ fn domain_condition(domains: &[&str]) -> Value {
     json!({"domain_regex": [format!(r"(?i)(^|\.)({names})\.*$")]})
 }
 
+// Identify candidate non-leased guards only. The caller must reinstall the
+// policy and compare the complete ordered rules before trusting the result.
+pub fn is_tun_guard(rule: &Value) -> bool {
+    rule["action"] == "reject"
+        && rule["type"] == "logical"
+        && rule["mode"] == "and"
+        && (rule["rules"][0]["rule_set"] == TUN_GUARD
+            || rule
+                .pointer("/rules/0/domain_regex/0")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.starts_with(r"(?i)(^|\.)(") && s.ends_with(r")\.*$")))
+}
+
+pub const TUN_GUARD: &str = "nodalroute-tun-exit";
+pub const CHECK_SUFFIX: &str = ".nodalroute-exit.invalid";
+
+/// The only fields that change during a live policy switch are the protected
+/// names and the matching revision. The forwarding table stays in place.
+pub fn tun_domains(policy: &Policy, revision: &str) -> Value {
+    let mut rules = vec![json!({"domain_suffix":format!(".{revision}{CHECK_SUFFIX}")})];
+    if policy.mode != Mode::Notify {
+        rules.push(domain_condition(&policy.domains()));
+    }
+    json!({"version": 3, "rules": rules})
+}
+
+pub fn install_live_tun(doc: &mut Value, path: &std::path::Path) -> RouteResult<Vec<usize>> {
+    let sets = doc["route"]
+        .as_object_mut()
+        .ok_or_else(invalid)?
+        .entry("rule_set")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(invalid)?;
+    if sets.iter().any(|s| s["tag"] == TUN_GUARD) {
+        return Err(invalid());
+    }
+    sets.push(json!({"tag":TUN_GUARD,"type":"local","format":"source","path":path}));
+    let indexes = install_guard(doc, json!({"rule_set": TUN_GUARD}))?;
+    // Both outcomes terminate locally. A probe never falls through to a
+    // profile route or DNS lookup, including while the file watcher reloads.
+    let rules = doc["route"]["rules"].as_array_mut().ok_or_else(invalid)?;
+    rules.insert(0, json!({"domain_suffix":CHECK_SUFFIX,"action":"reject"}));
+    rules.insert(
+        0,
+        json!({"type":"logical","mode":"and","rules":[
+        {"domain_suffix":CHECK_SUFFIX},{"rule_set":TUN_GUARD}],"action":"reject"}),
+    );
+    Ok(indexes.into_iter().map(|i| i + 2).collect())
+}
+
 // The kernel evaluates the original condition immediately before a potentially
 // unsafe terminal route. Earlier rejects, sniffing, private and process rules
 // retain their order. An unmatched protected request cannot fall out to direct.
@@ -295,7 +346,6 @@ pub fn install(
     if policy.mode == Mode::Notify {
         return Ok(vec![]);
     }
-    let mut indexes = Vec::new();
     if policy.services.is_empty() {
         return Err(invalid());
     }
@@ -326,6 +376,11 @@ pub fn install(
     } else {
         domain_condition(&policy.domains())
     };
+    install_guard(doc, guard)
+}
+
+fn install_guard(doc: &mut Value, guard: Value) -> RouteResult<Vec<usize>> {
+    let mut indexes = Vec::new();
     let reject = |condition: Option<Value>| {
         let mut tests = vec![guard.clone()];
         if let Some(c) = condition {

@@ -1,3 +1,4 @@
+pub mod dns;
 use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
@@ -80,6 +81,18 @@ impl TunProvider for LaunchdTunProvider {
 #[cfg(unix)]
 impl LaunchdTunProvider {
     pub fn render_plist(singbox_bin: &Path, config_path: &Path, work_dir: &Path) -> String {
+        Self::plist(singbox_bin, config_path, work_dir, false)
+    }
+
+    fn plist(singbox_bin: &Path, config_path: &Path, work_dir: &Path, manage_dns: bool) -> String {
+        let launcher = if manage_dns {
+            format!(
+                "<string>/bin/sh</string><string>-c</string><string>{}</string><string>nodalroute-tun</string>",
+                xml_escape(dns::LAUNCH)
+            )
+        } else {
+            String::new()
+        };
         let bin_xml = xml_escape(&singbox_bin.to_string_lossy());
         let cfg_xml = xml_escape(&config_path.to_string_lossy());
         let dir_xml = xml_escape(&work_dir.to_string_lossy());
@@ -94,7 +107,7 @@ impl LaunchdTunProvider {
     <string>{TUN_LABEL}</string>
     <key>ProgramArguments</key>
     <array>
-        <string>{bin_xml}</string>
+        {launcher}<string>{bin_xml}</string>
         <string>run</string>
         <string>-c</string>
         <string>{cfg_xml}</string>
@@ -130,7 +143,11 @@ impl LaunchdTunProvider {
                 ));
             }
         }
-        let plist = Self::render_plist(singbox_bin, config_path, work_dir);
+        let doc: serde_json::Value = std::fs::read(config_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .ok_or_else(|| RouteError::new(stage, "无法读取 TUN 运行配置。"))?;
+        let plist = Self::plist(singbox_bin, config_path, work_dir, dns::managed(&doc));
         let staged = work_dir.join(format!("tun-staging-{}.plist", Uuid::new_v4()));
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
@@ -207,20 +224,51 @@ impl LaunchdTunProvider {
             })
     }
 
+    /// Read the interface list in-process. Spawning `/sbin/ifconfig` costs
+    /// milliseconds and runs on every health tick and every start poll.
     pub fn active_utuns() -> Vec<String> {
-        let Ok(out) = Command::new("/sbin/ifconfig").output() else {
-            return Vec::new();
-        };
-        Self::utuns_from_ifconfig(&String::from_utf8_lossy(&out.stdout))
+        let mut found = Vec::new();
+        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+        // SAFETY: on success the list stays valid until the single freeifaddrs below.
+        if unsafe { libc::getifaddrs(&mut head) } != 0 {
+            return found;
+        }
+        let mut cursor = head;
+        while !cursor.is_null() {
+            // SAFETY: each node and its name are owned by the list.
+            let entry = unsafe { &*cursor };
+            cursor = entry.ifa_next;
+            let addr = entry.ifa_addr;
+            if addr.is_null() || i32::from(unsafe { (*addr).sa_family }) != libc::AF_INET {
+                continue;
+            }
+            // SAFETY: AF_INET guarantees a sockaddr_in.
+            let raw = unsafe { std::ptr::read_unaligned(addr.cast::<libc::sockaddr_in>()) };
+            let ip = std::net::Ipv4Addr::from(u32::from_be(raw.sin_addr.s_addr));
+            let name = unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) }.to_string_lossy();
+            if is_active_tun(&name, entry.ifa_flags as u32, ip) {
+                found.push(name.into_owned());
+            }
+        }
+        // SAFETY: head came from a successful getifaddrs call.
+        unsafe { libc::freeifaddrs(head) };
+        found
     }
 
+    /// The previous `ifconfig` parser, kept as a test oracle for `active_utuns`.
+    #[cfg(test)]
     fn utuns_from_ifconfig(text: &str) -> Vec<String> {
         let address = core_model::profile::TUN_IPV4.split('/').next().unwrap();
         let mut utuns = Vec::new();
         let mut current: Option<String> = None;
         for line in text.lines() {
             if !line.starts_with(' ') && !line.starts_with('\t') {
-                current = if line.starts_with("utun") {
+                current = if line.starts_with("utun")
+                    && line
+                        .split_once('<')
+                        .and_then(|(_, flags)| flags.split_once('>'))
+                        .is_some_and(|(flags, _)| flags.split(',').any(|f| f == "UP"))
+                {
                     line.split(':').next().map(|s| s.to_string())
                 } else {
                     None
@@ -259,6 +307,14 @@ impl LaunchdTunProvider {
         let pid = lines.find_map(|line| line.strip_prefix("pid = "))?;
         Self::kickstart_pid(pid).ok()
     }
+}
+
+/// An UP utun carrying the managed TUN address: the same three conditions
+/// the former `ifconfig` parser checked.
+#[cfg(unix)]
+fn is_active_tun(name: &str, flags: u32, ip: std::net::Ipv4Addr) -> bool {
+    let address = core_model::profile::TUN_IPV4.split('/').next().unwrap();
+    name.starts_with("utun") && flags & libc::IFF_UP as u32 != 0 && address.parse() == Ok(ip)
 }
 
 #[cfg(unix)]
@@ -377,7 +433,7 @@ mod tests {
             LaunchdTunProvider::running_pid("\tstate = running\n\t\tpid = 456"),
             None
         );
-        let ifaces = "utun3: flags=8051\n\tinet 172.19.5.1\nutun77: flags=8051\n\tinet 172.19.0.1 --> 172.19.0.1 netmask 0xfffffffc\n";
+        let ifaces = "utun3: flags=8051\n\tinet 172.19.5.1\nutun4: flags=8050<POINTOPOINT>\n\tinet 172.19.0.1\nutun77: flags=8051<UP,POINTOPOINT,RUNNING>\n\tinet 172.19.0.1 --> 172.19.0.1 netmask 0xfffffffc\n";
         assert_eq!(LaunchdTunProvider::utuns_from_ifconfig(ifaces), ["utun77"]);
     }
 
@@ -421,5 +477,24 @@ mod tests {
     fn shell_single_quote_neutralizes_embedded_quotes() {
         let quoted = shell_single_quote("/Users/o'connor/run/a.plist");
         assert_eq!(quoted, "'/Users/o'\"'\"'connor/run/a.plist'");
+    }
+
+    #[test]
+    fn interface_filter_matches_the_former_ifconfig_rules() {
+        let tun = "172.19.0.1".parse().unwrap();
+        let up = libc::IFF_UP as u32;
+        assert!(is_active_tun("utun77", up | 0x10, tun));
+        assert!(!is_active_tun("utun4", 0x10, tun));
+        assert!(!is_active_tun("utun3", up, "172.19.5.1".parse().unwrap()));
+        assert!(!is_active_tun("en0", up, tun));
+    }
+
+    // Differential check against the shipped parser on the live host.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn getifaddrs_agrees_with_ifconfig() {
+        let out = Command::new("/sbin/ifconfig").output().unwrap();
+        let oracle = LaunchdTunProvider::utuns_from_ifconfig(&String::from_utf8_lossy(&out.stdout));
+        assert_eq!(LaunchdTunProvider::active_utuns(), oracle);
     }
 }

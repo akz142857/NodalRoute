@@ -100,17 +100,24 @@ impl VaultPaths {
 
     // User-mode and launchd lifetimes are independent.
     pub(crate) fn purge_kernel_configs(&self) {
-        self.purge_configs(".runtime.json");
+        self.purge_configs(".runtime.json", None);
     }
 
     pub(crate) fn purge_tun_configs(&self) {
-        self.purge_configs(".tun.json");
+        self.purge_old_tun_configs(None);
     }
 
-    fn purge_configs(&self, suffix: &str) {
+    pub(crate) fn purge_old_tun_configs(&self, keep: Option<&Path>) {
+        self.purge_configs(".tun.json", None);
+        self.purge_configs(".tun-exit.json", keep);
+    }
+
+    fn purge_configs(&self, suffix: &str, keep: Option<&Path>) {
         if let Ok(entries) = fs::read_dir(&self.run_dir) {
             for entry in entries.flatten() {
-                if entry.file_name().to_string_lossy().ends_with(suffix) {
+                if entry.file_name().to_string_lossy().ends_with(suffix)
+                    && Some(entry.path().as_path()) != keep
+                {
                     let _ = fs::remove_file(entry.path());
                 }
             }

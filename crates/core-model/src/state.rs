@@ -90,6 +90,15 @@ pub enum TunState {
     },
 }
 
+/// A live launchd job can outlast its interface or stop serving traffic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunIssue {
+    Identity,
+    Interface,
+    Unresponsive,
+}
+
 /// Single authoritative snapshot pushed from Rust orchestrator to Tauri UI & CLI.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeSnapshot {
@@ -108,6 +117,15 @@ pub struct RuntimeSnapshot {
     pub active_kernel_id: Option<String>,
     /// True only when sing-box process is alive AND clash_api probe passed.
     pub kernel_ready: bool,
+    /// A managed TUN has its own authenticated controller and mixed inbound.
+    /// It never implies a running user-mode child.
+    #[serde(default)]
+    pub tun_proxy_ready: bool,
+    #[serde(default)]
+    pub tun_issue: Option<TunIssue>,
+    /// macOS unscoped resolver readback. Not evidence about per-app DoH.
+    #[serde(default)]
+    pub tun_dns_ready: Option<bool>,
     /// True when at least one inbound path (system proxy or TUN) is actively routing OS traffic.
     pub traffic_routed: bool,
     pub last_error: Option<crate::error::RouteError>,
@@ -126,6 +144,9 @@ impl Default for RuntimeSnapshot {
             active_profile_id: None,
             active_kernel_id: None,
             kernel_ready: false,
+            tun_proxy_ready: false,
+            tun_issue: None,
+            tun_dns_ready: None,
             traffic_routed: false,
             last_error: None,
             updated_at: Utc::now(),

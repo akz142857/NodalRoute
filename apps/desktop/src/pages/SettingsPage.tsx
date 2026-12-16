@@ -245,7 +245,7 @@ function SettingsPage({ entry, onClose, profiles, activeProfileId, tunActive, pr
     dns: <DnsSettings {...editor} />,
     sniff: <SniffSettings {...editor} />,
     bypass: <BypassSettings {...editor} active={proxyActive} />,
-    chain: <ChainSettings {...editor} profileId={activeProfileId} savedRules={initial?.chain_proxies} />,
+    chain: <ChainSettings key={activeProfileId} {...editor} profileId={activeProfileId} savedRules={initial?.chain_proxies} />,
     backup: <BackupSettings {...editor} password={password} setPassword={setPassword} dirty={dirty}
       busy={busy} setBusy={setSyncBusy} onNotify={onNotify} onRestore={async () => {
         const fresh = await api.getSettings();

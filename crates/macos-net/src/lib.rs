@@ -188,6 +188,19 @@ impl<B: SystemProxyBackend> SystemProxyController<B> {
             pairs.push((current.clone(), target));
         }
 
+        // Even a same-port handoff must verify ownership above. Skip the
+        // write only once all live proxy settings match the intended target.
+        if require_ownership
+            && pairs
+                .iter()
+                .all(|(current, target)| ledger::proxy_settings_match(current, target))
+        {
+            return Ok(pairs
+                .into_iter()
+                .map(|(_, target)| target.service_name)
+                .collect());
+        }
+
         // A change to the selected services must keep ownership records for the other services.
         if let Some(previous) = &existing_ledger {
             records.extend(
@@ -306,7 +319,26 @@ impl<B: SystemProxyBackend> SystemProxyController<B> {
         }
     }
 
-    /// Restores only fields still owned by NodalRoute; surfaces conflicts without overwriting external tools.
+    /// Adopt only an unchanged lease pointing at the authenticated TUN listener.
+    /// No system writes. Keep the original ledger for the eventual stop.
+    pub fn resume_tun_proxy(&self, path: &Path, port: u16) -> RouteResult<Option<Vec<String>>> {
+        let Some(ledger) = ledger::load_ledger(path)? else {
+            return Ok(None);
+        };
+        if port == 0 || !ledger.services.iter().all(|record| {
+            let written = &record.written;
+            let expected = build_managed_proxy_target(written, port, &written.bypass_domains);
+            record.service_id == written.service_id
+                && record.service_id == record.original.service_id
+                && record.service_name == written.service_name
+                && ledger::endpoints_match(written, &expected)
+        }) || !doctor::owned(&ledger, &self.backend.list_services()?) {
+            return Ok(None);
+        }
+        Ok(Some(ledger.services.into_iter().map(|s| s.service_name).collect()))
+    }
+
+    /// Restore only fields still owned by NodalRoute and surface conflicts.
     pub fn restore_from_ledger(&self, ledger_path: &Path) -> RouteResult<RecoveryReport> {
         self.restore_checked(ledger_path, None)
     }
@@ -525,6 +557,25 @@ mod tests {
             bypass_domains: vec!["*.corp.internal".into()],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn resume_requires_unchanged_live_settings_and_the_verified_port() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("ledger.json");
+        let services = Arc::new(Mutex::new(vec![sample_wifi_with_pac()]));
+        let controller = SystemProxyController::new(MockBackend {
+            services: services.clone(), drop_socks_on_write: false,
+        });
+        assert_eq!(controller.resume_tun_proxy(&path, 7891).unwrap(), None);
+        controller.enable_system_proxy(&path, &["Wi-Fi".into()], 7891).unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        assert_eq!(controller.resume_tun_proxy(&path, 7891).unwrap(), Some(vec!["Wi-Fi".into()]));
+        assert_eq!(controller.resume_tun_proxy(&path, 7890).unwrap(), None);
+        services.lock().unwrap()[0].socks_port = Some(7890);
+        assert_eq!(controller.resume_tun_proxy(&path, 7891).unwrap(), None);
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        assert_eq!(services.lock().unwrap()[0].socks_port, Some(7890));
     }
 
     #[test]

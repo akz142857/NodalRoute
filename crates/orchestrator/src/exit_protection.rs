@@ -5,6 +5,8 @@ use chrono::DateTime;
 pub use singbox_compiler::exit_protection::{Mode, PathKind, Policy, Prediction, Service};
 use singbox_compiler::exit_protection::{install, mode_name, predict};
 
+mod live_tun;
+
 const FILE: &str = "ai-exit-policy.json";
 const LEASE_SECONDS: i64 = 300;
 
@@ -17,6 +19,7 @@ pub(super) struct Plan {
     predictions: [Vec<Prediction>; 3],
     nonce: Option<String>,
     indexes: Vec<usize>,
+    pub(super) live_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -31,10 +34,10 @@ impl Plan {
         &mut self,
         tx: broadcast::Sender<Denial>,
     ) -> Option<singbox_manager::telemetry::LogObserver> {
-        if self.indexes.is_empty() {
+        if self.indexes.is_empty() || self.policy.mode == Mode::Notify {
             return None;
         }
-        let indexes = std::mem::take(&mut self.indexes);
+        let indexes = self.indexes.clone();
         let mut policy = self.policy.clone();
         // Long lived TUN sessions never contain a temporary access alias.
         if policy.mode == Mode::Confirm && self.nonce.is_none() {
@@ -101,12 +104,67 @@ impl Plan {
             policy,
             nonce,
             indexes: Vec::new(),
+            live_path: None,
             predictions: predict(doc),
         }
     }
 
+    fn mode_registration() -> Value {
+        serde_json::json!({"type":"logical","mode":"and","action":"reject",
+            "rules":[{"clash_mode":"rule"},{"clash_mode":"direct"},{"clash_mode":"global"}]})
+    }
+
+    // Reconstruct the pre-guard route table from this session, never from a
+    // subscription that may have changed. Only accept an exact round trip,
+    // including guard placement and the indexes used by the denial observer.
+    pub(super) fn recover_tun(mut doc: Value, policy: Policy, run_dir: &Path) -> Option<Self> {
+        let sets = doc.pointer("/route/rule_set").cloned();
+        let live = sets.as_ref().and_then(Value::as_array).is_some_and(|list| {
+            list.iter()
+                .any(|s| s["tag"] == singbox_compiler::exit_protection::TUN_GUARD)
+        });
+        let live_path = if live {
+            let path = live_tun::path(
+                run_dir,
+                doc.pointer("/experimental/clash_api/secret")?.as_str()?,
+            );
+            let file: Value = vault::load_json_or_default(&path).ok()?;
+            if file != live_tun::domains(&policy) {
+                return None;
+            }
+            doc["route"]["rule_set"].as_array_mut()?.pop()?;
+            Some(path)
+        } else {
+            None
+        };
+        let register = Self::needs_mode_registration(&doc);
+        let rules = doc.pointer_mut("/route/rules")?.as_array_mut()?;
+        let installed = rules.clone();
+        if register && rules.pop()? != Self::mode_registration() {
+            return None;
+        }
+        if live {
+            if rules.len() < 2 {
+                return None;
+            }
+            rules.drain(..2);
+        }
+        rules.retain(|rule| !singbox_compiler::exit_protection::is_tun_guard(rule));
+        let mut plan = Self::prepare(&doc, policy, true);
+        plan.live_path = live_path;
+        plan.install(&mut doc).ok()?;
+        if doc.pointer("/route/rule_set") != sets.as_ref() {
+            return None;
+        }
+        (doc["route"]["rules"].as_array()? == &installed).then_some(plan)
+    }
+
     pub(super) fn install(&mut self, doc: &mut Value) -> RouteResult<()> {
-        self.indexes = install(doc, &self.policy, self.nonce.as_deref())?;
+        self.indexes = if let Some(path) = &self.live_path {
+            singbox_compiler::exit_protection::install_live_tun(doc, path)?
+        } else {
+            install(doc, &self.policy, self.nonce.as_deref())?
+        };
         // sing-box accepts but ignores changes to unregistered modes. After
         // reloading in Direct/Global, Rule may no longer be registered.
         // This unsatisfiable rule registers modes without changing forwarding.
@@ -115,10 +173,7 @@ impl Plan {
                 .pointer_mut("/route/rules")
                 .and_then(Value::as_array_mut)
         {
-            rules.push(
-                serde_json::json!({"type":"logical","mode":"and","action":"reject",
-                "rules":[{"clash_mode":"rule"},{"clash_mode":"direct"},{"clash_mode":"global"}]}),
-            );
+            rules.push(Self::mode_registration());
         }
         Ok(())
     }
@@ -136,6 +191,19 @@ impl Plan {
             "direct" => Some(RoutingMode::Direct),
             _ => None,
         }
+    }
+
+    pub(super) async fn ensure_mode(
+        client: &ClashApiClient,
+        desired: RoutingMode,
+    ) -> Option<RoutingMode> {
+        if Self::live_mode(client).await? != desired {
+            client.set_mode(desired).await.ok()?;
+            if Self::live_mode(client).await? != desired {
+                return None;
+            }
+        }
+        Some(desired)
     }
 
     pub(super) fn needs_mode_registration(doc: &Value) -> bool {
@@ -200,6 +268,7 @@ pub struct Status {
     pub revision: u64,
     pub routing_mode: RoutingMode,
     pub tun: bool,
+    pub tun_live_policy: bool,
     pub lease: Option<Lease>,
     pub domains: std::collections::BTreeMap<Service, &'static [&'static str]>,
     pub uncertain: bool,
@@ -258,9 +327,11 @@ impl OrchestratorData {
             revision: self.snapshot.revision,
             routing_mode,
             tun,
+            tun_live_policy: tun && plan.is_some_and(|p| p.live_path.is_some()),
             domains: Service::ALL.into_iter().map(|s| (s, s.domains())).collect(),
             lease: state.lease,
-            uncertain: state.uncertain || (tun && (plan.is_none() || state.tun_unverified)),
+            uncertain: state.uncertain || self.snapshot.tun_issue.is_some()
+                || (tun && (plan.is_none() || state.tun_unverified)),
         }
     }
 }
@@ -288,6 +359,10 @@ impl Orchestrator {
             }
             if data.snapshot.revision != revision {
                 return Err(error("网络状态已变化，请重新确认。"));
+            }
+            if matches!(data.snapshot.tun, TunState::Active { .. }) {
+                drop(data);
+                return self.update_tun_policy(policy, reload).await;
             }
             if !matches!(
                 data.snapshot.tun,
@@ -447,5 +522,77 @@ impl Orchestrator {
         self.notify_eval_auto_locked(&data);
         self.publish_locked(&mut data);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    // Completeness counterexample: a user rule with the guard's shape is
+    // stripped, the reinstall differs, and recovery fails closed.
+    #[test]
+    fn guard_lookalike_user_rule_fails_closed() {
+        let policy = Policy {
+            mode: Mode::Block,
+            ..Default::default()
+        };
+        let mut doc = json!({
+            "outbounds":[{"type":"direct","tag":"d"},{"type":"socks","tag":"p"}],
+            "route":{"final":"p","rules":[
+                {"type":"logical","mode":"and","action":"reject",
+                 "rules":[{"domain_regex":[r"(?i)(^|\.)(example)\.*$"]}]},
+                {"clash_mode":"direct","outbound":"d"}
+            ]}
+        });
+        let mut plan = Plan::prepare(&doc, policy.clone(), true);
+        plan.install(&mut doc).unwrap();
+        assert!(Plan::recover_tun(doc, policy, Path::new(".")).is_none());
+    }
+
+    #[test]
+    fn recover_only_matching_tun_rules_and_pre_guard_predictions() {
+        for mode in [Mode::Notify, Mode::Confirm, Mode::Block] {
+            for initial in ["rule", "global", "direct"] {
+                let policy = Policy {
+                    mode,
+                    ..Default::default()
+                };
+                let mut doc = json!({
+                    "experimental":{"clash_api":{"default_mode":initial}},
+                    "outbounds":[{"type":"direct","tag":"d"},{"type":"socks","tag":"p"}],
+                    "route":{"final":"p","rules":[
+                        {"domain":["blocked.invalid"],"action":"reject"},
+                        {"clash_mode":"direct","outbound":"d"},
+                        {"clash_mode":"global","outbound":"p"}
+                    ]}
+                });
+                let mut original = Plan::prepare(&doc, policy.clone(), true);
+                original.install(&mut doc).unwrap();
+                let recovered =
+                    Plan::recover_tun(doc.clone(), policy.clone(), Path::new(".")).unwrap();
+                assert_eq!(recovered.predictions, original.predictions);
+                assert_eq!(recovered.indexes, original.indexes);
+                assert!(recovered.nonce.is_none());
+                if mode != Mode::Notify {
+                    assert!(
+                        Plan::recover_tun(doc.clone(), Policy::default(), Path::new(".")).is_none()
+                    );
+                    let i = original.indexes[0];
+                    let mut reordered = doc.clone();
+                    reordered["route"]["rules"]
+                        .as_array_mut()
+                        .unwrap()
+                        .swap(0, i);
+                    assert!(Plan::recover_tun(reordered, policy.clone(), Path::new(".")).is_none());
+                    doc["route"]["rules"].as_array_mut().unwrap().remove(i);
+                    assert!(Plan::recover_tun(doc, policy, Path::new(".")).is_none());
+                } else if initial != "rule" {
+                    doc["route"]["rules"].as_array_mut().unwrap().pop();
+                    assert!(Plan::recover_tun(doc, policy, Path::new(".")).is_none());
+                }
+            }
+        }
     }
 }

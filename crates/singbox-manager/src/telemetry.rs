@@ -130,8 +130,7 @@ pub fn spawn_ws_telemetry(
     spawn_observed_telemetry(client, tx, None)
 }
 
-/// A privileged session has a separate lifetime and no user telemetry feed.
-/// Never forward its log records or attach traffic and memory listeners here.
+/// A privileged session has a separate lifetime. Its logs stay private.
 pub fn observe_only(
     client: &ClashApiClient,
     tx: broadcast::Sender<TelemetryEvent>,
@@ -149,23 +148,35 @@ pub fn observe_only(
 pub fn spawn_observed_telemetry(
     client: &ClashApiClient,
     tx: broadcast::Sender<TelemetryEvent>,
-    mut observer: Option<LogObserver>,
+    observer: Option<LogObserver>,
 ) -> Vec<tokio::task::JoinHandle<()>> {
     let level = if observer.is_some() { "debug" } else { "info" };
-    let streams = [
-        (Stream::Traffic, client.ws_url("/traffic")),
-        (Stream::Memory, client.ws_url("/memory")),
-        (
-            Stream::Logs,
-            format!("{}&level={level}", client.ws_url("/logs")),
-        ),
-    ];
-    let addr = client.base_url().trim_start_matches("http://");
-    streams
+    let mut tasks = spawn_metrics(client, tx.clone());
+    tasks.push(tokio::spawn(listen(
+        Stream::Logs,
+        format!("{}&level={level}", client.ws_url("/logs")),
+        tx,
+        client.base_url().trim_start_matches("http://").to_owned(),
+        observer,
+    )));
+    tasks
+}
+
+/// Aggregate counters only. Never subscribe the TUN UI to privileged logs.
+pub fn spawn_metrics(
+    client: &ClashApiClient,
+    tx: broadcast::Sender<TelemetryEvent>,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    [(Stream::Traffic, "/traffic"), (Stream::Memory, "/memory")]
         .into_iter()
-        .map(|(stream, url)| {
-            let tap = if matches!(stream, Stream::Logs) { observer.take() } else { None };
-            tokio::spawn(listen(stream, url, tx.clone(), addr.to_owned(), tap))
+        .map(|(stream, path)| {
+            tokio::spawn(listen(
+                stream,
+                client.ws_url(path),
+                tx.clone(),
+                String::new(),
+                None,
+            ))
         })
         .collect()
 }

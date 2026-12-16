@@ -161,17 +161,16 @@ impl SystemProxyBackend for NativeSystemProxyBackend {
         })?;
         let mut server = wide(&raw.server)?;
         let mut bypass = wide(&raw.bypass)?;
-        let mut pac = wide(target.pac_url.as_deref().unwrap_or(""))?;
+        // Only toggle the PAC flag. Leave the existing URL intact, including
+        // the distinction between no URL and an invalid empty URL.
         let mut options = [
             option(INTERNET_PER_CONN_FLAGS),
             option(INTERNET_PER_CONN_PROXY_SERVER),
             option(INTERNET_PER_CONN_PROXY_BYPASS),
-            option(INTERNET_PER_CONN_AUTOCONFIG_URL),
         ];
         options[0].Value.dwValue = raw.flags;
         options[1].Value.pszValue = server.as_mut_ptr();
         options[2].Value.pszValue = bypass.as_mut_ptr();
-        options[3].Value.pszValue = pac.as_mut_ptr();
         let mut request = list(&mut options);
         if current != Some(&query()?) {
             return Err(RouteError::new(
@@ -179,7 +178,7 @@ impl SystemProxyBackend for NativeSystemProxyBackend {
                 "WinINet settings changed externally",
             ));
         }
-        // SAFETY: options and all three NUL-terminated strings outlive this synchronous write.
+        // SAFETY: options and both NUL-terminated strings outlive this synchronous write.
         unsafe {
             if InternetSetOptionW(
                 null(),
@@ -192,7 +191,11 @@ impl SystemProxyBackend for NativeSystemProxyBackend {
                     FailureStage::SystemProxyWrite,
                     "WinINet update failed",
                 )
-                .with_detail(std::io::Error::last_os_error().to_string()));
+                .with_detail(format!(
+                    "{} (option {})",
+                    std::io::Error::last_os_error(),
+                    request.dwOptionError
+                )));
             }
             InternetSetOptionW(null(), INTERNET_OPTION_SETTINGS_CHANGED, null(), 0);
             InternetSetOptionW(null(), INTERNET_OPTION_REFRESH, null(), 0);

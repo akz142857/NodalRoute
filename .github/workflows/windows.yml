@@ -37,6 +37,7 @@ jobs:
           cache: pnpm
           cache-dependency-path: apps/desktop/pnpm-lock.yaml
       - name: Build Windows installer
+        id: build
         run: |
           pnpm --dir apps/desktop install --frozen-lockfile
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -46,8 +47,9 @@ jobs:
           $env:NODALROUTE_TEST_ARCHIVE = Join-Path $env:RUNNER_TEMP 'sing-box.zip'
           curl.exe --fail --location --retry 3 -o "$env:NODALROUTE_TEST_ARCHIVE" https://github.com/SagerNet/sing-box/releases/download/v1.14.9/sing-box-1.14.9-windows-amd64.zip
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo test --locked --release --lib --bins -p macos-net -p sync-backup -p singbox-manager -p nodalroute-desktop -- --include-ignored --skip signed_windows_installer --test-threads=1
+          cargo test --locked --release --no-fail-fast --lib --bins -p macos-net -p sync-backup -p singbox-manager -p nodalroute-desktop -- --include-ignored --skip signed_windows_installer --test-threads=1
       - name: Install, verify WebView2, test signed NSIS restart and uninstall
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: ./scripts/test-windows.ps1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

@@ -279,7 +279,7 @@ impl<B: SystemProxyBackend> SystemProxyController<B> {
                 })?;
             if !ledger::proxy_settings_match(before, live) {
                 #[cfg(windows)]
-                if !ledger::proxy_settings_match(_written, live) {
+                if _written.wininet.is_some() && !ledger::proxy_settings_match(_written, live) {
                     return Err(RouteError::new(FailureStage::Rollback, "Windows proxy changed externally"));
                 }
                 let mut target = before.clone();

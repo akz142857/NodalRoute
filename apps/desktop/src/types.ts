@@ -1209,3 +1209,22 @@ export interface NetworkCommandResult {
   detail: string | null;
   generated_at: string;
 }
+
+export type ExitService = "openai" | "claude" | "gemini" | "antigravity";
+export type ExitPolicy = {
+  mode: "notify" | "confirm" | "block";
+  services: ExitService[];
+};
+export type ExitPath = "proxy" | "direct" | "mixed" | "unknown" | "rejected";
+export interface ExitStatus {
+  policy: ExitPolicy;
+  applied: ExitPolicy | null;
+  paths: { service: ExitService; host: string; path: ExitPath }[];
+  route: number;
+  revision: number;
+  routing_mode: RoutingMode;
+  tun: boolean;
+  lease: {service: ExitService; until: string} | null;
+  domains: Record<ExitService, string[]>;
+  uncertain: boolean;
+}

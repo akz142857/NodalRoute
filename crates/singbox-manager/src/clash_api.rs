@@ -503,6 +503,26 @@ impl ClashApiClient {
             RoutingMode::Global => "global",
             RoutingMode::Direct => "direct",
         };
+        self.set_named_mode(mode_str).await
+    }
+
+    pub async fn current_mode(&self) -> RouteResult<String> {
+        let response = self
+            .http
+            .get(format!("{}/configs", self.base_url))
+            .bearer_auth(&self.secret)
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|_| RouteError::new(FailureStage::ApiProbe, "Cannot verify routing mode"))?;
+        let config: Value = read_json(response, 65536, "Invalid routing mode response").await?;
+        config["mode"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| RouteError::new(FailureStage::ApiProbe, "Missing routing mode"))
+    }
+
+    pub async fn set_named_mode(&self, mode_str: &str) -> RouteResult<()> {
         let resp = self
             .http
             .patch(format!("{}/configs", self.base_url))
@@ -519,6 +539,9 @@ impl ClashApiClient {
                 FailureStage::ApiProbe,
                 format!("Mode update rejected with HTTP {}", resp.status()),
             ));
+        }
+        if !self.current_mode().await?.eq_ignore_ascii_case(mode_str) {
+            return Err(RouteError::new(FailureStage::ApiProbe, "内核未确认分流模式，请检查配置。"));
         }
         Ok(())
     }

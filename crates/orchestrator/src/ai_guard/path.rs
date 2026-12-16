@@ -58,11 +58,21 @@ fn permits_https_probe(rule: &Value) -> bool {
     if rule["invert"] == true {
         return false;
     }
+    // Confirm mode groups equivalent non-Rule branches. An OR is
+    // ineligible only if every alternative is, an AND if any one is.
+    if rule["type"] == "logical" && let Some(parts) = rule["rules"].as_array() {
+        return !parts.is_empty() && match rule["mode"].as_str() {
+            Some("or") => parts.iter().all(permits_https_probe),
+            Some("and") => parts.iter().any(permits_https_probe),
+            _ => false,
+        };
+    }
     matches!(rule["action"].as_str(), Some("sniff" | "hijack-dns"))
+        || rule["clash_mode"].as_str().is_some_and(|m| m.starts_with("nr-"))
         || matches!(rule["clash_mode"].as_str(), Some("direct" | "global"))
         || rule["protocol"] == "quic"
         || (rule["ip_is_private"] == true && simple_destination("ip_is_private"))
-        || (rule["outbound"] == "direct"
+        || ((rule["outbound"] == "direct" || rule["outbound"].is_null())
             && simple_destination("ip_cidr")
             && rule["ip_cidr"] == serde_json::json!(["100.64.0.0/10", "fd7a:115c:a1e0::/48"]))
 }
@@ -186,24 +196,8 @@ pub(super) fn bindings(
 }
 
 async fn live(client: &ClashApiClient) -> Option<ProxiesSnapshot> {
-    let http = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(2))
-        .build()
-        .ok()?;
-    let mode = http
-        .get(format!("{}/configs", client.base_url()))
-        .bearer_auth(client.secret())
-        .send()
-        .await
-        .ok()?
-        .error_for_status()
-        .ok()?
-        .json::<Value>()
-        .await
-        .ok()?;
-    if !mode["mode"].as_str()?.eq_ignore_ascii_case("rule") {
+    let mode = tokio::time::timeout(Duration::from_secs(2), client.current_mode()).await.ok()?.ok()?;
+    if !mode.eq_ignore_ascii_case("rule") {
         return None;
     }
     client.get_proxies().await.ok()

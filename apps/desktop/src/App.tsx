@@ -15,6 +15,7 @@ import {
   Search,
   Settings,
   ShieldCheck,
+  ShieldHalf,
 } from "lucide-react";
 import { api, formatBytes, formatError } from "./api";
 import type {
@@ -30,6 +31,7 @@ import type {
   TailscaleStatusReport,
 } from "./types";
 import { OverviewPage } from "./pages/OverviewPage";
+import { useExitProtection } from "./exitProtection";
 import { useRouteBuddy } from "./buddies";
 import { SidebarLogo } from "./components/SidebarLogo";
 import type { ActivitySubtab } from "./pages/ActivityPage";
@@ -74,6 +76,7 @@ const ActivityPage = lazy(() =>
   import("./pages/ActivityPage").then((m) => ({ default: m.ActivityPage })),
 );
 const SettingsPage = lazy(() => import("./pages/SettingsPage"));
+const ExitProtectionPage = lazy(() => import("./pages/ExitProtectionPage"));
 const BuddiesPage = lazy(() => import("./pages/BuddiesPage"));
 const BuddyIcon = lazy(() => import("./components/BuddyIcon"));
 
@@ -113,6 +116,7 @@ const mainNavItems = [
   { key: "diagnostics", label: "网络检测", kbd: "⌘5", icon: <ShieldCheck className="h-4 w-4" /> },
   { key: "local", label: "本地网络", kbd: "⌘6", icon: <Radar className="h-4 w-4" /> },
   { key: "activity", label: "网络活动", kbd: "⌘7", icon: <Activity className="h-4 w-4" /> },
+  { key: "exit", label: "AI 出口保护", kbd: "⌘9", icon: <ShieldHalf className="h-4 w-4" /> },
 ] as const;
 
 const buddyTab = { key: "buddies", label: "路由伙伴", kbd: "⌘8" } as const;
@@ -143,6 +147,7 @@ export default function App() {
     diagnostics: false,
     local: false,
     activity: false,
+    exit: false,
     buddies: false,
   });
   const goTab = useCallback((next: NavKey) => {
@@ -150,6 +155,7 @@ export default function App() {
     setVisitedTabs((prev) => (prev[next] ? prev : { ...prev, [next]: true }));
   }, []);
   const [snapshot, setSnapshot] = useRuntimeSnapshot();
+  const protection = useExitProtection(snapshot, nav === "exit");
   const [profiles, setProfiles] = useState<ProfileMeta[]>([]);
   const [overrides, setOverrides] = useState<OverrideLayer[]>([]);
   const [kernels, setKernels] = useState<KernelVersionRecord[]>([]);
@@ -780,6 +786,9 @@ export default function App() {
                   <span className="flex items-center gap-2.5">
                     {item.icon}
                     {tr(item.label)}
+                    {item.key === "exit" && protection.attention && (
+                      <span aria-label={tr("出口需要关注")} className="size-1.5 rounded-full bg-[var(--ds-amber)]" />
+                    )}
                   </span>
                   <span
                     className={`mono text-[10px] transition-opacity ${
@@ -1036,6 +1045,14 @@ export default function App() {
                   onSnapshotUpdate={setSnapshot}
                   onNotify={notify}
                 />
+              </div>
+            )}
+
+            {nav === "exit" && (
+              <div className={pageScrollClass}>
+                <ExitProtectionPage protection={protection} snapshot={snapshot}
+                  onRules={() => handleMode("rule")} onProxies={() => goTab("proxies")}
+                  onOverview={() => goTab("overview")} />
               </div>
             )}
 

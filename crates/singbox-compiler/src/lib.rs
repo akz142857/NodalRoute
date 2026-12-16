@@ -325,30 +325,8 @@ fn apply_structured_settings(
     Ok(())
 }
 
-pub const CORE_AI_DOMAINS: &[&str] = &[
-    // Anthropic / Claude
-    "anthropic.com",
-    "claude.ai",
-    "claude.com",
-    "claudeusercontent.com",
-    // OpenAI / ChatGPT / Codex
-    "openai.com",
-    "chatgpt.com",
-    "oaistatic.com",
-    "oaiusercontent.com",
-    // Google Gemini
-    "gemini.google.com",
-    "aistudio.google.com",
-    "generativelanguage.googleapis.com",
-    "deepmind.google",
-    "labs.google",
-    // Google Antigravity
-    "antigravity.google",
-    "cloudcode-pa.googleapis.com",
-    "daily-cloudcode-pa.googleapis.com",
-    "autopush-cloudcode-pa.googleapis.com",
-    "oauth2.googleapis.com",
-];
+pub mod exit_protection;
+pub use exit_protection::CORE_AI_DOMAINS;
 
 // All injected routing policies must agree on where the mode switches live.
 // Otherwise a private-address exception can make a later pass insert its

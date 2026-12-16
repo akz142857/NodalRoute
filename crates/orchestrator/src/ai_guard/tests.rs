@@ -64,6 +64,18 @@ fn shared_nested_and_interrupting_owners_are_ineligible() {
     let ok =
         |v: &serde_json::Value| path::bindings(v, "dedicated", &["A".into(), "B".into()]).is_some();
     assert!(ok(&base));
+    let mut guarded = base.clone();
+    guarded["route"]["rules"].as_array_mut().unwrap().insert(
+        0, json!({"clash_mode":"direct","outbound":"direct"}),
+    );
+    let policy = crate::exit_protection::Policy {
+        mode: crate::exit_protection::Mode::Confirm,
+        ..Default::default()
+    };
+    singbox_compiler::exit_protection::install(&mut guarded, &policy, Some("test")).unwrap();
+    assert!(ok(&guarded));
+    guarded["route"]["rules"][1]["rules"][0]["clash_mode"] = json!("rule");
+    assert!(!ok(&guarded));
     for (pointer, change) in [
         ("/outbounds/2/type", json!("urltest")),
         ("/outbounds/0/type", json!("selector")),
@@ -212,7 +224,7 @@ async fn real_selector_switch_rollback_and_manual_override() {
         .await
         .unwrap();
     let mut settings = app.get_settings().await;
-    settings.mixed_port = 0;
+    settings.mixed_port = singbox_manager::allocate_loopback_port().unwrap();
     settings.ai_core_stability = false;
     settings.sniff.enabled = false;
     app.update_settings(settings).await.unwrap();

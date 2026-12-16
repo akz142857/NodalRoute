@@ -102,6 +102,7 @@ enum Stream {
     Traffic,
     Memory,
     Logs,
+    ObserveOnly,
 }
 
 fn parse_metric(stream: Stream, bytes: &[u8]) -> Option<TelemetryEvent> {
@@ -114,28 +115,58 @@ fn parse_metric(stream: Stream, bytes: &[u8]) -> Option<TelemetryEvent> {
             let Memory { inuse } = serde_json::from_slice(bytes).ok()?;
             Some(TelemetryEvent::Memory { inuse })
         }
-        Stream::Logs => None,
+        Stream::Logs | Stream::ObserveOnly => None,
     }
 }
 
 /// Each stream has its own socket and retry delay. Do not block traffic or
 /// memory behind logs. The orchestrator aborts these tasks on kernel detach.
+pub type LogObserver = Box<dyn FnMut(&str) + Send>;
+
 pub fn spawn_ws_telemetry(
     client: &ClashApiClient,
     tx: broadcast::Sender<TelemetryEvent>,
 ) -> Vec<tokio::task::JoinHandle<()>> {
+    spawn_observed_telemetry(client, tx, None)
+}
+
+/// A privileged session has a separate lifetime and no user telemetry feed.
+/// Never forward its log records or attach traffic and memory listeners here.
+pub fn observe_only(
+    client: &ClashApiClient,
+    tx: broadcast::Sender<TelemetryEvent>,
+    observer: LogObserver,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(listen(
+        Stream::ObserveOnly,
+        format!("{}&level=debug", client.ws_url("/logs")),
+        tx,
+        String::new(),
+        Some(observer),
+    ))
+}
+
+pub fn spawn_observed_telemetry(
+    client: &ClashApiClient,
+    tx: broadcast::Sender<TelemetryEvent>,
+    mut observer: Option<LogObserver>,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    let level = if observer.is_some() { "debug" } else { "info" };
     let streams = [
         (Stream::Traffic, client.ws_url("/traffic")),
         (Stream::Memory, client.ws_url("/memory")),
         (
             Stream::Logs,
-            format!("{}&level=info", client.ws_url("/logs")),
+            format!("{}&level={level}", client.ws_url("/logs")),
         ),
     ];
     let addr = client.base_url().trim_start_matches("http://");
     streams
         .into_iter()
-        .map(|(stream, url)| tokio::spawn(listen(stream, url, tx.clone(), addr.to_owned())))
+        .map(|(stream, url)| {
+            let tap = if matches!(stream, Stream::Logs) { observer.take() } else { None };
+            tokio::spawn(listen(stream, url, tx.clone(), addr.to_owned(), tap))
+        })
         .collect()
 }
 
@@ -144,6 +175,7 @@ async fn listen(
     url: String,
     tx: broadcast::Sender<TelemetryEvent>,
     api_addr: String,
+    mut observer: Option<LogObserver>,
 ) {
     let mut retry = 1;
     loop {
@@ -167,8 +199,19 @@ async fn listen(
                         if msg.is_close() { break; }
                         if !msg.is_text() && !msg.is_binary() { continue; }
                         let bytes = msg.into_data();
-                        if matches!(stream, Stream::Logs) {
+                        if matches!(stream, Stream::Logs | Stream::ObserveOnly) {
                             let Ok(log) = serde_json::from_slice::<WireLog>(&bytes) else { continue; };
+                            if let Some(tap) = &mut observer {
+                                if log.payload.ends_with(" => reject") || log.payload.contains("inbound connection to ") {
+                                    tap(&log.payload);
+                                }
+                                // Preserve the existing UI log level. Debug lines are
+                                // inspected transiently, never added to the IPC queue.
+                                if matches!(stream, Stream::ObserveOnly) || matches!(log.level.as_str(), "debug" | "trace") {
+                                    retry = 1;
+                                    continue;
+                                }
+                            }
                             if batch.entries.is_empty() {
                                 deadline = Instant::now() + Duration::from_millis(120);
                             }
@@ -206,6 +249,7 @@ async fn log_stream_recovers_and_delivers_sparse_events_before_close() {
         format!("ws://{addr}/logs"),
         tx,
         addr.clone(),
+        None,
     ));
     let exchange = async {
         for n in 0..2 {

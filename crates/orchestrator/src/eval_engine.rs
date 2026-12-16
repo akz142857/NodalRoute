@@ -382,7 +382,7 @@ impl Orchestrator {
         service_id: String,
         force: bool,
     ) -> RouteResult<AiServiceDetailReport> {
-        let port = self.active_mixed_port_nonblocking();
+        let port = self.ai_probe_port().await?;
         let (route, exit_ip, cached_geo, cf_cc, cf_colo) = {
             let guard = self.data.read().await;
             let rep = guard.cached_ai_report.as_ref();

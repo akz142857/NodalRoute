@@ -28,6 +28,17 @@ window.snap = {revision: 1, kernel: {status: "stopped"}, system_proxy:{status:"d
   routing_mode:"rule", active_kernel_id:null, last_error:null, updated_at:new Date().toISOString()};
 if (location.search === "?setup") snap.active_profile_id = null;
 window.calls = [];
+window.exitPolicy = {mode:"notify", services:["claude","openai","gemini","antigravity"]};
+window.exitState = () => ({
+  domains:{openai:["openai.com"],claude:["anthropic.com"],gemini:["gemini.google.com"],antigravity:["antigravity.google"]},
+  policy:exitPolicy, applied:snap.kernel_ready ? exitPolicy : null,
+  revision:snap.revision, route:snap.revision, routing_mode:snap.routing_mode, tun:false,
+  uncertain:false, lease:window.exitLease || null,
+  paths:snap.kernel_ready ? ["claude","openai","gemini","antigravity"].map((service,i)=>({
+    service, host:["api.anthropic.com","api.openai.com","generativelanguage.googleapis.com","cloudcode-pa.googleapis.com"][i],
+    path:snap.routing_mode==="direct"?"direct":"proxy"
+  })):[],
+});
 window.isTauri = true;
 window.settings = {
   mixed_port:7890, allow_lan:false, auto_start_kernel:false, auto_restore_on_exit:true,
@@ -69,6 +80,12 @@ window.__TAURI_INTERNALS__ = {
       case "plugin:event|listen": listeners[arg.event] = callbacks[arg.handler]; return arg.handler;
       case "plugin:event|unlisten": return;
       case "get_snapshot": return window.snap;
+      case "exit_protection": return exitState();
+      case "set_exit_protection":
+        if(snap.kernel_ready && !arg.reload) throw Error("reload required");
+        window.exitPolicy = arg.policy; return exitState();
+      case "allow_exit": window.exitLease = {service:arg.service,until:new Date(Date.now()+300000).toISOString()}; return exitState();
+      case "revoke_exit": window.exitLease = null; return exitState();
       case "check_embedded_support": return {version:"1.14.9",accepted:true};
       case "inspect_local_network": return {hostname:"test",routes:[],dns_servers:[],interfaces:[],mitm_check:{status:"ok",summary:"ok"}};
       case "inspect_tailscale": return {installed:false,running:false,conflict_warnings:[],peers:[],self_ips:[]};
@@ -275,6 +292,53 @@ def check_overview_signal(page, capture):
     page.emulate_media(color_scheme="dark", reduced_motion="reduce")
 
 
+def check_exit_guard(page, capture):
+    page.set_viewport_size({"width": 1080, "height": 840})
+    page.goto("https://app.test/")
+    entry = page.locator('aside nav button[aria-keyshortcuts="Meta+9"]')
+    entry.click()
+    expect(page.get_by_role("button", name="提示", exact=True)).to_have_attribute("aria-pressed", "true")
+    expect(page.get_by_role("switch")).to_have_count(4)
+    capture("exit-idle")
+    page.evaluate("""snap = {...snap, revision:2, kernel_ready:true, traffic_routed:true,
+        kernel:{status:"running", pid:42, mixed_port:7890, kernel_version:"v1", started_at:"now"},
+        routing_mode:"direct",system_proxy:{status:"active",services:["Wi-Fi"],mixed_port:7890}};
+        publish("snapshot",snap)""")
+    expect(page.get_by_role("heading", name="存在直连风险 · 仅提示")).to_be_visible()
+    page.get_by_role("button", name="确认", exact=True).click()
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    assert page.evaluate("exitPolicy.mode") == "notify"
+    page.get_by_role("button", name="确认", exact=True).click()
+    page.get_by_role("button", name="应用并重载").click()
+    page.get_by_role("button", name="临时放行 OpenAI", exact=False).click()
+    page.get_by_role("button", name="允许 5 分钟").click()
+    expect(page.get_by_text("已临时放行",exact=True)).to_have_count(1)
+    assert page.evaluate("exitLease.service") == "openai"
+    page.get_by_role("button", name="结束放行").click()
+    expect(page.get_by_role("button", name="临时放行 OpenAI")).to_be_visible()
+    page.emulate_media(color_scheme="dark")
+    page.wait_for_timeout(400)
+    page.evaluate("""publish("exit-denied",{service:"openai",mode:"confirm",at:new Date().toISOString()})""")
+    expect(page.get_by_text("已拦截 OpenAI 连接",exact=False)).to_be_visible()
+    capture("exit-confirm")
+    page.get_by_role("button", name="拦截", exact=True).click()
+    page.get_by_role("button", name="应用并重载").click()
+    expect(page.get_by_role("button", name="临时放行 OpenAI")).to_have_count(0)
+    page.get_by_role("switch", name="Gemini · AI Studio").click()
+    page.get_by_role("button", name="应用并重载").click()
+    expect(page.get_by_role("switch", name="Gemini · AI Studio")).to_have_attribute("aria-checked","false")
+    page.evaluate("localStorage.setItem('nodalroute.language','en')")
+    page.set_viewport_size({"width":880,"height":600})
+    page.reload()
+    expect(entry).to_have_text("AI Exit Guard⌘9")
+    page.keyboard.press("Meta+9")
+    expect(page.get_by_role("heading", name="Waiting for the core")).to_be_visible()
+    capture("exit-en")
+    assert page.locator("main > div:visible").last.evaluate("el=>el.scrollWidth <= el.clientWidth")
+    page.evaluate("localStorage.removeItem('nodalroute.language')")
+
+
 def check_buddies(page, capture):
     page.emulate_media(color_scheme="light", reduced_motion="no-preference")
     page.goto("https://app.test/")
@@ -444,6 +508,7 @@ def smoke(page):
     def nav(key):
         page.keyboard.press("Meta+" + key)
 
+    check_exit_guard(page, capture)
     check_buddies(page, capture)
     check_interface(page, capture)
     check_activity(page, capture)

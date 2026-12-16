@@ -18,6 +18,7 @@ use core_model::{
     SocketsSnapshot, SpeedTestResult, StealthAuditReport, TailscalePingResult,
     TailscaleStatusReport, TlsInspectReport, TracerouteReport,
 };
+use orchestrator::exit_protection::{Policy as ExitPolicy, Service as ExitService, Status as ExitStatus};
 use orchestrator::{DiagnosticBundle, LocalOverviewBundle, Orchestrator};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -615,6 +616,35 @@ async fn get_cached_ai_readiness(
     state: State<'_, AppState>,
 ) -> CmdResult<Option<AiReadinessReport>> {
     Ok(state.orch.get_cached_ai_readiness().await)
+}
+
+#[tauri::command]
+async fn exit_protection(state: State<'_, AppState>) -> CmdResult<ExitStatus> {
+    Ok(state.orch.exit_protection().await)
+}
+
+#[tauri::command]
+async fn set_exit_protection(
+    state: State<'_, AppState>,
+    policy: ExitPolicy,
+    revision: u64,
+    reload: bool,
+) -> CmdResult<ExitStatus> {
+    Ok(state.orch.set_exit_protection(policy, revision, reload).await?)
+}
+
+#[tauri::command]
+async fn allow_exit(
+    state: State<'_, AppState>,
+    route: u64,
+    service: ExitService,
+) -> CmdResult<ExitStatus> {
+    Ok(state.orch.allow_exit(route, service).await?)
+}
+
+#[tauri::command]
+async fn revoke_exit(state: State<'_, AppState>) -> CmdResult<ExitStatus> {
+    Ok(state.orch.revoke_exit().await?)
 }
 
 #[tauri::command]
@@ -1293,6 +1323,10 @@ fn main() {
             run_cloudflare_speedtest,
             probe_ai_readiness,
             get_cached_ai_readiness,
+            exit_protection,
+            set_exit_protection,
+            allow_exit,
+            revoke_exit,
             get_eval_state,
             set_eval_interval,
             get_scoring_policy,
@@ -1371,6 +1405,21 @@ fn main() {
                     let snap = rx.borrow_and_update().clone();
                     let _ = emit_handle.emit("nodalroute://snapshot", snap);
                     reg_tray_sync.request_rebuild();
+                }
+            });
+
+            // No URLs, request contents or raw debug lines cross this boundary.
+            let mut denied = o1.subscribe_exit_denials();
+            let guard_handle = app_handle.clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    match denied.recv().await {
+                        Ok(event) => {
+                            let _ = guard_handle.emit_to("main", "nodalroute://exit-denied", event);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
                 }
             });
 

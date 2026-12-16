@@ -1,4 +1,5 @@
 mod ai_guard;
+pub mod exit_protection;
 mod backup;
 pub mod diagnostics;
 pub mod eval_engine;
@@ -33,7 +34,7 @@ use singbox_compiler::{RuntimeInjection, rule_lab::RuleLabPreview};
 use singbox_manager::{
     ClashApiClient, ManagedKernelProcess, TelemetryEvent, allocate_loopback_port,
     check_latest_singbox_release, download_and_install_singbox, generate_session_secret,
-    inspect_kernel_binary, preflight_check_config, resolve_adaptive_mixed_port, spawn_ws_telemetry,
+    inspect_kernel_binary, preflight_check_config, resolve_adaptive_mixed_port,
 };
 use tokio::sync::{Mutex, Notify, RwLock, broadcast, watch};
 use tun_provider::{LaunchdTunProvider, TunComponentStatus, TunProvider};
@@ -95,6 +96,7 @@ struct OrchestratorData {
     eval_history: eval_engine::StoredEvalHistory,
     consecutive_guard_breaches: u8,
     ai_guard: ai_guard::GuardState,
+    exit: exit_protection::State,
     last_guard_event: Option<core_model::AutoGuardEvent>,
     service_detail_cache: HashMap<String, (std::time::Instant, core_model::AiServiceDetailReport)>,
     local_cache: LocalTelemetryCache,
@@ -210,6 +212,7 @@ pub struct Orchestrator {
     snapshot_tx: watch::Sender<RuntimeSnapshot>,
     snapshot_rx: watch::Receiver<RuntimeSnapshot>,
     events: broadcast::Sender<RuntimeSnapshot>,
+    exit_denials: broadcast::Sender<exit_protection::Denial>,
     telemetry_tx: broadcast::Sender<TelemetryEvent>,
     _telemetry_keepalive: Arc<broadcast::Receiver<TelemetryEvent>>,
     ai_report_tx: broadcast::Sender<core_model::AiReadinessReport>,
@@ -268,6 +271,7 @@ impl Orchestrator {
             rule_check: Arc::new(Mutex::new(())),
             embedded_check: Arc::new(Mutex::new(())),
             data: Arc::new(RwLock::new(OrchestratorData {
+                exit: exit_protection::State::load(&paths)?,
                 paths,
                 state: VaultState {
                     profiles,
@@ -301,6 +305,7 @@ impl Orchestrator {
             snapshot_tx,
             snapshot_rx,
             events,
+            exit_denials: broadcast::channel(16).0,
             telemetry_tx,
             _telemetry_keepalive: Arc::new(telemetry_keepalive),
             ai_report_tx,
@@ -1184,7 +1189,7 @@ impl Orchestrator {
         .map_err(|e| RouteError::new(FailureStage::CompileOverride, e.to_string()))??;
 
         if let Some(bin) = kernel_bin {
-            let candidate = retention::stage(&paths.run_dir, &output, retention::Sink::Inherit)?;
+            let candidate = retention::stage(&paths.run_dir, &output, retention::Sink::Inherit, None)?;
             preflight_check_config(&bin, candidate.path()).await?;
         }
 
@@ -1688,6 +1693,7 @@ impl Orchestrator {
 
     pub async fn enable_system_proxy(&self, services: Vec<String>) -> RouteResult<RuntimeSnapshot> {
         let _op = self.op_lock.lock().await;
+        self.revoke_exit_locked().await?;
         let (kernel_ready, ledger_path, mixed_port, bypass_domains) = {
             let guard = self.data.read().await;
             let live_port = match &guard.snapshot.kernel {
@@ -1750,6 +1756,7 @@ impl Orchestrator {
 
     pub async fn disable_system_proxy(&self) -> RouteResult<(RuntimeSnapshot, RecoveryReport)> {
         let _op = self.op_lock.lock().await;
+        let _ = self.revoke_exit_locked().await;
         let result = self.restore_proxy_locked().await;
         let mut guard = self.data.write().await;
         guard.snapshot.last_error = result.as_ref().err().cloned();
@@ -1843,6 +1850,7 @@ impl Orchestrator {
         &self,
         launch: fn(&Path, &Path, &Path) -> RouteResult<TunState>,
     ) -> RouteResult<RuntimeSnapshot> {
+        self.revoke_exit_locked().await?;
         let result = self.start_tun_locked(launch).await;
         let mut guard = self.data.write().await;
         match result {
@@ -1959,6 +1967,7 @@ impl Orchestrator {
             routing_mode: current_mode,
         };
 
+        let tun_client = ClashApiClient::new(&rt_inj.clash_api_addr, rt_inj.clash_api_secret.clone())?;
         let pid_owned = profile_id.clone();
         let compiled = tokio::task::spawn_blocking(move || {
             singbox_compiler::compile_profile(
@@ -1976,7 +1985,14 @@ impl Orchestrator {
 
         let compiled = managed_rules::resolve(&paths, &profile_id, compiled, None)?;
         let tun_cfg_path = paths.run_dir.join(format!("{profile_id}.tun.json"));
-        let candidate = retention::stage(&paths.run_dir, &compiled, retention::Sink::Inherit)?;
+        let policy = self.data.read().await.exit.policy.clone();
+        let mut plan = exit_protection::Plan::prepare(&compiled.compiled_json, policy, true);
+        let candidate = retention::stage(
+            &paths.run_dir,
+            &compiled,
+            retention::Sink::Inherit,
+            Some(&mut plan),
+        )?;
         preflight_check_config(&bin_path, candidate.path()).await?;
 
         paths.purge_tun_configs();
@@ -1999,6 +2015,17 @@ impl Orchestrator {
         {
             *port = Some(mixed_port);
             *tun_profile_id = Some(profile_id);
+            let live_mode = exit_protection::Plan::live_mode(&tun_client).await;
+            let mut data = self.data.write().await;
+            if let Some(mode) = live_mode {
+                data.snapshot.routing_mode = mode;
+            }
+            data.exit.tun_unverified = live_mode.is_none();
+            data.exit.tun_observer = plan.observer(self.exit_denials.clone()).map(|observer| {
+                singbox_manager::telemetry::observe_only(&tun_client, self.telemetry_tx.clone(), observer)
+            });
+            data.exit.tun = Some(plan);
+            data.exit.tun_client = Some(tun_client);
         }
         Ok(tun)
     }
@@ -2058,11 +2085,13 @@ impl Orchestrator {
     }
 
     async fn select_proxy_locked(&self, group: &str, node: &str) -> RouteResult<()> {
+        self.revoke_exit_locked().await?;
         let client = self.active_api_client().await?;
         client.select_proxy(group, node).await?;
         self.pause_manual_group(group).await?;
         let mut guard = self.data.write().await;
         self.invalidate_eval_route(&mut guard);
+        self.publish_locked(&mut guard);
         self.eval_trigger.notify_one();
         Ok(())
     }
@@ -2260,9 +2289,16 @@ impl Orchestrator {
 
     pub async fn set_routing_mode(&self, mode: RoutingMode) -> RouteResult<RuntimeSnapshot> {
         let _op = self.op_lock.lock().await;
+        self.revoke_exit_locked().await?;
         let client_opt = {
             let guard = self.data.read().await;
-            guard.active_kernel.as_ref().map(|k| k.api_client.clone())
+            if matches!(guard.snapshot.tun, TunState::Active { .. }) {
+                Some(guard.exit.tun_client.clone().ok_or_else(|| {
+                    RouteError::new(FailureStage::ApiProbe, "请重新启动 TUN 再切换分流模式。")
+                })?)
+            } else {
+                guard.active_kernel.as_ref().map(|k| k.api_client.clone())
+            }
         };
         if let Some(client) = client_opt {
             client.set_mode(mode).await?;
@@ -2271,6 +2307,10 @@ impl Orchestrator {
         }
         let mut guard = self.data.write().await;
         guard.snapshot.routing_mode = mode;
+        if guard.exit.lease.is_none() {
+            guard.exit.uncertain = false;
+            guard.exit.tun_unverified = false;
+        }
         let snap = self.publish_locked(&mut guard);
         drop(guard);
         self.eval_trigger.notify_one();
@@ -2322,7 +2362,7 @@ impl Orchestrator {
     }
 
     pub async fn probe_exit_summary(&self) -> RouteResult<core_model::ExitSummaryReport> {
-        let port = self.active_mixed_port_nonblocking();
+        let port = self.ai_probe_port().await?;
         net_probe::exit::probe_exit_summary(port).await
     }
 
@@ -2333,6 +2373,7 @@ impl Orchestrator {
     ) -> RouteResult<core_model::RuleLabLiveProbe> {
         let host = net_probe::exit::comparison_host(&target)?;
         let (epoch, mixed_port) = self.public_probe_context(&host).await?;
+        self.data.read().await.check_ai_probe(Some(&host), mixed_port)?;
         let result = net_probe::exit::verify_rule_lab_live(&host, port, mixed_port).await?;
         if epoch != self.data.read().await.eval_route {
             return Err(RouteError::new(
@@ -2346,7 +2387,7 @@ impl Orchestrator {
     pub async fn probe_connectivity_matrix(
         &self,
     ) -> RouteResult<core_model::ConnectivityMatrixReport> {
-        let port = self.active_mixed_port_nonblocking();
+        let port = self.ai_probe_port().await?;
         net_probe::connectivity::probe_connectivity_matrix(port).await
     }
 
@@ -2372,6 +2413,8 @@ impl Orchestrator {
         let _inflight = self.eval_inflight.lock().await;
         let (root, policy, mode, port, route) = {
             let mut guard = self.data.write().await;
+            let port = self.active_mixed_port_nonblocking();
+            guard.check_ai_probe(None, port)?;
             guard.eval_running = true;
             guard.last_eval_error = None;
             let state = Self::build_eval_state_locked(&guard);
@@ -2380,7 +2423,7 @@ impl Orchestrator {
                 guard.paths.root.clone(),
                 guard.scoring_policy.policy.clone(),
                 guard.state.settings.scoring_profile_mode,
-                self.active_mixed_port_nonblocking(),
+                port,
                 guard.eval_route,
             )
         };
@@ -2559,7 +2602,7 @@ impl Orchestrator {
     pub async fn probe_service_statuses(
         &self,
     ) -> RouteResult<core_model::ServiceStatusBoardReport> {
-        let port = self.active_mixed_port_nonblocking();
+        let port = self.ai_probe_port().await?;
         net_probe::ai::probe_service_statuses(port).await
     }
 
@@ -2743,6 +2786,7 @@ impl Orchestrator {
                         message: "无法读取系统代理或恢复记录".into(),
                     },
                 };
+                let _ = self.revoke_exit_locked().await;
                 let mut guard = self.data.write().await;
                 guard.snapshot.system_proxy = state;
                 self.invalidate_eval_network(&mut guard);
@@ -2751,8 +2795,12 @@ impl Orchestrator {
             NetworkChangeEvent::InterfaceOrWifiChanged(keys) => {
                 {
                     let _op = self.op_lock.lock().await;
+                    let _ = self.revoke_exit_locked().await;
                     let mut guard = self.data.write().await;
                     self.invalidate_eval_network(&mut guard);
+                    if guard.exit.policy.mode == exit_protection::Mode::Confirm {
+                        self.publish_locked(&mut guard);
+                    }
                     guard.pending_repair = None;
                     if !guard
                         .state
@@ -2844,6 +2892,13 @@ impl Orchestrator {
     }
 
     fn publish_locked(&self, guard: &mut OrchestratorData) -> RuntimeSnapshot {
+        if !matches!(guard.snapshot.tun, TunState::Active { .. }) {
+            guard.exit.tun = None;
+            guard.exit.tun_client = None;
+            if let Some(task) = guard.exit.tun_observer.take() {
+                task.abort();
+            }
+        }
         guard.snapshot.revision += 1;
         guard.snapshot.kernel_ready = matches!(guard.snapshot.kernel, KernelState::Running { .. })
             && guard.active_kernel.is_some();

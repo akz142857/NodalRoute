@@ -193,11 +193,19 @@ pub(super) fn stage(
     dir: &Path,
     compiled: &CompilationOutput,
     sink: Sink,
+    plan: Option<&mut super::exit_protection::Plan>,
 ) -> RouteResult<tempfile::NamedTempFile> {
-    if !has_output(&compiled.compiled_json) {
+    let overlay = plan.filter(|p| {
+        p.policy.mode != super::exit_protection::Mode::Notify
+            || super::exit_protection::Plan::needs_mode_registration(&compiled.compiled_json)
+    });
+    if overlay.is_none() && !has_output(&compiled.compiled_json) {
         return vault::stage_json(dir, compiled.compiled_pretty.as_bytes());
     }
     let mut doc = compiled.compiled_json.clone();
+    if let Some(plan) = overlay {
+        plan.install(&mut doc)?;
+    }
     constrain(dir, &mut doc, sink)?;
     let bytes = serde_json::to_vec(&doc)
         .map_err(|e| RouteError::new(FailureStage::StorageIo, e.to_string()))?;

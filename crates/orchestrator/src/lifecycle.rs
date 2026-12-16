@@ -21,6 +21,8 @@ impl OrchestratorData {
         if let Some(watchdog) = self.watchdog_task.take() {
             watchdog.abort();
         }
+        self.exit.user = None;
+        self.exit.reset_lease();
         self.active_kernel.take()
     }
 }
@@ -156,7 +158,14 @@ impl Orchestrator {
 
         let compiled = managed_rules::resolve(&paths, profile_id, compiled, proposed)?;
         let bin_path = PathBuf::from(&kernel_rec.path);
-        let candidate = retention::stage(&paths.run_dir, &compiled, retention::Sink::UserKernel)?;
+        let policy = self.data.read().await.exit.policy.clone();
+        let mut plan = exit_protection::Plan::prepare(&compiled.compiled_json, policy, false);
+        let candidate = retention::stage(
+            &paths.run_dir,
+            &compiled,
+            retention::Sink::UserKernel,
+            Some(&mut plan),
+        )?;
         preflight_check_config(&bin_path, candidate.path()).await?;
         let runtime_path = paths.profile_runtime_path(profile_id);
         // Commit exactly the bytes checked, before taking down the previous instance.
@@ -199,7 +208,7 @@ impl Orchestrator {
                 let saved = self
                     .save_last_good(&paths, profile_id, compiled.compiled_json)
                     .await;
-                let snap = self.adopt_kernel(handle, saved.clone().err()).await?;
+                let snap = self.adopt_kernel(handle, plan, saved.clone().err()).await?;
                 saved.map(|_| snap)
             }
             Err(mut err) => {
@@ -217,10 +226,10 @@ impl Orchestrator {
                         .rollback_process(&paths, &prev_id, bin, port, current_mode)
                         .await
                     {
-                        Ok(handle) => {
+                        Ok((handle, previous_plan)) => {
                             err.rolled_back = true;
                             if let Err(proxy_error) =
-                                self.adopt_kernel(handle, Some(err.clone())).await
+                                self.adopt_kernel(handle, previous_plan, Some(err.clone())).await
                             {
                                 err = append_failure(err, proxy_error);
                             }
@@ -275,7 +284,7 @@ impl Orchestrator {
         binary: PathBuf,
         port: u16,
         mode: RoutingMode,
-    ) -> RouteResult<ManagedKernelProcess> {
+    ) -> RouteResult<(ManagedKernelProcess, exit_protection::Plan)> {
         let fail = |e: String| RouteError::new(FailureStage::Rollback, e);
         let expected = self
             .data
@@ -314,6 +323,9 @@ impl Orchestrator {
             .and_then(|arr| arr.iter_mut().find(|i| i["type"] == "mixed"))
             .ok_or_else(|| fail("Missing mixed inbound".into()))?;
         mixed["listen_port"] = serde_json::json!(port);
+        let policy = self.data.read().await.exit.policy.clone();
+        let mut plan = exit_protection::Plan::prepare(&doc, policy, false);
+        plan.install(&mut doc)?;
         retention::constrain(&paths.run_dir, &mut doc, retention::Sink::UserKernel)?;
         let path = paths.profile_runtime_path(id);
         vault::save_json_atomic(&path, &doc)?;
@@ -330,18 +342,28 @@ impl Orchestrator {
         if result.is_err() {
             let _ = std::fs::remove_file(path);
         }
-        result
+        result.map(|handle| (handle, plan))
     }
 
     async fn adopt_kernel(
         &self,
         handle: ManagedKernelProcess,
+        mut plan: exit_protection::Plan,
         error: Option<RouteError>,
     ) -> RouteResult<RuntimeSnapshot> {
         let port = handle.mixed_port;
+        // sing-box can restore a cached mode instead of its configured default.
+        let live_mode = exit_protection::Plan::live_mode(&handle.api_client).await;
         let reconcile = self.update_owned_proxy_locked(Some(port)).await;
         let mut guard = self.data.write().await;
-        guard.telemetry_tasks = spawn_ws_telemetry(&handle.api_client, self.telemetry_tx.clone());
+        if let Some(mode) = live_mode {
+            guard.snapshot.routing_mode = mode;
+        } else {
+            guard.exit.uncertain = true;
+        }
+        guard.telemetry_tasks = singbox_manager::telemetry::spawn_observed_telemetry(
+            &handle.api_client, self.telemetry_tx.clone(), plan.observer(self.exit_denials.clone()),
+        );
         guard.state.active_profile_id = Some(handle.profile_id.clone());
         guard.snapshot.active_profile_id = Some(handle.profile_id.clone());
         guard.snapshot.kernel = KernelState::Running {
@@ -353,6 +375,7 @@ impl Orchestrator {
             started_at: Utc::now(),
         };
         guard.snapshot.last_error = reconcile.as_ref().err().cloned().or(error);
+        guard.exit.user = Some(plan);
         guard.active_kernel = Some(handle);
         guard.watchdog_task = Some(self.spawn_kernel_watchdog());
         let snap = self.publish_locked(&mut guard);
@@ -484,7 +507,7 @@ mod tests {
             .await
             .unwrap();
         let mut settings = app.get_settings().await;
-        settings.mixed_port = 0;
+        settings.mixed_port = singbox_manager::allocate_loopback_port().unwrap();
         app.update_settings(settings.clone()).await.unwrap();
         let raw = serde_json::json!({"outbounds":[{"type":"direct","tag":"direct"}]});
         let profile = app

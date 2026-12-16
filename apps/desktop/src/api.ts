@@ -1,4 +1,4 @@
-import { tr } from "./interface";
+import { statusLabel, tr } from "./interface";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
@@ -17,6 +17,9 @@ import type {
   EvalHistorySnapshot,
   EvalStateSnapshot,
   ExitSummaryReport,
+  ExitPolicy,
+  ExitService,
+  ExitStatus,
   FirewallStatus,
   IntelApiKeysStatus,
   IpIntelReport,
@@ -61,11 +64,18 @@ export type TelemetryEvent =
 type LogBatch = { kind: "logs"; api_addr: string; entries: LogEntry[] };
 
 export const api = {
+  exitProtection: () => invoke<ExitStatus>("exit_protection"),
+  setExitProtection: (policy: ExitPolicy, revision: number, reload: boolean) =>
+    invoke<ExitStatus>("set_exit_protection", { policy, revision, reload }),
+  allowExit: (route: number, service: ExitService) => invoke<ExitStatus>("allow_exit", { route, service }),
+  revokeExit: () => invoke<ExitStatus>("revoke_exit"),
   getSnapshot: () => invoke<RuntimeSnapshot>("get_snapshot"),
   onSnapshot: (cb: (s: RuntimeSnapshot) => void): Promise<UnlistenFn> =>
     listen<RuntimeSnapshot>("nodalroute://snapshot", (e) => cb(e.payload)),
   onTelemetry: (cb: (e: TelemetryEvent) => void): Promise<UnlistenFn> =>
     listen<TelemetryEvent>("nodalroute://telemetry", (e) => cb(e.payload)),
+  onExitDenied: (cb: (e: { service: ExitService; mode: ExitPolicy["mode"]; at: string }) => void) =>
+    listen<{ service: ExitService; mode: ExitPolicy["mode"]; at: string }>("nodalroute://exit-denied", e => cb(e.payload), { target: "main" }),
   onCoreLogs: (cb: (e: LogBatch) => void): Promise<UnlistenFn> =>
     listen<LogBatch>("nodalroute://core-logs", (e) => cb(e.payload), { target: "main" }),
   onAiReadiness: (cb: (r: AiReadinessReport) => void): Promise<UnlistenFn> =>
@@ -349,6 +359,10 @@ export function formatError(err: unknown): string {
       !e.rolled_back
     ) {
       return e.message;
+    }
+    if (!e.rolled_back && !e.detail && typeof e.message === "string" &&
+        /^(AI 出口保护|请至少选择一项 AI|网络状态已变化|请先关闭 TUN 再修改保护|修改保护规则|当前网络或策略|内核未确认|无法确认临时放行|请重新启动 TUN)/.test(e.message)) {
+      return statusLabel(e.message);
     }
     const rb = e.rolled_back ? tr(" (已自动回滚至上一可用版)") : "";
     const detail = e.detail ? `\n${e.detail}` : "";

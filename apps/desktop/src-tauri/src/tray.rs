@@ -453,6 +453,16 @@ pub async fn rebuild_tray_menu(
         let _ = menu.append(&sep);
     }
 
+    if let Ok(item) = MenuItem::with_id(
+        app,
+        "exit_guard",
+        label("AI 出口保护…", "AI Exit Guard…"),
+        true,
+        None::<&str>,
+    ) {
+        let _ = menu.append(&item);
+    }
+
     // Routing mode check items (mutually exclusive)
     for (id, label, mode) in [
         ("mode_rule", label("规则分流", "Rule"), RoutingMode::Rule),
@@ -648,6 +658,7 @@ pub fn setup_tray(
     reg.spawn_menu_worker(app.clone(), orch.clone());
 
     let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+    let exit_guard = MenuItem::with_id(app, "exit_guard", "AI 出口保护…", true, None::<&str>)?;
     let copy_env_item = MenuItem::with_id(app, "copy_env", "复制环境变量", true, None::<&str>)?;
     let login_item = CheckMenuItem::with_id(
         app,
@@ -664,6 +675,7 @@ pub fn setup_tray(
         app,
         &[
             &show_item,
+            &exit_guard,
             &PredefinedMenuItem::separator(app)?,
             &copy_env_item,
             &PredefinedMenuItem::separator(app)?,
@@ -699,6 +711,7 @@ pub fn setup_tray(
 
             match id.as_str() {
                 "show" => show_main_window(&handle, None),
+                "exit_guard" => show_main_window(&handle, Some("exit")),
                 "launch_at_login" => {
                     tauri::async_runtime::spawn(async move {
                         match reg_cb.set_login(&o, None).await {

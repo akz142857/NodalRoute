@@ -218,6 +218,11 @@ pub fn simulate_rule_lab_in_mode(
     simulate(compiled, provenance, input, mode, None)
 }
 
+pub(super) fn predictor(doc: &Value) -> impl Fn(&RuleLabInput, RoutingMode) -> RuleLabTrace + '_ {
+    let index = compile_rule_index(doc);
+    move |input, mode| simulate(doc, &[], input, mode, Some(&index))
+}
+
 fn simulate(
     compiled: &Value,
     provenance: &[RuleProvenance],
@@ -581,6 +586,8 @@ fn rule_matches(
                     | "client_subnet"
                     | "method"
                     | "no_drop"
+                    | "override_address"
+                    | "override_port"
             )
         })
     {

@@ -293,7 +293,8 @@ pub fn translate_clash_yaml(yaml_text: &str) -> RouteResult<(Value, ClashTransla
         .collect();
 
     // 4. DNS translation (modern sing-box 1.12/1.13+ typed servers + nameserver-policy)
-    let dns_block = translate_dns(mapping, &default_proxy_tag, &mut rule_sets);
+    let dns_proxy = super::dns_target(&outbounds, Some(&final_outbound));
+    let dns_block = translate_dns(mapping, dns_proxy.as_deref(), &mut rule_sets);
 
     let mut route_obj = Map::new();
     if !rule_sets.is_empty() {
@@ -898,15 +899,14 @@ fn translate_rule(
 
 fn translate_dns(
     mapping: &serde_yaml_ng::Mapping,
-    default_proxy: &str,
+    default_proxy: Option<&str>,
     rule_sets: &mut BTreeMap<String, Value>,
 ) -> Value {
     let mut servers = vec![
         json!({
             "tag": "remote-dns",
             "type": "https",
-            "server": "1.1.1.1",
-            "detour": default_proxy
+            "server": "1.1.1.1"
         }),
         json!({
             "tag": "local-dns",
@@ -915,6 +915,9 @@ fn translate_dns(
         }),
     ];
 
+    if let Some(tag) = default_proxy {
+        servers[0]["detour"] = json!(tag);
+    }
     let mut dns_rules = Vec::new();
 
     if let Some(dns_map) = mapping.get(YamlValue::from("dns")).and_then(|v| v.as_mapping()) {

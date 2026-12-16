@@ -143,7 +143,7 @@ pub(super) fn check_result(doc: &Value, rules: &[ChainProxyRule], warnings: &mut
             continue;
         };
         warnings.push(format!(
-            "链式代理未应用（{landing} → {transit}），{reason}。"
+            "链式代理未应用（{transit} → {landing}），{reason}。"
         ));
     }
 }

@@ -130,15 +130,12 @@ pub fn compile_profile(
 
     // Native profiles may legally omit route or route.rules. Give injected rules
     // a home without silently repairing malformed user-supplied objects.
-    if (settings.sniff.enabled
-        || settings.dns_override.enabled
-        || runtime.is_some_and(|rt| rt.enable_tun))
-        && let Some(route) = doc
-            .as_object_mut()
-            .unwrap()
-            .entry("route")
-            .or_insert_with(|| json!({}))
-            .as_object_mut()
+    if let Some(route) = doc
+        .as_object_mut()
+        .unwrap()
+        .entry("route")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
     {
         route.entry("rules").or_insert_with(|| json!([]));
     }
@@ -735,64 +732,85 @@ fn apply_chain_proxies_and_transport(doc: &mut Value, settings: &AppSettings) {
     }
 }
 
-fn ensure_clash_mode_rules(doc: &mut Value, injected_rules: &mut Vec<(String, ProvenanceOrigin)>) {
-    let global_target = doc
-        .get("outbounds")
-        .and_then(|v| v.as_array())
-        .and_then(|arr| {
-            // Prefer explicit GLOBAL selector if present, else first selector/urltest group
-            arr.iter()
-                .find(|o| o.get("tag").and_then(|t| t.as_str()) == Some("GLOBAL"))
-                .and_then(|o| o.get("tag").and_then(|t| t.as_str()))
-                .or_else(|| {
-                    arr.iter().find_map(|o| {
-                        let ty = o.get("type").and_then(|v| v.as_str())?;
-                        if matches!(ty, "selector" | "urltest") {
-                            o.get("tag").and_then(|v| v.as_str())
-                        } else {
-                            None
-                        }
-                    })
-                })
-                .map(|s| s.to_string())
-        })
+fn global_proxy(doc: &Value) -> Option<String> {
+    global_target(
+        doc.get("outbounds")?.as_array()?,
+        doc.pointer("/route/final").and_then(Value::as_str),
+    )
+}
+
+fn is_proxy(o: &Value) -> bool {
+    o["tag"].as_str().is_some_and(|tag| tag != "direct")
+        && !matches!(o["type"].as_str(), Some("direct" | "block" | "dns"))
+}
+
+/// Remote DNS shares the rule-mode exit. A GLOBAL selector is rarely curated
+/// and often defaults to DIRECT, so it is only a fallback here.
+fn dns_proxy(doc: &Value) -> Option<String> {
+    dns_target(
+        doc.get("outbounds")?.as_array()?,
+        doc.pointer("/route/final").and_then(Value::as_str),
+    )
+}
+
+fn dns_target(outbounds: &[Value], final_tag: Option<&str>) -> Option<String> {
+    outbounds
+        .iter()
+        .find(|o| is_proxy(o) && final_tag.is_some() && o["tag"].as_str() == final_tag)
+        .and_then(|o| o["tag"].as_str())
+        .map(str::to_owned)
+        .or_else(|| global_target(outbounds, final_tag))
+}
+
+fn global_target(outbounds: &[Value], final_tag: Option<&str>) -> Option<String> {
+    let candidates = || outbounds.iter().filter(|o| is_proxy(o));
+    candidates()
+        .find(|o| o["tag"] == "GLOBAL")
         .or_else(|| {
-            doc.pointer("/route/final")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-        });
+            candidates().find(|o| matches!(o["type"].as_str(), Some("selector" | "urltest")))
+        })
+        .or_else(|| candidates().find(|o| o["tag"].as_str() == final_tag))
+        .or_else(|| candidates().next())
+        .and_then(|o| o["tag"].as_str())
+        .map(str::to_owned)
+}
 
-    let has_direct_outbound = doc
-        .get("outbounds")
-        .and_then(|v| v.as_array())
-        .is_some_and(|arr| {
-            arr.iter()
-                .any(|o| o.get("tag").and_then(|t| t.as_str()) == Some("direct"))
+fn ensure_clash_mode_rules(doc: &mut Value, injected_rules: &mut Vec<(String, ProvenanceOrigin)>) {
+    let global_target = global_proxy(doc);
+    let direct_target = doc
+        .get_mut("outbounds")
+        .and_then(Value::as_array_mut)
+        .and_then(|outbounds| {
+            if let Some(tag) = outbounds
+                .iter()
+                .find(|o| o["tag"] == "direct")
+                .or_else(|| outbounds.iter().find(|o| o["type"] == "direct"))
+                .and_then(|o| o["tag"].as_str())
+            {
+                return Some(tag.to_owned());
+            }
+            // Append only: sing-box can use the first outbound as an implicit final.
+            global_target.as_ref()?;
+            outbounds.push(json!({"type":"direct","tag":"direct"}));
+            Some("direct".to_owned())
         });
-
     if let Some(rules) = doc
         .pointer_mut("/route/rules")
-        .and_then(|v| v.as_array_mut())
+        .and_then(Value::as_array_mut)
     {
-        let has_clash_mode = rules.iter().any(|r| r.get("clash_mode").is_some());
-        if !has_clash_mode {
-            let insert_idx = rules.iter().take_while(|r| precedes_mode(r)).count();
-            if let Some(ref target) = global_target
-                && target != "direct"
+        let at = rules.iter().take_while(|r| precedes_mode(r)).count();
+        for (mode, target) in [("global", global_target), ("direct", direct_target)] {
+            if let Some(target) = target
+                && !rules.iter().any(|r| r["clash_mode"] == mode)
             {
-                let global_rule = json!({ "clash_mode": "global", "outbound": target });
-                injected_rules.push((global_rule.to_string(), ProvenanceOrigin::RuntimeInjected));
-                rules.insert(insert_idx, global_rule);
-            }
-            if has_direct_outbound {
-                let direct_rule = json!({ "clash_mode": "direct", "outbound": "direct" });
-                injected_rules.push((direct_rule.to_string(), ProvenanceOrigin::RuntimeInjected));
-                rules.insert(insert_idx, direct_rule);
+                let rule = json!({"clash_mode":mode,"outbound":target});
+                injected_rules.push((rule.to_string(), ProvenanceOrigin::RuntimeInjected));
+                rules.insert(at, rule);
             }
         }
     }
 
-    // Mirror clash_mode into dns.rules so Global uses remote-dns (zero DNS leak) and Direct uses local-dns
+    // Preserve each native mode independently, including profiles with only one override.
     let (local_dns_tag, remote_dns_tag) = {
         let servers = doc.pointer("/dns/servers").and_then(|v| v.as_array());
         let has_tag = |t: &str| {
@@ -810,9 +828,7 @@ fn ensure_clash_mode_rules(doc: &mut Value, injected_rules: &mut Vec<(String, Pr
         let dns_rules = dns_obj
             .entry("rules".to_string())
             .or_insert_with(|| Value::Array(Vec::new()));
-        if let Some(arr) = dns_rules.as_array_mut()
-            && !arr.iter().any(|r| r.get("clash_mode").is_some())
-        {
+        if let Some(arr) = dns_rules.as_array_mut() {
             // Keep custom hosts-dns ahead of clash_mode overrides
             let mut idx = 0usize;
             while idx < arr.len()
@@ -820,10 +836,14 @@ fn ensure_clash_mode_rules(doc: &mut Value, injected_rules: &mut Vec<(String, Pr
             {
                 idx += 1;
             }
-            if let Some(remote) = remote_dns_tag {
+            if let Some(remote) = remote_dns_tag
+                && !arr.iter().any(|r| r["clash_mode"] == "global")
+            {
                 arr.insert(idx, json!({ "clash_mode": "global", "server": remote }));
             }
-            if let Some(local) = local_dns_tag {
+            if let Some(local) = local_dns_tag
+                && !arr.iter().any(|r| r["clash_mode"] == "direct")
+            {
                 arr.insert(idx, json!({ "clash_mode": "direct", "server": local }));
             }
         }
@@ -914,20 +934,7 @@ fn apply_sniff_settings(
 fn apply_dns_override(doc: &mut Value, settings: &AppSettings) -> RouteResult<()> {
     let dns_cfg = &settings.dns_override;
     let enable_ipv6 = settings.enable_ipv6;
-    let default_proxy_tag = doc
-        .get("outbounds")
-        .and_then(|v| v.as_array())
-        .and_then(|arr| {
-            arr.iter().find_map(|o| {
-                let t = o.get("type").and_then(|v| v.as_str())?;
-                if matches!(t, "selector" | "urltest") {
-                    o.get("tag").and_then(|v| v.as_str()).map(|s| s.to_string())
-                } else {
-                    None
-                }
-            })
-        });
-
+    let default_proxy_tag = dns_proxy(doc);
     let (mut servers, predefined) = managed_dns::servers(settings, default_proxy_tag.as_deref())?;
     let mut rules: Vec<Value> = Vec::new();
     if !predefined.is_empty() {
@@ -1266,6 +1273,14 @@ fn inject_runtime_settings(
         .unwrap()
         .insert("experimental".to_string(), Value::Object(exp_map));
 
+    // TUN always answers captured port 53 itself: without servers sing-box
+    // falls back to the local resolver. Routing DNS as plain UDP would break
+    // resolution behind exits without UDP support (e.g. HTTP proxies).
+    let has_dns = rt.enable_tun
+        || doc
+            .pointer("/dns/servers")
+            .and_then(Value::as_array)
+            .is_some_and(|s| !s.is_empty());
     // Protocol matching needs a preceding sniff action. Standard TUN DNS must
     // also work when sniffing is disabled, restricted to HTTP/TLS or excluded.
     if let Some(rules) = doc
@@ -1275,13 +1290,13 @@ fn inject_runtime_settings(
         let has_hijack = rules
             .iter()
             .any(|r| r.get("action").and_then(|v| v.as_str()) == Some("hijack-dns"));
-        if !has_hijack {
+        if has_dns && !has_hijack {
             let hijack = json!({ "protocol": "dns", "action": "hijack-dns" });
             injected_rules.push((hijack.to_string(), ProvenanceOrigin::RuntimeInjected));
             let at = rules.iter().take_while(|r| r["action"] == "sniff").count();
             rules.insert(at, hijack);
         }
-        if rt.enable_tun && (settings.dns_override.enabled || settings.dns_override.internal.enabled) {
+        if rt.enable_tun {
             let dns = json!({"inbound": "tun-in", "port": 53, "action": "hijack-dns"});
             injected_rules.push((dns.to_string(), ProvenanceOrigin::RuntimeInjected));
             rules.insert(0, dns);
@@ -2015,7 +2030,7 @@ rules:
             normal
                 .warnings
                 .iter()
-                .any(|w| w.contains("unknown → other"))
+                .any(|w| w.contains("other → unknown"))
         );
         assert_eq!(
             normal.compiled_json["route"]["default_domain_resolver"],
@@ -2057,6 +2072,138 @@ rules:
                 .unwrap()
                 .contains(&json!("192.0.2.0/24"))
         );
+    }
+
+    #[test]
+    fn global_mode_uses_global_group_but_remote_dns_follows_the_rule_exit() {
+        // GLOBAL defaults to DIRECT here. Remote DNS must not leak through it.
+        let raw = "proxies:
+  - { name: example, type: http, server: 127.0.0.1, port: 8888 }
+proxy-groups:
+  - { name: Default, type: select, proxies: [example] }
+  - { name: GLOBAL, type: select, proxies: [DIRECT, example] }
+rules:
+  - MATCH,Default";
+        for managed in [false, true] {
+            let mut settings = AppSettings::default();
+            settings.dns_override.enabled = managed;
+            let doc = compile_profile(
+                "test",
+                raw,
+                SourceKind::ClashYaml,
+                &[],
+                &settings,
+                None,
+                None,
+            )
+            .unwrap()
+            .compiled_json;
+            assert_eq!(doc["route"]["final"], "Default");
+            let rules = doc["route"]["rules"].as_array().unwrap();
+            let servers = doc["dns"]["servers"].as_array().unwrap();
+            assert_eq!(
+                rules.iter().find(|r| r["clash_mode"] == "global").unwrap()["outbound"],
+                "GLOBAL"
+            );
+            assert_eq!(
+                servers.iter().find(|s| s["tag"] == "remote-dns").unwrap()["detour"],
+                "Default"
+            );
+        }
+    }
+
+    #[test]
+    fn modes_and_tun_dns_follow_the_effective_profile() {
+        let mut settings = AppSettings::default();
+        settings.sniff.enabled = false;
+        settings.tailscale.enabled = false;
+        settings.ai_core_stability = false;
+        let mut input = json!({"outbounds":[
+            {"type":"http","tag":"node","server":"127.0.0.1","server_port":1234}
+        ]});
+        let compile = |doc: &Value, settings: &AppSettings, tun: bool| {
+            let rt = RuntimeInjection {
+                mixed_port: 7890,
+                allow_lan: false,
+                clash_api_addr: "127.0.0.1:9090".into(),
+                clash_api_secret: "test".into(),
+                cache_file_path: None,
+                enable_tun: tun,
+                tun_stack: "mixed".into(),
+                routing_mode: RoutingMode::Rule,
+            };
+            compile_profile(
+                "test",
+                &doc.to_string(),
+                SourceKind::SingBoxJson,
+                &[],
+                settings,
+                Some(&rt),
+                None,
+            )
+            .unwrap()
+            .compiled_json
+        };
+        let native = compile(&input, &settings, true);
+        let rules = native["route"]["rules"].as_array().unwrap();
+        // TUN answers port 53 even without profile DNS. A user-mode kernel
+        // without servers leaves DNS to the profile.
+        assert_eq!(rules[0]["inbound"], "tun-in");
+        assert_eq!(rules[0]["action"], "hijack-dns");
+        let user_mode = compile(&input, &settings, false);
+        assert!(
+            !user_mode["route"]["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["action"] == "hijack-dns")
+        );
+        assert!(
+            rules
+                .iter()
+                .any(|r| r["clash_mode"] == "global" && r["outbound"] == "node")
+        );
+        assert!(
+            rules
+                .iter()
+                .any(|r| r["clash_mode"] == "direct" && r["outbound"] == "direct")
+        );
+        assert_eq!(native["outbounds"][0]["tag"], "node");
+
+        input["route"] = json!({"rules":[{"clash_mode":"global","outbound":"node"}]});
+        input["dns"] = json!({"servers":[
+            {"type":"local","tag":"local-dns"},
+            {"type":"udp","tag":"remote-dns","server":"192.0.2.1"}
+        ],"rules":[{"clash_mode":"direct","server":"local-dns"}]});
+        for tun in [false, true] {
+            for override_mode in [None, Some(DnsMode::RealIp), Some(DnsMode::FakeIp)] {
+                settings.dns_override.enabled = override_mode.is_some();
+                settings.dns_override.mode = override_mode.unwrap_or_default();
+                let doc = compile(&input, &settings, tun);
+                let route = doc["route"]["rules"].as_array().unwrap();
+                let dns = doc["dns"]["rules"].as_array().unwrap();
+                for mode in ["direct", "global"] {
+                    for rules in [route, dns] {
+                        assert_eq!(rules.iter().filter(|r| r["clash_mode"] == mode).count(), 1);
+                    }
+                }
+                assert_eq!(
+                    route[0]["inbound"] == "tun-in" && route[0]["port"] == 53,
+                    tun
+                );
+                assert_eq!(
+                    dns.iter().any(|r| r["server"] == "fakeip-dns"),
+                    override_mode == Some(DnsMode::FakeIp)
+                );
+                if override_mode.is_some() {
+                    let servers = doc["dns"]["servers"].as_array().unwrap();
+                    assert_eq!(
+                        servers.iter().find(|s| s["tag"] == "remote-dns").unwrap()["detour"],
+                        "node"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -2427,7 +2574,7 @@ rules:
             None,
         )
         .expect("compiler should reject cycle-closing edge and emit a valid DAG");
-        assert!(out.warnings.iter().any(|w| w.contains("Node-C → Node-A")));
+        assert!(out.warnings.iter().any(|w| w.contains("Node-A → Node-C")));
         diff_and_guard::verify_referential_integrity(&out.compiled_json)
             .expect("I1 & I6 must hold after multi-hop cycle attempt");
 

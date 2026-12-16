@@ -34,8 +34,8 @@ check_value LSMinimumSystemVersion 13.0
 check_value NodalRouteSourceRevision "$revision"
 check_value CFBundleIconName Icon
 [[ -s "$app/Contents/Resources/Assets.car" && -s "$app/Contents/Resources/Icon.icns" ]]
-lipo "$bin" -verify_arch arm64 x86_64
 for arch in arm64 x86_64; do
+  lipo "$bin" -verify_arch "$arch"
   signature=$(codesign --display --verbose=4 --arch "$arch" "$app" 2>&1)
   [[ "$signature" == *"(runtime)"* && "$signature" == *"Timestamp="* ]]
   xcrun vtool -arch "$arch" -show-build "$bin" | grep -E 'minos 13\.0(\.0)?$'

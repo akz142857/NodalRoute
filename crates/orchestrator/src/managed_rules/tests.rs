@@ -62,75 +62,7 @@ fn invalid_path_tampering_and_interrupted_manifest_are_fail_closed() {
     assert!(active_digest(&paths, "profile").is_err());
 }
 
-// A transient TLS fixture with a private certificate trusted only by this client.
-// Never change the system keychain, proxy settings or external networking.
-struct Server {
-    dir: tempfile::TempDir,
-    process: std::process::Child,
-    origin: String,
-    cert: reqwest::Certificate,
-}
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.process.kill();
-        let _ = self.process.wait();
-    }
-}
-impl Server {
-    fn client(&self) -> reqwest::ClientBuilder {
-        reqwest::Client::builder()
-            .add_root_certificate(self.cert.clone())
-            .timeout(Duration::from_secs(2))
-    }
-    fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let output = std::process::Command::new("openssl")
-            .args([
-                "req",
-                "-x509",
-                "-newkey",
-                "rsa:2048",
-                "-nodes",
-                "-days",
-                "1",
-                "-keyout",
-                "key.pem",
-                "-out",
-                "cert.pem",
-                "-subj",
-                "/CN=localhost",
-                "-addext",
-                "subjectAltName=IP:127.0.0.1",
-                "-addext",
-                "basicConstraints=critical,CA:FALSE",
-            ])
-            .current_dir(dir.path())
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-        let cert =
-            reqwest::Certificate::from_pem(&std::fs::read(dir.path().join("cert.pem")).unwrap())
-                .unwrap();
-        let mut process = std::process::Command::new("python3")
-            .current_dir(dir.path())
-            .args(["-c", include_str!("tls_fixture.py")])
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut port = String::new();
-        use std::io::BufRead;
-        std::io::BufReader::new(process.stdout.take().unwrap())
-            .read_line(&mut port)
-            .unwrap();
-        let origin = format!("https://127.0.0.1:{}", port.trim());
-        Self {
-            dir,
-            process,
-            origin,
-            cert,
-        }
-    }
-}
+use crate::test_https::Server;
 
 #[tokio::test]
 #[ignore = "requires local TLS loopback, OpenSSL, Python 3 and NODAL_ROUTE_TEST_SING_BOX"]

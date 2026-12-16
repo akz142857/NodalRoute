@@ -80,7 +80,25 @@ export interface SubscriptionUserInfo {
   expire_timestamp: number | null;
 }
 
+export interface ImportPreview {
+  token: string | null;
+  origin: string | null;
+  wrapped: boolean;
+  credentialed: boolean;
+  nodes: number;
+  unsupported: number;
+  blocked: number;
+  issues: string[];
+  format: ProfileMeta["source_kind"] | null;
+}
+
 export interface ProfileMeta {
+  wrapped?: boolean;
+  migration_notice?: string | null;
+  download_via_proxy?: boolean | null;
+  refresh_notice?: string | null;
+  refresh_paused?: boolean;
+  retry_after?: string | null;
   id: string;
   name: string;
   source_kind: "sing_box_json" | "clash_yaml" | "uri_list";

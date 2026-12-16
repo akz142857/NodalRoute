@@ -322,7 +322,7 @@ pub fn scan_clash_party_directory(dir: &Path) -> RouteResult<ClashPartyImport> {
                     .and_then(|s| s.to_str())
                     .unwrap_or("Imported")
                     .to_string();
-                let kind = singbox_compiler::detect_source_kind(&content);
+                let kind = singbox_compiler::detect_source_kind(&content)?;
                 profiles.push(ImportedProfileEntry {
                     name,
                     content,
@@ -373,4 +373,88 @@ pub fn scan_clash_party_directory(dir: &Path) -> RouteResult<ClashPartyImport> {
         profiles,
         overrides,
     })
+}
+
+// A single undo record is sufficient under op_lock. Paths are derived from a
+// validated ID, never from serialized filenames. Refresh never writes Keychain.
+#[derive(Serialize, serde::Deserialize)]
+struct RefreshUndo {
+    id: String,
+    raw: String,
+    compiled: String,
+    lkg: Option<String>,
+    index: String,
+}
+
+fn refresh_record(paths: &VaultPaths) -> PathBuf {
+    paths.root.join("refresh-undo.json")
+}
+
+pub(super) fn begin_refresh(paths: &VaultPaths, id: &str) -> RouteResult<()> {
+    paths.validate_profile(id)?;
+    let record = refresh_record(paths);
+    reject_symlink(&record)?;
+    reject_symlink(&paths.profiles_index)?;
+    if record.try_exists().map_err(io_error)? {
+        return Err(RouteError::new(
+            FailureStage::StorageIo,
+            "Unfinished refresh. Restart to recover before writing.",
+        ));
+    }
+    let lkg = paths.profile_lkg_path(id);
+    let undo = RefreshUndo {
+        id: id.to_owned(),
+        raw: fs::read_to_string(paths.profile_raw_path(id)).map_err(io_error)?,
+        compiled: fs::read_to_string(paths.profile_compiled_path(id)).map_err(io_error)?,
+        lkg: lkg
+            .try_exists()
+            .map_err(io_error)?
+            .then(|| fs::read_to_string(lkg))
+            .transpose()
+            .map_err(io_error)?,
+        index: fs::read_to_string(&paths.profiles_index).map_err(io_error)?,
+    };
+    save_json_atomic(&record, &undo)
+}
+
+pub(super) fn finish_refresh(paths: &VaultPaths) -> RouteResult<()> {
+    fs::remove_file(refresh_record(paths)).map_err(io_error)
+}
+
+pub(super) fn recover_refresh(paths: &VaultPaths) -> RouteResult<()> {
+    if refresh_record(paths).try_exists().map_err(io_error)? {
+        restore_refresh(paths)?;
+        finish_refresh(paths)?;
+    }
+    Ok(())
+}
+
+pub(super) fn restore_refresh(paths: &VaultPaths) -> RouteResult<()> {
+    let record = refresh_record(paths);
+    reject_symlink(&record)?;
+    if !record.try_exists().map_err(io_error)? {
+        return Ok(());
+    }
+    let undo: RefreshUndo =
+        serde_json::from_slice(&fs::read(&record).map_err(io_error)?).map_err(|_| {
+            RouteError::new(
+                FailureStage::StorageIo,
+                "Invalid refresh recovery record. Preserve the vault for recovery.",
+            )
+        })?;
+    paths.validate_profile(&undo.id)?;
+    reject_symlink(&paths.profiles_index)?;
+    write_bytes_atomic(&paths.profile_raw_path(&undo.id), undo.raw.as_bytes())?;
+    write_bytes_atomic(
+        &paths.profile_compiled_path(&undo.id),
+        undo.compiled.as_bytes(),
+    )?;
+    let path = paths.profile_lkg_path(&undo.id);
+    if let Some(lkg) = undo.lkg {
+        write_bytes_atomic(&path, lkg.as_bytes())?
+    } else if path.try_exists().map_err(io_error)? {
+        fs::remove_file(path).map_err(io_error)?
+    }
+    write_bytes_atomic(&paths.profiles_index, undo.index.as_bytes())?;
+    Ok(())
 }

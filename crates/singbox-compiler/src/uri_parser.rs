@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
+use crate::source::{self, MAX_ISSUES, invalid};
 use base64::Engine;
-use core_model::{FailureStage, RouteError, RouteResult};
+use core_model::RouteResult;
 use serde_json::{Value, json};
 use url::Url;
 
@@ -9,66 +10,13 @@ use url::Url;
 /// (`vless://`, `vmess://`, `hy2://`, `hysteria2://`, `ss://`, `trojan://`, `tuic://`, `socks5://`)
 /// into a complete `sing-box` 1.13+ JSON skeleton with deduplicated outbound tags (Invariant I1).
 pub fn parse_uri_subscription(raw: &str) -> RouteResult<(Value, Vec<String>)> {
-    let decoded = maybe_decode_base64(raw);
-    let mut outbounds = Vec::new();
-    let mut tags = Vec::new();
-    let mut used_tags = HashSet::new();
-    let mut tag_counts: HashMap<String, usize> = HashMap::new();
-    let mut warnings = Vec::new();
-
-    for (idx, line) in decoded.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        match parse_single_uri(trimmed, idx + 1) {
-            Ok(Some(mut ob)) => {
-                if let Some(raw_tag) = ob
-                    .get("tag")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-                {
-                    let base = if raw_tag.eq_ignore_ascii_case("Proxy")
-                        || raw_tag.eq_ignore_ascii_case("direct")
-                    {
-                        format!("{raw_tag}-node")
-                    } else {
-                        raw_tag
-                    };
-                    let count = tag_counts.entry(base.clone()).or_insert(0);
-                    let unique = loop {
-                        *count += 1;
-                        let name = if *count == 1 {
-                            base.clone()
-                        } else {
-                            format!("{base} #{count}")
-                        };
-                        if used_tags.insert(name.clone()) {
-                            break name;
-                        }
-                    };
-                    if unique != base {
-                        warnings.push(format!(
-                            "Duplicate URI node tag renamed to '{unique}' to preserve uniqueness"
-                        ));
-                    }
-                    ob["tag"] = Value::String(unique.clone());
-                    tags.push(unique);
-                }
-                outbounds.push(ob);
-            }
-            Ok(None) => {}
-            Err(w) => warnings.push(w),
-        }
+    let review = scan(raw, false)?;
+    if review.blocked + review.unsupported > 0 {
+        return Err(invalid(review.issues.join(" · ")));
     }
-
-    if outbounds.is_empty() {
-        return Err(RouteError::new(
-            FailureStage::ParseSource,
-            "No supported proxy nodes found in URI subscription",
-        ));
-    }
-
+    let outbounds = review.outbounds;
+    let tags: Vec<_> = outbounds.iter().map(|ob| ob["tag"].clone()).collect();
+    let warnings = review.warnings;
     let mut all_outbounds = vec![json!({
         "type": "selector",
         "tag": "Proxy",
@@ -77,7 +25,7 @@ pub fn parse_uri_subscription(raw: &str) -> RouteResult<(Value, Vec<String>)> {
     all_outbounds.extend(outbounds);
     all_outbounds.push(json!({ "type": "direct", "tag": "direct" }));
 
-    let doc = json!({
+    let mut doc = json!({
         "log": { "level": "info", "timestamp": true },
         "dns": {
             "servers": [
@@ -90,7 +38,7 @@ pub fn parse_uri_subscription(raw: &str) -> RouteResult<(Value, Vec<String>)> {
         "inbounds": [
             { "type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 7890 }
         ],
-        "outbounds": all_outbounds,
+
         "route": {
             "rules": [
                 { "action": "sniff" },
@@ -107,18 +55,194 @@ pub fn parse_uri_subscription(raw: &str) -> RouteResult<(Value, Vec<String>)> {
         }
     });
 
+    doc["outbounds"] = Value::Array(all_outbounds);
     Ok((doc, warnings))
 }
 
-fn maybe_decode_base64(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.contains("://") {
-        return trimmed.to_string();
-    }
-    decode_base64_flexible(trimmed).unwrap_or_else(|| trimmed.to_string())
+/// Clean text is private. Only counts and bounded diagnostics may cross IPC.
+#[derive(Default)]
+pub struct UriReview {
+    pub clean: String,
+    pub blocked: usize,
+    pub unsupported: usize,
+    pub issues: Vec<String>,
+    pub warnings: Vec<String>,
+    outbounds: Vec<Value>,
 }
 
-fn decode_base64_flexible(input: &str) -> Option<String> {
+pub fn review_uri_list(raw: &str) -> RouteResult<UriReview> {
+    scan(raw, true)
+}
+
+fn scan(raw: &str, keep_text: bool) -> RouteResult<UriReview> {
+    source::check_size(raw)?;
+    let raw = raw.trim().trim_start_matches('\u{feff}');
+    let decoded;
+    let text = if raw.contains("://") {
+        raw
+    } else {
+        decoded =
+            decode_base64_flexible(raw).ok_or_else(|| invalid("Invalid Base64 subscription"))?;
+        source::check_size(&decoded)?;
+        if source::detect_source_kind(&decoded)? != core_model::SourceKind::UriList {
+            return Err(invalid("Expected a node list"));
+        }
+        &decoded
+    };
+    let mut result = UriReview::default();
+    let mut used: HashSet<String> = ["direct".into(), "Proxy".into()].into();
+    let mut counts = HashMap::new();
+    for (idx, line) in text.lines().enumerate() {
+        let n = idx + 1;
+        let text = line.trim().trim_start_matches('\u{feff}');
+        if text.is_empty() || text.starts_with(['#', ';']) || text.starts_with("//") {
+            continue;
+        }
+        if text.len() > 65536 {
+            return Err(invalid(format!("Line {n}: link exceeds 64 KiB")));
+        }
+        // Metadata only, never global configuration (NodalRoute #8).
+        if ["status=", "remarks=", "max="]
+            .iter()
+            .any(|prefix| source::without_prefix(text, prefix).is_some())
+        {
+            continue;
+        }
+        let link = source::without_prefix(text, "shadowrocket://add/").unwrap_or(text);
+        if link.contains(['\r', '\n']) {
+            return Err(invalid(format!("Line {n}: invalid node link")));
+        }
+        let scheme = link
+            .split_once("://")
+            .map(|v| v.0.to_ascii_lowercase())
+            .unwrap_or_default();
+        let mut unsupported = false;
+        let parsed = match scheme.as_str() {
+            "hysteria" | "anytls" | "http" | "https" => {
+                unsupported = true;
+                Err(format!(
+                    "Line {n}: unsupported {}",
+                    match scheme.as_str() {
+                        "hysteria" => "Hysteria v1",
+                        "anytls" => "AnyTLS",
+                        _ => "HTTP share",
+                    }
+                ))
+            }
+            "vmess" | "vless" | "trojan" | "ss" | "socks" | "socks5" | "tuic" | "hy2"
+            | "hysteria2" => parse_single_uri(link, n),
+            _ => Err(format!("Line {n}: invalid or unknown node link")),
+        };
+        let checked = parsed.and_then(|ob| {
+            let mut ob = ob.ok_or_else(|| format!("Line {n}: invalid node"))?;
+            let injected =
+                source::validate_node(&mut ob).map_err(|msg| format!("Line {n}: {msg}"))?;
+            Ok((ob, injected))
+        });
+        match checked {
+            Ok((mut ob, injected)) => {
+                let tag = ob["tag"].as_str().unwrap_or_default();
+                let base =
+                    if tag.eq_ignore_ascii_case("direct") || tag.eq_ignore_ascii_case("Proxy") {
+                        format!("{tag}-node")
+                    } else {
+                        tag.to_owned()
+                    };
+                let count = counts.entry(base.clone()).or_insert(0usize);
+                let unique = loop {
+                    *count += 1;
+                    let name = if *count == 1 {
+                        base.clone()
+                    } else {
+                        format!("{base} #{count}")
+                    };
+                    if used.insert(name.clone()) {
+                        break name;
+                    }
+                };
+                if unique != base && result.warnings.len() < MAX_ISSUES {
+                    result
+                        .warnings
+                        .push(format!("Line {n}: Duplicate URI node tag renamed"));
+                }
+                if injected && result.warnings.len() < MAX_ISSUES {
+                    result
+                        .warnings
+                        .push(format!("Line {n}: Reality defaults to chrome (uTLS)"));
+                }
+                if ob["tls"]["insecure"] == true && result.warnings.len() < MAX_ISSUES {
+                    result.warnings.push(format!(
+                        "Line {n}: certificate verification disabled by source"
+                    ));
+                }
+                ob["tag"] = unique.into();
+                result.outbounds.push(ob);
+                if keep_text {
+                    result.clean.push_str(link);
+                    result.clean.push('\n');
+                }
+            }
+            Err(reason) => {
+                if unsupported || reason.ends_with("unsupported Shadowrocket VMess variant") {
+                    result.unsupported += 1
+                } else {
+                    result.blocked += 1
+                }
+                if result.issues.len() < MAX_ISSUES {
+                    result.issues.push(reason)
+                }
+            }
+        }
+    }
+    if result.outbounds.is_empty() {
+        return Err(invalid(format!(
+            "No supported proxy nodes. {}",
+            result.issues.join(" · ")
+        )));
+    }
+    Ok(result)
+}
+
+// Adapted from Old Ma's query parser (#8). Preserve literal plus signs and
+// reject conflicting aliases instead of allowing last-value-wins.
+fn parse_query_params(raw: &str, n: usize) -> Result<HashMap<String, String>, String> {
+    let mut query = HashMap::new();
+    for pair in raw.split('&').filter(|s| !s.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode(k).trim().to_ascii_lowercase();
+        let key = match key.as_str() {
+            "peer" | "servername" | "server-name" => "sni",
+            "publickey" | "public-key" => "pbk",
+            "transport" | "net" => "type",
+            "dialer-proxy" | "detour" => {
+                return Err(format!("Line {n}: unsupported upstream chain"));
+            }
+            "shortid" | "short-id" => "sid",
+            "client-fingerprint" => "fp",
+            "network" => "type",
+            "allowinsecure" | "allow_insecure" | "skip-cert-verify" => "insecure",
+            "pinsha256" | "pin-sha256" | "fingerprint" | "certsha256" => {
+                return Err(format!(
+                    "Line {n}: certificate pinSHA256/fingerprint unsupported"
+                ));
+            }
+            "plugin" | "plugin-opts" => return Err(format!("Line {n}: unsupported plugin")),
+            k => k,
+        };
+        let value = percent_decode(v);
+        if query
+            .insert(key.to_owned(), value.clone())
+            .is_some_and(|v| v != value)
+        {
+            return Err(format!(
+                "Line {n}: conflicting query aliases (SNI or transport)"
+            ));
+        }
+    }
+    Ok(query)
+}
+
+pub(crate) fn decode_base64_flexible(input: &str) -> Option<String> {
     let clean: String = input.chars().filter(|c| !c.is_whitespace()).collect();
     if clean.is_empty() {
         return None;
@@ -141,6 +265,71 @@ fn decode_base64_flexible(input: &str) -> Option<String> {
 
 fn parse_single_uri(uri_str: &str, index: usize) -> Result<Option<Value>, String> {
     let lower = uri_str.to_ascii_lowercase();
+    let raw = uri_str
+        .split('#')
+        .next()
+        .unwrap_or_default()
+        .split_once('?')
+        .map_or("", |(_, v)| v);
+    let query = parse_query_params(raw, index)?;
+    let ty = query
+        .get("type")
+        .map(String::as_str)
+        .unwrap_or("tcp")
+        .to_ascii_lowercase();
+    let sec = query.get("security").map(String::as_str).unwrap_or("");
+    let sec = if sec.is_empty() && query.contains_key("pbk") {
+        "reality"
+    } else if sec.is_empty() && query_is_true(&query, "tls") {
+        "tls"
+    } else {
+        sec
+    };
+    let tls = query.get("tls").map(|s| s.to_ascii_lowercase());
+    let wants_tls = tls
+        .as_deref()
+        .is_some_and(|v| !matches!(v, "false" | "0" | "no" | "none"))
+        || !matches!(sec, "" | "none");
+    if tls
+        .as_deref()
+        .is_some_and(|v| matches!(v, "false" | "0" | "no" | "none"))
+        && !matches!(sec, "" | "none")
+    {
+        return Err(format!("Line {index}: conflicting TLS flags"));
+    }
+    if ty != "tcp"
+        && !(matches!(ty.as_str(), "ws" | "grpc" | "httpupgrade")
+            && (lower.starts_with("vless://") || lower.starts_with("trojan://")))
+    {
+        return Err(format!("Line {index}: unsupported transport type"));
+    }
+    if lower.starts_with("socks") && (wants_tls || query.contains_key("sni")) {
+        return Err(format!("Line {index}: SOCKS TLS unsupported"));
+    }
+    if lower.starts_with("ss://") && (wants_tls || query.contains_key("obfs")) {
+        return Err(format!("Line {index}: unsupported SS security"));
+    }
+    if (sec == "reality"
+        && (!lower.starts_with("vless://") || query.get("pbk").is_none_or(String::is_empty)))
+        || (sec != "reality" && (query.contains_key("pbk") || query.contains_key("sid")))
+    {
+        return Err(format!(
+            "Line {index}: missing or conflicting Reality public key (pbk)"
+        ));
+    }
+    if !matches!(sec, "" | "none" | "tls" | "reality")
+        || (lower.starts_with("vless://")
+            && (wants_tls && !matches!(sec, "tls" | "reality")
+                || query
+                    .get("encryption")
+                    .is_some_and(|s| s != "none" && !s.is_empty())))
+        || (["trojan://", "hy2://", "hysteria2://", "tuic://"]
+            .iter()
+            .any(|p| lower.starts_with(p))
+            && (sec == "none" || tls.is_some() && !wants_tls))
+    {
+        return Err(format!("Line {index}: unsupported or conflicting security"));
+    }
     if lower.starts_with("vmess://") {
         return parse_vmess_uri(&uri_str["vmess://".len()..], index).map(Some);
     }
@@ -157,6 +346,7 @@ fn parse_single_uri(uri_str: &str, index: usize) -> Result<Option<Value>, String
         .to_string();
     let port = url
         .port()
+        .or_else(|| matches!(scheme.as_str(), "hy2" | "hysteria2").then_some(443))
         .ok_or_else(|| format!("Line {index}: missing port"))?;
     let tag = if let Some(frag) = url.fragment().filter(|f| !f.is_empty()) {
         percent_decode(frag)
@@ -164,12 +354,17 @@ fn parse_single_uri(uri_str: &str, index: usize) -> Result<Option<Value>, String
         format!("{scheme}-{host}-{port}-{index}")
     };
 
-    let query: HashMap<String, String> = url
-        .query_pairs()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
-
-    match scheme.as_str() {
+    if !scheme.starts_with("socks") && url.username().is_empty() {
+        return Err(format!("Line {index}: missing authentication"));
+    }
+    if matches!(scheme.as_str(), "hy2" | "hysteria2")
+        && (query.contains_key("obfs") || query.contains_key("obfs-password"))
+        && (query.get("obfs").is_none_or(|v| v != "salamander")
+            || query.get("obfs-password").is_none_or(String::is_empty))
+    {
+        return Err(format!("Line {index}: invalid Hysteria2 obfs"));
+    }
+    let mut result = match scheme.as_str() {
         "vless" => {
             let uuid = percent_decode(url.username());
             let mut ob = json!({
@@ -179,20 +374,22 @@ fn parse_single_uri(uri_str: &str, index: usize) -> Result<Option<Value>, String
                 "server_port": port,
                 "uuid": uuid
             });
-            if let Some(flow) = query.get("flow").filter(|v| !v.is_empty()) {
+            if query.get("xtls").is_some_and(|v| v == "2") {
+                if query.get("flow").is_some_and(|v| v != "xtls-rprx-vision") {
+                    return Err(format!("Line {index}: conflicting Vision flow"));
+                }
+                ob["flow"] = "xtls-rprx-vision".into();
+            } else if let Some(flow) = query.get("flow").filter(|v| !v.is_empty()) {
                 ob["flow"] = Value::String(flow.clone());
             }
-            let sec = query.get("security").map(|s| s.as_str()).unwrap_or("");
+
             if sec == "tls" || sec == "reality" {
                 let mut tls = json!({ "enabled": true });
                 if let Some(sni) = query.get("sni").filter(|v| !v.is_empty()) {
                     tls["server_name"] = Value::String(sni.clone());
                 }
-                if query_is_true(&query, "insecure") || query_is_true(&query, "allowInsecure") {
+                if query_is_true(&query, "insecure") {
                     tls["insecure"] = Value::Bool(true);
-                }
-                if let Some(fp) = query.get("fp").filter(|v| !v.is_empty()) {
-                    tls["utls"] = json!({ "enabled": true, "fingerprint": fp });
                 }
                 if sec == "reality"
                     && let Some(pbk) = query.get("pbk").filter(|v| !v.is_empty())
@@ -204,6 +401,13 @@ fn parse_single_uri(uri_str: &str, index: usize) -> Result<Option<Value>, String
                     tls["reality"] = r;
                 }
                 ob["tls"] = tls;
+            }
+            if matches!(sec, "" | "none")
+                && ["fp", "sni", "alpn"]
+                    .iter()
+                    .any(|k| query.get(*k).is_some_and(|s| !s.is_empty()))
+            {
+                return Err(format!("Line {index}: TLS parameters without TLS"));
             }
             if let Some(tr) = build_uri_transport(&query) {
                 ob["transport"] = tr;
@@ -226,10 +430,7 @@ fn parse_single_uri(uri_str: &str, index: usize) -> Result<Option<Value>, String
             if let Some(sni) = query.get("sni").filter(|v| !v.is_empty()) {
                 ob["tls"]["server_name"] = Value::String(sni.clone());
             }
-            if query_is_true(&query, "insecure")
-                || query_is_true(&query, "allowInsecure")
-                || query.get("pinSHA256").is_some_and(|v| !v.trim().is_empty())
-            {
+            if query_is_true(&query, "insecure") {
                 ob["tls"]["insecure"] = Value::Bool(true);
             }
             if let Some(obfs) = query.get("obfs").filter(|v| !v.is_empty()) {
@@ -257,7 +458,7 @@ fn parse_single_uri(uri_str: &str, index: usize) -> Result<Option<Value>, String
             if let Some(sni) = query.get("sni").filter(|v| !v.is_empty()) {
                 ob["tls"]["server_name"] = Value::String(sni.clone());
             }
-            if query_is_true(&query, "insecure") || query_is_true(&query, "allowInsecure") {
+            if query_is_true(&query, "insecure") {
                 ob["tls"]["insecure"] = Value::Bool(true);
             }
             if let Some(tr) = build_uri_transport(&query) {
@@ -285,7 +486,7 @@ fn parse_single_uri(uri_str: &str, index: usize) -> Result<Option<Value>, String
             if let Some(sni) = query.get("sni").filter(|v| !v.is_empty()) {
                 ob["tls"]["server_name"] = Value::String(sni.clone());
             }
-            if query_is_true(&query, "allow_insecure") || query_is_true(&query, "insecure") {
+            if query_is_true(&query, "insecure") {
                 ob["tls"]["insecure"] = Value::Bool(true);
             }
             Ok(Some(ob))
@@ -305,8 +506,21 @@ fn parse_single_uri(uri_str: &str, index: usize) -> Result<Option<Value>, String
             }
             Ok(Some(ob))
         }
-        other => Err(format!("Line {index}: unsupported URI scheme '{other}'")),
+        _ => Err(format!("Line {index}: unsupported URI scheme")),
+    }?;
+    if let Some(tls) = result.as_mut().and_then(|ob| ob.get_mut("tls")) {
+        if let Some(alpn) = query.get("alpn").filter(|s| !s.is_empty()) {
+            let names: Vec<_> = alpn.split(',').map(str::trim).collect();
+            if names.iter().any(|s| s.is_empty() || s.len() > 255) {
+                return Err(format!("Line {index}: invalid ALPN"));
+            }
+            tls["alpn"] = json!(names);
+        }
+        if let Some(fp) = query.get("fp").filter(|v| !v.is_empty()) {
+            tls["utls"] = json!({"enabled":true,"fingerprint":fp});
+        }
     }
+    Ok(result)
 }
 
 fn parse_ss_uri(rest: &str, index: usize) -> Result<Value, String> {
@@ -362,9 +576,19 @@ fn parse_ss_uri(rest: &str, index: usize) -> Result<Value, String> {
 fn parse_vmess_uri(rest: &str, index: usize) -> Result<Value, String> {
     let payload = rest.split_once('#').map_or(rest, |(a, _)| a);
     let decoded = decode_base64_flexible(payload)
-        .ok_or_else(|| format!("Line {index}: invalid base64 vmess:// payload"))?;
-    let v: Value = serde_json::from_str(&decoded)
-        .map_err(|e| format!("Line {index}: invalid vmess:// JSON ({e})"))?;
+        .ok_or_else(|| format!("Line {index}: unsupported Shadowrocket VMess variant"))?;
+    if !decoded.trim().starts_with('{') {
+        return Err(format!(
+            "Line {index}: unsupported Shadowrocket VMess variant"
+        ));
+    }
+    let v: Value =
+        serde_json::from_str(&decoded).map_err(|_| format!("Line {index}: invalid VMess JSON"))?;
+    if v.get("tls")
+        .is_some_and(|v| v != "tls" && v != "none" && v != "")
+    {
+        return Err(format!("Line {index}: unsupported VMess TLS"));
+    }
 
     let host = v
         .get("add")
@@ -430,6 +654,13 @@ fn parse_vmess_uri(rest: &str, index: usize) -> Result<Value, String> {
         ob["tls"] = tls;
     }
 
+    if v.get("net").is_some_and(|v| !v.is_string())
+        || v.get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| !matches!(t, "" | "none"))
+    {
+        return Err(format!("Line {index}: unsupported VMess transport"));
+    }
     if let Some(net) = v.get("net").and_then(|x| x.as_str()) {
         match net.to_lowercase().as_str() {
             "ws" => {
@@ -461,7 +692,8 @@ fn parse_vmess_uri(rest: &str, index: usize) -> Result<Value, String> {
                 }
                 ob["transport"] = grpc;
             }
-            _ => {}
+            "" | "tcp" => {}
+            _ => return Err(format!("Line {index}: unsupported VMess transport")),
         }
     }
 
@@ -483,7 +715,7 @@ fn build_uri_transport(query: &HashMap<String, String>) -> Option<Value> {
         }
         "grpc" => {
             let mut grpc = json!({ "type": "grpc" });
-            if let Some(svc) = query.get("serviceName").filter(|v| !v.is_empty()) {
+            if let Some(svc) = query.get("servicename").filter(|v| !v.is_empty()) {
                 grpc["service_name"] = Value::String(svc.clone());
             }
             Some(grpc)
@@ -522,7 +754,7 @@ fn split_host_port(hostport: &str) -> Option<(String, u16)> {
 }
 
 /// Strict RFC 3986 percent-decoding that preserves literal `+` characters.
-fn percent_decode(input: &str) -> String {
+pub(crate) fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

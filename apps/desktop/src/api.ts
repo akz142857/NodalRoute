@@ -95,10 +95,13 @@ export const api = {
   listProfiles: () => invoke<ProfileMeta[]>("list_profiles"),
   importProfileText: (name: string, rawContent: string) =>
     invoke<ProfileMeta>("import_profile_text", { name, rawContent }),
-  importProfileUrl: (name: string, url: string, useLocalProxy: boolean) =>
-    invoke<ProfileMeta>("import_profile_url", { name, url, useLocalProxy }),
-  refreshSubscription: (profileId: string, useLocalProxy: boolean) =>
-    invoke<CompilationOutput>("refresh_subscription", { profileId, useLocalProxy }),
+  previewImport: (input: string, via: boolean, fetch: boolean) =>
+    invoke<import("./types").ImportPreview>("preview_import", { input, via, fetch }),
+  saveImport: (token: string, name: string, local: boolean, acceptSkip: boolean) =>
+    invoke<ProfileMeta>("save_import", { token, name, local, acceptSkip }),
+  discardImport: (token: string) => invoke<void>("discard_import", { token }),
+  refreshSubscription: (profileId: string, confirmation: string | null = null) =>
+    invoke<number>("refresh_subscription", { profileId, confirmation }),
 
   listOverrides: () => invoke<OverrideLayer[]>("list_overrides"),
   saveOverride: (layer: OverrideLayer) =>
@@ -127,10 +130,8 @@ export const api = {
     invoke<string>("get_profile_raw", { profileId }),
   saveProfileRaw: (profileId: string, rawContent: string) =>
     invoke<ProfileMeta>("save_profile_raw", { profileId, rawContent }),
-  updateProfileInfo: (profileId: string, name: string, remoteUrl: string | null) =>
-    invoke<ProfileMeta>("update_profile_info", { profileId, name, remoteUrl }),
-  setProfileUpdateInterval: (profileId: string, intervalSecs: number | null) =>
-    invoke<ProfileMeta>("set_profile_update_interval", { profileId, intervalSecs }),
+  updateProfileInfo: (profileId: string, name: string, remoteUrl: string | null, intervalSecs: number | null, via: boolean | null) =>
+    invoke<ProfileMeta>("update_profile_info", { profileId, name, remoteUrl, intervalSecs, via }),
   deleteProfile: (profileId: string) =>
     invoke<void>("delete_profile", { profileId }),
 

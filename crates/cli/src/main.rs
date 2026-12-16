@@ -3,7 +3,10 @@ use core_model::{AppSettings, NetworkInitPreset, RuleLabInput};
 use orchestrator::Orchestrator;
 
 #[derive(Parser)]
-#[command(name = "nodalroute", about = "NodalRoute companion CLI for sing-box & macOS network diagnostics")]
+#[command(
+    name = "nodalroute",
+    about = "NodalRoute companion CLI for sing-box & macOS network diagnostics"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -20,6 +23,9 @@ enum Commands {
         file: String,
         #[arg(short, long)]
         out: Option<String>,
+        /// Omit known unsupported node schemes only. Invalid security parameters still fail.
+        #[arg(long)]
+        skip_unsupported: bool,
     },
     /// Simulate DNS and route rule matching for a target domain or IP
     Test {
@@ -137,7 +143,11 @@ async fn main() {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Compile { file, out } => {
+        Commands::Compile {
+            file,
+            out,
+            skip_unsupported,
+        } => {
             let raw = match std::fs::read_to_string(&file) {
                 Ok(s) => s,
                 Err(e) => {
@@ -145,7 +155,21 @@ async fn main() {
                     std::process::exit(1);
                 }
             };
-            let kind = singbox_compiler::detect_source_kind(&raw);
+            let kind = singbox_compiler::detect_source_kind(&raw).unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(1)
+            });
+            let raw = if skip_unsupported && matches!(kind, core_model::SourceKind::UriList) {
+                match singbox_compiler::uri_parser::review_uri_list(&raw) {
+                    Ok(r) if r.blocked == 0 => {
+                        eprintln!("Skipped {} unsupported entries", r.unsupported);
+                        r.clean
+                    }
+                    _ => raw,
+                }
+            } else {
+                raw
+            };
             match singbox_compiler::compile_profile(
                 "cli",
                 &raw,
@@ -156,12 +180,22 @@ async fn main() {
                 None,
             ) {
                 Ok(compiled) => {
+                    for warning in compiled
+                        .warnings
+                        .iter()
+                        .filter(|w| w.starts_with("Line ") || w.starts_with("Proxy "))
+                    {
+                        eprintln!("{warning}");
+                    }
                     if let Some(out_path) = out {
                         if let Err(e) = std::fs::write(&out_path, &compiled.compiled_pretty) {
                             eprintln!("Failed writing {out_path}: {e}");
                             std::process::exit(1);
                         }
-                        println!("Compiled -> {out_path} ({} warnings)", compiled.warnings.len());
+                        println!(
+                            "Compiled -> {out_path} ({} warnings)",
+                            compiled.warnings.len()
+                        );
                     } else {
                         println!("{}", compiled.compiled_pretty);
                     }
@@ -195,7 +229,10 @@ async fn main() {
                     std::process::exit(1);
                 }
             };
-            let kind = singbox_compiler::detect_source_kind(&raw);
+            let kind = singbox_compiler::detect_source_kind(&raw).unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(1)
+            });
             let compiled = match singbox_compiler::compile_profile(
                 "cli",
                 &raw,
@@ -226,9 +263,11 @@ async fn main() {
                 ProbeAction::Exit => net_probe::exit::probe_exit_summary(proxy_port)
                     .await
                     .map(|r| serde_json::to_string_pretty(&r).unwrap()),
-                ProbeAction::Matrix => net_probe::connectivity::probe_connectivity_matrix(proxy_port)
-                    .await
-                    .map(|r| serde_json::to_string_pretty(&r).unwrap()),
+                ProbeAction::Matrix => {
+                    net_probe::connectivity::probe_connectivity_matrix(proxy_port)
+                        .await
+                        .map(|r| serde_json::to_string_pretty(&r).unwrap())
+                }
                 ProbeAction::Cf => net_probe::cloudflare::probe_cloudflare_diagnostics(proxy_port)
                     .await
                     .map(|r| serde_json::to_string_pretty(&r).unwrap()),
@@ -340,7 +379,8 @@ async fn main() {
                         std::process::exit(1);
                     }
                 },
-                Commands::ImportClashParty { dir } => match orch.import_clash_party_dir(&dir).await {
+                Commands::ImportClashParty { dir } => match orch.import_clash_party_dir(&dir).await
+                {
                     Ok((p, o)) => println!("Imported {p} profiles and {o} overrides"),
                     Err(e) => {
                         eprintln!("Import failed: {e}");
@@ -452,7 +492,9 @@ async fn main() {
                             InitPresetArg::PublicWifi => NetworkInitPreset::PublicWifi,
                         };
                         match orch.apply_network_init_preset(p).await {
-                            Ok(snap) => println!("{}", serde_json::to_string_pretty(&snap).unwrap()),
+                            Ok(snap) => {
+                                println!("{}", serde_json::to_string_pretty(&snap).unwrap())
+                            }
                             Err(e) => {
                                 eprintln!("Network init preset failed: {e}");
                                 std::process::exit(1);

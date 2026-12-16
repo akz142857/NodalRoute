@@ -48,7 +48,7 @@ impl Orchestrator {
         profile_id: &str,
         proposed: Option<&managed_rules::Record>,
     ) -> RouteResult<RuntimeSnapshot> {
-        let result = self.switch_profile_locked(profile_id, proposed).await;
+        let result = self.switch_profile_locked(profile_id, proposed, None).await;
         if let Err(err) = &result {
             let mut guard = self.data.write().await;
             if guard.active_kernel.is_none() {
@@ -63,10 +63,11 @@ impl Orchestrator {
         result
     }
 
-    async fn switch_profile_locked(
+    pub(super) async fn switch_profile_locked(
         &self,
         profile_id: &str,
         proposed: Option<&managed_rules::Record>,
+        candidate_raw: Option<String>,
     ) -> RouteResult<RuntimeSnapshot> {
         let (kernel_rec, source_kind, raw, overrides, settings, paths, current_mode, own_mixed_port) = {
             let mut guard = self.data.write().await;
@@ -91,11 +92,14 @@ impl Orchestrator {
                     )
                 })?;
             let source_kind = guard.profile(profile_id)?.source_kind;
-            let raw =
+            let raw = if let Some(raw) = candidate_raw {
+                raw
+            } else {
                 std::fs::read_to_string(guard.paths.profile_raw_path(profile_id)).map_err(|e| {
                     RouteError::new(FailureStage::StorageIo, "Failed reading raw profile")
                         .with_detail(e.to_string())
-                })?;
+                })?
+            };
 
             let own_mixed_port = guard.active_kernel.as_ref().map(|k| k.mixed_port);
             // A replacement is still serving traffic during compilation and preflight.
@@ -266,6 +270,10 @@ impl Orchestrator {
         let mut profiles = guard.state.profiles.clone();
         if let Some(index) = profiles.iter().position(|p| p.id == id) {
             let digest = hex::encode(Sha256::digest(&bytes));
+            profiles[index].pending_activation = false;
+            if profiles[index].refresh_notice.as_deref() == Some("tun_rebuild") {
+                profiles[index].refresh_notice = None
+            }
             profiles[index].last_known_good_hash = Some(digest.clone());
             profiles[index].last_compiled_hash = Some(digest);
             // The first entry is selected when reopening the vault.

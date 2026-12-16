@@ -11,7 +11,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?", 1)[0]
-        if path == "/redirect.srs":
+        if path in ("/start", "/nodes", "/other", "/slow"):
+            ua = self.headers.get("User-Agent", "")
+            with Path("requests").open("a") as stream:
+                print(path, ua, file=stream)
+            if path == "/slow":
+                time.sleep(1)
+                return
+            if path == "/nodes":
+                if Path("delay").exists():
+                    Path("inflight").touch()
+                    time.sleep(.25)
+                body = (Path("nodes").read_bytes() if ua == "Shadowrocket/2070"
+                        else b"proxies: [{name: normal, type: socks5, server: localhost, port: 9000}]")
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(302)
+            self.send_header("Location", "/nodes" if path == "/start" else
+                             "https://another.example.org/private?secret")
+        elif path == "/redirect.srs":
             self.send_response(302)
             self.send_header("Location", "/unexpected.srs")
         elif path == "/unexpected.srs":

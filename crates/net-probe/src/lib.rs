@@ -62,6 +62,7 @@ pub fn build_http_client(
         timeout_secs,
         reqwest::redirect::Policy::default(),
         false,
+        None,
     )
 }
 
@@ -71,7 +72,7 @@ pub fn build_http_client_with_redirect(
     timeout_secs: u64,
     redirect: reqwest::redirect::Policy,
 ) -> RouteResult<reqwest::Client> {
-    http_client(proxy_port, timeout_secs, redirect, false)
+    http_client(proxy_port, timeout_secs, redirect, false, None)
 }
 
 /// Like [`build_http_client_with_redirect`], but a direct connection may only reach
@@ -84,7 +85,16 @@ pub fn build_public_http_client(
     timeout_secs: u64,
     redirect: reqwest::redirect::Policy,
 ) -> RouteResult<reqwest::Client> {
-    http_client(proxy_port, timeout_secs, redirect, true)
+    http_client(proxy_port, timeout_secs, redirect, true, None)
+}
+
+pub fn build_public_http_client_with_ua(
+    proxy_port: Option<u16>,
+    timeout_secs: u64,
+    redirect: reqwest::redirect::Policy,
+    user_agent: &str,
+) -> RouteResult<reqwest::Client> {
+    http_client(proxy_port, timeout_secs, redirect, true, Some(user_agent))
 }
 
 struct PublicOnlyResolver;
@@ -109,6 +119,7 @@ fn http_client(
     timeout_secs: u64,
     redirect: reqwest::redirect::Policy,
     public_only: bool,
+    user_agent: Option<&str>,
 ) -> RouteResult<reqwest::Client> {
     // Share connections within a probe only. The same loopback port can
     // belong to a different route, node or kernel on the next invocation.
@@ -116,7 +127,7 @@ fn http_client(
         .redirect(redirect)
         .timeout(Duration::from_secs(timeout_secs))
         .connect_timeout(Duration::from_secs(timeout_secs.min(8)))
-        .user_agent(PROBE_USER_AGENT);
+        .user_agent(user_agent.unwrap_or(PROBE_USER_AGENT));
 
     if let Some(port) = proxy_port {
         let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).map_err(|e| {

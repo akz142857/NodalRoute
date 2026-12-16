@@ -178,6 +178,7 @@
 .act-card strong { font-weight: 550; font-size: 13px; }
 .act-form { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr) 78px 88px minmax(0, 1fr); gap: 12px; }
 .act-form label { min-width: 0; color: var(--act-muted); }
+.act-form select.act-field { text-overflow: ellipsis; }
 .act-form .act-field { display: block; width: 100%; margin-top: 4px; }
 .act-buttons { flex-wrap: wrap; margin-top: 16px; }
 .act-path { font-size: 14px; font-weight: 500; margin-bottom: 12px; }

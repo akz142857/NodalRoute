@@ -133,6 +133,12 @@ window.__TAURI_INTERNALS__ = {
       case "probe_service_statuses": return {degraded_count:0, services:[]};
       case "get_eval_history": return window.historyFixture || {points:[], node_stats:[], guard_events:[]};
       case "list_profiles": return snap.active_profile_id ? [...profiles] : [];
+      case "preview_import":
+        if (arg.fetch) calls.push("fetch_fixture");
+        return {origin:"https://profile.example.org/***", wrapped:true, credentialed:false,
+          token:arg.fetch?"preview":null, nodes:arg.fetch?3:0, unsupported:arg.fetch?1:0,
+          blocked:0, issues:arg.fetch?["Line 3: unsupported Hysteria v1"]:[]};
+      case "discard_import": return;
       case "import_profile_text":
         snap = {...snap, revision:snap.revision+1, active_profile_id:profiles[0].id};
         return profiles[0];
@@ -1038,7 +1044,7 @@ def smoke(page):
     expect(download).to_have_count(0)
     expect(start).to_be_enabled()
     nav("3")
-    url = page.get_by_role("textbox", name="订阅网址")
+    url = page.get_by_label("订阅网址", exact=True)
     url.fill("https://example.org/demo")
     url.dispatch_event("contextmenu", {"cancelable": True, "bubbles": True})
     assert page.evaluate("pageMenuBlocked === false")
@@ -1046,8 +1052,23 @@ def smoke(page):
     expect(page.get_by_role("menuitem", name="删除配置")).to_be_visible()
     page.keyboard.press("Escape")
     url.dispatch_event("keydown", {"key": "Enter", "isComposing": True, "bubbles": True})
-    assert count("import_profile_url") == 0
+    assert count("preview_import") == 0
     capture("profiles")
+    url.fill("sub://private-fixture")
+    url.press("Enter")
+    preview = page.get_by_role("dialog", name="预览导入")
+    expect(preview).to_be_visible()
+    expect(preview).not_to_contain_text("private-fixture")
+    assert count("fetch_fixture") == 0
+    preview.get_by_role("button", name="拉取并预览").click()
+    expect(preview.get_by_role("button", name="跳过不支持项并保存")).to_be_visible()
+    assert count("fetch_fixture") == 1
+    capture("subscription-preview")
+    page.keyboard.press("Escape")
+    expect(preview).to_have_count(0)
+    assert count("discard_import") == 1 and count("save_import") == 0
+    expect(url).to_have_value("sub://private-fixture")
+    url.fill("https://example.org/demo")
     more = page.get_by_role("button", name="线路 1的更多操作")
     more.click()
     page.get_by_role("menuitem", name="编辑信息与自动刷新").click()

@@ -35,42 +35,8 @@ pub struct RuntimeInjection {
     pub routing_mode: RoutingMode,
 }
 
-/// Automatically detects whether raw text is sing-box JSON, Clash YAML, or URI subscription.
-pub fn detect_source_kind(raw: &str) -> SourceKind {
-    let trimmed = raw.trim();
-    if trimmed.starts_with('{') {
-        return SourceKind::SingBoxJson;
-    }
-    if trimmed.contains("proxies:")
-        || trimmed.contains("proxy-groups:")
-        || trimmed.contains("rules:")
-    {
-        return SourceKind::ClashYaml;
-    }
-    if trimmed.contains("vless://")
-        || trimmed.contains("vmess://")
-        || trimmed.contains("hy2://")
-        || trimmed.contains("hysteria2://")
-        || trimmed.contains("trojan://")
-        || trimmed.contains("ss://")
-        || trimmed.contains("tuic://")
-        || trimmed.contains("socks5://")
-        || trimmed.contains("socks://")
-    {
-        return SourceKind::UriList;
-    }
-    // Base64 URI list check (supports single-line and 76-col wrapped base64)
-    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
-    if compact.len() > 24
-        && !compact.contains(':')
-        && compact
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
-    {
-        return SourceKind::UriList;
-    }
-    SourceKind::ClashYaml
-}
+pub mod source;
+pub use source::detect_source_kind;
 
 /// Compiles raw profile + global overrides + per-profile overrides + runtime security injections
 /// into a deterministic `sing-box` JSON document with provenance and semantic diff.
@@ -83,13 +49,17 @@ pub fn compile_profile(
     runtime: Option<&RuntimeInjection>,
     previous_compiled: Option<&Value>,
 ) -> RouteResult<CompilationOutput> {
+    if source_kind != SourceKind::UriList {
+        source::check_size(raw_source)?;
+    }
+    let raw_source = raw_source.trim_start_matches('\u{feff}');
     let mut warnings = Vec::new();
 
     let (mut doc, default_origin) = match source_kind {
         SourceKind::SingBoxJson => {
             let val: Value = serde_json::from_str(raw_source).map_err(|e| {
                 RouteError::new(FailureStage::ParseSource, "Invalid sing-box JSON profile")
-                    .with_detail(e.to_string())
+                    .with_detail(format!("Line {} column {}", e.line(), e.column()))
             })?;
             if !val.is_object() {
                 return Err(RouteError::new(
@@ -214,8 +184,21 @@ pub fn compile_profile(
 
     // A missing node, a cycle or a later override can invalidate a configured chain.
     // Check the final graph rather than reporting the user's intent as applied.
+    if (source_kind != SourceKind::UriList
+        || !overrides.is_empty()
+        || !settings.chain_proxies.is_empty())
+        && let Some(outbounds) = doc["outbounds"].as_array()
+    {
+        source::validate_graph(outbounds)?;
+    }
     chain::check_result(&doc, &settings.chain_proxies, &mut warnings);
-    warnings.extend(diff_and_guard::run_schema_guards(&doc));
+    if doc.get("outbounds").is_some() && diff_and_guard::verify_referential_integrity(&doc).is_err()
+    {
+        return Err(source::invalid(
+            "Unresolved outbound, DNS or rule reference",
+        ));
+    }
+    warnings.extend(diff_and_guard::schema_warnings(&doc));
 
     let provenance = diff_and_guard::build_rule_provenance(&doc, &default_origin, &injected_rules);
     let diff_from_previous = diff_and_guard::compute_semantic_diff(previous_compiled, &doc);
@@ -1329,7 +1312,7 @@ proxies:
     client-fingerprint: chrome
     flow: xtls-rprx-vision
     reality-opts:
-      public-key: abcdef123456
+      public-key: AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8
       short-id: 01ab
   - name: US-HY2
     type: hysteria2
@@ -1466,7 +1449,7 @@ log!:
 
     #[test]
     fn parses_uri_subscription_and_computes_semantic_diff() {
-        let uris = "vless://11111111-2222-3333-4444-555555555555@198.51.100.1:443?security=reality&sni=example.com&pbk=pub123#SG-Node\nhy2://pass@198.51.100.2:443?sni=hy.example.com#US-HY2";
+        let uris = "vless://11111111-2222-3333-4444-555555555555@198.51.100.1:443?security=reality&sni=example.com&pbk=AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8#SG-Node\nhy2://pass@198.51.100.2:443?sni=hy.example.com#US-HY2";
         let out1 = compile_profile(
             "u1",
             uris,
@@ -1653,9 +1636,12 @@ rules:
   - DOMAIN,valid.example,GhostGroup
   - MATCH,Proxy
 "#;
+        assert!(clash_translator::translate_clash_yaml(messy_yaml).is_err());
+        let repaired = messy_yaml.replace("NonExistentGhostNode", "DIRECT");
+        assert!(clash_translator::translate_clash_yaml(&repaired).is_err());
         let out = compile_profile(
             "messy",
-            messy_yaml,
+            &repaired.replace("GhostGroup", "Proxy"),
             SourceKind::ClashYaml,
             &[],
             &AppSettings::default(),
@@ -1790,7 +1776,7 @@ rules:
         let uris = format!(
             "ss://{ss_user}@198.51.100.10:8388#HK+IEPL\nvmess://{vmess_payload}\ntuic://11111111-2222-3333-4444-555555555555:pw@198.51.100.40:443?sni=tuic.example.com#JP%20Node"
         );
-        assert_eq!(detect_source_kind(&uris), SourceKind::UriList);
+        assert_eq!(detect_source_kind(&uris).unwrap(), SourceKind::UriList);
 
         let out = compile_profile(
             "uri-multi",
@@ -2309,8 +2295,8 @@ rules:
         };
 
         let yaml_for_check = SAMPLE_CLASH_YAML.replace(
-            "public-key: abcdef123456",
-            "public-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "public-key: AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+            "public-key: AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
         );
 
         let out = compile_profile(
@@ -2471,7 +2457,7 @@ rules:
     }
 
     #[test]
-    fn hysteria2_with_clash_cert_fingerprint_sets_tls_insecure_and_modern_http_client() {
+    fn hysteria2_blocks_unsupported_cert_pin_and_preserves_modern_http_client() {
         let yaml = r#"
 proxies:
   - name: SG-02
@@ -2494,6 +2480,25 @@ rules:
   - GEOSITE,cn,DIRECT
   - MATCH,Proxy
 "#;
+        assert!(
+            compile_profile(
+                "pin",
+                yaml,
+                SourceKind::ClashYaml,
+                &[],
+                &AppSettings::default(),
+                None,
+                None
+            )
+            .unwrap_err()
+            .message
+            .contains("fingerprint")
+        );
+        let yaml = &yaml
+            .lines()
+            .filter(|s| !s.contains("fingerprint:"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let out = compile_profile(
             "hy2-fp",
             yaml,
@@ -2510,7 +2515,7 @@ rules:
             .iter()
             .find(|o| o["tag"] == "SG-02")
             .unwrap();
-        assert_eq!(sg["tls"]["insecure"], true);
+        assert!(sg["tls"].get("insecure").is_none());
         let rs = &out.compiled_json["route"]["rule_set"][0];
         assert_eq!(rs["http_client"]["detour"], "Proxy");
         assert!(rs.get("download_detour").is_none());

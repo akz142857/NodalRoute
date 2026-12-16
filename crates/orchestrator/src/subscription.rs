@@ -1,4 +1,5 @@
 use core_model::{FailureStage, RouteError, RouteResult, SubscriptionUserInfo};
+use singbox_compiler::source::{is_wrapped, unwrap_subscription};
 
 #[derive(Debug)]
 pub struct FetchedSubscription {
@@ -6,11 +7,35 @@ pub struct FetchedSubscription {
     pub userinfo: Option<SubscriptionUserInfo>,
 }
 
+#[cfg(test)]
+tokio::task_local! {pub(super) static FIXTURE: (reqwest::Certificate,std::net::SocketAddr);}
+const STANDARD_AGENT: &str = "clash-verge/v2.0.0";
+const WRAPPED_AGENT: &str = "Shadowrocket/2070";
 const MAX_SUBSCRIPTION_BYTES: usize = 16 * 1024 * 1024;
+
+#[cfg(test)]
+fn fixture_client(normal: reqwest::Client, agent: &str) -> reqwest::Client {
+    FIXTURE
+        .try_with(|(cert, addr)| {
+            reqwest::Client::builder()
+                .user_agent(agent)
+                .no_proxy()
+                .add_root_certificate(cert.clone())
+                .resolve("profile.example.org", *addr)
+                .timeout(std::time::Duration::from_millis(800))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap()
+        })
+        .unwrap_or(normal)
+}
 
 /// Fetches a remote subscription URL with Clash/sing-box compatible headers and parses
 /// `Subscription-Userinfo`. Enforces `http`/`https` scheme and a 16 MiB body cap.
-pub async fn fetch_subscription(url: &str, use_proxy_addr: Option<&str>) -> RouteResult<FetchedSubscription> {
+pub async fn fetch_subscription(
+    url: &str,
+    use_proxy_addr: Option<&str>,
+) -> RouteResult<FetchedSubscription> {
     let parsed = url::Url::parse(url).map_err(|e| {
         RouteError::new(
             FailureStage::SubscriptionFetch,
@@ -21,13 +46,16 @@ pub async fn fetch_subscription(url: &str, use_proxy_addr: Option<&str>) -> Rout
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(RouteError::new(
             FailureStage::SubscriptionFetch,
-            format!("Unsupported URL scheme '{}'; only http/https allowed", parsed.scheme()),
+            format!(
+                "Unsupported URL scheme '{}'; only http/https allowed",
+                parsed.scheme()
+            ),
         ));
     }
 
     let mut builder = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
-        .user_agent("clash-verge/v2.0.0");
+        .user_agent(STANDARD_AGENT);
 
     if let Some(proxy_addr) = use_proxy_addr {
         let proxy = reqwest::Proxy::all(format!("http://{proxy_addr}")).map_err(|e| {
@@ -50,14 +78,106 @@ pub async fn fetch_subscription(url: &str, use_proxy_addr: Option<&str>) -> Rout
         .with_detail(e.to_string())
     })?;
 
-    let mut resp = client.get(parsed).send().await.map_err(|e| {
-        RouteError::new(
-            FailureStage::SubscriptionFetch,
-            "Failed downloading subscription URL",
-        )
-        .with_detail(e.without_url().to_string())
-    })?;
+    #[cfg(test)]
+    let client = fixture_client(client, STANDARD_AGENT);
+    request(&client, parsed, false).await
+}
 
+fn invalid(reason: impl Into<String>) -> RouteError {
+    RouteError::new(FailureStage::SubscriptionFetch, reason)
+}
+
+pub(super) fn normalize(input: &str) -> RouteResult<String> {
+    if input.len() > 65536 || input.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(invalid("Invalid subscription link"));
+    }
+    if is_wrapped(input) {
+        let (canonical, url) = unwrap_subscription(input)?;
+        crate::eval_engine::validate_remote_policy_url(&url)
+            .map_err(|_| invalid("sub:// requires a public HTTPS origin"))?;
+        Ok(canonical)
+    } else {
+        let u = url::Url::parse(input).map_err(|_| invalid("Invalid subscription URL"))?;
+        if !matches!(u.scheme(), "http" | "https") || !u.has_host() {
+            return Err(invalid("Expected HTTP or HTTPS subscription"));
+        }
+        Ok(input.into())
+    }
+}
+
+pub(super) async fn fetch_profile(
+    source: &str,
+    proxy: Option<&str>,
+) -> RouteResult<FetchedSubscription> {
+    if !is_wrapped(source) {
+        return fetch_subscription(source, proxy).await;
+    }
+    let (_, url) = unwrap_subscription(source)?;
+    crate::eval_engine::validate_remote_policy_url(&url)
+        .map_err(|_| invalid("Invalid public HTTPS origin"))?;
+    let port = proxy
+        .map(|s| {
+            s.parse::<std::net::SocketAddr>()
+                .map(|a| a.port())
+                .map_err(|_| invalid("Invalid local proxy"))
+        })
+        .transpose()?;
+    let client = net_probe::build_public_http_client_with_ua(
+        port,
+        20,
+        reqwest::redirect::Policy::none(),
+        WRAPPED_AGENT,
+    )?;
+    #[cfg(test)]
+    let client = fixture_client(client, WRAPPED_AGENT);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        request(&client, url, true),
+    )
+    .await
+    .map_err(|_| invalid("Subscription request timed out"))?
+}
+
+async fn request(
+    client: &reqwest::Client,
+    mut parsed: url::Url,
+    wrapped: bool,
+) -> RouteResult<FetchedSubscription> {
+    let mut hops = 0;
+    let mut resp = loop {
+        let req = client.get(parsed.clone());
+
+        let resp = req.send().await.map_err(|e| {
+            RouteError::new(
+                FailureStage::SubscriptionFetch,
+                "Failed downloading subscription URL",
+            )
+            .with_detail(e.without_url().to_string())
+        })?;
+
+        if !wrapped || !resp.status().is_redirection() {
+            break resp;
+        }
+        if hops >= 5 {
+            return Err(invalid("Too many subscription redirects"));
+        }
+        let next = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| parsed.join(s).ok())
+            .ok_or_else(|| invalid("Invalid subscription redirect"))?;
+        if next.origin() != parsed.origin() {
+            return Err(invalid(format!(
+                "Cross-origin redirect blocked ({})",
+                next.host_str().unwrap_or("unknown")
+            )));
+        }
+        crate::eval_engine::validate_remote_policy_url(&next)
+            .map_err(|_| invalid("Unsafe subscription redirect"))?;
+        parsed = next;
+        hops += 1;
+    };
     if !resp.status().is_success() {
         return Err(RouteError::new(
             FailureStage::SubscriptionFetch,
@@ -134,6 +254,12 @@ pub fn parse_subscription_userinfo(header: &str) -> Option<SubscriptionUserInfo>
 }
 
 pub fn mask_url(url: &str) -> String {
+    if is_wrapped(url) {
+        return unwrap_subscription(url).map_or_else(
+            |_| "***".into(),
+            |(_, url)| format!("{}/***", url.origin().ascii_serialization()),
+        );
+    }
     if let Ok(parsed) = url::Url::parse(url)
         && matches!(parsed.scheme(), "http" | "https")
         && parsed.has_host()

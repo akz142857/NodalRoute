@@ -1,0 +1,388 @@
+use super::*;
+use serde_json::json;
+use std::fs;
+use std::time::Duration;
+
+const SOURCE: &str = "sub://aHR0cHM6Ly9wcm9maWxlLmV4YW1wbGUub3JnL3N0YXJ0P3ByaXZhdGU";
+const NODE: &str = "trojan://fixture@127.0.0.1:8443?peer=test.example.org#A";
+const NEXT: &str = "trojan://fixture@127.0.0.1:9443?peer=test.example.org#A";
+
+fn setup() -> (tempfile::TempDir, VaultPaths, Orchestrator) {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = VaultPaths::from_root(dir.path().to_owned()).unwrap();
+    let app = Orchestrator::open_with_paths(paths.clone()).unwrap();
+    (dir, paths, app)
+}
+
+struct Cleanup(PathBuf, String);
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        sync_backup::delete_secret(&self.0, &self.1)
+    }
+}
+
+#[tokio::test]
+async fn preview_is_offline_single_use_and_never_echoes_input() {
+    let (_temp, paths, app) = setup();
+    let before = app.get_snapshot().await;
+    let source = app
+        .preview_import(format!("shadowrocket://add/{SOURCE}#remark"), true, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        source.origin.as_deref(),
+        Some("https://profile.example.org/***")
+    );
+    assert!(source.wrapped && source.token.is_none());
+    let partial = app
+        .preview_import(
+            format!("{NODE}\nanytls://secret\nhy2://private@example.org?pinSHA256=abc"),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (partial.blocked, partial.unsupported, partial.nodes),
+        (1, 1, 1)
+    );
+    let serialized = serde_json::to_string(&partial).unwrap();
+    for needle in ["secret", "private", "fixture", "example.org", "abc"] {
+        assert!(!serialized.contains(needle))
+    }
+    let token = partial.token.unwrap();
+    assert!(
+        app.save_import(&token, "label".into(), false, true)
+            .await
+            .is_err()
+    );
+    assert!(!paths.profiles_index.exists());
+    let item = app
+        .preview_import(format!("{NODE}\nanytls://secret"), false, false)
+        .await
+        .unwrap();
+    let token = item.token.unwrap();
+    let saved = app
+        .save_import(&token, "label".into(), true, true)
+        .await
+        .unwrap();
+    assert_eq!(saved.proxy_count, 1);
+    assert!(!saved.has_remote_url);
+    assert!(
+        app.save_import(&token, "replay".into(), true, true)
+            .await
+            .is_err()
+    );
+    let after = app.get_snapshot().await;
+    assert!(!after.kernel_ready && !after.traffic_routed);
+    assert_eq!(after.tun, before.tun);
+    assert_eq!(after.system_proxy, before.system_proxy);
+    assert!(!paths.recovery_ledger.exists());
+}
+
+#[tokio::test]
+async fn restart_restores_all_private_files_after_interrupted_write() {
+    let (_temp, paths, app) = setup();
+    let p = app
+        .import_profile_text("fixture".into(), NODE.into(), None)
+        .await
+        .unwrap();
+    let id = &p.id;
+    let files = [
+        paths.profile_raw_path(id),
+        paths.profile_compiled_path(id),
+        paths.profile_lkg_path(id),
+        paths.profiles_index.clone(),
+    ];
+    vault::write_bytes_atomic(&files[2], b"previous-lkg").unwrap();
+    let before = files.each_ref().map(|f| fs::read(f).unwrap());
+    for n in 1..=4 {
+        vault::begin_refresh(&paths, id).unwrap();
+        assert!(vault::begin_refresh(&paths, id).is_err());
+        for file in files.iter().take(n) {
+            vault::write_bytes_atomic(file, b"incomplete").unwrap()
+        }
+        let recovered = Orchestrator::open_with_paths(paths.clone()).unwrap();
+        assert_eq!(recovered.list_profiles().await[0].id, p.id);
+        assert_eq!(files.each_ref().map(|f| fs::read(f).unwrap()), before);
+    }
+}
+
+#[tokio::test]
+async fn restored_and_downgraded_sources_require_local_consent() {
+    let (_temp, paths, app) = setup();
+    let bundle = sync_backup::BackupBundle {
+        version: 1,
+        exported_at: String::new(),
+        settings: serde_json::to_value(AppSettings::default()).unwrap(),
+        overrides: json!([]),
+        profiles: json!([{"name":"test","raw":NODE,"remote_url":SOURCE,"download_via_proxy":true,"update_interval_secs":300}]),
+    };
+    app.restore_bundle(bundle).await.unwrap();
+    let mut p = app.list_profiles().await.remove(0);
+    let _cleanup = Cleanup(paths.root.clone(), format!("sub-url-{}", p.id));
+    assert!(p.wrapped && p.update_interval_secs.is_none() && p.download_via_proxy == Some(true));
+    assert_eq!(
+        p.remote_url_display.as_deref(),
+        Some("https://profile.example.org/***")
+    );
+    let mut legacy = serde_json::to_value(&p).unwrap();
+    legacy.as_object_mut().unwrap().remove("download_via_proxy");
+    legacy.as_object_mut().unwrap().remove("wrapped");
+    legacy["update_interval_secs"] = json!(300);
+    legacy["last_updated_at"] = Value::Null;
+    vault::save_json_atomic(&paths.profiles_index, &[legacy]).unwrap();
+    let reopened = Orchestrator::open_with_paths(paths.clone()).unwrap();
+    assert!(
+        reopened
+            .refresh_checked(&p.id, false, true, None)
+            .await
+            .is_err()
+    );
+    p = Orchestrator::open_with_paths(paths)
+        .unwrap()
+        .list_profiles()
+        .await
+        .remove(0);
+    assert!(p.wrapped && p.refresh_paused && p.update_interval_secs.is_none());
+}
+
+#[tokio::test]
+async fn proxy_failure_backs_off_without_falling_back() {
+    let (_temp, paths, app) = setup();
+    let p = app
+        .import_profile_text("test".into(), NODE.into(), Some(SOURCE.into()))
+        .await
+        .unwrap();
+    let _cleanup = Cleanup(paths.root.clone(), format!("sub-url-{}", p.id));
+    app.set_download_policy(&p.id, Some(300), Some(true))
+        .await
+        .unwrap();
+    for i in 1..=5 {
+        app.data
+            .write()
+            .await
+            .edit_profile(&p.id, |p| {
+                p.retry_after = None;
+                p.last_updated_at = None
+            })
+            .unwrap();
+        let e = app
+            .refresh_checked(&p.id, false, true, None)
+            .await
+            .unwrap_err();
+        assert!(e.message.contains("代理"));
+        let p = app.list_profiles().await.remove(0);
+        assert_eq!(p.refresh_failures, i);
+        assert_eq!(p.refresh_paused, i == 5);
+        if i < 5 {
+            assert!((p.retry_after.unwrap() - Utc::now()).num_seconds() >= (60 << i) - 2)
+        }
+        assert!(app.refresh_checked(&p.id, false, true, None).await.is_err());
+        assert_eq!(app.list_profiles().await[0].refresh_failures, i);
+    }
+    assert_eq!(app.get_profile_raw(&p.id).await.unwrap(), NODE);
+}
+
+#[tokio::test]
+#[ignore = "requires OpenSSL, Python 3, local TLS sockets and NODAL_ROUTE_TEST_SING_BOX"]
+async fn https_migration_and_user_kernel_refresh() {
+    let (_temp, paths, app) = setup();
+    let server = crate::test_https::Server::new();
+    let addr = server
+        .origin
+        .strip_prefix("https://")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let client = (server.cert.clone(), addr);
+    let fixture = server.dir.path();
+    let requests = fixture.join("requests");
+    let nodes = fixture.join("nodes");
+    fs::write(&nodes, format!("{NODE}\nhysteria://legacy")).unwrap();
+    subscription::FIXTURE
+        .scope(client, async {
+            let input = format!("shadowrocket://add/{SOURCE}#remark");
+            app.preview_import(input.clone(), false, false)
+                .await
+                .unwrap();
+            assert!(!requests.exists());
+            let ordinary =
+                subscription::fetch_subscription("https://profile.example.org/nodes", None)
+                    .await
+                    .unwrap();
+            assert!(ordinary.body.starts_with("proxies:"));
+            assert_eq!(
+                fs::read_to_string(&requests).unwrap(),
+                "/nodes clash-verge/v2.0.0\n"
+            );
+            fs::write(&requests, "").unwrap();
+            let slow = "sub://aHR0cHM6Ly9wcm9maWxlLmV4YW1wbGUub3JnL3Nsb3c";
+            assert!(subscription::fetch_profile(slow, None).await.is_err());
+            let cross = "sub://aHR0cHM6Ly9wcm9maWxlLmV4YW1wbGUub3JnL290aGVy";
+            let e = subscription::fetch_profile(cross, None).await.unwrap_err();
+            assert!(e.message.contains("another.example.org") && !e.message.contains("private"));
+            let first = app.preview_import(input, false, true).await.unwrap();
+            assert_eq!((first.nodes, first.unsupported), (1, 1));
+            let p = app
+                .save_import(&first.token.unwrap(), String::new(), false, true)
+                .await
+                .unwrap();
+            let account = format!("sub-url-{}", p.id);
+            let _cleanup = Cleanup(paths.root.clone(), account.clone());
+            let id = &p.id;
+            assert_eq!(
+                sync_backup::load_secret(&paths.root, &account)
+                    .unwrap()
+                    .as_deref(),
+                Some(SOURCE)
+            );
+            let index = fs::read_to_string(&paths.profiles_index).unwrap();
+            for s in [SOURCE, "remark", "private", "fixture"] {
+                assert!(!index.contains(s))
+            }
+            let prev = app.get_profile_raw(id).await.unwrap();
+            fs::write(&nodes, "proxies: []").unwrap();
+            assert!(app.refresh_saved(id, None).await.is_err());
+            fs::write(
+                &nodes,
+                format!("{NODE}\nhy2://private@test.example.org?pinSHA256=abc"),
+            )
+            .unwrap();
+            assert!(app.refresh_saved(id, None).await.is_err());
+            assert_eq!(app.get_profile_raw(id).await.unwrap(), prev);
+            fs::write(&nodes, NEXT).unwrap();
+            fs::write(fixture.join("delay"), "").unwrap();
+            let edit = async {
+                for _ in 0..100 {
+                    if fixture.join("inflight").exists() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert!(
+                    app.refresh_saved(id, None)
+                        .await
+                        .unwrap_err()
+                        .message
+                        .contains("progress")
+                );
+                app.update_profile_info(id, "edited".into(), None)
+                    .await
+                    .unwrap();
+            };
+            let (result, _) = tokio::join!(app.refresh_saved(id, None), edit);
+            assert!(result.unwrap_err().message.contains("changed"));
+            fs::remove_file(fixture.join("delay")).unwrap();
+            assert_eq!(app.get_profile_raw(id).await.unwrap(), prev);
+            let bin = std::env::var("NODAL_ROUTE_TEST_SING_BOX").unwrap();
+            app.register_kernel("test".into(), bin, KernelSource::CustomBinary)
+                .await
+                .unwrap();
+            let mut settings = app.get_settings().await;
+            settings.mixed_port = allocate_loopback_port().unwrap();
+            app.update_settings(settings).await.unwrap();
+            app.start_or_reload_profile(id).await.unwrap();
+            let files = [
+                paths.profile_raw_path(id),
+                paths.profile_compiled_path(id),
+                paths.profile_lkg_path(id),
+            ];
+            let before = files.each_ref().map(|f| fs::read(f).unwrap());
+            let inject = paths.root.join("fail-after-refresh-raw");
+            fs::write(&inject, "").unwrap();
+            assert!(app.refresh_saved(id, None).await.unwrap_err().rolled_back);
+            fs::remove_file(inject).unwrap();
+            assert_eq!(files.each_ref().map(|f| fs::read(f).unwrap()), before);
+            assert!(app.get_snapshot().await.kernel_ready);
+            let epoch = app.data.read().await.eval_route;
+            app.refresh_saved(id, None).await.unwrap();
+            assert!(app.get_snapshot().await.kernel_ready);
+            assert_ne!(app.data.read().await.eval_route, epoch);
+            let epoch = app.data.read().await.eval_route;
+            app.refresh_saved(id, None).await.unwrap();
+            assert_eq!(app.data.read().await.eval_route, epoch);
+            fs::write(&nodes, NEXT.replace("#A", "#B")).unwrap();
+            app.data
+                .write()
+                .await
+                .edit_profile(id, |p| {
+                    p.update_interval_secs = Some(300);
+                    p.last_updated_at = None;
+                })
+                .unwrap();
+            assert!(app.refresh_checked(id, false, true, None).await.is_err());
+            assert!(app.list_profiles().await[0].refresh_paused);
+            let stale = app.refresh_saved(id, None).await.unwrap_err().detail;
+            fs::write(&nodes, NEXT.replace("#A", "#C")).unwrap();
+            assert!(app.refresh_saved(id, stale).await.is_err());
+            fs::write(&nodes, NEXT.replace("#A", "#B")).unwrap();
+            let confirmation = app.refresh_saved(id, None).await.unwrap_err();
+            assert!(confirmation.message.starts_with("Selection changed"));
+            app.refresh_saved(id, confirmation.detail).await.unwrap();
+            assert!(app.get_profile_raw(id).await.unwrap().contains("#B"));
+            app.stop_kernel().await.unwrap();
+            assert!(!paths.recovery_ledger.exists());
+            // A data-only TUN owner, no privileged operation or OS change.
+            let epoch = {
+                let mut g = app.data.write().await;
+                g.snapshot.tun = TunState::Active {
+                    interface_name: "simulation".into(),
+                    stack: "system".into(),
+                    provider: "simulation".into(),
+                    pid: None,
+                    mixed_port: None,
+                    profile_id: Some(id.clone()),
+                };
+                app.publish_locked(&mut g);
+                g.eval_route
+            };
+            fs::write(&nodes, NODE).unwrap();
+            app.refresh_saved(id, None).await.unwrap();
+            let g = app.data.read().await;
+            assert!(g.active_kernel.is_none() && g.eval_route == epoch);
+            assert_eq!(
+                g.profile(id).unwrap().refresh_notice.as_deref(),
+                Some("tun_rebuild")
+            );
+            assert!(
+                fs::read_to_string(requests)
+                    .unwrap()
+                    .lines()
+                    .all(|s| s.ends_with("Shadowrocket/2070"))
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn wrapped_source_uses_proxy_connect_without_exposing_path() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // No fixture client or DNS override. A failing local CONNECT endpoint
+    // observes exactly what the production downloader sends before TLS.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = listener.local_addr().unwrap().to_string();
+    let observe = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut header = Vec::new();
+        while !header.ends_with(b"\r\n\r\n") {
+            assert!(header.len() < 8192);
+            header.push(socket.read_u8().await.unwrap());
+        }
+        assert!(header.starts_with(b"CONNECT profile.example.org:443 HTTP/1."));
+        let text = String::from_utf8(header).unwrap();
+        assert!(!text.contains("private") && !text.contains("/start") && !text.contains(SOURCE));
+        socket
+            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let ((), request) =
+            tokio::join!(observe, subscription::fetch_profile(SOURCE, Some(&proxy)));
+        let error = request.unwrap_err();
+        assert!(!format!("{error:?}").contains("private"));
+    })
+    .await
+    .unwrap();
+}

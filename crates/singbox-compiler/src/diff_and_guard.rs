@@ -140,6 +140,12 @@ pub fn run_schema_guards(doc: &Value) -> Vec<String> {
         warnings.extend(violations);
     }
 
+    warnings.extend(schema_warnings(doc));
+    warnings
+}
+
+pub(super) fn schema_warnings(doc: &Value) -> Vec<String> {
+    let mut warnings = Vec::new();
     if let Some(ctrl) = doc
         .pointer("/experimental/clash_api/external_controller")
         .and_then(|v| v.as_str())

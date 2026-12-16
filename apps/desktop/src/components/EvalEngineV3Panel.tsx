@@ -455,7 +455,7 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
             <div className="mb-2 text-[11px] font-medium text-[var(--ds-text-secondary)]">
               {tr("已验证路径")}
             </div>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+            <div className="grid grid-cols-1 gap-2 @min-[560px]:grid-cols-2 @min-[840px]:grid-cols-3">
               {history.node_stats.slice(0, 6).map((st) => (
                 <div
                   key={`${st.node_name}-${st.last_seen}`}

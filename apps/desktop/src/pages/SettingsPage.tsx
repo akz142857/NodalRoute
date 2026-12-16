@@ -8,6 +8,7 @@ import {
 import { api, formatError } from "../api";
 import type { AppSettings, IntelApiKeysStatus, ProfileMeta } from "../types";
 import { AppleSheet } from "../components/AppleSheet";
+import { SidebarVersion } from "../components/SidebarVersion";
 import { EvaluationSettings, GeneralSettings, KernelSettings, type KernelProps } from "../components/settings/Application";
 import { BackupSettings, WifiSettings } from "../components/settings/Data";
 import { AppUpdates } from "../components/settings/AppUpdates";
@@ -254,8 +255,8 @@ function SettingsPage({ entry, onClose, profiles, activeProfileId, tunActive, pr
 
   return (
     <div className="preferences flex size-full min-w-0">
-      <aside className="hig-sidebar flex w-[216px] shrink-0 flex-col border-r hig-hairline">
-        <div data-tauri-drag-region className="h-[48px] shrink-0" />
+      <aside className="hig-sidebar flex shrink-0 flex-col border-r hig-hairline">
+        <SidebarVersion update={update} onOpen={() => select("updates")} />
         <div className="px-3">
           <button className="pref-nav-item font-medium disabled:opacity-50" disabled={busy} onClick={back} aria-keyshortcuts="Meta+[">
             <ArrowLeft className="size-[17px]" aria-hidden />{tr("返回应用")}
@@ -297,17 +298,17 @@ function SettingsPage({ entry, onClose, profiles, activeProfileId, tunActive, pr
         </nav>
       </aside>
 
-      <main aria-label={tr("偏好设置内容")} className="flex min-w-0 flex-1 flex-col">
-        <header data-tauri-drag-region className="shrink-0 px-[clamp(24px,4vw,64px)] pb-5 pt-10">
-          <h1 tabIndex={-1} ref={title} className="pointer-events-none mx-auto max-w-[770px] text-[23px] font-semibold tracking-tight outline-none">
+      <main aria-label={tr("偏好设置内容")} className="@container flex min-w-0 flex-1 flex-col">
+        <header data-tauri-drag-region className="shrink-0 px-6 pb-5 pt-10">
+          <h1 tabIndex={-1} ref={title} className="pointer-events-none text-[23px] font-semibold tracking-tight outline-none">
             {tr(current?.title ?? "搜索设置")}
           </h1>
         </header>
-        {error && <div role="alert" className="mx-7 mb-3 flex items-center justify-between gap-3 rounded-xl bg-[var(--ds-red)]/10 p-3 text-xs">
+        {error && <div role="alert" className="mx-6 mb-3 flex items-center justify-between gap-3 rounded-xl bg-[var(--ds-red)]/10 p-3 text-xs">
           <span className="max-h-24 min-w-0 overflow-y-auto wrap-anywhere">{error}</span>
           {!settings && <button className="pref-button" onClick={() => setRetry(retry + 1)}>{tr("重试")}</button>}
         </div>}
-        <div ref={panel} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-[clamp(24px,4vw,64px)] pb-8">
+        <div ref={panel} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto workspace-scroll pb-8">
           {!current && <div role="status" className="flex flex-col items-center gap-3 py-20 text-[var(--ds-text-secondary)]">
             <Search className="size-7" aria-hidden />{tr("没有找到匹配的设置")}
             <button className="pref-button" onClick={() => { setQuery(""); search.current?.focus(); }}>{tr("清除搜索")}</button>
@@ -315,7 +316,7 @@ function SettingsPage({ entry, onClose, profiles, activeProfileId, tunActive, pr
           {!pages && !error && <div role="status" className="inline-flex items-center gap-2 text-[var(--ds-text-secondary)]">
             <LoaderCircle className="size-4 motion-safe:animate-spin" />{tr("正在读取偏好设置…")}
           </div>}
-          {pages && <fieldset disabled={busy} className="mx-auto min-w-0 max-w-[770px]">
+          {pages && <fieldset disabled={busy} className="min-w-0">
             {categories.map(({ id }) => (
               <React.Activity key={id} mode={active === id ? "visible" : "hidden"}>
                 <div className="space-y-6">{pages[id]}</div>
@@ -323,8 +324,8 @@ function SettingsPage({ entry, onClose, profiles, activeProfileId, tunActive, pr
             ))}
           </fieldset>}
         </div>
-        {(dirty || saving) && <footer className="shrink-0 border-t hig-hairline px-[clamp(24px,4vw,64px)] py-3">
-          <div className="mx-auto flex max-w-[770px] items-center gap-2">
+        {(dirty || saving) && <footer className="shrink-0 border-t hig-hairline px-6 py-3">
+          <div className="flex items-center gap-2">
             <span role="status" className="mr-auto text-xs text-[var(--ds-text-secondary)]">{saving ? tr("正在保存…") : tr("有未保存的更改")}</span>
             <button className="pref-button" disabled={busy} onClick={undo}>{tr("撤销更改")}</button>
             <button className="pref-button pref-primary" disabled={busy} onClick={() => void save()} aria-keyshortcuts="Meta+S">{tr("保存设置")}</button>

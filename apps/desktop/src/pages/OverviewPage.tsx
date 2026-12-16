@@ -198,7 +198,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
       : "";
 
   return (
-    <div className="hig-bento-scope overview-content mx-auto max-w-3xl">
+    <div className="hig-bento-scope overview-content">
       {/* Hero Apple Status Card */}
       <article ref={hero} className="hig-card overview-hero rounded-2xl px-6">
         <div className={`flex items-center justify-between gap-4 ${needsKernel && needsProfile ? "overview-setup" : ""}`}>
@@ -521,7 +521,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
 
             <div className="flex shrink-0 items-center gap-4">
               {evalReport && (
-                <div className="hidden items-center gap-4 text-right sm:flex">
+                <div className="hidden items-center gap-4 text-right @min-[560px]:flex">
                   {evalReport.cloudflare_colo && (
                     <div>
                       <div className="text-[10px] text-[var(--ds-text-secondary)]">{tr("边缘")}</div>

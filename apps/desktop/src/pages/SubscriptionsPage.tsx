@@ -243,7 +243,7 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
   };
 
   return (
-    <div className="hig-bento-scope mx-auto max-w-4xl space-y-6 pb-4">
+    <div className="hig-bento-scope space-y-6 pb-4">
       {/* Apple HIG Page Header */}
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>

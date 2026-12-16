@@ -35,7 +35,9 @@ import { OverviewPage } from "./pages/OverviewPage";
 import { useExitProtection } from "./exitProtection";
 import { useAppUpdate } from "./hooks/useAppUpdate";
 import { useRouteBuddy } from "./buddies";
+import { DesktopLayout } from "./components/DesktopLayout";
 import { SidebarLogo } from "./components/SidebarLogo";
+import { SidebarVersion } from "./components/SidebarVersion";
 import type { ActivitySubtab } from "./pages/ActivityPage";
 import type { SettingsEntry } from "./pages/SettingsPage";
 import type { LocalNetTab } from "./pages/LocalNetworkPage";
@@ -57,7 +59,7 @@ import {
 import { AppleSheet } from "./components/AppleSheet";
 import { ProxyOptionsSheet } from "./components/ProxyOptionsSheet";
 
-const pageScrollClass = "h-full min-w-0 overflow-x-hidden overflow-y-auto overscroll-x-none px-6 pb-6 pt-2";
+const pageScrollClass = "h-full min-w-0 overflow-x-hidden overflow-y-auto overscroll-x-none workspace-scroll pb-6 pt-2";
 
 const ProxiesPage = lazy(() =>
   import("./pages/ProxiesPage").then((m) => ({ default: m.ProxiesPage })),
@@ -753,19 +755,11 @@ export default function App() {
   }, []);
 
   return (
-    <div className="flex size-full overflow-hidden select-none bg-[var(--ds-surface)] text-[var(--ds-text-primary)]">
+    <DesktopLayout>
       {/* Keep the current workspace mounted across visits to preferences. */}
       {/* Full-Height Apple macOS Sequoia Frosted Sidebar (Continuous Vertical Divider, Zero Horizontal Cut) */}
-      <aside className={settingsOpen ? "hidden" : "hig-sidebar flex w-[216px] shrink-0 flex-col border-r hig-hairline"}>
-        <div
-          data-tauri-drag-region
-          className="flex h-[48px] shrink-0 items-center gap-2 pl-[84px] pr-3"
-        >
-          <SidebarLogo onReveal={reveal} />
-          <span className="pointer-events-none truncate text-[13.5px] font-semibold tracking-[-0.015em]">
-            NodalRoute
-          </span>
-        </div>
+      <aside className={settingsOpen ? "hidden" : "hig-sidebar flex shrink-0 flex-col border-r hig-hairline"}>
+        <SidebarVersion update={update} onOpen={() => showSettings("updates")} />
 
         <div className="flex min-h-0 flex-1 flex-col justify-between px-2.5 pb-2.5 pt-1">
           <nav className="space-y-0.5">
@@ -806,15 +800,20 @@ export default function App() {
           </nav>
 
           <div className="space-y-2">
-            {update.status?.version && update.status.phase !== "installed" &&
+            {update.availableVersion &&
               <button type="button" onClick={() => showSettings("updates")}
                 className="flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-[12px] font-medium text-[var(--ds-accent)] hover:bg-[var(--ds-row-hover)]">
                 <ArrowDownCircle className="size-4 shrink-0" aria-hidden />
-                <span className="truncate">{update.status.phase === "ready"
-                  ? tr("安装 {0}", update.status.version) : tr("应用更新 · {0}", update.status.version)}</span>
+                <span className="truncate">{update.status?.phase === "ready"
+                  ? tr("安装 {0}", update.availableVersion) : tr("更新 {0}", update.availableVersion)}</span>
               </button>}
-            {/* Compact Live Status Pill */}
             <div className="rounded-xl border hig-hairline bg-[var(--ds-surface)]/55 px-2.5 py-2 text-[11px]">
+              <div className="mb-1 flex items-center gap-2">
+                <SidebarLogo onReveal={reveal} />
+                <span aria-hidden="true" className="text-[13px] font-semibold tracking-[-0.015em]">
+                  NodalRoute
+                </span>
+              </div>
               <div className="flex items-center justify-between">
                 <span className="flex items-center gap-1.5 font-medium">
                   <span
@@ -952,7 +951,7 @@ export default function App() {
         </header>
 
         {/* Keep-Alive Workspaces */}
-        <main className="min-h-0 flex-1 overflow-hidden select-text">
+        <main className="@container min-h-0 flex-1 overflow-hidden select-text">
           <div className={nav === "overview" ? `overview-scroll ${pageScrollClass}` : "hidden"}>
             <OverviewPage
               visible={nav === "overview" && windowVisible && !settingsOpen}
@@ -1355,6 +1354,6 @@ export default function App() {
       </AppleSheet>
 
       <ToastViewport />
-    </div>
+    </DesktopLayout>
   );
 }

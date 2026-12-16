@@ -93,7 +93,7 @@ export default function ExitProtectionPage({ protection, snapshot, onRules, onOv
   }
 
   return (
-    <div className="mx-auto max-w-3xl space-y-5 pb-3 text-[13px]">
+    <div className="space-y-5 pb-3 text-[13px]">
       <section className="hig-card rounded-2xl p-4" aria-live="polite">
         <div className="flex flex-wrap items-center gap-3">
           <div className="grid size-11 shrink-0 place-items-center rounded-[13px]" style={{ color, background: "color-mix(in srgb, currentColor 12%, transparent)" }}>

@@ -57,7 +57,7 @@ export function AppUpdates({ settings, change, update, dirty, routeInUse, appBus
       <div className="pref-row">
         <img src="/nodalroute.svg" alt="" className="size-10 shrink-0" />
         <div className="min-w-0 flex-1">
-          <div className="font-semibold">{status ? tr("当前版本 · {0}", status.current) : "NodalRoute"}</div>
+          <div className="font-semibold">{tr("当前版本 · {0}", update.currentVersion)}</div>
           <div role="status" className="pref-hint flex items-center gap-1.5">
             {working && <LoaderCircle className="size-3.5 motion-safe:animate-spin" aria-hidden />}
             {summary}

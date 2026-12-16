@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { version } from "../../package.json";
 import { api } from "../api";
 import type { AppUpdateStatus } from "../types";
 
@@ -28,7 +29,9 @@ export function useAppUpdate() {
     };
   }, [accept, retry]);
 
-  return { status, failed, reconnect: () => setRetry(value => value + 1) };
+  const currentVersion = status?.current ?? version;
+  const availableVersion = status?.phase === "installed" ? null : status?.version;
+  return { status, currentVersion, availableVersion, failed, reconnect: () => setRetry(value => value + 1) };
 }
 
 export type AppUpdateController = ReturnType<typeof useAppUpdate>;

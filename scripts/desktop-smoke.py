@@ -512,6 +512,12 @@ def check_interface(page, capture):
 
 def check_app_updates(page, capture):
     page.goto("https://app.test/")
+    version = page.get_by_role("button", name=re.compile("^当前版本 · 1[.]0[.]0"))
+    expect(version).to_have_text("v1.0.0")
+    expect(version.locator('[aria-hidden="true"]')).to_have_count(0)
+    version.click()
+    expect(page.get_by_role("heading", name="应用更新", exact=True)).to_be_visible()
+    page.get_by_role("button", name="返回应用").click()
     page.get_by_role("button", name=re.compile("^偏好设置")).click()
     search = page.get_by_role("searchbox", name="搜索设置")
     search.fill("upgrade")
@@ -528,7 +534,11 @@ def check_app_updates(page, capture):
     panel.get_by_role("button", name="下载更新").click()
     expect(panel.get_by_role("progressbar")).to_have_attribute("value", "512")
     page.get_by_role("button", name="返回应用").click()
-    page.get_by_role("button", name="应用更新 · 1.1.0").click()
+    expect(version).to_have_text("v1.0.0")
+    expect(version).to_have_accessible_name(re.compile("可更新至 1[.]1[.]0"))
+    expect(version.locator('[aria-hidden="true"]')).to_be_visible()
+    assert version.locator("span").first.evaluate("el => el.scrollWidth <= el.clientWidth")
+    page.get_by_role("button", name="更新 1.1.0", exact=True).click()
     panel.get_by_role("button", name="取消下载").click()
     panel.get_by_role("button", name="下载更新").click()
     page.evaluate("setUpdate({phase:'available',error:'verification'})")
@@ -564,6 +574,59 @@ def check_app_updates(page, capture):
     page.evaluate("localStorage.removeItem('nodalroute.language')")
 
 
+def check_workspace_layout(page):
+    page.set_viewport_size({"width": 1500, "height": 820})
+    page.goto("https://app.test/")
+    divider = page.get_by_role("separator", name="调整侧栏宽度")
+    sidebar = page.locator("aside.hig-sidebar")
+    expect(sidebar).to_have_css("width", "152px")
+    for current, available in [("1.0.10", "1.0.11"), ("1.10.10", "1.10.11")]:
+        page.evaluate("([current, version]) => setUpdate({current, version, phase:'available'})", [current, available])
+        version = sidebar.get_by_role("button", name=f"当前版本 · {current} · 可更新至 {available}")
+        expect(version.locator('[aria-hidden="true"]')).to_be_visible()
+        for label in (f"v{current}", f"更新 {available}"):
+            text = sidebar.get_by_text(label, exact=True)
+            expect(text).to_be_visible()
+            assert text.evaluate("el => el.scrollWidth <= el.clientWidth"), label
+    page.mouse.move(152, 240)
+    page.mouse.down()
+    page.mouse.move(280, 240, steps=4)
+    page.mouse.up()
+    expect(sidebar).to_have_css("width", "280px")
+    page.reload()
+    expect(sidebar).to_have_css("width", "280px")
+    for width, height, expected in [(880, 600, 216), (1500, 820, 280)]:
+        page.set_viewport_size({"width": width, "height": height})
+        expect(sidebar).to_have_css("width", f"{expected}px")
+        if width == 880:
+            # Clicking a temporarily clamped divider must preserve the wider preference.
+            divider.click()
+            page.reload()
+            expect(sidebar).to_have_css("width", "216px")
+        for key in "12345679":
+            page.keyboard.press("Meta+" + key)
+            expect(sidebar.locator('nav button[aria-current="page"]')).to_have_attribute("aria-keyshortcuts", "Meta+" + key)
+            content = page.locator("main > div:visible > :first-child:visible").first
+            expect(content).to_be_visible()
+            box = content.bounding_box()
+            assert box["x"] == expected + 24 and box["width"] == width - expected - 48, (key, box)
+            assert content.evaluate("el => el.parentElement.scrollWidth <= el.parentElement.clientWidth"), key
+    page.keyboard.press("Meta+,")
+    panel = page.locator(".preferences fieldset")
+    expect(panel).to_be_visible()
+    expect(sidebar).to_have_css("width", "280px")
+    assert panel.bounding_box()["width"] == 1500 - 280 - 48
+    divider.press("ArrowLeft")
+    expect(sidebar).to_have_css("width", "272px")
+    divider.press("Home")
+    expect(sidebar).to_have_css("width", "152px")
+    divider.press("End")
+    expect(sidebar).to_have_css("width", "320px")
+    divider.dblclick()
+    expect(sidebar).to_have_css("width", "152px")
+    page.set_viewport_size({"width": 880, "height": 600})
+
+
 def smoke(page):
     def capture(name):
         if len(sys.argv) > 1:
@@ -578,6 +641,7 @@ def smoke(page):
     def nav(key):
         page.keyboard.press("Meta+" + key)
 
+    check_workspace_layout(page)
     check_app_updates(page, capture)
     check_exit_guard(page, capture)
     check_buddies(page, capture)

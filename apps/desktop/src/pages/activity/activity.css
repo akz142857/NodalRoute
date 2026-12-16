@@ -3,8 +3,6 @@
   container: activity / inline-size;
   width: 100%;
   height: 100%;
-  max-width: 1280px;
-  margin-inline: auto;
   color: var(--ds-text-primary);
   font-size: 12px;
   line-height: 1.5;
@@ -212,9 +210,6 @@
   .act-combined { display: inline; }
   .act-connections th:nth-child(3) { width: 23%; }
   .act-connections th:nth-child(4) { width: 21%; }
-  .act-probe-body .grid.md\:grid-cols-3 { grid-template-columns: minmax(0, 1fr); }
-  .act-probe-body .md\:col-span-2 { grid-column: auto; }
-  .act-probe-body .grid.lg\:grid-cols-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @container activity (max-width: 759px) {
   .act-form { grid-template-columns: 86px 92px minmax(0, 1fr); }
@@ -224,7 +219,6 @@
   .act-connections th:nth-child(3) { width: 20%; }
   .act-connections th:nth-child(4) { width: 19%; }
   .act-connections th:nth-child(5), .act-connections th:last-child { width: 98px; }
-  .act-probe-body .grid.md\:grid-cols-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .act-probe-body table :is(th,td) { padding-inline: 6px; }
   .act-probe-body table th:last-child { width: 78px; }
   .act-probe-body table[aria-label] th:nth-child(2) { width: 66px; }

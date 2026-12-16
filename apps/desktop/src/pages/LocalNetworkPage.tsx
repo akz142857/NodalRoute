@@ -258,7 +258,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
   );
 
   return (
-    <div className="hig-bento-scope mx-auto max-w-4xl space-y-5 pb-4">
+    <div className="hig-bento-scope space-y-5 pb-4">
       <div>
         <h1 className="text-[20px] font-semibold tracking-tight">{tr("本地网络与安全工作台")}</h1>
         <p className="mt-0.5 text-[12px] text-[var(--ds-text-secondary)]">
@@ -1494,7 +1494,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                       {tlsReport.verify_ok ? tr("证书链校验通过") : tlsReport.verify_message}
                     </span>
                   </div>
-                  <div className="mono mt-2 grid grid-cols-1 gap-1 text-[11px] text-[var(--ds-text-secondary)] sm:grid-cols-2">
+                  <div className="mono mt-2 grid grid-cols-1 gap-1 text-[11px] text-[var(--ds-text-secondary)] @min-[560px]:grid-cols-2">
                     <div>{tr("协议 / 套件：")}{tlsReport.tls_version ?? "-"} · {tlsReport.cipher ?? "-"}</div>
                     <div>{tr("握手耗时：")}{tlsReport.latency_ms} ms</div>
                     <div className="truncate">{tr("主体：")}{tlsReport.subject ?? "-"}</div>

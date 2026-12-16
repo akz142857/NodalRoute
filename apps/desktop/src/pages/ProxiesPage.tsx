@@ -470,7 +470,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
 
   if (!kernelReady && !activeProfileId) {
     return (
-      <div className="mx-auto max-w-2xl py-10">
+      <div className="py-10">
         <div className="hig-card flex flex-col items-center rounded-2xl p-10 text-center">
           <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--ds-accent)]/12 text-[var(--ds-accent)]">
             <Globe className="h-6 w-6" />
@@ -492,7 +492,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
   }
 
   return (
-    <div className="hig-bento-scope mx-auto max-w-4xl space-y-5 pb-4">
+    <div className="hig-bento-scope space-y-5 pb-4">
       {/* Apple HIG Page Header */}
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>

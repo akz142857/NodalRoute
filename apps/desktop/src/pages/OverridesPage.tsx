@@ -642,7 +642,7 @@ export const OverridesPage: React.FC<Props> = React.memo(({
     MATCH_FIELD_OPTIONS.find((m) => m.value === visualField) ?? MATCH_FIELD_OPTIONS[0];
 
   return (
-    <div className="hig-bento-scope mx-auto max-w-5xl space-y-6 pb-4">
+    <div className="hig-bento-scope space-y-6 pb-4">
       {/* Apple HIG Page Header */}
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
@@ -691,9 +691,9 @@ export const OverridesPage: React.FC<Props> = React.memo(({
       </div>
 
       {/* 2-Column Apple Progressive-Disclosure Workbench */}
-      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+      <div className="grid grid-cols-1 gap-5 @min-[840px]:grid-cols-12">
         {/* Left: Zero-Code Rule Builder + Active Rules List (5 cols) */}
-        <div className="space-y-5 lg:col-span-5">
+        <div className="space-y-5 @min-[840px]:col-span-5">
           {/* Rule Builder Card (Visual by default, Code on demand) */}
           <section aria-labelledby="sec-rule-builder">
             <div className="mb-2 flex items-center justify-between px-1">
@@ -1168,7 +1168,7 @@ export const OverridesPage: React.FC<Props> = React.memo(({
         </div>
 
         {/* Right: Transparent Compiler & Rule Provenance Inspector (7 cols) */}
-        <section aria-labelledby="sec-ov-inspector" className="flex flex-col lg:col-span-7">
+        <section aria-labelledby="sec-ov-inspector" className="flex flex-col @min-[840px]:col-span-7">
           <div className="mb-2 flex items-center justify-between px-1">
             <h2 id="sec-ov-inspector" className="hig-section-header">
               {tr("最终生效规则预览（自动校验）")}

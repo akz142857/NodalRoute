@@ -442,6 +442,16 @@ dialog.hig-sheet::backdrop {
   overscroll-behavior: none contain;
 }
 
+/* Measure against main so a vertical scrollbar uses the right gutter
+   instead of shifting the content edge between short and long pages. */
+.workspace-scroll {
+  padding-inline-start: 1.5rem;
+}
+.workspace-scroll > :first-child {
+  width: calc(100cqw - 3rem);
+  max-width: 100%;
+}
+
 /* Size-aware node & card grids */
 .hig-node-grid {
   display: grid;
@@ -701,9 +711,32 @@ dialog.hig-sheet::backdrop {
 }
 
 .hig-sidebar {
+  width: var(--sidebar-width);
   background: var(--ds-sidebar);
   backdrop-filter: blur(24px) saturate(180%);
   -webkit-backdrop-filter: blur(24px) saturate(180%);
+}
+
+.sidebar-resizer {
+  position: absolute;
+  inset-block: 0;
+  left: var(--sidebar-width);
+  transform: translateX(-50%);
+  width: 10px;
+  z-index: 10;
+  cursor: col-resize;
+  touch-action: none;
+}
+.sidebar-resizer::before {
+  content: "";
+  position: absolute;
+  inset: 0 4px;
+}
+.sidebar-resizer:focus-visible {
+  outline: none;
+}
+.sidebar-resizer:is(:hover, :active, :focus-visible)::before {
+  background: var(--ds-accent);
 }
 
 .hig-hairline {

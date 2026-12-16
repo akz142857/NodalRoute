@@ -725,7 +725,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
         <p className="-mt-2 text-[11.5px] text-[var(--ds-text-secondary)]">{meta.subtitle}</p>
 
         {/* ① Three-Exit Comparison Strip */}
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+        <div className="grid grid-cols-1 gap-3 @min-[760px]:grid-cols-3">
           <div className="hig-card rounded-2xl p-4">
             <div className="flex items-center gap-1.5 text-[10.5px] font-semibold uppercase tracking-wide text-[var(--ds-text-secondary)]">
               <Globe className="h-3.5 w-3.5" />
@@ -808,7 +808,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
         </div>
 
         {/* ② Trust Score Rainbow Gauge + IP Attributes + Security Matrix (3 Columns) */}
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+        <div className="grid grid-cols-1 gap-3 @min-[760px]:grid-cols-3">
           {/* Trust Score Card */}
           <div className="hig-card flex flex-col justify-between rounded-2xl p-4">
             <div>
@@ -1126,7 +1126,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
         </div>
 
         {/* ④ Availability · DNS Leak · UDP/STUN Leak (3 Columns) */}
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+        <div className="grid grid-cols-1 gap-3 @min-[760px]:grid-cols-3">
           {/* Endpoint Availability */}
           <div className="hig-card rounded-2xl p-4 text-[12px]">
             <div className="flex items-center justify-between">
@@ -1353,7 +1353,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
               </div>
             </div>
 
-            <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+            <div className="mt-3 grid grid-cols-1 gap-2 @min-[560px]:grid-cols-2 @min-[840px]:grid-cols-3">
               {filteredDnsbl.map((entry) => (
                 <div
                   key={entry.zone}
@@ -1395,7 +1395,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
               <Network className="h-4 w-4 text-[var(--ds-accent)]" />
               {tr("地理位置与归属（多源实证对比）")}
             </div>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            <div className="grid grid-cols-1 gap-2 @min-[560px]:grid-cols-3">
               {detail.geo_sources.map((gs) => (
                 <div
                   key={gs.source}
@@ -1422,7 +1422,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
         )}
 
         {/* ⑥ Local Device Environment Consistency + Per-Model 24h Exit IP History */}
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3 @min-[760px]:grid-cols-2">
           <div className="hig-card rounded-2xl p-4 text-[12px]">
             <div className="text-[10.5px] font-semibold uppercase tracking-wide text-[var(--ds-text-secondary)]">
               {meta.short}{tr(" 用户设备与环境一致性")}

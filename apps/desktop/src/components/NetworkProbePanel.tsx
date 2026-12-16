@@ -901,15 +901,15 @@ export const NetworkProbePanel: React.FC<Props> = ({
                 <EvalEngineV3Panel hideIp={hideIp} onNotify={onNotify} />
               </Suspense>
 
-              <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-                <div className="hig-card rounded-2xl p-4 text-[12px] md:col-span-2">
+              <div className="grid grid-cols-1 gap-4 @min-[900px]:grid-cols-3">
+                <div className="hig-card rounded-2xl p-4 text-[12px] @min-[900px]:col-span-2">
                   <div className="flex items-center justify-between">
                     <span className="text-[13px] font-semibold">{tr("双出口与 IP 纯净度摘要")}</span>
                     <span className="text-[10.5px] text-[var(--ds-text-secondary)]">
                       {tr("参考评分（非官方风控结论）")}
                     </span>
                   </div>
-                  <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <div className="mt-3 grid grid-cols-1 gap-2.5 @min-[560px]:grid-cols-2">
                     <div className="rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-surface)]/75 p-3">
                       <div className="text-[11px] text-[var(--ds-text-secondary)]">{tr("本机直连 (Direct)")}</div>
                       <div className="mono mt-1 text-[13px] font-semibold">
@@ -1490,7 +1490,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
 
           {speedResult && (
             <div className="hig-card overflow-hidden rounded-2xl">
-              <div className="grid grid-cols-2 gap-px bg-[var(--ds-separator)] md:grid-cols-4">
+              <div className="grid grid-cols-2 gap-px bg-[var(--ds-separator)] @min-[760px]:grid-cols-4">
                 <div className="hig-grid-cell p-4">
                   <div className="text-[11px] font-medium text-[var(--ds-text-secondary)]">{tr("下行吞吐")}</div>
                   <div className="mono mt-1.5 text-xl font-bold text-[var(--ds-green)]">
@@ -1773,8 +1773,8 @@ export const NetworkProbePanel: React.FC<Props> = ({
 
           {intelMode === "ip" && intelReport && (
             <div className="space-y-5">
-              <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-                <div className="hig-card rounded-2xl p-4 md:col-span-2">
+              <div className="grid grid-cols-1 gap-4 @min-[900px]:grid-cols-3">
+                <div className="hig-card rounded-2xl p-4 @min-[900px]:col-span-2">
                   <div className="flex items-start justify-between gap-2">
                     <div>
                       <div className="flex items-center gap-2">

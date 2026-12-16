@@ -372,6 +372,18 @@ export interface EvidenceItem {
   status: "ok" | "warning" | "error";
 }
 
+export interface AppUpdateStatus {
+  revision: number;
+  phase: "idle" | "checking" | "current" | "available" | "downloading" | "verifying" | "ready" | "installing" | "installed";
+  current: string;
+  version: string | null;
+  notes: string | null;
+  checked_at: string | null;
+  downloaded: number;
+  total: number | null;
+  error: "missing" | "network" | "manifest" | "platform" | "too_large" | "verification" | "location" | "busy" | "install" | "restart" | null;
+}
+
 export interface AppSettings {
   mixed_port: number;
   allow_lan: boolean;
@@ -380,6 +392,7 @@ export interface AppSettings {
   auto_start_kernel: boolean;
   auto_restore_on_exit: boolean;
   auto_update_kernel: boolean;
+  check_app_updates_on_startup: boolean;
   tun_stack: string;
   enable_ipv6: boolean;
   block_quic: boolean;

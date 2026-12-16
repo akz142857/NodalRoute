@@ -1,4 +1,4 @@
-"""Release a signed Universal DMG via a private draft and two GitHub Actions jobs."""
+"""Release a notarized Universal DMG and its signed Tauri update via a draft."""
 import hashlib
 import json
 import os
@@ -7,6 +7,8 @@ import re
 import subprocess
 import sys
 import tempfile
+
+import update_package as updater
 
 REPO = "akz142857/NodalRoute"
 ROOT = Path(__file__).resolve().parents[1]
@@ -35,6 +37,10 @@ def version_check():
     require({p["version"] for p in metadata["packages"]} == {package["version"]} == {version},
             "Workspace, package.json and Tauri versions differ")
     require(config["identifier"] == "com.claycosmos.nodalroute", "Unexpected bundle ID")
+    plugin = config["plugins"]["updater"]
+    require(plugin["requireSignedVersion"] and plugin["pubkey"] and
+            plugin["endpoints"] == [f"https://github.com/{REPO}/releases/latest/download/latest.json"],
+            "Unexpected updater configuration")
     return version
 
 
@@ -47,8 +53,20 @@ def gate():
     require(not any(r["ref"] == f"refs/tags/{tag}" for r in refs), f"Tag {tag} already exists")
 
 
-def checksum(digest):
-    return f"{digest}  {filename}\n".encode()
+def checksums(digests):
+    return "".join(f"{digests[name]}  {name}\n" for name in payloads).encode()
+
+
+def local_checksums(out):
+    return checksums({name: hashlib.sha256((out / name).read_bytes()).hexdigest() for name in payloads})
+
+
+def check_files(out):
+    sums = local_checksums(out)
+    require((out / "SHA256SUMS").read_bytes() == sums, "Invalid release checksums")
+    require((out / updater.MANIFEST).read_bytes() == updater.manifest(out, version, notes, REPO),
+            "Update manifest does not match version, notes or signature")
+    return hashlib.sha256(sums).hexdigest()
 
 
 def validate_draft(release_id, digest):
@@ -57,26 +75,28 @@ def validate_draft(release_id, digest):
     draft = api(f"releases/{release_id}")
     require(draft["draft"] and not draft["prerelease"] and draft["tag_name"] == tag
             and draft["target_commitish"] == revision, "Draft does not match the commit")
-    expected = {filename: digest, "SHA256SUMS": hashlib.sha256(checksum(digest)).hexdigest()}
     assets = draft["assets"]
-    require(len(assets) == 2 and all(a["state"] == "uploaded" for a in assets)
-            and {a["name"]: a["digest"] for a in assets} ==
-            {name: f"sha256:{sha}" for name, sha in expected.items()}, "Unexpected release assets")
+    require(len(assets) == len(payloads) + 1 and {a["name"] for a in assets} == {*payloads, "SHA256SUMS"}
+            and all(a["state"] == "uploaded" and re.fullmatch(r"sha256:[0-9a-f]{64}", a.get("digest") or "")
+                    for a in assets), "Unexpected release assets")
+    digests = {a["name"]: a["digest"].split(":")[1] for a in assets}
+    require(hashlib.sha256(checksums(digests)).hexdigest() == digests["SHA256SUMS"] == digest,
+            "Draft assets changed")
+    require((draft["body"] or "").replace("\r\n", "\n").strip() == notes.read_text().strip(),
+            "Draft release notes changed")
     return {a["name"]: a["id"] for a in assets}
 
 
 def stage():
-    out = ROOT / "target" / "distribution" / revision
     dmg = out / filename
-    sums = out / "SHA256SUMS"
-    digest = hashlib.sha256(dmg.read_bytes()).hexdigest()
-    require(sums.read_bytes() == checksum(digest), "Invalid local checksum")
-    subprocess.run(["scripts/verify-macos.sh", dmg, version, revision], check=True)
-    subprocess.run(["gh", "release", "create", tag, dmg, sums, "--repo", REPO, "--draft",
+    digest = check_files(out)
+    subprocess.run(["scripts/verify-macos.sh", dmg, version, revision, out / updater.ARCHIVE], check=True)
+    subprocess.run(["gh", "release", "create", tag, *(out / name for name in payloads),
+                    out / "SHA256SUMS", "--repo", REPO, "--draft",
                     "--target", revision, "--title", f"NodalRoute {version}",
-                    "--notes-file", f"docs/releases/{version}.md"], check=True)
+                    "--notes-file", notes], check=True)
     rid = command("gh", "release", "view", tag, "--repo", REPO, "--json", "databaseId", "--jq", ".databaseId")
-    print(f"Draft {rid}, SHA-256 {digest}", flush=True)
+    print(f"Draft {rid}, SHA-256 of SHA256SUMS {digest}", flush=True)
     validate_draft(rid, digest)
     subprocess.run(["gh", "workflow", "run", "release.yml", "--repo", REPO, "--ref", "main",
                     "-f", f"release_id={rid}", "-f", f"sha256={digest}"], check=True)
@@ -88,12 +108,12 @@ def verify(assets, digest):
             with (Path(directory) / name).open("wb") as dest:
                 subprocess.run(["gh", "api", f"repos/{REPO}/releases/assets/{asset_id}",
                                 "-H", "Accept: application/octet-stream"], stdout=dest, check=True)
-        dmg = Path(directory) / filename
-        require(hashlib.sha256(dmg.read_bytes()).hexdigest() == digest and
-                (Path(directory) / "SHA256SUMS").read_bytes() == checksum(digest), "Download mismatch")
+        downloaded = Path(directory)
+        require(check_files(downloaded) == digest, "Download mismatch")
         # The verifier never executes the mounted release or needs a GitHub token.
         env = {k: v for k, v in os.environ.items() if k not in {"GH_TOKEN", "GITHUB_TOKEN"}}
-        subprocess.run(["scripts/verify-macos.sh", dmg, version, revision], env=env, check=True)
+        subprocess.run(["scripts/verify-macos.sh", downloaded / filename, version, revision,
+                        downloaded / updater.ARCHIVE], env=env, check=True)
 
 
 def publish(rid):
@@ -113,13 +133,22 @@ if __name__ == "__main__":
     tag = f"v{version}"
     filename = f"NodalRoute_{version}_universal.dmg"
     revision = command("git", "rev-parse", "HEAD")
+    out = ROOT / "target" / "distribution" / revision
+    notes = ROOT / "docs" / "releases" / f"{version}.md"
+    payloads = (filename, updater.ARCHIVE, updater.SIGNATURE, updater.MANIFEST)
+    if mode == "updater":
+        updater.build(out, version, notes, REPO)
+        sys.exit(0)
+    if mode == "checksums":
+        sys.stdout.buffer.write(local_checksums(out))
+        sys.exit(0)
     gate()
     if mode == "stage":
         stage()
     else:
         require(os.environ.get("GITHUB_SHA") == revision and os.environ.get("GITHUB_REPOSITORY") == REPO
                 and os.environ.get("GITHUB_REF") == "refs/heads/main", "Expected Actions on main")
-        rid, digest = os.environ["RELEASE_ID"], os.environ["DMG_SHA256"]
+        rid, digest = os.environ["RELEASE_ID"], os.environ["SUMS_SHA256"]
         assets = validate_draft(rid, digest)
         if mode == "verify":
             verify(assets, digest)

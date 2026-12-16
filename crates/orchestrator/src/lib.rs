@@ -1664,6 +1664,22 @@ impl Orchestrator {
         Ok(())
     }
 
+    /// Hold the mutation lock until exit so the tray and background tasks cannot
+    /// reactivate a route between the last safety check and app replacement.
+    pub async fn reserve_app_update(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let operation = self.op_lock.clone().try_lock_owned().ok()?;
+        let data = self.data.read().await;
+        (data.active_kernel.is_none()
+            && matches!(
+                data.snapshot.kernel,
+                KernelState::Stopped | KernelState::Error { .. }
+            )
+            && matches!(data.snapshot.tun, TunState::Disabled)
+            && matches!(data.snapshot.system_proxy, SystemProxyState::Disabled)
+            && matches!(data.paths.recovery_ledger.try_exists(), Ok(false)))
+        .then_some(operation)
+    }
+
     /// Graceful application-exit cleanup honoring `AppSettings.auto_restore_on_exit`
     /// and stopping active TUN / user-mode kernel instances.
     pub async fn shutdown_on_exit(&self) {
@@ -2350,7 +2366,7 @@ impl Orchestrator {
     }
 
     /// Reads the active sing-box `mixed_port` without acquiring `op_lock` (Invariant I4).
-    fn active_mixed_port_nonblocking(&self) -> Option<u16> {
+    pub fn active_mixed_port_nonblocking(&self) -> Option<u16> {
         let snap = self.snapshot_tx.borrow();
         match &snap.kernel {
             KernelState::Running { mixed_port, .. } => Some(*mixed_port),

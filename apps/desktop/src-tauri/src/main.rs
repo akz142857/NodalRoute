@@ -2,6 +2,7 @@
 
 mod managed_rules;
 mod tray;
+mod updates;
 
 use std::sync::Arc;
 
@@ -1252,8 +1253,15 @@ fn main() {
     let tray_reg_setup = tray_reg.clone();
 
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState { orch, tray_reg })
         .invoke_handler(tauri::generate_handler![
+            updates::app_update_status,
+            updates::check_app_update,
+            updates::download_app_update,
+            updates::cancel_app_update,
+            updates::install_app_update,
+            updates::open_app_releases,
             get_snapshot,
             list_profiles,
             import_profile_text,
@@ -1378,6 +1386,7 @@ fn main() {
             open_data_dir,
         ])
         .setup(move |app| {
+            app.manage(updates::Updates::new(app.package_info().version.to_string()));
             let app_handle = app.handle().clone();
             let o1 = orch_setup.clone();
             tray::setup_tray(&app_handle, orch_setup.clone(), tray_reg_setup.clone())?;
@@ -1480,6 +1489,7 @@ fn main() {
             // Startup self-healing, subscription scheduler, kernel updater, & continuous AI readiness monitor
             let o_init = o1.clone();
             let reg_init = tray_reg_setup.clone();
+            let update_app = app_handle.clone();
             tauri::async_runtime::spawn(async move {
                 let _ = o_init.initialize_and_reconcile().await;
                 reg_init.request_rebuild();
@@ -1489,6 +1499,9 @@ fn main() {
                 let _sched = o_init.spawn_subscription_scheduler();
                 let _upd = o_init.spawn_kernel_auto_updater();
                 let _eval = o_init.spawn_ai_readiness_monitor();
+                if !cfg!(debug_assertions) && o_init.get_settings().await.check_app_updates_on_startup {
+                    let _ = updates::check(&update_app, true).await;
+                }
             });
 
             let (net_tx, mut net_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1553,8 +1566,10 @@ fn main() {
             tray::show_main_window(app_handle, None);
         }
 
-        if let tauri::RunEvent::ExitRequested { .. } = event {
-            tray::mark_quitting();
+        if let tauri::RunEvent::ExitRequested { api, .. } = event {
+            if app_handle.state::<updates::Updates>().handle_exit(&api) {
+                return;
+            }
             if !shutdown_once.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 let o = orch_exit.clone();
                 tauri::async_runtime::block_on(async move {

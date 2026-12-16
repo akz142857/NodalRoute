@@ -8,14 +8,16 @@ out="$root/target/distribution/$revision"
 stage="$out/volume"
 app="$stage/NodalRoute.app"
 src="$out/source"
-git diff --quiet HEAD -- scripts/release-macos.sh scripts/verify-macos.sh scripts/github-release.py
-version=$(python3 scripts/github-release.py check)
+git diff --quiet HEAD -- scripts/release-macos.sh scripts/verify-macos.sh scripts/github-release.py scripts/update_package.py
+version=$(python3 -B scripts/github-release.py check)
+git diff --quiet HEAD -- "docs/releases/$version.md" apps/desktop/src-tauri/tauri.conf.json
 file="NodalRoute_${version}_universal.dmg"
 dmg="$out/$file"
 
 build() {
   # No untracked resources, local .env files, or credentials from the signing step.
   unset APPLE_API_KEY APPLE_API_KEY_PATH APPLE_API_ISSUER APPLE_SIGNING_IDENTITY APPLE_NOTARY_PROFILE
+  unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PATH TAURI_SIGNING_PRIVATE_KEY_PASSWORD
   mkdir -p "$out"
   mkdir "$src"
   git archive "$revision" | tar -x -C "$src"
@@ -108,13 +110,23 @@ sign_release() {
   fi
   notarize "$dmg" dmg
   staple "$dmg"
-  "$root/scripts/verify-macos.sh" "$dmg" "$version" "$revision"
-  (cd "$out" && shasum -a 256 "$file" > SHA256SUMS && cat SHA256SUMS)
+  # Package the already signed and stapled app, never a second Tauri build.
+  unset APPLE_API_KEY APPLE_API_KEY_PATH APPLE_API_ISSUER APPLE_SIGNING_IDENTITY APPLE_NOTARY_PROFILE
+  python3 -B scripts/github-release.py updater
+  unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PATH TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+  unset NODALROUTE_TEST_PUBLIC_KEY
+  "$root/scripts/verify-macos.sh" "$dmg" "$version" "$revision" "$out/NodalRoute.app.tar.gz"
+  # Use the actual client verifier and public key from this exact source revision.
+  (cd "$src" && NODALROUTE_UPDATE_DIR="$out" CARGO_TARGET_DIR="$out/target" \
+    cargo test --locked -p nodalroute-desktop updates::tests::signed_archive_round_trip -- --ignored --exact)
+  python3 -B scripts/github-release.py checksums > "$out/SHA256SUMS.tmp"
+  mv "$out/SHA256SUMS.tmp" "$out/SHA256SUMS"
+  (cd "$out" && shasum -a 256 -c SHA256SUMS && shasum -a 256 SHA256SUMS)
 }
 
 case "${1:-}" in
   build) build ;;
   sign) sign_release ;;
-  stage) python3 scripts/github-release.py stage ;;
+  stage) python3 -B scripts/github-release.py stage ;;
   *) echo "Usage: $0 build | sign | stage" >&2; exit 2 ;;
 esac

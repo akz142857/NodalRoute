@@ -4,6 +4,7 @@ import { proxyChangeSummary, recoveryMessage, runningSession, useIpPrivacy, useR
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  ArrowDownCircle,
   Eye,
   EyeOff,
   FileText,
@@ -32,6 +33,7 @@ import type {
 } from "./types";
 import { OverviewPage } from "./pages/OverviewPage";
 import { useExitProtection } from "./exitProtection";
+import { useAppUpdate } from "./hooks/useAppUpdate";
 import { useRouteBuddy } from "./buddies";
 import { SidebarLogo } from "./components/SidebarLogo";
 import type { ActivitySubtab } from "./pages/ActivityPage";
@@ -184,6 +186,7 @@ export default function App() {
   const cmdOpenRef = useRef(false);
   cmdOpenRef.current = cmdOpen;
   const [settingsEntry, setSettingsEntry] = useState<SettingsEntry | null>(null);
+  const update = useAppUpdate();
   const settingsOpen = settingsEntry !== null;
   const settingsOpenRef = useRef(false);
   settingsOpenRef.current = settingsOpen;
@@ -803,6 +806,13 @@ export default function App() {
           </nav>
 
           <div className="space-y-2">
+            {update.status?.version && update.status.phase !== "installed" &&
+              <button type="button" onClick={() => showSettings("updates")}
+                className="flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-[12px] font-medium text-[var(--ds-accent)] hover:bg-[var(--ds-row-hover)]">
+                <ArrowDownCircle className="size-4 shrink-0" aria-hidden />
+                <span className="truncate">{update.status.phase === "ready"
+                  ? tr("安装 {0}", update.status.version) : tr("应用更新 · {0}", update.status.version)}</span>
+              </button>}
             {/* Compact Live Status Pill */}
             <div className="rounded-xl border hig-hairline bg-[var(--ds-surface)]/55 px-2.5 py-2 text-[11px]">
               <div className="flex items-center justify-between">
@@ -1091,6 +1101,10 @@ export default function App() {
         <Suspense fallback={<PageLoadingFallback />}>
           <SettingsPage
             entry={settingsEntry}
+            update={update}
+            routeInUse={!["stopped", "error"].includes(snapshot.kernel.status) ||
+              snapshot.tun.status !== "disabled" || snapshot.system_proxy.status !== "disabled"}
+            appBusy={busy || downloadingKernel || resettingNetwork}
             activeProfileId={snapshot.active_profile_id}
             tunActive={snapshot.tun.status === "active"}
             proxyActive={snapshot.system_proxy.status === "active"}
@@ -1254,6 +1268,13 @@ export default function App() {
               run: openSettings,
             },
             {
+              id: "open-app-updates",
+              section: tr("系统与应急"),
+              label: tr("应用更新"),
+              keywords: "NodalRoute updates version 升级 检查更新 版本",
+              run: () => showSettings("updates"),
+            },
+            {
               id: "toggle-hide-ip",
               section: tr("系统与应急"),
               label: hideIp ? tr("显示公网 IP 地址") : tr("隐私脱敏：隐藏公网 IP"),
@@ -1281,6 +1302,7 @@ export default function App() {
             openDiagnostics,
             openLocalNetwork,
             openSettings,
+            showSettings,
             toggleHideIp,
           ],
         )}

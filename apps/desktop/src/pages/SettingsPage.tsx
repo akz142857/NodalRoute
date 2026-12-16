@@ -2,7 +2,7 @@ import { english } from "../en";
 import { tr, useLanguage } from "../interface";
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity, ArrowLeft, Cloud, Cpu, Globe, Layers, LoaderCircle, Network, Radar,
+  Activity, ArrowDownCircle, ArrowLeft, Cloud, Cpu, Globe, Layers, LoaderCircle, Network, Radar,
   Route, Search, Settings2, ShieldCheck, Wifi, X,
 } from "lucide-react";
 import { api, formatError } from "../api";
@@ -10,17 +10,21 @@ import type { AppSettings, IntelApiKeysStatus, ProfileMeta } from "../types";
 import { AppleSheet } from "../components/AppleSheet";
 import { EvaluationSettings, GeneralSettings, KernelSettings, type KernelProps } from "../components/settings/Application";
 import { BackupSettings, WifiSettings } from "../components/settings/Data";
+import { AppUpdates } from "../components/settings/AppUpdates";
+import type { AppUpdateController } from "../hooks/useAppUpdate";
 import { BypassSettings, ChainSettings, ConnectionSettings, DnsSettings, SniffSettings, TunSettings } from "../components/settings/Network";
 import "../components/settings/settings.css";
 
-export type SettingsEntry = "general" | "kernel" | "manual";
+export type SettingsEntry = "general" | "kernel" | "manual" | "updates";
 type Props = KernelProps & {
+  update: AppUpdateController; routeInUse: boolean; appBusy: boolean;
   entry: SettingsEntry; profiles: ProfileMeta[]; activeProfileId: string | null;
   tunActive: boolean; proxyActive: boolean; onClose: () => void;
 };
 
 const categories = [
   { group: "应用", id: "general", title: "通用", icon: Settings2, keywords: "偏好设置 外观 主题 浅色 明亮 深色 黑暗 语言 中英文 简体中文 启动与退出 登录 自动运行内核 还原系统代理 日志级别 诊断报告 general log" },
+  { group: "应用", id: "updates", title: "应用更新", icon: ArrowDownCircle, keywords: "NodalRoute 升级 版本 关于 下载 检查更新 自动更新 安装 重启 GitHub" },
   { group: "应用", id: "kernel", title: "内核管理", icon: Cpu, keywords: "sing-box singbox 版本 下载 检查更新 自动更新 回退 注册 手动指定 本地路径 kernel" },
   { group: "应用", id: "evaluation", title: "网络评估", icon: Activity, keywords: "AI 自动评估周期 测速地址 URL 超时时间 IP 威胁情报 密钥 API Key ipapi.is AbuseIPDB" },
   { group: "网络", id: "connection", title: "连接选项", icon: Network, keywords: "混合端口 允许局域网连接 LAN HTTP SOCKS IPv6 QUIC TCP Fast Open AI 策略组 广告 遥测" },
@@ -57,7 +61,7 @@ function validate(s: AppSettings): { page: Category; message: string } | null {
   return null;
 }
 
-function SettingsPage({ entry, onClose, profiles, activeProfileId, tunActive, proxyActive, ...kernelProps }: Props) {
+function SettingsPage({ entry, onClose, profiles, activeProfileId, tunActive, proxyActive, update, routeInUse, appBusy, ...kernelProps }: Props) {
   useLanguage();
   const { onNotify, onRefreshData } = kernelProps;
   const [tab, setTab] = useState<Category>(entry === "manual" ? "kernel" : entry);
@@ -77,7 +81,7 @@ function SettingsPage({ entry, onClose, profiles, activeProfileId, tunActive, pr
   const search = useRef<HTMLInputElement>(null);
   const panel = useRef<HTMLDivElement>(null);
   const title = useRef<HTMLHeadingElement>(null);
-  const busy = saving || syncBusy;
+  const busy = saving || syncBusy || update.status?.phase === "installing";
 
   const terms = query.trim().toLowerCase().split(/\s+/);
   const matches = categories.filter(c => terms.every(term => searchText.get(c.id)?.includes(term)));
@@ -229,6 +233,7 @@ function SettingsPage({ entry, onClose, profiles, activeProfileId, tunActive, pr
   };
   const pages: Record<Category, React.ReactNode> | null = editor && {
     general: <GeneralSettings {...editor} onNotify={onNotify} login={login} setLogin={setLogin} />,
+    updates: <AppUpdates {...editor} update={update} dirty={dirty} routeInUse={routeInUse} appBusy={appBusy} />,
     kernel: <KernelSettings {...editor} {...kernelProps} showRegistration={entry === "manual"} />,
     evaluation: <EvaluationSettings {...editor} keys={keys} setKeys={setKeys} status={intel} setStatus={setIntel} />,
     connection: <ConnectionSettings {...editor} />,

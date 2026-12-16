@@ -46,3 +46,5 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Run workspace tests including loopback integration
         run: cargo test --locked --workspace
+      - name: Verify signed app update and reject tampered packages with a disposable key
+        run: python3 -B scripts/update-smoke.py

@@ -6,6 +6,7 @@ import type {
   AiServiceDetailReport,
   AppRouteAction,
   AppSettings,
+  AppUpdateStatus,
   AutoGuardConfig,
   ChainProxyRule,
   CloudflareDiagnosticsReport,
@@ -64,6 +65,14 @@ export type TelemetryEvent =
 type LogBatch = { kind: "logs"; api_addr: string; entries: LogEntry[] };
 
 export const api = {
+  appUpdateStatus: () => invoke<AppUpdateStatus>("app_update_status"),
+  onAppUpdate: (cb: (status: AppUpdateStatus) => void) =>
+    listen<AppUpdateStatus>("nodalroute://app-update", event => cb(event.payload), { target: "main" }),
+  checkAppUpdate: () => invoke<void>("check_app_update"),
+  downloadAppUpdate: () => invoke<void>("download_app_update"),
+  cancelAppUpdate: () => invoke<void>("cancel_app_update"),
+  installAppUpdate: () => invoke<void>("install_app_update"),
+  openAppReleases: () => invoke<void>("open_app_releases"),
   exitProtection: () => invoke<ExitStatus>("exit_protection"),
   setExitProtection: (policy: ExitPolicy, revision: number, reload: boolean) =>
     invoke<ExitStatus>("set_exit_protection", { policy, revision, reload }),

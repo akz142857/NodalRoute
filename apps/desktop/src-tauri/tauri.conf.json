@@ -3,6 +3,13 @@
   "productName": "NodalRoute",
   "version": "1.0.0",
   "identifier": "com.claycosmos.nodalroute",
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDVFQzQyNTEyQTlFOTQ5RTYKUldUbVNlbXBFaVhFWHZKKzlCOG1PcEhxQ0tlQ2hzQTRWaXgzZ0dCN054L1lqblhsVFpEWUVqVzQK",
+      "requireSignedVersion": true,
+      "endpoints": ["https://github.com/akz142857/NodalRoute/releases/latest/download/latest.json"]
+    }
+  },
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",

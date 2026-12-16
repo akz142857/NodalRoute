@@ -105,7 +105,7 @@ impl<B: SystemProxyBackend> SystemProxyController<B> {
         if selected.is_empty() {
             return Err(RouteError::new(
                 FailureStage::SystemProxyRead,
-                "No matching active macOS network services found",
+                "No matching active network services found",
             ));
         }
 
@@ -267,7 +267,7 @@ impl<B: SystemProxyBackend> SystemProxyController<B> {
         previous: Option<&RecoveryLedger>,
     ) -> RouteResult<()> {
         let current = self.backend.list_services()?;
-        for (before, _) in attempted.iter().rev() {
+        for (before, _written) in attempted.iter().rev() {
             let live = current
                 .iter()
                 .find(|s| s.service_id == before.service_id)
@@ -278,6 +278,10 @@ impl<B: SystemProxyBackend> SystemProxyController<B> {
                     )
                 })?;
             if !ledger::proxy_settings_match(before, live) {
+                #[cfg(windows)]
+                if !ledger::proxy_settings_match(_written, live) {
+                    return Err(RouteError::new(FailureStage::Rollback, "Windows proxy changed externally"));
+                }
                 let mut target = before.clone();
                 target.service_name.clone_from(&live.service_name);
                 self.backend.apply_service_proxy(Some(live), &target)?;
@@ -412,6 +416,10 @@ impl<B: SystemProxyBackend> SystemProxyController<B> {
                 cleared.https_enabled = false;
                 cleared.socks_enabled = false;
                 cleared.pac_enabled = false;
+                #[cfg(windows)]
+                if let Some(raw) = &mut cleared.wininet {
+                    raw.flags = windows_sys::Win32::Networking::WinInet::PROXY_TYPE_DIRECT;
+                }
                 match self.backend.apply_service_proxy(Some(&svc), &cleared) {
                     Ok(()) => reset_names.push(svc.service_name),
                     Err(error) => {
@@ -461,7 +469,7 @@ fn is_loopback_proxy(s: &NetworkServiceProxy) -> bool {
 
 pub fn is_primary_desktop_service(name: &str) -> bool {
     let lower = name.to_lowercase();
-    lower.contains("wi-fi")
+    (cfg!(windows) && lower == "windows") || lower.contains("wi-fi")
         || lower.contains("wifi")
         || lower.contains("ethernet")
         || lower.contains("usb")

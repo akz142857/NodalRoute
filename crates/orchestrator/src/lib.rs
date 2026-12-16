@@ -25,7 +25,7 @@ use core_model::{
     TailscaleStatusReport, TunState,
 };
 use macos_net::SystemProxyController;
-use macos_net::sysproxy::{MacOsSystemProxyBackend, SystemProxyBackend};
+use macos_net::sysproxy::{NativeSystemProxyBackend, SystemProxyBackend};
 use macos_net::watcher::NetworkChangeEvent;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -608,7 +608,7 @@ impl Orchestrator {
         let restore_res = if ledger_path.exists() {
             Some(
                 tokio::task::spawn_blocking(move || {
-                    SystemProxyController::new(MacOsSystemProxyBackend)
+                    SystemProxyController::new(NativeSystemProxyBackend)
                         .restore_from_ledger(&ledger_path)
                 })
                 .await
@@ -621,9 +621,17 @@ impl Orchestrator {
         let discovered_kernel = if kernels_empty {
             let mut candidates: Vec<(&str, PathBuf, KernelSource)> = vec![(
                 "Managed sing-box",
-                cores_dir.join("sing-box"),
+                cores_dir.join(singbox_manager::kernel_registry::KERNEL_FILENAME),
                 KernelSource::ManagedDownload,
             )];
+            #[cfg(windows)]
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(base) = exe.parent()
+            {
+                candidates.push(("Bundled sing-box", base.join("cores/sing-box.exe"), KernelSource::Bundled));
+            }
+            #[cfg(unix)]
+            {
             // Bundled resource locations (macOS .app bundle + cargo dev workspace)
             if let Ok(exe) = std::env::current_exe()
                 && let Some(exe_dir) = exe.parent()
@@ -669,6 +677,8 @@ impl Orchestrator {
                 PathBuf::from("/usr/local/bin/sing-box"),
                 KernelSource::SystemPath,
             ));
+
+            }
 
             tokio::task::spawn_blocking(move || {
                 for (label, path, src) in candidates {
@@ -1732,7 +1742,7 @@ impl Orchestrator {
         }
 
         let res = tokio::task::spawn_blocking(move || {
-            SystemProxyController::new(MacOsSystemProxyBackend).enable_system_proxy_with_bypass(
+            SystemProxyController::new(NativeSystemProxyBackend).enable_system_proxy_with_bypass(
                 &ledger_path,
                 &services,
                 mixed_port,
@@ -1784,7 +1794,7 @@ impl Orchestrator {
         let _op = self.op_lock.lock().await;
         let ledger_path = self.data.read().await.paths.recovery_ledger.clone();
         tokio::task::spawn_blocking(move || {
-            SystemProxyController::new(MacOsSystemProxyBackend).abandon_ledger(&ledger_path)
+            SystemProxyController::new(NativeSystemProxyBackend).abandon_ledger(&ledger_path)
         })
         .await
         .map_err(|e| RouteError::new(FailureStage::SystemProxyRestore, e.to_string()))??;
@@ -1803,7 +1813,7 @@ impl Orchestrator {
         // so an emergency reset never leaves a root TUN hijacking OS traffic.
         let (proxy_result, tun_result) = tokio::task::spawn_blocking(move || {
             let proxy_res =
-                SystemProxyController::new(MacOsSystemProxyBackend).panic_reset(&ledger_path);
+                SystemProxyController::new(NativeSystemProxyBackend).panic_reset(&ledger_path);
             let tun_res = if tun_active || LaunchdTunProvider.status().installed {
                 LaunchdTunProvider.stop()
             } else {
@@ -1836,7 +1846,7 @@ impl Orchestrator {
     }
 
     pub async fn list_network_services(&self) -> RouteResult<Vec<NetworkServiceProxy>> {
-        tokio::task::spawn_blocking(|| MacOsSystemProxyBackend.list_services())
+        tokio::task::spawn_blocking(|| NativeSystemProxyBackend.list_services())
             .await
             .map_err(|e| RouteError::new(FailureStage::SystemProxyRead, e.to_string()))?
     }
@@ -2762,7 +2772,7 @@ impl Orchestrator {
                     let Some(ledger) = macos_net::ledger::load_ledger(&ledger_path)? else {
                         return Ok::<_, RouteError>(None);
                     };
-                    let live = MacOsSystemProxyBackend.list_services()?;
+                    let live = NativeSystemProxyBackend.list_services()?;
                     let plan = macos_net::ledger::compute_recovery_plan(&ledger, &live);
                     // Recovery may skip services already back at the original value.
                     // They are no longer owned, even when another service still is.

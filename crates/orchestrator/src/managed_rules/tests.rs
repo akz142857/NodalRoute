@@ -52,7 +52,10 @@ fn invalid_path_tampering_and_interrupted_manifest_are_fail_closed() {
     let another = dir.path().join("original");
     std::fs::write(&another, b"SRS1").unwrap();
     std::fs::remove_file(&path).unwrap();
+    #[cfg(unix)]
     std::os::unix::fs::symlink(another, &path).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(another, &path).unwrap();
     assert!(read_verified(&path, &rev).is_err());
     assert!(active_digest(&paths, "profile").unwrap().is_none());
     vault::write_bytes_atomic(&manifest(&paths, "profile"), b"{").unwrap();

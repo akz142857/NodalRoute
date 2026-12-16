@@ -33,9 +33,12 @@ fn stable_only_and_no_untrusted_download_locations() {
     let release = |version: &str, url: &str| {
         let entry = json!({"url":url, "signature":"placeholder"});
         let value =
-            json!({"version":version, "platforms":{"darwin-aarch64":entry, "darwin-x86_64":entry}});
+            json!({"version":version, "platforms":{"darwin-aarch64":entry, "darwin-x86_64":entry, "windows-x86_64":entry}});
         source::select(&client, &serde_json::to_vec(&value).unwrap())
     };
+    #[cfg(windows)]
+    let url = format!("{}/download/v1.2.0/NodalRoute_1.2.0_x64-setup.exe", source::RELEASES);
+    #[cfg(not(windows))]
     let url = format!("{}/download/v1.2.0/NodalRoute.app.tar.gz", source::RELEASES);
     for v in ["1.0.0", "1.1.0", "1.1.0+other", "1.2.0-rc.1"] {
         assert!(release(v, &url).unwrap().is_none());
@@ -102,6 +105,7 @@ fn cancellation_at_last_chunk_discards_payload_and_allows_retry() {
 }
 
 #[test]
+#[cfg(not(windows))]
 fn require_installed_application() {
     for path in [
         "/Volumes/Disk/NodalRoute.app/Contents/MacOS/NodalRoute",
@@ -140,6 +144,7 @@ async fn route_mutations_and_unresolved_recovery_block_updates() {
 // the key for disposable fixtures. The production verifier uses the embedded key.
 #[test]
 #[ignore = "requires signed macOS artifacts"]
+#[cfg(not(windows))]
 fn signed_archive_round_trip() {
     let out = std::path::PathBuf::from(std::env::var_os("NODALROUTE_UPDATE_DIR").unwrap());
     let root = tempfile::tempdir().unwrap();

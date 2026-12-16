@@ -420,7 +420,7 @@ impl Orchestrator {
     pub(super) async fn restore_proxy_locked(&self) -> RouteResult<RecoveryReport> {
         let ledger = self.data.read().await.paths.recovery_ledger.clone();
         let result = tokio::task::spawn_blocking(move || {
-            SystemProxyController::new(MacOsSystemProxyBackend).restore_from_ledger(&ledger)
+            SystemProxyController::new(NativeSystemProxyBackend).restore_from_ledger(&ledger)
         })
         .await
         .map_err(|e| RouteError::new(FailureStage::SystemProxyRestore, e.to_string()))
@@ -461,7 +461,7 @@ impl Orchestrator {
             )
         };
         let result = tokio::task::spawn_blocking(move || {
-            SystemProxyController::new(MacOsSystemProxyBackend)
+            SystemProxyController::new(NativeSystemProxyBackend)
                 .update_owned_proxy(&ledger, &services, port, &bypass)
         })
         .await

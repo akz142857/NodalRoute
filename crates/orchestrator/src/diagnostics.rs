@@ -370,7 +370,7 @@ impl Orchestrator {
         };
         let revision = snap.revision;
         let (mut report, material) = tokio::task::spawn_blocking(move || {
-            let Ok((live, ledger)) = MacOsSystemProxyBackend
+            let Ok((live, ledger)) = NativeSystemProxyBackend
                 .list_services()
                 .and_then(|l| ledger::load_ledger(&paths.recovery_ledger).map(|r| (l, r)))
             else {
@@ -455,7 +455,7 @@ impl Orchestrator {
         let start = Instant::now();
         let data = self.data.clone();
         let result = tokio::task::spawn_blocking(move || {
-            let backend = MacOsSystemProxyBackend;
+            let backend = NativeSystemProxyBackend;
             let live = backend.list_services()?;
             if live != plan.baseline
                 || !eligible(&plan.ledger, &live)
@@ -514,18 +514,23 @@ pub(super) async fn isolated_kernel(
 ) -> RouteResult<(tempfile::TempDir, PathBuf)> {
     tokio::task::spawn_blocking(move || {
         use std::io::Read;
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         const MAX: u64 = 256 * 1024 * 1024;
-        let dir = tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("nr-check-");
+        #[cfg(unix)]
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+        let dir = builder.tempdir()
             .map_err(|_| check_failure())?;
-        let executable = dir.path().join("sing-box");
-        use std::os::unix::fs::OpenOptionsExt;
-        let file = std::fs::File::options()
-            .read(true)
-            .custom_flags(nix::libc::O_NONBLOCK)
-            .open(kernel.path)
+        let executable = dir.path().join(singbox_manager::kernel_registry::KERNEL_FILENAME);
+        let mut options = std::fs::File::options();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(nix::libc::O_NONBLOCK);
+        }
+        let file = options.read(true).open(kernel.path)
             .map_err(|_| check_failure())?;
         if !file.metadata().is_ok_and(|m| m.is_file() && m.len() <= MAX) {
             return Err(check_failure());
@@ -542,6 +547,7 @@ pub(super) async fn isolated_kernel(
         if hex::encode(digest.finalize()) != kernel.sha256 {
             return Err(check_failure());
         }
+        #[cfg(unix)]
         output
             .set_permissions(std::fs::Permissions::from_mode(0o500))
             .map_err(|_| check_failure())?;
@@ -596,7 +602,7 @@ impl Orchestrator {
             std::fs::write(dir.path().join(name), body).map_err(|_| check_failure())?;
         }
         let check = |name: &str| {
-            let mut cmd = tokio::process::Command::new(&executable);
+            let mut cmd = singbox_manager::process_guard::kernel_command(&executable);
             cmd.kill_on_drop(true)
                 .current_dir(dir.path())
                 .env_clear()

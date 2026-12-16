@@ -1,4 +1,4 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 
@@ -46,7 +46,9 @@ pub fn write_ledger_atomic(path: &Path, ledger: &RecoveryLedger) -> RouteResult<
         file.write_all(&data)?;
         file.sync_all()?;
         fs::rename(&tmp_path, path)?;
-        File::open(parent)?.sync_all()
+        #[cfg(unix)]
+        std::fs::File::open(parent)?.sync_all()?;
+        Ok::<(), std::io::Error>(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp_path);
@@ -158,6 +160,10 @@ pub fn detect_service_conflicts(
         }
     };
 
+    #[cfg(windows)]
+    if !w.windows_matches(current) {
+        check("windows_proxy", "managed".into(), "changed".into(), "original".into());
+    }
     check(
         "http_proxy",
         fmt_endpoint(w.http_enabled, &w.http_host, w.http_port),
@@ -202,6 +208,8 @@ pub(crate) fn proxy_settings_match(a: &NetworkServiceProxy, b: &NetworkServicePr
 }
 
 pub fn endpoints_match(a: &NetworkServiceProxy, b: &NetworkServiceProxy) -> bool {
+    #[cfg(windows)]
+    if !a.windows_matches(b) { return false; }
     fmt_endpoint(a.http_enabled, &a.http_host, a.http_port)
         == fmt_endpoint(b.http_enabled, &b.http_host, b.http_port)
         && fmt_endpoint(a.https_enabled, &a.https_host, a.https_port)

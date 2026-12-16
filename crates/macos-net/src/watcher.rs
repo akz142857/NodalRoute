@@ -1,10 +1,12 @@
 use std::thread;
 
+#[cfg(target_os = "macos")]
 use system_configuration::core_foundation::{
     array::CFArray,
     runloop::{CFRunLoop, kCFRunLoopCommonModes},
     string::CFString,
 };
+#[cfg(target_os = "macos")]
 use system_configuration::dynamic_store::{SCDynamicStoreBuilder, SCDynamicStoreCallBackContext};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -14,6 +16,24 @@ pub enum NetworkChangeEvent {
     InterfaceOrWifiChanged(Vec<String>),
 }
 
+#[cfg(windows)]
+pub fn spawn_network_watcher(tx: UnboundedSender<NetworkChangeEvent>) {
+    use crate::sysproxy::{NativeSystemProxyBackend, SystemProxyBackend};
+    thread::spawn(move || {
+        let mut previous = NativeSystemProxyBackend.list_services().ok();
+        while !tx.is_closed() {
+            thread::sleep(std::time::Duration::from_secs(3));
+            if let Ok(next) = NativeSystemProxyBackend.list_services()
+                && previous.as_ref() != Some(&next)
+            {
+                previous = Some(next);
+                let _ = tx.send(NetworkChangeEvent::ProxiesChanged(vec!["WinINet".into()]));
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
 /// Starts a native `SCDynamicStore` RunLoop watcher on a dedicated background thread
 /// so Wi-Fi transitions and external proxy mutations trigger immediate reconciliation.
 pub fn spawn_network_watcher(tx: UnboundedSender<NetworkChangeEvent>) {

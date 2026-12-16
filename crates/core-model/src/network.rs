@@ -1,9 +1,29 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-/// Snapshot of a single macOS NetworkService's proxy configuration.
+/// WinINet's original flags and unparsed server list must round-trip even
+/// when proxy discovery is off or the list contains protocol-specific entries.
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WinInetProxy {
+    pub flags: u32,
+    pub server: String,
+    pub bypass: String,
+}
+
+#[cfg(windows)]
+impl NetworkServiceProxy {
+    pub fn windows_matches(&self, other: &Self) -> bool {
+        self.wininet == other.wininet && self.pac_url == other.pac_url
+    }
+}
+
+/// Snapshot of a single network service's proxy configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct NetworkServiceProxy {
+    #[cfg(windows)]
+    #[serde(default)]
+    pub wininet: Option<WinInetProxy>,
     pub service_id: String,
     pub service_name: String,
     pub interface_name: Option<String>,

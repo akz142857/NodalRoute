@@ -1,0 +1,19 @@
+{
+  "plugins": {
+    "updater": {
+      "endpoints": ["https://github.com/akz142857/NodalRoute/releases/latest/download/latest-windows.json"],
+      "windows": { "installMode": "passive" }
+    }
+  },
+  "bundle": {
+    "targets": ["nsis"],
+    "shortDescription": "NodalRoute sing-box proxy client for Windows",
+    "icon": ["icons/route/icon.ico", "icons/route/icon.png"],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["English", "SimpChinese"]
+      }
+    }
+  }
+}

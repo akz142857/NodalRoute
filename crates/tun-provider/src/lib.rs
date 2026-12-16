@@ -1,12 +1,17 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::Command;
 
 use core_model::{FailureStage, RouteError, RouteResult, TunState};
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
 use uuid::Uuid;
 
 pub const TUN_PLIST_PATH: &str = "/Library/LaunchDaemons/com.claycosmos.nodalroute.tun.plist";
 pub const TUN_LABEL: &str = "com.claycosmos.nodalroute.tun";
+#[cfg(unix)]
 const LEGACY_TUN_PLIST_PATH: &str = "/Library/LaunchDaemons/ai.nodalroute.tun.plist";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,6 +41,43 @@ pub trait TunProvider: Send + Sync {
 #[derive(Debug, Default)]
 pub struct LaunchdTunProvider;
 
+#[cfg(windows)]
+impl LaunchdTunProvider {
+    pub fn daemon_running() -> bool {
+        false
+    }
+    pub fn active_utuns() -> Vec<String> {
+        Vec::new()
+    }
+}
+
+#[cfg(windows)]
+impl TunProvider for LaunchdTunProvider {
+    fn status(&self) -> TunComponentStatus {
+        TunComponentStatus {
+            provider: "unavailable".into(),
+            installed: false,
+            plist_path: String::new(),
+            running_pid: None,
+            active_utun: Vec::new(),
+            verified_binary_path: None,
+        }
+    }
+    fn start(&self, _: &Path, _: &Path, _: &Path) -> RouteResult<TunState> {
+        Err(RouteError::new(
+            FailureStage::TunStart,
+            "TUN is unavailable on Windows",
+        ))
+    }
+    fn stop(&self) -> RouteResult<()> {
+        Ok(())
+    }
+    fn uninstall(&self) -> RouteResult<()> {
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
 impl LaunchdTunProvider {
     pub fn render_plist(singbox_bin: &Path, config_path: &Path, work_dir: &Path) -> String {
         let bin_xml = xml_escape(&singbox_bin.to_string_lossy());
@@ -219,6 +261,7 @@ impl LaunchdTunProvider {
     }
 }
 
+#[cfg(unix)]
 impl TunProvider for LaunchdTunProvider {
     fn status(&self) -> TunComponentStatus {
         let installed = Path::new(TUN_PLIST_PATH).exists();
@@ -318,7 +361,7 @@ pub fn shell_single_quote(input: &str) -> String {
     format!("'{}'", input.replace('\'', "'\"'\"'"))
 }
 
-#[cfg(test)]
+#[cfg(all(unix, test))]
 mod tests {
     use super::*;
 

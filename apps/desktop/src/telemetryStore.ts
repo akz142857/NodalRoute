@@ -7,13 +7,13 @@ let identicalSamples = 0;
 let expiry: number | undefined;
 
 export interface TrafficSeries {
-  upHistory: readonly number[];
-  downHistory: readonly number[];
+  samples: readonly { up: number; down: number; gapBefore: boolean }[];
+  stale: boolean;
 }
 
-const emptySeries: TrafficSeries = { upHistory: [], downHistory: [] };
+const emptySeries: TrafficSeries = { samples: [], stale: false };
 let series = emptySeries;
-let state = { upPerSec: 0, downPerSec: 0, memoryBytes: 0 };
+let state = { upPerSec: 0, downPerSec: 0, memoryBytes: 0, stale: false };
 const listeners = new Set<() => void>();
 
 function emit() {
@@ -23,41 +23,44 @@ function emit() {
 // One outstanding deadline. Even an unchanged sample extends the live window.
 function expireIfStale() {
   const elapsed = Date.now() - lastSample;
-  if (elapsed < 0 || elapsed >= GAP_MS) clearTraffic();
-  else expiry = window.setTimeout(expireIfStale, GAP_MS - elapsed);
+  if (elapsed >= 0 && elapsed < GAP_MS) {
+    expiry = window.setTimeout(expireIfStale, GAP_MS - elapsed);
+    return;
+  }
+  // A quiet telemetry stream invalidates live rates, not this session's history.
+  expiry = undefined;
+  series = { ...series, stale: true };
+  state = { ...state, upPerSec: 0, downPerSec: 0, stale: true };
+  emit();
 }
 
 export function pushTrafficSample(up: number, down: number) {
   if (!Number.isFinite(up) || !Number.isFinite(down) || up < 0 || down < 0) return;
-  if (!up && !down && series === emptySeries) return;
   const now = Date.now();
-  const gap = now < lastSample || now - lastSample >= GAP_MS;
+  const gapBefore = series.samples.length > 0 &&
+    (series.stale || now < lastSample || now - lastSample >= GAP_MS);
   lastSample = now;
   const unchanged = up === state.upPerSec && down === state.downPerSec;
   // The whole visible window must be identical before a new point can be skipped.
-  if (!gap && unchanged && identicalSamples === MAX_SPARK) return;
-  identicalSamples = !gap && unchanged ? identicalSamples + 1 : 1;
-  if (!up && !down && (gap || identicalSamples === MAX_SPARK)) {
-    clearTraffic();
-    return;
-  }
+  if (!gapBefore && unchanged && identicalSamples === MAX_SPARK) return;
+  identicalSamples = !gapBefore && unchanged ? identicalSamples + 1 : 1;
   // Never mutate a published window. It may still be on screen in history mode.
-  const upHistory = gap ? [] : series.upHistory.slice(1 - MAX_SPARK);
-  const downHistory = gap ? [] : series.downHistory.slice(1 - MAX_SPARK);
-  upHistory.push(up);
-  downHistory.push(down);
-  series = { upHistory, downHistory };
-  if (!unchanged) state = { ...state, upPerSec: up, downPerSec: down };
+  const samples = series.samples.slice(1 - MAX_SPARK);
+  samples.push({ up, down, gapBefore });
+  series = { samples, stale: false };
+  if (!unchanged || state.stale) state = { ...state, upPerSec: up, downPerSec: down, stale: false };
   if (expiry === undefined) expiry = window.setTimeout(expireIfStale, GAP_MS);
   emit();
 }
 
-function clearTraffic(memoryBytes = state.memoryBytes) {
+export function resetTelemetryStore() {
+  if (!state.memoryBytes && series === emptySeries) return;
   window.clearTimeout(expiry);
   expiry = undefined;
+  lastSample = 0;
   identicalSamples = 0;
   series = emptySeries;
-  state = { memoryBytes, upPerSec: 0, downPerSec: 0 };
+  state = { memoryBytes: 0, upPerSec: 0, downPerSec: 0, stale: false };
   emit();
 }
 
@@ -65,10 +68,6 @@ export function pushMemorySample(inuse: number) {
   if (state.memoryBytes === inuse) return;
   state = { ...state, memoryBytes: inuse };
   emit();
-}
-
-export function resetTelemetryStore() {
-  if (state.memoryBytes || series !== emptySeries) clearTraffic(0);
 }
 
 function subscribe(cb: () => void) {

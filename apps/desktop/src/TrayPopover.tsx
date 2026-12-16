@@ -1,7 +1,7 @@
 import { isWindows } from "./platform";
 import { useLinkDisplay } from "./useLinkDisplay";
 import { tr, useExperience, useLanguage } from "./interface";
-import { routingModes, runtimeTitle, serviceStatus, useIpPrivacy, useRuntimeSnapshot } from "./runtime";
+import { routingModes, runningSession, runtimeTitle, serviceStatus, useIpPrivacy, useRuntimeSnapshot } from "./runtime";
 import React, { useCallback, useEffect, useState } from "react";
 import {
   Play,
@@ -37,7 +37,8 @@ function scoreColor(score: number | null): string {
 
 const PopoverSpeedStrip = React.memo(function PopoverSpeedStrip() {
   useLanguage();
-  const { downPerSec, upPerSec } = useTelemetry();
+  const { downPerSec, upPerSec, stale } = useTelemetry();
+  if (stale) return <span className="text-[11px]">{tr("等待流量采样")}</span>;
   return (
     <span className="inline-flex gap-2 whitespace-nowrap text-[11px] tabular-nums text-[var(--ds-text-secondary)]">
       <span>↓ {formatBytes(downPerSec)}/s</span>
@@ -144,7 +145,8 @@ export const TrayPopover: React.FC = () => {
     : profiles[0];
   const sysProxyActive = snapshot.system_proxy.status === "active";
   const proxyChanged = snapshot.system_proxy.status === "conflict";
-  const tunActive = snapshot.tun.status === "active";
+  const tunActive = snapshot.tun.status === "active" || snapshot.tun.status === "residual_detected";
+  const session = runningSession(snapshot);
   const effectivePort = snapshot.kernel.status === "running" ? snapshot.kernel.mixed_port
     : snapshot.tun.status === "active" ? snapshot.tun.mixed_port ?? defaultPort : defaultPort;
 
@@ -162,7 +164,9 @@ export const TrayPopover: React.FC = () => {
   };
 
   const handleToggleStartStop = () => {
-    if (snapshot.kernel_ready) {
+    if (tunActive) {
+      handleToggleTun();
+    } else if (snapshot.kernel_ready) {
       runAction(async () => {
         const snap = await api.stopKernel();
         setSnapshot(snap);
@@ -238,7 +242,7 @@ export const TrayPopover: React.FC = () => {
             <span
               className={`h-2.5 w-2.5 shrink-0 rounded-full ${
                 snapshot.kernel_ready || tunActive
-                  ? snapshot.traffic_routed
+                  ? snapshot.traffic_routed && !snapshot.tun_issue
                     ? "bg-[var(--ds-green)] shadow-[0_0_8px_var(--ds-green)]"
                     : "bg-[var(--ds-amber)] shadow-[0_0_8px_var(--ds-amber)]"
                   : "bg-[var(--ds-text-secondary)]/50"
@@ -249,7 +253,7 @@ export const TrayPopover: React.FC = () => {
                 {runtimeTitle(snapshot)}
               </div>
               <div className="truncate">
-                {snapshot.kernel.status === "running" ? (
+                {session ? (
                   <PopoverSpeedStrip />
                 ) : (
                   <span className="text-[11px] text-[var(--ds-text-secondary)]">
@@ -266,15 +270,15 @@ export const TrayPopover: React.FC = () => {
               disabled={busy}
               onClick={handleToggleStartStop}
               className={`inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium transition disabled:opacity-45 ${
-                snapshot.kernel_ready
+                snapshot.kernel_ready || tunActive
                   ? "bg-[var(--ds-red)]/14 text-[var(--ds-red)] hover:bg-[var(--ds-red)]/22"
                   : "bg-[var(--ds-accent)] text-[var(--ds-on-accent)] hover:opacity-90"
               }`}
             >
-              {snapshot.kernel_ready ? (
+              {snapshot.kernel_ready || tunActive ? (
                 <>
                   <Square className="h-2.5 w-2.5 fill-current" />
-                  {tr("停止")}
+                  {tunActive ? tr("关闭 TUN") : tr("停止")}
                 </>
               ) : (
                 <>
@@ -308,7 +312,7 @@ export const TrayPopover: React.FC = () => {
               title={tr(hint)}
               aria-pressed={snapshot.routing_mode === m}
               type="button"
-              disabled={busy}
+              disabled={busy || (tunActive && !session)}
               onClick={() => handleMode(m)}
               className={`rounded-[9px] py-1.5 font-medium transition ${
                 snapshot.routing_mode === m
@@ -325,7 +329,7 @@ export const TrayPopover: React.FC = () => {
         <div className={isWindows ? "grid" : "grid grid-cols-2 gap-2"}>
           <button
             type="button"
-            disabled={busy || (!snapshot.kernel_ready && !sysProxyActive && !proxyChanged)}
+            disabled={busy || (!session && !sysProxyActive && !proxyChanged)}
             aria-haspopup={proxyChanged ? "dialog" : undefined}
             onClick={handleToggleSysProxy}
             className="hig-card flex items-center gap-2.5 rounded-2xl px-3 py-2.5 text-left transition hover:bg-[var(--ds-row-hover)] disabled:opacity-45"
@@ -367,7 +371,7 @@ export const TrayPopover: React.FC = () => {
               <div className="truncate text-[10.5px] text-[var(--ds-text-secondary)]">
                 {tunActive && snapshot.tun.status === "active"
                   ? snapshot.tun.interface_name
-                  : tr("已关闭")}
+                  : tunActive ? tr("TUN 待清理") : tr("已关闭")}
               </div>
             </div>
           </button>}

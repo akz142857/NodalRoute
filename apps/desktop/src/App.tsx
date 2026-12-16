@@ -1,7 +1,7 @@
 import { isWindows, modifier, primaryKey, shortcut } from "./platform";
 import { ConfirmSheet } from "./components/ConfirmSheet";
 import { tr, useLanguage } from "./interface";
-import { proxyChangeSummary, recoveryMessage, runningSession, useIpPrivacy, useRuntimeSnapshot } from "./runtime";
+import { proxyChangeSummary, recoveryMessage, runningSession, runtimeTitle, telemetrySession, useIpPrivacy, useRuntimeSnapshot } from "./runtime";
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
@@ -87,10 +87,10 @@ const BuddyIcon = lazy(() => import("./components/BuddyIcon"));
 
 const HeaderTelemetryPill: React.FC = React.memo(() => {
   useLanguage();
-  const { downPerSec, upPerSec, memoryBytes } = useTelemetry();
+  const { downPerSec, upPerSec, memoryBytes, stale } = useTelemetry();
   return (
     <span className="mono pointer-events-none text-[11px] text-[var(--ds-text-secondary)]">
-      ↓{formatBytes(downPerSec)}/s · ↑{formatBytes(upPerSec)}/s
+      {stale ? tr("等待流量采样") : `↓${formatBytes(downPerSec)}/s · ↑${formatBytes(upPerSec)}/s`}
       {memoryBytes > 0 ? ` · ${formatBytes(memoryBytes)}` : ""}
     </span>
   );
@@ -213,8 +213,8 @@ export default function App() {
   const [stealthSummary, setStealthSummary] = useState<StealthAuditReport | null>(null);
   const [activityNavNonce, setActivityNavNonce] = useState(0);
   const [windowVisible, setWindowVisible] = useState<boolean>(() => !document.hidden);
-  const windowVisibleRef = useRef<boolean>(!document.hidden);
   const connectionSession = runningSession(snapshot);
+  const telemetryKey = telemetrySession(snapshot);
   const connectionSessionRef = useRef(connectionSession);
   connectionSessionRef.current = connectionSession;
   const pendingConnections = useRef<{ session: string; details: boolean; task: Promise<void> } | null>(null);
@@ -379,7 +379,6 @@ export default function App() {
 
     const onVisChange = () => {
       const visible = !document.hidden;
-      windowVisibleRef.current = visible;
       setWindowVisible(visible);
       if (visible) {
         refreshLocalOverview();
@@ -392,10 +391,10 @@ export default function App() {
       .onTelemetry((evt) => {
         if (disposed) return;
         if (evt.kind === "traffic") {
-          if (!windowVisibleRef.current) return;
+          // Keep the last 48 samples even when WebKit occludes the window.
+          // Only the visible chart and header subscribe to rate changes.
           pushTrafficSample(evt.up, evt.down);
-        } else if (evt.kind === "memory") {
-          if (!windowVisibleRef.current) return;
+        } else if (evt.kind === "memory" && !document.hidden) {
           pushMemorySample(evt.inuse);
         }
       })
@@ -525,8 +524,9 @@ export default function App() {
     historyLoaded.current = false;
     setConnectionCount(0);
     setConns({ download_total: 0, upload_total: 0, connections: [] });
-    resetTelemetryStore();
   }, [connectionSession]);
+
+  useEffect(() => resetTelemetryStore(), [telemetryKey]);
 
   useEffect(() => {
     if (!connectionSession) return;
@@ -574,6 +574,10 @@ export default function App() {
   const handleStartProfile = useCallback(
     async (id: string) => {
       if (busyRef.current) return;
+      if (snapshotRef.current.tun.status === "active" || snapshotRef.current.tun.status === "residual_detected") {
+        notify(tr("请先关闭 TUN 再切换配置。"));
+        return;
+      }
       busyRef.current = true;
       setBusy(true);
       try {
@@ -673,7 +677,7 @@ export default function App() {
     busyRef.current = true;
     setBusy(true);
     try {
-      if (snapshotRef.current.tun.status === "active") {
+      if (snapshotRef.current.tun.status === "active" || snapshotRef.current.tun.status === "residual_detected") {
         setSnapshot(await api.disableTun());
         notify(tr("TUN 已停止"));
       } else {
@@ -825,21 +829,21 @@ export default function App() {
                 <span className="flex items-center gap-1.5 font-medium">
                   <span
                     className={`h-2 w-2 rounded-full ${
-                      snapshot.kernel_ready
+                      snapshot.tun_issue ? "bg-[var(--ds-amber)]" : connectionSession
                         ? "bg-[var(--ds-green)]"
                         : "bg-[var(--ds-text-secondary)]/50"
                     }`}
                   />
                   {snapshot.kernel.status === "running"
                     ? `v${snapshot.kernel.kernel_version.replace(/^sing-box\s+/i, "").replace(/^v/i, "")}`
-                    : tr("待机")}
+                    : snapshot.tun.status === "active" ? runtimeTitle(snapshot) : tr("待机")}
                 </span>
                 <SidebarMemoryPill />
               </div>
               <div className="mt-1.5 flex items-center gap-1.5 text-[10px]">
                 <span
                   className={`rounded px-1.5 py-0.5 ${
-                    snapshot.system_proxy.status === "active"
+                    snapshot.system_proxy.status === "active" && !!connectionSession
                       ? "bg-[var(--ds-green)]/15 text-[var(--ds-green)]"
                       : "bg-black/5 text-[var(--ds-text-secondary)] dark:bg-white/8"
                   }`}
@@ -848,7 +852,7 @@ export default function App() {
                 </span>
                 {!isWindows && <span
                   className={`rounded px-1.5 py-0.5 ${
-                    snapshot.tun.status === "active"
+                    snapshot.tun.status === "active" && !snapshot.tun_issue
                       ? "bg-[var(--ds-green)]/15 text-[var(--ds-green)]"
                       : "bg-black/5 text-[var(--ds-text-secondary)] dark:bg-white/8"
                   }`}
@@ -886,7 +890,7 @@ export default function App() {
             <span className="pointer-events-none truncate text-[13.5px] font-semibold tracking-[-0.01em] text-[var(--ds-text-primary)]/90">
               {tr(activeNavMeta.label)}
             </span>
-            {snapshot.kernel_ready && (
+            {connectionSession && (
               <>
                 <span
                   aria-hidden="true"
@@ -894,7 +898,7 @@ export default function App() {
                 >
                   ·
                 </span>
-                <HeaderTelemetryPill />
+                {windowVisible && <HeaderTelemetryPill />}
               </>
             )}
           </div>
@@ -990,7 +994,7 @@ export default function App() {
             {visitedTabs.proxies && (
               <div className={nav === "proxies" ? pageScrollClass : "hidden"}>
                 <ProxiesPage
-                  kernelReady={snapshot.kernel_ready}
+                  kernelReady={!!connectionSession}
                   session={connectionSession}
                   routingMode={snapshot.routing_mode}
                   activeProfileId={snapshot.active_profile_id ?? profiles[0]?.id ?? null}
@@ -1333,7 +1337,7 @@ export default function App() {
       {proxyOptionsOpen && snapshot.system_proxy.status === "conflict" && (
         <ProxyOptionsSheet
           summary={proxyChangeSummary(snapshot.system_proxy.conflicts)}
-          kernelReady={snapshot.kernel_ready}
+          kernelReady={!!connectionSession}
           onClose={() => setProxyOptionsOpen(false)}
           onApply={applyProxyChoice}
         />

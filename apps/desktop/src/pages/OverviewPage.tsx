@@ -28,7 +28,7 @@ import type {
   TailscaleStatusReport,
 } from "../types";
 import { formatBytes, maskIp } from "../api";
-import { proxyChangeSummary, routingModes, runningSession, serviceStatus } from "../runtime";
+import { proxyChangeSummary, routingModes, runningSession, runtimeTitle, serviceStatus, telemetrySession, tunWarning } from "../runtime";
 import { summarizeLink, timingAdvice } from "../quality";
 import { useMemoryBytes } from "../telemetryStore";
 import { useEvalState } from "../evalStore";
@@ -216,8 +216,10 @@ export const OverviewPage: React.FC<Props> = React.memo(({
     ? proxyChangeSummary(snapshot.system_proxy.conflicts)
     : null;
   const tunActive = snapshot.tun.status === "active";
+  const tunNeedsStop = tunActive || snapshot.tun.status === "residual_detected";
+  const session = runningSession(snapshot);
   // A background installation publishes the selected ID before the lists refresh.
-  const showSetup = !!snapshot.updated_at && !snapshot.kernel_ready && !tunActive;
+  const showSetup = !!snapshot.updated_at && !snapshot.kernel_ready && !tunNeedsStop;
   const needsKernel = showSetup && !snapshot.active_kernel_id;
   const needsProfile = showSetup && !profileId;
   const cleanVersion =
@@ -231,13 +233,15 @@ export const OverviewPage: React.FC<Props> = React.memo(({
       <article ref={hero} className="hig-card overview-hero rounded-2xl px-6">
         <div className={`flex items-center justify-between gap-4 ${needsKernel && needsProfile ? "overview-setup" : ""}`}>
           <OverviewSignal snapshot={snapshot} visible={animate}
-            heading={tunActive ? tr("TUN 已启动") : snapshot.kernel_ready
+            heading={tunNeedsStop ? runtimeTitle(snapshot) : snapshot.kernel_ready
               ? snapshot.traffic_routed
                 ? tr("NodalRoute 正在保护网络")
                 : tr("内核就绪 · 未接管")
               : tr("NodalRoute 待机中")}>
             <p className="mt-0.5 truncate text-[12px] text-[var(--ds-text-secondary)]" title={activeProfile?.name}>
-              {snapshot.kernel.status === "running" ? (
+              {snapshot.tun.status === "active" && session ? (
+                <>TUN · 127.0.0.1:{snapshot.tun.mixed_port}<OverviewMemoryTag /></>
+              ) : snapshot.kernel.status === "running" ? (
                 <>
                   sing-box v{cleanVersion} · 127.0.0.1:{snapshot.kernel.mixed_port}
                   <OverviewMemoryTag />
@@ -279,7 +283,13 @@ export const OverviewPage: React.FC<Props> = React.memo(({
                 {tr("导入配置")}
               </button>
             )}
-            {snapshot.kernel_ready ? (
+            {tunNeedsStop ? (
+              <button type="button" disabled={busy} onClick={onToggleTun}
+                className="flex items-center gap-2 rounded-full bg-[var(--ds-red)]/15 px-5 py-2 text-[13px] font-medium text-[var(--ds-red)] transition hover:bg-[var(--ds-red)]/25 disabled:opacity-50">
+                <Square className="h-3.5 w-3.5 fill-current" />
+                {tr("关闭 TUN")}
+              </button>
+            ) : snapshot.kernel_ready ? (
               <>
                 {!snapshot.traffic_routed && (
                   <button
@@ -331,6 +341,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
                 key={m}
                 title={tr(hint)}
                 aria-pressed={snapshot.routing_mode === m}
+                disabled={busy || (tunNeedsStop && !session)}
                 onClick={() => onModeChange(m)}
                 className={`rounded-md px-3.5 py-1 font-medium transition ${
                   snapshot.routing_mode === m
@@ -343,7 +354,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
             ))}
           </div>
 
-          <OverviewTraffic visible={animate} connections={connCount} key={runningSession(snapshot)} />
+          <OverviewTraffic visible={animate && snapshot.tun_issue !== "identity"} connections={connCount} key={telemetrySession(snapshot)} />
         </div>
       </article>
 
@@ -380,7 +391,9 @@ export const OverviewPage: React.FC<Props> = React.memo(({
           {intervalMins > 0 && snapshot.kernel_ready && !tunActive && linkCheck && (
             <LinkComparison check={linkCheck} />
           )}
-          {(sysProxyActive || tunActive) && (
+          {snapshot.tun_issue ? (
+            <span role="status" className="text-[11px] font-medium text-[var(--ds-amber)]">{runtimeTitle(snapshot)}</span>
+          ) : (sysProxyActive || tunActive) && (
             <span className="inline-flex shrink-0 items-center gap-1.5 text-[11px] font-medium text-[var(--ds-green)]">
               <span className="h-1.5 w-1.5 rounded-full bg-[var(--ds-green)]" />
               {sysProxyActive && tunActive
@@ -413,15 +426,20 @@ export const OverviewPage: React.FC<Props> = React.memo(({
                       <span aria-hidden="true" className="size-1.5 rounded-full bg-[var(--ds-amber)]" />
                       {tr("未接管")}
                     </span>
-                  ) : !snapshot.kernel_ready && !sysProxyActive && (
+                  ) : !session && !sysProxyActive && (
                     <span className="rounded-md bg-black/5 px-1.5 py-0.5 text-[10px] font-normal text-[var(--ds-text-secondary)] dark:bg-white/8">
-                      {tr("待内核启动")}
+                      {tunActive ? tr("TUN 端口未就绪") : tr("待内核启动")}
                     </span>
                   )}
                 </div>
                 <p id="proxy-status" role="status" className="mt-0.5 wrap-anywhere text-[11.5px] text-[var(--ds-text-secondary)]">
                   {proxyChange ?? (snapshot.system_proxy.status === "active"
-                    ? tr("已接管 {0}", snapshot.system_proxy.services.join("、"))
+                    ? tr("已接管 {0}", snapshot.system_proxy.services.join("、")) +
+                      (snapshot.routing_mode === "global" && !tunActive
+                        ? tr(" · 全局代理仅覆盖使用系统代理或代理端口的连接") : "")
+                    : snapshot.tun.status === "active" ? (session && snapshot.tun.mixed_port
+                      ? tr("系统代理将使用 TUN 的本机代理端口 {0}。", snapshot.tun.mixed_port)
+                      : tr("请关闭并重新开启 TUN，再接管系统代理。"))
                     : tr("让使用系统代理的应用通过 NodalRoute 连接网络。"))}
                 </p>
               </div>
@@ -444,7 +462,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
                 aria-checked={sysProxyActive}
                 aria-label={tr("接管 macOS 系统代理")}
                 aria-describedby="proxy-status"
-                disabled={busy || (!snapshot.kernel_ready && !sysProxyActive)}
+                disabled={busy || (!session && !sysProxyActive)}
                 onClick={onToggleSystemProxy}
                 className="hig-switch"
               >
@@ -476,10 +494,16 @@ export const OverviewPage: React.FC<Props> = React.memo(({
                       {snapshot.tun.interface_name} · {snapshot.tun.stack}
                     </span>
                   )}
+                  {tunActive && !snapshot.tun_issue && snapshot.tun_dns_ready != null && (
+                    <span className="text-[11px] font-normal" style={{color:snapshot.tun_dns_ready ? "var(--ds-green)" : "var(--ds-amber)"}}>
+                      {snapshot.tun_dns_ready ? tr("默认 DNS 指向 TUN") : tr("默认 DNS 未指向 TUN")}
+                    </span>
+                  )}
                 </div>
                 <p className="mt-0.5 truncate text-[11.5px] text-[var(--ds-text-secondary)]">
-                  {tunActive && snapshot.tun.status === "active"
-                    ? tr("已接管全系统流量，含终端、Docker 与非代理感知应用")
+                  {snapshot.tun_issue ? tunWarning(snapshot) : snapshot.tun.status === "residual_detected" ? tr("TUN 状态无法确认，请先关闭 TUN。")
+                    : tunActive && snapshot.tun_dns_ready === false ? tr("系统解析可能绕过 TUN，请检查 DNS 配置或重启 TUN。")
+                    : tunActive ? tr("按路由接管流量，包含未使用系统代理的应用。排除网段除外。")
                     : tr("按需接管终端、Docker 与非代理感知应用（需管理员授权）")}
                 </p>
               </div>
@@ -487,9 +511,9 @@ export const OverviewPage: React.FC<Props> = React.memo(({
             <button
               type="button"
               role="switch"
-              aria-checked={tunActive}
+              aria-checked={tunNeedsStop}
               aria-label={tr("TUN 虚拟网卡增强")}
-              disabled={busy || !activeProfile}
+              disabled={busy || (!activeProfile && !tunNeedsStop)}
               onClick={onToggleTun}
               className="hig-switch"
             >

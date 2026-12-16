@@ -411,6 +411,41 @@ body,
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--ds-accent) 22%, transparent);
 }
 
+/* WebKit's native popup bezel ignores field height and padding on macOS.
+   Keep the native options menu and keyboard handling. */
+select.pref-field,
+select.hig-select {
+  -webkit-appearance: none;
+  appearance: none;
+  min-width: 0;
+  height: 29px;
+  padding: 0 30px 0 10px;
+  border: 1px solid var(--ds-separator);
+  border-radius: 8px;
+  background: var(--ds-control-bg) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 14 14' fill='none' stroke='%23898990' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 5 7 2l3 3M4 9l3 3 3-3'/%3E%3C/svg%3E") no-repeat right 8px center;
+  color: var(--ds-text-primary);
+  font-size: 12px;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  transition: background-color 120ms ease;
+}
+select:is(.pref-field, .hig-select):enabled:hover {
+  background-color: var(--ds-control-hover);
+}
+select:is(.pref-field, .hig-select):has(option[value=""]:checked) {
+  color: var(--ds-text-secondary);
+}
+select:is(.pref-field, .hig-select) option:enabled {
+  color: var(--ds-text-primary);
+}
+@media (forced-colors: active) {
+  select.pref-field, select.hig-select {
+    appearance: auto;
+    background-image: none;
+    padding-right: 10px;
+  }
+}
+
 /* Native <dialog> macOS Sheet styling (Modern Web Guidance) */
 dialog.hig-sheet {
   margin: auto;
@@ -445,10 +480,11 @@ dialog.hig-sheet::backdrop {
 /* Measure against main so a vertical scrollbar uses the right gutter
    instead of shifting the content edge between short and long pages. */
 .workspace-scroll {
-  padding-inline-start: 1.5rem;
+  --workspace-gutter: 1.5rem;
+  padding-inline-start: var(--workspace-gutter);
 }
 .workspace-scroll > :first-child {
-  width: calc(100cqw - 3rem);
+  width: calc(100cqw - 2 * var(--workspace-gutter));
   max-width: 100%;
 }
 
@@ -493,12 +529,14 @@ dialog.hig-sheet::backdrop {
 /* Adapt the overview to the available work area, keeping errors and enlarged
    text scrollable. Other pages and the tray have their own scrolling rules. */
 .overview-scroll {
-  --overview-pad: clamp(4px, 4.5vh - 26px, 14px);
-  padding-bottom: calc(var(--overview-pad) * 1.5);
+  --overview-pad: clamp(4px, 4.5vh - 26.5px, 14px);
+  padding-bottom: var(--workspace-gutter);
 }
 
 .overview-content {
   display: grid;
+  min-height: 100%;
+  align-content: space-between;
   grid-template-columns: minmax(0, 1fr);
   gap: calc(var(--overview-pad) * 1.5 + 3px);
 }
@@ -620,6 +658,7 @@ dialog.hig-sheet::backdrop {
 .traffic-chart:enabled { cursor: zoom-in; }
 .traffic-clip, .traffic-layer, .traffic-wave { position: absolute; inset: 0; height: 100%; width: 100%; }
 .traffic-clip { overflow: hidden; }
+.traffic-chart[aria-expanded="false"] .traffic-wave { clip-path: inset(0 0 0 7px); }
 .traffic-clip::before {
   content: "";
   position: absolute;
@@ -628,7 +667,7 @@ dialog.hig-sheet::backdrop {
   opacity: .32;
   background: repeating-linear-gradient(90deg, var(--ds-text-secondary) 0 1.5px, transparent 1.5px 5.5px);
 }
-.traffic-values { min-width: 174px; }
+.traffic-values { width: 210px; }
 .traffic-down { color: #00a46e; --wave-tail: #00bfbd; }
 .traffic-up { color: #0877fa; --wave-tail: #6a6bf4; }
 .dark .traffic-down { color: #41efad; --wave-tail: #16b8a8; }
@@ -660,7 +699,7 @@ dialog.hig-sheet::backdrop {
 }
 
 @media (max-height: 654px) {
-  .overview-scroll { padding-top: 4px; }
+  .overview-scroll { padding-top: 4px; padding-bottom: clamp(8px, 100vh - 592px, var(--workspace-gutter)); }
   .overview-content { gap: 6px; }
   .overview-content > section > :first-child { margin-bottom: 3px; }
   .overview-content .hig-footnote { margin-top: 3px; }

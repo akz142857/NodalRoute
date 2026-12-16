@@ -1,3 +1,4 @@
+import { chainChoices, chainNodes, isGroup, reachable, type ChainNode } from "../chain";
 import { statusLabel, tr, useExperience, useLanguage } from "../interface";
 import React, { Suspense, lazy, useEffect, useRef, useState } from "react";
 import {
@@ -133,42 +134,35 @@ export const NetworkProbePanel: React.FC<Props> = ({
 
   // Hardening & Chain-Proxy state
   const [settings, setSettings] = useState<AppSettings | null>(null);
-  const [proxyTags, setProxyTags] = useState<string[]>([]);
+  const [nodes, setNodes] = useState<Map<string, ChainNode> | null>(null);
   const [landingTag, setLandingTag] = useState<string>("");
   const [transitTag, setTransitTag] = useState<string>("");
   const [autoSelectLanding, setAutoSelectLanding] = useState<boolean>(true);
   const [hardeningBusy, setHardeningBusy] = useState<boolean>(false);
 
+  const choices = React.useMemo(() => chainChoices(nodes, new Map(), settings?.chain_proxies ?? []),
+    [nodes, settings?.chain_proxies]);
+  const blockedExits = React.useMemo(() => reachable(choices.forward, transitTag), [choices, transitTag]);
   const needsHardeningContext = visible && (!embedded || section === "ai");
   useEffect(() => {
     if (!needsHardeningContext) return;
     let cancelled = false;
-    setProxyTags([]);
+    setNodes(null);
     api.getSettings().then(result => { if (!cancelled) setSettings(result); }).catch(() => {});
     if (activeProfileId) {
       api
         .previewCompile(activeProfileId)
         .then((compiled) => {
           if (cancelled) return;
-          const cfg = compiled.compiled_json as {
-            outbounds?: Array<{ tag?: string; type?: string }>;
-          };
-          const outbounds = cfg?.outbounds ?? [];
-          const leafTags = outbounds
-            .filter(
-              (o) =>
-                o.tag &&
-                o.type &&
-                !["direct", "block", "dns", "selector", "urltest"].includes(o.type),
-            )
-            .map((o) => o.tag as string);
-          setProxyTags(leafTags);
+          const current = chainNodes(compiled.compiled_json);
+          setNodes(current);
+          const leafTags = chainChoices(current, new Map(), []).exits.map(n => n.tag);
           if (leafTags.length >= 2) {
             const resCandidate =
               leafTags.find((t) => /res|isp|home|static|住宅/i.test(t)) ?? leafTags[leafTags.length - 1];
-            const transitCandidate = leafTags.find((t) => t !== resCandidate) ?? leafTags[0];
+            const transitCandidate = leafTags.find((t) => t !== resCandidate && t !== "direct") ?? "";
             setLandingTag((prev) => (prev && leafTags.includes(prev) ? prev : resCandidate));
-            setTransitTag((prev) => (prev && leafTags.includes(prev) ? prev : transitCandidate));
+            setTransitTag((prev) => (prev && prev !== "direct" && leafTags.includes(prev) ? prev : transitCandidate));
           }
         })
         .catch(() => {});
@@ -186,7 +180,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
       onSnapshotUpdate?.(snap);
       const nextSettings = await api.getSettings();
       setSettings(nextSettings);
-      onNotify(successMsg);
+      onNotify(snap.kernel_ready ? successMsg : tr("更改已保存，下次启动内核或 TUN 时生效。"));
     } catch (e) {
       onNotify(formatError(e));
     } finally {
@@ -205,7 +199,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
       setSettings(updated);
       const snap = await api.applyNetworkHardening({});
       onSnapshotUpdate?.(snap);
-      onNotify(tr("已移除链式落地规则并热重载内核"));
+      onNotify(snap.kernel_ready ? tr("已移除链式落地规则并热重载内核") : tr("更改已保存，下次启动内核或 TUN 时生效。"));
     } catch (e) {
       onNotify(formatError(e));
     } finally {
@@ -1311,41 +1305,33 @@ export const NetworkProbePanel: React.FC<Props> = ({
                         {tr("链式住宅落地 (Outbound Detour)")}
                       </div>
                       <span className="text-[11px] text-[var(--ds-text-secondary)]">
-                        {tr("高速中转拨号干净住宅落地，彻底消除机房风控")}
+                        {tr("流量先经中转节点，再从落地节点访问网站。")}
                       </span>
                     </div>
 
-                    {proxyTags.length >= 2 ? (
+                    {choices.exits.length >= 2 ? (
                       <div className="mt-3 flex flex-wrap items-center gap-2">
-                        <label className="flex items-center gap-1.5 text-[11.5px]">
-                          <span className="text-[var(--ds-text-secondary)]">{tr("落地")}</span>
-                          <select
-                            value={landingTag}
-                            onChange={(e) => setLandingTag(e.target.value)}
-                            className="hig-input mono h-7 rounded-lg px-2 text-[11.5px]"
-                          >
-                            {proxyTags.map((t) => (
-                              <option key={t} value={t}>
-                                {t}
-                              </option>
+                        <label className="flex min-w-0 flex-[1_1_170px] items-center gap-1.5 text-[11.5px]">
+                          <span className="shrink-0 text-[var(--ds-text-secondary)]">{tr("中转节点")}</span>
+                          <select value={transitTag} onChange={e => {
+                            setTransitTag(e.target.value);
+                            if (reachable(choices.forward, e.target.value).has(landingTag)) setLandingTag("");
+                          }} className="hig-select flex-1 truncate">
+                            <option value="">{tr("选择中转节点")}</option>
+                            {choices.relays.filter(n => !isGroup(n)).map(n => (
+                              <option key={n.tag} value={n.tag}>{n.tag}</option>
                             ))}
                           </select>
                         </label>
                         <ArrowRight className="h-3.5 w-3.5 text-[var(--ds-text-secondary)]" />
-                        <label className="flex items-center gap-1.5 text-[11.5px]">
-                          <span className="text-[var(--ds-text-secondary)]">{tr("经由中转")}</span>
-                          <select
-                            value={transitTag}
-                            onChange={(e) => setTransitTag(e.target.value)}
-                            className="hig-input mono h-7 rounded-lg px-2 text-[11.5px]"
-                          >
-                            {proxyTags
-                              .filter((t) => t !== landingTag)
-                              .map((t) => (
-                                <option key={t} value={t}>
-                                  {t}
-                                </option>
-                              ))}
+                        <label className="flex min-w-0 flex-[1_1_170px] items-center gap-1.5 text-[11.5px]">
+                          <span className="shrink-0 text-[var(--ds-text-secondary)]">{tr("落地节点")}</span>
+                          <select value={landingTag} onChange={e => setLandingTag(e.target.value)}
+                            className="hig-select flex-1 truncate">
+                            <option value="">{tr("选择落地节点")}</option>
+                            {choices.exits.map(n => (
+                              <option key={n.tag} value={n.tag} disabled={blockedExits.has(n.tag)}>{n.tag}</option>
+                            ))}
                           </select>
                         </label>
                         <label className="flex cursor-pointer items-center gap-1.5 text-[11.5px] text-[var(--ds-text-secondary)]">
@@ -1358,7 +1344,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
                         </label>
                         <button
                           type="button"
-                          disabled={hardeningBusy || !landingTag || !transitTag || landingTag === transitTag}
+                          disabled={hardeningBusy || !landingTag || !transitTag || blockedExits.has(landingTag)}
                           onClick={() =>
                             applyHardeningAction(
                               {
@@ -1371,7 +1357,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
                                 autoSelectChainLanding: autoSelectLanding,
                               },
                               autoSelectLanding
-                                ? tr("已绑定链式落地 {0} → {1}，自动切换策略组并启动复测！", landingTag, transitTag)
+                                ? tr("已应用链式代理 {0} → {1}，请检查策略组的实际选择。", transitTag, landingTag)
                                 : tr("已绑定链式落地：{0} 经由 {1} 拨号并热重载内核", landingTag, transitTag),
                             )
                           }
@@ -1394,7 +1380,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
                             className="flex items-center justify-between px-3 py-2 text-[11.5px]"
                           >
                             <span className="mono">
-                              {tr("落地 ")}<strong>{rule.landing_tag}</strong>{tr(" → 经由中转 ")}<strong>{rule.transit_tag}</strong>
+                              <strong>{rule.transit_tag}</strong> → <strong>{rule.landing_tag}</strong>
                             </span>
                             <button
                               type="button"

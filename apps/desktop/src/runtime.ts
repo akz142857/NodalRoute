@@ -6,7 +6,7 @@ import type { AiServiceReadiness, ProxyConflict, RuntimeSnapshot } from "./types
 export const routingModes = [
   ["rule", "规则分流", "按配置和覆写规则选择出口。可在「分流覆写」中查看顺序和规则集。"],
   ["global", "全局代理", "默认使用全局代理策略组，保留局域网等优先规则。"],
-  ["direct", "全局直连", "通过内核直连目标，保留系统代理接管。"],
+  ["direct", "全局直连", "进入内核的连接直接访问目标，系统代理和 TUN 开关保持不变。"],
 ] as const;
 
 // An HTTP response proves reachability, not account or API access.
@@ -46,14 +46,37 @@ export function useRuntimeSnapshot() {
   return [snapshot, accept] as const;
 }
 
-export function runningSession(snapshot: RuntimeSnapshot) {
+// A missed control probe suspends IPC requests but does not start a new
+// process. Keep the graph until the actual kernel or TUN session changes.
+export function telemetrySession(snapshot: RuntimeSnapshot) {
+  const tun = snapshot.tun;
+  if (tun.status === "active") {
+    return tun.mixed_port
+      ? `tun/${tun.pid}/${tun.interface_name}/${tun.mixed_port}`
+      : null;
+  }
   return snapshot.kernel.status === "running" && snapshot.kernel_ready
     ? `${snapshot.kernel.pid}/${snapshot.kernel.started_at}`
     : null;
 }
 
+export function runningSession(snapshot: RuntimeSnapshot) {
+  if (snapshot.tun.status === "active" && !snapshot.tun_proxy_ready) return null;
+  return telemetrySession(snapshot);
+}
+
+export function tunWarning(snapshot: RuntimeSnapshot) {
+  switch (snapshot.tun_issue) {
+    case "identity": return tr("无法确认当前 TUN 进程，正在重新检查。");
+    case "interface": return tr("未检测到原虚拟网卡，本机代理端口仍可用。");
+    case "unresponsive": return tr("TUN 控制接口或本机代理端口未响应，请检查 TUN。");
+  }
+}
+
 export function runtimeTitle(snapshot: RuntimeSnapshot) {
+  if (snapshot.tun_issue) return tr("TUN 连接异常");
   if (snapshot.tun.status === "active") return tr("TUN 已启动");
+  if (snapshot.tun.status === "residual_detected") return tr("TUN 待清理");
   if (snapshot.tun.status === "installing") return tr("正在准备 TUN…");
   switch (snapshot.kernel.status) {
     case "validating": return tr("正在校验配置…");

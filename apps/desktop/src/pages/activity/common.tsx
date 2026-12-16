@@ -1,3 +1,4 @@
+import { modifier } from "../../platform";
 import { tr } from "../../interface";
 import { useRef } from "react";
 import { Search, X } from "lucide-react";
@@ -29,7 +30,7 @@ export function FilterField({ query, change, label }: Filter & { label: string }
   return (
     <div className="act-search" title={tr("在当前列表中查找 (⌘F)")}>
       <Search size={14} aria-hidden />
-      <input ref={ref} aria-label={label} aria-keyshortcuts="Meta+f" placeholder={label} value={query}
+      <input ref={ref} aria-label={label} aria-keyshortcuts={modifier + "+f"} placeholder={label} value={query}
         onChange={e => change(e.target.value)} spellCheck={false}
         onKeyDown={e => { if (e.key === "Escape" && !e.nativeEvent.isComposing) change(""); }} />
       {query && <button aria-label={tr("清除搜索")} onClick={() => { change(""); ref.current?.focus(); }}>

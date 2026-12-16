@@ -1,3 +1,4 @@
+import { isWindows } from "../platform";
 import { Bell, Bot, CircleHelp, Hand, LockKeyhole, Orbit, ShieldCheck, ShieldAlert, ShieldHalf, Sparkles, TimerReset, TriangleAlert, Waypoints } from "lucide-react";
 import { useState } from "react";
 import { api, formatError } from "../api";
@@ -57,7 +58,7 @@ export default function ExitProtectionPage({ protection, snapshot, onRules, onOv
     !running ? tr("等待内核启动") : lease ? tr("临时放行至 {0}", clock(lease.until)) :
     risks.length ? mode === "notify" ? tr("存在直连风险 · 仅提示") : canAllow ? tr("风险连接需确认") : tr("已启用直连拦截") :
     mode === "notify" ? tr("仅提示，不拦截") : tr("已启用直连保护");
-  const reason = uncertain ? tr("无法确认内核当前执行的规则。请重新启动内核或 TUN。") :
+  const reason = uncertain ? tr(isWindows ? "无法确认内核当前执行的规则。请重新启动内核。" : "无法确认内核当前执行的规则。请重新启动内核或 TUN。") :
     pending ? tr("当前仍执行「{0}」。请重新应用策略。", tr(modes[mode])) :
     !running ? tr("策略已保存在本机。启动内核后，只检查经 NodalRoute 转发的连接。") :
     lease ? tr("仅允许 {0} 临时直连。网络或分流模式变化时将结束放行。", serviceNames[lease.service]) :

@@ -1,3 +1,4 @@
+import { isWindows } from "../../platform";
 import { useState } from "react";
 import { ConfirmSheet } from "../ConfirmSheet";
 import { Plus } from "lucide-react";
@@ -27,7 +28,7 @@ export function PrivateDns({ value, onChange }: { value: Settings; onChange: (ne
   }
 
   return <Group title={tr("内网域名")} note={enabled
-    ? tr("仅保护进入内核的查询。保存后重载内核或重新开启 TUN，场景间隔离缓存。切换网络时请手动选择场景。")
+    ? tr(isWindows ? "仅保护进入内核的查询。保存后重载内核，场景间隔离缓存。切换网络时请手动选择场景。" : "仅保护进入内核的查询。保存后重载内核或重新开启 TUN，场景间隔离缓存。切换网络时请手动选择场景。")
     : tr("可单独使用，其他域名沿用原来的解析方式。")}>
     <Toggle title={tr("内网域名分流")} hint={tr("指定域名及其子域名通过内网 DNS 解析并直连。其他场景独有的域名将被阻止。")}
       value={enabled} onChange={enabled => patch({ enabled })} />

@@ -1,3 +1,4 @@
+import { isWindows } from "../platform";
 import { tr, useLanguage } from "../interface";
 import { ConfirmSheet } from "../components/ConfirmSheet";
 import React, { useState } from "react";
@@ -232,7 +233,7 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
         separatorBefore: true,
         onSelect: () => {
           if (inUse && p.id === activeProfileId) {
-            onNotify(tr("此配置正在使用，请先停止内核或 TUN，或切换到其他配置"));
+            onNotify(tr(isWindows ? "此配置正在使用，请先停止内核或切换到其他配置。" : "此配置正在使用，请先停止内核或 TUN，或切换到其他配置"));
             return;
           }
           setDeleting(p);

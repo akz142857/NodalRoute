@@ -1,3 +1,4 @@
+import { isWindows } from "../platform";
 import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { RefreshCw } from "lucide-react";
@@ -145,7 +146,7 @@ export function ManagedRules({ profileId, sources, children }: {
             {record.automatic && <button type="button" className={button} disabled={busy} onClick={() => void stage(true)}>{tr("停止自动检查")}</button>}
             <button type="button" className={button} disabled={busy || removeBlocked} onClick={() => ask("remove")}>{tr("取消托管")}</button>
           </div>
-          {removeBlocked && <p className={caption}>{tr("请先停止当前配置和 TUN，再取消托管")}</p>}
+          {removeBlocked && <p className={caption}>{tr(isWindows ? "请先停止当前配置，再取消托管。" : "请先停止当前配置和 TUN，再取消托管")}</p>}
         </div>}
         {selected && <details ref={editor}>
           <summary className="cursor-pointer text-[var(--ds-accent)]">{record ? tr("重新下载并验证") : tr("管理一个 HTTPS 来源，下载并验证后再决定是否应用。")}</summary>

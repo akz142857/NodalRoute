@@ -1,3 +1,4 @@
+import { isWindows } from "../../platform";
 import { useState } from "react";
 import { Download, ExternalLink, LoaderCircle, RefreshCw } from "lucide-react";
 import { api, formatBytes } from "../../api";
@@ -11,11 +12,11 @@ const messages = {
   missing: "GitHub 暂未提供更新清单或安装包。请稍后重试，或查看发布页面。",
   network: "无法获取更新。请检查网络连接后重试。",
   manifest: "更新清单无效，请稍后重新检查。",
-  platform: "此版本没有适用于这台 Mac 的更新包。",
+  platform: isWindows ? "此版本没有适用于 Windows x64 的更新包。" : "此版本没有适用于这台 Mac 的更新包。",
   too_large: "更新文件超出大小限制，已停止下载。",
   verification: "签名、版本或应用包校验失败，未安装任何内容。请重新下载。",
-  location: "请将 NodalRoute 移到可写的「应用程序」文件夹，重新打开后再更新。",
-  busy: "请先结束网络操作，并确认系统代理和 TUN 已还原、内核已停止。",
+  location: isWindows ? "请从安装目录打开 NodalRoute 后再更新。" : "请将 NodalRoute 移到可写的「应用程序」文件夹，重新打开后再更新。",
+  busy: isWindows ? "请先还原系统代理并停止内核。" : "请先结束网络操作，并确认系统代理和 TUN 已还原、内核已停止。",
   install: "安装失败。请检查可用空间和写入权限，或从发布页面手动安装。",
   restart: "更新已安装。请退出并重新打开 NodalRoute。",
 } as const satisfies Record<NonNullable<AppUpdateStatus["error"]>, string>;

@@ -1,3 +1,4 @@
+import { isWindows } from "../platform";
 import { statusLabel, tr, useExperience, useLanguage } from "../interface";
 import React from "react";
 import {
@@ -452,7 +453,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
             )}
           </div>
 
-          {/* Apple Inset Hairline Separator */}
+          {!isWindows && <>
           <div className="ml-[58px] h-px bg-[var(--ds-separator)]" />
 
           {/* Row 2: TUN Virtual Interface */}
@@ -495,6 +496,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
               <span className="hig-switch-thumb" />
             </button>
           </div>
+          </>}
         </div>
       </section>
 

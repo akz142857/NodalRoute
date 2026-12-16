@@ -1,4 +1,5 @@
 //! The WebView can request a transition, never choose a URL, key, path or payload.
+#[cfg_attr(windows, path = "windows.rs")]
 mod package;
 mod source;
 #[cfg(test)]
@@ -291,7 +292,7 @@ pub async fn install_app_update(window: WebviewWindow) -> Result<(), &'static st
         let bundle = tokio::task::spawn_blocking(move || {
             let exe = std::env::current_exe().map_err(|_| Failure::Location)?;
             let bundle = package::installed_bundle(&exe)?;
-            // Tauri re-verifies these exact bytes and swaps bundles on the same volume.
+            // Tauri re-verifies the payload, then swaps the bundle or hands off to NSIS.
             update
                 .install(bytes.as_slice())
                 .map_err(|_| Failure::Install)?;
@@ -327,7 +328,13 @@ pub async fn install_app_update(window: WebviewWindow) -> Result<(), &'static st
 #[tauri::command]
 pub async fn open_app_releases(window: WebviewWindow) -> Result<(), &'static str> {
     main_window(&window)?;
-    let status = tokio::process::Command::new("/usr/bin/open")
+    #[cfg(windows)]
+    let opener =
+        std::path::PathBuf::from(std::env::var_os("SystemRoot").ok_or("missing Windows folder")?)
+            .join("explorer.exe");
+    #[cfg(not(windows))]
+    let opener = "/usr/bin/open";
+    let status = tokio::process::Command::new(opener)
         .arg(source::RELEASES)
         .status()
         .await

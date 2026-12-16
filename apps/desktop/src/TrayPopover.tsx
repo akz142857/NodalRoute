@@ -1,3 +1,4 @@
+import { isWindows } from "./platform";
 import { useLinkDisplay } from "./useLinkDisplay";
 import { tr, useExperience, useLanguage } from "./interface";
 import { routingModes, runtimeTitle, serviceStatus, useIpPrivacy, useRuntimeSnapshot } from "./runtime";
@@ -321,7 +322,7 @@ export const TrayPopover: React.FC = () => {
         </div>
 
         {/* 2-Column Apple Control Center Takeover Tiles */}
-        <div className="grid grid-cols-2 gap-2">
+        <div className={isWindows ? "grid" : "grid grid-cols-2 gap-2"}>
           <button
             type="button"
             disabled={busy || (!snapshot.kernel_ready && !sysProxyActive && !proxyChanged)}
@@ -346,7 +347,7 @@ export const TrayPopover: React.FC = () => {
             </div>
           </button>
 
-          <button
+          {!isWindows && <button
             type="button"
             disabled={busy || (!activeProfile && !tunActive)}
             onClick={handleToggleTun}
@@ -369,7 +370,7 @@ export const TrayPopover: React.FC = () => {
                   : tr("已关闭")}
               </div>
             </div>
-          </button>
+          </button>}
         </div>
 
         {/* Core 5-Pillar Live Score Bento (Network + Claude / GPT / Gemini / Antigravity) */}

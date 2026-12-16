@@ -1,3 +1,4 @@
+import { isWindows, shortcut } from "./platform";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useSyncExternalStore } from "react";
@@ -63,7 +64,10 @@ export function useAppearance() {
 // Only authored UI strings enter this catalog. Interpolate values after lookup
 // so names, addresses and source text remain unchanged in either language.
 export function tr(key: keyof EnglishDict, ...values: unknown[]): string {
-  const message = language === "en" && englishDict ? englishDict[key] : key;
+  const localized = language === "en" && englishDict ? englishDict[key] : key;
+  const message = isWindows
+    ? shortcut(localized).replaceAll("macOS", "Windows").replace(/\bMac\b/g, "PC")
+    : localized;
   return values.length ? message.replace(/\{(\d+)\}/g, (_, i) => String(values[Number(i)])) : message;
 }
 

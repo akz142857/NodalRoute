@@ -1,6 +1,9 @@
 //! Rotate private launchd streams and the optional core output. Never walk the vault.
-use std::fs::{self, File, Metadata, OpenOptions};
+#[cfg(unix)]
+use std::fs::Metadata;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::time::{Duration, SystemTime};
@@ -14,6 +17,7 @@ const DAY: Duration = Duration::from_secs(86_400);
 const CORE: &str = "nodalroute.core.log";
 const STREAMS: [&str; 2] = ["tun.stdout.log", "tun.stderr.log"];
 
+#[cfg(unix)]
 fn inspect(path: &Path) -> io::Result<Option<Metadata>> {
     match fs::symlink_metadata(path) {
         Ok(m)
@@ -31,6 +35,7 @@ fn inspect(path: &Path) -> io::Result<Option<Metadata>> {
     }
 }
 
+#[cfg(unix)]
 fn open(path: &Path, expected: &Metadata, write: bool) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
@@ -48,6 +53,7 @@ fn age(now: SystemTime, t: SystemTime) -> Duration {
     now.duration_since(t).unwrap_or_default()
 }
 
+#[cfg(unix)]
 fn maintain(dir: &Path, name: &str, now: SystemTime, prepare: bool) -> io::Result<()> {
     if !fs::symlink_metadata(dir)?.is_dir() {
         return Err(io::Error::other("Invalid run directory"));
@@ -122,12 +128,60 @@ fn maintain(dir: &Path, name: &str, now: SystemTime, prepare: bool) -> io::Resul
     Ok(())
 }
 
+#[cfg(unix)]
 fn create(path: &Path) -> io::Result<()> {
     OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(path)?;
+    Ok(())
+}
+
+// Rotate by replacement. Never truncate a Windows file that might have other links.
+#[cfg(windows)]
+fn maintain(dir: &Path, name: &str, now: SystemTime, prepare: bool) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let path = dir.join(name);
+    let archive = dir.join(format!("{name}.1"));
+    if vault::unsafe_link(&fs::symlink_metadata(dir)?) {
+        return Err(io::Error::other("Invalid run directory"));
+    }
+    if let Ok(m) = fs::symlink_metadata(&archive) {
+        if vault::unsafe_link(&m) || !m.is_file() {
+            return Err(io::Error::other("Invalid archive"));
+        }
+        if age(now, m.modified()?) >= DAY * 3 || m.len() > LIMIT {
+            fs::remove_file(&archive)?;
+        }
+    }
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(0x00200000)
+        .open(&path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if prepare {
+                File::create_new(&path)?;
+            }
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    let m = file.metadata()?;
+    if !m.is_file() || vault::unsafe_link(&m) {
+        return Err(io::Error::other("Invalid log file"));
+    }
+    if m.len() >= LIMIT || age(now, m.modified()?) >= DAY * 3 {
+        let mut tail = Vec::new();
+        if age(now, m.modified()?) < DAY * 4 {
+            file.seek(SeekFrom::Start(m.len().saturating_sub(LIMIT)))?;
+            file.take(LIMIT).read_to_end(&mut tail)?;
+        }
+        vault::write_bytes_atomic(&archive, &tail).map_err(io::Error::other)?;
+        vault::write_bytes_atomic(&path, &[]).map_err(io::Error::other)?;
+    }
     Ok(())
 }
 
@@ -212,10 +266,11 @@ pub(super) fn stage(
     vault::stage_json(dir, &bytes)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::io::Write;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
     #[test]

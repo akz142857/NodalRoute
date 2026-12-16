@@ -10,7 +10,9 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[cfg(unix)]
 const KEYCHAIN_SERVICE: &str = "com.claycosmos.nodalroute";
+#[cfg(unix)]
 const LEGACY_KEYCHAIN_SERVICE: &str = "ai.nodalroute.desktop";
 
 /// Stores a secret in macOS Keychain when available, with a strict 0600 local vault fallback
@@ -19,6 +21,7 @@ const LEGACY_KEYCHAIN_SERVICE: &str = "ai.nodalroute.desktop";
 /// Invariant I23 (Single Authoritative Secret Store):
 /// - On Keychain success, any stale plaintext fallback file is purged.
 /// - On Keychain write failure, fallback is refused if Keychain already holds a shadowing entry.
+#[cfg(unix)]
 pub fn store_secret(vault_dir: &Path, account: &str, secret: &str) -> RouteResult<()> {
     if account.trim().is_empty() {
         return Err(RouteError::new(
@@ -52,6 +55,21 @@ pub fn store_secret(vault_dir: &Path, account: &str, secret: &str) -> RouteResul
     save_fallback_secret(vault_dir, account, secret)
 }
 
+#[cfg(windows)]
+mod dpapi;
+#[cfg(windows)]
+pub use dpapi::{store_secret, load_secret, delete_secret};
+
+fn unsafe_link(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(unix)]
+    meta.is_symlink()
+}
+
 fn secret_error(error: std::io::Error) -> RouteError {
     RouteError::new(FailureStage::KeychainIo, "Private secret storage failed")
         .with_detail(error.to_string())
@@ -68,7 +86,7 @@ fn fallback_path(vault: &Path, account: &str) -> RouteResult<std::path::PathBuf>
     let path = dir.join(sanitize_filename(account));
     for node in [&dir, &path] {
         match std::fs::symlink_metadata(node) {
-            Ok(meta) if meta.is_symlink() => {
+            Ok(meta) if unsafe_link(&meta) => {
                 return Err(RouteError::new(
                     FailureStage::KeychainIo,
                     "Refusing symlink in private secret storage",
@@ -83,6 +101,7 @@ fn fallback_path(vault: &Path, account: &str) -> RouteResult<std::path::PathBuf>
     Ok(path)
 }
 
+#[cfg(unix)]
 fn save_fallback_secret(vault: &Path, account: &str, secret: &str) -> RouteResult<()> {
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -104,6 +123,7 @@ fn save_fallback_secret(vault: &Path, account: &str, secret: &str) -> RouteResul
     Ok(())
 }
 
+#[cfg(unix)]
 pub fn load_secret(vault_dir: &Path, account: &str) -> RouteResult<Option<String>> {
     if let Ok(bytes) =
         security_framework::passwords::get_generic_password(KEYCHAIN_SERVICE, account)
@@ -136,6 +156,7 @@ pub fn load_secret(vault_dir: &Path, account: &str) -> RouteResult<Option<String
     Ok(Some(s))
 }
 
+#[cfg(unix)]
 pub fn delete_secret(vault_dir: &Path, account: &str) {
     let _ = security_framework::passwords::delete_generic_password(KEYCHAIN_SERVICE, account);
     let _ =
@@ -553,6 +574,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn private_fallback_is_atomic_and_rejects_symlinks() {
         use std::os::unix::fs::{PermissionsExt, symlink};
         let vault = tempfile::tempdir().unwrap();
@@ -638,7 +660,7 @@ mod tests {
                 .to_string()
                 .contains("tskey-auth-")
         );
-        assert!(save_fallback_secret(tempfile::tempdir().unwrap().path(), "  ", "x").is_err());
+        assert!(store_secret(tempfile::tempdir().unwrap().path(), "  ", "x").is_err());
     }
 
     #[test]

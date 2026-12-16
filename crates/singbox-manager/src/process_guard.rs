@@ -72,10 +72,18 @@ async fn check_output(mut source: impl tokio::io::AsyncRead + Unpin) -> std::io:
     Ok(head)
 }
 
-/// Runs `sing-box check -c <config_path>` before switching live instances.
+pub fn kernel_command(path: &Path) -> Command {
+    #[allow(unused_mut)]
+    let mut command = Command::new(path);
+    #[cfg(windows)]
+    command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    command
+}
+
+/// Runs sing-box check before switching live instances.
 pub async fn preflight_check_config(binary_path: &Path, config_path: &Path) -> RouteResult<()> {
     let (status, stdout, stderr) = tokio::time::timeout(Duration::from_secs(10), async {
-        let mut child = Command::new(binary_path)
+        let mut child = kernel_command(binary_path)
             .kill_on_drop(true)
             .args(["check", "--disable-color", "-c"])
             .arg(config_path)
@@ -144,7 +152,7 @@ impl ManagedKernelProcess {
         secret: String,
         mixed_port: u16,
     ) -> RouteResult<Self> {
-        let mut child = Command::new(&binary_path)
+        let mut child = kernel_command(&binary_path)
             .args(["run", "--disable-color", "-c"])
             .arg(&config_path)
             .arg("-D")
@@ -273,6 +281,11 @@ impl ManagedKernelProcess {
         let Some(mut child) = self.child.take() else {
             return Ok(());
         };
+        #[cfg(windows)]
+        child
+            .start_kill()
+            .map_err(|e| RouteError::new(FailureStage::KernelPreflight, e.to_string()))?;
+        #[cfg(unix)]
         if let Some(pid) = child.id() {
             let _ = nix::sys::signal::kill(
                 nix::unistd::Pid::from_raw(pid as i32),

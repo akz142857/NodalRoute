@@ -80,6 +80,7 @@ impl RuntimeDnsCache {
 
 const LAUNCH_AGENT_LABEL: &str = "com.claycosmos.nodalroute";
 
+#[cfg(unix)]
 fn launch_agent_plist_path() -> Option<PathBuf> {
     dirs::home_dir().map(|h| {
         h.join("Library")
@@ -119,6 +120,7 @@ pub fn render_launch_agent_plist(exe_path: &str) -> String {
     )
 }
 
+#[cfg(any(unix, test))]
 fn write_login_item(path: &std::path::Path, enabled: bool) -> RouteResult<bool> {
     if enabled {
         let exe = std::env::current_exe().map_err(|e| {
@@ -178,11 +180,39 @@ impl Orchestrator {
         Ok(guard)
     }
 
+    #[cfg(windows)]
+    pub fn get_launch_at_login(&self) -> bool {
+        use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+        RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")
+            .and_then(|key| key.get_value::<String, _>("NodalRoute"))
+            .is_ok_and(|command| std::env::current_exe().is_ok_and(|exe| command == format!("\"{}\"", exe.display())))
+    }
+
+    #[cfg(windows)]
+    pub fn set_launch_at_login(&self, enabled: bool) -> RouteResult<bool> {
+        use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+        let update = || -> std::io::Result<()> {
+            let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
+                .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")?;
+            if enabled {
+                key.set_value("NodalRoute", &format!("\"{}\"", std::env::current_exe()?.display()))?;
+            } else if self.get_launch_at_login() {
+                key.delete_value("NodalRoute")?;
+            }
+            Ok(())
+        };
+        update().map_err(|e| RouteError::new(FailureStage::StorageIo, e.to_string()))?;
+        Ok(self.get_launch_at_login())
+    }
+
+    #[cfg(unix)]
     /// Returns whether user-level macOS login auto-start (`~/Library/LaunchAgents`) is enabled.
     pub fn get_launch_at_login(&self) -> bool {
         launch_agent_plist_path().is_some_and(|p| p.exists())
     }
 
+    #[cfg(unix)]
     /// Enables or disables macOS user-level login auto-start without requiring administrator privileges.
     pub fn set_launch_at_login(&self, enabled: bool) -> RouteResult<bool> {
         let path = launch_agent_plist_path().ok_or_else(|| {

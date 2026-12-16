@@ -109,16 +109,24 @@ fn revision_path(paths: &VaultPaths, id: &str, sha: &str) -> RouteResult<PathBuf
 }
 
 fn read_verified(path: &Path, rev: &Revision) -> RouteResult<Vec<u8>> {
-    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    use std::io::Read;
     // Validate the opened descriptor, not a previous pathname lookup. A FIFO
     // must not stall a worker and a concurrent append must not escape the cap.
-    let file = std::fs::File::options()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(path)
+    let mut options = std::fs::File::options();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = options.read(true).open(path)
         .map_err(|_| error(CORRUPT))?;
     let metadata = file.metadata().map_err(|_| error(CORRUPT))?;
-    if !metadata.is_file() || metadata.len() != rev.bytes as u64 || rev.bytes > MAX_BYTES {
+    if vault::unsafe_link(&metadata) || !metadata.is_file() || metadata.len() != rev.bytes as u64 || rev.bytes > MAX_BYTES {
         return Err(error(CORRUPT));
     }
     let mut bytes = Vec::with_capacity(rev.bytes);

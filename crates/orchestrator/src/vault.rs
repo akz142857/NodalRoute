@@ -29,14 +29,18 @@ impl VaultPaths {
         let root = if let Ok(custom) = std::env::var("NODAL_ROUTE_HOME") {
             PathBuf::from(custom)
         } else {
-            dirs::data_dir()
+            dirs::data_local_dir()
                 .ok_or_else(|| {
                     RouteError::new(
                         FailureStage::StorageIo,
-                        "Unable to resolve macOS Application Support directory",
+                        "Unable to resolve user data directory",
                     )
                 })?
-                .join("NodalRoute")
+                .join(if cfg!(windows) {
+                    "com.claycosmos.nodalroute/data"
+                } else {
+                    "NodalRoute"
+                })
         };
         Self::from_root(root)
     }
@@ -142,9 +146,19 @@ fn io_error(error: std::io::Error) -> RouteError {
         .with_detail(error.to_string())
 }
 
+pub(crate) fn unsafe_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+    }
+    #[cfg(unix)]
+    meta.is_symlink()
+}
+
 fn reject_symlink(path: &Path) -> RouteResult<()> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_symlink() => Err(RouteError::new(
+        Ok(meta) if unsafe_link(&meta) => Err(RouteError::new(
             FailureStage::StorageIo,
             "Unexpected symbolic link in private vault",
         )),
@@ -153,28 +167,33 @@ fn reject_symlink(path: &Path) -> RouteResult<()> {
     }
 }
 
-fn private_dir(dir: &Path) -> RouteResult<()> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+fn create_dir(dir: &Path) -> RouteResult<()> {
     reject_symlink(dir)?;
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .map_err(io_error)?;
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(io_error)
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(true).create(dir).map_err(io_error)?;
+    reject_symlink(dir)
+}
+
+fn private_dir(dir: &Path) -> RouteResult<()> {
+    create_dir(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(io_error)?;
+    }
+    Ok(())
 }
 
 /// Same-directory staging keeps rename atomic. A failed check drops the private file.
 pub(crate) fn stage_json(dir: &Path, data: &[u8]) -> RouteResult<tempfile::NamedTempFile> {
     use std::io::Write;
-    use std::os::unix::fs::DirBuilderExt;
-    reject_symlink(dir)?;
     // The LaunchAgent writer also uses this helper. Never chmod an existing shared parent.
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .map_err(io_error)?;
+    create_dir(dir)?;
     let mut file = tempfile::Builder::new()
         .prefix(".staged-")
         .suffix(".json")

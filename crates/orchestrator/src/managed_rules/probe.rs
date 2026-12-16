@@ -134,7 +134,7 @@ pub(super) async fn verify(
                  "rules":[{"rule_set":["test"],"outbound":"yes"}],"final":"no"}
     });
     vault::save_json_atomic(&config, &doc)?;
-    let mut child = tokio::process::Command::new(executable)
+    let mut child = singbox_manager::process_guard::kernel_command(&executable)
         .args(["run", "-c"])
         .arg(&config)
         .current_dir(dir.path())

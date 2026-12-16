@@ -1246,6 +1246,21 @@ fn update_dock_icon(app: &AppHandle, event: &tauri::RunEvent) {
 }
 
 fn main() {
+    // A second Windows launch must not reconcile the first instance's live proxy ledger.
+    #[cfg(windows)]
+    let (_instance_lock, orch) = {
+        let paths = orchestrator::vault::VaultPaths::resolve().expect("Cannot resolve user vault");
+        let guard = std::fs::File::options()
+            .create(true).truncate(false).read(true).write(true)
+            .open(paths.root.join(".desktop.lock")).expect("Cannot open desktop lock");
+        match guard.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return,
+            Err(err) => panic!("Cannot lock desktop vault: {err}"),
+        }
+        (guard, Orchestrator::open_with_paths(paths).expect("Failed initializing NodalRoute orchestrator"))
+    };
+    #[cfg(not(windows))]
     let orch = Orchestrator::open().expect("Failed initializing NodalRoute orchestrator");
     let tray_reg = Arc::new(tray::TrayMenuRegistry::default());
     let orch_setup = orch.clone();

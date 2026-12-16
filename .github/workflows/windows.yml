@@ -1,0 +1,59 @@
+name: Windows installer
+
+on:
+  push:
+    branches: [main, 'codex/windows-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_RELEASE_LTO: "off"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+  RUSTUP_TOOLCHAIN: 1.95.0
+
+jobs:
+  windows-x64:
+    name: Windows x64 NSIS
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        run: rustup toolchain install "$env:RUSTUP_TOOLCHAIN" --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5
+        with:
+          version: 10.32.1
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+      - name: Build Windows installer
+        id: build
+        run: |
+          pnpm --dir apps/desktop install --frozen-lockfile
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          pnpm --dir apps/desktop exec tauri build --ci --bundles nsis -- --locked
+      - name: Verify official Windows core, proxy recovery, credentials and updates
+        run: |
+          $env:NODALROUTE_TEST_ARCHIVE = Join-Path $env:RUNNER_TEMP 'sing-box.zip'
+          curl.exe --fail --location --retry 3 -o "$env:NODALROUTE_TEST_ARCHIVE" https://github.com/SagerNet/sing-box/releases/download/v1.14.9/sing-box-1.14.9-windows-amd64.zip
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --release --no-fail-fast --lib --bins -p macos-net -p sync-backup -p singbox-manager -p nodalroute-desktop -- --include-ignored --skip signed_windows_installer --test-threads=1
+      - name: Install, verify WebView2, test signed NSIS restart and uninstall
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: ./scripts/test-windows.ps1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: NodalRoute-windows-x64
+          path: target/release/bundle/nsis/*.exe
+          if-no-files-found: error
+          retention-days: 10

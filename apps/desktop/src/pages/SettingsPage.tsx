@@ -1,3 +1,4 @@
+import { isWindows, modifier, primaryKey, shortcut } from "../platform";
 import { experiences } from "../experience";
 import { english } from "../en";
 import { tr, useLanguage } from "../interface";
@@ -24,7 +25,7 @@ type Props = KernelProps & {
   tunActive: boolean; proxyActive: boolean; onClose: () => void;
 };
 
-const categories = [
+const categories = ([
   { group: "应用", id: "general", title: "通用", icon: Settings2, keywords: "偏好设置 外观 主题 浅色 明亮 深色 黑暗 语言 中英文 简体中文 启动与退出 登录 自动运行内核 还原系统代理 日志级别 诊断报告 general log" },
   { group: "应用", id: "updates", title: "应用更新", icon: ArrowDownCircle, keywords: "NodalRoute 升级 版本 关于 下载 检查更新 自动更新 安装 重启 GitHub" },
   { group: "应用", id: "kernel", title: "内核管理", icon: Cpu, keywords: "sing-box singbox 版本 下载 检查更新 自动更新 回退 注册 手动指定 本地路径 kernel" },
@@ -37,7 +38,7 @@ const categories = [
   { group: "网络", id: "chain", title: "链式代理", icon: Layers, keywords: "转发规则 落地节点 中转节点 detour" },
   { group: "数据与自动化", id: "backup", title: "同步与备份", icon: Cloud, keywords: "WebDAV 服务器 用户名 密码 端到端 加密口令 上传 恢复配置" },
   { group: "数据与自动化", id: "wifi", title: "Wi-Fi 场景", icon: Wifi, keywords: "WiFi 网络名称 SSID 切换路由 切换配置 系统代理 自动化" },
-] as const;
+] as const).filter(c => !isWindows || (c.id !== "tun" && c.id !== "wifi"));
 type Category = typeof categories[number]["id"];
 const groups = [...new Set(categories.map(item => item.group))];
 // Keep the active search valid when the language changes.
@@ -213,7 +214,7 @@ function SettingsPage({ entry, onClose, profiles, activeProfileId, tunActive, pr
       event.preventDefault();
       if (query) setQuery("");
       else back();
-    } else if (event.metaKey && !event.altKey && !event.ctrlKey && !event.shiftKey) {
+    } else if (primaryKey(event) && !event.altKey && !event.shiftKey) {
       switch (event.key.toLowerCase()) {
         case "f": case "k": event.preventDefault(); search.current?.focus(); search.current?.select(); break;
         case "s": event.preventDefault(); void save(); break;
@@ -260,12 +261,12 @@ function SettingsPage({ entry, onClose, profiles, activeProfileId, tunActive, pr
       <aside className="hig-sidebar flex shrink-0 flex-col border-r hig-hairline">
         <SidebarVersion update={update} onOpen={() => select("updates")} />
         <div className="px-3">
-          <button className="pref-nav-item font-medium disabled:opacity-50" disabled={busy} onClick={back} aria-keyshortcuts="Meta+[">
+          <button className="pref-nav-item font-medium disabled:opacity-50" disabled={busy} onClick={back} aria-keyshortcuts={modifier + "+["}>
             <ArrowLeft className="size-[17px]" aria-hidden />{tr("返回应用")}
           </button>
           <div className="hig-input mx-0.5 mt-3 flex h-8 items-center gap-2 rounded-full px-2.5 text-[var(--ds-text-secondary)] focus-within:ring-2 focus-within:ring-[var(--ds-accent)]">
             <Search className="size-[15px] shrink-0" aria-hidden />
-            <input ref={search} type="text" role="searchbox" aria-label={tr("搜索设置")} aria-keyshortcuts="Meta+F" value={query}
+            <input ref={search} type="text" role="searchbox" aria-label={tr("搜索设置")} aria-keyshortcuts={modifier + "+F"} value={query}
               onChange={event => setQuery(event.target.value)} placeholder={tr("搜索设置")}
               onKeyDown={e => {
                 if (e.nativeEvent.isComposing || e.keyCode === 229 || !current) return;
@@ -280,7 +281,7 @@ function SettingsPage({ entry, onClose, profiles, activeProfileId, tunActive, pr
               }}
               className="min-w-0 flex-1 bg-transparent text-[var(--ds-text-primary)] outline-none placeholder:text-[var(--ds-text-secondary)]" />
             {query ? <button aria-label={tr("清除搜索")} onClick={() => { setQuery(""); search.current?.focus(); }}><X className="size-3.5" /></button>
-              : <span className="text-[11px]" aria-hidden>⌘F</span>}
+              : <span className="text-[11px]" aria-hidden>{shortcut("⌘F")}</span>}
           </div>
         </div>
         <nav aria-label={tr("偏好设置")} className="min-h-0 flex-1 space-y-4 overflow-x-hidden overflow-y-auto px-3 pb-2 pt-4">
@@ -330,7 +331,7 @@ function SettingsPage({ entry, onClose, profiles, activeProfileId, tunActive, pr
           <div className="flex items-center gap-2">
             <span role="status" className="mr-auto text-xs text-[var(--ds-text-secondary)]">{saving ? tr("正在保存…") : tr("有未保存的更改")}</span>
             <button className="pref-button" disabled={busy} onClick={undo}>{tr("撤销更改")}</button>
-            <button className="pref-button pref-primary" disabled={busy} onClick={() => void save()} aria-keyshortcuts="Meta+S">{tr("保存设置")}</button>
+            <button className="pref-button pref-primary" disabled={busy} onClick={() => void save()} aria-keyshortcuts={modifier + "+S"}>{tr("保存设置")}</button>
           </div>
         </footer>}
       </main>

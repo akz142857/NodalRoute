@@ -206,6 +206,12 @@ fn classify_exposed_port_risk(port: u16, proc_name: &str) -> Option<String> {
 /// Safely terminates a user-owned local process (e.g. releasing an occupied dev port).
 /// Formal Invariant I7: Strictly refuses PID <= 1, NodalRoute's own PID, and any protected
 /// managed child PID (active `sing-box` kernel or TUN daemon).
+#[cfg(windows)]
+pub fn kill_local_process(_: u32, _: &[u32]) -> RouteResult<()> {
+    Err(RouteError::new(FailureStage::NetProbe, "Process termination is unavailable on Windows"))
+}
+
+#[cfg(unix)]
 pub fn kill_local_process(pid: u32, protected_pids: &[u32]) -> RouteResult<()> {
     let self_pid = std::process::id();
     if pid <= 1 || pid == self_pid || protected_pids.contains(&pid) {

@@ -51,7 +51,10 @@ pub fn inspect_kernel_binary(
     if meta.is_symlink() || !meta.is_file() {
         return Err(RouteError::new(
             FailureStage::KernelPreflight,
-            format!("Refusing non-regular or symlinked binary at {}", path.display()),
+            format!(
+                "Refusing non-regular or symlinked binary at {}",
+                path.display()
+            ),
         ));
     }
 
@@ -63,7 +66,13 @@ pub fn inspect_kernel_binary(
         .with_detail(e.to_string())
     })?;
 
-    let output = Command::new(path).arg("version").output().map_err(|e| {
+    let mut cmd = Command::new(path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let output = cmd.arg("version").output().map_err(|e| {
         RouteError::new(
             FailureStage::KernelPreflight,
             format!("Failed executing '{} version'", path.display()),
@@ -106,9 +115,11 @@ pub fn inspect_kernel_binary(
     })
 }
 
-/// Returns the sing-box release target suffix for the current macOS CPU architecture.
-pub fn current_macos_arch_suffix() -> &'static str {
-    if cfg!(target_arch = "aarch64") {
+/// Returns the sing-box release target suffix for the current platform.
+pub fn current_arch_suffix() -> &'static str {
+    if cfg!(windows) {
+        "windows-amd64.zip"
+    } else if cfg!(target_arch = "aarch64") {
         "darwin-arm64.tar.gz"
     } else {
         "darwin-amd64.tar.gz"
@@ -259,7 +270,7 @@ pub async fn check_latest_singbox_release(
         .with_detail(e.to_string())
     })?;
 
-    let suffix = current_macos_arch_suffix();
+    let suffix = current_arch_suffix();
     let info = parse_release_info(&release, current_version, suffix)?;
     let mut cache = CACHE.lock().await;
     *cache = Some(ReleaseCache {
@@ -358,45 +369,7 @@ fn extract_and_verify_archive(
     })?;
 
     let result = (|| -> RouteResult<KernelVersionRecord> {
-        let archive_path = stage_dir.join(asset_name);
-        std::fs::write(&archive_path, archive_bytes).map_err(|e| {
-            RouteError::new(FailureStage::StorageIo, "Failed writing downloaded archive")
-                .with_detail(e.to_string())
-        })?;
-
-        let tar_out = Command::new("/usr/bin/tar")
-            .args(["-xzf"])
-            .arg(&archive_path)
-            .arg("-C")
-            .arg(&stage_dir)
-            .output()
-            .map_err(|e| {
-                RouteError::new(FailureStage::KernelPreflight, "Failed invoking tar")
-                    .with_detail(e.to_string())
-            })?;
-
-        if !tar_out.status.success() {
-            let stderr = String::from_utf8_lossy(&tar_out.stderr).trim().to_string();
-            return Err(RouteError::new(
-                FailureStage::KernelPreflight,
-                "Failed extracting sing-box tarball",
-            )
-            .with_detail(stderr));
-        }
-
-        let extracted_bin = find_singbox_binary(&stage_dir).ok_or_else(|| {
-            RouteError::new(
-                FailureStage::KernelPreflight,
-                "sing-box executable not found inside downloaded archive",
-            )
-        })?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ =
-                std::fs::set_permissions(&extracted_bin, std::fs::Permissions::from_mode(0o755));
-        }
+        let extracted_bin = unpack_kernel(&stage_dir, asset_name, archive_bytes)?;
 
         let safe_ver: String = version
             .chars()
@@ -408,7 +381,10 @@ fn extract_and_verify_archive(
                 }
             })
             .collect();
-        let versioned_path = cores_dir.join(format!("sing-box-{safe_ver}"));
+        let versioned_path = cores_dir.join(format!(
+            "sing-box-{safe_ver}{}",
+            std::env::consts::EXE_SUFFIX
+        ));
         let mut record = inspect_kernel_binary(
             format!("core-official-{safe_ver}"),
             format!("sing-box (Official v{safe_ver})"),
@@ -428,7 +404,7 @@ fn extract_and_verify_archive(
         record.path = versioned_path.to_string_lossy().into_owned();
 
         // Keep `cores/sing-box` pointing to the latest downloaded binary for quick discovery
-        let canonical = cores_dir.join("sing-box");
+        let canonical = cores_dir.join(KERNEL_FILENAME);
         let tmp_canon = cores_dir.join(format!(".sing-box-cur.{}.tmp", uuid::Uuid::new_v4()));
         if std::fs::copy(&versioned_path, &tmp_canon).is_ok() {
             #[cfg(unix)]
@@ -451,6 +427,85 @@ fn extract_and_verify_archive(
     result
 }
 
+pub const KERNEL_FILENAME: &str = if cfg!(windows) {
+    "sing-box.exe"
+} else {
+    "sing-box"
+};
+
+#[cfg(windows)]
+fn unpack_kernel(stage_dir: &Path, asset_name: &str, archive_bytes: &[u8]) -> RouteResult<PathBuf> {
+    use std::io::{Cursor, Read};
+    const LIMIT: u64 = 256 * 1024 * 1024;
+    let invalid = || {
+        RouteError::new(
+            FailureStage::KernelPreflight,
+            "Invalid Windows sing-box ZIP",
+        )
+    };
+    let mut zip = zip::ZipArchive::new(Cursor::new(archive_bytes)).map_err(|_| invalid())?;
+    // Copy only the expected member to our own path, never a path chosen by the ZIP.
+    let directory = asset_name.strip_suffix(".zip").ok_or_else(invalid)?;
+    let source = zip
+        .by_name(&format!("{directory}/{KERNEL_FILENAME}"))
+        .map_err(|_| invalid())?;
+    let size = source.size();
+    if !source.is_file() || size == 0 || size > LIMIT {
+        return Err(invalid());
+    }
+    let dest = stage_dir.join(KERNEL_FILENAME);
+    let mut file = std::fs::File::create_new(&dest).map_err(|_| invalid())?;
+    if std::io::copy(&mut source.take(LIMIT + 1), &mut file).map_err(|_| invalid())? != size {
+        return Err(invalid());
+    }
+    Ok(dest)
+}
+
+#[cfg(unix)]
+fn unpack_kernel(stage_dir: &Path, asset_name: &str, archive_bytes: &[u8]) -> RouteResult<PathBuf> {
+    let archive_path = stage_dir.join(asset_name);
+    std::fs::write(&archive_path, archive_bytes).map_err(|e| {
+        RouteError::new(FailureStage::StorageIo, "Failed writing downloaded archive")
+            .with_detail(e.to_string())
+    })?;
+
+    let tar_out = Command::new("/usr/bin/tar")
+        .args(["-xzf"])
+        .arg(&archive_path)
+        .arg("-C")
+        .arg(stage_dir)
+        .output()
+        .map_err(|e| {
+            RouteError::new(FailureStage::KernelPreflight, "Failed invoking tar")
+                .with_detail(e.to_string())
+        })?;
+
+    if !tar_out.status.success() {
+        let stderr = String::from_utf8_lossy(&tar_out.stderr).trim().to_string();
+        return Err(RouteError::new(
+            FailureStage::KernelPreflight,
+            "Failed extracting sing-box tarball",
+        )
+        .with_detail(stderr));
+    }
+
+    let extracted_bin = find_singbox_binary(stage_dir).ok_or_else(|| {
+        RouteError::new(
+            FailureStage::KernelPreflight,
+            "sing-box executable not found inside downloaded archive",
+        )
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&extracted_bin, std::fs::Permissions::from_mode(0o755));
+    }
+
+    Ok(extracted_bin)
+}
+
+#[cfg(unix)]
 fn find_singbox_binary(root: &Path) -> Option<PathBuf> {
     let entries = std::fs::read_dir(root).ok()?;
     for entry in entries.flatten() {
@@ -476,7 +531,7 @@ fn build_download_client(
 ) -> RouteResult<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(timeout_secs))
-        .user_agent(concat!("NodalRoute/", env!("CARGO_PKG_VERSION"), " (macOS)"));
+        .user_agent(concat!("NodalRoute/", env!("CARGO_PKG_VERSION")));
     if let Some(addr) = proxy_addr {
         let proxy = reqwest::Proxy::all(format!("http://{addr}")).map_err(|e| {
             RouteError::new(
@@ -672,6 +727,56 @@ mod tests {
         assert!(verify_archive(b"abc", Some(digest)).is_ok());
         assert!(verify_archive(b"abd", Some(digest)).is_err());
         assert!(verify_archive(b"abc", None).is_err());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "uses the pinned upstream Windows archive on disposable CI runners"]
+    async fn windows_official_core_lifecycle() {
+        use crate::{
+            ManagedKernelProcess, allocate_loopback_port, generate_session_secret,
+            preflight_check_config,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let asset = format!("sing-box-1.14.9-{}", current_arch_suffix());
+        let bytes = std::fs::read(std::env::var_os("NODALROUTE_TEST_ARCHIVE").unwrap()).unwrap();
+        verify_archive(
+            &bytes,
+            Some("sha256:51fe912f6b357aca1863a747e9e521603c922fdc1557eecbef5f1271186c76f1"),
+        )
+        .unwrap();
+        let core = extract_and_verify_archive(dir.path(), "1.14.9", &asset, &bytes).unwrap();
+        assert_eq!(
+            kernel_sha256(&dir.path().join(KERNEL_FILENAME)).unwrap(),
+            core.sha256
+        );
+        let port = allocate_loopback_port().unwrap();
+        let controller = format!("127.0.0.1:{}", allocate_loopback_port().unwrap());
+        let secret = generate_session_secret();
+        let config = dir.path().join("test config.json");
+        let doc = serde_json::json!({
+            "inbounds":[{"type":"mixed","listen":"127.0.0.1","listen_port":port}],
+            "outbounds":[{"type":"direct"}],
+            "experimental":{"clash_api":{"external_controller":controller,"secret":secret}}
+        });
+        std::fs::write(&config, doc.to_string()).unwrap();
+        let binary = PathBuf::from(core.path);
+        preflight_check_config(&binary, &config).await.unwrap();
+        let mut process = ManagedKernelProcess::spawn_and_probe(
+            "windows-test".into(),
+            binary,
+            config,
+            dir.path().into(),
+            controller,
+            secret,
+            port,
+        )
+        .await
+        .unwrap();
+        assert!(process.pid().is_some());
+        process.shutdown().await.unwrap();
+        assert!(process.pid().is_none());
+        assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_ok());
     }
 
     #[test]

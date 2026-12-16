@@ -4371,6 +4371,7 @@ name = "tun-provider"
 version = "1.0.4"
 dependencies = [
  "core-model",
+ "libc",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

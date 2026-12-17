@@ -105,7 +105,7 @@ impl Orchestrator {
         let (route, port) = self.public_probe_context(host).await?;
         let port = port.ok_or_else(route_error)?;
         let direct = target == PathTarget::Direct;
-        let (epoch, controller, paths, interface) = {
+        let (instance_id, epoch, controller, paths, interface) = {
             let data = self.data.read().await;
             if data.eval_route != route
                 || data.proxy_port() != Some(port)
@@ -121,6 +121,7 @@ impl Orchestrator {
                 _ => (data.exit.user.as_ref(), None),
             };
             (
+                data.snapshot.instance_id.clone(),
                 data.link_epoch,
                 data.proxy_client()?,
                 plan.ok_or_else(route_error)?.link_paths.clone(),
@@ -181,6 +182,8 @@ impl Orchestrator {
                 .as_deref()
                 .and_then(|rows| socket.route(rows, interface.is_some()));
             Ok(TargetPath {
+                instance_id,
+                route,
                 checked_at: Utc::now(),
                 http_status,
                 latency_ms,

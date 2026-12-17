@@ -1,5 +1,5 @@
-// Separate Vite builds: A is the stock client. Inject React hooks only into
-// the two test bundles. Missing/ambiguous anchors abort the experiment.
+// B uses the production client. A resets the panel on navigation, while C
+// mirrors B's observation in the experimental service details.
 import { build } from "vite";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
@@ -17,25 +17,18 @@ function variant(layout) {
         code = code.replace(anchor, () => change);
       };
       const inject = names => { code = 'import { ' + names + ' } from "' + experiment + '";\n' + code; };
-      if (id === join(root, "src/App.tsx")) {
+      if (layout === "C" && id === join(root, "src/App.tsx")) {
         inject("Session");
         replace("<div className={settingsOpen ?",
-          '<Session snapshot={snapshot} onOverview={nav === "overview" && !settingsOpen}><div className={settingsOpen ?');
+          '<Session snapshot={snapshot}><div className={settingsOpen ?');
         replace("<CommandPalette\n", "</Session><CommandPalette\n");
       } else if (id === join(root, "src/components/OverviewPath.tsx")) {
-        inject("useReplay, usePathScope");
-        replace("const key = JSON.stringify([session, snapshot.active_profile_id, mode, routeKey]);",
-          "const {key, onOverview} = usePathScope();");
-        replace('key={`${key}:${visible}`} open={open && visible}',
-          'key={`${key}:${onOverview}`} open={open && onOverview}');
-        replace('const [{ target, result, error }, setCheck] = useState<Check>({ target: "default" });',
-          "const [{ target, result, error }, setCheck, replay] = useReplay(open);");
-        replace('<div className="path-controls">', '{replay}<div className="path-controls">');
-        replace('<span>{description}</span>', '<span>{googleRegion && site + " · "}{description}</span>');
-        replace('tr("系统代理和 TUN 均未开启")',
-          '(locale === "en" ? "This instance is not managing the system proxy or TUN." : "当前实例未接管系统代理或 TUN。")');
-        replace('heading: last ? labels[target] + " ·" : "",',
-          'heading: replay ? (locale === "en" ? "Previous · " : "上次 · ") + labels[target] : last ? labels[target] + " ·" : "",');
+        if (layout === "A") {
+          replace("key={scope.key}", 'key={`${scope.key}:${visible}`}');
+        } else {
+          inject("useRememberPath");
+          replace("const requestId = useRef(0);", "useRememberPath(open, target, result);\n  const requestId = useRef(0);");
+        }
       } else if (layout === "C" && id === join(root, "src/pages/ExitProtectionPage.tsx")) {
         inject("ServiceEvidence");
         replace("{selected && changes.includes(id)", "{selected && <ServiceEvidence service={id} sample={sample} />}\n{selected && changes.includes(id)");
@@ -52,7 +45,7 @@ function variant(layout) {
 
 for (const layout of ["A", "B", "C"]) {
   await build({
-    root, logLevel: "warn", plugins: layout === "A" ? [] : [variant(layout)],
+    root, logLevel: "warn", plugins: layout === "B" ? [] : [variant(layout)],
     build: { outDir: join(root, "../../target/b5-compare", layout), emptyOutDir: false },
   });
   console.log("Built desktop variant", layout);

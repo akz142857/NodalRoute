@@ -27,10 +27,10 @@ def desktop_page(browser, dist, init=""):
     page.on("pageerror", lambda e: errors.append(str(e)))
     page.route("**/*", desktop.serve)
     page.add_init_script(desktop.MOCK + desktop.ACTIVITY + """
-      snap = {...snap, revision:2, kernel_ready:true,
-        kernel:{status:"running",pid:42,mixed_port:7891,kernel_version:"v1",started_at:"now"}};
+      snap = {...snap, instance_id:"b5", revision:2, kernel_ready:true,
+        kernel:{status:"running",profile_id:"p0",pid:42,mixed_port:7891,kernel_version:"v1",started_at:"now"}};
       const at = new Date().toISOString();
-      window.latestEval = {route:2,revision:10,running:false,interval_mins:0,report:{
+      window.latestEval = {instance_id:"b5",route:2,revision:10,running:false,interval_mins:0,report:{
         generated_at:at,via_proxy:true,services:[{id:"claude",exit_ip:null,endpoints:[],
           exit_trace:{host:"claude.ai",checked_at:at,error:"timeout"}}]}};
       window.chainRecovery = {profile:"p0", group:"Work", landing:"Osaka",
@@ -40,7 +40,7 @@ def desktop_page(browser, dist, init=""):
     return page, errors
 
 
-def desktop_baseline(browser, dist):
+def desktop_baseline(browser, dist, baseline_a):
     page, errors = desktop_page(browser, dist)
     protection = page.locator('aside nav button[aria-keyshortcuts="Meta+9"]')
     overview = page.locator('aside nav button[aria-keyshortcuts="Meta+1"]')
@@ -56,8 +56,14 @@ def desktop_baseline(browser, dist):
         if summary.get_attribute("aria-expanded") == "false":
             summary.click()
         detail = page.locator("#path-detail")
-        expect(detail).not_to_contain_text("claude.ai")
-        detail.get_by_role("button", name="Claude", exact=True).click()
+        if count == 2 and not baseline_a:
+            expect(detail.get_by_role("status")).to_contain_text("上次检测 · claude.ai")
+            assert page.evaluate("calls.filter(c => c === 'probe_target_path').length") == 1
+            detail.locator(".path-retry").click()
+            expect(detail.get_by_role("status")).to_have_count(0)
+        else:
+            expect(detail).not_to_contain_text("claude.ai")
+            detail.get_by_role("button", name="Claude", exact=True).click()
         expect(detail).to_contain_text("claude.ai")
         expect(detail).to_contain_text("Tokyo")
         expect(detail).to_contain_text("HTTP 403")
@@ -125,6 +131,7 @@ def exercise(page, folder, slot):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--desktop-dist", type=Path, help="also check the built desktop UI with fake IPC")
+    parser.add_argument("--baseline-a", action="store_true", help="expect the A experiment to reset on navigation")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
         folder = Path(tmp).resolve()
@@ -135,7 +142,7 @@ if __name__ == "__main__":
         requests = []
         try:
             if args.desktop_dist:
-                desktop_baseline(browser, args.desktop_dist)
+                desktop_baseline(browser, args.desktop_dist, args.baseline_a)
             page = browser.new_page(accept_downloads=True)
             page.set_default_timeout(4500)
             page.on("pageerror", lambda e: errors.append(str(e)))

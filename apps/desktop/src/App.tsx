@@ -990,7 +990,8 @@ export default function App() {
         <main className="@container min-h-0 flex-1 overflow-hidden select-text">
           <div className={nav === "overview" ? `overview-scroll ${pageScrollClass}` : "hidden"}>
             <OverviewPage
-              visible={nav === "overview" && windowVisible && !settingsOpen}
+              active={nav === "overview" && !settingsOpen}
+              windowVisible={windowVisible}
               snapshot={snapshot}
               profiles={profiles}
               connCount={connectionCount}

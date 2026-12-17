@@ -221,7 +221,8 @@ window.__TAURI_INTERNALS__ = {
         const host = {gpt:"chatgpt.com",claude:"claude.ai",gemini:"gemini.google.com",direct:"www.cloudflare.com"}[target];
         const country_code = {gpt:"US",claude:"JP",gemini:window.geminiRegion ?? null,direct:"SG"}[target];
         const steps = target === "direct" ? [] : [{kind:"group",tag:"AI"},{kind:"proxy",tag:target==="gpt"?"Seattle":"Tokyo"}];
-        const data = {path:{host,country_code,steps},checked_at:new Date().toISOString(),
+        const data = {instance_id:snap.instance_id ?? "",route:window.latestEval?.route ?? 0,
+          path:{host,country_code,steps},checked_at:new Date().toISOString(),
           http_status:target==="claude"?403:200,latency_ms:217,port:7891,tun_interface:null};
         if (window.deferTarget) return new Promise(resolve=>{window.finishTarget=()=>resolve(data);window.deferTarget=false});
         return data;
@@ -426,8 +427,7 @@ def check_overview_signal(page, capture):
     target("重新检测")
     expect(detail).to_contain_text("新加坡 · SG")
     check_summary(["Gemini ·", "Tokyo"], "Google 识别地区", "新加坡")
-    prefix = "gemini.google.com · " if VARIANT in ("B", "C") else ""
-    expect(detail.locator(".path-caption span").first).to_have_text(prefix + "Google 识别地区为新加坡。")
+    expect(detail.locator(".path-caption span").first).to_have_text("gemini.google.com · Google 识别地区为新加坡。")
     expect(detail).not_to_contain_text("日本")
     capture("target-gemini")
     page.evaluate('window.geminiRegion = null')

@@ -19,6 +19,7 @@ INIT = """
     const value = await invoke(cmd, args);
     if (cmd === "probe_target_path" && args.target === "claude" && node)
       value.path.steps.at(-1).tag = node;
+    if (cmd === "probe_target_path" && window.unknownNode) value.path.steps = [];
     if (cmd === "probe_target_path" && window.corrupt) {
       if (corrupt.host) value.path.host = corrupt.host;
       else Object.assign(value, corrupt);
@@ -152,6 +153,30 @@ def compare(browser, layout, engine):
         expect(detail.get_by_role("status")).to_contain_text("上次检测 · gemini.google.com")
         expect(detail.locator(".path-caption")).to_contain_text("gemini.google.com · Google 识别地区为新加坡。")
         measure("gemini", [3, 1, 0])
+        # A quick hide/show can be batched into a single React render.
+        retry.click()
+        expect(detail.get_by_role("status")).to_have_count(0)
+        expect(detail.locator(".path-caption")).to_contain_text("HTTP 200")
+        page.evaluate("""() => {
+          Object.defineProperty(document, 'hidden', {value:true,configurable:true});
+          document.dispatchEvent(new Event('visibilitychange'));
+          delete document.hidden;
+          document.dispatchEvent(new Event('visibilitychange'));
+        }""")
+        expect(detail.get_by_role("status")).to_contain_text("上次检测 · gemini.google.com")
+        measure("quick_hide", [1, 1, 0])
+        # A previously queued retry may start while the WebView is hidden.
+        page.evaluate("""async () => {
+          Object.defineProperty(document, 'hidden', {value:true,configurable:true});
+          document.dispatchEvent(new Event('visibilitychange'));
+          await tick();
+          document.querySelector('.path-retry').click();
+          await tick();
+          delete document.hidden;
+          document.dispatchEvent(new Event('visibilitychange'));
+        }""")
+        expect(detail.get_by_role("status")).to_contain_text("上次检测 · gemini.google.com")
+        measure("hidden_retry", [0, 1, 0])
         # A real tab change must cancel pending work, but WebKit hiding the
         # window alone must not discard the user's manual probe.
         for finish_while_hidden in [True, False]:
@@ -229,10 +254,45 @@ def compare(browser, layout, engine):
         expect(detail).not_to_contain_text("192.0.2.17")
         expect(detail).to_contain_text("地址已隐藏")
         page.evaluate("window.nextNode='Kyoto'")
+        # Returning from preferences is also a revisit. Closing the path,
+        # choosing the default or running a direct test deliberately clears it.
+        before = page.evaluate("calls.filter(c => c === 'probe_target_path').length")
+        retry.click()
+        expect(detail).to_contain_text("Kyoto")
+        expect(detail.get_by_role("status")).to_have_count(0)
+        settings()
+        page.get_by_role("button", name="返回应用").click()
+        expect(detail.get_by_role("status")).to_contain_text("上次检测 · claude.ai")
+        expect(summary).to_contain_text("上次 · Claude")
+        assert page.evaluate("calls.filter(c => c === 'probe_target_path').length") == before + 1
+        summary.click()
+        if layout == "C":
+            visit_guard()
+            expect(evidence).not_to_contain_text("Kyoto")
+            overview.click()
+        summary.click()
+        expect(claude).to_have_attribute("aria-pressed", "false")
+        expect(detail).not_to_contain_text("Kyoto")
+        claude.click()
+        expect(detail).to_contain_text("Kyoto")
+        detail.get_by_role("button", name="直连", exact=True).click()
+        expect(detail).to_contain_text("系统路由")
+        visit_guard()
+        overview.click()
+        expect(detail.get_by_role("button", name="默认", exact=True)).to_have_attribute("aria-pressed", "true")
+        expect(detail).not_to_contain_text("系统路由")
+        claude.click()
+        expect(detail).to_contain_text("Kyoto")
         detail.get_by_role("button", name="默认", exact=True).click()
+        visit_guard()
+        overview.click()
+        expect(detail).not_to_contain_text("Kyoto")
 
         for invalid in [{"host": "api.anthropic.com"}, {"port": 8888}, {"tun_interface": "other"},
-                        {"checked_at": "bad"}, {"checked_at": "2099-01-01T00:00:00Z"}]:
+                        {"checked_at": "bad"}, {"checked_at": "2099-01-01T00:00:00Z"},
+                        {"checked_at": "2001-03-12T07:00:00Z"}, {"checked_at": "0"},
+                        {"path": {"host": "claude.ai", "steps": None}}, {"latency_ms": -1},
+                        {"instance_id": "another"}, {"route": 1}]:
             page.evaluate("data => window.corrupt=data", invalid)
             claude.click()
             expect(detail).to_contain_text("检测记录不匹配")
@@ -242,13 +302,56 @@ def compare(browser, layout, engine):
             expect(claude).to_have_attribute("aria-pressed", "false")
         page.evaluate("window.corrupt=null")
 
+        # A response without a measured node must not invent a node from
+        # the target label or the current selector when replayed.
+        page.evaluate("window.unknownNode=true")
+        claude.click()
+        expect(detail).to_contain_text("所用节点未知")
+        visit_guard()
+        overview.click()
+        expect(summary.locator(".path-node > *")).to_have_text(["上次 · Claude", "待确认"])
+        expect(detail.get_by_role("list", name="上次访问")).to_be_visible()
+        detail.get_by_role("button", name="默认", exact=True).click()
+        page.evaluate("window.unknownNode=false")
+
+        # The intermediate relay cannot stand in for an unresolved final group.
+        page.evaluate("""window.corrupt={path:{host:'claude.ai',country_code:null,
+          steps:[{kind:'proxy',tag:'Midway'},{kind:'group',tag:'Unresolved'}]}}""")
+        claude.click()
+        expect(detail).to_contain_text("所用节点未知")
+        visit_guard()
+        overview.click()
+        expect(summary.locator(".path-node > *")).to_have_text(["上次 · Claude", "待确认"])
+        detail.get_by_role("button", name="默认", exact=True).click()
+
+        # Mock TUN metadata only. Missing controller evidence is ambiguous.
+        page.evaluate("""async () => {
+          window.corrupt = {tun_interface:'utun8'};
+          change({tun_proxy_ready:true,tun:{status:'active',pid:9,profile_id:'p0',
+            interface_name:'utun8',mixed_port:7891,stack:'mixed'}});
+          await tick();
+        }""")
+        detail.get_by_role("button", name="直连", exact=True).click()
+        expect(detail).to_contain_text("utun8")
+        expect(detail).to_contain_text("所用节点未知")
+        expect(summary).not_to_contain_text("系统直连")
+        expect(detail).not_to_contain_text("本次请求由 TUN 接管")
+        page.evaluate("window.corrupt={tun_interface:'other'}")
+        retry.click()
+        expect(detail).to_contain_text("检测记录不匹配")
+        page.evaluate("""async () => {
+          window.corrupt=null;
+          change({tun_proxy_ready:false,tun:{status:'disabled'}});
+          await tick();
+        }""")
+
         # Every transition must invalidate the previous observation.
         for change in [
             "change({active_profile_id:'p1'}); await tick(); change({active_profile_id:'p0'})",
             "change({routing_mode:'global'})",
             "change({kernel:{...snap.kernel,pid:101}})",
             "change({kernel:{...snap.kernel,mixed_port:8888}}); await tick(); change({kernel:{...snap.kernel,mixed_port:7891}})",
-            "publish('eval-state', {...latestEval, revision:11, route:3})",
+            "publish('eval-state', window.latestEval = {...latestEval, revision:11, route:3})",
             "change({instance_id:'restarted'})",
         ]:
             claude.click()
@@ -284,6 +387,7 @@ def compare(browser, layout, engine):
         if layout == "B":
             shot("narrow")
             results["evidence_fits"] = detail.evaluate("el => el.getBoundingClientRect().bottom <= innerHeight")
+            assert results["evidence_fits"]
         page.reload()
         summary.press("Enter")
         expect(claude).to_have_attribute("aria-pressed", "false")

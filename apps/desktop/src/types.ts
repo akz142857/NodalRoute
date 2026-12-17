@@ -748,6 +748,8 @@ export interface ObservedPath {
   country_code: string | null;
 }
 export interface TargetPath {
+  instance_id: string;
+  route: number;
   path: ObservedPath;
   checked_at: string;
   http_status: number;

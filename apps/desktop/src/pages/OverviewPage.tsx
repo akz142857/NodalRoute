@@ -374,7 +374,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
         <div className="rounded-xl border border-[var(--ds-amber)]/40 bg-[var(--ds-amber)]/10 p-4 text-[13px]">
           <div className="flex items-center justify-between">
             <span className="font-medium">
-              [{snapshot.last_error.stage}] {snapshot.last_error.message}
+              [{snapshot.last_error.stage}] {statusLabel(snapshot.last_error.message)}
               {snapshot.last_error.rolled_back && tr("（已自动回滚至上一可用版）")}
             </span>
             <button

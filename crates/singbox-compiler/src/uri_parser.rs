@@ -395,6 +395,11 @@ fn parse_query_params(raw: &str, n: usize, vless: bool) -> Result<UriParams<'_>,
         } else if key.eq_ignore_ascii_case("path") {
             set_param(&mut p.path, val, n)?;
         } else if key.eq_ignore_ascii_case("host") {
+            let val = if vless && val.contains(r"\.") {
+                Cow::Owned(val.replace(r"\.", "."))
+            } else {
+                val
+            };
             set_param(&mut p.host, val, n)?;
         } else if key.eq_ignore_ascii_case("servicename") {
             set_param(&mut p.service_name, val, n)?;

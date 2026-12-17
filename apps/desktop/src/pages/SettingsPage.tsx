@@ -8,7 +8,7 @@ import {
   Route, Search, Settings2, ShieldCheck, Wifi, X,
 } from "lucide-react";
 import { api, formatError } from "../api";
-import type { AppSettings, IntelApiKeysStatus, ProfileMeta } from "../types";
+import type { AppSettings, IntelApiKeysStatus, ProfileMeta, RuntimeSnapshot } from "../types";
 import { AppleSheet } from "../components/AppleSheet";
 import { SidebarVersion } from "../components/SidebarVersion";
 import { EvaluationSettings, GeneralSettings, KernelSettings, type KernelProps } from "../components/settings/Application";
@@ -20,9 +20,9 @@ import "../components/settings/settings.css";
 
 export type SettingsEntry = "general" | "kernel" | "manual" | "updates";
 type Props = KernelProps & {
-  update: AppUpdateController; routeInUse: boolean; appBusy: boolean;
-  entry: SettingsEntry; profiles: ProfileMeta[]; activeProfileId: string | null;
-  tunActive: boolean; proxyActive: boolean; onClose: () => void;
+  update: AppUpdateController; snapshot: RuntimeSnapshot; appBusy: boolean;
+  entry: SettingsEntry; profiles: ProfileMeta[];
+  onProxyOptions: () => void; onOverview: () => void; onClose: () => void;
 };
 
 const categories = ([
@@ -65,8 +65,11 @@ function validate(s: AppSettings): { page: Category; message: string } | null {
   return null;
 }
 
-function SettingsPage({ entry, onClose, profiles, activeProfileId, tunActive, proxyActive, update, routeInUse, appBusy, ...kernelProps }: Props) {
+function SettingsPage({ entry, onClose, profiles, snapshot, update, onProxyOptions, onOverview, appBusy, ...kernelProps }: Props) {
   useLanguage();
+  const activeProfileId = snapshot.active_profile_id;
+  const tunActive = snapshot.tun.status === "active";
+  const proxyActive = snapshot.system_proxy.status === "active";
   const { onNotify, onRefreshData } = kernelProps;
   const [tab, setTab] = useState<Category>(entry === "manual" ? "kernel" : entry);
   const [query, setQuery] = useState("");
@@ -237,7 +240,8 @@ function SettingsPage({ entry, onClose, profiles, activeProfileId, tunActive, pr
   };
   const pages: Record<Category, React.ReactNode> | null = editor && {
     general: <GeneralSettings {...editor} onNotify={onNotify} login={login} setLogin={setLogin} />,
-    updates: <AppUpdates {...editor} update={update} dirty={dirty} routeInUse={routeInUse} appBusy={appBusy} />,
+    updates: <AppUpdates {...editor} update={update} dirty={dirty} snapshot={snapshot} appBusy={appBusy}
+      onProxyOptions={onProxyOptions} onOverview={onOverview} />,
     kernel: <KernelSettings {...editor} {...kernelProps} showRegistration={entry === "manual"} />,
     evaluation: <EvaluationSettings {...editor} keys={keys} setKeys={setKeys} status={intel} setStatus={setIntel} />,
     connection: <ConnectionSettings {...editor} />,

@@ -1784,9 +1784,20 @@ impl Orchestrator {
 
     pub async fn abandon_system_proxy_conflict(&self) -> RouteResult<RuntimeSnapshot> {
         let _op = self.op_lock.lock().await;
-        let ledger_path = self.data.read().await.paths.recovery_ledger.clone();
+        // A tray action may have reclaimed the proxy while the options sheet was open.
+        let ledger_path = {
+            let guard = self.data.read().await;
+            if !matches!(guard.snapshot.system_proxy, SystemProxyState::Conflict { .. }) {
+                return Err(RouteError::new(
+                    FailureStage::SystemProxyRestore,
+                    "系统代理状态已变化，请重新确认。",
+                ));
+            }
+            guard.paths.recovery_ledger.clone()
+        };
+        let backend = self.proxy_backend.clone();
         tokio::task::spawn_blocking(move || {
-            SystemProxyController::new(NativeSystemProxyBackend).abandon_ledger(&ledger_path)
+            SystemProxyController::new(backend).abandon_ledger(&ledger_path)
         })
         .await
         .map_err(|e| RouteError::new(FailureStage::SystemProxyRestore, e.to_string()))??;

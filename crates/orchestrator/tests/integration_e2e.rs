@@ -128,7 +128,7 @@ async fn e2e_clash_party_directory_migration() {
 }
 
 #[tokio::test]
-async fn e2e_update_interval_cache_invalidation_and_conflict_abandon() {
+async fn e2e_update_interval_cache_invalidation_and_unresolved_recovery() {
     let tmp = TempDir::new().unwrap();
     let paths = VaultPaths::from_root(tmp.path().to_path_buf()).unwrap();
     let ledger_path = paths.recovery_ledger.clone();
@@ -196,11 +196,11 @@ async fn e2e_update_interval_cache_invalidation_and_conflict_abandon() {
         "scope-check.test"
     );
 
-    // Abandoning conflict clears recovery ledger without mutating external settings
+    // A recovery file without a confirmed conflict must never be discarded by the UI.
     std::fs::write(&ledger_path, b"{}").unwrap();
-    let snap = orch.abandon_system_proxy_conflict().await.unwrap();
-    assert!(matches!(snap.system_proxy, SystemProxyState::Disabled));
-    assert!(!ledger_path.exists());
+    assert!(orch.abandon_system_proxy_conflict().await.is_err());
+    assert_eq!(std::fs::read(&ledger_path).unwrap(), b"{}");
+    assert!(orch.reserve_app_update().await.is_none());
 }
 
 /// Writes a self-contained mock `sing-box` executable (backed by local Node.js) that implements

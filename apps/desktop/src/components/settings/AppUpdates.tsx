@@ -3,8 +3,9 @@ import { useState } from "react";
 import { Download, ExternalLink, LoaderCircle, RefreshCw } from "lucide-react";
 import { api, formatBytes } from "../../api";
 import { tr, useLanguage } from "../../interface";
+import { proxyChangeSummary } from "../../runtime";
 import type { AppUpdateController } from "../../hooks/useAppUpdate";
-import type { AppUpdateStatus } from "../../types";
+import type { AppUpdateStatus, RuntimeSnapshot } from "../../types";
 import { ConfirmSheet } from "../ConfirmSheet";
 import { Group, Row, Toggle, type SettingsEditor } from "./Controls";
 
@@ -16,7 +17,7 @@ const messages = {
   too_large: "更新文件超出大小限制，已停止下载。",
   verification: "签名、版本或应用包校验失败，未安装任何内容。请重新下载。",
   location: isWindows ? "请从安装目录打开 NodalRoute 后再更新。" : "请将 NodalRoute 移到可写的「应用程序」文件夹，重新打开后再更新。",
-  busy: isWindows ? "请先还原系统代理并停止内核。" : "请先结束网络操作，并确认系统代理和 TUN 已还原、内核已停止。",
+  busy: "网络状态尚未就绪，请稍后重试。如果仍无法安装，请在「全局概览」检查代理状态。",
   install: "安装失败。请检查可用空间和写入权限，或从发布页面手动安装。",
   restart: "更新已安装。请退出并重新打开 NodalRoute。",
 } as const satisfies Record<NonNullable<AppUpdateStatus["error"]>, string>;
@@ -24,19 +25,40 @@ const messages = {
 type Props = SettingsEditor & {
   update: AppUpdateController;
   dirty: boolean;
-  routeInUse: boolean;
+  snapshot: RuntimeSnapshot;
   appBusy: boolean;
+  onProxyOptions: () => void;
+  onOverview: () => void;
 };
 
-export function AppUpdates({ settings, change, update, dirty, routeInUse, appBusy }: Props) {
+function installBlock({ kernel, tun, system_proxy: proxy }: RuntimeSnapshot, dirty: boolean, appBusy: boolean) {
+  if (dirty) return { message: tr("请先保存或撤销偏好设置中的更改。") };
+  if (appBusy || tun.status === "installing" || !["stopped", "error", "running"].includes(kernel.status)) {
+    return { message: tr("请等待当前操作完成。") };
+  }
+  if (proxy.status === "conflict") {
+    return { message: proxyChangeSummary(proxy.conflicts), action: "proxy" };
+  }
+  if (tun.status === "active" || tun.status === "residual_detected") {
+    return { message: tr("请在「全局概览」关闭 TUN。如果内核仍在运行，请点按「停止」。"), action: "overview" };
+  }
+  if (kernel.status === "running") {
+    return { message: tr("内核正在运行。请在「全局概览」点按「停止」后再安装。"), action: "overview" };
+  }
+  if (tun.status !== "disabled" || proxy.status !== "disabled") {
+    return { message: tr("网络设置尚未还原，请在「全局概览」检查网络状态。"), action: "overview" };
+  }
+  return null;
+}
+
+export function AppUpdates({ settings, change, update, dirty, snapshot, appBusy, onProxyOptions, onOverview }: Props) {
   const language = useLanguage();
   const [confirm, setConfirm] = useState(false);
   const [actionError, setActionError] = useState(false);
   const { status, failed, reconnect } = update;
   const phase = status?.phase;
-  const block = dirty ? tr("请先保存或撤销偏好设置中的更改。")
-    : routeInUse ? tr(messages.busy)
-    : appBusy ? tr("请等待当前操作完成。") : "";
+  const block = installBlock(snapshot, dirty, appBusy);
+  const error = status?.error === "busy" && block ? null : status?.error;
   const working = phase === "checking" || phase === "verifying" || phase === "installing";
   const summary = phase === "checking" ? tr("检查中…")
     : phase === "current" ? tr("已是最新版本。")
@@ -66,7 +88,8 @@ export function AppUpdates({ settings, change, update, dirty, routeInUse, appBus
         </div>
         {failed ? <button className="pref-button" onClick={reconnect}>{tr("重试")}</button>
           : phase === "downloading" ? <button className="pref-button" onClick={() => void run(api.cancelAppUpdate)}>{tr("取消下载")}</button>
-          : phase === "ready" ? <button className="pref-button pref-primary" disabled={!!block} onClick={() => setConfirm(true)}>{tr("安装并重启…")}</button>
+          : phase === "ready" ? <button className="pref-button pref-primary" disabled={!!block}
+            aria-describedby={block ? "update-block" : undefined} onClick={() => setConfirm(true)}>{tr("安装并重启…")}</button>
           : !working && phase !== "installed" && <>
             <button className="pref-button" disabled={!status} onClick={() => void run(api.checkAppUpdate)}>
               <RefreshCw className="size-3.5" aria-hidden />{tr("检查更新")}
@@ -81,10 +104,18 @@ export function AppUpdates({ settings, change, update, dirty, routeInUse, appBus
           value={status.total ? status.downloaded : undefined} max={status.total || undefined} />
         <span className="text-xs tabular-nums">{formatBytes(status.downloaded)}{status.total ? " / " + formatBytes(status.total) : ""}</span>
       </div>}
-      {(failed || actionError || status?.error) && <p role="alert" className="px-4 py-3 text-xs text-[var(--ds-red)]">
-        {failed || actionError ? tr("更新操作未完成，请重试。") : status?.error && tr(messages[status.error])}
+      {(failed || actionError || error) && <p role="alert" className="px-4 py-3 text-xs text-[var(--ds-red)]">
+        {failed || actionError ? tr("更新操作未完成，请重试。") : error && tr(messages[error])}
       </p>}
-      {phase === "ready" && block && !status?.error && <p className="px-4 py-3 text-xs">{block}</p>}
+      {phase === "ready" && block && <div className="pref-row">
+        <div id="update-block" role="status" className="min-w-0 flex-1 wrap-anywhere text-xs">
+          {block.message}
+          {block.action === "proxy" && <p className="pref-hint">{tr("安装前，请在「代理选项」中确认如何处理上次的还原记录。")}</p>}
+        </div>
+        {block.action === "proxy" && <button className="pref-button" aria-haspopup="dialog"
+          aria-describedby="update-block" onClick={onProxyOptions}>{tr("代理选项…")}</button>}
+        {block.action === "overview" && <button className="pref-button" onClick={onOverview}>{tr("前往全局概览")}</button>}
+      </div>}
     </Group>
     {status?.notes?.trim() && <Group title={tr("更新说明")}>
       <div className="select-text px-4 py-3 leading-relaxed whitespace-pre-wrap wrap-anywhere">{status.notes.trim()}</div>
@@ -103,7 +134,7 @@ export function AppUpdates({ settings, change, update, dirty, routeInUse, appBus
       message={tr("请先保存其他页面的编辑内容。安装后应用会退出并重新打开，现有订阅和偏好设置将保留。")}
       action={tr("安装并重启")} destructive={false} onCancel={() => setConfirm(false)}
       onConfirm={async () => {
-        if (block) throw new Error(block);
+        if (block) throw new Error(block.message);
         await run(api.installAppUpdate);
       }} />}
   </>;

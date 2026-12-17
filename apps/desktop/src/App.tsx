@@ -1128,12 +1128,10 @@ export default function App() {
           <SettingsPage
             entry={settingsEntry}
             update={update}
-            routeInUse={!["stopped", "error"].includes(snapshot.kernel.status) ||
-              snapshot.tun.status !== "disabled" || snapshot.system_proxy.status !== "disabled"}
+            snapshot={snapshot}
+            onProxyOptions={() => setProxyOptionsOpen(true)}
+            onOverview={() => { closeSettings(); goTab("overview"); }}
             appBusy={busy || downloadingKernel || resettingNetwork}
-            activeProfileId={snapshot.active_profile_id}
-            tunActive={snapshot.tun.status === "active"}
-            proxyActive={snapshot.system_proxy.status === "active"}
             kernels={kernels}
             profiles={profiles}
             activeKernelId={snapshot.active_kernel_id}

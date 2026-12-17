@@ -20,6 +20,37 @@ impl SystemProxyBackend for Services {
     }
 }
 
+#[tokio::test]
+async fn update_waits_for_explicit_conflict_resolution_and_preserves_external_proxy() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = VaultPaths::from_root(dir.path().to_owned()).unwrap();
+    let mut app = Orchestrator::open_with_paths(paths.clone()).unwrap();
+    let original = NetworkServiceProxy {
+        service_id: "test".into(),
+        service_name: "Wi-Fi".into(),
+        is_active: true,
+        ..Default::default()
+    };
+    let services = Arc::new(Services(StdMutex::new(original.clone())));
+    app.proxy_backend = services.clone();
+    SystemProxyController::new(services.clone())
+        .enable_system_proxy(&paths.recovery_ledger, &["Wi-Fi".into()], 7891)
+        .unwrap();
+    let external = macos_net::sysproxy::build_managed_proxy_target(&original, 7890, &[]);
+    *services.0.lock().unwrap() = external.clone();
+
+    let (snap, _) = app.disable_system_proxy().await.unwrap();
+    assert!(matches!(snap.system_proxy, SystemProxyState::Conflict { .. }));
+    assert!(app.reserve_app_update().await.is_none());
+    assert!(paths.recovery_ledger.exists());
+
+    let snap = app.abandon_system_proxy_conflict().await.unwrap();
+    assert!(matches!(snap.system_proxy, SystemProxyState::Disabled));
+    assert!(!paths.recovery_ledger.exists());
+    assert_eq!(*services.0.lock().unwrap(), external);
+    assert!(app.reserve_app_update().await.is_some());
+}
+
 #[test]
 fn saved_api_must_be_private_and_separate_from_mixed() {
     for (addr, accepted) in [

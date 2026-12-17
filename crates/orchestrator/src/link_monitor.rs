@@ -294,16 +294,30 @@ struct ClientCache {
 
 impl ClientCache {
     fn base_builder() -> reqwest::ClientBuilder {
+        Self::base_builder_with_timeout(Duration::from_secs(4))
+    }
+
+    fn base_builder_with_timeout(total: Duration) -> reqwest::ClientBuilder {
         reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(4))
+            .connect_timeout(Duration::from_secs(4))
+            .timeout(total)
     }
 
     fn build_routed(port: u16, interface: Option<&str>) -> Option<reqwest::Client> {
+        Self::build_routed_with_timeout(port, interface, Duration::from_secs(4))
+    }
+
+    fn build_routed_with_timeout(
+        port: u16,
+        interface: Option<&str>,
+        total: Duration,
+    ) -> Option<reqwest::Client> {
         // Keep this round's sockets open until the single /connections read,
         // and expire them before CLIENT_REUSE_GUARD allows slot reuse.
-        let mut builder = Self::base_builder().pool_idle_timeout(POOL_IDLE_TIMEOUT);
+        let mut builder =
+            Self::base_builder_with_timeout(total).pool_idle_timeout(POOL_IDLE_TIMEOUT);
         if let Some(interface) = interface {
             // A normal system request could miss the tunnel. Never silently
             // fall back to the default interface when binding isn't supported.

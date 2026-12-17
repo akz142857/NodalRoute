@@ -18,6 +18,14 @@ pub(super) fn save_session(data: &OrchestratorData) -> RouteResult<()> {
     let path = data.paths.root.join("launch-session.json");
     let snap = &data.snapshot;
     let Some(profile_id) = snap.active_profile_id.clone().filter(|_| enabled(data)) else {
+        if let Err(error) = std::fs::remove_file(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(
+                RouteError::new(FailureStage::StorageIo, "Failed clearing launch session")
+                    .with_detail(error.to_string()),
+            );
+        }
         return Ok(());
     };
     let tun = matches!(snap.tun, TunState::Active { .. })
@@ -62,18 +70,24 @@ impl Orchestrator {
     pub(super) async fn resume_traffic_locked(&self, session: Session) -> RuntimeSnapshot {
         // Restore the ordinary proxy first. It remains available if the user
         // cancels the administrator prompt or the Tailscale check fails.
-        let result = async {
-            if !session.service_ids.is_empty() {
-                self.enable_system_proxy_locked(session.service_ids, true)
-                    .await?;
-            }
-            if session.tun && cfg!(target_os = "macos") {
-                self.enable_tun_locked(false).await?;
-            }
-            Ok::<_, RouteError>(())
+        // A skipped system proxy (e.g. switched from Ethernet to Wi-Fi) must
+        // not prevent TUN from resuming.
+        let mut proxy_error = None;
+        if !session.service_ids.is_empty()
+            && let Err(error) = self
+                .enable_system_proxy_locked(session.service_ids, true)
+                .await
+        {
+            proxy_error = Some(error);
         }
-        .await;
-        if let Err(error) = result {
+        let mut tun_error = None;
+        if session.tun
+            && cfg!(target_os = "macos")
+            && let Err(error) = self.enable_tun_locked(false).await
+        {
+            tun_error = Some(error);
+        }
+        if let Some(error) = tun_error.or(proxy_error) {
             let mut data = self.data.write().await;
             data.snapshot.last_error = Some(error);
             return self.publish_locked(&mut data);
@@ -85,6 +99,23 @@ impl Orchestrator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use macos_net::sysproxy::SystemProxyBackend;
+    use std::sync::Mutex as StdMutex;
+
+    struct StaticBackend(StdMutex<Vec<NetworkServiceProxy>>);
+
+    impl SystemProxyBackend for StaticBackend {
+        fn list_services(&self) -> RouteResult<Vec<NetworkServiceProxy>> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        fn apply_service_proxy(
+            &self,
+            _current: Option<&NetworkServiceProxy>,
+            _target: &NetworkServiceProxy,
+        ) -> RouteResult<()> {
+            unreachable!("skipped resume must never write system proxy")
+        }
+    }
 
     #[tokio::test]
     async fn only_explicit_opt_in_resumes_a_healthy_tun_once() {
@@ -116,6 +147,59 @@ mod tests {
         assert!(!take_session(&data).unwrap().tun);
         save_session(&data).unwrap();
         data.state.settings.auto_start_kernel = false;
+        save_session(&data).unwrap();
+        assert!(!data.paths.root.join("launch-session.json").exists());
         assert!(take_session(&data).is_none());
+    }
+
+    #[tokio::test]
+    async fn skipped_proxy_resume_keeps_system_proxy_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = VaultPaths::from_root(dir.path().to_owned()).unwrap();
+        let app = Orchestrator::open_with_paths(paths.clone()).unwrap();
+        let backend = Arc::new(StaticBackend(StdMutex::new(vec![NetworkServiceProxy {
+            service_id: "wifi-1".into(),
+            service_name: "Wi-Fi".into(),
+            is_active: false,
+            ..Default::default()
+        }])));
+        let res = SystemProxyController::new(backend).resume_system_proxy(
+            &paths.recovery_ledger,
+            &["wifi-1".into()],
+            7891,
+            &[],
+        );
+        assert!(res.is_err());
+        {
+            let mut guard = app.data.write().await;
+            let err = app
+                .record_system_proxy_outcome(&mut guard, 7891, true, res)
+                .unwrap_err();
+            assert!(err.message.contains("未自动接管系统代理"));
+        }
+        let snap = app.get_snapshot().await;
+        assert!(matches!(snap.system_proxy, SystemProxyState::Disabled));
+        assert!(
+            snap.last_error
+                .as_ref()
+                .is_some_and(|e| e.message.contains("未自动接管系统代理"))
+        );
+    }
+
+    #[tokio::test]
+    async fn disabling_auto_start_clears_resume_traffic_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = VaultPaths::from_root(dir.path().to_owned()).unwrap();
+        let app = Orchestrator::open_with_paths(paths).unwrap();
+        let mut settings = app.get_settings().await;
+        settings.auto_start_kernel = true;
+        settings.resume_traffic_on_launch = true;
+        let saved = app.update_settings(settings).await.unwrap();
+        assert!(saved.auto_start_kernel && saved.resume_traffic_on_launch);
+
+        let mut next = saved;
+        next.auto_start_kernel = false;
+        let saved = app.update_settings(next).await.unwrap();
+        assert!(!saved.auto_start_kernel && !saved.resume_traffic_on_launch);
     }
 }

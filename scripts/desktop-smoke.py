@@ -428,6 +428,10 @@ def check_overview_signal(page, capture):
       ...linkSample(180,5,{checked_at:new Date(Date.now()-95000).toISOString(),
       observed:{host:"www.cloudflare.com",country_code:"JP",steps:[{kind:"proxy",tag:"Tokyo"}]}})})""")
     expect(path).to_contain_text("上次出口")
+    page.evaluate("""publish("eval-state", window.latestEval = {running:false,interval_mins:0,report:null,
+      ...linkSample(180,5,{checked_at:new Date(Date.now()-95000).toISOString(),
+      observed:{host:"www.gstatic.com",country_code:null,steps:[{kind:"proxy",tag:"Tokyo"}]}})})""")
+    expect(path).not_to_contain_text("上次出口")
     page.evaluate("delete window.latestEval")
     page.evaluate("""quality(180,5,{source:{kind:"kernel",pid:6,started_at:"another-session"},
       observed:{host:"www.cloudflare.com",country_code:"JP",steps:[{kind:"proxy",tag:"Tokyo"}]}})""")
@@ -441,6 +445,12 @@ def check_overview_signal(page, capture):
     expect(path).not_to_contain_text("日本")
     expect(path).to_contain_text("www.gstatic.com 已响应，出口地区未知。")
     check_summary(["实测节点", "直连"], "出口", "待确认")
+    page.evaluate("""() => {
+      publish("snapshot", window.snap = {...snap, revision:snap.revision+1, routing_mode:"direct"});
+      quality(180,5,{mode:"direct",observed:{host:"www.cloudflare.com",country_code:"JP",steps:[{kind:"direct",tag:"direct"}]}});
+    }""")
+    check_summary(["默认出站", "直连"], "出口", "日本")
+    page.evaluate('publish("snapshot", window.snap = {...snap, revision:snap.revision+1, routing_mode:"global"})')
     path.locator(".path-summary").click()
     for ms, jitter, grade in [(180, 5, "5"), (460, 15, "4"), (510, 36, "3"), (910, 85, "2"), (1501, 8, "2")]:
         page.evaluate("([ms,j]) => quality(ms,j)", [ms, jitter])
@@ -901,7 +911,14 @@ def check_interface(page, capture):
     capture("settings-zh-light")
     resume = page.get_by_role("switch", name="启动时恢复流量接管")
     expect(resume).to_be_disabled()
-    page.get_by_role("switch", name="启动时自动运行内核").click()
+    auto_start = page.get_by_role("switch", name="启动时自动运行内核")
+    auto_start.click()
+    expect(resume).not_to_be_checked()
+    resume.click()
+    expect(resume).to_be_checked()
+    auto_start.click()
+    expect(resume).to_be_disabled()
+    auto_start.click()
     expect(resume).not_to_be_checked()
     resume.click()
     page.get_by_role("combobox", name="语言", exact=True).select_option("en")

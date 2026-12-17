@@ -906,6 +906,7 @@ export const english = {
   "恢复正常退出前的系统代理，保留其他应用的代理设置。": "Restore System Proxy after a normal quit. Other apps’ proxies are preserved.",
   "请先开启「启动时自动运行内核」。": "Enable “Start core on launch” first.",
   "恢复正常退出前的系统代理和 TUN。保留其他应用的代理设置，启动 TUN 可能需要管理员授权。": "Restore System Proxy and TUN after a normal quit. Other apps’ proxies are preserved. TUN may require administrator approval.",
+  "网络服务已变化或已有代理，未自动接管系统代理。": "Network services changed or another proxy is active. System proxy was not resumed.",
   "使用上次选中的订阅配置。": "Use the last selected subscription.",
   "退出时还原系统代理": "Restore system proxy on quit",
   "还原 NodalRoute 接管前的设置，保留其他应用所做的更改。": "Restore previous proxy settings and keep changes made by other apps.",

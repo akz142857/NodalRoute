@@ -816,6 +816,9 @@ impl Orchestrator {
         }
         settings.test_timeout_ms = settings.test_timeout_ms.clamp(500, 60_000);
         settings.tun.mtu = settings.tun.mtu.clamp(1280, 9000);
+        if !settings.auto_start_kernel {
+            settings.resume_traffic_on_launch = false;
+        }
         if !matches!(
             settings.log_level.as_str(),
             "trace" | "debug" | "info" | "warn" | "error" | "fatal" | "panic"
@@ -1773,6 +1776,16 @@ impl Orchestrator {
         .map_err(|e| RouteError::new(FailureStage::SystemProxyWrite, e.to_string()))?;
 
         let mut guard = self.data.write().await;
+        self.record_system_proxy_outcome(&mut guard, mixed_port, resume, res)
+    }
+
+    fn record_system_proxy_outcome(
+        &self,
+        guard: &mut OrchestratorData,
+        mixed_port: u16,
+        resume: bool,
+        res: RouteResult<Vec<String>>,
+    ) -> RouteResult<RuntimeSnapshot> {
         match res {
             Ok(applied_services) => {
                 guard.snapshot.system_proxy = SystemProxyState::Active {
@@ -1781,20 +1794,22 @@ impl Orchestrator {
                     verified_at: Utc::now(),
                 };
                 guard.snapshot.last_error = None;
-                Ok(self.publish_locked(&mut guard))
+                Ok(self.publish_locked(guard))
             }
             Err(err) => {
-                guard.snapshot.system_proxy = if err.stage == FailureStage::SystemProxyAuth {
-                    SystemProxyState::AuthCancelled {
-                        message: err.to_string(),
-                    }
-                } else {
-                    SystemProxyState::Error {
-                        message: err.to_string(),
-                    }
-                };
+                if !resume {
+                    guard.snapshot.system_proxy = if err.stage == FailureStage::SystemProxyAuth {
+                        SystemProxyState::AuthCancelled {
+                            message: err.to_string(),
+                        }
+                    } else {
+                        SystemProxyState::Error {
+                            message: err.to_string(),
+                        }
+                    };
+                }
                 guard.snapshot.last_error = Some(err.clone());
-                self.publish_locked(&mut guard);
+                self.publish_locked(guard);
                 Err(err)
             }
         }

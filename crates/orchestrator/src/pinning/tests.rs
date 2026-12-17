@@ -268,5 +268,29 @@ fn isolation_preserves_healthy_members_and_cannot_fall_back_to_direct() {
         assert!(evidence().apply(unsafe_doc).is_err());
     }
     output.compiled_json["outbounds"][1]["detour"] = json!("sensitive");
-    assert!(evidence().apply(output).is_err());
+    assert!(evidence().apply(output.clone()).is_err());
+
+    // Fixed rule-set download_detour and block-only/direct-only nested groups must fail closed.
+    let mut download_dep = compiled();
+    download_dep.compiled_json = json!({
+        "outbounds":[bad.clone(), {"tag":"ok","type":"vless"},
+            {"type":"selector","tag":"choice","outbounds":["sensitive","ok"]}],
+        "route":{"final":"choice","rule_set":[{"tag":"rs","type":"remote","download_detour":"sensitive"}]}
+    });
+    assert!(evidence().apply(download_dep).is_err());
+
+    for nested in [
+        json!({"type":"selector","tag":"sink","outbounds":["reject"]}),
+        json!({"type":"selector","tag":"sink","outbounds":["local"]}),
+    ] {
+        let mut sink_doc = compiled();
+        sink_doc.compiled_json = json!({
+            "outbounds":[bad.clone(), {"tag":"ok","type":"vless"},
+                {"tag":"local","type":"direct"}, {"tag":"reject","type":"block"},
+                nested,
+                {"type":"selector","tag":"choice","default":"sensitive","outbounds":["sensitive","sink"]}],
+            "route":{"final":"choice"}
+        });
+        assert!(evidence().apply(sink_doc).is_err());
+    }
 }

@@ -268,6 +268,7 @@ async fn probe_at(node: &Value, pin: &str, addr: SocketAddr) -> RouteResult<Stri
         .map_err(|e| {
             error(reason.get().copied().unwrap_or(match e {
                 quinn::ConnectionError::TransportError(_) => HANDSHAKE,
+                quinn::ConnectionError::TimedOut => TIMEOUT,
                 _ => UNAVAILABLE,
             }))
         })?;
@@ -329,7 +330,15 @@ impl Resolved {
 fn install_key(node: &mut Value, pem: &str) -> RouteResult<()> {
     let der = CertificateDer::from_pem_slice(pem.as_bytes()).map_err(|_| error(BAD_CERT))?;
     let (rest, cert) = X509Certificate::from_der(der.as_ref()).map_err(|_| error(BAD_CERT))?;
-    if !rest.is_empty() || !cert.validity().is_valid() {
+    let at = ASN1Time::from_timestamp(UnixTime::now().as_secs() as i64)
+        .map_err(|_| error(BAD_CERT))?;
+    if at > cert.validity().not_after {
+        return Err(error(EXPIRED));
+    }
+    if at < cert.validity().not_before {
+        return Err(error(EARLY));
+    }
+    if !rest.is_empty() {
         return Err(error(BAD_CERT));
     }
     let key = STANDARD.encode(Sha256::digest(cert.public_key().raw));
@@ -425,12 +434,18 @@ impl Verified {
             }
             let pin = pending_pin(node).ok_or_else(|| error(INVALID))?;
             let (_, pin_only, _) = pin_mode(&node["type"], pin)?;
-            match result {
-                Ok(pem) if pin_only => {
-                    install_key(node, &pem)?;
-                    proofs.push((i, pem));
+            let outcome = match result {
+                Ok(pem) if pin_only => install_key(node, &pem).map(|()| Some(pem)),
+                Ok(pem) => {
+                    node["tls"]["certificate"] = Value::String(pem);
+                    Ok(None)
                 }
-                Ok(pem) => node["tls"]["certificate"] = Value::String(pem),
+                Err(e) => Err(e),
+            };
+            match outcome {
+                Ok(Some(pem)) => proofs.push((i, pem)),
+                Ok(None) => {}
+                Err(e) if e.message == INVALID => return Err(e),
                 Err(e) => {
                     let message = label(node, i, &e.message);
                     output.warnings.push(format!("已隔离 {message}"));

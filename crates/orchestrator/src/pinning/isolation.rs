@@ -2,18 +2,63 @@
 //! indices for recovery evidence and remove the peer from all group menus.
 use crate::refresh::{direct_paths, tags};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 fn fixed_route(value: &Value, failed: &HashSet<String>) -> bool {
     match value {
         Value::Object(map) => map.iter().any(|(key, v)| {
-            (matches!(key.as_str(), "outbound" | "final" | "detour")
-                && v.as_str().is_some_and(|tag| failed.contains(tag)))
+            (matches!(
+                key.as_str(),
+                "outbound"
+                    | "final"
+                    | "detour"
+                    | "download_detour"
+                    | "external_ui_download_detour"
+            ) && v.as_str().is_some_and(|tag| failed.contains(tag)))
                 || fixed_route(v, failed)
         }),
         Value::Array(items) => items.iter().any(|v| fixed_route(v, failed)),
         _ => false,
     }
+}
+
+/// Tags that can reach at least one healthy concrete proxy outbound after `failed` is excluded.
+fn proxy_reachable(nodes: &HashMap<&str, &Value>, failed: &HashSet<String>) -> HashSet<String> {
+    let mut parents: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut reachable = HashSet::new();
+    let mut stack = Vec::new();
+    for (&tag, ob) in nodes {
+        if failed.contains(tag) {
+            continue;
+        }
+        match ob["type"].as_str() {
+            Some("direct" | "block" | "dns") => {}
+            Some("selector" | "urltest") => {
+                for member in ob["outbounds"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    if !failed.contains(member) {
+                        parents.entry(member).or_default().push(tag);
+                    }
+                }
+            }
+            Some(_) if reachable.insert(tag.to_owned()) => {
+                stack.push(tag);
+            }
+            _ => {}
+        }
+    }
+    while let Some(cur) = stack.pop() {
+        for &parent in parents.get(cur).into_iter().flatten() {
+            if reachable.insert(parent.to_owned()) {
+                stack.push(parent);
+            }
+        }
+    }
+    reachable
 }
 
 pub(super) fn exclude(doc: &mut Value, failed: &HashSet<String>) -> Result<(), &'static str> {
@@ -32,11 +77,7 @@ pub(super) fn exclude(doc: &mut Value, failed: &HashSet<String>) -> Result<(), &
         .into_iter()
         .map(str::to_owned)
         .collect();
-    let proxies: HashSet<String> = nodes
-        .iter()
-        .filter(|(_, ob)| !matches!(ob["type"].as_str(), Some("direct" | "block" | "dns")))
-        .map(|(tag, _)| tag.to_string())
-        .collect();
+    let proxies = proxy_reachable(&nodes, failed);
     let obs = doc["outbounds"].as_array_mut().ok_or(invalid)?;
     for node in &mut *obs {
         if node["tag"].as_str().is_some_and(|tag| failed.contains(tag)) {

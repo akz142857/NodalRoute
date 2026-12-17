@@ -370,14 +370,14 @@ export const OverviewPage: React.FC<Props> = React.memo(({
       </article>
 
       {([
-        [snapshot.isolated_nodes, tr("内核已隔离 {0} 个节点", snapshot.isolated_nodes?.length), tr("重启内核可重新验证。")],
-        [snapshot.tun_isolated_nodes, tr("TUN 已隔离 {0} 个节点", snapshot.tun_isolated_nodes?.length), tr("重新开启 TUN 可重新验证。")],
-      ] as const).map(([issues, title, retry]) => issues && issues.length > 0 && (
-        <details key={title} className="rounded-xl border border-[var(--ds-amber)]/40 bg-[var(--ds-amber)]/10 px-4 py-3 text-[13px]">
+        ["kernel", snapshot.isolated_nodes, tr("内核已隔离 {0} 个节点", snapshot.isolated_nodes?.length), tr("重启内核可重新验证。")],
+        ["tun", snapshot.tun_isolated_nodes, tr("TUN 已隔离 {0} 个节点", snapshot.tun_isolated_nodes?.length), tr("重新开启 TUN 可重新验证。")],
+      ] as const).map(([id, issues, title, retry]) => issues && issues.length > 0 && (
+        <details key={id} className="rounded-xl border border-[var(--ds-amber)]/40 bg-[var(--ds-amber)]/10 px-4 py-3 text-[13px]">
           <summary className="cursor-pointer font-medium">{title}</summary>
           <ul className="mt-2 max-h-36 space-y-1 overflow-auto">
-            {issues.map(issue => (
-              <li key={issue}>{issue.replace(/ · (.+)$/, (_, reason) => " · " + statusLabel(reason))}</li>
+            {issues.map((issue, idx) => (
+              <li key={`${idx}:${issue}`}>{issue.replace(/ · (.+)$/, (_, reason) => " · " + statusLabel(reason))}</li>
             ))}
           </ul>
           <p className="mt-2 text-[12px] text-[var(--ds-text-secondary)]">{retry}</p>

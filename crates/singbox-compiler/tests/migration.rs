@@ -208,6 +208,53 @@ fn i59_optional_empty_aliases_and_variants_handle_edge_cases_safely() {
     .unwrap();
     assert_eq!(v.compiled_json["outbounds"][1]["tls"]["reality"]["enabled"], true);
 
+    // Shadowrocket Base64 VLESS Reality (`none:uuid@host:port`, `remarks=`, `peer=`, `xtls=2`,
+    // `fingerprint=chrome`, `obfs=none`) and Base64 SOCKS5 decode cleanly and fail closed on bad cipher/fp.
+    let sr_vless_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode("none:11111111-2222-3333-4444-555555555555@198.51.100.9:443");
+    let sr_vless = format!(
+        "vless://{sr_vless_b64}?remarks=REALITY-TEST&tls=1&peer=www.python.org&udp=1&xtls=2&pbk={key}&sid=ab4c7d90e5cc87f9&fingerprint=chrome&obfs=none"
+    );
+    let sr_out = compile(&sr_vless).unwrap();
+    let sr_node = &sr_out.compiled_json["outbounds"][1];
+    assert_eq!(sr_node["tag"], "REALITY-TEST");
+    assert_eq!(sr_node["server"], "198.51.100.9");
+    assert_eq!(sr_node["server_port"], 443);
+    assert_eq!(sr_node["uuid"], "11111111-2222-3333-4444-555555555555");
+    assert_eq!(sr_node["flow"], "xtls-rprx-vision");
+    assert_eq!(sr_node["tls"]["server_name"], "www.python.org");
+    assert_eq!(sr_node["tls"]["utls"]["fingerprint"], "chrome");
+    assert_eq!(sr_node["tls"]["reality"]["public_key"], key);
+    assert_eq!(sr_node["tls"]["reality"]["short_id"], "ab4c7d90e5cc87f9");
+    assert!(sr_out.warnings.is_empty());
+
+    let sr_socks_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode("user:p%20w@198.51.100.10:1080");
+    let sr_socks = compile(&format!("socks://{sr_socks_b64}?remarks=SR-SOCKS")).unwrap();
+    assert_eq!(sr_socks.compiled_json["outbounds"][1]["tag"], "SR-SOCKS");
+    assert_eq!(sr_socks.compiled_json["outbounds"][1]["server"], "198.51.100.10");
+    assert_eq!(sr_socks.compiled_json["outbounds"][1]["server_port"], 1080);
+    assert_eq!(sr_socks.compiled_json["outbounds"][1]["password"], "p%20w");
+
+    let sr_ws = compile(&format!(
+        "vless://{sr_vless_b64}?remarks=WS-TEST&tls=1&peer=ws.example.org&obfs=websocket&obfsParam=cdn.example.org&path=/ws&fingerprint=chrome"
+    ))
+    .unwrap();
+    assert_eq!(sr_ws.compiled_json["outbounds"][1]["transport"]["type"], "ws");
+    assert_eq!(sr_ws.compiled_json["outbounds"][1]["transport"]["path"], "/ws");
+    assert_eq!(
+        sr_ws.compiled_json["outbounds"][1]["transport"]["headers"]["Host"],
+        "cdn.example.org"
+    );
+
+    let bad_sr_cipher = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode("aes-128-gcm:11111111-2222-3333-4444-555555555555@198.51.100.9:443");
+    assert!(compile(&format!("vless://{bad_sr_cipher}?tls=1&pbk={key}")).is_err());
+    assert!(compile(&format!("vless://{sr_vless_b64}?tls=1&pbk={key}&fingerprint=bogus")).is_err());
+    assert!(compile(&format!("vless://{sr_vless_b64}?tls=1&pbk={key}&obfs=kcp")).is_err());
+    assert!(compile(&format!("vless://{sr_vless_b64}?tls=1&pbk={key}&fp=firefox&fingerprint=chrome")).is_err());
+    assert!(compile(&format!("vless://{sr_vless_b64}?tls=1&obfs=websocket&obfsParam={{\"Host\":\"a\"}}")).is_err());
+
     // Shadowrocket VMess with query params (including `?type=kcp`) is classified as unsupported, not blocked.
     let sr_vmess = format!(
         "trojan://pw@198.51.100.1:443#OK\nvmess://{}?remarks=HK&obfs=websocket&tls=1&type=kcp",

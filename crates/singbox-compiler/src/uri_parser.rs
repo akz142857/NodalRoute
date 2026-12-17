@@ -293,6 +293,7 @@ struct UriParams<'a> {
     congestion_control: Option<Cow<'a, str>>,
     encryption: Option<Cow<'a, str>>,
     xtls: Option<Cow<'a, str>>,
+    remarks: Option<Cow<'a, str>>,
 }
 
 #[inline]
@@ -316,7 +317,11 @@ fn set_param<'a>(
     Ok(())
 }
 
-fn parse_query_params<'a>(raw: &'a str, n: usize) -> Result<UriParams<'a>, String> {
+fn parse_query_params<'a>(
+    raw: &'a str,
+    scheme: Option<Scheme>,
+    n: usize,
+) -> Result<UriParams<'a>, String> {
     let mut p = UriParams::default();
     if raw.is_empty() {
         return Ok(p);
@@ -373,6 +378,13 @@ fn parse_query_params<'a>(raw: &'a str, n: usize) -> Result<UriParams<'a>, Strin
             set_param(&mut p.obfs, val, n)?;
         } else if key.eq_ignore_ascii_case("obfs-password") {
             set_param(&mut p.obfs_password, val, n)?;
+        } else if (key.eq_ignore_ascii_case("obfsparam") || key.eq_ignore_ascii_case("obfs-param"))
+            && scheme == Some(Scheme::Vless)
+        {
+            if val.trim_start().starts_with('{') {
+                return Err(format!("Line {n}: unsupported obfsParam headers"));
+            }
+            set_param(&mut p.host, val, n)?;
         } else if key.eq_ignore_ascii_case("path") {
             set_param(&mut p.path, val, n)?;
         } else if key.eq_ignore_ascii_case("host") {
@@ -385,8 +397,14 @@ fn parse_query_params<'a>(raw: &'a str, n: usize) -> Result<UriParams<'a>, Strin
             set_param(&mut p.encryption, val, n)?;
         } else if key.eq_ignore_ascii_case("xtls") {
             set_param(&mut p.xtls, val, n)?;
+        } else if key.eq_ignore_ascii_case("remarks") {
+            set_param(&mut p.remarks, val, n)?;
         } else if key.eq_ignore_ascii_case("dialer-proxy") || key.eq_ignore_ascii_case("detour") {
             return Err(format!("Line {n}: unsupported upstream chain"));
+        } else if key.eq_ignore_ascii_case("fingerprint")
+            && matches!(scheme, Some(Scheme::Vless | Scheme::Trojan | Scheme::Tuic))
+        {
+            set_param(&mut p.fp, val, n)?;
         } else if key.eq_ignore_ascii_case("pinsha256")
             || key.eq_ignore_ascii_case("pin-sha256")
             || key.eq_ignore_ascii_case("fingerprint")
@@ -428,11 +446,7 @@ struct Authority<'a> {
     fragment: Option<&'a str>,
 }
 
-fn parse_authority<'a>(
-    rest: &'a str,
-    default_port: Option<u16>,
-    index: usize,
-) -> Result<Authority<'a>, String> {
+fn split_rest(rest: &str) -> (&str, &str, Option<&str>) {
     let (before_frag, fragment) = match rest.split_once('#') {
         Some((a, b)) => (a, (!b.is_empty()).then_some(b)),
         None => (rest, None),
@@ -441,6 +455,16 @@ fn parse_authority<'a>(
     let authority = before_query
         .split_once('/')
         .map_or(before_query, |(a, _)| a);
+    (authority, query, fragment)
+}
+
+fn parse_authority_parts<'a>(
+    authority: &'a str,
+    query: &'a str,
+    fragment: Option<&'a str>,
+    default_port: Option<u16>,
+    index: usize,
+) -> Result<Authority<'a>, String> {
     let (userinfo, hostport) = match authority.rsplit_once('@') {
         Some((u, hp)) => (Some(u), hp),
         None => (None, authority),
@@ -498,8 +522,28 @@ fn parse_authority<'a>(
 
 fn parse_typed_uri(scheme: Scheme, rest: &str, index: usize) -> Result<(Value, bool), String> {
     let default_port = matches!(scheme, Scheme::Hysteria2 | Scheme::AnyTls).then_some(443);
-    let auth = parse_authority(rest, default_port, index)?;
-    let q = parse_query_params(auth.query, index)?;
+    let (raw_authority, query, fragment) = split_rest(rest);
+    // Support Shadowrocket Base64-encoded authorities (e.g. `vless://BASE64(none:uuid@host:port)?...`
+    // and `socks://BASE64(user:pass@host:port)?...`) without allocating on standard plain URIs.
+    let decoded_authority = if matches!(scheme, Scheme::Vless | Scheme::Socks)
+        && !raw_authority.is_empty()
+        && !raw_authority.contains(['@', ':', '[', ']'])
+    {
+        decode_base64_flexible(raw_authority).filter(|d| {
+            !d.chars().any(char::is_control)
+                && if scheme == Scheme::Vless {
+                    d.contains('@')
+                } else {
+                    d.contains(':')
+                }
+        })
+    } else {
+        None
+    };
+    let is_shadowrocket_b64 = decoded_authority.is_some();
+    let authority_str = decoded_authority.as_deref().unwrap_or(raw_authority);
+    let auth = parse_authority_parts(authority_str, query, fragment, default_port, index)?;
+    let q = parse_query_params(auth.query, Some(scheme), index)?;
 
     if q.pin.is_some() && (!matches!(scheme, Scheme::Hysteria2 | Scheme::AnyTls) || q.fp.is_some())
     {
@@ -538,7 +582,28 @@ fn parse_typed_uri(scheme: Scheme, rest: &str, index: usize) -> Result<(Value, b
         return Err(format!("Line {index}: conflicting TLS flags"));
     }
 
-    let ty = q.ty.as_deref().unwrap_or("tcp");
+    let ty = match (q.ty.as_deref(), scheme, q.obfs.as_deref()) {
+        (Some(t), Scheme::Vless, Some(o)) => {
+            let mapped = if o.eq_ignore_ascii_case("none") {
+                "tcp"
+            } else if o.eq_ignore_ascii_case("websocket") {
+                "ws"
+            } else {
+                o
+            };
+            if !t.eq_ignore_ascii_case(mapped) {
+                return Err(format!(
+                    "Line {index}: conflicting query aliases (SNI or transport)"
+                ));
+            }
+            t
+        }
+        (Some(t), _, _) => t,
+        (None, Scheme::Vless, Some(o)) if o.eq_ignore_ascii_case("none") => "tcp",
+        (None, Scheme::Vless, Some(o)) if o.eq_ignore_ascii_case("websocket") => "ws",
+        (None, Scheme::Vless, Some(o)) => o,
+        (None, _, _) => "tcp",
+    };
     if !ty.eq_ignore_ascii_case("tcp")
         && !(matches!(scheme, Scheme::Vless | Scheme::Trojan)
             && (ty.eq_ignore_ascii_case("ws")
@@ -586,14 +651,30 @@ fn parse_typed_uri(scheme: Scheme, rest: &str, index: usize) -> Result<(Value, b
 
     let tag = match auth.fragment {
         Some(frag) => percent_decode_cow(frag).into_owned(),
-        None => format!("{}-{}-{}-{index}", scheme.tag_prefix(), auth.host, auth.port),
+        None => match q.remarks.as_deref().filter(|s| !s.is_empty()) {
+            Some(rem) => rem.to_owned(),
+            None => format!("{}-{}-{}-{index}", scheme.tag_prefix(), auth.host, auth.port),
+        },
     };
 
     let mut ob = Map::with_capacity(8);
     let mut injected_utls = false;
     let has_tls = match scheme {
         Scheme::Vless => {
-            let uuid = percent_decode_cow(auth.username).into_owned();
+            let uuid = if is_shadowrocket_b64 {
+                if let Some(pw) = auth.password {
+                    if !auth.username.eq_ignore_ascii_case("none")
+                        && !auth.username.eq_ignore_ascii_case("auto")
+                    {
+                        return Err(format!("Line {index}: unsupported VLESS encryption"));
+                    }
+                    pw.to_owned()
+                } else {
+                    auth.username.to_owned()
+                }
+            } else {
+                percent_decode_cow(auth.username).into_owned()
+            };
             if uuid.is_empty() {
                 return Err(format!("Line {index}: missing uuid"));
             }
@@ -687,16 +768,20 @@ fn parse_typed_uri(scheme: Scheme, rest: &str, index: usize) -> Result<(Value, b
             ob.insert("server".into(), Value::String(auth.host.into()));
             ob.insert("server_port".into(), Value::from(auth.port));
             if !auth.username.is_empty() {
-                ob.insert(
-                    "username".into(),
-                    Value::String(percent_decode_cow(auth.username).into_owned()),
-                );
+                let user = if is_shadowrocket_b64 {
+                    auth.username.to_owned()
+                } else {
+                    percent_decode_cow(auth.username).into_owned()
+                };
+                ob.insert("username".into(), Value::String(user));
             }
             if let Some(pw) = auth.password {
-                ob.insert(
-                    "password".into(),
-                    Value::String(percent_decode_cow(pw).into_owned()),
-                );
+                let pass = if is_shadowrocket_b64 {
+                    pw.to_owned()
+                } else {
+                    percent_decode_cow(pw).into_owned()
+                };
+                ob.insert("password".into(), Value::String(pass));
             }
             false
         }
@@ -783,7 +868,7 @@ fn parse_ss_uri_checked(rest: &str, index: usize) -> Result<(Value, bool), Strin
     };
     let (main_part, raw_query) = without_frag.split_once('?').unwrap_or((without_frag, ""));
     if !raw_query.is_empty() {
-        let q = parse_query_params(raw_query, index)?;
+        let q = parse_query_params(raw_query, None, index)?;
         let wants_tls = q.tls.as_deref().is_some_and(|v| !str_is_false(v))
             || q.security
                 .as_deref()

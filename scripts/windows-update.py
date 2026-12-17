@@ -7,17 +7,20 @@ import re
 import subprocess
 import sys
 
+from update_package import release_notes
+
 root = Path(__file__).resolve().parents[1]
 desktop = root / "apps/desktop"
 config = json.loads((desktop / "src-tauri/tauri.conf.json").read_text())
 windows = json.loads((desktop / "src-tauri/tauri.windows.conf.json").read_text())
 version = config["version"]
-releases = "https://github.com/akz142857/NodalRoute/releases"
+repo = "akz142857/NodalRoute"
+releases = f"https://github.com/{repo}/releases"
 out = Path(sys.argv[1]).resolve()
 installer = out / f"NodalRoute_{version}_x64-setup.exe"
 signature = out / (installer.name + ".sig")
 manifest = out / "latest-windows.json"
-notes = (root / f"docs/releases/{version}-windows.md").read_text(encoding="utf-8").strip()
+notes = release_notes(root / f"docs/releases/{version}-windows.md", version, repo)
 if (not re.fullmatch(r'\d+\.\d+\.\d+', version) or not notes
         or not config["plugins"]["updater"]["requireSignedVersion"]
         or windows["plugins"]["updater"]["endpoints"] != [f"{releases}/latest/download/{manifest.name}"]):

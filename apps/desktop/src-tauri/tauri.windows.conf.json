@@ -1,4 +1,7 @@
 {
+  "build": {
+    "beforeBuildCommand": "pnpm build && python -B ../../scripts/bundle_core.py windows"
+  },
   "plugins": {
     "updater": {
       "endpoints": ["https://github.com/akz142857/NodalRoute/releases/latest/download/latest-windows.json"],

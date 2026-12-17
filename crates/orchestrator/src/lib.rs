@@ -1,10 +1,13 @@
 mod ai_guard;
+mod app_update;
+pub use app_update::AppUpdateGuard;
 pub mod exit_protection;
 mod backup;
 pub mod diagnostics;
 pub mod eval_engine;
 mod evaluation;
 pub mod imports;
+mod kernels;
 mod launch;
 mod lifecycle;
 mod link_monitor;
@@ -567,20 +570,17 @@ impl Orchestrator {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
-                let (enabled, use_proxy) = {
+                let (selected, use_proxy) = {
                     let guard = orch.data.read().await;
-                    (
-                        guard.state.settings.auto_update_kernel,
-                        guard.snapshot.kernel_ready,
-                    )
+                    if !kernels::auto_update_allowed(&guard.state) {
+                        continue;
+                    }
+                    (guard.state.active_kernel_id.clone(), guard.snapshot.kernel_ready)
                 };
-                if !enabled {
-                    continue;
-                }
                 if let Ok(info) = orch.check_kernel_update().await
                     && info.has_update
                 {
-                    let _ = orch.download_latest_kernel(use_proxy).await;
+                    let _ = orch.install_latest_kernel(use_proxy, selected, true).await;
                 }
             }
         })
@@ -597,96 +597,20 @@ impl Orchestrator {
         inspect: impl Fn() -> TunComponentStatus + Clone + Send + Sync + 'static,
     ) -> RouteResult<RuntimeSnapshot> {
         let _op = self.op_lock.lock().await;
-        let (ledger_path, cores_dir, kernels_empty, tun_stack) = {
+        let (ledger_path, cores_dir, kernels, tun_stack) = {
             let guard = self.data.read().await;
             (
                 guard.paths.recovery_ledger.clone(),
                 guard.paths.cores_dir.clone(),
-                guard.state.kernels.is_empty(),
+                guard.state.kernels.clone(),
                 guard.state.settings.tun_stack.clone(),
             )
         };
-
-        let discovered_kernel = if kernels_empty {
-            let mut candidates: Vec<(&str, PathBuf, KernelSource)> = vec![(
-                "Managed sing-box",
-                cores_dir.join(singbox_manager::kernel_registry::KERNEL_FILENAME),
-                KernelSource::ManagedDownload,
-            )];
-            #[cfg(windows)]
-            if let Ok(exe) = std::env::current_exe()
-                && let Some(base) = exe.parent()
-            {
-                candidates.push(("Bundled sing-box", base.join("cores/sing-box.exe"), KernelSource::Bundled));
-            }
-            #[cfg(unix)]
-            {
-            // Bundled resource locations (macOS .app bundle + cargo dev workspace)
-            if let Ok(exe) = std::env::current_exe()
-                && let Some(exe_dir) = exe.parent()
-            {
-                candidates.push((
-                    "Bundled sing-box",
-                    exe_dir.join("../Resources/cores/sing-box"),
-                    KernelSource::Bundled,
-                ));
-                candidates.push((
-                    "Bundled sing-box",
-                    exe_dir.join("../Resources/resources/cores/sing-box"),
-                    KernelSource::Bundled,
-                ));
-                candidates.push((
-                    "Bundled sing-box",
-                    exe_dir.join("sing-box"),
-                    KernelSource::Bundled,
-                ));
-                #[cfg(debug_assertions)]
-                // Cargo dev: target/debug/nodalroute-desktop -> ../../apps/desktop/src-tauri/resources/cores/sing-box
-                candidates.push((
-                    "Bundled sing-box",
-                    exe_dir.join("../../apps/desktop/src-tauri/resources/cores/sing-box"),
-                    KernelSource::Bundled,
-                ));
-            }
-            #[cfg(debug_assertions)]
-            if let Ok(cwd) = std::env::current_dir() {
-                candidates.push((
-                    "Bundled sing-box",
-                    cwd.join("apps/desktop/src-tauri/resources/cores/sing-box"),
-                    KernelSource::Bundled,
-                ));
-            }
-            candidates.push((
-                "Homebrew sing-box",
-                PathBuf::from("/opt/homebrew/bin/sing-box"),
-                KernelSource::Homebrew,
-            ));
-            candidates.push((
-                "System sing-box",
-                PathBuf::from("/usr/local/bin/sing-box"),
-                KernelSource::SystemPath,
-            ));
-
-            }
-
-            tokio::task::spawn_blocking(move || {
-                for (label, path, src) in candidates {
-                    if !path.is_file() {
-                        continue;
-                    }
-                    let canon = std::fs::canonicalize(&path).unwrap_or(path);
-                    if let Ok(rec) = inspect_kernel_binary("core-default", label, &canon, src) {
-                        return Some(rec);
-                    }
-                }
-                None
-            })
-            .await
-            .ok()
-            .flatten()
-        } else {
-            None
-        };
+        let discovered = tokio::task::spawn_blocking(move || {
+            kernels::discover(&cores_dir, kernels, std::env::current_exe().ok().as_deref())
+        })
+        .await
+        .map_err(|e| RouteError::new(FailureStage::KernelPreflight, e.to_string()))?;
 
         let tun_status = tokio::task::spawn_blocking(inspect.clone()).await.ok();
         let recovered = self.recover_tun(tun_status, tun_stack).await;
@@ -709,7 +633,7 @@ impl Orchestrator {
                 SystemProxyState::Conflict { conflicts: report.conflicts }
             })
         }).await.map_err(|e| RouteError::new(FailureStage::SystemProxyRestore, e.to_string()))?;
-        let (snap, maybe_auto_profile, resume) = {
+        let (snap, maybe_auto_profile, resume, update) = {
             let mut guard = self.data.write().await;
             guard.snapshot.system_proxy = proxy.unwrap_or_else(|err| {
                 let message = err.to_string();
@@ -717,8 +641,19 @@ impl Orchestrator {
                 SystemProxyState::Error { message }
             });
 
-            if let Some(rec) = discovered_kernel
-                && let Err(error) = guard.commit_kernels(vec![rec])
+            let lost_selection = discovered.as_ref().is_some_and(|records| {
+                guard.state.active_kernel_id.as_ref().is_some_and(|id| {
+                    !records.iter().any(|record| record.id == *id)
+                })
+            });
+            if lost_selection {
+                guard.snapshot.last_error = Some(RouteError::new(
+                    FailureStage::KernelPreflight,
+                    "内置内核缺失或未通过校验，请重新安装应用或选择其他内核",
+                ));
+            }
+            if let Some(records) = discovered
+                && let Err(error) = guard.commit_kernels(records)
             {
                 guard.snapshot.last_error = Some(error);
             }
@@ -745,7 +680,9 @@ impl Orchestrator {
             }
 
             let resume = launch::take_session(&guard);
+            let update = app_update::take_session(&guard);
             let auto_profile = if guard.state.settings.auto_start_kernel
+                && !lost_selection
                 && guard.state.active_kernel_id.is_some()
                 && matches!(guard.snapshot.tun, TunState::Disabled)
             {
@@ -758,8 +695,13 @@ impl Orchestrator {
                 None
             };
 
-            (self.publish_locked(&mut guard), auto_profile, resume)
+            (self.publish_locked(&mut guard), auto_profile, resume, update)
         };
+
+        // A verified update carries its own one-shot intent, including staying stopped.
+        if let Some(update) = update {
+            return Ok(self.resume_update_locked(update).await);
+        }
 
         if let Some(pid) = maybe_auto_profile {
             if let Ok(started) = self.start_profile_locked(&pid).await {
@@ -921,6 +863,9 @@ impl Orchestrator {
     pub async fn delete_kernel(&self, kernel_id: &str) -> RouteResult<Vec<KernelVersionRecord>> {
         let _op = self.op_lock.lock().await;
         let mut guard = self.data.write().await;
+        if guard.state.kernels.iter().any(|k| k.id == kernel_id && k.source == KernelSource::Bundled) {
+            return Err(RouteError::new(FailureStage::KernelPreflight, "Bundled kernel cannot be removed"));
+        }
         if guard.state.active_kernel_id.as_deref() == Some(kernel_id)
             && (guard.active_kernel.is_some()
                 || !matches!(guard.snapshot.tun, TunState::Disabled | TunState::Error { .. }))
@@ -964,20 +909,34 @@ impl Orchestrator {
         &self,
         use_local_proxy: bool,
     ) -> RouteResult<KernelVersionRecord> {
-        let (cores_dir, proxy_addr, selected) = {
+        let selected = self.data.read().await.state.active_kernel_id.clone();
+        self.install_latest_kernel(use_local_proxy, selected, false).await
+    }
+
+    // Background checks must not supersede a manual choice made during network I/O.
+    async fn install_latest_kernel(
+        &self,
+        use_local_proxy: bool,
+        selected: Option<String>,
+        automatic: bool,
+    ) -> RouteResult<KernelVersionRecord> {
+        let (cores_dir, proxy_addr) = {
             let guard = self.data.read().await;
-            (
-                guard.paths.cores_dir.clone(),
-                guard.subscription_proxy(use_local_proxy)?,
-                guard.state.active_kernel_id.clone(),
-            )
+            if guard.state.active_kernel_id != selected
+                || (automatic && !kernels::auto_update_allowed(&guard.state))
+            {
+                return Err(RouteError::new(FailureStage::KernelPreflight, "Kernel selection changed"));
+            }
+            (guard.paths.cores_dir.clone(), guard.subscription_proxy(use_local_proxy)?)
         };
         // Do not starve the watchdog or prevent Stop while waiting for the network.
         let record = download_and_install_singbox(&cores_dir, proxy_addr.as_deref()).await?;
         let _op = self.op_lock.lock().await;
         let reload_profile_id = {
             let mut guard = self.data.write().await;
-            if guard.state.active_kernel_id != selected {
+            if guard.state.active_kernel_id != selected
+                || (automatic && !kernels::auto_update_allowed(&guard.state))
+            {
                 return Err(RouteError::new(
                     FailureStage::KernelPreflight,
                     "下载期间已切换内核，已取消自动激活",
@@ -1669,22 +1628,6 @@ impl Orchestrator {
             .with_detail(error.to_string()));
         }
         Ok(())
-    }
-
-    /// Hold the mutation lock until exit so the tray and background tasks cannot
-    /// reactivate a route between the last safety check and app replacement.
-    pub async fn reserve_app_update(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-        let operation = self.op_lock.clone().try_lock_owned().ok()?;
-        let data = self.data.read().await;
-        (data.active_kernel.is_none()
-            && matches!(
-                data.snapshot.kernel,
-                KernelState::Stopped | KernelState::Error { .. }
-            )
-            && matches!(data.snapshot.tun, TunState::Disabled)
-            && matches!(data.snapshot.system_proxy, SystemProxyState::Disabled)
-            && matches!(data.paths.recovery_ledger.try_exists(), Ok(false)))
-        .then_some(operation)
     }
 
     /// Graceful application-exit cleanup honoring `AppSettings.auto_restore_on_exit`

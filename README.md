@@ -16,7 +16,7 @@
   <a href="#快捷键">快捷键</a> ·
   <a href="#本地开发">本地开发</a> ·
   <a href="https://github.com/akz142857/NodalRoute/issues">反馈问题</a> ·
-  <a href="LICENSE">MIT 许可</a>
+  <a href="#开源许可">开源许可</a>
 </p>
 
 ## 核心特性
@@ -39,7 +39,7 @@
 
 ## 快速开始
 
-从 [GitHub Releases](https://github.com/akz142857/NodalRoute/releases/latest) 下载安装包。请自备订阅或节点。
+从 [GitHub Releases](https://github.com/akz142857/NodalRoute/releases/latest) 下载安装包，请自备订阅或节点。当前代码构建的两个平台安装包均内置 sing-box 1.14.9，首次使用无需另行下载内核。
 
 | 平台 | 安装包 | 系统集成 |
 | --- | --- | --- |
@@ -48,10 +48,11 @@
 
 macOS 请将应用拖入「应用程序」。Windows 安装包尚未做 Authenticode 签名，可能显示「未知发布者」，可用 PowerShell 的 `Get-FileHash` 与同版本的 `SHA256SUMS-windows` 核对。
 
-1. 在「全局概览」点击「下载官方内核」，或在「偏好设置 → 内核管理」指定本地 sing-box。
-2. 在「订阅服务」粘贴订阅网址，或选择「手动新建」导入本地配置。检查预览后保存。
-3. 按需勾选「同时开启系统代理」，再点击「启用此配置」。仅保存不会启动内核。
-4. 打开网页，在「网络活动 → 实时连接」查找域名，核对实际出口。
+1. 在「订阅服务」粘贴订阅网址，或选择「手动新建」导入本地配置。检查预览后保存。
+2. 按需勾选「同时开启系统代理」，再点击「启用此配置」。仅保存不会启动内核。
+3. 打开网页，在「网络活动 → 实时连接」查找域名，核对实际出口。
+
+**切换内核**　在「偏好设置 → 内核管理」可独立下载官方版、切回内置版，或通过「注册本地内核」指定可执行文件路径。升级应用会保留你的选择，自动更新不会切换自定义内核。内置版未启用 NaiveProxy 出站和 USB/IP，也未嵌入 WinDivert 驱动。
 
 **没有订阅也能试用分流推演。** 点击「订阅服务 → 示例配置」，在「网络活动 → 分流推演」选择 `Demo Clash YAML`，输入 `api.openai.com`，点击「推演分流与 DNS」。默认路径为 `Proxy → SG-Demo`。推演不会访问目标，示例节点仅供演示。
 
@@ -65,7 +66,7 @@ macOS 请将应用拖入「应用程序」。Windows 安装包尚未做 Authenti
 | 恢复上次接管 | 在「偏好设置 → 通用设置 → 启动与退出」依次开启「启动时自动运行内核」和「启动时恢复流量接管」。 |
 | 排查断网 | 点击概览的红色圆环，或打开「网络活动 → 网络医生」，检查代理归属、监听端口和 DNS。 |
 | 备份配置 | 在「偏好设置 → 同步与备份」使用 WebDAV 加密备份。公网服务器请填写最终 HTTPS 地址。 |
-| 更新应用 | 点击左上角版本号。安装前保存修改、还原系统代理、关闭 TUN 并停止内核。sing-box 在「内核管理」单独更新。 |
+| 更新应用 | 保存修改，点击左上角版本号 →「更新并重启」。验签后自动还原系统代理、关闭 TUN 并停止内核，重启后恢复原运行状态。macOS 可能要求管理员授权。 |
 
 系统代理只影响遵循系统设置的应用。macOS 可通过管理员授权开启 TUN，与系统代理同时使用。若正在使用 Tailscale 出口节点，需先停用该出口节点才能启动 TUN。
 
@@ -114,7 +115,7 @@ pnpm --dir apps/desktop exec tauri dev
 cargo run --locked -p cli -- test api.openai.com --port 443 --file ./profile.yaml
 ```
 
-macOS 构建与测试命令如下。Windows 见 [CI 工作流](.github/workflows/windows.yml)。
+macOS 构建与测试命令如下。Windows 见 [CI 工作流](.github/workflows/windows.yml)。打包安装程序还需 Python 3.12+ 和 Go（自动选用 1.26.11），首次构建会下载内核源码及依赖。
 
 ```sh
 pnpm --dir apps/desktop build
@@ -131,4 +132,6 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 
 ## 开源许可
 
-NodalRoute 采用 [MIT 许可证](LICENSE)，允许商用、修改和分发。复制或分发软件的全部或重要部分时，须保留版权声明和许可声明。[sing-box](https://github.com/SagerNet/sing-box#license) 和其他第三方组件遵循各自的许可证。
+NodalRoute 客户端采用 [MIT 许可证](LICENSE)，允许商用、修改和分发，须保留版权和许可声明。
+
+内置的 [sing-box](https://github.com/SagerNet/sing-box#license) 作为独立进程运行，遵循 [GPL-3.0-or-later](licenses/GPL-3.0.txt)。对应源码、依赖和构建脚本随安装包在[同一发行页](https://github.com/akz142857/NodalRoute/releases)提供，文件名为 `sing-box-1.14.9-source.zip`。许可和源码说明位于 macOS 的 `NodalRoute.app/Contents/Resources/cores/` 或 Windows 安装目录的 `cores`。

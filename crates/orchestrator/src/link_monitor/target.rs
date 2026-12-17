@@ -37,8 +37,7 @@ fn gemini_country(html: &[u8]) -> Option<String> {
     if !prefix
         .split_once('>')?
         .1
-        .trim()
-        .trim_matches(';')
+        .trim_matches(|c: char| c.is_ascii_whitespace() || c == ';')
         .is_empty()
     {
         return None;
@@ -135,10 +134,17 @@ impl Orchestrator {
         let run = async {
             // Direct skips application proxies only. The OS may still route
             // this socket into a tunnel, so check the same tuple in TUN mode.
-            let client = if direct {
-                ClientCache::base_builder().build().ok()
+            // Gemini serves an uncompressed HTML page (up to 2 MiB); allow extra
+            // body-read budget while keeping a 4 s connect timeout.
+            let budget = if target == PathTarget::Gemini {
+                Duration::from_secs(10)
             } else {
-                ClientCache::build_routed(port, interface.as_deref())
+                Duration::from_secs(6)
+            };
+            let client = if direct {
+                ClientCache::base_builder_with_timeout(budget).build().ok()
+            } else {
+                ClientCache::build_routed_with_timeout(port, interface.as_deref(), budget)
             }
             .ok_or_else(unavailable)?;
             let start = Instant::now();
@@ -160,20 +166,21 @@ impl Orchestrator {
                 local: info.local_addr(),
                 remote: info.remote_addr(),
             };
-            let lookup = async {
-                if direct && interface.is_none() {
-                    return None;
-                }
+            // Query /connections before draining the body so Connection: close
+            // responses cannot tear down the socket before sing-box reports it.
+            let rows = if direct && interface.is_none() {
+                None
+            } else {
                 let ports = [socket.local.port()];
                 timeout(
                     Duration::from_secs(2),
                     controller.probe_connections_for(&ports),
                 )
                 .await
-                .ok()?
                 .ok()
+                .and_then(Result::ok)
             };
-            let (rows, country_code) = tokio::join!(lookup, read_country(&mut response, target));
+            let country_code = read_country(&mut response, target).await;
             let chain = rows
                 .as_deref()
                 .and_then(|rows| socket.route(rows, interface.is_some()));
@@ -244,6 +251,15 @@ mod tests {
                 Some(expected)
             );
         }
+        assert_eq!(
+            gemini_country(
+                page("JPN", "JPN")
+                    .replace(";this.gbar_", "; ; this.gbar_")
+                    .as_bytes()
+            )
+            .as_deref(),
+            Some("JP")
+        );
         assert!(gemini_country(page("JPN", "SGP").as_bytes()).is_none());
         assert!(gemini_country(page("ZZZ", "ZZZ").as_bytes()).is_none());
         assert!(gemini_country(page("JPN", "JPN").replace("200,", "201,").as_bytes()).is_none());

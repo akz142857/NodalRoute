@@ -411,7 +411,9 @@ async fn get_proxies(state: State<'_, AppState>) -> CmdResult<ProxiesSnapshot> {
 }
 
 #[tauri::command]
-async fn overview_selection(state: State<'_, AppState>) -> CmdResult<Option<Vec<core_model::probe::LinkStep>>> {
+async fn overview_selection(
+    state: State<'_, AppState>,
+) -> CmdResult<Option<Vec<core_model::probe::LinkStep>>> {
     Ok(state.orch.overview_selection().await)
 }
 
@@ -420,7 +422,11 @@ async fn probe_target_path(
     state: State<'_, AppState>,
     target: core_model::probe::PathTarget,
 ) -> CmdResult<core_model::probe::TargetPath> {
-    state.orch.probe_target_path(target).await.map_err(Into::into)
+    state
+        .orch
+        .probe_target_path(target)
+        .await
+        .map_err(Into::into)
 }
 
 #[tauri::command]

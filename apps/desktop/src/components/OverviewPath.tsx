@@ -48,17 +48,19 @@ export function OverviewPath({ snapshot, session, visible, hideIp }: {
   const observed = current?.observed?.steps.length ? current.observed : null;
   const expires = observed && current ? linkExpiry(current) : 0;
   useLinkClock(visible, current, "path", expires);
-  const historical = observed && (!expires || Date.now() > expires);
+  const now = Date.now();
+  const age = current ? now - Date.parse(current.checked_at) : NaN;
+  const historical = !!observed && (!expires || !Number.isFinite(age) || age < -5000 || now > expires);
   const region = regionName(observed?.country_code, locale);
   const measured = open ? observed?.steps.at(-1) : undefined;
   const leaf = measured ?? selected?.at(-1);
-  const heading = measured && measured.tag !== selected?.at(-1)?.tag ? tr("实测节点")
+  const heading = measured && (direct ? measured.kind !== "direct" : measured.tag !== selected?.at(-1)?.tag) ? tr("实测节点")
     : leaf?.kind === "direct" || direct ? tr("默认出站")
     : mode === "rule" ? tr("默认节点") : tr("当前节点");
   const node = leaf && leaf.kind !== "direct" ? privateLabel(leaf.tag, hideIp)
     : direct || leaf ? tr("直连") : tr("待确认");
   const exit = region ?? (linkEnabled === false ? tr("监测已关闭") : tr("待确认"));
-  const exitLabel = historical ? tr("上次出口") : open ? tr("出口") : tr("探测出口");
+  const exitLabel = historical && region ? tr("上次出口") : open ? tr("出口") : tr("探测出口");
 
   return <PathPanel key={`${key}:${visible}`} open={open && visible} onToggle={() => setOpen(value => !value)}
     defaults={{ heading, node, exitLabel, exit }} snapshot={snapshot} current={current} selected={selected}

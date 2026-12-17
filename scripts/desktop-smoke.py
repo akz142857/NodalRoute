@@ -428,6 +428,10 @@ def check_overview_signal(page, capture):
       ...linkSample(180,5,{checked_at:new Date(Date.now()-95000).toISOString(),
       observed:{host:"www.cloudflare.com",country_code:"JP",steps:[{kind:"proxy",tag:"Tokyo"}]}})})""")
     expect(path).to_contain_text("上次出口")
+    page.evaluate("""publish("eval-state", window.latestEval = {running:false,interval_mins:0,report:null,
+      ...linkSample(180,5,{checked_at:new Date(Date.now()-95000).toISOString(),
+      observed:{host:"www.gstatic.com",country_code:null,steps:[{kind:"proxy",tag:"Tokyo"}]}})})""")
+    expect(path).not_to_contain_text("上次出口")
     page.evaluate("delete window.latestEval")
     page.evaluate("""quality(180,5,{source:{kind:"kernel",pid:6,started_at:"another-session"},
       observed:{host:"www.cloudflare.com",country_code:"JP",steps:[{kind:"proxy",tag:"Tokyo"}]}})""")
@@ -441,6 +445,12 @@ def check_overview_signal(page, capture):
     expect(path).not_to_contain_text("日本")
     expect(path).to_contain_text("www.gstatic.com 已响应，出口地区未知。")
     check_summary(["实测节点", "直连"], "出口", "待确认")
+    page.evaluate("""() => {
+      publish("snapshot", window.snap = {...snap, revision:snap.revision+1, routing_mode:"direct"});
+      quality(180,5,{mode:"direct",observed:{host:"www.cloudflare.com",country_code:"JP",steps:[{kind:"direct",tag:"direct"}]}});
+    }""")
+    check_summary(["默认出站", "直连"], "出口", "日本")
+    page.evaluate('publish("snapshot", window.snap = {...snap, revision:snap.revision+1, routing_mode:"global"})')
     path.locator(".path-summary").click()
     for ms, jitter, grade in [(180, 5, "5"), (460, 15, "4"), (510, 36, "3"), (910, 85, "2"), (1501, 8, "2")]:
         page.evaluate("([ms,j]) => quality(ms,j)", [ms, jitter])
@@ -1421,7 +1431,7 @@ def smoke(page):
     page.get_by_role("button", name="关闭通知", exact=True).evaluate_all("buttons => buttons.forEach(el => el.click())")
     check_daily_signal(page, capture)
     page.evaluate("""() => {
-      publish("snapshot", {...snap,revision:4,kernel:{status:"running",pid:6,
+      publish("snapshot", window.snap = {...snap,revision:4,kernel:{status:"running",pid:6,
         started_at:"t",kernel_version:"1.14.9",mixed_port:7891},kernel_ready:true,
         routing_mode:"global",traffic_routed:true,system_proxy:{status:"active",services:["Wi-Fi"]}});
       publish("telemetry",{kind:"traffic",up:11542,down:51200});

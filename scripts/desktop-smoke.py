@@ -16,6 +16,7 @@ DIST = (Path(__file__).resolve().parents[1] / "apps/desktop/dist").resolve()
 MOCK = r"""
 const profiles = Array.from({length: 12}, (_, i) => ({
   id: "p"+i, name: i ? "线路 "+i : "日常网络 · 上海 / Singapore · Long profile name for a small window",
+  requires_certificate_probe: i === 1,
   has_remote_url: i === 0, source_kind: "clash_yaml", proxy_count: 18, rule_count: 8,
 }));
 const overrides = [{
@@ -27,6 +28,7 @@ window.snap = {revision: 1, kernel: {status: "stopped"}, system_proxy:{status:"d
   tun:{status:"disabled"}, active_profile_id:"p0", kernel_ready:false, traffic_routed:false,
   routing_mode:"rule", active_kernel_id:null, last_error:null, updated_at:new Date().toISOString()};
 if (location.search === "?setup") snap.active_profile_id = null;
+if (location.search === "?pins") snap.active_kernel_id = "fixture";
 window.calls = [];
 window.linkSample = (latency_ms, variation_ms, extra={}) => ({
   link_monitor_enabled:true,
@@ -137,7 +139,7 @@ window.__TAURI_INTERNALS__ = {
         if (arg.fetch) calls.push("fetch_fixture");
         return {origin:"https://profile.example.org/***", wrapped:true, credentialed:false,
           token:arg.fetch?"preview":null, nodes:arg.fetch?3:0, unsupported:arg.fetch?1:0,
-          blocked:0, issues:arg.fetch?["Line 3: unsupported Hysteria v1"]:[]};
+          blocked:0, issues:arg.fetch?["Line 3: unsupported Hysteria v1", "Proxy TLS verification enforced for AnyTLS"]:[]};
       case "discard_import": return;
       case "import_profile_text":
         snap = {...snap, revision:snap.revision+1, active_profile_id:profiles[0].id};
@@ -150,7 +152,8 @@ window.__TAURI_INTERNALS__ = {
         snap = {...snap, revision:snap.revision+1, active_kernel_id:"official"};
         return {id:"official",version:"1.14.9"};
       case "list_overrides": return [...overrides];
-      case "list_kernels": case "get_recent_logs": return [];
+      case "list_kernels": return location.search === "?pins" ? [{id:"fixture", version:"1.14.9"}] : [];
+      case "get_recent_logs": return [];
       case "inspect_rule_sets": return [
         {tag:"geoip-cn",source_type:"remote",url:"https://example.org/private-path/list.srs?token=hidden"},
         {tag:"geosite-cn",source_type:"remote",update_interval:"21600s",download_detour:"Manual-Exit"}
@@ -160,7 +163,8 @@ window.__TAURI_INTERNALS__ = {
         if (arg.profileId === "p0" && window.delayFirst) {
           await new Promise(resolve => window.finishFirst = resolve);
         }
-        return {compiled_json:{outbounds:window.chainNodes ?? []}, compiled_pretty:"{}", warnings:[], diff_from_previous:[],
+        return {requires_certificate_probe:location.search === "?pins" && arg.profileId === "p1",
+          compiled_json:{outbounds:window.chainNodes ?? []}, compiled_pretty:"{}", warnings:[], diff_from_previous:[],
           provenance:Array.from({length:window.largeList ? 10000 : 1}, (_,i) =>
             ({index:i,section:"route.rules",summary:i ? "item-"+i : "rule-"+arg.profileId,origin:{origin:"raw_profile"}}))};
       }
@@ -457,7 +461,7 @@ def check_tun_controls(page):
     tun = page.get_by_role("switch", name="TUN 虚拟网卡增强")
     expect(tun).to_be_checked()
     sidebar = page.locator("aside.hig-sidebar")
-    expect(sidebar).to_have_css("width", "152px")
+    expect(sidebar).to_have_css("width", "176px")
     status = sidebar.get_by_text("TUN 已启动", exact=True)
     expect(status).to_be_visible()
     assert status.evaluate("el => el.scrollWidth <= el.clientWidth")
@@ -841,7 +845,7 @@ def check_interface(page, capture):
         expect(root).to_have_css("color-scheme", "dark")
         page.get_by_role("combobox", name="Language", exact=True).select_option("zh-CN")
         expect(tray.get_by_role("button", name="打开主窗口", exact=True)).to_be_visible()
-        expect(page.get_by_role("heading", name="通用")).to_be_visible()
+        expect(page.get_by_role("heading", name="通用设置")).to_be_visible()
     finally:
         tray.close()
 
@@ -902,12 +906,45 @@ def check_app_updates(page, capture):
     dialog.get_by_role("button", name="安装并重启").click()
     expect(panel.get_by_role("alert")).to_contain_text("安装失败")
     assert page.evaluate("calls.filter(c => c === 'install_app_update').length") == 1
-    page.get_by_role("button", name="通用", exact=True).click()
+    page.get_by_role("button", name="通用设置", exact=True).click()
     panel.get_by_label("语言", exact=True).select_option("en")
+    expect(page.get_by_role("heading", name="General Settings", exact=True)).to_be_visible()
+    check_sidebar_labels(page.locator("aside.hig-sidebar"))
     page.get_by_role("button", name="App Updates", exact=True).click()
     expect(page.get_by_role("main", name="Settings content").get_by_role("alert")).to_contain_text("Installation failed")
     capture("app-update-english")
     page.evaluate("localStorage.removeItem('nodalroute.language')")
+
+
+def check_proxy_info_mode(page):
+    def open_options():
+        page.goto("https://app.test/")
+        expect(page.get_by_text("NodalRoute 待机中", exact=True)).to_be_visible()
+        page.evaluate('window.chainNodes = [{type:"trojan", tag:"Sample"}]')
+        page.keyboard.press("Meta+2")
+        expect(page.get_by_text("Sample", exact=True)).to_be_visible()
+        page.get_by_role("button", name="显示与排序选项").click()
+
+    compact = page.get_by_role("menuitemradio", name="简洁信息")
+    detailed = page.get_by_role("menuitemradio", name="详细信息")
+    protocol = page.get_by_text("Trojan", exact=True)
+    open_options()
+    expect(compact).to_be_checked()
+    expect(protocol).to_have_count(0)
+    detailed.click()
+    expect(protocol).to_be_visible()
+    open_options()
+    expect(detailed).to_be_checked()
+    expect(protocol).to_be_visible()
+    compact.click()
+    expect(protocol).to_have_count(0)
+
+
+def check_sidebar_labels(sidebar):
+    overflow = sidebar.locator("nav button").evaluate_all("""buttons => buttons
+        .filter(el => el.scrollWidth > el.clientWidth || el.scrollHeight > el.clientHeight)
+        .map(el => el.innerText)""")
+    assert not overflow, overflow
 
 
 def check_workspace_layout(page):
@@ -915,7 +952,8 @@ def check_workspace_layout(page):
     page.goto("https://app.test/")
     divider = page.get_by_role("separator", name="调整侧栏宽度")
     sidebar = page.locator("aside.hig-sidebar")
-    expect(sidebar).to_have_css("width", "152px")
+    expect(sidebar).to_have_css("width", "176px")
+    check_sidebar_labels(sidebar)
     for current, available in [("1.0.10", "1.0.11"), ("1.10.10", "1.10.11")]:
         page.evaluate("([current, version]) => setUpdate({current, version, phase:'available'})", [current, available])
         version = sidebar.get_by_role("button", name=f"当前版本 · {current} · 可更新至 {available}")
@@ -924,7 +962,7 @@ def check_workspace_layout(page):
             text = sidebar.get_by_text(label, exact=True)
             expect(text).to_be_visible()
             assert text.evaluate("el => el.scrollWidth <= el.clientWidth"), label
-    page.mouse.move(152, 240)
+    page.mouse.move(sidebar.bounding_box()["width"], 240)
     page.mouse.down()
     page.mouse.move(280, 240, steps=4)
     page.mouse.up()
@@ -955,12 +993,18 @@ def check_workspace_layout(page):
     divider.press("ArrowLeft")
     expect(sidebar).to_have_css("width", "272px")
     divider.press("Home")
-    expect(sidebar).to_have_css("width", "152px")
+    expect(sidebar).to_have_css("width", "176px")
     divider.press("End")
     expect(sidebar).to_have_css("width", "320px")
     divider.dblclick()
-    expect(sidebar).to_have_css("width", "152px")
+    expect(sidebar).to_have_css("width", "176px")
     page.set_viewport_size({"width": 880, "height": 600})
+    expect(sidebar.get_by_role("button", name="通用设置", exact=True)).to_be_visible()
+    sidebar.get_by_role("button", name="虚拟网卡 TUN", exact=True).click()
+    check_sidebar_labels(sidebar)
+    sidebar.get_by_role("button", name="通用设置", exact=True).click()
+    expect(page.get_by_role("heading", name="通用设置", exact=True)).to_be_visible()
+    check_sidebar_labels(sidebar)
 
 
 def smoke(page):
@@ -977,6 +1021,7 @@ def smoke(page):
     def nav(key):
         page.keyboard.press("Meta+" + key)
 
+    check_proxy_info_mode(page)
     check_workspace_layout(page)
     check_app_updates(page, capture)
     check_exit_guard(page, capture)
@@ -989,6 +1034,22 @@ def smoke(page):
     download = page.get_by_role("button", name="下载官方内核", exact=True)
     importing = page.get_by_role("button", name="导入配置", exact=True)
     start = page.get_by_role("button", name="启动代理", exact=True)
+    page.goto("https://app.test/?pins")
+    expect(page.get_by_text("NodalRoute 待机中", exact=True)).to_be_visible()
+    nav("3")
+    page.get_by_text("线路 1", exact=True).click()
+    activation = page.get_by_role("dialog", name="启用此配置")
+    expect(activation).to_contain_text("核对证书和服务器名称")
+    activation.get_by_role("button", name="取消").click()
+    expect(activation).to_have_count(0)
+    nav("4")
+    picker = page.get_by_label("选择生效预览配置")
+    picker.select_option("p1")
+    expect(page.get_by_text("这里显示的是离线模板", exact=False)).to_be_visible()
+    expect(page.get_by_role("button", name="复制 JSON", exact=True)).to_have_count(0)
+    picker.select_option("p0")
+    expect(page.get_by_role("button", name="复制 JSON", exact=True)).to_be_visible()
+
     page.goto("https://app.test/?setup")
     expect(download).to_be_enabled()
     expect(importing).to_be_enabled()
@@ -1062,6 +1123,7 @@ def smoke(page):
     assert count("fetch_fixture") == 0
     preview.get_by_role("button", name="拉取并预览").click()
     expect(preview.get_by_role("button", name="跳过不支持项并保存")).to_be_visible()
+    expect(preview).to_contain_text("已保留全部 AnyTLS 节点并强制校验证书")
     assert count("fetch_fixture") == 1
     capture("subscription-preview")
     page.keyboard.press("Escape")
@@ -1430,7 +1492,7 @@ def smoke(page):
     search.fill("webdav")
     settings.get_by_label("WebDAV 密码").fill("test-draft")
     sidebar.get_by_role("button", name="同步与备份").click()
-    sidebar.get_by_role("button", name="通用").click()
+    sidebar.get_by_role("button", name="通用设置").click()
     login.click()
     back.click()
     expect(dialog).to_be_visible()
@@ -1467,7 +1529,7 @@ def smoke(page):
     page.get_by_role("button", name="手动指定").click()
     expect(settings.get_by_label("内核路径")).to_be_visible()
     settings.get_by_label("内核路径").fill("/tmp/example/sing-box")
-    sidebar.get_by_role("button", name="通用").click()
+    sidebar.get_by_role("button", name="通用设置").click()
     sidebar.get_by_role("button", name="内核管理").click()
     expect(settings.get_by_label("内核路径")).to_have_value("/tmp/example/sing-box")
     back.click()

@@ -164,6 +164,34 @@ fn check_change(old: &Value, new: &Value, settings: &AppSettings) -> RouteResult
     }
     let before = tags(old);
     let after = tags(new);
+    // A scheduled refresh must not remove a pin, or authorise a new direct
+    // probe destination by changing both the tag and address in one update.
+    let pinned = |doc: &Value| {
+        doc["outbounds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|node| source::pending_pin(node).is_some())
+            .map(|node| {
+                (
+                    node["tag"].as_str().unwrap_or_default().to_owned(),
+                    serde_json::json!([
+                        node["type"],
+                        node["server"],
+                        node["server_port"],
+                        node["tls"],
+                        node["detour"],
+                        node["obfs"]
+                    ]),
+                )
+            })
+            .collect::<HashMap<_, _>>()
+    };
+    if pinned(old) != pinned(new) {
+        return Err(fail(
+            "Pinned certificate or probe target changed. Review as a new profile.",
+        ));
+    }
     for defaults in [false, true] {
         let current = direct_paths(&before, defaults);
         let proposed = direct_paths(&after, defaults);
@@ -301,6 +329,7 @@ fn record_failure(p: &mut ProfileMeta, reason: &str) {
 }
 
 struct Candidate {
+    pins: pinning::Verified,
     output: CompilationOutput,
     raw: String,
     old: Value,
@@ -361,7 +390,7 @@ impl Orchestrator {
             return Err(fail("Refresh already in progress"));
         }
         let _flight = Flight(&self.refreshes, id.into());
-        let (profile, paths, settings, overrides, version, proxy, was_running) = {
+        let (profile, paths, settings, overrides, version, proxy, was_running, was_active) = {
             let g = self.data.read().await;
             let p = g.profile(id)?.clone();
             if !p.has_remote_url {
@@ -389,6 +418,7 @@ impl Orchestrator {
                 stamp(&g, id)?,
                 proxy,
                 active || tun,
+                active,
             )
         };
         let account = format!("sub-url-{id}");
@@ -408,7 +438,7 @@ impl Orchestrator {
             let kind = profile.source_kind;
             let skip = profile.skip_unsupported;
             let can_fast_path = profile.source_checked && profile.migration_notice.is_none();
-            let result = tokio::task::spawn_blocking(move || {
+            let mut result = tokio::task::spawn_blocking(move || {
                 if singbox_compiler::detect_source_kind(&fetched.body)? != kind {
                     return Err(fail(
                         "Subscription format changed. Review as a new profile.",
@@ -439,6 +469,7 @@ impl Orchestrator {
                 check_change(&old, &output.compiled_json, &settings)?;
                 Ok(Prepared::Changed {
                     candidate: Box::new(Candidate {
+                        pins: Default::default(),
                         output,
                         raw,
                         old,
@@ -449,6 +480,15 @@ impl Orchestrator {
             })
             .await
             .map_err(|_| fail("Subscription compilation failed"))??;
+            // Never probe inactive sources. Bind network evidence to the candidate
+            // before acquiring the writer lock and rechecking the route epoch.
+            if was_active
+                && let Prepared::Changed { candidate, .. } = &mut result
+                && candidate.old != candidate.output.compiled_json
+            {
+                candidate.pins =
+                    pinning::Verified::prepare(&candidate.output.compiled_json).await?;
+            }
             Ok((url, result))
         }
         .await;
@@ -671,6 +711,7 @@ impl Orchestrator {
         .await
         .map_err(|_| fail("Runtime compilation failed"))??;
         let output = managed_rules::resolve(paths, id, output, None)?;
+        let output = pinning::offline_check(output)?;
         let mut plan = exit_protection::Plan::prepare(&output.compiled_json, policy, tun);
         let temp =
             tempfile::tempdir_in(&paths.run_dir).map_err(|_| fail("Cannot stage preflight"))?;
@@ -710,7 +751,7 @@ impl Orchestrator {
             // switch_profile_locked performs runtime injection, rule resolution,
             // guard installation and preflight before touching runtime or LKG.
             if active {
-                self.switch_profile_locked(id, None, Some(candidate.raw.clone()))
+                self.switch_profile_locked(id, None, Some((candidate.raw.clone(), candidate.pins)))
                     .await
                     .map_err(|err| {
                         let mut e = fail("Candidate preflight or activation failed");
@@ -734,6 +775,8 @@ impl Orchestrator {
             g.edit_profile(id, |p| {
                 p.last_updated_at = Some(Utc::now());
                 p.source_checked = true;
+                p.source_revision = imports::SOURCE_REVISION;
+                p.requires_certificate_probe = pinning::required(&candidate.output.compiled_json);
                 p.migration_notice = None;
                 if !active && candidate.old != candidate.output.compiled_json {
                     p.last_compiled_hash = Some(candidate.output.sha256.clone())
@@ -792,6 +835,30 @@ impl Orchestrator {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn refresh_never_retargets_a_direct_certificate_probe_or_drops_a_pin() {
+        let settings = AppSettings::default();
+        let old = json!({"outbounds":[{"tag":"a","type":"hysteria2","server":"example.org","server_port":443,"tls":{"enabled":true,"certificate":"nodalroute-cert-sha256:leaf:aa","server_name":"example.org"}}]});
+        check_change(&old, &old, &settings).unwrap();
+        for (pointer, value) in [
+            ("/type", json!("anytls")),
+            ("/server", json!("elsewhere.example.org")),
+            ("/server_port", json!(444)),
+            ("/tls/server_name", json!("other.example.org")),
+            ("/tls/certificate", json!("nodalroute-cert-sha256:leaf:bb")),
+            ("/tls/certificate", Value::Null),
+        ] {
+            let mut new = old.clone();
+            let node = &mut new["outbounds"][0];
+            *node.pointer_mut(pointer).unwrap() = value;
+            assert!(check_change(&old, &new, &settings).is_err());
+            new["outbounds"][0]["tag"] = json!("renamed");
+            new["outbounds"][0]["server_port"] = json!(444);
+            assert!(check_change(&new, &old, &settings).is_err());
+            assert!(check_change(&old, &new, &settings).is_err());
+        }
+    }
 
     #[test]
     fn refresh_cannot_introduce_a_direct_path_through_an_alias_or_default() {

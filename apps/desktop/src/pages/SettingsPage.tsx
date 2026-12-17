@@ -26,7 +26,7 @@ type Props = KernelProps & {
 };
 
 const categories = ([
-  { group: "应用", id: "general", title: "通用", icon: Settings2, keywords: "偏好设置 外观 主题 浅色 明亮 深色 黑暗 语言 中英文 简体中文 启动与退出 登录 自动运行内核 还原系统代理 日志级别 诊断报告 general log" },
+  { group: "应用", id: "general", title: "通用设置", icon: Settings2, keywords: "偏好设置 外观 主题 浅色 明亮 深色 黑暗 语言 中英文 简体中文 启动与退出 登录 自动运行内核 还原系统代理 日志级别 诊断报告 general log" },
   { group: "应用", id: "updates", title: "应用更新", icon: ArrowDownCircle, keywords: "NodalRoute 升级 版本 关于 下载 检查更新 自动更新 安装 重启 GitHub" },
   { group: "应用", id: "kernel", title: "内核管理", icon: Cpu, keywords: "sing-box singbox 版本 下载 检查更新 自动更新 回退 注册 手动指定 本地路径 kernel" },
   { group: "应用", id: "evaluation", title: "网络评估", icon: Activity, keywords: "连接健康监测 圆环 AI 自动评估周期 测速地址 URL 超时时间 IP 威胁情报 密钥 API Key ipapi.is AbuseIPDB" },

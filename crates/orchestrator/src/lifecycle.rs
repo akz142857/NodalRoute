@@ -67,9 +67,21 @@ impl Orchestrator {
         &self,
         profile_id: &str,
         proposed: Option<&managed_rules::Record>,
-        candidate_raw: Option<String>,
+        candidate_raw: Option<(String, pinning::Verified)>,
     ) -> RouteResult<RuntimeSnapshot> {
-        let (kernel_rec, source_kind, raw, overrides, settings, paths, current_mode, own_mixed_port) = {
+        let (candidate_raw, verified) = candidate_raw
+            .map(|(raw, pins)| (Some(raw), Some(pins)))
+            .unwrap_or_default();
+        let (
+            kernel_rec,
+            source_kind,
+            raw,
+            overrides,
+            settings,
+            paths,
+            current_mode,
+            own_mixed_port,
+        ) = {
             let mut guard = self.data.write().await;
             // Invariant I22: Never start a user-mode kernel while root TUN is active,
             // installing, or residual — prevents dual-kernel split-brain & routing loops.
@@ -161,6 +173,10 @@ impl Orchestrator {
         .map_err(|e| RouteError::new(FailureStage::CompileOverride, e.to_string()))??;
 
         let compiled = managed_rules::resolve(&paths, profile_id, compiled, proposed)?;
+        let compiled = match verified {
+            Some(pins) => pins.apply(compiled)?,
+            None => pinning::resolve(compiled).await?,
+        };
         let bin_path = PathBuf::from(&kernel_rec.path);
         let policy = self.data.read().await.exit.policy.clone();
         let mut plan = exit_protection::Plan::prepare(&compiled.compiled_json, policy, false);
@@ -294,19 +310,42 @@ impl Orchestrator {
         mode: RoutingMode,
     ) -> RouteResult<(ManagedKernelProcess, exit_protection::Plan)> {
         let fail = |e: String| RouteError::new(FailureStage::Rollback, e);
-        let expected = self
-            .data
-            .read()
-            .await
-            .profile(id)?
-            .last_known_good_hash
-            .clone();
+        let profile = self.data.read().await.profile(id)?.clone();
+        let expected = profile.last_known_good_hash;
         let bytes = std::fs::read(paths.profile_lkg_path(id)).map_err(|e| fail(e.to_string()))?;
         let actual = hex::encode(Sha256::digest(&bytes));
         if expected.as_ref() != Some(&actual) {
             return Err(fail("Last known good configuration digest mismatch".into()));
         }
         let mut doc: Value = serde_json::from_slice(&bytes).map_err(|e| fail(e.to_string()))?;
+        if profile.source_kind != SourceKind::SingBoxJson {
+            let blocked = || fail("旧配置无法保证证书校验或缺少代理节点，请重新启用订阅。".into());
+            if singbox_compiler::source::proxy_count(&doc) == 0
+                || doc["outbounds"].as_array().is_some_and(|obs| {
+                    obs.iter().any(|o| {
+                        o["type"] == "anytls"
+                            && (o["tls"]["enabled"] != true || o["tls"]["insecure"] == true)
+                    })
+                })
+            {
+                return Err(blocked());
+            }
+            if profile.requires_certificate_probe
+                || !profile.source_checked
+                || profile.migration_notice.is_some()
+            {
+                let path = paths.profile_raw_path(id);
+                doc = tokio::task::spawn_blocking(move || {
+                    let raw = std::fs::read_to_string(path).ok()?;
+                    let template = imports::translated(&raw, profile.source_kind).ok()??;
+                    pinning::rollback_matches(&template, &doc).then_some(doc)
+                })
+                .await
+                .ok()
+                .flatten()
+                .ok_or_else(blocked)?;
+            }
+        }
         managed_rules::verify_rollback(paths, id, &doc)?;
         let allow_lan = doc["inbounds"]
             .as_array()

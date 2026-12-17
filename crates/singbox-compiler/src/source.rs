@@ -256,6 +256,55 @@ pub fn detect_source_kind(raw: &str) -> RouteResult<SourceKind> {
     ))
 }
 
+/// Deliberately invalid as a PEM trust store until the orchestrator has
+/// authenticated the peer's DER. Offline compilation must never emit a
+/// usable unpinned outbound, even when handed to an older sing-box.
+pub const PIN_PREFIX: &str = "nodalroute-cert-sha256:";
+
+pub(crate) fn certificate_pin(value: &str, allow_ca: bool) -> Result<String, &'static str> {
+    let text = value.trim();
+    let bad = "invalid certificate SHA-256 fingerprint";
+    if text.len() != 64 && !(text.len() == 95 && text.split(':').all(|v| v.len() == 2)) {
+        return Err(bad);
+    }
+    let hex = text.replace(':', "");
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(bad);
+    }
+    let mode = if allow_ca { "clash" } else { "leaf" };
+    Ok(format!("{PIN_PREFIX}{mode}:{}", hex.to_ascii_lowercase()))
+}
+
+pub fn pending_pin(ob: &Value) -> Option<&str> {
+    ob.get("tls")?
+        .get("certificate")?
+        .as_str()?
+        .strip_prefix(PIN_PREFIX)
+}
+
+// Only allocate this snapshot when an override could modify a translated node.
+// Chain settings are applied first. The final graph check rejects duplicate tags.
+pub(crate) fn tls_policy(
+    doc: &Value,
+    kind: SourceKind,
+) -> std::collections::BTreeMap<String, Value> {
+    doc["outbounds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|ob| {
+            let tag = ob["tag"].as_str().unwrap_or_default();
+            if pending_pin(ob).is_some() {
+                Some((tag.to_owned(), ob.clone()))
+            } else if kind != SourceKind::SingBoxJson && ob["type"] == "anytls" {
+                Some((tag.to_owned(), ob["tls"].clone()))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 pub fn proxy_count(doc: &Value) -> usize {
     doc["outbounds"]
         .as_array()
@@ -306,7 +355,7 @@ pub(crate) fn validate_node(ob: &mut Value) -> Result<bool, &'static str> {
         return Err("invalid host or port");
     }
     match ob["type"].as_str() {
-        Some("trojan" | "hysteria2" | "shadowsocks") => {
+        Some("trojan" | "hysteria2" | "anytls" | "shadowsocks") => {
             if ob["password"].as_str().is_none_or(str::is_empty) {
                 return Err("missing password");
             }

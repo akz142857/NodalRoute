@@ -96,6 +96,7 @@ export interface ProfileMeta {
   wrapped?: boolean;
   pending_activation?: boolean;
   migration_notice?: string | null;
+  requires_certificate_probe?: boolean;
   download_via_proxy?: boolean | null;
   refresh_notice?: string | null;
   refresh_paused?: boolean;
@@ -149,6 +150,7 @@ export interface ConfigDiffItem {
 }
 
 export interface CompilationOutput {
+  requires_certificate_probe?: boolean;
   compiled_json: unknown;
   compiled_pretty: string;
   sha256: string;

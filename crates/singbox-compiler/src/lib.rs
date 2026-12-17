@@ -113,6 +113,12 @@ pub fn compile_profile(
     // Apply structured settings (log level, DNS override/FakeIP/Hosts, Sniff exclusions)
     apply_structured_settings(&mut doc, settings, &mut injected_rules)?;
 
+    // A reserved certificate marker authorises a direct TLS probe on activation.
+    // It can only originate in the typed importers, never in JSON or a script.
+    let protected = overrides
+        .iter()
+        .any(|o| o.enabled)
+        .then(|| source::tls_policy(&doc, source_kind));
     // Apply enabled overrides in deterministic order: Global first, then Profile-specific.
     let mut ordered: Vec<&OverrideLayer> = overrides.iter().filter(|o| o.enabled).collect();
     ordered.sort_by_key(|o| {
@@ -190,6 +196,21 @@ pub fn compile_profile(
         && let Some(outbounds) = doc["outbounds"].as_array()
     {
         source::validate_graph(outbounds)?;
+    }
+    if source_kind == SourceKind::SingBoxJson
+        && doc["outbounds"]
+            .as_array()
+            .is_some_and(|obs| obs.iter().any(|ob| source::pending_pin(ob).is_some()))
+    {
+        return Err(source::invalid(
+            "Reserved certificate marker in native configuration",
+        ));
+    }
+    if protected.is_some_and(|policy| policy != source::tls_policy(&doc, source_kind)) {
+        return Err(RouteError::new(
+            FailureStage::SchemaGuard,
+            "Overrides cannot change pinned Hysteria2 or AnyTLS security settings",
+        ));
     }
     chain::check_result(&doc, &settings.chain_proxies, &mut warnings);
     if doc.get("outbounds").is_some() && diff_and_guard::verify_referential_integrity(&doc).is_err()
@@ -2467,7 +2488,7 @@ rules:
     }
 
     #[test]
-    fn hysteria2_blocks_unsupported_cert_pin_and_preserves_modern_http_client() {
+    fn hysteria2_preserves_cert_pin_and_modern_http_client() {
         let yaml = r#"
 proxies:
   - name: SG-02
@@ -2490,25 +2511,6 @@ rules:
   - GEOSITE,cn,DIRECT
   - MATCH,Proxy
 "#;
-        assert!(
-            compile_profile(
-                "pin",
-                yaml,
-                SourceKind::ClashYaml,
-                &[],
-                &AppSettings::default(),
-                None,
-                None
-            )
-            .unwrap_err()
-            .message
-            .contains("fingerprint")
-        );
-        let yaml = &yaml
-            .lines()
-            .filter(|s| !s.contains("fingerprint:"))
-            .collect::<Vec<_>>()
-            .join("\n");
         let out = compile_profile(
             "hy2-fp",
             yaml,
@@ -2525,6 +2527,10 @@ rules:
             .iter()
             .find(|o| o["tag"] == "SG-02")
             .unwrap();
+        assert_eq!(
+            source::pending_pin(sg),
+            Some("clash:aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899")
+        );
         assert!(sg["tls"].get("insecure").is_none());
         let rs = &out.compiled_json["route"]["rule_set"][0];
         assert_eq!(rs["http_client"]["detour"], "Proxy");

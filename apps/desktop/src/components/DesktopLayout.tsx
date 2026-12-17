@@ -15,7 +15,7 @@ function loadWidth() {
 
 // Keep resize updates local so dragging doesn't re-render the mounted workspaces.
 export function DesktopLayout({ children }: { children: ReactNode }) {
-  const min = useLanguage() === "en" ? 188 : 152;
+  const min = useLanguage() === "en" ? 188 : 176;
   const [max, setMax] = useState(maxWidth);
   const [preferred, setPreferred] = useState(loadWidth);
   const [drag, setDrag] = useState<{ id: number; offset: number; width: number } | null>(null);

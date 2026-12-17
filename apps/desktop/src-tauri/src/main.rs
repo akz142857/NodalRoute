@@ -176,16 +176,23 @@ async fn refresh_override(
         .map_err(Into::into)
 }
 
+#[derive(Serialize)]
+struct CompilationPreview {
+    #[serde(flatten)]
+    output: CompilationOutput,
+    requires_certificate_probe: bool,
+}
+
 #[tauri::command]
 async fn preview_compile(
     state: State<'_, AppState>,
     profile_id: String,
-) -> CmdResult<CompilationOutput> {
-    state
-        .orch
-        .preview_compile(&profile_id)
-        .await
-        .map_err(Into::into)
+) -> CmdResult<CompilationPreview> {
+    let output = state.orch.preview_compile(&profile_id).await?;
+    Ok(CompilationPreview {
+        requires_certificate_probe: orchestrator::pinning::required(&output.compiled_json),
+        output,
+    })
 }
 
 #[tauri::command]

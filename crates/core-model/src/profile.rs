@@ -36,6 +36,11 @@ pub struct ProfileMeta {
     pub pending_activation: bool,
     #[serde(default)]
     pub source_checked: bool,
+    /// Changes in protocol handling must invalidate previously cached verdicts.
+    #[serde(default)]
+    pub source_revision: u8,
+    #[serde(default)]
+    pub requires_certificate_probe: bool,
     pub migration_notice: Option<String>,
     #[serde(default)]
     pub skip_unsupported: bool,

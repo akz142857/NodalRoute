@@ -146,3 +146,7 @@ export function initializeInterface() {
     if (event.key === null || event.key === appearanceKey || event.key === languageKey || event.key === experienceKey) restore();
   });
 }
+
+export function formatCompilationWarning(entry: string): string {
+  return entry === "Proxy TLS verification enforced for AnyTLS" ? tr("已保留全部 AnyTLS 节点并强制校验证书。若连接失败，请切换到证书有效的节点。") : entry;
+}

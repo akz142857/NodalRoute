@@ -1,10 +1,13 @@
 // UI copy only. Keep subscription content, logs and protocol values verbatim.
 export const english = {
+  "这里显示的是离线模板。启用订阅时会验证证书指纹。如需导出可运行的配置，请使用 nodalroute compile 并指定 --verify-pins。": "This offline template requires certificate verification on activation. To export a runnable configuration, use nodalroute compile with --verify-pins.",
   "点击卡片确认启用 · 右键查看更多操作": "Click a profile to confirm activation · Right-click for more",
   "支持 Clash YAML、sing-box JSON 和节点链接。保存后可单独启用。": "Import Clash YAML, sing-box JSON or node links. Activate a saved profile separately.",
   "仅用于新导入。已有订阅按各自的下载路径刷新。": "For new imports only. Each subscription uses its own download path.",
   "请单独刷新「{0}」并确认节点切换。": "Refresh “{0}” individually to confirm a node change.",
-  "请在「编辑源码」中移除不兼容的节点，或向服务商索取新版配置。不要关闭证书校验。": "Use Edit Source to remove affected nodes or request an updated profile. Keep certificate verification on.",
+  "当前版本无法解析此配置，原订阅已保留。请刷新订阅或联系服务商核对以下内容。": "This version cannot parse the profile. Your subscription is preserved. Refresh it or check the following details with your provider.",
+  "启用或更新运行中的配置时，将直连指定了证书指纹的节点，核对证书和服务器名称。Hysteria2 使用 UDP，AnyTLS 使用 TCP。校验失败会保留原配置。": "Starting or updating a running profile contacts pinned servers directly to verify certificate fingerprints and names. Hysteria2 uses UDP and AnyTLS uses TCP. Failed checks preserve the previous configuration.",
+  "已保留全部 AnyTLS 节点并强制校验证书。若连接失败，请切换到证书有效的节点。": "All AnyTLS nodes are retained with certificate verification enabled. If a connection fails, choose a node with a valid certificate.",
   "请先在内核管理中选择可用内核": "Choose an available core in Core Management first.",
   "已保存，未启用": "Saved, inactive",
   "订阅已更新，共 {0} 个节点": "Updated subscription with {0} nodes",
@@ -1551,7 +1554,7 @@ export const english = {
   "当前策略组无可用节点（可在右上角关闭「隐藏不可用节点」）": "No available nodes. Try turning off Hide unavailable nodes.",
   "当前配置中未解析出可展示的策略组或代理节点，请前往「分流覆写」页检查编译后的 sing-box JSON 与告警。": "No groups or nodes found. Check the compiled sing-box JSON and warnings in Route Overrides.",
   "应用": "App",
-  "通用": "General",
+  "通用设置": "General Settings",
   "偏好设置 外观 主题 浅色 明亮 深色 黑暗 语言 中英文 简体中文 启动与退出 登录 自动运行内核 还原系统代理 日志级别 诊断报告 general log": "preferences launch startup quit login automatic core restore system proxy log level diagnostics general appearance theme color light dark language English Chinese",
   "内核管理": "Core",
   "sing-box singbox 版本 下载 检查更新 自动更新 回退 注册 手动指定 本地路径 kernel": "sing-box singbox version download check updates automatic rollback register local file path kernel",

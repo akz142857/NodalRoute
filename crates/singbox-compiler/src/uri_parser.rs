@@ -7,7 +7,7 @@ use core_model::RouteResult;
 use serde_json::{Map, Value, json};
 
 /// Parses a plain or Base64-encoded list of node URIs
-/// (`vless://`, `vmess://`, `hy2://`, `hysteria2://`, `ss://`, `trojan://`, `tuic://`, `socks5://`)
+/// (`vless://`, `vmess://`, `hy2://`, `hysteria2://`, `ss://`, `trojan://`, `anytls://`, `tuic://`, `socks5://`)
 /// into a complete `sing-box` 1.13+ JSON skeleton with deduplicated outbound tags (Invariant I1).
 pub fn parse_uri_subscription(raw: &str) -> RouteResult<(Value, Vec<String>)> {
     let review = scan(raw, false)?;
@@ -140,8 +140,7 @@ fn scan(raw: &str, keep_text: bool) -> RouteResult<UriReview> {
             unsupported = true;
             Err(format!("Line {n}: unsupported Hysteria v1"))
         } else if raw_scheme.eq_ignore_ascii_case("anytls") {
-            unsupported = true;
-            Err(format!("Line {n}: unsupported AnyTLS"))
+            parse_typed_uri(Scheme::AnyTls, rest, n)
         } else if raw_scheme.eq_ignore_ascii_case("http")
             || raw_scheme.eq_ignore_ascii_case("https")
         {
@@ -253,6 +252,7 @@ enum Scheme {
     Vless,
     Trojan,
     Hysteria2,
+    AnyTls,
     Tuic,
     Socks,
 }
@@ -263,6 +263,7 @@ impl Scheme {
             Self::Vless => "vless",
             Self::Trojan => "trojan",
             Self::Hysteria2 => "hy2",
+            Self::AnyTls => "anytls",
             Self::Tuic => "tuic",
             Self::Socks => "socks5",
         }
@@ -277,6 +278,7 @@ struct UriParams<'a> {
     pbk: Option<Cow<'a, str>>,
     sid: Option<Cow<'a, str>>,
     fp: Option<Cow<'a, str>>,
+    pin: Option<Cow<'a, str>>,
     alpn: Option<Cow<'a, str>>,
     flow: Option<Cow<'a, str>>,
     security: Option<Cow<'a, str>>,
@@ -390,9 +392,10 @@ fn parse_query_params<'a>(raw: &'a str, n: usize) -> Result<UriParams<'a>, Strin
             || key.eq_ignore_ascii_case("fingerprint")
             || key.eq_ignore_ascii_case("certsha256")
         {
-            return Err(format!(
-                "Line {n}: certificate pinSHA256/fingerprint unsupported"
-            ));
+            if val.is_empty() {
+                return Err(format!("Line {n}: empty certificate pin"));
+            }
+            set_param(&mut p.pin, val, n)?;
         } else if key.eq_ignore_ascii_case("plugin") || key.eq_ignore_ascii_case("plugin-opts") {
             return Err(format!("Line {n}: unsupported plugin"));
         }
@@ -494,10 +497,21 @@ fn parse_authority<'a>(
 }
 
 fn parse_typed_uri(scheme: Scheme, rest: &str, index: usize) -> Result<(Value, bool), String> {
-    let default_port = (scheme == Scheme::Hysteria2).then_some(443);
+    let default_port = matches!(scheme, Scheme::Hysteria2 | Scheme::AnyTls).then_some(443);
     let auth = parse_authority(rest, default_port, index)?;
     let q = parse_query_params(auth.query, index)?;
 
+    if q.pin.is_some() && (!matches!(scheme, Scheme::Hysteria2 | Scheme::AnyTls) || q.fp.is_some())
+    {
+        return Err(format!(
+            "Line {index}: unsupported or conflicting certificate pin"
+        ));
+    }
+    if scheme == Scheme::AnyTls
+        && (q.obfs.is_some() || q.obfs_password.is_some() || q.flow.is_some() || q.xtls.is_some())
+    {
+        return Err(format!("Line {index}: unsupported AnyTLS options"));
+    }
     let sec_raw = q.security.as_deref().unwrap_or("");
     let sec = if sec_raw.is_empty() {
         if q.pbk.is_some() {
@@ -549,8 +563,10 @@ fn parse_typed_uri(scheme: Scheme, rest: &str, index: usize) -> Result<(Value, b
             || q.encryption
                 .as_deref()
                 .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))))
-        || (matches!(scheme, Scheme::Trojan | Scheme::Hysteria2 | Scheme::Tuic)
-            && (sec == "none" || tls_flag_false))
+        || (matches!(
+            scheme,
+            Scheme::Trojan | Scheme::AnyTls | Scheme::Hysteria2 | Scheme::Tuic
+        ) && (sec == "none" || tls_flag_false))
     {
         return Err(format!("Line {index}: unsupported or conflicting security"));
     }
@@ -627,12 +643,12 @@ fn parse_typed_uri(scheme: Scheme, rest: &str, index: usize) -> Result<(Value, b
             }
             true
         }
-        Scheme::Trojan => {
+        Scheme::Trojan | Scheme::AnyTls => {
             let password = decode_user_pass(auth.username, auth.password);
             if password.is_empty() {
                 return Err(format!("Line {index}: missing password"));
             }
-            ob.insert("type".into(), Value::String("trojan".into()));
+            ob.insert("type".into(), Value::String(scheme.tag_prefix().into()));
             ob.insert("tag".into(), Value::String(tag));
             ob.insert("server".into(), Value::String(auth.host.into()));
             ob.insert("server_port".into(), Value::from(auth.port));
@@ -693,7 +709,11 @@ fn parse_typed_uri(scheme: Scheme, rest: &str, index: usize) -> Result<(Value, b
         if let Some(sni) = q.sni.as_deref() {
             tls.insert("server_name".into(), Value::String(sni.into()));
         }
-        if insecure {
+        if let Some(pin) = q.pin.as_deref() {
+            let certificate =
+                source::certificate_pin(pin, false).map_err(|e| format!("Line {index}: {e}"))?;
+            tls.insert("certificate".into(), Value::String(certificate));
+        } else if insecure && scheme != Scheme::AnyTls {
             tls.insert("insecure".into(), Value::Bool(true));
         }
         if let Some(alpn) = q.alpn.as_deref() {
@@ -768,7 +788,7 @@ fn parse_ss_uri_checked(rest: &str, index: usize) -> Result<(Value, bool), Strin
             || q.security
                 .as_deref()
                 .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"));
-        if wants_tls || q.obfs.is_some() || q.pbk.is_some() || q.sid.is_some() {
+        if wants_tls || q.pin.is_some() || q.obfs.is_some() || q.pbk.is_some() || q.sid.is_some() {
             return Err(format!("Line {index}: unsupported SS security"));
         }
         if q.ty

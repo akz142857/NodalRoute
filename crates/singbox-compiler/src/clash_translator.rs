@@ -36,6 +36,7 @@ pub fn translate_clash_yaml(yaml_text: &str) -> RouteResult<(Value, ClashTransla
     // 1. Outbounds: proxies (deduplicated) + proxy-groups + direct
     let raw_proxies = mapping.get("proxies").and_then(|v| v.as_sequence());
     let est_proxies = raw_proxies.map_or(0, Vec::len);
+    let mut warned_anytls = false;
     let mut outbounds: Vec<Value> = Vec::with_capacity(est_proxies + 16);
     let mut known_tags: HashSet<String> = HashSet::with_capacity(est_proxies + 16);
     let mut tag_counts: HashMap<String, usize> = HashMap::new();
@@ -54,6 +55,16 @@ pub fn translate_clash_yaml(yaml_text: &str) -> RouteResult<(Value, ClashTransla
                             report
                                 .warnings
                                 .push(format!("Proxy {n}: Reality defaults to chrome (uTLS)"));
+                        }
+                        if ob["type"] == "anytls"
+                            && get_bool(p_map, "skip-cert-verify") == Some(true)
+                            && report.warnings.len() < crate::source::MAX_ISSUES
+                            && !warned_anytls
+                        {
+                            report
+                                .warnings
+                                .push("Proxy TLS verification enforced for AnyTLS".into());
+                            warned_anytls = true;
                         }
                         if let Some(raw_tag) = ob.get("tag").and_then(|v| v.as_str()) {
                             if !known_tags.contains(raw_tag) {
@@ -124,6 +135,18 @@ pub fn translate_clash_yaml(yaml_text: &str) -> RouteResult<(Value, ClashTransla
             outbounds.push(ob);
             report.group_count += 1;
         }
+    }
+    // Clash permits its built-in REJECT as a selectable member. A route
+    // action cannot serve as a selector target, so keep a real block outbound.
+    if outbounds.iter().any(|ob| {
+        ob["outbounds"]
+            .as_array()
+            .is_some_and(|xs| xs.iter().any(|m| m == "REJECT"))
+    }) {
+        if !known_tags.insert("REJECT".into()) {
+            return Err(invalid("Ambiguous REJECT group reference"));
+        }
+        outbounds.push(json!({"type":"block", "tag":"REJECT"}));
     }
     outbounds.push(json!({ "type": "direct", "tag": "direct" }));
     let default_proxy_tag = primary_group_tag.unwrap_or(first);
@@ -325,14 +348,35 @@ fn translate_proxy(p: &serde_yaml_ng::Mapping) -> Result<Option<Value>, String> 
     if is_present_nonempty(p, "plugin") || is_present_nonempty(p, "plugin-opts") {
         return Err("unsupported plugin".into());
     }
+    if get_str_ref(p, "ca-str").is_some_and(|s| s.starts_with(crate::source::PIN_PREFIX))
+        || (p_type == "anytls" && is_present_nonempty(p, "ca"))
+    {
+        return Err("invalid certificate source".into());
+    }
+    let mut pin = None;
     for (k, v) in p {
-        if let Some(ks) = k.as_str()
-            && (ks.eq_ignore_ascii_case("fingerprint") || ks.eq_ignore_ascii_case("pinSHA256"))
-            && !matches!(v, YamlValue::Null)
-            && !matches!(v, YamlValue::String(s) if s.trim().is_empty())
+        let Some(key) = k.as_str() else { continue };
+        if !(key.eq_ignore_ascii_case("fingerprint")
+            || key.eq_ignore_ascii_case("pinSHA256")
+            || key.eq_ignore_ascii_case("pin-sha256")
+            || key.eq_ignore_ascii_case("certsha256"))
+            || v.is_null()
+            || v.as_str().is_some_and(|v| v.trim().is_empty())
         {
-            return Err("certificate fingerprint unsupported".into());
+            continue;
         }
+        if !matches!(p_type.as_str(), "hysteria2" | "anytls")
+            || pin.is_some()
+            || ["ca", "ca-str", "client-fingerprint"]
+                .iter()
+                .any(|k| is_present_nonempty(p, k))
+        {
+            return Err("unsupported or conflicting certificate pin".into());
+        }
+        pin = Some(crate::source::certificate_pin(
+            v.as_str().ok_or("invalid certificate pin")?,
+            key.eq_ignore_ascii_case("fingerprint"),
+        )?);
     }
     if let Some(alpn_val) = p.get("alpn")
         && !alpn_val.is_null()
@@ -379,7 +423,9 @@ fn translate_proxy(p: &serde_yaml_ng::Mapping) -> Result<Option<Value>, String> 
     {
         return Err("missing Reality public key or conflicting TLS setting".into());
     }
-    if tls_bool == Some(false) && matches!(p_type.as_str(), "trojan" | "hysteria2" | "tuic") {
+    if tls_bool == Some(false)
+        && matches!(p_type.as_str(), "trojan" | "hysteria2" | "tuic" | "anytls")
+    {
         return Err("conflicting TLS setting".into());
     }
     let sni_a = get_str_ref(p, "sni").filter(|s| !s.is_empty());
@@ -421,6 +467,43 @@ fn translate_proxy(p: &serde_yaml_ng::Mapping) -> Result<Option<Value>, String> 
             }
             obj
         }
+        "anytls" => {
+            let password = get_str(p, "password")
+                .filter(|s| !s.is_empty())
+                .ok_or("AnyTLS missing password")?;
+            let mut tls = build_tls_force(p, true).unwrap();
+            // Keep all nodes, including providers that request insecure TLS.
+            // Such nodes must still pass the normal certificate checks.
+            tls.as_object_mut().unwrap().remove("insecure");
+            if let Some(pin) = pin {
+                tls["certificate"] = Value::String(pin);
+            }
+            let mut obj = json!({"type":"anytls","tag":name,"server":server,"server_port":port,"password":password,"tls":tls});
+            for (key, out) in [
+                ("idle-session-check-interval", "idle_session_check_interval"),
+                ("idle-session-timeout", "idle_session_timeout"),
+                ("min-idle-session", "min_idle_session"),
+            ] {
+                if let Some(v) = p.get(key).filter(|v| !v.is_null()) {
+                    let count = v
+                        .as_u64()
+                        .or_else(|| v.as_str()?.parse().ok())
+                        .ok_or("invalid AnyTLS session option")?;
+                    if key == "min-idle-session" {
+                        if count > 16 {
+                            return Err("AnyTLS idle session limit exceeded".into());
+                        }
+                        obj[out] = json!(count);
+                    } else if count > 0 {
+                        if count > 86400 {
+                            return Err("invalid AnyTLS session duration".into());
+                        }
+                        obj[out] = json!(format!("{count}s"));
+                    }
+                }
+            }
+            obj
+        }
         "hysteria2" => {
             let password =
                 get_str(p, "password").ok_or_else(|| "Hysteria2 missing password".to_string())?;
@@ -446,6 +529,10 @@ fn translate_proxy(p: &serde_yaml_ng::Mapping) -> Result<Option<Value>, String> 
             }
             if let Some(tls) = build_tls_force(p, true) {
                 obj["tls"] = tls;
+            }
+            if let Some(pin) = pin {
+                obj["tls"].as_object_mut().unwrap().remove("insecure");
+                obj["tls"]["certificate"] = Value::String(pin);
             }
             obj
         }
@@ -798,6 +885,78 @@ fn translate_rule(
         return RuleTranslation::Final(map_target(target));
     }
 
+    // Only flatten the non-nested Clash form. Reject unsupported clauses
+    // atomically, since dropping just one would broaden a route or a reject.
+    if r_type == "AND" {
+        let malformed = || RuleTranslation::Skip(Some("Invalid logical rule".into()));
+        let Some((body, target)) = rest.rsplit_once(',') else {
+            return malformed();
+        };
+        let target = target.trim();
+        let Some(mut parts) = body
+            .trim()
+            .strip_prefix('(')
+            .and_then(|v| v.strip_suffix(')'))
+        else {
+            return malformed();
+        };
+        let mut rules = Vec::new();
+        loop {
+            let Some((term, tail)) = parts
+                .trim_start()
+                .strip_prefix('(')
+                .and_then(|v| v.split_once(')'))
+            else {
+                return malformed();
+            };
+            let Some((kind, value)) = term.split_once(',') else {
+                return malformed();
+            };
+            if !matches!(
+                kind.trim().to_ascii_uppercase().as_str(),
+                "NETWORK"
+                    | "DST-PORT"
+                    | "SRC-PORT"
+                    | "GEOIP"
+                    | "DOMAIN"
+                    | "DOMAIN-SUFFIX"
+                    | "DOMAIN-KEYWORD"
+                    | "IP-CIDR"
+                    | "IP-CIDR6"
+                    | "PROCESS-NAME"
+            ) || value.trim().is_empty()
+                || value.contains(['(', ','])
+                || rules.len() >= 64
+            {
+                return malformed();
+            }
+            let RuleTranslation::Rule(mut sub) =
+                translate_rule(&format!("{term},DIRECT"), default_proxy, rule_sets)
+            else {
+                return malformed();
+            };
+            sub.as_object_mut().unwrap().remove("outbound");
+            rules.push(sub);
+            if tail.trim().is_empty() {
+                break;
+            }
+            let Some(next) = tail.trim_start().strip_prefix(',') else {
+                return malformed();
+            };
+            parts = next;
+        }
+        if rules.len() < 2 || target.is_empty() {
+            return malformed();
+        }
+        let mut rule = json!({"type":"logical","mode":"and","rules":rules});
+        if target.eq_ignore_ascii_case("REJECT") || target.eq_ignore_ascii_case("REJECT-DROP") {
+            rule["action"] = json!("reject");
+        } else {
+            rule["outbound"] = json!(map_target(target));
+        }
+        return RuleTranslation::Rule(rule);
+    }
+
     // For DOMAIN-REGEX, regexes may contain commas (e.g. `{1,3}`); split target from the right,
     // peeling optional trailing Clash flags (`no-resolve`, `src`).
     let (payload, raw_target) = if r_type == "DOMAIN-REGEX" {
@@ -849,24 +1008,29 @@ fn translate_rule(
             obj.insert("source_ip_cidr".to_string(), json!([payload]));
         }
         "NETWORK" => {
+            if !matches!(payload.to_ascii_lowercase().as_str(), "udp" | "tcp") {
+                return RuleTranslation::Skip(Some("Invalid network rule".into()));
+            }
             obj.insert("network".to_string(), json!([payload.to_lowercase()]));
         }
-        "DST-PORT" => {
-            if let Some(range) = parse_port_range(payload) {
-                obj.insert("port_range".to_string(), json!([range]));
-            } else if let Ok(p) = payload.parse::<u16>() {
-                obj.insert("port".to_string(), json!([p]));
-            } else {
-                return RuleTranslation::Skip(Some(format!("Invalid DST-PORT rule: {rule_str}")));
+        "DST-PORT" | "SRC-PORT" => {
+            let mut ports = Vec::new();
+            let mut ranges = Vec::new();
+            for item in payload.split('/') {
+                if let Some(range) = parse_port_range(item.trim()) {
+                    ranges.push(range);
+                } else if let Ok(port) = item.trim().parse::<u16>() {
+                    ports.push(port);
+                } else {
+                    return RuleTranslation::Skip(Some("Invalid port rule".into()));
+                }
             }
-        }
-        "SRC-PORT" => {
-            if let Some(range) = parse_port_range(payload) {
-                obj.insert("source_port_range".to_string(), json!([range]));
-            } else if let Ok(p) = payload.parse::<u16>() {
-                obj.insert("source_port".to_string(), json!([p]));
-            } else {
-                return RuleTranslation::Skip(Some(format!("Invalid SRC-PORT rule: {rule_str}")));
+            let prefix = if r_type == "DST-PORT" { "" } else { "source_" };
+            if !ports.is_empty() {
+                obj.insert(format!("{prefix}port"), json!(ports));
+            }
+            if !ranges.is_empty() {
+                obj.insert(format!("{prefix}port_range"), json!(ranges));
             }
         }
         "PROCESS-NAME" => {
@@ -880,6 +1044,12 @@ fn translate_rule(
             if code == "lan" || code == "private" {
                 obj.insert("ip_is_private".to_string(), Value::Bool(true));
             } else {
+                if !code
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                {
+                    return RuleTranslation::Skip(Some("Invalid GeoIP code".into()));
+                }
                 let tag = format!("geoip-{code}");
                 rule_sets.entry(tag.clone()).or_insert_with(|| {
                     let mut rs = json!({

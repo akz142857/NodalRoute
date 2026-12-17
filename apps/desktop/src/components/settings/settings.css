@@ -15,6 +15,7 @@
   padding-inline: 10px;
   border-radius: 8px;
   text-align: left;
+  white-space: nowrap;
 }
 .pref-nav-item:hover {
   background: var(--ds-row-hover);

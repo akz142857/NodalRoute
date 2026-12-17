@@ -1,5 +1,5 @@
 import { isWindows } from "../platform";
-import { tr, useLanguage } from "../interface";
+import { formatCompilationWarning, tr, useLanguage } from "../interface";
 import { ConfirmSheet } from "../components/ConfirmSheet";
 import React, { useState } from "react";
 import {
@@ -543,7 +543,7 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
                             <div className="flex items-start gap-1.5">
                               <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--ds-amber)]" />
                               <span>
-                                {tr("请在「编辑源码」中移除不兼容的节点，或向服务商索取新版配置。不要关闭证书校验。")} {p.migration_notice}
+                                {tr("当前版本无法解析此配置，原订阅已保留。请刷新订阅或联系服务商核对以下内容。")} {p.migration_notice}
                               </span>
                             </div>
                           </div>
@@ -738,7 +738,7 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
               {preview.issues.map((entry, i) => (
                 <li key={i} className="flex items-start gap-1.5">
                   <span className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-[var(--ds-text-secondary)]/60" />
-                  <span className="min-w-0 break-words">{entry}</span>
+                  <span className="min-w-0 break-words">{formatCompilationWarning(entry)}</span>
                 </li>
               ))}
             </ul>
@@ -763,6 +763,9 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
             ? tr("此配置正在运行。重新加载将检查配置并重启内核，可能短暂中断现有连接，不会开启 TUN。")
             : tr("将检查并启动普通内核。切换可能中断现有连接，不会开启 TUN。")}
         </p>
+        {activation?.requires_certificate_probe && (
+          <p className="mt-2 text-[12px] leading-relaxed text-[var(--ds-text-secondary)]">{tr("启用或更新运行中的配置时，将直连指定了证书指纹的节点，核对证书和服务器名称。Hysteria2 使用 UDP，AnyTLS 使用 TCP。校验失败会保留原配置。")}</p>
+        )}
         {offerProxy && (
           <label className="mt-3 flex cursor-pointer items-center gap-2 text-[13px]">
             <input

@@ -36,7 +36,7 @@ async fn preview_is_offline_single_use_and_never_echoes_input() {
     assert!(source.wrapped && source.token.is_none());
     let partial = app
         .preview_import(
-            format!("{NODE}\nanytls://secret\nhy2://private@example.org?pinSHA256=abc"),
+            format!("{NODE}\nhysteria://secret\nhy2://private@example.org?pinSHA256=abc"),
             false,
             false,
         )
@@ -58,7 +58,7 @@ async fn preview_is_offline_single_use_and_never_echoes_input() {
     );
     assert!(!paths.profiles_index.exists());
     let item = app
-        .preview_import(format!("{NODE}\nanytls://secret"), false, false)
+        .preview_import(format!("{NODE}\nhysteria://secret"), false, false)
         .await
         .unwrap();
     let token = item.token.unwrap();
@@ -469,4 +469,45 @@ async fn v1_inline_refresh_undo_record_recovers_cleanly_on_open() {
     let recovered = Orchestrator::open_with_paths(paths.clone()).unwrap();
     assert_eq!(recovered.get_profile_raw(&p.id).await.unwrap(), orig_raw);
     assert!(!paths.root.join("refresh-undo.json").exists());
+}
+
+#[tokio::test]
+async fn stale_protocol_notices_are_rechecked_once_without_network_or_source_changes() {
+    let (_temp, paths, app) = setup();
+    let mut stale = Vec::new();
+    let mut originals = Vec::new();
+    for (label, settings) in [
+        ("anytls", "skip-cert-verify: true".into()),
+        ("hysteria2", format!("fingerprint: '{}'", "aa".repeat(32))),
+    ] {
+        let raw = format!(
+            "proxies: [{{name: fixture, type: {label}, server: 127.0.0.1, port: 443, password: fixture, {settings}}}]"
+        );
+        let mut p = app
+            .import_profile_text(label.into(), raw.clone(), None)
+            .await
+            .unwrap();
+        originals.push((p.id.clone(), raw));
+        p.source_checked = true;
+        p.source_revision = 0;
+        p.proxy_count = 20;
+        p.requires_certificate_probe = false;
+        p.migration_notice = Some("Proxy 1: unsupported".into());
+        stale.push(p);
+    }
+    vault::save_json_atomic(&paths.profiles_index, &stale).unwrap();
+    let reopened = Orchestrator::open_with_paths(paths.clone()).unwrap();
+    let profiles = reopened.list_profiles().await;
+    assert_eq!(profiles.len(), 2);
+    let persisted: Vec<ProfileMeta> = vault::load_json_or_default(&paths.profiles_index).unwrap();
+    for (i, (id, raw)) in originals.iter().enumerate() {
+        assert_eq!(reopened.get_profile_raw(id).await.unwrap(), *raw);
+        for list in [&profiles, &persisted] {
+            let p = list.iter().find(|p| p.id == *id).unwrap();
+            assert_eq!(p.source_revision, imports::SOURCE_REVISION);
+            assert!(p.source_checked && p.migration_notice.is_none());
+            assert_eq!(p.proxy_count, 1);
+            assert_eq!(p.requires_certificate_probe, i == 1);
+        }
+    }
 }

@@ -44,7 +44,7 @@ const DEFAULT_VIEW_PREFS: ProxyViewPrefs = {
   showHiddenGroups: false,
   hideUnavailableNodes: false,
   sortMode: "default",
-  infoMode: "detailed",
+  infoMode: "compact",
 };
 
 function loadViewPrefs(): ProxyViewPrefs {
@@ -57,7 +57,7 @@ function loadViewPrefs(): ProxyViewPrefs {
       hideUnavailableNodes: Boolean(parsed.hideUnavailableNodes),
       sortMode:
         parsed.sortMode === "delay" || parsed.sortMode === "name" ? parsed.sortMode : "default",
-      infoMode: parsed.infoMode === "compact" ? "compact" : "detailed",
+      infoMode: parsed.infoMode === "detailed" ? "detailed" : DEFAULT_VIEW_PREFS.infoMode,
     };
   } catch {
     return DEFAULT_VIEW_PREFS;
@@ -78,6 +78,7 @@ function isHiddenSystemGroup(group: ProxyGroupInfo, routingMode: RoutingMode): b
 function formatProtocolLabel(raw?: string | null): string {
   if (!raw) return "Selector";
   const low = raw.toLowerCase();
+  if (low === "anytls") return "AnyTLS";
   if (low === "hysteria2") return "Hysteria2";
   if (low === "hysteria") return "Hysteria";
   if (low === "vless") return "VLESS";
@@ -381,7 +382,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
     viewPrefs.showHiddenGroups ||
     viewPrefs.hideUnavailableNodes ||
     viewPrefs.sortMode !== "default" ||
-    viewPrefs.infoMode !== "detailed";
+    viewPrefs.infoMode !== DEFAULT_VIEW_PREFS.infoMode;
 
   const totalUniqueNodes = useMemo(() => {
     if (!effectiveData) return 0;

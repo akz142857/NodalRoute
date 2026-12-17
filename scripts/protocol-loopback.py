@@ -152,27 +152,30 @@ def exercise(receiver, fallback):
     user = str(uuid.uuid4())
     sid = "1020aa"
     password = secrets.token_hex(12)
-    v, t, h = port(), port(), port(True)
+    v, t, h, a = port(), port(), port(True), port()
     tls = dict(enabled=True, certificate_path="cert.pem", key_path="key.pem")
     reality = dict(enabled=True, server_name=HOST, reality=dict(enabled=True, private_key=private,
                    short_id=[sid], handshake=dict(server=IP, server_port=fallback)))
     flow = "xtls-rprx-vision"
     peers = [dict(type="vless", tag="v", listen=IP, listen_port=v, tls=reality, users=[dict(uuid=user, flow=flow)]),
              dict(type="trojan", tag="t", listen=IP, listen_port=t, tls=dict(tls, alpn=["http/1.1"]), users=[dict(password=password)]),
-             dict(type="hysteria2", tag="h", listen=IP, listen_port=h, tls=tls, users=[dict(password=password)])]
+             dict(type="hysteria2", tag="h", listen=IP, listen_port=h, tls=tls, users=[dict(password=password)]),
+             dict(type="anytls", tag="a", listen=IP, listen_port=a, tls=tls, users=[dict(name="user", password=password)])]
     links = [
         f"vless://{user}@{IP}:{v}?security=reality&pbk={public}&sid={sid}&sni={HOST}&flow={flow}#Test",
         f"trojan://{password}@{IP}:{t}?peer={HOST}&alpn=h2%2Chttp%2F1.1#Test",
         f"hy2://{password}@{IP}:{h}?sni={HOST}#Test",
+        f"anytls://{password}@{IP}:{a}?sni={HOST}&insecure=1#Test",
     ]
     yaml = [dict(type="vless", uuid=user, flow=flow, sni=HOST, **{"reality-opts": {"public-key": public, "short-id": sid}}),
             dict(type="trojan", password=password, sni=HOST, alpn=["h2", "http/1.1"]),
-            dict(type="hysteria2", password=password, sni=HOST)]
+            dict(type="hysteria2", password=password, sni=HOST),
+            dict(type="anytls", password=password, sni=HOST, **{"skip-cert-verify": True})]
     with run("peers", dict(inbounds=peers, outbounds=[dict(type="direct", tag="local")])):
         for i, link in enumerate(links):
             raw = compile_node(link)
             protocol = raw["type"]
-            yaml_node = dict(yaml[i], name="Test", server=IP, port=[v, t, h][i])
+            yaml_node = dict(yaml[i], name="Test", server=IP, port=[v, t, h, a][i])
             variants = ["proxies:\n  - " + json.dumps(yaml_node),
                         base64.b64encode(link.encode()).decode(), "shadowrocket://add/" + link]
             if i == 0:

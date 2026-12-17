@@ -256,3 +256,154 @@ proxies:
             .is_err()
     );
 }
+
+#[test]
+fn anytls_preserves_nodes_and_enforces_tls_for_both_formats() {
+    let raw = r#"proxies:
+  - {name: test, type: anytls, server: example.org, port: 443, password: 'a@b', sni: peer.example.org, alpn: [h2, http/1.1], skip-cert-verify: true, idle-session-check-interval: 30, idle-session-timeout: '30', min-idle-session: 1}
+proxy-groups:
+  - {name: group, type: select, proxies: [test, REJECT]}
+rules:
+  - AND,((NETWORK,UDP),(DST-PORT,443/8000-8010),(GEOIP,private)),REJECT
+  - MATCH,group"#;
+    let output = compile(raw).unwrap();
+    let doc = &output.compiled_json;
+    assert_eq!(source::proxy_count(doc), 1);
+    let node = &doc["outbounds"][0];
+    assert_eq!(node["type"], "anytls");
+    assert_eq!(node["password"], "a@b");
+    assert_eq!(node["tls"]["enabled"], true);
+    assert!(node["tls"].get("insecure").is_none());
+    assert_eq!(node["idle_session_check_interval"], "30s");
+    assert_eq!(node["idle_session_timeout"], "30s");
+    assert_eq!(node["min_idle_session"], 1);
+    assert!(output.warnings.iter().any(|w| w.contains("AnyTLS")));
+    let uri = compile(
+        "anytls://a%40b@example.org?peer=peer.example.org&alpn=h2%2Chttp%2F1.1&insecure=1#test",
+    )
+    .unwrap();
+    let alt = &uri.compiled_json["outbounds"][1];
+    for key in ["type", "tag", "server", "server_port", "tls", "password"] {
+        assert_eq!(node[key], alt[key], "{key}");
+    }
+    assert!(
+        doc["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["tag"] == "REJECT" && v["type"] == "block")
+    );
+    let rule = doc["route"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["type"] == "logical" && r["action"] == "reject")
+        .unwrap();
+    assert_eq!(rule["mode"], "and");
+    assert_eq!(rule["action"], "reject");
+    assert_eq!(rule["rules"][0]["network"][0], "udp");
+    assert_eq!(rule["rules"][1]["port"][0], 443);
+    assert_eq!(rule["rules"][1]["port_range"][0], "8000:8010");
+    assert_eq!(rule["rules"][2]["ip_is_private"], true);
+    assert!(
+        rule["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|child| child.get("outbound").is_none())
+    );
+    for (from, to) in [
+        ("password: 'a@b'", "password: ''"),
+        ("skip-cert-verify: true", "tls: false"),
+        ("min-idle-session: 1", "min-idle-session: 9999"),
+        ("timeout: '30'", "timeout: -1"),
+        ("NETWORK,UDP", "NETWORK,invalid"),
+        ("GEOIP,private", "UNKNOWN,private"),
+        ("443/8000-8010", "443/9000-1"),
+        ("NETWORK,UDP", "NETWORK,UDP,NO-RESOLVE"),
+        ("NETWORK,UDP", "AND,((NETWORK,TCP),(NETWORK,UDP))"),
+    ] {
+        assert!(compile(&raw.replace(from, to)).is_err(), "{to}");
+    }
+}
+
+#[test]
+fn hysteria2_der_pin_is_explicit_strict_and_cannot_be_forged() {
+    let hex = "ab".repeat(32);
+    let colon = ["AB"; 32].join(":");
+    let raw = format!(
+        "proxies: [{{name: node, type: hysteria2, server: example.org, port: 443, password: test, skip-cert-verify: true, fingerprint: '{colon}'}}]"
+    );
+    let yaml = compile(&raw).unwrap();
+    let uri = compile(&format!(
+        "hy2://test@example.org?pinSHA256={hex}&insecure=1"
+    ))
+    .unwrap();
+    for (ob, mode) in [
+        (&yaml.compiled_json["outbounds"][0], "clash"),
+        (&uri.compiled_json["outbounds"][1], "leaf"),
+    ] {
+        assert_eq!(source::pending_pin(ob).unwrap(), format!("{mode}:{hex}"));
+        assert_eq!(ob["tls"]["enabled"], true);
+        assert!(ob["tls"].get("insecure").is_none());
+        assert!(ob["tls"].get("certificate_public_key_sha256").is_none());
+    }
+    let anytls = compile(&raw.replace("hysteria2", "anytls")).unwrap();
+    let anytls_uri = compile(&format!(
+        "anytls://test@example.org?pinSHA256={hex}&insecure=1"
+    ))
+    .unwrap();
+    for (doc, index) in [(&anytls, 0), (&anytls_uri, 1)] {
+        let node = &doc.compiled_json["outbounds"][index];
+        assert!(source::pending_pin(node).unwrap().ends_with(&hex));
+        assert!(node["tls"].get("insecure").is_none());
+    }
+    assert!(compile(&yaml.compiled_pretty).is_err());
+    for bad in [
+        raw.replace(&colon, "ab:cd"),
+        raw.replace(&colon, &"zz".repeat(32)),
+        raw.replace("fingerprint:", "ca: local.pem, fingerprint:"),
+        raw.replace("fingerprint:", "client-fingerprint: chrome, fingerprint:"),
+        raw.replace("fingerprint:", "pinSHA256: abc, fingerprint:"),
+        raw.replace("fingerprint: '", "ca-str: 'nodalroute-cert-sha256:leaf:"),
+        format!("trojan://test@example.org:443?pinSHA256={hex}"),
+        format!("hy2://test@example.org?pinSHA256={hex}&fp=chrome"),
+    ] {
+        assert!(compile(&bad).is_err());
+    }
+}
+
+#[test]
+fn tls_requirements_survive_override_layers() {
+    use core_model::{OverrideKind, OverrideLayer, OverrideScope};
+    for raw in [
+        "anytls://test@example.org:443".to_owned(),
+        format!("hy2://test@example.org?pinSHA256={}", "af".repeat(32)),
+    ] {
+        let mut doc = compile(&raw).unwrap().compiled_json;
+        doc["outbounds"][1]["tls"] = serde_json::json!({"enabled":true,"insecure":true});
+        let layer = OverrideLayer {
+            id: "test".into(),
+            name: "test".into(),
+            scope: OverrideScope::Global,
+            profile_id: None,
+            kind: OverrideKind::JsonPatch,
+            enabled: true,
+            order: 0,
+            remote_url: None,
+            updated_at: chrono::Utc::now(),
+            content: serde_json::json!({"outbounds":doc["outbounds"]}).to_string(),
+        };
+        let err = compile_profile(
+            "test",
+            &raw,
+            SourceKind::UriList,
+            &[layer],
+            &AppSettings::default(),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("security settings"), "{err}");
+    }
+}

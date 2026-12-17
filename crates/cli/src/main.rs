@@ -26,6 +26,9 @@ enum Commands {
         /// Omit known unsupported node schemes only. Invalid security parameters still fail.
         #[arg(long)]
         skip_unsupported: bool,
+        /// Permit direct TLS checks for pinned Hysteria2 and AnyTLS nodes before export.
+        #[arg(long)]
+        verify_pins: bool,
     },
     /// Simulate DNS and route rule matching for a target domain or IP
     Test {
@@ -147,6 +150,7 @@ async fn main() {
             file,
             out,
             skip_unsupported,
+            verify_pins,
         } => {
             let raw = match std::fs::read_to_string(&file) {
                 Ok(s) => s,
@@ -180,6 +184,22 @@ async fn main() {
                 None,
             ) {
                 Ok(compiled) => {
+                    let compiled = if orchestrator::pinning::required(&compiled.compiled_json) {
+                        if !verify_pins {
+                            eprintln!(
+                                "Pinned nodes require --verify-pins for direct certificate validation. No output written."
+                            );
+                            std::process::exit(1);
+                        }
+                        orchestrator::pinning::resolve(compiled)
+                            .await
+                            .unwrap_or_else(|e| {
+                                eprintln!("{e}");
+                                std::process::exit(1)
+                            })
+                    } else {
+                        compiled
+                    };
                     for warning in compiled
                         .warnings
                         .iter()

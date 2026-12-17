@@ -19,7 +19,7 @@ impl Server {
             .add_root_certificate(self.cert.clone())
             .timeout(Duration::from_secs(2))
     }
-    pub fn new() -> Self {
+    pub fn identity() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let output = std::process::Command::new("openssl")
             .args([
@@ -45,6 +45,10 @@ impl Server {
             .output()
             .unwrap();
         assert!(output.status.success());
+        dir
+    }
+    pub fn new() -> Self {
+        let dir = Self::identity();
         let cert =
             reqwest::Certificate::from_pem(&std::fs::read(dir.path().join("cert.pem")).unwrap())
                 .unwrap();

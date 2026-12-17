@@ -52,6 +52,25 @@ pub(super) fn clean(raw: String, kind: SourceKind, skip: bool) -> RouteResult<St
     Ok(review.clean)
 }
 
+pub(super) const SOURCE_REVISION: u8 = 1;
+
+/// Offline source-only interpretation shared by migration and rollback.
+/// Do not run user overrides, fetch rule sets, or open subscription secrets.
+pub(super) fn translated(raw: &str, kind: SourceKind) -> RouteResult<Option<Value>> {
+    match kind {
+        SourceKind::UriList => Ok(Some(
+            singbox_compiler::uri_parser::parse_uri_subscription(raw)?.0,
+        )),
+        SourceKind::ClashYaml => {
+            source::check_size(raw)?;
+            Ok(Some(
+                singbox_compiler::clash_translator::translate_clash_yaml(raw)?.0,
+            ))
+        }
+        SourceKind::SingBoxJson => Ok(None),
+    }
+}
+
 impl Orchestrator {
     // Audit legacy files once per loaded version, without fetching, changing
     // source text, running user scripts or opening every Keychain entry.
@@ -87,28 +106,11 @@ impl Orchestrator {
                         paths.validate_profile(&id)?;
                         let raw = std::fs::read_to_string(paths.profile_raw_path(&id))
                             .map_err(|_| invalid("Missing profile source"))?;
-                        match kind {
-                            SourceKind::UriList => {
-                                singbox_compiler::uri_parser::review_uri_list(&raw).and_then(
-                                    |r| {
-                                        if r.blocked + r.unsupported > 0 {
-                                            Err(invalid(r.issues.join(" · ")))
-                                        } else {
-                                            Ok(())
-                                        }
-                                    },
-                                )?;
-                            }
-                            SourceKind::ClashYaml => {
-                                source::check_size(&raw)?;
-                                singbox_compiler::clash_translator::translate_clash_yaml(&raw)?;
-                            }
-                            SourceKind::SingBoxJson => {}
-                        }
-                        Ok::<(), RouteError>(())
+                        Ok(translated(&raw, kind)?
+                            .map(|doc| (source::proxy_count(&doc), pinning::required(&doc))))
                     };
-                    let notice = check().err().map(|e| e.message);
-                    (id, (version, notice))
+                    let result = check().map_err(|e: RouteError| e.message);
+                    (id, (version, result))
                 })
                 .collect::<HashMap<_, _>>()
         })
@@ -122,10 +124,15 @@ impl Orchestrator {
         let mut next = g.state.profiles.clone();
         for p in &mut next {
             if !p.source_checked
-                && let Some((version, notice)) = results.get(&p.id)
+                && let Some((version, result)) = results.get(&p.id)
                 && p.last_updated_at == *version
             {
-                p.migration_notice = notice.clone();
+                if let Ok(Some((count, probe))) = result {
+                    p.proxy_count = *count;
+                    p.requires_certificate_probe = *probe;
+                }
+                p.migration_notice = result.as_ref().err().cloned();
+                p.source_revision = SOURCE_REVISION;
                 p.source_checked = true;
                 updated = true;
             }

@@ -11,6 +11,7 @@ pub mod local_ops;
 pub mod managed_rules;
 #[cfg(test)]
 mod migration_tests;
+pub mod pinning;
 mod refresh;
 mod retention;
 mod service_detail;
@@ -263,6 +264,9 @@ impl Orchestrator {
                     FailureStage::StorageIo,
                     "Duplicate profile identifier",
                 ));
+            }
+            if profile.source_revision != imports::SOURCE_REVISION {
+                profile.source_checked = false;
             }
             profile.remote_url_display = profile
                 .remote_url_display
@@ -1116,6 +1120,8 @@ impl Orchestrator {
             skip_unsupported,
             pending_activation: true,
             source_checked: true,
+            source_revision: imports::SOURCE_REVISION,
+            requires_certificate_probe: pinning::required(&compilation.compiled_json),
             migration_notice: None,
             refresh_failures: 0,
             retry_after: None,
@@ -1485,6 +1491,8 @@ impl Orchestrator {
         let saved = guard.edit_profile(profile_id, |p| {
             p.source_kind = source_kind;
             p.source_checked = true;
+            p.source_revision = imports::SOURCE_REVISION;
+            p.requires_certificate_probe = pinning::required(&compiled.compiled_json);
             p.migration_notice = None;
             p.last_updated_at = Some(Utc::now());
             p.last_compiled_hash = Some(compiled.sha256);
@@ -2013,6 +2021,7 @@ impl Orchestrator {
         .map_err(|e| RouteError::new(FailureStage::CompileOverride, e.to_string()))??;
 
         let compiled = managed_rules::resolve(&paths, &profile_id, compiled, None)?;
+        let compiled = pinning::resolve(compiled).await?;
         let tun_cfg_path = paths.run_dir.join(format!("{profile_id}.tun.json"));
         let policy = self.data.read().await.exit.policy.clone();
         let mut plan = exit_protection::Plan::prepare(&compiled.compiled_json, policy, true);

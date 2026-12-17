@@ -1,5 +1,5 @@
 import { isWindows } from "../platform";
-import { tr, useLanguage } from "../interface";
+import { formatCompilationWarning, tr, useLanguage } from "../interface";
 import { RuleList } from "../components/RuleList";
 import { ManagedRules } from "../components/ManagedRules";
 import { ConfirmSheet } from "../components/ConfirmSheet";
@@ -626,7 +626,7 @@ export const OverridesPage: React.FC<Props> = React.memo(({
   };
 
   const handleCopyCompiledJson = () => {
-    if (!preview) return;
+    if (!preview || preview.requires_certificate_probe) return;
     void copyTextToClipboard(
       preview.compiled_pretty,
       onNotify,
@@ -1183,7 +1183,7 @@ export const OverridesPage: React.FC<Props> = React.memo(({
                 <Eye className="h-3 w-3 text-[var(--ds-accent)]" />
                 {tr("刷新")}
               </button>
-              {preview && (
+              {preview && !preview.requires_certificate_probe && (
                 <button
                   type="button"
                   onClick={handleCopyCompiledJson}
@@ -1232,6 +1232,11 @@ export const OverridesPage: React.FC<Props> = React.memo(({
                   </span>
                 </div>
 
+                {preview.requires_certificate_probe && (
+                  <p className="border-b border-[var(--ds-separator)] px-4 py-2.5 text-[12px] text-[var(--ds-text-secondary)]">
+                    {tr("这里显示的是离线模板。启用订阅时会验证证书指纹。如需导出可运行的配置，请使用 nodalroute compile 并指定 --verify-pins。")}
+                  </p>
+                )}
                 {preview.warnings.length > 0 && (
                   <div className="border-b border-[var(--ds-amber)]/25 bg-[var(--ds-amber)]/10 px-4 py-2.5 text-[11.5px]">
                     <div className="mb-1 flex items-center gap-1.5 font-medium text-[var(--ds-amber)]">
@@ -1240,7 +1245,7 @@ export const OverridesPage: React.FC<Props> = React.memo(({
                     </div>
                     <ul className="space-y-0.5 text-[var(--ds-text-primary)]/90">
                       {preview.warnings.map((w, i) => (
-                        <li key={i}>• {w}</li>
+                        <li key={i}>• {formatCompilationWarning(w)}</li>
                       ))}
                     </ul>
                   </div>

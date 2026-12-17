@@ -88,7 +88,7 @@ async fn normal_quit_resumes_only_the_last_selected_proxy() {
 }
 
 #[tokio::test]
-async fn chain_recovery_preempts_launch_session_without_replaying_it() {
+async fn chain_recovery_preempts_launch_and_update_without_replaying_either() {
     let dir = tempfile::tempdir().unwrap();
     let paths = VaultPaths::from_root(dir.path().to_owned()).unwrap();
     let mut app = Orchestrator::open_with_paths(paths.clone()).unwrap();
@@ -125,6 +125,16 @@ async fn chain_recovery_preempts_launch_session_without_replaying_it() {
         assert!(data.state.active_kernel_id.is_some());
     }
     let session = paths.root.join("launch-session.json");
+    let update = paths.root.join("update-session.json");
+    vault::save_json_atomic(
+        &update,
+        &json!({
+            "version":env!("CARGO_PKG_VERSION"),"created":Utc::now().timestamp(),
+            "kernel_id":"test","mode":"global",
+            "route":{"profile_id":first.id,"tun":false,"service_ids":["test"]}
+        }),
+    )
+    .unwrap();
     vault::save_json_atomic(
         &session,
         &json!({
@@ -154,7 +164,8 @@ async fn chain_recovery_preempts_launch_session_without_replaying_it() {
     assert!(!snap.kernel_ready && !snap.traffic_routed);
     assert_eq!(snap.active_profile_id.as_deref(), Some(owner.id.as_str()));
     assert!(snap.last_error.unwrap().message.contains("链路变更未确认"));
-    assert!(!session.exists() && chain::pending(&paths));
+    assert_eq!(snap.routing_mode, RoutingMode::Rule);
+    assert!(!session.exists() && !update.exists() && chain::pending(&paths));
     let mode = if snap.routing_mode == RoutingMode::Global {
         RoutingMode::Rule
     } else {
@@ -204,14 +215,14 @@ async fn update_waits_for_explicit_conflict_resolution_and_preserves_external_pr
 
     let (snap, _) = app.disable_system_proxy().await.unwrap();
     assert!(matches!(snap.system_proxy, SystemProxyState::Conflict { .. }));
-    assert!(app.reserve_app_update().await.is_none());
+    assert!(app.reserve_app_update(env!("CARGO_PKG_VERSION")).await.is_none());
     assert!(paths.recovery_ledger.exists());
 
     let snap = app.abandon_system_proxy_conflict().await.unwrap();
     assert!(matches!(snap.system_proxy, SystemProxyState::Disabled));
     assert!(!paths.recovery_ledger.exists());
     assert_eq!(*services.0.lock().unwrap(), external);
-    assert!(app.reserve_app_update().await.is_some());
+    assert!(app.reserve_app_update(env!("CARGO_PKG_VERSION")).await.is_some());
 }
 
 #[test]
@@ -904,4 +915,152 @@ async fn controllerless_session_detects_exit_after_two_gone_samples() {
     let gone = app.get_snapshot().await;
     assert!(matches!(gone.tun, TunState::ResidualDetected { .. }));
     assert!(gone.tun_issue.is_none() && app.data.read().await.tun_tasks.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires NODAL_ROUTE_TEST_SING_BOX and local loopback sockets"]
+async fn app_update_round_trip_and_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = VaultPaths::from_root(dir.path().into()).unwrap();
+    let marker = paths.root.join("update-session.json");
+    let version = env!("CARGO_PKG_VERSION");
+    let original = NetworkServiceProxy {
+        service_id: "wifi-id".into(),
+        service_name: "Wi-Fi".into(),
+        is_active: true,
+        ..Default::default()
+    };
+    let services = Arc::new(Services(StdMutex::new(original.clone())));
+    let live = || services.0.lock().unwrap().clone();
+    let open = || {
+        let mut app = Orchestrator::open_with_paths(paths.clone()).unwrap();
+        app.proxy_backend = services.clone();
+        app
+    };
+    let inspect = || TunComponentStatus {
+        provider: "test".into(),
+        installed: false,
+        plist_path: String::new(),
+        running_pid: None,
+        active_utun: vec![],
+        verified_binary_path: None,
+    };
+    let app = open();
+    let kernel = app
+        .register_kernel(
+            "test".into(),
+            std::env::var("NODAL_ROUTE_TEST_SING_BOX").unwrap(),
+            KernelSource::CustomBinary,
+        )
+        .await
+        .unwrap();
+    let mut settings = app.get_settings().await;
+    settings.auto_start_kernel = false;
+    settings.resume_traffic_on_launch = false;
+    settings.auto_restore_on_exit = false;
+    settings.mixed_port = allocate_loopback_port().unwrap();
+    app.update_settings(settings).await.unwrap();
+    let raw = json!({"outbounds":[{"type":"direct","tag":"direct"}]});
+    let profile = app
+        .import_profile_text("test".into(), raw.to_string(), None)
+        .await
+        .unwrap();
+    app.start_or_reload_profile(&profile.id).await.unwrap();
+    app.set_routing_mode(RoutingMode::Direct).await.unwrap();
+    app.enable_system_proxy(vec!["Wi-Fi".into()]).await.unwrap();
+
+    let pending = app.reserve_app_update(version).await.unwrap();
+    let stopped = app.get_snapshot().await;
+    assert!(!stopped.kernel_ready && !stopped.traffic_routed);
+    assert_eq!(live(), original);
+    assert!(marker.is_file() && !paths.recovery_ledger.exists());
+    assert!(app.reserve_app_update(version).await.is_none());
+    pending.rollback().await;
+    assert!(!marker.exists());
+    assert!(app.get_snapshot().await.traffic_routed);
+
+    drop(app.reserve_app_update(version).await.unwrap());
+    let reopened = open();
+    let snap = reopened.initialize_with_tun(inspect).await.unwrap();
+    assert!(
+        snap.kernel_ready && snap.traffic_routed,
+        "{:?}",
+        snap.last_error
+    );
+    assert_eq!(snap.routing_mode, RoutingMode::Direct);
+    assert_eq!(snap.active_profile_id.as_deref(), Some(profile.id.as_str()));
+    assert_eq!(snap.active_kernel_id, Some(kernel.id));
+    assert!(!marker.exists() && !reopened.get_settings().await.auto_start_kernel);
+    assert_eq!(
+        live().http_port,
+        Some(reopened.effective_mixed_port().await)
+    );
+
+    // The privileged inbound is a real sing-box loopback fixture. No system changes.
+    let (_, daemon, _) = start(&reopened, false).await;
+    let before = live();
+    let external = macos_net::sysproxy::build_managed_proxy_target(&original, 7891, &[]);
+    *services.0.lock().unwrap() = external.clone();
+    assert!(
+        reopened
+            .prepare_update_with(version, || panic!("must not stop TUN"))
+            .await
+            .is_none()
+    );
+    let conflict = reopened.get_snapshot().await;
+    assert!(matches!(
+        conflict.system_proxy,
+        SystemProxyState::Conflict { .. }
+    ));
+    assert!(conflict.tun_proxy_ready && !marker.exists());
+    assert_eq!(live(), external);
+    reopened.abandon_system_proxy_conflict().await.unwrap();
+    *services.0.lock().unwrap() = original.clone();
+    reopened
+        .enable_system_proxy(vec!["Wi-Fi".into()])
+        .await
+        .unwrap();
+    assert!(
+        reopened
+            .prepare_update_with(version, || {
+                Err(RouteError::new(FailureStage::TunStop, "cancelled"))
+            })
+            .await
+            .is_none()
+    );
+    assert!(reopened.get_snapshot().await.tun_proxy_ready);
+    assert_eq!(live(), before);
+    assert!(!marker.exists());
+    let guard = reopened
+        .prepare_update_with(version, move || {
+            drop(daemon);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(live(), original);
+    let snap = reopened.get_snapshot().await;
+    assert!(!snap.kernel_ready && !snap.tun_proxy_ready && !snap.traffic_routed);
+    let saved: Value = vault::load_json_or_default(&marker).unwrap();
+    assert_eq!(saved["route"]["tun"], true);
+    assert_eq!(saved["route"]["service_ids"], json!(["wifi-id"]));
+    drop(guard);
+    // Do not request real administrator authorization in this test.
+    std::fs::remove_file(&marker).unwrap();
+
+    let app = open();
+    app.start_or_reload_profile(&profile.id).await.unwrap();
+    drop(app.reserve_app_update(version).await.unwrap());
+    let app = open();
+    let snap = app.initialize_with_tun(inspect).await.unwrap();
+    assert!(snap.kernel_ready && !snap.traffic_routed);
+    app.stop_kernel().await.unwrap();
+    let mut settings = app.get_settings().await;
+    settings.auto_start_kernel = true;
+    app.update_settings(settings).await.unwrap();
+    drop(app.reserve_app_update(version).await.unwrap());
+    let app = open();
+    assert!(!app.initialize_with_tun(inspect).await.unwrap().kernel_ready);
+    assert!(app.get_settings().await.auto_start_kernel);
+    assert!(!marker.exists());
 }

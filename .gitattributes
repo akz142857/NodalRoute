@@ -1,0 +1,3 @@
+LICENSE text eol=lf
+licenses/*.txt text eol=lf
+scripts/bundle_core.py text eol=lf

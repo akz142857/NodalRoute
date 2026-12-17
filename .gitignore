@@ -8,3 +8,6 @@ apps/desktop/src-tauri/gen/
 __pycache__/
 *.pyc
 apps/desktop/src-tauri/resources/cores/sing-box*
+
+apps/desktop/src-tauri/resources/bundled/*
+!apps/desktop/src-tauri/resources/bundled/.gitkeep

@@ -60,7 +60,7 @@ pub(super) fn stamp(g: &OrchestratorData, id: &str) -> RouteResult<[u8; 32]> {
     Ok(writer.0.finalize().into())
 }
 
-fn tags(doc: &Value) -> HashMap<&str, &Value> {
+pub(super) fn tags(doc: &Value) -> HashMap<&str, &Value> {
     let Some(arr) = doc["outbounds"].as_array() else {
         return HashMap::new();
     };
@@ -76,7 +76,10 @@ fn tags(doc: &Value) -> HashMap<&str, &Value> {
 // Direct outbounds may have arbitrary names. Track reachable groups and
 // their effective defaults in reverse, including nested selectors. Each
 // edge is visited at most once per walk, even for cyclic native profiles.
-fn direct_paths<'a>(nodes: &HashMap<&'a str, &'a Value>, defaults: bool) -> HashSet<&'a str> {
+pub(super) fn direct_paths<'a>(
+    nodes: &HashMap<&'a str, &'a Value>,
+    defaults: bool,
+) -> HashSet<&'a str> {
     let mut parents: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut stack = Vec::new();
     for (&tag, ob) in nodes {
@@ -326,7 +329,7 @@ fn check_policy(
     Ok(())
 }
 
-fn disappeared(old: &Value, new: &Value, groups: &ProxiesSnapshot) -> usize {
+fn disappeared(old: &Value, new: &Value, groups: &ProxiesSnapshot, excluded: &[&str]) -> usize {
     let layout = singbox_compiler::selection::Layout::from_config(old);
     let old = tags(old);
     let new = tags(new);
@@ -337,9 +340,10 @@ fn disappeared(old: &Value, new: &Value, groups: &ProxiesSnapshot) -> usize {
         .filter_map(|g| Some((g.name.as_str(), g.now.as_deref().filter(|n| !n.is_empty())?)))
         .collect();
     let retained = |group: &str, member: &str| {
-        new.get(group)
-            .and_then(|v| v["outbounds"].as_array())
-            .is_some_and(|xs| xs.iter().any(|x| x == member))
+        !excluded.contains(&member)
+            && new.get(group)
+                .and_then(|v| v["outbounds"].as_array())
+                .is_some_and(|xs| xs.iter().any(|x| x == member))
     };
     // Count each public choice once. Automatic pins are represented by a
     // private group, whose immediate member may itself be another policy.
@@ -350,6 +354,7 @@ fn disappeared(old: &Value, new: &Value, groups: &ProxiesSnapshot) -> usize {
             // unchanged: check_compiled_change verified the original route.
             if group == "GLOBAL"
                 && !new.contains_key(group)
+                && !excluded.contains(&member)
                 && layout.follow.as_deref() == Some(member)
             {
                 return false;
@@ -639,15 +644,25 @@ impl Orchestrator {
         let candidate = *candidate;
         let changed = candidate.old != candidate.output.compiled_json;
         let mut confirmed = false;
+        let excluded = candidate.pins.failed_tags(&candidate.output.compiled_json);
+        if active && !excluded.is_empty() && live_groups.is_none() {
+            return Err(fail("无法确认当前选中的节点，已保留原配置，请稍后重试。"));
+        }
         if changed
             && (active || tun)
             && let Some(mut groups) = live_groups
         {
-            let count = disappeared(&candidate.old, &candidate.output.compiled_json, &groups);
+            let count = disappeared(
+                &candidate.old,
+                &candidate.output.compiled_json,
+                &groups,
+                &excluded,
+            );
             if count > 0 {
                 let mut hash = Sha256::new();
                 groups.groups.sort_unstable_by(|a, b| a.name.cmp(&b.name));
                 hash.update(version);
+                hash.update(serde_json::to_vec(&excluded).map_err(|_| fail(CHANGED))?);
                 hash.update(Sha256::digest(url.as_bytes()));
                 hash.update(Sha256::digest(old_raw.as_bytes()));
                 hash.update(candidate.output.sha256.as_bytes());
@@ -658,6 +673,7 @@ impl Orchestrator {
                         "Selection changed · {count} · {} → {}",
                         source::proxy_count(&candidate.old),
                         source::proxy_count(&candidate.output.compiled_json)
+                            .saturating_sub(excluded.len())
                     );
                     if scheduled {
                         let mut g = self.data.write().await;
@@ -808,7 +824,15 @@ impl Orchestrator {
                 self.switch_profile_locked(id, None, Some((candidate.raw.clone(), candidate.pins)))
                     .await
                     .map_err(|err| {
-                        let mut e = fail("Candidate preflight or activation failed");
+                        // Pin reports contain only protocol, ordinal and a fixed diagnostic.
+                        let mut e = if err.stage == FailureStage::KernelPreflight
+                            && (err.message.starts_with("Hysteria2 #")
+                                || err.message.starts_with("AnyTLS #"))
+                        {
+                            fail(&err.message)
+                        } else {
+                            fail("Candidate preflight or activation failed")
+                        };
                         e.rolled_back = err.rolled_back;
                         e
                     })?;
@@ -933,9 +957,14 @@ mod tests {
         ]}))
         .unwrap();
         let missing =
-            |ps: &ProxiesSnapshot| disappeared(&two.compiled_json, &one.compiled_json, ps);
+            |ps: &ProxiesSnapshot| disappeared(&two.compiled_json, &one.compiled_json, ps, &[]);
+        let isolated = |ps: &ProxiesSnapshot| {
+            disappeared(&two.compiled_json, &two.compiled_json, ps, &["B"])
+        };
         assert_eq!(missing(&live), 1);
+        assert_eq!(isolated(&live), 1);
         live.groups[0].now = Some("A".into());
+        assert_eq!(isolated(&live), 0);
         assert_eq!(missing(&live), 0);
         live.groups[0].now = Some("B".into());
         assert_eq!(missing(&live), 1);
@@ -943,6 +972,17 @@ mod tests {
         assert_eq!(missing(&live), 2);
         live.groups[2].group_type = "Fallback".into();
         assert_eq!(missing(&live), 1);
+    }
+
+    #[test]
+    fn isolation_of_a_live_selection_requires_confirmation() {
+        let doc = json!({"outbounds":[{"tag":"group","type":"selector","outbounds":["a","b"]}]});
+        let groups: ProxiesSnapshot = serde_json::from_value(json!({
+            "groups":[{"name":"group","type":"Selector","now":"a","all":["a","b"]}],
+            "nodes":{}
+        })).unwrap();
+        assert_eq!(disappeared(&doc, &doc, &groups, &["b"]), 0);
+        assert_eq!(disappeared(&doc, &doc, &groups, &["a"]), 1);
     }
 
     #[test]
@@ -956,6 +996,7 @@ mod tests {
             ("/server_port", json!(444)),
             ("/tls/server_name", json!("other.example.org")),
             ("/tls/certificate", json!("nodalroute-cert-sha256:leaf:bb")),
+            ("/tls/certificate", json!("nodalroute-cert-sha256:leaf-spki:aa")),
             ("/tls/certificate", Value::Null),
         ] {
             let mut new = old.clone();

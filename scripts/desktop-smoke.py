@@ -461,6 +461,10 @@ def check_overview_signal(page, capture):
       ...linkSample(180,5,{checked_at:new Date(Date.now()-95000).toISOString(),
       observed:{host:"www.cloudflare.com",country_code:"JP",steps:[{kind:"proxy",tag:"Tokyo"}]}})})""")
     expect(path).to_contain_text("上次出口")
+    page.evaluate("""publish("eval-state", window.latestEval = {running:false,interval_mins:0,report:null,
+      ...linkSample(180,5,{checked_at:new Date(Date.now()-95000).toISOString(),
+      observed:{host:"www.gstatic.com",country_code:null,steps:[{kind:"proxy",tag:"Tokyo"}]}})})""")
+    expect(path).not_to_contain_text("上次出口")
     page.evaluate("delete window.latestEval")
     page.evaluate("""quality(180,5,{source:{kind:"kernel",pid:6,started_at:"another-session"},
       observed:{host:"www.cloudflare.com",country_code:"JP",steps:[{kind:"proxy",tag:"Tokyo"}]}})""")
@@ -474,6 +478,12 @@ def check_overview_signal(page, capture):
     expect(path).not_to_contain_text("日本")
     expect(path).to_contain_text("www.gstatic.com 已响应，出口地区未知。")
     check_summary(["实测节点", "直连"], "出口", "待确认")
+    page.evaluate("""() => {
+      publish("snapshot", window.snap = {...snap, revision:snap.revision+1, routing_mode:"direct"});
+      quality(180,5,{mode:"direct",observed:{host:"www.cloudflare.com",country_code:"JP",steps:[{kind:"direct",tag:"direct"}]}});
+    }""")
+    check_summary(["默认出站", "直连"], "出口", "日本")
+    page.evaluate('publish("snapshot", window.snap = {...snap, revision:snap.revision+1, routing_mode:"global"})')
     path.locator(".path-summary").click()
     for ms, jitter, grade in [(180, 5, "5"), (460, 15, "4"), (510, 36, "3"), (910, 85, "2"), (1501, 8, "2")]:
         page.evaluate("([ms,j]) => quality(ms,j)", [ms, jitter])
@@ -973,7 +983,14 @@ def check_interface(page, capture):
     capture("settings-zh-light")
     resume = page.get_by_role("switch", name="启动时恢复流量接管")
     expect(resume).to_be_disabled()
-    page.get_by_role("switch", name="启动时自动运行内核").click()
+    auto_start = page.get_by_role("switch", name="启动时自动运行内核")
+    auto_start.click()
+    expect(resume).not_to_be_checked()
+    resume.click()
+    expect(resume).to_be_checked()
+    auto_start.click()
+    expect(resume).to_be_disabled()
+    auto_start.click()
     expect(resume).not_to_be_checked()
     resume.click()
     page.get_by_role("combobox", name="语言", exact=True).select_option("en")
@@ -1104,7 +1121,7 @@ def check_app_updates(page, capture):
     expect(panel.get_by_text("<em>Untrusted notes</em>", exact=False)).to_be_visible()
     assert not page.evaluate("calls.includes('download_app_update')")
     capture("app-update-available")
-    panel.get_by_role("button", name="下载更新").click()
+    panel.get_by_role("button", name="更新并重启").click()
     expect(panel.get_by_role("progressbar")).to_have_attribute("value", "512")
     page.get_by_role("button", name="返回应用").click()
     expect(version).to_have_text("v1.0.0")
@@ -1113,36 +1130,33 @@ def check_app_updates(page, capture):
     assert version.locator("span").first.evaluate("el => el.scrollWidth <= el.clientWidth")
     page.get_by_role("button", name="更新 1.1.0", exact=True).click()
     panel.get_by_role("button", name="取消下载").click()
-    panel.get_by_role("button", name="下载更新").click()
+    panel.get_by_role("button", name="更新并重启").click()
     page.evaluate("setUpdate({phase:'available',error:'verification'})")
     expect(panel.get_by_role("alert")).to_contain_text("校验失败")
-    panel.get_by_role("button", name="下载更新").click()
+    panel.get_by_role("button", name="仅下载").click()
     page.evaluate("setUpdate({phase:'ready'}); publish('app-update',{...appUpdate,revision:0,phase:'idle'})")
-    install = panel.get_by_role("button", name="安装并重启…")
+    install = panel.get_by_role("button", name="安装并重启")
     expect(install).to_be_enabled()
-    page.evaluate("publish('snapshot',{...snap,revision:2,tun:{status:'active'}})")
+    page.evaluate("publish('snapshot',{...snap,revision:2,tun:{status:'active'},tun_proxy_ready:true,system_proxy:{status:'active',services:['Wi-Fi'],mixed_port:7890}})")
+    expect(panel.get_by_text(re.compile("TUN 可能需要管理员授权"))).to_be_visible()
+    expect(install).to_be_enabled()
+    page.evaluate("publish('snapshot',{...snap,revision:3,kernel:{status:'running',pid:42,kernel_version:'1.14.9',started_at:'now',mixed_port:7890},kernel_ready:true})")
+    expect(install).to_be_enabled()
+    page.evaluate("publish('snapshot',{...snap,revision:4,tun:{status:'residual_detected'}})")
     expect(install).to_be_disabled()
-    expect(panel.get_by_text(re.compile("请在「全局概览」关闭 TUN"))).to_be_visible()
-    panel.get_by_role("button", name="前往全局概览").click()
-    expect(page.get_by_role("button", name="关闭 TUN", exact=True)).to_be_visible()
-    page.evaluate("publish('snapshot',{...snap,revision:3})")
-    version.click()
+    expect(panel.get_by_role("button", name="前往全局概览")).to_be_visible()
+    page.evaluate("publish('snapshot',{...snap,revision:5})")
     expect(install).to_be_enabled()
     panel.get_by_role("switch", name="启动时检查应用更新").click()
     expect(install).to_be_disabled()
     panel.get_by_role("button", name="保存设置").click()
     expect(install).to_be_enabled()
     assert page.evaluate("!settings.check_app_updates_on_startup && settings.auto_update_kernel")
-    install.click()
     dialog = page.get_by_role("dialog")
-    expect(dialog.get_by_role("button", name="取消")).to_be_focused()
-    capture("app-update-confirm")
-    page.keyboard.press("Escape")
-    expect(dialog).to_have_count(0)
     assert not page.evaluate("calls.includes('install_app_update')")
 
     # Standby with another proxy is a pending recovery decision, not a running core.
-    page.evaluate("""snap={...snap,revision:4,system_proxy:proxyConflict}; publish("snapshot",snap)""")
+    page.evaluate("""snap={...snap,revision:6,system_proxy:proxyConflict}; publish("snapshot",snap)""")
     expect(install).to_be_disabled()
     expect(panel.get_by_text(re.compile("Wi-Fi 已切换到其他代理"))).to_be_visible()
     expect(panel).not_to_contain_text("private.example")
@@ -1168,9 +1182,14 @@ def check_app_updates(page, capture):
     assert not page.evaluate("""calls.some(c => ['install_app_update','enable_system_proxy',
         'disable_system_proxy','stop_kernel','disable_tun','panic_reset'].includes(c))""")
     install.click()
-    dialog.get_by_role("button", name="安装并重启").click()
     expect(panel.get_by_role("alert")).to_contain_text("安装失败")
     assert page.evaluate("calls.filter(c => c === 'install_app_update').length") == 1
+    page.evaluate("setUpdate({phase:'available'})")
+    panel.get_by_role("button", name="更新并重启").click()
+    expect(panel.get_by_role("button", name="取消下载")).to_be_visible()
+    page.evaluate("setUpdate({phase:'verifying'}); setUpdate({phase:'ready'})")
+    expect(panel.get_by_role("alert")).to_contain_text("安装失败")
+    assert page.evaluate("calls.filter(c => c === 'install_app_update').length") == 2
     page.get_by_role("button", name="通用设置", exact=True).click()
     panel.get_by_label("语言", exact=True).select_option("en")
     expect(page.get_by_role("heading", name="General Settings", exact=True)).to_be_visible()
@@ -1449,7 +1468,8 @@ def smoke(page):
     nav("3")
     page.get_by_text("线路 1", exact=True).click()
     activation = page.get_by_role("dialog", name="启用此配置")
-    expect(activation).to_contain_text("核对证书和服务器名称")
+    expect(activation).to_contain_text("直连带指纹的节点验证证书")
+    expect(activation).to_contain_text("验证失败的节点会被隔离")
     activation.get_by_role("button", name="取消").click()
     expect(activation).to_have_count(0)
     nav("4")
@@ -1641,18 +1661,24 @@ def smoke(page):
     expect(dialog).to_contain_text("模拟恢复失败")
     page.keyboard.press("Escape")
     nav("1")
-    page.evaluate("""publish("snapshot",{...snap,revision:3,kernel:{status:"running",pid:6,
+    page.evaluate("""publish("snapshot",{...snap,revision:3,
+        isolated_nodes:["Hysteria2 #35 · 证书指纹与订阅不符，请更新订阅或联系服务商。"],
+        kernel:{status:"running",pid:6,
         started_at:"t",kernel_version:"1.13",mixed_port:7891},kernel_ready:true});
         publish("snapshot",{...snap,revision:2})""")
     expect(page.locator(".overview-signal h1")).to_have_attribute("title", "内核就绪 · 未接管")
     page.emulate_media(color_scheme="dark", reduced_motion="reduce")
     page.evaluate("""Promise.all(document.getAnimations()
       .filter(a=>a.effect?.getTiming().iterations !== Infinity).map(a=>a.finished.catch(()=>{})))""")
+    isolated = page.get_by_text("内核已隔离 1 个节点", exact=True)
+    isolated.click()
+    expect(page.get_by_text("Hysteria2 #35 · 证书指纹与订阅不符", exact=False)).to_be_visible()
+    isolated.click()
     capture("running-dark")
     page.get_by_role("button", name="关闭通知", exact=True).evaluate_all("buttons => buttons.forEach(el => el.click())")
     check_daily_signal(page, capture)
     page.evaluate("""() => {
-      publish("snapshot", {...snap,revision:4,kernel:{status:"running",pid:6,
+      publish("snapshot", window.snap = {...snap,revision:4,kernel:{status:"running",pid:6,
         started_at:"t",kernel_version:"1.14.9",mixed_port:7891},kernel_ready:true,
         routing_mode:"global",traffic_routed:true,system_proxy:{status:"active",services:["Wi-Fi"]}});
       publish("telemetry",{kind:"traffic",up:11542,down:51200});
@@ -1669,6 +1695,7 @@ def smoke(page):
         }))}});
     }""")
     expect(page.get_by_text("需要验证", exact=True)).to_be_visible()
+    expect(isolated).to_have_count(0)
     expect(page.get_by_text("有响应", exact=True)).to_be_visible()
     expect(page.get_by_text("无响应", exact=True)).to_be_visible()
     expect(page.get_by_text("请求受限", exact=True)).to_be_visible()

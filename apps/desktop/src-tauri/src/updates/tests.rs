@@ -147,11 +147,11 @@ async fn route_mutations_and_unresolved_recovery_block_updates() {
     let paths = orchestrator::vault::VaultPaths::from_root(dir.path().into()).unwrap();
     let ledger = paths.recovery_ledger.clone();
     let orch = orchestrator::Orchestrator::open_with_paths(paths).unwrap();
-    let guard = orch.reserve_app_update().await.unwrap();
-    assert!(orch.reserve_app_update().await.is_none());
+    let guard = orch.reserve_app_update(env!("CARGO_PKG_VERSION")).await.unwrap();
+    assert!(orch.reserve_app_update(env!("CARGO_PKG_VERSION")).await.is_none());
     drop(guard);
     fs::write(ledger, b"unresolved").unwrap();
-    assert!(orch.reserve_app_update().await.is_none());
+    assert!(orch.reserve_app_update(env!("CARGO_PKG_VERSION")).await.is_none());
 }
 
 // Offline acceptance with a real signed archive. Only the test binary may override
@@ -184,6 +184,18 @@ fn signed_archive_round_trip() {
     assert_eq!(fs::read(&exe).unwrap(), b"previous");
     bytes[0] ^= 1;
     update.install(&bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let helper = fs::metadata(bundle.join("Contents/MacOS/sing-box")).unwrap();
+        assert!(helper.is_file() && helper.permissions().mode() & 0o100 != 0);
+        let notices = bundle.join("Contents/Resources/cores");
+        assert_eq!(
+            fs::read(notices.join("GPL-3.0.txt")).unwrap(),
+            include_bytes!("../../../../../licenses/GPL-3.0.txt").as_slice()
+        );
+        assert!(fs::read_to_string(notices.join("SOURCE.txt")).unwrap().contains("-source.zip"));
+    }
     let info = plist::Value::from_file(bundle.join("Contents/Info.plist")).unwrap();
     assert_eq!(
         info.as_dictionary().unwrap()["CFBundleShortVersionString"].as_string(),

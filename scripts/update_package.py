@@ -6,16 +6,27 @@ import subprocess
 import sys
 import tarfile
 
+import bundle_core
+
 ARCHIVE = "NodalRoute.app.tar.gz"
 SIGNATURE = ARCHIVE + ".sig"
 MANIFEST = "latest.json"
+
+
+def release_notes(notes, version, repo):
+    text = notes.read_text(encoding="utf-8").strip()
+    if not text:
+        raise SystemExit("Missing release notes")
+    url = f"https://github.com/{repo}/releases/download/v{version}/{bundle_core.SOURCE}"
+    return (text + f"\n\n内置 sing-box {bundle_core.VERSION}（GPL-3.0-or-later）。"
+            f"对应源码、依赖及构建脚本\n{url}")
 
 
 def manifest(directory, version, notes, repo):
     signature = (directory / SIGNATURE).read_text().strip()
     asset = {"url": f"https://github.com/{repo}/releases/download/v{version}/{ARCHIVE}",
              "signature": signature}
-    data = {"version": version, "notes": notes.read_text().strip(),
+    data = {"version": version, "notes": release_notes(notes, version, repo),
             "platforms": {arch: asset for arch in ("darwin-aarch64", "darwin-x86_64")}}
     body = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode()
     if not signature or not data["notes"] or len(body) > 256 * 1024:

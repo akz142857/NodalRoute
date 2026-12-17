@@ -109,7 +109,7 @@ fn shadowrocket_vless_preserves_reality_vision_h2_and_names() {
         r"vless\://{a}?remarks=Test%20Vision&peer=www\.example.org&tls=1&udp=1&xtls=2&pbk={key}&sid=12ab&fingerprint=chrome"
     );
     let h2 = format!(
-        "vless://{b}?remarks=second&obfs=h2&tls=1&peer=example.org&udp=1&pbk={key}&path=%2Ftest&host=example.org"
+        r"vless://{b}?remarks=second&obfs=h2&tls=1&peer=example\.org&udp=1&pbk={key}&path=%2Ftest&host=example\.org"
     );
     let raw = format!("{vision}\n\n{h2}");
     let review = uri_parser::review_uri_list(&raw).unwrap();
@@ -419,9 +419,14 @@ fn hysteria2_der_pin_is_explicit_strict_and_cannot_be_forged() {
         "hy2://test@example.org?pinSHA256={hex}&insecure=1"
     ))
     .unwrap();
+    let strict_yaml =
+        compile(&raw.replace("skip-cert-verify: true", "skip-cert-verify: false")).unwrap();
+    let strict_uri = compile(&format!("hy2://test@example.org?pinSHA256={hex}")).unwrap();
     for (ob, mode) in [
-        (&yaml.compiled_json["outbounds"][0], "clash"),
-        (&uri.compiled_json["outbounds"][1], "leaf"),
+        (&yaml.compiled_json["outbounds"][0], "clash-spki"),
+        (&uri.compiled_json["outbounds"][1], "leaf-spki"),
+        (&strict_yaml.compiled_json["outbounds"][0], "clash"),
+        (&strict_uri.compiled_json["outbounds"][1], "leaf"),
     ] {
         assert_eq!(source::pending_pin(ob).unwrap(), format!("{mode}:{hex}"));
         assert_eq!(ob["tls"]["enabled"], true);
@@ -435,7 +440,8 @@ fn hysteria2_der_pin_is_explicit_strict_and_cannot_be_forged() {
     .unwrap();
     for (doc, index) in [(&anytls, 0), (&anytls_uri, 1)] {
         let node = &doc.compiled_json["outbounds"][index];
-        assert!(source::pending_pin(node).unwrap().ends_with(&hex));
+        let pin = source::pending_pin(node).unwrap();
+        assert!(pin.ends_with(&hex) && !pin.contains("-spki"));
         assert!(node["tls"].get("insecure").is_none());
     }
     assert!(compile(&yaml.compiled_pretty).is_err());

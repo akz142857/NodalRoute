@@ -370,12 +370,27 @@ export const OverviewPage: React.FC<Props> = React.memo(({
         </div>
       </article>
 
+      {([
+        ["kernel", snapshot.isolated_nodes, tr("内核已隔离 {0} 个节点", snapshot.isolated_nodes?.length), tr("重启内核可重新验证。")],
+        ["tun", snapshot.tun_isolated_nodes, tr("TUN 已隔离 {0} 个节点", snapshot.tun_isolated_nodes?.length), tr("重新开启 TUN 可重新验证。")],
+      ] as const).map(([id, issues, title, retry]) => issues && issues.length > 0 && (
+        <details key={id} className="rounded-xl border border-[var(--ds-amber)]/40 bg-[var(--ds-amber)]/10 px-4 py-3 text-[13px]">
+          <summary className="cursor-pointer font-medium">{title}</summary>
+          <ul className="mt-2 max-h-36 space-y-1 overflow-auto">
+            {issues.map((issue, idx) => (
+              <li key={`${idx}:${issue}`}>{issue.replace(/ · (.+)$/, (_, reason) => " · " + statusLabel(reason))}</li>
+            ))}
+          </ul>
+          <p className="mt-2 text-[12px] text-[var(--ds-text-secondary)]">{retry}</p>
+        </details>
+      ))}
+
       {/* Operation errors */}
       {snapshot.last_error && (
         <div className="rounded-xl border border-[var(--ds-amber)]/40 bg-[var(--ds-amber)]/10 p-4 text-[13px]">
           <div className="flex items-center justify-between">
             <span className="font-medium">
-              [{snapshot.last_error.stage}] {snapshot.last_error.message}
+              [{snapshot.last_error.stage}] {statusLabel(snapshot.last_error.message)}
               {snapshot.last_error.rolled_back && tr("（已自动回滚至上一可用版）")}
             </span>
             <button

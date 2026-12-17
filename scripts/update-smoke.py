@@ -20,6 +20,13 @@ with tempfile.TemporaryDirectory() as directory:
     binary = app / "MacOS/NodalRoute"
     binary.write_bytes(b"inert test payload")
     binary.chmod(0o755)
+    helper = app / "MacOS/sing-box"
+    helper.write_bytes(b"inert standalone helper")
+    helper.chmod(0o755)
+    notices = app / "Resources/cores"
+    notices.mkdir(parents=True)
+    (notices / "GPL-3.0.txt").write_bytes((root / "licenses/GPL-3.0.txt").read_bytes())
+    (notices / "SOURCE.txt").write_bytes(updater.bundle_core.source_note())
     (app / "Info.plist").write_bytes(plistlib.dumps({
         "CFBundleIdentifier": config["identifier"], "CFBundleExecutable": binary.name,
         "CFBundleShortVersionString": version,
@@ -33,6 +40,8 @@ with tempfile.TemporaryDirectory() as directory:
     os.environ["TAURI_SIGNING_PRIVATE_KEY_PATH"] = str(key)
     os.environ["TAURI_SIGNING_PRIVATE_KEY_PASSWORD"] = ""
     updater.build(out, version, notes, "akz142857/NodalRoute")
+    manifest = json.loads((out / updater.MANIFEST).read_bytes())
+    assert f"/releases/download/v{version}/{updater.bundle_core.SOURCE}" in manifest["notes"]
     binary.write_bytes(b"changed test payload")
     try:
         updater.compare(app.parent, out / updater.ARCHIVE)

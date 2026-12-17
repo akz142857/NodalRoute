@@ -198,7 +198,8 @@ impl Layout {
                 && let Some(default) = choices.next()
                 && ob["default"] == default
                 && members(child).filter(|&n| n != default).eq(choices.clone())
-                && members(child).count() >= 2
+                // Certificate isolation can leave one healthy candidate.
+                && members(child).next().is_some()
                 && paths.kind(tag) == PathKind::Proxy
                 && members(child).all(|n| {
                     obs.get(n)

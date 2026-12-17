@@ -376,6 +376,7 @@ fn translate_proxy(p: &serde_yaml_ng::Mapping) -> Result<Option<Value>, String> 
         pin = Some(crate::source::certificate_pin(
             v.as_str().ok_or("invalid certificate pin")?,
             key.eq_ignore_ascii_case("fingerprint"),
+            p_type == "hysteria2" && get_bool(p, "skip-cert-verify") == Some(true),
         )?);
     }
     if let Some(alpn_val) = p.get("alpn")

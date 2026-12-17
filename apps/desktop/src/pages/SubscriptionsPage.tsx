@@ -764,7 +764,7 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
             : tr("将检查并启动普通内核。切换可能中断现有连接，不会开启 TUN。")}
         </p>
         {activation?.requires_certificate_probe && (
-          <p className="mt-2 text-[12px] leading-relaxed text-[var(--ds-text-secondary)]">{tr("启用或更新运行中的配置时，将直连指定了证书指纹的节点，核对证书和服务器名称。Hysteria2 使用 UDP，AnyTLS 使用 TCP。校验失败会保留原配置。")}</p>
+          <p className="mt-2 text-[12px] leading-relaxed text-[var(--ds-text-secondary)]">{tr("启用或更新运行中的配置时，将直连带指纹的节点验证证书（Hysteria2 用 UDP，AnyTLS 用 TCP）。仅在订阅明确允许时，Hysteria2 可凭指纹验证身份。验证失败的节点会被隔离，无法安全切换时保留原配置。")}</p>
         )}
         {offerProxy && (
           <label className="mt-3 flex cursor-pointer items-center gap-2 text-[13px]">

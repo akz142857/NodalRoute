@@ -69,6 +69,8 @@ export interface RuntimeSnapshot {
   tun_issue?: "identity" | "interface" | "unresponsive" | null;
   tun_dns_ready?: boolean | null;
   traffic_routed: boolean;
+  isolated_nodes?: string[];
+  tun_isolated_nodes?: string[];
   last_error: RouteError | null;
   updated_at: string;
 }

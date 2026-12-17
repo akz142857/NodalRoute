@@ -10,6 +10,7 @@ import tempfile
 import zipfile
 
 import update_package as updater
+import bundle_core
 
 REPO = "akz142857/NodalRoute"
 ROOT = Path(__file__).resolve().parents[1]
@@ -87,6 +88,7 @@ def local_checksums(out, names):
 
 
 def check_files(out, names):
+    bundle_core.verify_kit(out / bundle_core.SOURCE)
     sums = local_checksums(out, names)
     require((out / "SHA256SUMS").read_bytes() == sums, "Invalid release checksums")
     require((out / updater.MANIFEST).read_bytes() == updater.manifest(out, version, notes, REPO),
@@ -103,9 +105,14 @@ def check_windows(out, run_id):
     signature = (out / (installer + ".sig")).read_text().strip()
     expected = {"url": f"https://github.com/{REPO}/releases/download/{tag}/{installer}",
                 "signature": signature}
-    require(signature and manifest == {"version": version, "notes": windows_notes.read_text().strip(),
+    body = updater.release_notes(windows_notes, version, REPO)
+    require(signature and manifest == {"version": version, "notes": body,
                                        "platforms": {"windows-x86_64": expected}},
             "Windows manifest mismatch")
+
+
+def release_body():
+    return updater.release_notes(notes, version, REPO)
 
 
 def validate_draft(release_id, digest):
@@ -121,7 +128,7 @@ def validate_draft(release_id, digest):
     digests = {a["name"]: a["digest"].split(":")[1] for a in assets}
     require(hashlib.sha256(checksums(digests, payloads)).hexdigest() == digests["SHA256SUMS"] == digest,
             "Draft assets changed")
-    require((draft["body"] or "").replace("\r\n", "\n").strip() == notes.read_text().strip(),
+    require((draft["body"] or "").replace("\r\n", "\n").strip() == release_body(),
             "Draft release notes changed")
     return {a["name"]: a["id"] for a in assets}
 
@@ -145,7 +152,7 @@ def stage(run_id):
     subprocess.run(["gh", "release", "create", tag, *(out / name for name in payloads),
                     out / "SHA256SUMS", "--repo", REPO, "--draft",
                     "--target", revision, "--title", f"NodalRoute {version}",
-                    "--notes-file", notes], check=True)
+                    "--notes-file", "-"], input=release_body(), text=True, check=True)
     rid = command("gh", "release", "view", tag, "--repo", REPO, "--json", "databaseId", "--jq", ".databaseId")
     print(f"Draft {rid}, SHA-256 of SHA256SUMS {digest}", flush=True)
     validate_draft(rid, digest)
@@ -188,7 +195,7 @@ if __name__ == "__main__":
     revision = command("git", "rev-parse", "HEAD")
     out = ROOT / "target" / "distribution" / revision
     notes = ROOT / "docs" / "releases" / f"{version}.md"
-    mac = (filename, updater.ARCHIVE, updater.SIGNATURE, updater.MANIFEST)
+    mac = (filename, updater.ARCHIVE, updater.SIGNATURE, updater.MANIFEST, bundle_core.SOURCE)
     installer = f"NodalRoute_{version}_x64-setup.exe"
     windows = (installer, installer + ".sig", "latest-windows.json")
     windows_notes = ROOT / "docs" / "releases" / f"{version}-windows.md"
@@ -197,6 +204,7 @@ if __name__ == "__main__":
         updater.build(out, version, notes, REPO)
         sys.exit(0)
     if mode == "checksums":
+        bundle_core.verify_kit(out / bundle_core.SOURCE)
         sys.stdout.buffer.write(local_checksums(out, mac))
         sys.exit(0)
     if mode == "cleanup":

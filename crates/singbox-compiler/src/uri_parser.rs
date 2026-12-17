@@ -395,6 +395,11 @@ fn parse_query_params(raw: &str, n: usize, vless: bool) -> Result<UriParams<'_>,
         } else if key.eq_ignore_ascii_case("path") {
             set_param(&mut p.path, val, n)?;
         } else if key.eq_ignore_ascii_case("host") {
+            let val = if vless && val.contains(r"\.") {
+                Cow::Owned(val.replace(r"\.", "."))
+            } else {
+                val
+            };
             set_param(&mut p.host, val, n)?;
         } else if key.eq_ignore_ascii_case("servicename") {
             set_param(&mut p.service_name, val, n)?;
@@ -789,7 +794,8 @@ fn parse_typed_uri(scheme: Scheme, rest: &str, index: usize) -> Result<(Value, b
         }
         if let Some(pin) = q.pin.as_deref() {
             let certificate =
-                source::certificate_pin(pin, false).map_err(|e| format!("Line {index}: {e}"))?;
+                source::certificate_pin(pin, false, scheme == Scheme::Hysteria2 && insecure)
+                    .map_err(|e| format!("Line {index}: {e}"))?;
             tls.insert("certificate".into(), Value::String(certificate));
         } else if insecure && scheme != Scheme::AnyTls {
             tls.insert("insecure".into(), Value::Bool(true));

@@ -2,7 +2,8 @@
 set -euo pipefail
 
 # Fetches the latest official SagerNet/sing-box macOS binary into
-# apps/desktop/src-tauri/resources/cores/sing-box for bundling into NodalRoute.app.
+# apps/desktop/src-tauri/resources/cores/sing-box for local development only.
+# Installers use scripts/bundle_core.py and a separate staging directory.
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 TARGET_DIR="$ROOT_DIR/apps/desktop/src-tauri/resources/cores"
@@ -61,6 +62,6 @@ cp "$EXTRACTED_BIN" "$STAGED"
 chmod 755 "$STAGED"
 mv -f "$STAGED" "$TARGET_DIR/sing-box"
 
-echo "Verified bundled sing-box:"
+echo "Verified development sing-box:"
 echo "sing-box version $VERSION"
 echo "Installed -> $TARGET_DIR/sing-box"

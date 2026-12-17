@@ -200,7 +200,7 @@ async fn e2e_update_interval_cache_invalidation_and_unresolved_recovery() {
     std::fs::write(&ledger_path, b"{}").unwrap();
     assert!(orch.abandon_system_proxy_conflict().await.is_err());
     assert_eq!(std::fs::read(&ledger_path).unwrap(), b"{}");
-    assert!(orch.reserve_app_update().await.is_none());
+    assert!(orch.reserve_app_update(env!("CARGO_PKG_VERSION")).await.is_none());
 }
 
 /// Writes a self-contained mock `sing-box` executable (backed by local Node.js) that implements

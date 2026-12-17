@@ -58,7 +58,8 @@ export function GeneralSettings({ settings, change, login, setLogin, onNotify }:
       <Toggle title={tr("登录时打开 NodalRoute")} value={login ?? false} disabled={login === null}
         hint={login === null ? tr("暂时无法读取登录项状态。") : tr("登录 macOS 后自动打开应用。")} onChange={setLogin} />
       <Toggle title={tr("启动时自动运行内核")} hint={tr("使用上次选中的订阅配置。")}
-        value={settings.auto_start_kernel} onChange={auto_start_kernel => change({ auto_start_kernel })} />
+        value={settings.auto_start_kernel}
+        onChange={auto_start_kernel => change(auto_start_kernel ? { auto_start_kernel } : { auto_start_kernel, resume_traffic_on_launch: false })} />
       <Toggle title={tr("启动时恢复流量接管")}
         hint={!settings.auto_start_kernel ? tr("请先开启「启动时自动运行内核」。")
           : isWindows ? tr("恢复正常退出前的系统代理，保留其他应用的代理设置。")
@@ -137,17 +138,17 @@ export function KernelSettings({ settings, change, kernels, activeKernelId, down
         </button>
       </Row>
       {checkError && <p role="alert" className="wrap-anywhere px-4 py-3 text-xs text-[var(--ds-text-secondary)]">{checkError}</p>}
-      <Toggle title={tr("自动更新官方内核")} hint={tr("在后台检查并下载新版本，保留旧版以便回退。")}
+      <Toggle title={tr("自动更新官方内核")} hint={tr("后台更新内置或已下载的官方内核，保留旧版以便回退。不会切换自定义内核。")}
         value={settings.auto_update_kernel} onChange={auto_update_kernel => change({ auto_update_kernel })} />
     </Group>
     <Group title={tr("已安装的版本")} note={tr("注册、移除与切换版本会直接生效。已运行的内核将在下次启动时使用所选版本。")}>
       {kernels.map(k => (
-        <Row key={k.id} title={k.name.includes(k.version) ? k.name : `${k.name} · ${k.version}`}
+        <Row key={k.id} title={k.source === "bundled" ? tr("内置 sing-box · {0}", k.version) : k.name.includes(k.version) ? k.name : `${k.name} · ${k.version}`}
           hint={`${k.path} · ${k.sha256.slice(0, 12)}`}>
           {k.id === activeKernelId ? (
             <span className="flex items-center gap-1 text-xs font-medium text-[var(--ds-accent)]"><Check className="size-4" />{tr("已选择")}</span>
           ) : <button className="pref-button" disabled={busy} onClick={() => run("switch", () => api.switchKernel(k.id))}>{tr("切换")}</button>}
-          {kernels.length > 1 && <ConfirmAction label={tr("移除")} disabled={busy} message={tr("将从版本列表移除「{0}」，保留磁盘上的文件。", k.name)}
+          {k.source !== "bundled" && kernels.length > 1 && <ConfirmAction label={tr("移除")} disabled={busy} message={tr("将从版本列表移除「{0}」，保留磁盘上的文件。", k.name)}
             onConfirm={async () => { await api.deleteKernel(k.id); setUpdate(null); await onRefreshData(); }} />}
         </Row>
       ))}

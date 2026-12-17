@@ -1,21 +1,26 @@
 //! Materialise an offline full-certificate pin only at an authorised network boundary.
 //! No proxy authentication or application request is sent by this probe.
+mod isolation;
 mod salamander;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use core_model::{CompilationOutput, FailureStage, RouteError, RouteResult};
-use futures_util::{TryStreamExt, stream::FuturesUnordered};
+use futures_util::{StreamExt, stream};
 use quinn::{AsyncUdpSocket, Endpoint, Runtime, TokioRuntime, crypto::rustls::QuicClientConfig};
 use rustls::{
     DigitallySignedStruct, SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     crypto::{self, CryptoProvider},
-    pki_types::{CertificateDer, ServerName, UnixTime},
+    pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject},
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use singbox_compiler::source::pending_pin;
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 use x509_parser::prelude::{ASN1Time, FromDer, X509Certificate};
 
 fn error(message: &str) -> RouteError {
@@ -24,12 +29,32 @@ fn error(message: &str) -> RouteError {
 
 const INVALID: &str = "节点证书参数冲突，请检查订阅中的证书、SNI 与上游代理设置。";
 const UNAVAILABLE: &str = "无法完成证书验证，请检查网络和节点可用性后重试。";
-const MISMATCH: &str = "节点证书校验失败，请向服务商核对指纹、有效期和服务器名称后重试。";
+const MISMATCH: &str = "证书指纹与订阅不符，请更新订阅或联系服务商。";
+const NAME: &str = "证书与服务器名称不符，请核对 SNI。";
+const EXPIRED: &str = "证书已过期，请联系服务商更新证书。";
+const EARLY: &str = "证书尚未生效，请检查系统时间。";
+const BAD_CERT: &str = "节点证书格式或签名无效，请联系服务商。";
+const HANDSHAKE: &str = "安全握手失败，请检查节点协议和网络设置。";
+const TIMEOUT: &str = "证书验证超时，请检查网络后重试。";
+
+fn pin_mode(kind: &Value, pin: &str) -> RouteResult<(bool, bool, [u8; 32])> {
+    let (mode, digest) = pin.split_once(':').ok_or_else(|| error(INVALID))?;
+    let pin_only = mode.ends_with("-spki");
+    let base = mode.strip_suffix("-spki").unwrap_or(mode);
+    if !matches!(base, "clash" | "leaf") || (pin_only && kind != "hysteria2") {
+        return Err(error(INVALID));
+    }
+    let mut bytes = [0; 32];
+    hex::decode_to_slice(digest, &mut bytes).map_err(|_| error(INVALID))?;
+    Ok((base == "clash", pin_only, bytes))
+}
 
 #[derive(Debug)]
 struct Pinned {
     digest: [u8; 32],
     allow_ca: bool,
+    pin_only: bool,
+    reason: Arc<OnceLock<&'static str>>,
     provider: Arc<CryptoProvider>,
 }
 
@@ -42,34 +67,46 @@ impl ServerCertVerifier for Pinned {
         _ocsp: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        let invalid = || {
+        let invalid = |reason| {
+            let _ = self.reason.set(reason);
             rustls::Error::InvalidCertificate(
                 rustls::CertificateError::ApplicationVerificationFailure,
             )
         };
         if <[u8; 32]>::from(Sha256::digest(leaf.as_ref())) != self.digest {
-            return Err(invalid());
+            return Err(invalid(MISMATCH));
         }
-        let (rem, cert) = X509Certificate::from_der(leaf.as_ref()).map_err(|_| invalid())?;
-        let at = ASN1Time::from_timestamp(now.as_secs() as i64).map_err(|_| invalid())?;
-        if !rem.is_empty() || !cert.validity().is_valid_at(at) {
-            return Err(invalid());
+        let (rem, cert) =
+            X509Certificate::from_der(leaf.as_ref()).map_err(|_| invalid(BAD_CERT))?;
+        let at = ASN1Time::from_timestamp(now.as_secs() as i64).map_err(|_| invalid(BAD_CERT))?;
+        if at > cert.validity().not_after {
+            return Err(invalid(EXPIRED));
+        }
+        if at < cert.validity().not_before {
+            return Err(invalid(EARLY));
+        }
+        if !rem.is_empty() {
+            return Err(invalid(BAD_CERT));
         }
         // A full-cert pin from a Hysteria URI must never turn into a CA pin.
         // Clash additionally permits a pinned CA as the sole trust anchor.
         let ca = cert
             .basic_constraints()
-            .map_err(|_| invalid())?
+            .map_err(|_| invalid(BAD_CERT))?
             .is_some_and(|ext| ext.value.ca);
         if ca
             && (!self.allow_ca
                 || cert.issuer() != cert.subject()
                 || cert.verify_signature(None).is_err())
         {
-            return Err(invalid());
+            return Err(invalid(BAD_CERT));
         }
-        let parsed = rustls::server::ParsedCertificate::try_from(leaf)?;
-        rustls::client::verify_server_name(&parsed, name)?;
+        let parsed =
+            rustls::server::ParsedCertificate::try_from(leaf).map_err(|_| invalid(BAD_CERT))?;
+        // Keep sending the requested SNI even when the exact pin authenticates the peer.
+        if !self.pin_only {
+            rustls::client::verify_server_name(&parsed, name).map_err(|_| invalid(NAME))?;
+        }
         Ok(ServerCertVerified::assertion())
     }
     fn verify_tls12_signature(
@@ -92,6 +129,9 @@ impl ServerCertVerifier for Pinned {
             sig,
             &self.provider.signature_verification_algorithms,
         )
+        .inspect_err(|_| {
+            let _ = self.reason.set(BAD_CERT);
+        })
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.provider
@@ -142,16 +182,14 @@ async fn probe_at(node: &Value, pin: &str, addr: SocketAddr) -> RouteResult<Stri
         .as_str()
         .or_else(|| node["server"].as_str())
         .ok_or_else(|| error(INVALID))?;
-    let (mode, digest) = pin.split_once(':').ok_or_else(|| error(INVALID))?;
-    if !matches!(mode, "clash" | "leaf") {
-        return Err(error(INVALID));
-    }
-    let mut bytes = [0; 32];
-    hex::decode_to_slice(digest, &mut bytes).map_err(|_| error(INVALID))?;
+    let (allow_ca, pin_only, digest) = pin_mode(&node["type"], pin)?;
+    let reason = Arc::new(OnceLock::new());
     let provider = Arc::new(crypto::ring::default_provider());
     let verifier = Pinned {
-        digest: bytes,
-        allow_ca: mode == "clash",
+        digest,
+        allow_ca,
+        pin_only,
+        reason: reason.clone(),
         provider: provider.clone(),
     };
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
@@ -182,8 +220,10 @@ async fn probe_at(node: &Value, pin: &str, addr: SocketAddr) -> RouteResult<Stri
             .connect(name, stream)
             .await
             .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::InvalidData {
-                    error(MISMATCH)
+                if let Some(why) = reason.get() {
+                    error(why)
+                } else if e.kind() == std::io::ErrorKind::InvalidData {
+                    error(HANDSHAKE)
                 } else {
                     error(UNAVAILABLE)
                 }
@@ -193,7 +233,7 @@ async fn probe_at(node: &Value, pin: &str, addr: SocketAddr) -> RouteResult<Stri
                 .get_ref()
                 .1
                 .peer_certificates()
-                .ok_or_else(|| error(MISMATCH))?,
+                .ok_or_else(|| error(BAD_CERT))?,
         );
     }
     let cfg = quinn::ClientConfig::new(Arc::new(
@@ -225,14 +265,17 @@ async fn probe_at(node: &Value, pin: &str, addr: SocketAddr) -> RouteResult<Stri
         .connect_with(cfg, addr, name)
         .map_err(|_| error(INVALID))?
         .await
-        .map_err(|e| match e {
-            quinn::ConnectionError::TransportError(_) => error(MISMATCH),
-            _ => error(UNAVAILABLE),
+        .map_err(|e| {
+            error(reason.get().copied().unwrap_or(match e {
+                quinn::ConnectionError::TransportError(_) => HANDSHAKE,
+                quinn::ConnectionError::TimedOut => TIMEOUT,
+                _ => UNAVAILABLE,
+            }))
         })?;
     let peer = connection
         .peer_identity()
         .and_then(|v| v.downcast::<Vec<CertificateDer<'static>>>().ok())
-        .ok_or_else(|| error(MISMATCH))?;
+        .ok_or_else(|| error(BAD_CERT))?;
     connection.close(0u32.into(), b"");
     to_pem(&peer)
 }
@@ -241,7 +284,7 @@ fn to_pem(peer: &[CertificateDer<'_>]) -> RouteResult<String> {
     let leaf = peer
         .first()
         .filter(|c| c.len() <= 65536)
-        .ok_or_else(|| error(MISMATCH))?;
+        .ok_or_else(|| error(BAD_CERT))?;
     let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
     for chunk in leaf.chunks(48) {
         STANDARD.encode_string(chunk, &mut pem);
@@ -258,7 +301,55 @@ pub fn required(doc: &Value) -> bool {
 }
 
 #[derive(Default)]
-pub(crate) struct Verified(Vec<(usize, [u8; 32], String)>);
+pub(crate) struct Verified(Vec<(usize, [u8; 32], RouteResult<String>)>);
+
+pub(crate) struct Resolved {
+    pub output: CompilationOutput,
+    pub isolated: Vec<String>,
+    // Keep canonical DER evidence in the digest-protected recovery file. A
+    // public key alone cannot prove which full certificate was authenticated.
+    proofs: Vec<(usize, String)>,
+}
+
+impl Resolved {
+    pub fn into_archive(self) -> Value {
+        let mut doc = self.output.compiled_json;
+        for (index, pem) in self.proofs {
+            let tls = &mut doc["outbounds"][index]["tls"];
+            tls.as_object_mut()
+                .unwrap()
+                .remove("certificate_public_key_sha256");
+            tls["certificate"] = Value::String(pem);
+        }
+        doc
+    }
+}
+
+// sing-box's PEM trust store still checks the name. Its public key pin is
+// SHA-256 over SubjectPublicKeyInfo, not the subscription's full DER hash.
+fn install_key(node: &mut Value, pem: &str) -> RouteResult<()> {
+    let der = CertificateDer::from_pem_slice(pem.as_bytes()).map_err(|_| error(BAD_CERT))?;
+    let (rest, cert) = X509Certificate::from_der(der.as_ref()).map_err(|_| error(BAD_CERT))?;
+    let at = ASN1Time::from_timestamp(UnixTime::now().as_secs() as i64)
+        .map_err(|_| error(BAD_CERT))?;
+    if at > cert.validity().not_after {
+        return Err(error(EXPIRED));
+    }
+    if at < cert.validity().not_before {
+        return Err(error(EARLY));
+    }
+    if !rest.is_empty() {
+        return Err(error(BAD_CERT));
+    }
+    let key = STANDARD.encode(Sha256::digest(cert.public_key().raw));
+    let tls = node["tls"].as_object_mut().ok_or_else(|| error(INVALID))?;
+    tls.remove("certificate");
+    tls.insert(
+        "certificate_public_key_sha256".into(),
+        serde_json::json!([key]),
+    );
+    Ok(())
+}
 
 fn binding(ob: &Value) -> [u8; 32] {
     Sha256::digest(ob.to_string().as_bytes()).into()
@@ -290,41 +381,49 @@ impl Verified {
         {
             return Err(error(INVALID));
         }
-        let run = async {
-            let mut verified = Vec::with_capacity(work.len());
-            for chunk in work.chunks(4) {
-                let mut jobs = FuturesUnordered::new();
-                for &(i, node, p) in chunk {
-                    jobs.push(async move {
-                        let pem = probe(node, p).await.map_err(|e| {
-                            error(&format!(
-                                "{} #{} · {}",
-                                if node["type"] == "anytls" {
-                                    "AnyTLS"
-                                } else {
-                                    "Hysteria2"
-                                },
-                                i + 1,
-                                e.message
-                            ))
-                        })?;
-                        Ok::<_, RouteError>((i, binding(node), pem))
-                    });
-                }
-                while let Some(item) = jobs.try_next().await? {
-                    verified.push(item);
-                }
+        // Bound both individual stalls and the whole activation. Completion order
+        // must never change the node numbers reported to the user.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut jobs = Vec::with_capacity(work.len());
+        for (i, node, p) in work {
+            jobs.push(async move {
+                let end = deadline.min(tokio::time::Instant::now() + Duration::from_secs(4));
+                let result = tokio::time::timeout_at(end, probe(node, p))
+                    .await
+                    .unwrap_or_else(|_| Err(error(TIMEOUT)));
+                (i, binding(node), result)
+            });
+        }
+        let mut results = stream::iter(jobs)
+            .buffer_unordered(4)
+            .collect::<Vec<_>>()
+            .await;
+        results.sort_by_key(|r| r.0);
+        // Configuration conflicts and unsafe destinations remain hard errors.
+        for (i, _, result) in &results {
+            if let Err(e) = result
+                && e.message == INVALID
+            {
+                return Err(error(&label(&nodes[*i], *i, INVALID)));
             }
-            Ok(Self(verified))
-        };
-        tokio::time::timeout(Duration::from_secs(10), run)
-            .await
-            .map_err(|_| error(UNAVAILABLE))?
+        }
+        Ok(Self(results))
     }
 
-    pub(crate) fn apply(self, mut output: CompilationOutput) -> RouteResult<CompilationOutput> {
+    pub(crate) fn failed_tags<'a>(&self, doc: &'a Value) -> Vec<&'a str> {
+        self.0
+            .iter()
+            .filter(|(_, _, result)| result.is_err())
+            .filter_map(|(i, _, _)| doc["outbounds"][*i]["tag"].as_str())
+            .collect()
+    }
+
+    pub(crate) fn apply(self, mut output: CompilationOutput) -> RouteResult<Resolved> {
         let changed = !self.0.is_empty();
-        for (i, key, pem) in self.0 {
+        let mut isolated = Vec::new();
+        let mut failed = std::collections::HashSet::new();
+        let mut proofs = Vec::new();
+        for (i, key, result) in self.0 {
             let node = output
                 .compiled_json
                 .get_mut("outbounds")
@@ -333,7 +432,36 @@ impl Verified {
             if binding(node) != key {
                 return Err(error(INVALID));
             }
-            node["tls"]["certificate"] = Value::String(pem);
+            let pin = pending_pin(node).ok_or_else(|| error(INVALID))?;
+            let (_, pin_only, _) = pin_mode(&node["type"], pin)?;
+            let outcome = match result {
+                Ok(pem) if pin_only => install_key(node, &pem).map(|()| Some(pem)),
+                Ok(pem) => {
+                    node["tls"]["certificate"] = Value::String(pem);
+                    Ok(None)
+                }
+                Err(e) => Err(e),
+            };
+            match outcome {
+                Ok(Some(pem)) => proofs.push((i, pem)),
+                Ok(None) => {}
+                Err(e) if e.message == INVALID => return Err(e),
+                Err(e) => {
+                    let message = label(node, i, &e.message);
+                    output.warnings.push(format!("已隔离 {message}"));
+                    isolated.push(message);
+                    failed.insert(
+                        node["tag"]
+                            .as_str()
+                            .ok_or_else(|| error(INVALID))?
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+        if !failed.is_empty() {
+            isolation::exclude(&mut output.compiled_json, &failed)
+                .map_err(|why| error(&format!("{} {}", isolated[0], why)))?;
         }
         if required(&output.compiled_json) {
             return Err(error(INVALID));
@@ -343,56 +471,83 @@ impl Verified {
                 serde_json::to_string_pretty(&output.compiled_json).map_err(|_| error(INVALID))?;
             output.sha256 = hex::encode(Sha256::digest(output.compiled_pretty.as_bytes()));
         }
-        Ok(output)
+        Ok(Resolved {
+            output,
+            isolated,
+            proofs,
+        })
     }
+}
+
+fn label(node: &Value, i: usize, reason: &str) -> String {
+    let kind = if node["type"] == "anytls" {
+        "AnyTLS"
+    } else {
+        "Hysteria2"
+    };
+    format!("{kind} #{} · {reason}", i + 1)
 }
 
 pub async fn resolve(output: CompilationOutput) -> RouteResult<CompilationOutput> {
     Verified::prepare(&output.compiled_json)
         .await?
         .apply(output)
+        .map(|r| r.output)
 }
 
 /// A valid digest on an older runtime file proves integrity, not that
 /// the old translator honoured the subscription's pins. Require the same
 /// endpoint, TLS settings and a single canonical certificate for each pin.
-pub(crate) fn rollback_matches(template: &Value, saved: &Value) -> bool {
-    use rustls::pki_types::pem::PemObject;
-    let restored: std::collections::HashMap<_, _> = saved["outbounds"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|node| Some((node["tag"].as_str()?, node)))
+pub(crate) fn restore(template: &Value, mut saved: Value) -> Option<Value> {
+    let positions: std::collections::HashMap<_, _> = saved["outbounds"]
+        .as_array()?
+        .iter()
+        .enumerate()
+        .filter_map(|(i, node)| Some((node["tag"].as_str()?.to_owned(), i)))
         .collect();
-    template["outbounds"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .all(|node| {
-            let Some(pin) = pending_pin(node) else {
-                return true;
+    for node in template["outbounds"].as_array()? {
+        let Some(pin) = pending_pin(node) else {
+            continue;
+        };
+        let (allow_ca, pin_only, digest) = pin_mode(&node["type"], pin).ok()?;
+        let old = &mut saved["outbounds"][*positions.get(node["tag"].as_str()?)?];
+        if *old == serde_json::json!({"type":"block","tag":node["tag"]}) {
+            continue;
+        }
+        let pem = old["tls"]["certificate"].as_str()?;
+        let der = CertificateDer::from_pem_slice(pem.as_bytes()).ok()?;
+        let canonical = to_pem(std::slice::from_ref(&der)).ok()?;
+        let mut expected = node["tls"].clone();
+        expected["certificate"] = Value::String(canonical.clone());
+        if ["type", "server", "server_port", "detour"]
+            .iter()
+            .any(|key| old[key] != node[key])
+            || old["tls"] != expected
+            || <[u8; 32]>::from(Sha256::digest(der.as_ref())) != digest
+        {
+            return None;
+        }
+        if pin_only {
+            let verifier = Pinned {
+                allow_ca,
+                pin_only,
+                digest,
+                provider: Arc::new(crypto::ring::default_provider()),
+                reason: Default::default(),
             };
-            let Some(&old) = restored.get(node["tag"].as_str().unwrap_or_default()) else {
-                return false;
-            };
-            let Some(pem) = old["tls"]["certificate"].as_str() else {
-                return false;
-            };
-            let Ok(der) = CertificateDer::from_pem_slice(pem.as_bytes()) else {
-                return false;
-            };
-            let Ok(expected_pem) = to_pem(std::slice::from_ref(&der)) else {
-                return false;
-            };
-            let mut expected = node["tls"].clone();
-            expected["certificate"] = Value::String(expected_pem);
-            pin.split_once(':')
-                .is_some_and(|(_, hash)| hash == hex::encode(Sha256::digest(der.as_ref())))
-                && ["type", "server", "server_port", "detour"]
-                    .iter()
-                    .all(|key| old[key] == node[key])
-                && old["tls"] == expected
-        })
+            let name = ServerName::try_from(
+                node["tls"]["server_name"]
+                    .as_str()
+                    .or_else(|| node["server"].as_str())?,
+            )
+            .ok()?;
+            verifier
+                .verify_server_cert(&der, &[], &name, &[], UnixTime::now())
+                .ok()?;
+            install_key(old, &canonical).ok()?;
+        }
+    }
+    Some(saved)
 }
 
 /// Passive refreshes cannot contact proxy endpoints. Check the rest of the

@@ -8,7 +8,7 @@ out="$root/target/distribution/$revision"
 stage="$out/volume"
 app="$stage/NodalRoute.app"
 src="$out/source"
-git diff --quiet HEAD -- scripts/release-macos.sh scripts/verify-macos.sh scripts/github-release.py scripts/update_package.py scripts/clean_build.py
+git diff --quiet HEAD -- scripts/release-macos.sh scripts/verify-macos.sh scripts/github-release.py scripts/update_package.py scripts/clean_build.py scripts/bundle_core.py licenses LICENSE
 version=$(python3 -B scripts/github-release.py check)
 git diff --quiet HEAD -- "docs/releases/$version.md" "docs/releases/$version-windows.md" \
   apps/desktop/src-tauri/tauri.conf.json apps/desktop/src-tauri/tauri.windows.conf.json scripts/windows-update.py
@@ -36,6 +36,11 @@ build() {
   cargo build --locked --release -p nodalroute-desktop --features tauri/custom-protocol \
     --target aarch64-apple-darwin --target x86_64-apple-darwin
   mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+  # Keep nested code in MacOS, separate from the non-executable notices.
+  python3 -B scripts/bundle_core.py macos --output "$app/Contents/Resources/cores" \
+    --kit "$out/$(python3 -B -c 'from scripts.bundle_core import SOURCE; print(SOURCE)')"
+  mv "$app/Contents/Resources/cores/sing-box" "$app/Contents/MacOS/sing-box"
+  "$app/Contents/MacOS/sing-box" version
   lipo -create "$CARGO_TARGET_DIR"/{aarch64,x86_64}-apple-darwin/release/nodalroute-desktop \
     -output "$app/Contents/MacOS/NodalRoute"
   xcrun actool apps/desktop/src-tauri/icons/route/Icon.icon --platform macosx --target-device mac \
@@ -102,6 +107,8 @@ sign_release() {
     auth=(--key "${APPLE_API_KEY_PATH:?}" --key-id "${APPLE_API_KEY:?}" --issuer "${APPLE_API_ISSUER:?}")
   fi
   if [[ ! -s "$out/app.submit.json" ]]; then
+    codesign --force --sign "$identity" --options runtime --timestamp \
+      --identifier com.claycosmos.nodalroute.sing-box "$app/Contents/MacOS/sing-box"
     codesign --force --sign "$identity" --options runtime --timestamp \
       --entitlements "$src/apps/desktop/src-tauri/Entitlements.plist" "$app"
     codesign --verify --deep --strict --all-architectures "$app"

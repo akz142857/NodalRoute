@@ -17,6 +17,16 @@ function Invoke-Installer([string]$File) {
 }
 Invoke-Installer $installer.FullName
 $exe = Get-Item (Join-Path $root 'nodalroute-desktop.exe')
+$cores = Join-Path $root 'cores'
+$kernel = Join-Path $cores 'sing-box.exe'
+python -B scripts/bundle_core.py verify --output $cores
+if ($LASTEXITCODE) { throw 'Missing sing-box license or source notice' }
+$kernelHash = (Get-FileHash 'apps/desktop/src-tauri/resources/bundled/sing-box.exe').Hash
+if ((Get-FileHash $kernel).Hash -ne $kernelHash) { throw 'Installed sing-box differs from build' }
+$coreVersion = python -B -c 'from scripts.bundle_core import VERSION; print(VERSION)'
+if ($LASTEXITCODE -or (& $kernel version | Select-Object -First 1) -ne "sing-box version $coreVersion") {
+    throw 'Unexpected bundled sing-box version'
+}
 if ($exe.VersionInfo.ProductVersion -notlike "$version*") { throw "Wrong installed version" }
 # Bundling changes the Tauri bundle type from UNK to NSS. Allow only that difference.
 @'
@@ -43,6 +53,12 @@ try {
         if ($web -and $app.MainWindowHandle -ne 0 -and (Test-Path "$env:NODAL_ROUTE_HOME\profiles")) { break }
     }
     if ($i -eq 45) { throw "Main window, WebView2 or vault initialization failed" }
+    $index = Join-Path $env:NODAL_ROUTE_HOME 'kernels.json'
+    for ($i = 0; $i -lt 30 -and !(Test-Path $index); $i++) { Start-Sleep 1 }
+    $selected = @(Get-Content $index -Raw | ConvertFrom-Json)[0]
+    if ($selected.source -ne 'bundled' -or $selected.version -ne $coreVersion -or $selected.sha256 -ne $kernelHash) {
+        throw 'First launch did not select the installed core'
+    }
     powershell.exe -NoProfile -NonInteractive -File scripts/test-windows-ui.ps1 -AppId $app.Id -AppVersion $version
     $webFailed = $LASTEXITCODE -ne 0
     $second = Start-Process $exe.FullName -PassThru
@@ -72,12 +88,13 @@ for ($i = 0; $i -lt 90; $i++) {
     if ($restarted) { break }
 }
 if (!$restarted -or (Get-FileHash $exe.FullName).Hash -ne $installedHash) { throw 'NSIS did not restart the expected application' }
+if ((Get-FileHash $kernel).Hash -ne $kernelHash) { throw 'NSIS update lost the bundled kernel' }
 Write-Host "Test version 0.0.0 to $version with signed NSIS handoff and relaunch. PIDs $($app.Id) and $($restarted.Id)"
 Stop-Process -Id $restarted.Id -Force
 $restarted.WaitForExit()
 Invoke-Installer (Join-Path $root 'uninstall.exe')
 for ($i = 0; $i -lt 20 -and (Test-Path $exe.FullName); $i++) { Start-Sleep 1 }
-if (Test-Path $exe.FullName) { throw 'Uninstall left the executable behind' }
+if ((Test-Path $exe.FullName) -or (Test-Path $kernel)) { throw 'Uninstall left an executable behind' }
 Get-FileHash $installer.FullName | Format-List
 Get-AuthenticodeSignature $installer.FullName | Select-Object Status
 if ($webFailed) { throw "WebView verification failed" }

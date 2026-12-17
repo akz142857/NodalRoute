@@ -1,0 +1,61 @@
+"""macOS acceptance: rebuild both targets with a clean offline module cache."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+import bundle_core as core
+
+
+def test_bundle():
+    with tempfile.TemporaryDirectory() as directory:
+        work = Path(directory).resolve()
+        kit = work / core.SOURCE
+        script = Path("scripts/bundle_core.py")
+        for target in ("macos", "windows"):
+            extra = ["--kit", kit] if target == "macos" else []
+            subprocess.run([sys.executable, "-B", script, target, "--output", work / target, *extra],
+                           check=True, cwd=core.ROOT)
+            core.verify_notices(work / target)
+        mac = work / "macos/sing-box"
+        subprocess.run(["codesign", "--verify", "--all-architectures", mac], check=True)
+        for arch in ("arm64", "x86_64"):
+            subprocess.run(["lipo", mac, "-verify_arch", arch], check=True)
+            build = subprocess.check_output(["xcrun", "vtool", "-arch", arch, "-show-build", mac], text=True)
+            assert "minos 13.0" in build, build
+        assert subprocess.check_output([mac, "version"], text=True).startswith(f"sing-box version {core.VERSION}\n")
+        config = work / "check.json"
+        config.write_text('{"outbounds":[{"type":"direct"}],"experimental":{"clash_api":{"external_controller":"127.0.0.1:9090"}}}')
+        subprocess.run([mac, "check", "-c", config], check=True)
+        win = work / "windows/sing-box.exe"
+        with win.open("rb") as f:
+            f.seek(60)
+            f.seek(int.from_bytes(f.read(4), "little"))
+            assert f.read(6) == b"PE\0\0\x64\x86"
+        offline = work / "offline"
+        with zipfile.ZipFile(kit) as archive:
+            archive.extractall(offline)
+        go = Path(core.go(core.ROOT, core.go_env(), "env", "GOROOT")) / "bin"
+        env = dict(os.environ, GOMODCACHE=str(work / "empty-cache"), PATH=f"{go}:{os.environ['PATH']}")
+        for target, binary in (("macos", mac), ("windows", win)):
+            out = work / ("rebuilt-" + target)
+            subprocess.run([sys.executable, "-B", script, target, "--output", out],
+                           cwd=offline, env=env, check=True)
+            assert core.digest(out / binary.name) == core.digest(binary), f"{target} offline build differs"
+        # A dropped dependency or missing GPL text must block publication.
+        with zipfile.ZipFile(kit, "a") as archive:
+            archive.writestr("proxy/unexpected.zip", b"invalid")
+        (work / "macos/GPL-3.0.txt").unlink()
+        for check, path in [(core.verify_kit, kit), (core.verify_notices, work / "macos")]:
+            try:
+                check(path)
+            except SystemExit:
+                continue
+            raise AssertionError("Invalid source kit or notices accepted")
+        print("Verified both bundled targets, offline rebuilds and rejection of damaged packages")
+
+
+if __name__ == "__main__":
+    test_bundle()

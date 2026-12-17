@@ -18,6 +18,10 @@ app="$mount_dir/NodalRoute.app"
 [[ -d "$app" && ! -L "$app" && "$(readlink "$mount_dir/Applications")" == /Applications ]]
 plist="$app/Contents/Info.plist"
 bin="$app/Contents/MacOS/NodalRoute"
+core="$app/Contents/MacOS/sing-box"
+[[ -x "$core" && ! -L "$core" ]]
+codesign --verify --strict --all-architectures -R="identifier \"$app_id.sing-box\" and $developer" "$core"
+python3 -B "$(dirname "$0")/bundle_core.py" verify --output "$app/Contents/Resources/cores"
 codesign --verify --deep --strict --all-architectures -R="identifier \"$app_id\" and $developer" "$app"
 xcrun stapler validate "$app"
 spctl --assess --type execute --verbose=2 "$app"
@@ -36,6 +40,10 @@ check_value CFBundleIconName Icon
 [[ -s "$app/Contents/Resources/Assets.car" && -s "$app/Contents/Resources/Icon.icns" ]]
 for arch in arm64 x86_64; do
   lipo "$bin" -verify_arch "$arch"
+  lipo "$core" -verify_arch "$arch"
+  xcrun vtool -arch "$arch" -show-build "$core" | grep -E 'minos 13\.0(\.0)?$'
+  core_signature=$(codesign --display --verbose=4 --arch "$arch" "$core" 2>&1)
+  [[ "$core_signature" == *"(runtime)"* && "$core_signature" == *"Timestamp="* ]]
   signature=$(codesign --display --verbose=4 --arch "$arch" "$app" 2>&1)
   [[ "$signature" == *"(runtime)"* && "$signature" == *"Timestamp="* ]]
   xcrun vtool -arch "$arch" -show-build "$bin" | grep -E 'minos 13\.0(\.0)?$'

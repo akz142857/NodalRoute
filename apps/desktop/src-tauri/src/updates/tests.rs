@@ -184,6 +184,18 @@ fn signed_archive_round_trip() {
     assert_eq!(fs::read(&exe).unwrap(), b"previous");
     bytes[0] ^= 1;
     update.install(&bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let helper = fs::metadata(bundle.join("Contents/MacOS/sing-box")).unwrap();
+        assert!(helper.is_file() && helper.permissions().mode() & 0o100 != 0);
+        let notices = bundle.join("Contents/Resources/cores");
+        assert_eq!(
+            fs::read(notices.join("GPL-3.0.txt")).unwrap(),
+            include_bytes!("../../../../../licenses/GPL-3.0.txt").as_slice()
+        );
+        assert!(fs::read_to_string(notices.join("SOURCE.txt")).unwrap().contains("-source.zip"));
+    }
     let info = plist::Value::from_file(bundle.join("Contents/Info.plist")).unwrap();
     assert_eq!(
         info.as_dictionary().unwrap()["CFBundleShortVersionString"].as_string(),

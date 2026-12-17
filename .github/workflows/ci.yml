@@ -39,6 +39,8 @@ jobs:
           bash -n scripts/verify-macos.sh
           python3 -B scripts/github-release.py check
           python3 -B scripts/test_clean_build.py
+      - name: Build bundled cores and reproduce them from the offline source kit
+        run: python3 -B scripts/test_bundle_core.py
       - name: Install, typecheck and build desktop UI
         run: |
           pnpm --dir apps/desktop install --frozen-lockfile

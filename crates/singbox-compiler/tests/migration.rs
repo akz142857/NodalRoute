@@ -100,6 +100,86 @@ fn common_protocol_variants_agree_and_wrapper_is_not_content() {
 }
 
 #[test]
+fn shadowrocket_vless_preserves_reality_vision_h2_and_names() {
+    let id = "11111111-2222-3333-4444-555555555555";
+    let key = BASE64.encode([7u8; 32]);
+    let a = BASE64.encode(format!("none:{id}@192.0.2.1:443"));
+    let b = base64::engine::general_purpose::STANDARD.encode(format!(":{id}@[2001:db8::1]:8443"));
+    let vision = format!(
+        r"vless\://{a}?remarks=Test%20Vision&peer=www\.example.org&tls=1&udp=1&xtls=2&pbk={key}&sid=12ab&fingerprint=chrome"
+    );
+    let h2 = format!(
+        "vless://{b}?remarks=second&obfs=h2&tls=1&peer=example.org&udp=1&pbk={key}&path=%2Ftest&host=example.org"
+    );
+    let raw = format!("{vision}\n\n{h2}");
+    let review = uri_parser::review_uri_list(&raw).unwrap();
+    assert_eq!((review.blocked, review.unsupported), (0, 0));
+    assert_eq!(review.warnings.len(), 1);
+    let out = compile(&review.clean).unwrap().compiled_json;
+    assert_eq!(out, compile(&raw).unwrap().compiled_json);
+    let first = &out["outbounds"][1];
+    let second = &out["outbounds"][2];
+    for node in [first, second] {
+        assert_eq!(node["uuid"], id);
+        assert_eq!(node["tls"]["reality"]["public_key"], key);
+        assert_eq!(node["tls"]["utls"]["fingerprint"], "chrome");
+        assert!(node["tls"].get("insecure").is_none());
+    }
+    assert_eq!(first["server"], "192.0.2.1");
+    assert_eq!(first["server_port"], 443);
+    assert_eq!(first["tag"], "Test Vision");
+    assert_eq!(first["flow"], "xtls-rprx-vision");
+    assert_eq!(first["tls"]["server_name"], "www.example.org");
+    assert_eq!(first["tls"]["reality"]["short_id"], "12ab");
+    assert_eq!(second["server"], "2001:db8::1");
+    assert_eq!(second["server_port"], 8443);
+    assert_eq!(second["tag"], "second");
+    assert_eq!(
+        second["transport"],
+        serde_json::json!({
+            "type":"http", "path":"/test", "host":["example.org"]
+        })
+    );
+    assert!(second.get("flow").is_none());
+    assert_eq!(
+        compile(&format!("{h2}#preferred")).unwrap().compiled_json["outbounds"][1]["tag"],
+        "preferred"
+    );
+}
+
+#[test]
+fn encoded_vless_rejects_injected_options_bad_ids_and_incompatible_security() {
+    let id = "11111111-2222-3333-4444-555555555555";
+    for authority in [
+        format!("aes:{id}@example.org:443"),
+        format!("none:{id}@example.org:443?insecure=1"),
+        format!("none:{id}@example.org:443#new"),
+        format!("none:{id}@example.org:443\nextra"),
+        format!("none:{id}@example.org:0"),
+        format!("none:{id}@example.org"),
+        format!("none:{id}@example.org@host:443"),
+        "none:bad-uuid@example.org:443".into(),
+    ] {
+        let encoded = BASE64.encode(authority);
+        let error = compile(&format!("vless://{encoded}")).unwrap_err();
+        assert!(!error.message.contains(&encoded) && !error.message.contains(id));
+    }
+    let encoded = BASE64.encode(format!(":{id}@example.org:443"));
+    for params in [
+        "obfs=h2",
+        "tls=1&obfs=h2&xtls=2",
+        "tls=1&obfs=h2&type=ws",
+        "tls=1&obfs=unsupported",
+        "tls=1&fingerprint=chrome&fp=firefox",
+        "tls=1&fingerprint=chrome&pinsha256=opaque",
+        "tls=1&fingerprint=opaque",
+        "tls=1&pbk=invalid",
+    ] {
+        assert!(compile(&format!("vless://{encoded}?{params}")).is_err());
+    }
+}
+
+#[test]
 fn invalid_security_never_turns_into_plain_tcp() {
     for link in [
         "vless://id@h:443?security=reality",

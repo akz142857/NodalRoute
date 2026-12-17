@@ -81,7 +81,7 @@ export function nextLinkTickMs(health: LinkHealth | null, state: string, now: nu
 
 // Runtime and evaluation snapshots can arrive in either order. A port can
 // belong to a new process before the corresponding monitor event arrives.
-function sameSession({ tun, tun_proxy_ready, kernel }: RuntimeSnapshot, { port, source }: LinkHealth) {
+export function sameSession({ tun, tun_proxy_ready, kernel }: RuntimeSnapshot, { port, source }: LinkHealth) {
   if (!port || !source) return false;
   if (tun.status === "active") {
     return tun_proxy_ready && port === tun.mixed_port && source.kind === "tun"

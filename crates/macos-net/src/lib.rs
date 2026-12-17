@@ -12,6 +12,13 @@ use core_model::{
 
 use crate::sysproxy::{SystemProxyBackend, build_managed_proxy_target};
 
+#[derive(Clone, Copy)]
+enum ProxyWrite {
+    Manual,
+    UpdateOwned,
+    Resume,
+}
+
 /// Coordinates write-ahead RecoveryLedger persistence, idempotent updates,
 /// 4-protocol post-write verification, and conflict-safe restoration.
 pub struct SystemProxyController<B: SystemProxyBackend> {
@@ -51,7 +58,7 @@ impl<B: SystemProxyBackend> SystemProxyController<B> {
             target_service_names,
             mixed_port,
             custom_bypass,
-            false,
+            ProxyWrite::Manual,
         )
     }
 
@@ -63,25 +70,53 @@ impl<B: SystemProxyBackend> SystemProxyController<B> {
         mixed_port: u16,
         bypass: &[String],
     ) -> RouteResult<Vec<String>> {
-        self.apply_proxy(ledger_path, services, mixed_port, bypass, true)
+        self.apply_proxy(
+            ledger_path,
+            services,
+            mixed_port,
+            bypass,
+            ProxyWrite::UpdateOwned,
+        )
+    }
+
+    /// Resume only the original services by ID. Never fall back to the current
+    /// default service or replace a proxy that appeared while the app was closed.
+    pub fn resume_system_proxy(
+        &self,
+        ledger_path: &Path,
+        service_ids: &[String],
+        mixed_port: u16,
+        bypass: &[String],
+    ) -> RouteResult<Vec<String>> {
+        self.apply_proxy(
+            ledger_path,
+            service_ids,
+            mixed_port,
+            bypass,
+            ProxyWrite::Resume,
+        )
     }
 
     fn apply_proxy(
         &self,
         ledger_path: &Path,
-        target_service_names: &[String],
+        targets: &[String],
         mixed_port: u16,
         custom_bypass: &[String],
-        require_ownership: bool,
+        mode: ProxyWrite,
     ) -> RouteResult<Vec<String>> {
+        let require_ownership = matches!(mode, ProxyWrite::UpdateOwned);
+        let resume = matches!(mode, ProxyWrite::Resume);
         let existing_ledger = ledger::load_ledger(ledger_path)?;
         let all_services = self.backend.list_services()?;
         let primary_iface = crate::sysproxy::read_primary_interface_via_sc();
         let selected: Vec<NetworkServiceProxy> = all_services
             .iter()
             .filter(|s| {
-                if !target_service_names.is_empty() {
-                    target_service_names.iter().any(|n| n == &s.service_name)
+                if resume {
+                    targets.contains(&s.service_id)
+                } else if !targets.is_empty() {
+                    targets.contains(&s.service_name)
                 } else if let Some(ref p_iface) = primary_iface {
                     s.is_active && s.interface_name.as_deref() == Some(p_iface.as_str())
                 } else {
@@ -92,7 +127,7 @@ impl<B: SystemProxyBackend> SystemProxyController<B> {
             .collect();
 
         // Fallback to any active primary desktop service if primary_iface didn't match (e.g. mock tests)
-        let selected = if selected.is_empty() && target_service_names.is_empty() {
+        let selected = if !resume && selected.is_empty() && targets.is_empty() {
             all_services
                 .iter()
                 .filter(|s| s.is_active && is_primary_desktop_service(&s.service_name))
@@ -102,6 +137,26 @@ impl<B: SystemProxyBackend> SystemProxyController<B> {
             selected
         };
 
+        if resume
+            && (existing_ledger.is_some()
+                || targets.is_empty()
+                || selected.len() != targets.len()
+                || selected.iter().any(|s| {
+                    s.service_id.is_empty()
+                        || !s.is_active
+                        || has_any_proxy_enabled(s)
+                        || all_services
+                            .iter()
+                            .filter(|other| other.service_name == s.service_name)
+                            .count()
+                            != 1
+                }))
+        {
+            return Err(RouteError::new(
+                FailureStage::SystemProxyWrite,
+                "网络服务已变化或已有代理，未自动接管系统代理。",
+            ));
+        }
         if selected.is_empty() {
             return Err(RouteError::new(
                 FailureStage::SystemProxyRead,
@@ -127,8 +182,8 @@ impl<B: SystemProxyBackend> SystemProxyController<B> {
         }
 
         if require_ownership
-            && (target_service_names.is_empty()
-                || target_service_names
+            && (targets.is_empty()
+                || targets
                     .iter()
                     .any(|name| !selected.iter().any(|service| &service.service_name == name))
                 || selected.iter().any(|service| {
@@ -557,6 +612,30 @@ mod tests {
             bypass_domains: vec!["*.corp.internal".into()],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn startup_resume_skips_replaced_inactive_or_occupied_services() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("ledger.json");
+        let services = Arc::new(Mutex::new(vec![sample_wifi_with_pac()]));
+        let controller = SystemProxyController::new(MockBackend {
+            services: services.clone(),
+            drop_socks_on_write: false,
+        });
+        let resume = |id: &str| controller.resume_system_proxy(&path, &[id.into()], 7891, &[]);
+        let id = "WIFI-UUID-1";
+        assert!(resume(id).is_err());
+        services.lock().unwrap()[0].pac_enabled = false;
+        assert!(resume("other").is_err());
+        services.lock().unwrap()[0].is_active = false;
+        assert!(resume(id).is_err());
+        assert!(!path.exists());
+        services.lock().unwrap()[0].is_active = true;
+        assert_eq!(resume(id).unwrap(), vec!["Wi-Fi"]);
+        assert!(resume(id).is_err());
+        controller.restore_from_ledger(&path).unwrap();
+        assert!(!services.lock().unwrap()[0].http_enabled);
     }
 
     #[test]

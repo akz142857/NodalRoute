@@ -1,12 +1,12 @@
 import { useEffect, useState } from "react";
 import { formatRelativeTime } from "./api";
-import { useEvalState } from "./evalStore";
+import { refreshEvalStateFromBackend, useEvalState } from "./evalStore";
 import { tr, useExperience, useLanguage } from "./interface";
 import { linkExpiry, linkState, linkQuality, nextLinkTickMs } from "./quality";
 import { tunWarning } from "./runtime";
 import type { RuntimeSnapshot } from "./types";
 
-function useLinkClock(visible: boolean, health: ReturnType<typeof useEvalState>["linkHealth"], state: string, expires: number) {
+export function useLinkClock(visible: boolean, health: ReturnType<typeof useEvalState>["linkHealth"], state: string, expires: number) {
   const [, tick] = useState(0);
   useEffect(() => {
     if (!visible || !expires) return;
@@ -59,11 +59,18 @@ export function useLinkDisplay(snapshot: RuntimeSnapshot, visible = true) {
   const state = linkState(snapshot, linkEnabled, health, now, instance);
   const expires = health && state === health.condition ? linkExpiry(health) : 0;
   useLinkClock(visible, health, state, expires);
+  // Recover a missed event once per stale sample. Rust owns probe scheduling.
+  useEffect(() => {
+    if (visible && state === "expired" && !document.hidden) void refreshEvalStateFromBackend();
+  }, [visible, state, health?.checked_at]);
 
   const direct = snapshot.routing_mode === "direct";
   const tun = snapshot.tun.status === "active";
   const scope = direct ? tr("直连线路") : snapshot.routing_mode === "rule" ? tr("分流代理") : tr("全局代理");
   const route = tun ? "TUN · " + scope : scope;
+  // Missing measurements say nothing about connectivity. Keep the runtime
+  // heading and mode, without showing an old grade, warning, or latency.
+  const noMeasurement = state === "expired" || state === "unknown";
   const fault = state === "tun_error" ? tunWarning(snapshot) || tr("TUN 待清理")
     : state === "core_error" ? tr("请检查内核和当前配置")
     : state === "takeover_error" ? tr("请检查系统代理设置")
@@ -83,20 +90,20 @@ export function useLinkDisplay(snapshot: RuntimeSnapshot, visible = true) {
   let summary = "";
   if (fault) summary = fault;
   else if (state === "checking") summary = tr("正在确认当前线路…");
-  else if (state === "expired") summary = tr("检测结果已过期");
+  else if (noMeasurement) summary = route;
   else if (state === "direct_only") summary = tr("仅确认直连，尚未核实代理线路");
   else if (state === "unverified") summary = tr("测试站点有响应，未能核实出口");
-  else if (state === "unknown") summary = tr("暂无有效的线路检测结果");
   else if (sample) {
     const daily = sample.partial ? tr("仅部分站点通过检测")
       : quality.average != null ? tr("近期加权平均 {0} ms", quality.average)
       : tr("响应 {0} ms", sample.latency_ms);
     summary = [route, policy.detailed ? raw : daily + " · " + time].join(" · ");
   }
-  const details = [tr("链路质量 · {0}", label), sample ? [route, health?.host].join(" · ") : summary,
+  const details = noMeasurement ? route : [tr("链路质量 · {0}", label), sample ? [route, health?.host].join(" · ") : summary,
     sample?.partial && tr("仅部分站点通过检测"), quality.average != null && tr("最近 {0} 次检测", quality.count),
     raw, sample && tr("仅反映实测线路，不代表所有服务。")].filter(Boolean).join("\n");
   const comparison = expires && state !== "unknown" && !tun && !direct ? linkCheck : null;
   return { grade, tone: policy.tones[grade], label, summary, details, comparison, state,
-    fault: !!fault, running: state !== "standby", sample: policy.detailed && sample ? health?.checked_at : undefined };
+    fault: !!fault, showQuality: state !== "standby" && !noMeasurement,
+    sample: policy.detailed && sample ? health?.checked_at : undefined };
 }

@@ -184,6 +184,7 @@ export default function App() {
   const settingsButton = useRef<HTMLButtonElement>(null);
   const returnFocus = useRef<HTMLElement | null>(null);
   const [panicOpen, setPanicOpen] = useState(false);
+  const [tunConfirmation, setTunConfirmation] = useState<string | null>(null);
   const [flushDnsOpen, setFlushDnsOpen] = useState(false);
   const requestDnsFlush = useCallback(() => setFlushDnsOpen(true), []);
   const [proxyOptionsOpen, setProxyOptionsOpen] = useState(false);
@@ -218,6 +219,15 @@ export default function App() {
   const notify = useCallback((msg: string) => {
     pushToast(msg);
   }, []);
+
+  const handleTunError = useCallback((error: unknown) => {
+    const e = error as { stage?: string; message?: string };
+    if (e?.stage === "TunStart" && e.message === "重试后仍无法确认 Tailscale 出口状态，TUN 未启动。") {
+      setTunConfirmation(formatError(error));
+    } else {
+      notify(formatError(error));
+    }
+  }, [notify]);
 
   const openDiagnostics = useCallback(
     (section: ProbeSection = "ai", serviceId?: AiServiceId) => {
@@ -346,7 +356,7 @@ export default function App() {
       .finally(() => { if (!disposed) void refreshData(); });
 
     api
-      .onTunStartError((error) => { if (!disposed) notify(formatError(error)); })
+      .onTunStartError((error) => { if (!disposed) handleTunError(error); })
       .then((fn) => {
         if (disposed) fn();
         else unTunStartError = fn;
@@ -696,12 +706,12 @@ export default function App() {
         notify(tr("TUN 已激活"));
       }
     } catch (e) {
-      notify(formatError(e));
+      handleTunError(e);
     } finally {
       busyRef.current = false;
       setBusy(false);
     }
-  }, [notify]);
+  }, [notify, handleTunError]);
 
   const handleMode = useCallback(
     async (mode: RoutingMode) => {
@@ -1331,6 +1341,23 @@ export default function App() {
           ],
         )}
       />
+
+      {tunConfirmation && (
+        <ConfirmSheet
+          title={tr("仍要启动 TUN？")}
+          message={tunConfirmation + " " + tr("请先在 Tailscale 中确认未使用出口节点，否则可能导致网络中断。继续时会重新检查，仅本次允许在状态未知时启动。")}
+          action={tr("仅本次继续")}
+          onCancel={() => setTunConfirmation(null)}
+          onConfirm={async () => {
+            try {
+              setSnapshot(await api.enableTun(true));
+              notify(tr("TUN 已激活"));
+            } catch (error) {
+              notify(formatError(error));
+            }
+          }}
+        />
+      )}
 
       {flushDnsOpen && (
         <ConfirmSheet

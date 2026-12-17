@@ -411,7 +411,7 @@ export const TrayPopover: React.FC = () => {
                 >
                   {evalReport ? tr("{0}分", evalReport.network_score) : "--"}
                 </span>
-                {link.running && (
+                {link.showQuality && (
                   <span className="signal-label" data-signal-tone={link.tone} title={link.details}
                     aria-label={tr("链路质量 · {0}", link.label)}>{link.label}</span>
                 )}

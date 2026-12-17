@@ -375,8 +375,24 @@ async fn tun_status(state: State<'_, AppState>) -> CmdResult<TunComponentStatus>
 }
 
 #[tauri::command]
-async fn enable_tun(state: State<'_, AppState>) -> CmdResult<RuntimeSnapshot> {
-    state.orch.enable_tun().await.map_err(Into::into)
+async fn enable_tun(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    allow_unverified: Option<bool>,
+) -> CmdResult<RuntimeSnapshot> {
+    let confirmed = window.label() == "main" && allow_unverified == Some(true);
+    state
+        .orch
+        .enable_tun_after_confirmation(confirmed)
+        .await
+        .map_err(|error| {
+            let error = ApiError::from(error);
+            if window.label() == tray::TRAY_POPOVER_LABEL && error.message.contains("Tailscale") {
+                tray::show_main_window(window.app_handle(), None);
+                let _ = window.emit_to("main", "nodalroute://tun-start-error", &error);
+            }
+            error
+        })
 }
 
 #[tauri::command]
@@ -392,6 +408,19 @@ async fn uninstall_tun(state: State<'_, AppState>) -> CmdResult<RuntimeSnapshot>
 #[tauri::command]
 async fn get_proxies(state: State<'_, AppState>) -> CmdResult<ProxiesSnapshot> {
     state.orch.get_proxies().await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn overview_selection(state: State<'_, AppState>) -> CmdResult<Option<Vec<core_model::probe::LinkStep>>> {
+    Ok(state.orch.overview_selection().await)
+}
+
+#[tauri::command]
+async fn probe_target_path(
+    state: State<'_, AppState>,
+    target: core_model::probe::PathTarget,
+) -> CmdResult<core_model::probe::TargetPath> {
+    state.orch.probe_target_path(target).await.map_err(Into::into)
 }
 
 #[tauri::command]
@@ -1334,6 +1363,8 @@ fn main() {
             disable_tun,
             uninstall_tun,
             get_proxies,
+            overview_selection,
+            probe_target_path,
             select_proxy,
             test_proxy_delay,
             test_proxies_batch,

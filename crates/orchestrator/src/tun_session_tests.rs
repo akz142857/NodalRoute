@@ -21,6 +21,73 @@ impl SystemProxyBackend for Services {
 }
 
 #[tokio::test]
+#[ignore = "requires NODAL_ROUTE_TEST_SING_BOX and local loopback sockets"]
+async fn normal_quit_resumes_only_the_last_selected_proxy() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = VaultPaths::from_root(dir.path().to_owned()).unwrap();
+    let original = NetworkServiceProxy {
+        service_id: "test".into(),
+        service_name: "Wi-Fi".into(),
+        is_active: true,
+        ..Default::default()
+    };
+    let services = Arc::new(Services(StdMutex::new(original.clone())));
+    let open = || {
+        let mut app = Orchestrator::open_with_paths(paths.clone()).unwrap();
+        app.proxy_backend = services.clone();
+        app
+    };
+    let inspect = || TunComponentStatus {
+        provider: "test".into(),
+        installed: false,
+        plist_path: String::new(),
+        running_pid: None,
+        active_utun: vec![],
+        verified_binary_path: None,
+    };
+    let app = open();
+    app.register_kernel(
+        "test".into(),
+        std::env::var("NODAL_ROUTE_TEST_SING_BOX").unwrap(),
+        KernelSource::CustomBinary,
+    )
+    .await
+    .unwrap();
+    let mut settings = app.get_settings().await;
+    settings.auto_start_kernel = true;
+    settings.resume_traffic_on_launch = true;
+    settings.mixed_port = allocate_loopback_port().unwrap();
+    app.update_settings(settings).await.unwrap();
+    let raw = json!({"outbounds":[{"type":"direct","tag":"direct"}]});
+    let profile = app
+        .import_profile_text("test".into(), raw.to_string(), None)
+        .await
+        .unwrap();
+    app.start_or_reload_profile(&profile.id).await.unwrap();
+    app.enable_system_proxy(vec!["Wi-Fi".into()]).await.unwrap();
+    app.shutdown_on_exit().await;
+    assert_eq!(*services.0.lock().unwrap(), original);
+
+    let reopened = open();
+    let snap = reopened.initialize_with_tun(inspect).await.unwrap();
+    assert!(
+        snap.kernel_ready && snap.traffic_routed,
+        "{:?}",
+        snap.last_error
+    );
+    let port = reopened.effective_mixed_port().await;
+    assert_eq!(services.0.lock().unwrap().http_port, Some(port));
+    reopened.disable_system_proxy().await.unwrap();
+    reopened.shutdown_on_exit().await;
+
+    let again = open();
+    let snap = again.initialize_with_tun(inspect).await.unwrap();
+    assert!(snap.kernel_ready && !snap.traffic_routed);
+    assert_eq!(*services.0.lock().unwrap(), original);
+    again.shutdown_on_exit().await;
+}
+
+#[tokio::test]
 async fn update_waits_for_explicit_conflict_resolution_and_preserves_external_proxy() {
     let dir = tempfile::tempdir().unwrap();
     let paths = VaultPaths::from_root(dir.path().to_owned()).unwrap();

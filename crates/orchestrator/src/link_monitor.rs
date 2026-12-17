@@ -1,14 +1,19 @@
-//! Route-scoped health for the overview and tray. No AI calls or node changes.
+//! Route-scoped health for the overview and tray. The background monitor never
+//! contacts AI services. Target-specific requests are explicitly user initiated.
+mod target;
 use super::{
     AppSettings, KernelState, Orchestrator, OrchestratorData, RoutingMode, TunState, tun_session,
 };
 use chrono::Utc;
-use core_model::probe::{LinkCheck, LinkCondition, LinkHealth, LinkSource, LinkStatus, LinkTiming};
+use core_model::probe::{
+    LinkCheck, LinkCondition, LinkHealth, LinkSource, LinkStatus, LinkStep, LinkStepKind,
+    LinkTiming, ObservedPath,
+};
 use hyper_util::client::legacy::connect::HttpInfo;
 use singbox_compiler::exit_protection::PathKind;
 use singbox_manager::clash_api::ProbeConnection;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     time::Duration,
 };
@@ -18,15 +23,13 @@ const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(6);
 const CLIENT_REUSE_GUARD: Duration = Duration::from_secs(7);
 
 fn host_matches(observed: &str, expected: &str) -> bool {
-    observed.trim_end_matches('.').eq_ignore_ascii_case(expected)
+    observed
+        .trim_end_matches('.')
+        .eq_ignore_ascii_case(expected)
 }
 
 fn ip_matches(observed: &str, expected: IpAddr) -> bool {
-    observed
-        .parse::<IpAddr>()
-        .ok()
-        .map(|ip| ip.to_canonical())
-        == Some(expected.to_canonical())
+    observed.parse::<IpAddr>().ok().map(|ip| ip.to_canonical()) == Some(expected.to_canonical())
 }
 
 #[derive(Clone, Copy)]
@@ -77,7 +80,9 @@ impl OrchestratorData {
 
     pub(super) fn reset_link(&mut self) {
         self.link_epoch = self.link_epoch.wrapping_add(1);
-        let _ = self.link_epoch_tx.send(self.link_epoch);
+        // Startup and wake can reset the route before the monitor subscribes.
+        // send() drops such updates, making link_changed immediately ready forever.
+        self.link_epoch_tx.send_replace(self.link_epoch);
         self.link_check = None;
         self.link_health = self.link_port().and_then(|port| {
             let source = match (&self.snapshot.tun, &self.snapshot.kernel) {
@@ -110,6 +115,7 @@ impl OrchestratorData {
                 source,
                 port,
                 host: None,
+                observed: None,
                 samples: Vec::new(),
             })
         });
@@ -131,6 +137,8 @@ fn classify(direct: Probe, proxy: Probe) -> Option<LinkStatus> {
 /// actually traverse the applied global outbound before we can grade it.
 pub(super) struct LinkPaths {
     kinds: HashMap<String, PathKind>,
+    groups: HashSet<String>,
+    detours: HashMap<String, String>,
     rule: Option<String>,
     global: Option<String>,
 }
@@ -156,16 +164,77 @@ impl LinkPaths {
             })?["outbound"]
                 .as_str()
         });
+        let mut groups = HashSet::new();
+        let mut detours = HashMap::new();
+        for out in doc["outbounds"].as_array().into_iter().flatten() {
+            let Some(tag) = out["tag"].as_str() else {
+                continue;
+            };
+            if matches!(out["type"].as_str(), Some("selector" | "urltest")) {
+                groups.insert(tag.to_owned());
+            }
+            if let Some(via) = out["detour"].as_str() {
+                detours.insert(tag.to_owned(), via.to_owned());
+            }
+        }
         Self {
             kinds: singbox_compiler::exit_protection::concrete_paths(doc),
+            groups,
+            detours,
             rule: rule.map(str::to_owned),
             global: global.map(str::to_owned),
         }
+    }
+
+    fn step(&self, tag: &str) -> LinkStep {
+        let kind = match self.kinds.get(tag) {
+            Some(PathKind::Direct) => LinkStepKind::Direct,
+            Some(PathKind::Proxy) => LinkStepKind::Proxy,
+            _ if self.groups.contains(tag) => LinkStepKind::Group,
+            _ => LinkStepKind::Outbound,
+        };
+        LinkStep {
+            tag: tag.to_owned(),
+            kind,
+        }
+    }
+
+    // Applied selectors are policy choices, not physical hops. A detour is
+    // dialled before its landing node, including nested selector detours.
+    fn selection(&self, mode: RoutingMode, now: &HashMap<String, String>) -> Option<Vec<LinkStep>> {
+        let mut tag = match mode {
+            RoutingMode::Rule => self.rule.as_ref()?,
+            RoutingMode::Global => self.global.as_ref()?,
+            RoutingMode::Direct => return None,
+        };
+        let mut seen = HashSet::new();
+        let mut legs = vec![];
+        loop {
+            let mut leg = vec![];
+            while self.groups.contains(tag) {
+                if !seen.insert(tag) {
+                    return None;
+                }
+                leg.push(self.step(tag));
+                tag = now.get(tag)?;
+            }
+            if !seen.insert(tag) {
+                return None;
+            }
+            leg.push(self.step(tag));
+            legs.push(leg);
+            let Some(via) = self.detours.get(tag) else {
+                break;
+            };
+            tag = via;
+        }
+        Some(legs.into_iter().rev().flatten().collect())
     }
 }
 
 struct Request {
     host: &'static str,
+    country_code: Option<String>,
     latency: u64,
     local: SocketAddr,
     remote: SocketAddr,
@@ -192,7 +261,9 @@ impl Request {
                         }
                 } else {
                     inbound.eq_ignore_ascii_case("mixed")
-                        && m.host.as_deref().is_some_and(|h| host_matches(h, self.host))
+                        && m.host
+                            .as_deref()
+                            .is_some_and(|h| host_matches(h, self.host))
                 }
         });
         let chain = matched.next()?.chains.as_deref()?;
@@ -325,6 +396,14 @@ enum Probe {
     Inconclusive,
 }
 
+fn trace_country(bytes: &[u8]) -> Option<String> {
+    let fields = net_probe::parse_cf_trace_body(std::str::from_utf8(bytes).ok()?);
+    fields.get("ip")?.parse::<IpAddr>().ok()?;
+    let loc = fields.get("loc")?;
+    (loc.len() == 2 && loc.bytes().all(|b| b.is_ascii_uppercase()) && loc != "XX")
+        .then(|| loc.clone())
+}
+
 async fn request(client: &reqwest::Client, target: Target) -> Probe {
     let start = Instant::now();
     let Ok(response) = client.get(target.url).send().await else {
@@ -339,8 +418,9 @@ async fn request(client: &reqwest::Client, target: Target) -> Probe {
     let Some(info) = response.extensions().get::<HttpInfo>() else {
         return Probe::Inconclusive;
     };
-    let result = Request {
+    let mut result = Request {
         host: target.host,
+        country_code: None,
         latency: start.elapsed().as_millis() as u64,
         local: info.local_addr(),
         remote: info.remote_addr(),
@@ -348,6 +428,7 @@ async fn request(client: &reqwest::Client, target: Target) -> Probe {
     // Finish small responses so HTTP/1.1 sockets stay observable. Never store bodies.
     let mut response = response;
     let mut size = 0;
+    let mut trace = Vec::new();
     loop {
         let chunk = match response.chunk().await {
             Ok(Some(chunk)) => chunk,
@@ -358,6 +439,12 @@ async fn request(client: &reqwest::Client, target: Target) -> Probe {
         if size > 8192 {
             return Probe::Inconclusive;
         }
+        if target.host == CLOUDFLARE.host {
+            trace.extend_from_slice(&chunk);
+        }
+    }
+    if !trace.is_empty() {
+        result.country_code = trace_country(&trace);
     }
     Probe::VerifiedResponse(result)
 }
@@ -371,6 +458,7 @@ struct Measurement {
 
 struct Outcome {
     checked_at: chrono::DateTime<Utc>,
+    observed: Option<ObservedPath>,
     condition: LinkCondition,
     measurement: Option<Measurement>,
     comparison: Option<LinkStatus>,
@@ -393,6 +481,7 @@ impl Outcome {
     fn empty(condition: LinkCondition) -> Self {
         Self {
             checked_at: Utc::now(),
+            observed: None,
             condition,
             measurement: None,
             comparison: None,
@@ -421,6 +510,7 @@ impl Outcome {
                 second.condition
             };
             self.measurement = second.measurement;
+            self.observed = second.observed;
         }
         if retry.comparison {
             self.comparison = second
@@ -432,6 +522,33 @@ impl Outcome {
 }
 
 fn evaluate(
+    mode: RoutingMode,
+    tun: bool,
+    probes: &[Probe],
+    rows: &[ProbeConnection],
+    paths: &LinkPaths,
+) -> Outcome {
+    // The timing sample may prefer Google or Apple. Never attach a Cloudflare
+    // country to that socket: split rules can send them to different exits.
+    let mut outcome = grade_route(mode, tun, probes, rows, paths);
+    outcome.observed = probes
+        .iter()
+        .filter_map(|probe| {
+            let Probe::VerifiedResponse(req) = probe else {
+                return None;
+            };
+            let chain = req.route(rows, tun)?;
+            Some(ObservedPath {
+                host: req.host.to_owned(),
+                steps: chain.iter().rev().map(|tag| paths.step(tag)).collect(),
+                country_code: req.country_code.clone(),
+            })
+        })
+        .max_by_key(|p| p.country_code.is_some());
+    outcome
+}
+
+fn grade_route(
     mode: RoutingMode,
     tun: bool,
     probes: &[Probe],
@@ -507,6 +624,7 @@ impl History {
         let age = result.checked_at - health.checked_at;
         health.checked_at = result.checked_at;
         health.condition = result.condition;
+        health.observed = result.observed;
         let Some(m) = result.measurement else {
             health.samples.clear();
             health.host = None;
@@ -571,6 +689,35 @@ async fn sleep_with_wake_check(total: Duration) -> bool {
 }
 
 impl Orchestrator {
+    /// Only return tags on the selected path, even for very large profiles.
+    pub async fn overview_selection(&self) -> Option<Vec<LinkStep>> {
+        let (client, paths, mode, epoch) = {
+            let data = self.data.read().await;
+            let plan = match data.snapshot.tun {
+                TunState::Active { .. } => data.exit.tun.as_ref(),
+                _ => data.exit.user.as_ref(),
+            }?;
+            (
+                data.proxy_client().ok()?,
+                plan.link_paths.clone(),
+                data.snapshot.routing_mode,
+                data.link_epoch,
+            )
+        };
+        let mut now = HashMap::new();
+        if !paths.groups.is_empty() && mode != RoutingMode::Direct {
+            for group in client.get_proxies().await.ok()?.groups {
+                if let Some(target) = group.now.filter(|n| group.all.contains(n)) {
+                    now.insert(group.name, target);
+                }
+            }
+        }
+        if self.data.read().await.link_epoch != epoch {
+            return None;
+        }
+        paths.selection(mode, &now)
+    }
+
     async fn link_changed(&self, epoch: u64) {
         let mut rx = self.link_epoch_tx.subscribe();
         let _ = rx.wait_for(|&current| current != epoch).await;
@@ -638,8 +785,7 @@ impl Orchestrator {
                 return SampleStatus::Deferred;
             }
             for (slot, host) in allowed.iter_mut().zip(requested) {
-                if *slot
-                    && host.is_some_and(|h| data.check_ai_probe(Some(h), Some(port)).is_err())
+                if *slot && host.is_some_and(|h| data.check_ai_probe(Some(h), Some(port)).is_err())
                 {
                     *slot = false;
                 }
@@ -821,6 +967,7 @@ mod tests {
     fn request_at(port: u16) -> Request {
         Request {
             host: GOOGLE.host,
+            country_code: None,
             latency: 123,
             local: ([127, 0, 0, 1], port).into(),
             remote: ([192, 0, 2, 1], 443).into(),
@@ -833,6 +980,72 @@ mod tests {
                 "destinationPort":443,"host":GOOGLE.host,"destinationIP":"192.0.2.1"},
             "chains":[node, "selector"]
         })).unwrap()
+    }
+
+    #[test]
+    fn selection_resolves_nested_groups_and_detours_without_inventing_a_selection() {
+        let paths = LinkPaths::from_config(&json!({
+            "route":{"final":"A","rules":[{"clash_mode":"global","outbound":"B"}]},
+            "outbounds":[
+                {"type":"selector","tag":"A","outbounds":["B"]},
+                {"type":"urltest","tag":"B","outbounds":["exit"]},
+                {"type":"socks","tag":"exit","detour":"middle"},
+                {"type":"socks","tag":"middle","detour":"entry"},
+                {"type":"socks","tag":"entry"}
+            ]
+        }));
+        let mut now = HashMap::from([("A".into(), "B".into()), ("B".into(), "exit".into())]);
+        let tags = |mode, now: &HashMap<_, _>| {
+            paths
+                .selection(mode, now)
+                .map(|v| v.into_iter().map(|s| s.tag).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            tags(RoutingMode::Rule, &now).unwrap(),
+            ["entry", "middle", "A", "B", "exit"]
+        );
+        assert_eq!(
+            tags(RoutingMode::Global, &now).unwrap(),
+            ["entry", "middle", "B", "exit"]
+        );
+        assert!(tags(RoutingMode::Direct, &now).is_none());
+        now.remove("B");
+        assert!(tags(RoutingMode::Rule, &now).is_none());
+        now.insert("B".into(), "A".into());
+        assert!(tags(RoutingMode::Rule, &now).is_none());
+    }
+
+    #[test]
+    fn trace_country_and_chain_belong_to_the_same_observed_socket() {
+        let paths = LinkPaths::from_config(&json!({"route":{"final":"selector"},
+            "outbounds":[{"type":"socks","tag":"node"},{"type":"direct","tag":"bypass"},
+                {"type":"selector","tag":"selector","outbounds":["node"]}]}));
+        let probes = [
+            Probe::VerifiedResponse(request_at(11)),
+            Probe::VerifiedResponse(Request {
+                host: CLOUDFLARE.host,
+                country_code: trace_country(b"ip=192.0.2.1\nloc=JP\n"),
+                ..request_at(12)
+            }),
+        ];
+        let mut cf = row(12, "mixed", "bypass");
+        cf.metadata.as_mut().unwrap().host = Some(CLOUDFLARE.host.into());
+        cf.chains = Some(vec!["bypass".into()]);
+        let measure =
+            |rows: &[ProbeConnection]| evaluate(RoutingMode::Rule, false, &probes, rows, &paths);
+        let google = || row(11, "mixed", "node");
+        let result = measure(&[google(), cf]);
+        assert_eq!(result.measurement.unwrap().host, GOOGLE.host);
+        let observed = result.observed.unwrap();
+        assert_eq!(observed.country_code.as_deref(), Some("JP"));
+        assert_eq!(observed.steps[0].kind, LinkStepKind::Direct);
+        let other = measure(&[google()]).observed.unwrap();
+        assert!(other.country_code.is_none());
+        assert_eq!(other.steps[0].kind, LinkStepKind::Group);
+        assert_eq!(other.steps[1].tag, "node");
+        assert!(measure(&[google(), google()]).observed.is_none());
+        assert!(trace_country(b"ip=1\nloc=JP").is_none());
+        assert!(trace_country(b"ip=192.0.2.1\nloc=XX").is_none());
     }
 
     #[test]
@@ -1062,6 +1275,13 @@ mod tests {
         app.publish_link(epoch, &mut history, sample("B", 90)).await;
         assert_eq!(read().samples.len(), 1);
         assert_eq!(read().samples[0].variation_ms, None);
+        // No receiver was alive during the initial reset. A late subscriber
+        // must wait for the next change instead of starving monitor_route.
+        assert!(
+            timeout(Duration::from_millis(20), app.link_changed(epoch))
+                .await
+                .is_err()
+        );
         let watch = app.link_changed(epoch);
         let switch = async {
             tokio::task::yield_now().await;

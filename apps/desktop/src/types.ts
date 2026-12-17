@@ -414,6 +414,7 @@ export interface AppSettings {
   default_test_url: string;
   test_timeout_ms: number;
   auto_start_kernel: boolean;
+  resume_traffic_on_launch: boolean;
   auto_restore_on_exit: boolean;
   auto_update_kernel: boolean;
   check_app_updates_on_startup: boolean;
@@ -727,7 +728,28 @@ export interface LinkTiming {
   partial: boolean;
 }
 
+export interface LinkStep {
+  tag: string;
+  kind: "group" | "proxy" | "direct" | "outbound";
+}
+
+export type PathTarget = "gpt" | "claude" | "gemini" | "direct";
+export interface ObservedPath {
+  host: string;
+  steps: LinkStep[];
+  country_code: string | null;
+}
+export interface TargetPath {
+  path: ObservedPath;
+  checked_at: string;
+  http_status: number;
+  latency_ms: number;
+  port: number;
+  tun_interface: string | null;
+}
+
 export interface LinkHealth {
+  observed?: ObservedPath | null;
   condition: "checking" | "healthy" | "port_unavailable" | "failed" | "direct_only" | "unverified" | "unknown";
   mode: RoutingMode;
   port: number;

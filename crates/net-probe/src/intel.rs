@@ -759,13 +759,15 @@ pub async fn probe_ai_service_detail(
 ) -> RouteResult<AiServiceDetailReport> {
     let client = build_http_client(proxy_port, 10)?;
 
-    let resolved_geo = match cached_geo {
-        Some(g) => Some(g.clone()),
-        None => fetch_ip_geo(&client, exit_ip).await,
+    // A missing per-host sample must not trigger a lookup of the generic exit.
+    let resolved_geo = match exit_ip {
+        Some(ip) => match cached_geo.filter(|g| g.ip == ip) {
+            Some(g) => Some(g.clone()),
+            None => fetch_ip_geo(&client, Some(ip)).await,
+        },
+        None => None,
     };
-    let effective_ip = exit_ip
-        .map(String::from)
-        .or_else(|| resolved_geo.as_ref().map(|g| g.ip.clone()));
+    let effective_ip = exit_ip.map(String::from);
     let parsed_ip = effective_ip.as_deref().and_then(|s| IpAddr::from_str(s).ok());
     let bogon = parsed_ip.is_some_and(is_bogon_ip);
 
@@ -829,7 +831,7 @@ pub async fn probe_ai_service_detail(
             note: g.timezone.clone(),
         });
     }
-    if cf_country_code.is_some() || cf_colo.is_some() {
+    if exit_ip.is_some() && (cf_country_code.is_some() || cf_colo.is_some()) {
         geo_sources.push(GeoSourcePoint {
             source: "Cloudflare Trace".to_string(),
             country_code: cf_country_code.map(String::from),
@@ -884,6 +886,28 @@ pub async fn probe_ai_service_detail(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn missing_exit_never_adopts_default_geo_or_colo() {
+        let geo: IpGeoSummary = serde_json::from_value(serde_json::json!({
+            "ip":"203.0.113.1", "country_code":"JP", "source":"generic"
+        }))
+        .unwrap();
+        let detail = probe_ai_service_detail(
+            "gemini",
+            None,
+            Some(&geo),
+            Some("JP"),
+            Some("NRT"),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(detail.exit_ip.is_none());
+        assert!(detail.geo_sources.is_empty());
+        assert!(detail.dnsbl.is_empty());
+    }
 
     #[tokio::test]
     async fn dnsbl_fanout_is_bounded_and_timeouts_release_slots() {

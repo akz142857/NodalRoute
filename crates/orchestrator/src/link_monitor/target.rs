@@ -59,15 +59,11 @@ fn gemini_country(html: &[u8]) -> Option<String> {
     {
         return None;
     }
-    // ISO 3166-1 alpha-3 to alpha-2 pairs from ICU's ISO country list.
-    include_str!("iso3166.txt")
-        .split_ascii_whitespace()
-        .filter_map(|entry| entry.split_once(':'))
-        .find_map(|(three, two)| (three == region).then(|| two.to_owned()))
+    net_probe::ai::country_from_alpha3(region)
 }
 
 async fn read_country(response: &mut reqwest::Response, target: PathTarget) -> Option<String> {
-    if response.status() != reqwest::StatusCode::OK {
+    if !net_probe::ai::complete_probe_response(response) {
         return None;
     }
     let gemini = target == PathTarget::Gemini;
@@ -100,7 +96,7 @@ async fn read_country(response: &mut reqwest::Response, target: PathTarget) -> O
     if gemini {
         gemini_country(&bytes)
     } else {
-        trace_country(&bytes)
+        trace_country(endpoint(target).0, &bytes)
     }
 }
 

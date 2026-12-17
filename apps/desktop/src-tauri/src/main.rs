@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod managed_rules;
+#[cfg(test)]
+mod offline_ipc;
 #[cfg(target_os = "macos")]
 mod titlebar;
 mod tray;
@@ -834,6 +836,19 @@ async fn set_intel_api_keys(
 }
 
 #[tauri::command]
+async fn chain_preview(state: State<'_, AppState>, profile: String) -> CmdResult<orchestrator::chain::Preview> {
+    state.orch.chain_preview(&profile).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn change_chain(
+    state: State<'_, AppState>,
+    change: orchestrator::chain::Change,
+) -> CmdResult<orchestrator::chain::Outcome> {
+    state.orch.change_chain(change).await.map_err(Into::into)
+}
+
+#[tauri::command]
 async fn apply_network_hardening(
     state: State<'_, AppState>,
     enable_dns_override: Option<bool>,
@@ -1415,6 +1430,8 @@ fn main() {
             switch_ai_group_to_best_node,
             get_intel_api_keys_status,
             set_intel_api_keys,
+            chain_preview,
+            change_chain,
             apply_network_hardening,
             probe_service_statuses,
             probe_leaks,

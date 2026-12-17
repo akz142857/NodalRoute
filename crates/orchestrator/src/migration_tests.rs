@@ -47,6 +47,19 @@ async fn encoded_vless_preview_and_save_are_offline() {
         .await
         .unwrap();
     assert_eq!(profile.proxy_count, 2);
+    let chain = serde_json::to_value(app.chain_preview(&profile.id).await.unwrap()).unwrap();
+    let nodes = chain["outbounds"].as_array().unwrap();
+    for tag in ["one", "two"] {
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n["tag"] == tag && n["type"] == "vless")
+        );
+    }
+    let encoded = chain.to_string();
+    for private in [&a, &b, &key, id, "192.0.2.1", "example.net"] {
+        assert!(!encoded.contains(private));
+    }
     assert!(!profile.has_remote_url);
     assert!(!app.get_snapshot().await.kernel_ready);
     assert!(!paths.recovery_ledger.exists());

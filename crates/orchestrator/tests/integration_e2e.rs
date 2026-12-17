@@ -1074,7 +1074,9 @@ async fn real_settings_dns_sniff_chain_loopback() {
         transit_tag: "transit".into(),
         landing_tag: "landing".into(),
     }];
-    app.update_settings(settings).await.unwrap();
+    // A pre-upgrade vault with an existing global rule.
+    orchestrator::vault::save_json_atomic(&paths.settings_file, &settings).unwrap();
+    let app = Orchestrator::open_with_paths(paths.clone()).unwrap();
     let raw = json!({
         "inbounds":[
             {"type":"direct","tag":"resolver","network":"tcp","listen":"127.0.0.1","listen_port":dns_port,"override_address":"127.0.0.1","override_port":53},

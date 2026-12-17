@@ -117,7 +117,7 @@ export function recoveryMessage(snapshot: RuntimeSnapshot) {
 }
 
 const privacyKey = "nodalroute_hide_ip";
-function readPrivacy() {
+export function readPrivacy() {
   try {
     return localStorage.getItem(privacyKey) === "1";
   } catch {

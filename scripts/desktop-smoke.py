@@ -161,6 +161,25 @@ window.__TAURI_INTERNALS__ = {
         {tag:"geosite-cn",source_type:"remote",update_interval:"21600s",download_detour:"Manual-Exit"}
       ];
       case "get_local_overview_bundle": return {};
+      case "chain_preview":
+        return {version:"fixture-v1", running:!window.chainRepair, repair_only:!!window.chainRepair,
+          offline_removals:window.chainRepair?["US-01"]:[],recovery:window.chainRecovery, tun:false, selections:{AI:"A"},
+          draft:window.chainDraft, outbounds:structuredClone(window.chainNodes ?? []),rules:window.chainRules ?? []};
+      case "change_chain": {
+        const c = arg.change;
+        if(c.version !== "fixture-v1") throw Error("missing version");
+        if(c.action === "draft"){ window.chainDraft=c; return {status:"draft",snapshot:snap}; }
+        if(c.action === "remove" && window.chainRepair) {
+          if(c.landing !== "US-01" || c.transit !== "Asia") throw Error("wrong repair");
+          window.chainRules=[]; window.chainRepair=false;
+          return {status:"removed", snapshot:snap};
+        }
+        if(c.group !== "AI") throw Error("wrong target");
+        window.chainRules=[{id:"one",landing_tag:c.landing,transit_tag:c.transit,enabled:true}];
+        window.chainNodes.find(n=>n.tag===c.landing).detour=c.transit;
+        window.chainDraft=null;
+        return {status:"unverified", snapshot:snap};
+      }
       case "preview_compile": {
         if (arg.profileId === "p0" && window.delayFirst) {
           await new Promise(resolve => window.finishFirst = resolve);
@@ -790,6 +809,37 @@ def check_exit_guard(page, capture):
         routing_mode:"direct",system_proxy:{status:"active",services:["Wi-Fi"],mixed_port:7890}};
         publish("snapshot",snap)""")
     expect(page.get_by_role("heading", name="存在直连风险 · 仅提示")).to_be_visible()
+    # A webpage sample is independent of the API prediction and generic exit.
+    page.evaluate("""() => {
+      window.exitSample = (ip, revision, route=2) => {
+        const at = new Date(Date.UTC(2026,11,17,0,0,revision)).toISOString();
+        const sample = {id:"claude", exit_ip:ip, exit_country_code:ip?"US":null,
+          exit_trace:{host:"claude.ai",checked_at:at,error:ip?null:"timeout"},
+          ip_type:"ISP", endpoints:[]};
+        publish("eval-state", {route,revision,running:false,interval_mins:0,report:{
+          generated_at:at,via_proxy:true,exit_geo:{ip:"203.0.113.99",country_code:"JP"},
+          services:[sample,{id:"gemini",exit_ip:"203.0.113.99",exit_country_code:"JP",endpoints:[]}]}});
+      };
+      exitSample("203.0.113.8", 10);
+    }""")
+    observed = page.get_by_text("claude.ai · 出口实测 · US", exact=False)
+    expect(observed).to_be_visible()
+    expect(page.get_by_text("没有该服务的独立出口样本")).to_be_visible()
+    page.evaluate("exitSample(null, 11)")
+    expect(page.get_by_text("出口检测超时", exact=False)).to_be_visible()
+    capture("exit-unconfirmed")
+    page.evaluate('exitSample("203.0.113.8", 12)')
+    expect(observed).to_be_visible()
+    expect(page.get_by_text("检测到出口 IP 变化", exact=False)).to_have_count(0)
+    page.evaluate('exitSample("203.0.113.9", 13)')
+    expect(page.get_by_text("出口发生变化", exact=True)).to_be_visible()
+    page.evaluate('exitSample("203.0.113.10", 14, 3)')
+    expect(page.get_by_text("出口发生变化", exact=True)).to_have_count(0)
+    expect(observed).to_have_count(0)
+    page.evaluate('snap={...snap,revision:3}; publish("snapshot",snap)')
+    expect(observed).to_be_visible()
+    page.evaluate('exitSample("203.0.113.11", 15, 3)')
+    expect(page.get_by_text("出口发生变化", exact=True)).to_be_visible()
     page.get_by_role("button", name="确认", exact=True).click()
     page.keyboard.press("Escape")
     expect(page.get_by_role("dialog")).to_have_count(0)
@@ -819,6 +869,14 @@ def check_exit_guard(page, capture):
     expect(entry).to_have_text("Exit Guard⌘9")
     page.keyboard.press("Meta+9")
     expect(page.get_by_role("heading", name="Waiting for the core")).to_be_visible()
+    page.evaluate("""publish("eval-state", {revision:5,route:5,running:false,interval_mins:0,
+      report:{via_proxy:true,generated_at:new Date().toISOString(),services:[
+        {id:"claude",exit_trace:{host:"claude.ai",checked_at:new Date().toISOString(),error:"timeout"},endpoints:[]}]}})""")
+    expect(page.get_by_text("Exit check timed out.",exact=False)).to_have_count(0)
+    page.evaluate("""snap = {...snap, revision:5, kernel_ready:true, traffic_routed:true,
+        kernel:{status:"running",pid:42,mixed_port:7890,kernel_version:"v1",started_at:"now"}};
+        publish("snapshot",snap)""")
+    expect(page.get_by_text("Exit check timed out.",exact=False)).to_be_visible()
     capture("exit-en")
     assert page.locator("main > div:visible").last.evaluate("el=>el.scrollWidth <= el.clientWidth")
     page.evaluate("localStorage.removeItem('nodalroute.language')")
@@ -920,6 +978,20 @@ def check_interface(page, capture):
     expect(page.get_by_role("heading", level=1)).to_have_css("color", "rgb(245, 245, 247)")
     expect(page.get_by_text("Appearance", exact=True)).to_have_css("color", "rgb(245, 245, 247)")
     capture("settings-en-dark")
+    page.evaluate("""window.chainNodes=[
+        {type:"selector",tag:"AI",outbounds:["Exit-1"]},
+        {type:"urltest",tag:"Auto",outbounds:["Relay-1"]},
+        {type:"socks",tag:"Relay-1"},{type:"http",tag:"Exit-1"}]""")
+    page.get_by_role("navigation", name="Settings").get_by_role("button", name="Proxy Chains").click()
+    page.get_by_role("combobox",name="Relay",exact=True).select_option("Auto")
+    page.get_by_role("combobox",name="Exit",exact=True).select_option("Exit-1")
+    page.get_by_role("combobox",name="Target group").select_option("AI")
+    page.get_by_role("button",name="Apply and Retest").press("Enter")
+    expect(page.get_by_role("dialog")).to_contain_text("Reloading may interrupt")
+    capture("chain-en-dark")
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    page.get_by_role("navigation",name="Settings").get_by_role("button",name="General Settings").click()
     search = page.get_by_role("searchbox", name="Search Settings")
     search.fill("语言")
     expect(theme).to_be_visible()
@@ -1550,12 +1622,15 @@ def smoke(page):
       const report = {services:[], network_reasons:[], env_consistency:{notes:[]},
         generated_at:new Date().toISOString(), network_score:66, claude_score:66,
         gpt_score:81, gemini_score:84, antigravity_score:84};
-      window.historyFixture = {guard_events:[], node_stats:[{node_name:ip,exit_ip:ip,
+      window.historyFixture = {guard_events:[], node_stats:[{node_name:ip,exit_ip:null,
         sample_count:55,avg_ai_score:78,avg_network_score:66,waf_trigger_rate:0}],
         points:Array.from({length:55},(_,i)=>({...report,exit_ip:ip,active_ai_node:null,
           timestamp:new Date(Date.now()-(i===0 ? 120 : 54-i)*60000).toISOString()}))};
       publish("eval-state", {running:false,interval_mins:0,report});
     }""")
+    page.evaluate("""window.chainNodes = [
+      {type:"selector",tag:"Asia",outbounds:["Auto"]},{type:"urltest",tag:"Auto",outbounds:["SG-02"]},
+      {type:"socks",tag:"SG-02"},{type:"vless",tag:"US-01"},{type:"selector",tag:"AI",outbounds:["US-01"]}]""")
     nav("5")
     chart = page.get_by_role("img", name="24 小时网络与核心 AI 评分趋势图")
     dots = chart.locator("circle")
@@ -1569,6 +1644,19 @@ def smoke(page):
     expect(page.get_by_text("203.0.113.99", exact=True)).to_have_count(0)
     chart.evaluate("el => el.scrollIntoView({block:'center'})")
     capture("trend")
+    probe_relay = page.get_by_role("combobox", name="中转节点")
+    probe_exit = page.get_by_role("combobox", name="落地节点")
+    probe_relay.select_option("Asia")
+    expect(probe_exit.locator('option[value="SG-02"]')).to_have_js_property("disabled", True)
+    probe_exit.select_option("US-01")
+    expect(probe_relay.locator('option[value="AI"]')).to_have_js_property("disabled", True)
+    page.get_by_role("combobox", name="目标策略组").select_option("AI")
+    expect(page.get_by_role("button", name="应用并复测")).to_be_enabled()
+    probe_relay.evaluate("el => el.scrollIntoView({block:'center'})")
+    expect(page.locator("body")).not_to_contain_text("undefined ms")
+    expect(page.locator("body")).not_to_contain_text("Risk undefined")
+    capture("chain-probe")
+    assert not count("change_chain")
     privacy.click()
     page.emulate_media(color_scheme="dark", reduced_motion="reduce")
     page.set_viewport_size({"width": 1060, "height": 720})
@@ -1747,16 +1835,49 @@ def smoke(page):
     expect(exit_node.locator('option[value="SG-02"]')).to_have_js_property("disabled", True)
     exit_node.select_option("US-01")
     capture("chain-selected")
-    settings.get_by_role("button", name="添加", exact=True).click()
-    expect(settings.get_by_text("保存后检查")).to_be_visible()
+    settings.get_by_role("button", name="保存草稿").click()
+    expect(settings.get_by_text("草稿保存在本机", exact=False)).to_be_visible()
+    assert page.evaluate("!settings.chain_proxies.length && !window.chainRules")
+    page.evaluate('window.chainNodes.push(...["AI","Default","Video"].map(tag=>({type:"selector",tag,outbounds:["US-01"]})))')
+    settings.get_by_role("button",name="刷新",exact=True).click()
+    target = settings.get_by_role("combobox",name="目标策略组")
+    target.select_option("AI")
+    expect(settings.get_by_text("还会影响 Default、Video", exact=False)).to_be_visible()
+    expect(settings.get_by_role("button", name="应用并复测")).to_have_count(0)
+    page.evaluate('window.chainNodes = window.chainNodes.filter(n=>!["Default","Video"].includes(n.tag))')
+    settings.get_by_role("button",name="刷新",exact=True).click()
+    expect(settings.get_by_role("button",name="应用并复测")).to_be_visible()
+    settings.get_by_role("button",name="应用并复测").click()
+    expect(dialog).to_contain_text("重载可能断开所有现有连接")
+    page.keyboard.press("Escape")
+    expect(dialog).to_have_count(0)
+    assert count("change_chain") == 1
+    relay.select_option("Asia")
+    target.select_option("AI")
+    settings.get_by_role("button",name="应用并复测").click()
+    dialog.get_by_role("button", name="应用并复测").click()
+    expect(settings.get_by_text("已回读选择", exact=False)).to_be_visible()
+    assert page.evaluate("chainRules[0].transit_tag === 'Asia' && chainRules[0].landing_tag === 'US-01'")
+    exit_node.select_option("")
     relay.select_option("US-01")
     expect(exit_node.locator('option[value="SG-02"]')).to_have_js_property("disabled", True)
     capture("chain-options")
-    page.evaluate('window.chainNodes = window.chainNodes.filter(n => n.tag !== "SG-02")')
-    nav("s")
+    page.evaluate('window.chainNodes = window.chainNodes.filter(n => n.tag !== "Asia")')
+    settings.get_by_role("button",name="刷新",exact=True).click()
     expect(settings.get_by_text("当前配置中缺少节点，请核对名称")).to_be_visible()
-    expect(relay.locator('option[value="SG-02"]')).to_have_count(0)
-    assert page.evaluate("settings.chain_proxies.length === 1 && settings.chain_proxies[0].transit_tag === 'SG-02' && settings.chain_proxies[0].landing_tag === 'US-01'")
+    expect(relay.locator('option[value="Asia"]')).to_have_count(0)
+    page.evaluate('window.chainRecovery = {profile:"other",profile_name:"Work",group:"AI",landing:"US-01",previous:"A",expected:"US-01",state:"after"}')
+    settings.get_by_role("button",name="刷新",exact=True).click()
+    expect(settings.get_by_text("请切换到订阅「Work」", exact=False)).to_be_visible()
+    expect(settings.get_by_role("button", name="保留当前状态")).to_be_disabled()
+    page.evaluate('window.chainRecovery=null; window.chainRepair=true')
+    settings.get_by_role("button",name="刷新",exact=True).click()
+    expect(settings.get_by_text("已保存的链路无法编译", exact=False)).to_be_visible()
+    settings.get_by_role("button",name="删除",exact=True).click()
+    expect(dialog).to_contain_text("Asia → US-01")
+    dialog.get_by_role("button", name="删除",exact=True).click()
+    expect(settings.get_by_text("已删除当前订阅的规则。",exact=True)).to_be_visible()
+    assert page.evaluate("!window.chainRules.length")
     back.click()
     page.wait_for_function("!window.loginListening()")
     names = ["全局概览", "代理节点", "订阅服务", "分流覆写", "网络检测", "本地网络", "网络活动"]

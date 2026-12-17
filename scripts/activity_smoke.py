@@ -239,6 +239,9 @@ def check_activity(page, capture):
         if section=="ai":
             root.get_by_title("点击查看 Claude · Code 风险详情与一键修复").click()
             expect(root.get_by_role("button",name="返回",exact=True)).to_be_visible()
+            # Legacy fixtures have a generic IP and region but no host-specific sample.
+            expect(root.get_by_text("没有该服务的独立出口样本", exact=True).first).to_be_visible()
+            expect(root.get_by_text("Claude 出口 IP 安全检测", exact=True)).to_have_count(0)
             check("ai-detail")
         if section=="intel":
             root.get_by_label("查询 IP、域名或 ASN").fill("example.org")

@@ -1136,6 +1136,7 @@ export default function App() {
       {settingsEntry && (
         <Suspense fallback={<PageLoadingFallback />}>
           <SettingsPage
+            hideIp={hideIp}
             entry={settingsEntry}
             update={update}
             snapshot={snapshot}

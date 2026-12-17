@@ -33,7 +33,7 @@ impl std::io::Write for HashWriter {
     }
 }
 
-fn stamp(g: &OrchestratorData, id: &str) -> RouteResult<[u8; 32]> {
+pub(super) fn stamp(g: &OrchestratorData, id: &str) -> RouteResult<[u8; 32]> {
     let p = g.profile(id)?;
     let kernel = g
         .state
@@ -466,7 +466,9 @@ impl Orchestrator {
                     None,
                     Some(&old),
                 )?;
-                check_change(&old, &output.compiled_json, &settings)?;
+                let mut scoped = settings;
+                scoped.chain_proxies = scoped.effective_chains(&pid);
+                check_change(&old, &output.compiled_json, &scoped)?;
                 Ok(Prepared::Changed {
                     candidate: Box::new(Candidate {
                         pins: Default::default(),

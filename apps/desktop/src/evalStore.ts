@@ -3,7 +3,8 @@ import { repeatAdvisory } from "./experience";
 import { recordSample, type LinkSample } from "./quality";
 import { getExperience, tr } from "./interface";
 import { useSyncExternalStore } from "react";
-import { api, formatError } from "./api";
+import { api, formatError, maskNodeName } from "./api";
+import { readPrivacy } from "./runtime";
 import { pushToast } from "./toastStore";
 import type {
   AiReadinessReport,
@@ -83,10 +84,11 @@ function emit() {
   for (const fn of listeners) fn();
 }
 
-export function guardMessage(event: AutoGuardEvent): string {
-  if (event.id.startsWith("guard-")) return event.message;
-  if (event.kind === "auto_switched") return tr("{0} 已切换至 {1}，目标与对照复测通过", event.group_name, event.to_node);
-  if (event.kind === "rolled_back") return tr("已回退至 {0}，自动切换已暂停", event.from_node);
+export function guardMessage(event: AutoGuardEvent, hidden = readPrivacy()): string {
+  const label = (value: string | null) => maskNodeName(value ?? "—", hidden);
+  if (event.id.startsWith("guard-")) return label(event.message);
+  if (event.kind === "auto_switched") return tr("{0} 已切换至 {1}，目标与对照复测通过", label(event.group_name), label(event.to_node));
+  if (event.kind === "rolled_back") return tr("已回退至 {0}，自动切换已暂停", label(event.from_node));
   if (event.kind === "paused") return tr("未能确认切换结果，已暂停自动切换");
   return tr("{0} 连续传输异常，当前 {1} 分", event.worst_service, event.worst_score);
 }

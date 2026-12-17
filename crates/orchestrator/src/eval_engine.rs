@@ -135,7 +135,6 @@ pub(crate) fn expire(data: &mut crate::OrchestratorData, now: DateTime<Utc>) -> 
 
 pub(crate) fn compute_node_eval_stats(points: &[EvalHistoryPoint]) -> Vec<NodeEvalStats> {
     struct Acc<'a> {
-        exit_ip: Option<&'a str>,
         count: usize,
         sum_ai: u64,
         sum_net: u64,
@@ -175,7 +174,6 @@ pub(crate) fn compute_node_eval_stats(points: &[EvalHistoryPoint]) -> Vec<NodeEv
         }
         let avg_ai = (sum_score / count) as u8;
         let entry = map.entry((node_key, node_name)).or_insert_with(|| Acc {
-            exit_ip: p.exit_ip.as_deref(),
             count: 0,
             sum_ai: 0,
             sum_net: 0,
@@ -192,9 +190,6 @@ pub(crate) fn compute_node_eval_stats(points: &[EvalHistoryPoint]) -> Vec<NodeEv
         }
         if utc >= entry.last_time {
             entry.last_time = utc;
-            if let Some(ip) = p.exit_ip.as_deref() {
-                entry.exit_ip = Some(ip);
-            }
             entry.last_ai = avg_ai;
             entry.last_seen = p.timestamp.as_str();
         }
@@ -204,7 +199,8 @@ pub(crate) fn compute_node_eval_stats(points: &[EvalHistoryPoint]) -> Vec<NodeEv
         .into_iter()
         .map(|((_, node_name), acc)| NodeEvalStats {
             node_name: node_name.to_owned(),
-            exit_ip: acc.exit_ip.map(str::to_owned),
+            // The trend IP belongs to the default probe, not the verified AI group.
+            exit_ip: None,
             sample_count: acc.count,
             avg_ai_score: (acc.sum_ai / acc.count.max(1) as u64) as u8,
             avg_network_score: (acc.sum_net / acc.count.max(1) as u64) as u8,
@@ -498,7 +494,8 @@ impl Orchestrator {
         let data = self.data.read().await;
         let advice = data.ai_guard.advice.as_ref().ok_or_else(stale)?;
         let candidate = advice.candidate.clone().ok_or_else(stale)?;
-        if data.eval_running
+        if crate::chain::pending(&data.paths)
+            || data.eval_running
             || data.eval_route != route
             || advice.reason != "suggest"
             || advice.id != expected
@@ -677,6 +674,7 @@ mod tests {
         let stats = compute_node_eval_stats(&hist.points);
         assert_eq!(stats.len(), 2);
         assert_eq!(stats[0].node_name, "US-Res");
+        assert!(stats.iter().all(|s| s.exit_ip.is_none()));
         assert_eq!(stats[0].avg_ai_score, 94);
         assert_eq!(stats[0].waf_trigger_rate, 0.0);
         assert_eq!(stats[1].node_name, "SG-01");

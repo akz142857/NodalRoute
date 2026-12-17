@@ -218,7 +218,7 @@ pub fn simulate_rule_lab_in_mode(
     simulate(compiled, provenance, input, mode, None)
 }
 
-pub(super) fn predictor(doc: &Value) -> impl Fn(&RuleLabInput, RoutingMode) -> RuleLabTrace + '_ {
+pub fn predictor(doc: &Value) -> impl Fn(&RuleLabInput, RoutingMode) -> RuleLabTrace + '_ {
     let index = compile_rule_index(doc);
     move |input, mode| simulate(doc, &[], input, mode, Some(&index))
 }

@@ -8,8 +8,8 @@ use chrono::Utc;
 use core_model::{
     AiEndpointProbe, AiReadinessReport, AiServiceReadiness, CheckStatus, EnvConsistencyCheck,
     EvidenceItem, ExternalServiceStatus, IpGeoSummary, PolicyEndpointDef, RouteResult,
-    ScoreBreakdown, ScoringPolicy, ScoringProfileMode, ServiceIncidentItem,
-    ServiceStatusBoardReport,
+    ScoreBreakdown, ScoringPolicy, ScoringProfileMode, ServiceExitTrace, ServiceIncidentItem,
+    ServiceStatusBoardReport, TraceFailure,
 };
 use futures_util::future::join_all;
 use serde_json::Value;
@@ -17,9 +17,11 @@ use tokio::sync::Semaphore;
 
 use crate::{
     build_http_client, detect_hosting_by_asn_or_org, detect_hosting_ptr, detect_local_locale,
-    detect_local_timezone, exit::short_reqwest_err, fetch_ip_geo,
+    detect_local_timezone,
+    exit::short_reqwest_err,
+    fetch_ip_geo,
     intel::{check_all_dnsbl, doh_lookup_ptr},
-    is_bogon_ip, parse_cf_trace_body,
+    is_bogon_ip,
     scoring::{NetworkScoreInput, ScoringEngine, ServiceScoreInput},
 };
 
@@ -99,7 +101,7 @@ const STATUS_SOURCES: &[StatusSource] = &[
 
 #[derive(Debug, Clone)]
 struct CfTraceInfo {
-    ip: Option<String>,
+    ip: String,
     loc: Option<String>,
     colo: Option<String>,
     latency_ms: u64,
@@ -139,44 +141,151 @@ struct IpThreatBundle {
     abuseipdb_confidence: Option<u8>,
 }
 
-async fn fetch_cf_trace_once(client: &reqwest::Client, url: &str) -> Option<CfTraceInfo> {
-    let start = Instant::now();
-    let resp = client.get(url).send().await.ok()?;
-    let body = crate::probe_text(resp).await.ok()?;
-    let map = parse_cf_trace_body(&body);
-    if !map.contains_key("ip") && !map.contains_key("colo") {
-        return None;
+struct ServiceTrace {
+    source: ServiceExitTrace,
+    sample: Option<CfTraceInfo>,
+}
+
+impl ServiceTrace {
+    async fn probe(client: &reqwest::Client, host: &str) -> Self {
+        let url = format!("https://{host}/cdn-cgi/trace");
+        Self::new(host, fetch_cf_trace(client, &url).await)
     }
-    Some(CfTraceInfo {
-        ip: map
-            .get("ip")
-            .and_then(|s| s.parse::<IpAddr>().ok())
-            .map(|ip| ip.to_string()),
-        loc: map.get("loc").map(|s| s.to_ascii_uppercase()),
-        colo: map.get("colo").cloned(),
-        latency_ms: start.elapsed().as_millis() as u64,
+
+    fn new(host: &str, result: Result<CfTraceInfo, TraceFailure>) -> Self {
+        Self {
+            source: ServiceExitTrace {
+                host: host.into(),
+                checked_at: Utc::now().to_rfc3339(),
+                country_code: result.as_ref().ok().and_then(|t| t.loc.clone()),
+                error: result.as_ref().err().copied(),
+            },
+            sample: result.ok(),
+        }
+    }
+}
+
+/// ISO 3166-1 alpha-3 to alpha-2 pairs from ICU's ISO country list.
+fn countries() -> impl Iterator<Item = (&'static str, &'static str)> {
+    include_str!("iso3166.txt")
+        .split_ascii_whitespace()
+        .filter_map(|pair| pair.split_once(':'))
+}
+
+pub fn country_from_alpha3(code: &str) -> Option<String> {
+    countries().find_map(|(three, two)| (code == three).then(|| two.to_owned()))
+}
+
+fn region(code: &str) -> Option<String> {
+    countries().find_map(|(_, two)| code.eq_ignore_ascii_case(two).then(|| two.to_owned()))
+}
+
+/// Never accept partial content or a challenge page as region evidence.
+pub fn complete_probe_response(response: &reqwest::Response) -> bool {
+    response.status() == reqwest::StatusCode::OK
+        && !response.headers().contains_key("cf-mitigated")
+        && !response.headers().contains_key(reqwest::header::CONTENT_RANGE)
+}
+
+/// The overview may display the region of this request without retaining its IP.
+/// Apply the same host, public address and uniqueness checks as service readiness.
+pub fn trace_country(host: &str, bytes: &[u8]) -> Option<String> {
+    parse_trace(std::str::from_utf8(bytes).ok()?, host, 0).ok()?.loc
+}
+
+fn parse_trace(body: &str, host: &str, latency_ms: u64) -> Result<CfTraceInfo, TraceFailure> {
+    // Parse the four fields once, reject ambiguous or mismatched echoes.
+    let mut map = HashMap::new();
+    for (key, value) in body.lines().filter_map(|line| line.split_once('=')) {
+        let key = key.trim();
+        if matches!(key, "ip" | "h" | "loc" | "colo") && map.insert(key, value.trim()).is_some() {
+            return Err(TraceFailure::InvalidResponse);
+        }
+    }
+    if map.get("h").is_some_and(|h| !h.eq_ignore_ascii_case(host)) {
+        return Err(TraceFailure::InvalidResponse);
+    }
+    let ip = map
+        .get("ip")
+        .and_then(|s| s.parse::<IpAddr>().ok())
+        .map(|addr| addr.to_canonical())
+        .filter(|addr| {
+            !is_bogon_ip(*addr)
+                && match addr {
+                    IpAddr::V4(v4) => {
+                        let [a, b, c, d] = v4.octets();
+                        !matches!(a, 0 | 240..=255)
+                            && ([a, b, c] != [192, 0, 0] || matches!(d, 9 | 10))
+                    }
+                    IpAddr::V6(v6) => {
+                        let [a, b, c, ..] = v6.segments();
+                        a & 0xe000 == 0x2000
+                            && [a, b, c] != [0x2001, 2, 0] // benchmarking
+                            && !(a == 0x3fff && b < 0x1000) // documentation
+                    }
+                }
+        })
+        .ok_or(TraceFailure::InvalidResponse)?;
+    let code = |key: &str, size| {
+        map.get(key)
+            .filter(|s| s.len() == size && s.bytes().all(|c| c.is_ascii_alphabetic()))
+            .map(|s| s.to_ascii_uppercase())
+    };
+    Ok(CfTraceInfo {
+        ip: ip.to_string(),
+        loc: map.get("loc").and_then(|s| region(s)),
+        colo: code("colo", 3),
+        latency_ms,
         jitter_ms: None,
     })
 }
 
-async fn fetch_cf_trace(client: &reqwest::Client, url: &str) -> Option<CfTraceInfo> {
-    if let Some(info) = fetch_cf_trace_once(client, url).await {
-        return Some(info);
+async fn fetch_cf_trace_once(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<CfTraceInfo, TraceFailure> {
+    let start = Instant::now();
+    let resp = client.get(url).send().await.map_err(|e| {
+        if e.is_timeout() {
+            TraceFailure::Timeout
+        } else {
+            TraceFailure::Unavailable
+        }
+    })?;
+    if !complete_probe_response(&resp) || resp.url().as_str() != url {
+        return Err(TraceFailure::Unavailable);
     }
-    // Single silent retry after a brief pause to filter transient TLS/packet drops
+    let host = resp
+        .url()
+        .host_str()
+        .ok_or(TraceFailure::InvalidResponse)?
+        .to_owned();
+    let bytes = crate::probe_body(resp, 512 * 1024).await.map_err(|err| match err {
+        crate::ProbeBodyError::Read(e) if e.is_timeout() => TraceFailure::Timeout,
+        crate::ProbeBodyError::Read(_) => TraceFailure::Unavailable,
+        crate::ProbeBodyError::TooLarge => TraceFailure::InvalidResponse,
+    })?;
+    let body = std::str::from_utf8(&bytes).map_err(|_| TraceFailure::InvalidResponse)?;
+    parse_trace(body, &host, start.elapsed().as_millis() as u64)
+}
+
+async fn fetch_cf_trace(client: &reqwest::Client, url: &str) -> Result<CfTraceInfo, TraceFailure> {
+    if let Ok(info) = fetch_cf_trace_once(client, url).await {
+        return Ok(info);
+    }
     tokio::time::sleep(Duration::from_millis(150)).await;
-    if let Some(info) = fetch_cf_trace_once(client, url).await {
-        return Some(info);
-    }
-    if url.contains("www.cloudflare.com") {
-        return fetch_cf_trace_once(client, "https://1.1.1.1/cdn-cgi/trace").await;
-    }
-    None
+    fetch_cf_trace_once(client, url).await
 }
 
 /// Warm up the client, then measure the difference between two HTTP HEAD timings.
 async fn fetch_cf_trace_with_jitter(client: &reqwest::Client, url: &str) -> Option<CfTraceInfo> {
-    let mut first = fetch_cf_trace(client, url).await?;
+    // Only the generic network probe may use a different host as fallback.
+    let mut first = match fetch_cf_trace(client, url).await {
+        Ok(info) => info,
+        Err(_) => fetch_cf_trace_once(client, "https://1.1.1.1/cdn-cgi/trace")
+            .await
+            .ok()?,
+    };
     let mut warm_samples = Vec::with_capacity(2);
     for _ in 0..2 {
         let t0 = Instant::now();
@@ -321,7 +430,20 @@ pub async fn probe_ai_readiness_with_options(
     policy: &ScoringPolicy,
     mode: ScoringProfileMode,
 ) -> RouteResult<AiReadinessReport> {
-    let client = build_http_client(proxy_port, 10)?;
+    // Keep the shared pool for endpoint checks. A second connection to the
+    // same host can make live route attribution ambiguous for the guard.
+    let redirects = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt
+            .previous()
+            .first()
+            .is_some_and(|u| u.path() == "/cdn-cgi/trace")
+        {
+            attempt.stop()
+        } else {
+            reqwest::redirect::Policy::default().redirect(attempt)
+        }
+    });
+    let client = crate::build_http_client_with_redirect(proxy_port, 10, redirects)?;
     let direct_client = proxy_port.map(|_| build_http_client(None, 6)).transpose()?;
     // Cap concurrent TLS handshakes to prevent self-inflicted timeout bursts on high-RTT links
     let sem = Arc::new(Semaphore::new(6));
@@ -335,8 +457,8 @@ pub async fn probe_ai_readiness_with_options(
     };
     let cf_default_fut =
         fetch_cf_trace_with_jitter(&client, "https://www.cloudflare.com/cdn-cgi/trace");
-    let claude_trace_fut = fetch_cf_trace(&client, "https://claude.ai/cdn-cgi/trace");
-    let gpt_trace_fut = fetch_cf_trace(&client, "https://chatgpt.com/cdn-cgi/trace");
+    let claude_trace_fut = ServiceTrace::probe(&client, "claude.ai");
+    let gpt_trace_fut = ServiceTrace::probe(&client, "chatgpt.com");
 
     let claude_defs = endpoints_for_service(policy, "claude");
     let openai_defs = endpoints_for_service(policy, "openai");
@@ -399,8 +521,8 @@ pub async fn probe_ai_readiness_with_options(
     };
     let default_ip = exit_geo.as_ref().map(|g| g.ip.clone());
     let mut extra_ips: Vec<String> = Vec::new();
-    for tr in [&cf_default, &claude_trace, &gpt_trace] {
-        if let Some(ip) = tr.as_ref().and_then(|t| t.ip.as_deref())
+    for tr in [&claude_trace.sample, &gpt_trace.sample] {
+        if let Some(ip) = tr.as_ref().map(|t| t.ip.as_str())
             && default_ip.as_deref() != Some(ip)
             && !extra_ips.iter().any(|x| x == ip)
         {
@@ -537,40 +659,37 @@ pub async fn probe_ai_readiness_with_options(
         _ => None,
     };
 
-    let resolve_service_geo = |trace: &Option<CfTraceInfo>| -> Option<IpGeoSummary> {
-        if let Some(ip) = trace.as_ref().and_then(|t| t.ip.as_deref()) {
-            if let Some(g) = extra_geos.get(ip) {
-                return Some(g.clone());
-            }
-            // A split-route service must not inherit the default IP's ASN or region.
-            return exit_geo.as_ref().filter(|g| g.ip == ip).cloned();
-        }
-        exit_geo.clone()
+    let resolve_service_geo = |trace: &ServiceTrace| {
+        let ip = &trace.sample.as_ref()?.ip;
+        extra_geos
+            .get(ip)
+            .or(exit_geo.as_ref())
+            .filter(|g| g.ip == *ip)
     };
 
     let empty_bundle = IpThreatBundle::default();
-    let bundle_for = |geo: Option<&IpGeoSummary>, trace: Option<&CfTraceInfo>| -> &IpThreatBundle {
-        let ip = trace
-            .and_then(|t| t.ip.as_deref())
-            .or_else(|| geo.map(|g| g.ip.as_str()));
-        ip.and_then(|k| intel_map.get(k)).unwrap_or(&empty_bundle)
+    let bundle_for = |trace: &ServiceTrace| {
+        trace
+            .sample
+            .as_ref()
+            .and_then(|t| intel_map.get(&t.ip))
+            .unwrap_or(&empty_bundle)
     };
-
-    let claude_geo = resolve_service_geo(&claude_trace);
-    let gpt_geo = resolve_service_geo(&gpt_trace);
-
-    let claude_bundle = bundle_for(claude_geo.as_ref(), claude_trace.as_ref());
-    let gpt_bundle = bundle_for(gpt_geo.as_ref(), gpt_trace.as_ref());
-    let default_bundle = bundle_for(exit_geo.as_ref(), cf_default.as_ref());
+    // The generic Trace host can itself have a split route. Keep the default
+    // address and its threat intelligence together when both are available.
+    let default_bundle = default_ip
+        .as_ref()
+        .and_then(|ip| intel_map.get(ip))
+        .unwrap_or(&empty_bundle);
 
     let engine = ScoringEngine::with_policy_and_mode(policy.clone(), mode);
     let claude_svc = build_ai_service(
         &engine,
         "claude",
         "Claude · Claude Code",
-        claude_geo.as_ref(),
-        claude_trace.as_ref(),
-        claude_bundle,
+        resolve_service_geo(&claude_trace),
+        Some(&claude_trace),
+        bundle_for(&claude_trace),
         local_timezone.as_deref(),
         claude_eps,
         Some(&claude_status),
@@ -579,9 +698,9 @@ pub async fn probe_ai_readiness_with_options(
         &engine,
         "openai",
         "ChatGPT · Codex",
-        gpt_geo.as_ref(),
-        gpt_trace.as_ref(),
-        gpt_bundle,
+        resolve_service_geo(&gpt_trace),
+        Some(&gpt_trace),
+        bundle_for(&gpt_trace),
         local_timezone.as_deref(),
         openai_eps,
         Some(&openai_status),
@@ -590,9 +709,9 @@ pub async fn probe_ai_readiness_with_options(
         &engine,
         "gemini",
         "Google Gemini",
-        exit_geo.as_ref(),
-        cf_default.as_ref(),
-        default_bundle,
+        None,
+        None,
+        &empty_bundle,
         local_timezone.as_deref(),
         gemini_eps,
         None,
@@ -601,9 +720,9 @@ pub async fn probe_ai_readiness_with_options(
         &engine,
         "antigravity",
         "Antigravity · Google AI",
-        exit_geo.as_ref(),
-        cf_default.as_ref(),
-        default_bundle,
+        None,
+        None,
+        &empty_bundle,
         local_timezone.as_deref(),
         antigravity_eps,
         None,
@@ -629,13 +748,14 @@ pub async fn probe_ai_readiness_with_options(
     };
     let jitter_ms = cf_default.as_ref().and_then(|c| c.jitter_ms);
 
+    let default_trace = cf_default.as_ref().filter(|c| Some(&c.ip) == default_ip.as_ref());
     let (network_score, network_label, network_breakdown, network_reasons, net_evidence) =
         evaluate_network_score(
             &engine,
             proxy_port.is_some(),
             exit_geo.as_ref(),
             direct_exit.as_ref(),
-            cf_default.as_ref(),
+            default_trace,
             avg_latency_ms,
             jitter_ms,
             default_bundle,
@@ -705,7 +825,7 @@ pub async fn probe_ai_readiness_with_options(
         via_proxy: proxy_port.is_some(),
         exit_geo,
         direct_exit,
-        cloudflare_colo: cf_default.and_then(|c| c.colo),
+        cloudflare_colo: default_trace.and_then(|c| c.colo.clone()),
         avg_latency_ms,
         jitter_ms,
         dnsbl_hits: default_bundle.dnsbl_hits,
@@ -1008,20 +1128,21 @@ fn build_ai_service(
     id: &str,
     name: &str,
     geo: Option<&IpGeoSummary>,
-    trace: Option<&CfTraceInfo>,
+    observation: Option<&ServiceTrace>,
     bundle: &IpThreatBundle,
     local_timezone: Option<&str>,
     endpoints: Vec<AiEndpointProbe>,
     official: Option<&ExternalServiceStatus>,
 ) -> AiServiceReadiness {
-    let exit_ip = trace
-        .and_then(|t| t.ip.clone())
-        .or_else(|| geo.map(|g| g.ip.clone()));
+    let trace = observation.and_then(|o| o.sample.as_ref());
+    let exit_ip = trace.map(|t| t.ip.clone());
+    let geo = geo.filter(|g| Some(&g.ip) == exit_ip.as_ref());
+    let empty = IpThreatBundle::default();
+    let bundle = if trace.is_some() { bundle } else { &empty };
     let exit_country_code = trace
         .and_then(|t| t.loc.clone())
         .or_else(|| {
-            geo.and_then(|g| g.country_code.as_deref())
-                .map(|s| s.to_ascii_uppercase())
+            geo.and_then(|g| g.country_code.as_deref()).and_then(region)
         });
     let exit_colo = trace.and_then(|t| t.colo.clone());
 
@@ -1032,7 +1153,7 @@ fn build_ai_service(
     let region_note = match (&exit_country_code, region_supported) {
         (Some(code), Some(true)) => format!("实测出口 {code} 在支持范围内"),
         (Some(code), Some(false)) => {
-            format!("实测出口 {code} 位于受限列表（极易触发 403 / 封号风险）")
+            format!("实测出口 {code} 位于受限列表")
         }
         _ => "未能识别该服务的实际出口地区".to_string(),
     };
@@ -1166,6 +1287,7 @@ fn build_ai_service(
         score: final_score,
         score_label: outcome.label,
         breakdown: Some(outcome.breakdown),
+        exit_trace: observation.map(|o| o.source.clone()),
         exit_ip,
         exit_country_code,
         exit_colo,
@@ -1448,6 +1570,100 @@ mod tests {
     use super::*;
     use crate::scoring::SCORING_ENGINE_VERSION;
 
+    #[tokio::test]
+    async fn trace_preserves_timeout_after_http_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/cdn-cgi/trace", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = [0; 1024];
+            assert!(socket.read(&mut buffer).await.unwrap() > 0);
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nip=").await.unwrap();
+            socket
+        });
+        let client = reqwest::Client::builder().no_proxy()
+            .timeout(Duration::from_millis(500)).build().unwrap();
+        let res = fetch_cf_trace_once(&client, &url).await;
+        let _socket = server.await.unwrap();
+        assert_eq!(res.unwrap_err(), TraceFailure::Timeout);
+    }
+
+    #[test]
+    fn partial_or_challenged_responses_and_unknown_regions_are_not_evidence() {
+        let response = |status, header| {
+            http::Response::builder().status(status).header(header, "test")
+                .body("ip=1.1.1.1\nloc=US").unwrap().into()
+        };
+        assert!(complete_probe_response(&response(200, "server")));
+        assert!(!complete_probe_response(&response(206, "server")));
+        assert!(!complete_probe_response(&response(200, "content-range")));
+        assert!(!complete_probe_response(&response(200, "cf-mitigated")));
+        for code in ["ZZ", "XX", "T1", "EU"] {
+            let trace = parse_trace(&format!("ip=1.1.1.1\nloc={code}"), "claude.ai", 0).unwrap();
+            assert_eq!(trace.ip, "1.1.1.1");
+            assert!(trace.loc.is_none());
+        }
+    }
+
+    #[test]
+    fn traces_require_an_unambiguous_public_address_and_matching_host() {
+        for body in [
+            "colo=SFO",
+            "ip=none",
+            "ip=127.0.0.1",
+            "ip=0.0.0.7",
+            "ip=198.18.0.1",
+            "ip=192.0.0.8",
+            "ip=2001:2::1",
+            "ip=3fff:fff::1",
+            "ip=::ffff:192.168.0.1",
+            "ip=2001:db8::5",
+            "ip=fc00::1",
+            "ip=1.1.1.1\nip=8.8.8.8",
+            "ip=1.1.1.1\nh=chatgpt.com",
+        ] {
+            assert_eq!(
+                parse_trace(body, "claude.ai", 0).unwrap_err(),
+                TraceFailure::InvalidResponse
+            );
+        }
+        let body = "h=Claude.ai\nip=2606:4700:4700::1111\nloc=us\ncolo=sfo";
+        let trace = parse_trace(body, "claude.ai", 12).unwrap();
+        assert_eq!(trace.ip, "2606:4700:4700::1111");
+        assert_eq!(trace.loc.as_deref(), Some("US"));
+        assert_eq!(trace.colo.as_deref(), Some("SFO"));
+    }
+
+    #[test]
+    fn failed_service_trace_has_a_reason_but_no_default_ip_or_threat_data() {
+        let engine = ScoringEngine::with_policy_and_mode(
+            ScoringPolicy::default(),
+            ScoringProfileMode::default(),
+        );
+        let failed = ServiceTrace::new("claude.ai", Err(TraceFailure::Timeout));
+        let generic = IpThreatBundle {
+            tor_exit: true,
+            ..Default::default()
+        };
+        let svc = build_ai_service(
+            &engine,
+            "claude",
+            "Claude",
+            None,
+            Some(&failed),
+            &generic,
+            None,
+            vec![],
+            None,
+        );
+        assert_eq!(svc.measured_exit(), None);
+        assert!(!svc.tor_exit);
+        let trace = svc.exit_trace.unwrap();
+        assert_eq!(trace.host, "claude.ai");
+        assert_eq!(trace.error, Some(TraceFailure::Timeout));
+    }
+
     #[test]
     fn empirical_evidence_scores_vultr_cf_challenge_vs_clean_residential() {
         let us_res = IpGeoSummary {
@@ -1502,12 +1718,31 @@ mod tests {
             abuseipdb_confidence: None,
         };
         let engine = ScoringEngine::default();
+        let missing = build_ai_service(
+            &engine,
+            "claude",
+            "Claude",
+            Some(&us_res),
+            None,
+            &clean_bundle,
+            None,
+            clean_eps.clone(),
+            None,
+        );
+        assert_eq!(missing.exit_ip, None, "no service trace, no service exit");
+        assert_eq!(missing.exit_country_code, None);
+        assert_eq!(missing.ptr_hostname, None);
+        assert_eq!(missing.dnsbl_total, 0);
+        assert_eq!(missing.endpoints.len(), 2);
         let good = build_ai_service(
             &engine,
             "claude",
             "Claude · Claude Code",
             Some(&us_res),
-            None,
+            Some(&ServiceTrace::new(
+                "claude.ai",
+                parse_trace(&format!("ip={}", us_res.ip), "claude.ai", 1),
+            )),
             &clean_bundle,
             Some("America/Los_Angeles"),
             clean_eps,
@@ -1516,7 +1751,10 @@ mod tests {
         assert_eq!(good.score, 100);
         assert!(good.ip_type.contains("住宅"));
         assert!(!good.cf_challenged);
-        assert_eq!(good.breakdown.as_ref().map(|b| b.ip_purity_score), Some(100));
+        assert_eq!(
+            good.breakdown.as_ref().map(|b| b.ip_purity_score),
+            Some(100)
+        );
 
         // Real-world Vultr SG VPS returning cf-mitigated: challenge & proxycheck risk=33
         let challenged_eps = vec![
@@ -1573,7 +1811,10 @@ mod tests {
             "claude",
             "Claude · Claude Code",
             Some(&sg_vultr),
-            None,
+            Some(&ServiceTrace::new(
+                "claude.ai",
+                parse_trace(&format!("ip={}", sg_vultr.ip), "claude.ai", 1),
+            )),
             &vultr_bundle,
             Some("Asia/Singapore"),
             challenged_eps,
@@ -1668,6 +1909,12 @@ mod tests {
                 score: claude,
                 score_label: String::new(),
                 breakdown: None,
+                exit_trace: Some(ServiceExitTrace {
+                    host: "claude.ai".into(),
+                    country_code: Some("SG".into()),
+                    checked_at: Utc::now().to_rfc3339(),
+                    error: None,
+                }),
                 exit_ip: Some(ip.into()),
                 exit_country_code: Some("SG".into()),
                 exit_colo: Some("SIN".into()),
@@ -1706,6 +1953,12 @@ mod tests {
         stabilize_same_ip_report(&prev, &mut curr);
         assert_eq!(curr.network_score, 51);
         assert_eq!(curr.claude_score, 49);
+
+        let mut legacy = prev.clone();
+        legacy.services[0].exit_trace = None;
+        let mut fresh = make_report("149.28.155.247", 50, 48, true);
+        stabilize_same_ip_report(&legacy, &mut fresh);
+        assert_eq!(fresh.claude_score, 48);
 
         // 2) Different exit IP (node switched) -> NO smoothing, reflects new IP immediately
         let mut switched = make_report("73.15.20.1", 96, 98, false);

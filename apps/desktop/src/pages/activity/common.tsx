@@ -2,12 +2,12 @@ import { modifier } from "../../platform";
 import { tr } from "../../interface";
 import { useRef } from "react";
 import { Search, X } from "lucide-react";
-import { maskIp } from "../../api";
+import { containsAddress, maskIp } from "../../ipPrivacy";
 
 // Rule descriptions and node labels may contain addresses inside otherwise
 // free-form text. Hide the entire value when its boundaries are ambiguous.
 export function privateLabel(text: string, hidden: boolean) {
-  return hidden && (/(?:\d{1,3}\.){3}\d{1,3}/.test(text) || /(?:[\da-f]{0,4}:){2}/i.test(text))
+  return hidden && containsAddress(text)
     ? tr("地址已隐藏") : text;
 }
 

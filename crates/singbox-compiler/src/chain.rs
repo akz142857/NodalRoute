@@ -51,7 +51,12 @@ impl Detours {
     }
 }
 
-fn group_contains(outbounds: &[Value], by_tag: &HashMap<String, usize>, group_idx: usize, target: &str) -> bool {
+fn group_contains(
+    outbounds: &[Value],
+    by_tag: &HashMap<String, usize>,
+    group_idx: usize,
+    target: &str,
+) -> bool {
     let mut stack = vec![group_idx];
     let mut visited = vec![false; outbounds.len()];
     while let Some(cur) = stack.pop() {
@@ -148,6 +153,152 @@ pub(super) fn check_result(doc: &Value, rules: &[ChainProxyRule], warnings: &mut
     }
 }
 
+const ROUTE_REF: &str = "独立路由或默认出口";
+pub type ChainReferences<'a> = HashMap<&'a str, std::collections::BTreeSet<&'static str>>;
+
+/// Collect just the names of consumers. Never expose the enclosing config to IPC.
+pub fn chain_references(doc: &Value) -> ChainReferences<'_> {
+    fn collect<'a>(value: &'a Value, label: &'static str, refs: &mut ChainReferences<'a>) {
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    collect(item, label, refs);
+                }
+            }
+            Value::Object(fields) => {
+                for (key, item) in fields {
+                    if matches!(
+                        key.as_str(),
+                        "outbound" | "outbounds" | "detour" | "download_detour" | "final"
+                    ) {
+                        for tag in std::iter::once(item)
+                            .chain(item.as_array().into_iter().flatten())
+                            .filter_map(Value::as_str)
+                        {
+                            refs.entry(tag).or_default().insert(label);
+                        }
+                    }
+                    collect(item, label, refs);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut refs = ChainReferences::new();
+    if let Some(tag) = doc["route"]["final"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| doc["outbounds"].as_array()?.first()?["tag"].as_str())
+    {
+        refs.entry(tag).or_default().insert(ROUTE_REF);
+    }
+    collect(&doc["route"], ROUTE_REF, &mut refs);
+    collect(&doc["route"]["rule_set"], "rule_set", &mut refs);
+    for key in [
+        "dns",
+        "endpoints",
+        "services",
+        "inbounds",
+        "experimental",
+        "ntp",
+        "certificate",
+        "http_clients",
+    ] {
+        collect(&doc[key], key, &mut refs);
+    }
+    refs
+}
+
+fn node<'a>(doc: &'a Value, tag: &str) -> Option<&'a Value> {
+    doc["outbounds"]
+        .as_array()?
+        .iter()
+        .find(|n| n["tag"] == tag)
+}
+
+pub(super) fn applied(doc: &Value, landing: &str, transit: &str) -> bool {
+    let eligible = |name: &str| {
+        !name.is_empty()
+            && name.trim() == name
+            && node(doc, name).is_some_and(|n| {
+                !matches!(
+                    n["type"].as_str(),
+                    None | Some("" | "direct" | "dns" | "block")
+                )
+            })
+    };
+    eligible(landing)
+        && eligible(transit)
+        && transit != "direct"
+        && node(doc, landing).is_some_and(|n| {
+            n["detour"] == transit && !matches!(n["type"].as_str(), Some("selector" | "urltest"))
+        })
+}
+
+/// Only a top-level selector may be switched. Follow reverse edges through
+/// other dialers and nested groups, even for members not selected right now.
+/// An empty landing checks the selector alone (unchanged native detour).
+pub fn chain_consumers(doc: &Value, landing: &str, group: &str) -> Vec<String> {
+    use std::collections::{BTreeSet, HashSet};
+    let mut conflicts = BTreeSet::new();
+    if group.is_empty()
+        || node(doc, group).is_none_or(|n| {
+            n["type"] != "selector"
+                || (!landing.is_empty()
+                    && !n["outbounds"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|v| v == landing)))
+        })
+    {
+        conflicts.insert("目标组不包含该落地".to_owned());
+    }
+    let mut parents: HashMap<&str, Vec<&str>> = HashMap::new();
+    for ob in doc["outbounds"].as_array().into_iter().flatten() {
+        for edge in ob["outbounds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .chain(ob.get("detour"))
+        {
+            if let Some(tag) = edge.as_str() {
+                parents
+                    .entry(tag)
+                    .or_default()
+                    .push(ob["tag"].as_str().unwrap_or("未命名节点"));
+            }
+        }
+    }
+    let refs = chain_references(doc);
+    let mut pending = vec![group];
+    if !landing.is_empty() {
+        pending.push(landing);
+        conflicts.extend(
+            refs.get(landing)
+                .into_iter()
+                .flatten()
+                .map(|s| (*s).to_owned()),
+        );
+    }
+    // Ordinary routing into the explicitly selected group is intentional.
+    for &label in refs.get(group).into_iter().flatten() {
+        if label != ROUTE_REF {
+            conflicts.insert(label.to_owned());
+        }
+    }
+    let mut seen = HashSet::new();
+    while let Some(tag) = pending.pop() {
+        if !seen.insert(tag) {
+            continue;
+        }
+        for &parent in parents.get(tag).into_iter().flatten() {
+            if parent != group {
+                conflicts.insert(parent.to_owned());
+            }
+            pending.push(parent);
+        }
+    }
+    conflicts.into_iter().collect()
+}
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -37,7 +37,7 @@ impl Server {
                 "-subj",
                 "/CN=localhost",
                 "-addext",
-                "subjectAltName=IP:127.0.0.1,DNS:profile.example.org",
+                "subjectAltName=IP:127.0.0.1,DNS:profile.example.org,DNS:control.example.org",
                 "-addext",
                 "basicConstraints=critical,CA:FALSE",
             ])

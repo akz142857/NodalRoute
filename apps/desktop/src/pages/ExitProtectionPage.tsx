@@ -1,4 +1,5 @@
 import { Bell, Bot, CircleHelp, Hand, LockKeyhole, Orbit, ShieldCheck, ShieldAlert, ShieldHalf, Sparkles, TimerReset, TriangleAlert, Waypoints } from "lucide-react";
+import { measuredExit, missingExitReason } from "../serviceExit";
 import { useState } from "react";
 import { api, formatError } from "../api";
 import { ConfirmSheet } from "../components/ConfirmSheet";
@@ -169,8 +170,9 @@ export default function ExitProtectionPage({ protection, snapshot, onRules, onOv
             const path = prediction?.path;
             const allowed = lease?.service === id;
             const risk = selected && !allowed && (path === "direct" || path === "mixed");
-            const sample = report?.via_proxy && report.services?.find(s => s.id === id);
-            const location = sample && sample.exit_country_code;
+            const sample = report?.via_proxy ? report.services?.find(s => s.id === id) : null;
+            const ip = measuredExit(sample);
+            const trace = sample?.exit_trace;
             const denied = history.find(item => item.type === "denied" && item.affected.includes(id));
             const last = selected && policy.services.length === 1;
             return <div key={id} className="flex items-center gap-3 px-4 py-3">
@@ -180,7 +182,10 @@ export default function ExitProtectionPage({ protection, snapshot, onRules, onOv
                 <div className="text-[11px] leading-4 break-all text-[var(--ds-text-secondary)]">
                   {prediction?.host ?? status.domains[id]?.[0]}
                   {selected && denied && <span className="ml-2 font-medium text-amber-700 dark:text-amber-400">{tr("上次拦截 {0}", clock(denied.at))}</span>}
-                  {selected && !denied && location && <span className="ml-2">{tr("上次检测 {0}", location)}</span>}
+                  {selected && sample && <span className="block">
+                    {[trace?.host, ip ? tr("出口实测") : tr(missingExitReason(sample)), ip && sample.exit_country_code,
+                      ip && (ip.includes(":") ? "IPv6" : "IPv4"), trace && clock(trace.checked_at)].filter(Boolean).join(" · ")}
+                  </span>}
                   {selected && changes.includes(id) && <span className="ml-2">{tr("出口发生变化")}</span>}
                 </div>
               </div>

@@ -837,7 +837,11 @@ impl ClashApiClient {
             let status = resp.status();
             let text = error_detail(resp).await;
             return Err(RouteError::new(
-                FailureStage::ApiProbe,
+                if status.is_client_error() && status.as_u16() != 408 {
+                    FailureStage::SelectorRejected
+                } else {
+                    FailureStage::ApiProbe
+                },
                 format!("Proxy switch rejected with HTTP {status}"),
             )
             .with_detail(text));

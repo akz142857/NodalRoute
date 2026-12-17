@@ -1,3 +1,4 @@
+import { ChainEditor } from "../components/ChainEditor";
 import { isWindows, modifier, primaryKey, shortcut } from "../platform";
 import { experiences } from "../experience";
 import { english } from "../en";
@@ -15,12 +16,12 @@ import { EvaluationSettings, GeneralSettings, KernelSettings, type KernelProps }
 import { BackupSettings, WifiSettings } from "../components/settings/Data";
 import { AppUpdates } from "../components/settings/AppUpdates";
 import type { AppUpdateController } from "../hooks/useAppUpdate";
-import { BypassSettings, ChainSettings, ConnectionSettings, DnsSettings, SniffSettings, TunSettings } from "../components/settings/Network";
+import { BypassSettings, ConnectionSettings, DnsSettings, SniffSettings, TunSettings } from "../components/settings/Network";
 import "../components/settings/settings.css";
 
 export type SettingsEntry = "general" | "kernel" | "manual" | "updates";
 type Props = KernelProps & {
-  update: AppUpdateController; snapshot: RuntimeSnapshot; appBusy: boolean;
+  update: AppUpdateController; snapshot: RuntimeSnapshot; appBusy: boolean; hideIp: boolean;
   entry: SettingsEntry; profiles: ProfileMeta[];
   onProxyOptions: () => void; onOverview: () => void; onClose: () => void;
 };
@@ -65,7 +66,7 @@ function validate(s: AppSettings): { page: Category; message: string } | null {
   return null;
 }
 
-function SettingsPage({ entry, onClose, profiles, snapshot, update, onProxyOptions, onOverview, appBusy, ...kernelProps }: Props) {
+function SettingsPage({ hideIp, entry, onClose, profiles, snapshot, update, onProxyOptions, onOverview, appBusy, ...kernelProps }: Props) {
   useLanguage();
   const activeProfileId = snapshot.active_profile_id;
   const tunActive = snapshot.tun.status === "active";
@@ -249,7 +250,7 @@ function SettingsPage({ entry, onClose, profiles, snapshot, update, onProxyOptio
     dns: <DnsSettings {...editor} />,
     sniff: <SniffSettings {...editor} />,
     bypass: <BypassSettings {...editor} active={proxyActive} />,
-    chain: <ChainSettings key={activeProfileId} {...editor} profileId={activeProfileId} savedRules={initial?.chain_proxies} />,
+    chain: <ChainEditor hideIp={hideIp} title={tr("添加转发规则")} key={activeProfileId} profileId={activeProfileId} onApplied={onRefreshData} />,
     backup: <BackupSettings {...editor} password={password} setPassword={setPassword} dirty={dirty}
       busy={busy} setBusy={setSyncBusy} onNotify={onNotify} onRestore={async () => {
         const fresh = await api.getSettings();

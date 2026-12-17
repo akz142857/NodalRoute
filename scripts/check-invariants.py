@@ -794,3 +794,94 @@ check("I60 old refresh performed Clash API HTTP while holding op_lock", lock_iso
       "oldDeadlockRisk", True)
 check("I60 lock-free probe plus post-lock stamp prevents both lock stalls and stale commits", lock_iso, """
   (or newHoldsDuringHttp (and stateChangedBeforeLock newCommits))""")
+
+# I61-I63. Each model considers one unrelated consumer and one in-flight
+# operation. A manual switch or network event advances the route generation.
+chain_scope = variables("Bool", "sharesExit detourChanged explicitTarget parentUsesGroup")
+chain_scope += """
+(define-fun collateral () Bool (or parentUsesGroup (and sharesExit detourChanged)))
+(define-fun permitted () Bool (and explicitTarget (not parentUsesGroup)
+    (or (not detourChanged) (not sharesExit))))
+"""
+check("I61 old all-member PUT changes an unrelated group", chain_scope,
+      "(and sharesExit (not explicitTarget) detourChanged)", True)
+check("I61 scoped PUT and detour edits leave unrelated owners alone", chain_scope,
+      "(and permitted (or collateral (not explicitTarget)))")
+
+# Cache IDs are assumed collision-free over the profiles under test.
+cache = variables("Int", "profileA profileB choiceA choiceB")
+cache += """
+(assert (distinct profileA profileB))
+(declare-const original (Array Int Int))
+(assert (= (select original profileB) choiceB))
+(define-fun shared () Int choiceA)
+(define-fun scoped () Int (select (store original profileA choiceA) profileB))
+"""
+check("I61 a shared cache can change the other profile", cache, "(distinct shared choiceB)", True)
+check("I61 separate cache IDs preserve the other selection", cache, "(distinct scoped choiceB)")
+
+chain_commit = variables("Int", "startRoute currentRoute previous expected current")
+chain_commit += variables("Bool", "sameCore sameRules sameMode failed manualOrNetwork")
+chain_commit += """
+(assert (=> manualOrNetwork (> currentRoute startRoute)))
+(define-fun owns () Bool (and sameCore sameRules sameMode (= startRoute currentRoute) (= expected current)))
+(define-fun afterUndo () Int (ite (and owns failed) previous current))
+"""
+check("I62 old unconditional compensation overwrites a manual choice", chain_commit,
+      "(and failed manualOrNetwork (distinct previous current))", True)
+check("I62 late failure cannot roll back a newer route or external selection", chain_commit,
+      "(and (or manualOrNetwork (distinct expected current) (not sameCore) (not sameRules)) (distinct afterUndo current))")
+
+check("I62 a live mode change supersedes compensation", chain_commit,
+      "(and (not sameMode) (distinct afterUndo current))")
+
+recovery = variables("Int", "owner requested")
+recovery += variables("Bool", "sameVersion pending")
+recovery += """
+(define-fun clear () Bool (and pending sameVersion (= owner requested)))
+"""
+check("I62 another profile or a stale preview cannot clear recovery", recovery,
+      "(and clear (or (not sameVersion) (distinct owner requested)))")
+
+exit_sample = variables("Bool", "sameHost validAddress sameSession")
+exit_sample += variables("Int", "capturedRoute currentRoute")
+exit_sample += """
+(define-fun publish () Bool (and sameHost validAddress sameSession (= capturedRoute currentRoute)))
+"""
+check("I63 same host after a network round trip can accept a stale sample", exit_sample,
+      "(and sameHost validAddress (< capturedRoute currentRoute))", True)
+check("I63 publishing requires a live sample generation", exit_sample,
+      "(and publish (or (not sameSession) (distinct capturedRoute currentRoute)))")
+
+baseline = variables("Int", "lastTime sampleTime lastIP sampleIP")
+baseline += variables("Bool", "valid")
+baseline += """
+(define-fun accept () Bool (and valid (> sampleTime lastTime)))
+(define-fun nextIP () Int (ite accept sampleIP lastIP))
+(define-fun notify () Bool (and accept (distinct lastIP sampleIP)))
+"""
+check("I63 replayed or failed samples cannot alert or replace the baseline", baseline,
+      "(and (or (not valid) (<= sampleTime lastTime)) (or notify (distinct lastIP nextIP)))")
+
+automation = variables("Bool", "pending unreadable selected launch wifi stopOnly")
+automation += """
+(define-fun blocked () Bool (or pending unreadable))
+(define-fun start () Bool (and selected launch (not blocked)))
+(define-fun wifiAction () Bool (and wifi (or stopOnly (not blocked))))
+"""
+check("I62 a Wi-Fi event can bypass a launch-only guard", automation,
+      "(and pending (not start) wifi (not stopOnly))", True)
+check("I62 neither launch nor Wi-Fi can take over during recovery", automation,
+      "(and blocked (or start (and wifiAction (not stopOnly))))")
+check("I62 a stop-only Wi-Fi action remains available during recovery", automation,
+      "(and pending stopOnly wifiAction)", True)
+
+detail = variables("Bool", "sameRoute sameInputs cleared replaced")
+detail += """
+(define-fun sameEntry () Bool (not (or cleared replaced)))
+(define-fun publish () Bool (and sameRoute sameInputs sameEntry))
+"""
+check("I63 a matching address can return after cache invalidation", detail,
+      "(and sameRoute sameInputs cleared)", True)
+check("I63 a late completion cannot use a cleared or replaced entry", detail,
+      "(and publish (or cleared replaced))")

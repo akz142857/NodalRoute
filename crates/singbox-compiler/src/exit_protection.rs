@@ -92,13 +92,13 @@ pub enum PathKind {
     Rejected,
 }
 
-struct Outbounds<'a> {
+pub(super) struct Outbounds<'a> {
     by_tag: HashMap<&'a str, &'a Value>,
     known: HashMap<String, PathKind>,
 }
 
 impl<'a> Outbounds<'a> {
-    fn new(doc: &'a Value) -> Self {
+    pub(super) fn new(doc: &'a Value) -> Self {
         let by_tag = doc["outbounds"]
             .as_array()
             .into_iter()
@@ -113,7 +113,7 @@ impl<'a> Outbounds<'a> {
 
     // A selector may change without any UI event (URLTest, cached selection).
     // Only a non-empty group whose EVERY member is a proxy is proxy-only.
-    fn kind(&mut self, tag: &str) -> PathKind {
+    pub(super) fn kind(&mut self, tag: &str) -> PathKind {
         self.resolve(tag, 0)
     }
 

@@ -247,7 +247,7 @@ impl GuardPath {
                 g.name == self.group
                     && g.now.as_deref() == Some(node)
                     && g.all == self.members
-                    && g.group_type.eq_ignore_ascii_case("selector")
+                    && g.is_selector()
             })
         })
     }
@@ -290,7 +290,7 @@ impl Orchestrator {
         let config: Value = serde_json::from_slice(&raw).ok()?;
         let proxies = live(&client).await?;
         let mut choices = proxies.groups.into_iter().filter_map(|g| {
-            if !g.group_type.eq_ignore_ascii_case("selector") || !g.all.contains(g.now.as_ref()?) {
+            if !g.is_selector() || !g.all.contains(g.now.as_ref()?) {
                 return None;
             }
             let targets = bindings(&config, &g.name, &g.all)?;

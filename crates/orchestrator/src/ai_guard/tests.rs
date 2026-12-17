@@ -371,6 +371,9 @@ async fn real_selector_switch_rollback_and_manual_override() {
             .collect::<Vec<_>>(),
         vec![2, 1, 1]
     );
+    assert!(app.select_proxy("Dedicated", "not-a-member").await.is_err());
+    assert!(app.get_settings().await.ai_guard.auto_switch);
+    assert!(path.owns("B").await);
     app.select_proxy("Dedicated", "A").await.unwrap();
     assert!(!app.get_settings().await.ai_guard.auto_switch);
     failed.store(true, Ordering::SeqCst);

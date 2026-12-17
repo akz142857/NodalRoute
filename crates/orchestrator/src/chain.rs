@@ -160,10 +160,7 @@ async fn selections(api: &ClashApiClient) -> RouteResult<Selections> {
         .map_err(|_| invalid("回读策略组超时，请检查内核。"))??
         .groups;
     let mut result = Selections::new();
-    for g in groups
-        .into_iter()
-        .filter(|g| g.group_type.eq_ignore_ascii_case("selector"))
-    {
+    for g in groups.into_iter().filter(|g| g.is_selector()) {
         let current = g.now.filter(|s| g.all.contains(s)).ok_or_else(stale)?;
         if result.insert(g.name, current).is_some() {
             return Err(stale());
@@ -225,7 +222,7 @@ impl Orchestrator {
         let rules = settings.effective_chains(id);
         let profile = id.to_owned();
         let mut current = settings.clone();
-        let (doc, repair_only) = tokio::task::spawn_blocking(move || {
+        let (mut doc, repair_only) = tokio::task::spawn_blocking(move || {
             // Keep a repair path when a new override invalidates a previously saved binding.
             let compile = |s: &AppSettings| {
                 singbox_compiler::compile_profile(&profile, &raw, kind, &overrides, s, None, None)
@@ -239,9 +236,13 @@ impl Orchestrator {
         })
         .await
         .map_err(|_| stale())??;
+        let layout = singbox_compiler::selection::Layout::from_config(&doc);
         let selected = if let Some(api) = &api {
             selections(api).await?
         } else {
+            if !tun {
+                layout.restore_offline_topology(&mut doc);
+            }
             Selections::new()
         };
         let owner = if let Some(r) = &record {
@@ -281,12 +282,24 @@ impl Orchestrator {
             .map_err(|_| stale())?,
         ));
         let refs = singbox_compiler::chain_references(&doc);
-        let outbounds = doc["outbounds"].as_array().into_iter().flatten().map(|n| {
-            json!({
-                "refs":n["tag"].as_str().and_then(|tag| refs.get(tag)),
-                "tag":n["tag"].as_str(), "type":n["type"].as_str(), "detour":n["detour"].as_str(),
-                "outbounds":n["outbounds"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>(),
-            })
+        // Keep reverse dependencies for conflict checks, but never offer an
+        // implementation selector as a relay or a scoped chain target.
+        let outbounds = doc["outbounds"].as_array().into_iter().flatten().filter_map(|n| {
+            let tag = n["tag"].as_str()?;
+            if layout.is_internal(tag) { return None; }
+            let kind = if tag == "GLOBAL" && layout.follow.is_some() {
+                Some("")
+            } else if layout.has_automatic(tag) {
+                Some("urltest")
+            } else {
+                n["type"].as_str()
+            };
+            Some(json!({
+                "refs":refs.get(tag),
+                "tag":tag, "type":kind, "detour":n["detour"].as_str(),
+                "outbounds":n["outbounds"].as_array().into_iter().flatten()
+                    .filter_map(Value::as_str).filter(|n| !layout.is_internal(n)).collect::<Vec<_>>(),
+            }))
         }).collect();
         // A disabled binding can outlive its selector or either endpoint. Its
         // exact profile-local record remains removable while fully stopped.
@@ -582,6 +595,15 @@ impl Orchestrator {
             return Err(stale());
         }
         if preview.repair_only && c.action != Action::Remove {
+            return Err(stale());
+        }
+        let layout = singbox_compiler::selection::Layout::from_config(&doc);
+        if matches!(c.action, Action::Apply | Action::Draft)
+            && (layout.is_internal(&c.group)
+                || layout.has_automatic(&c.group)
+                || layout.is_internal(&c.transit)
+                || (layout.follow.is_some() && c.transit == "GLOBAL"))
+        {
             return Err(stale());
         }
         let draft = paths.profile_dir(&c.profile).join("chain-draft.json");

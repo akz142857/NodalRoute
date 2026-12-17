@@ -181,6 +181,9 @@ export interface KernelUpdateInfo {
 }
 
 export interface ProxyGroupInfo {
+  automatic?: string | null;
+  effective?: string | null;
+  follow?: string | null;
   name: string;
   type: string;
   now: string | null;
@@ -196,6 +199,8 @@ export interface ProxyNodeInfo {
 }
 
 export interface ProxiesSnapshot {
+  controller_id?: string;
+  global_outbound?: string | null;
   groups: ProxyGroupInfo[];
   nodes: Record<string, ProxyNodeInfo>;
 }

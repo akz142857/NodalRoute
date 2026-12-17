@@ -124,6 +124,10 @@ pub struct ConfigDiffItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompilationOutput {
+    /// Position and original outbound of the mode rule rewritten by this
+    /// compilation. Never take this provenance from a profile or IPC input.
+    #[serde(skip)]
+    pub generated_global: Option<(usize, String)>,
     pub compiled_json: serde_json::Value,
     pub compiled_pretty: String,
     pub sha256: String,

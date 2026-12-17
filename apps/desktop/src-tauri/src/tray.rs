@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use core_model::{KernelState, RoutingMode, SystemProxyState, TunState};
+use core_model::{KernelState, ProxyGroupInfo, RoutingMode, SystemProxyState, TunState};
 use orchestrator::Orchestrator;
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, Rect, WebviewUrl, WebviewWindow,
@@ -42,10 +42,16 @@ pub struct TrayMenuRegistry {
     // One native check item shared by the startup menu and every subsequent rebuild.
     login_item: OnceLock<CheckMenuItem<tauri::Wry>>,
     login_write: tokio::sync::Mutex<()>,
-    /// Menu ID ("psel_0", ...) -> (group_name, node_name)
-    proxy_selections: Mutex<HashMap<String, (String, String)>>,
+    proxy_selections: Mutex<HashMap<String, ProxyChoice>>,
     /// Menu ID ("prof_0", ...) -> profile_id
     profile_selections: Mutex<HashMap<String, String>>,
+}
+
+#[derive(Clone)]
+struct ProxyChoice {
+    controller_id: String,
+    group: String,
+    node: String,
 }
 
 impl TrayMenuRegistry {
@@ -117,9 +123,9 @@ impl TrayMenuRegistry {
         result
     }
 
-    pub fn replace_bindings(
+    fn replace_bindings(
         &self,
-        proxies: HashMap<String, (String, String)>,
+        proxies: HashMap<String, ProxyChoice>,
         profiles: HashMap<String, String>,
     ) {
         if let Ok(mut guard) = self.proxy_selections.lock() {
@@ -130,7 +136,7 @@ impl TrayMenuRegistry {
         }
     }
 
-    pub fn lookup_proxy(&self, id: &str) -> Option<(String, String)> {
+    fn lookup_proxy(&self, id: &str) -> Option<ProxyChoice> {
         self.proxy_selections
             .lock()
             .ok()
@@ -420,6 +426,50 @@ pub fn toggle_tray_popover(app: &AppHandle, reg: &Arc<TrayMenuRegistry>, click_r
     let _ = app.emit_to(TRAY_POPOVER_LABEL, "nodalroute://tray-opened", ());
 }
 
+fn tray_selectors(groups: Vec<ProxyGroupInfo>, global: Option<&str>) -> Vec<ProxyGroupInfo> {
+    let generated = groups.iter().find(|g| g.follow.is_some());
+    let duplicate = generated.and_then(|parent| {
+        let members: std::collections::HashSet<_> = parent.all.iter().collect();
+        groups
+            .iter()
+            .find(|g| {
+                Some(&g.name) == parent.follow.as_ref()
+                    && g.is_selector()
+                    && g.automatic.is_none()
+                    && g.all.iter().all(|n| members.contains(n))
+            })
+            .map(|g| g.name.clone())
+    });
+    let mut selectors: Vec<_> = groups
+        .into_iter()
+        .filter(|g| g.is_selector() && !g.all.is_empty())
+        .filter(|g| {
+            if global == Some("GLOBAL") {
+                Some(&g.name) != duplicate.as_ref()
+            } else {
+                g.follow.is_none()
+            }
+        })
+        .collect();
+    // Keep the applied global selector reachable even with the five-group limit.
+    selectors.sort_by_key(|g| {
+        let low = g.name.to_lowercase();
+        if global == Some(g.name.as_str()) {
+            0
+        } else if low.contains("ai") {
+            1
+        } else if low.contains("manual") || low.contains("proxy") || low.contains("节点") {
+            2
+        } else if low == "global" {
+            3
+        } else {
+            4
+        }
+    });
+    selectors.truncate(5);
+    selectors
+}
+
 /// Rebuilds the right-click native macOS context menu so checkmarks, active selector groups,
 /// profiles, and active mixed_port env export stay live and accurate.
 pub async fn rebuild_tray_menu(
@@ -440,7 +490,7 @@ pub async fn rebuild_tray_menu(
         None
     };
 
-    let mut proxy_map: HashMap<String, (String, String)> = HashMap::new();
+    let mut proxy_map = HashMap::new();
     let mut profile_map: HashMap<String, String> = HashMap::new();
 
     let Ok(menu) = Menu::new(app) else {
@@ -528,26 +578,11 @@ pub async fn rebuild_tray_menu(
 
     // Dynamic Selector Proxy Group Submenus (when kernel running)
     if let Some(ps) = proxies_snap {
-        let mut selectors: Vec<_> = ps
-            .groups
-            .into_iter()
-            .filter(|g| g.group_type.eq_ignore_ascii_case("selector") && !g.all.is_empty())
-            .collect();
-
-        // Prioritize AI / Manual / Proxy / GLOBAL groups at top
-        selectors.sort_by_key(|g| {
-            let low = g.name.to_lowercase();
-            if low.contains("ai") {
-                0
-            } else if low.contains("manual") || low.contains("proxy") || low.contains("节点") {
-                1
-            } else if low == "global" {
-                2
-            } else {
-                3
-            }
-        });
-        selectors.truncate(5);
+        let global = ps
+            .global_outbound
+            .as_deref()
+            .filter(|_| snap.routing_mode == RoutingMode::Global);
+        let selectors = tray_selectors(ps.groups, global);
 
         if !selectors.is_empty() {
             if let Ok(sep) = PredefinedMenuItem::separator(app) {
@@ -555,13 +590,26 @@ pub async fn rebuild_tray_menu(
             }
             let mut idx = 0usize;
             for grp in selectors {
-                let title = match &grp.now {
-                    Some(now) if !now.is_empty() => format!("{}  ({})", grp.name, now),
-                    _ => grp.name.clone(),
+                let name = if grp.follow.is_some() {
+                    label("全局代理", "Global")
+                } else {
+                    &grp.name
                 };
+                let selected = grp.effective.as_ref().or(grp.now.as_ref());
+                let mut title = match selected {
+                    Some(now) if Some(now) == grp.automatic.as_ref() => {
+                        format!("{name}  ({})", label("自动选择", "Automatic"))
+                    }
+                    Some(now) if !now.is_empty() => format!("{name}  ({now})"),
+                    _ => name.to_owned(),
+                };
+                if global == Some(grp.name.as_str()) && grp.follow.is_none() {
+                    title.push_str(label(" · 全局出口", " · Global exit"));
+                }
                 if let Ok(sub) = Submenu::new(app, title, true) {
                     for node in grp.all.iter().take(32) {
-                        let id = format!("psel_{idx}");
+                        // A queued click must not resolve to a new group after reordering.
+                        let id = format!("psel_{}_{}_{idx}", ps.controller_id, snap.revision);
                         idx += 1;
                         let checked = grp.now.as_deref() == Some(node.as_str());
                         let delay_suffix = ps
@@ -570,12 +618,26 @@ pub async fn rebuild_tray_menu(
                             .and_then(|n| n.delay_ms)
                             .map(|ms| format!("  · {ms}ms"))
                             .unwrap_or_default();
-                        let label = format!("{node}{delay_suffix}");
+                        let label = if grp.automatic.as_ref() == Some(node) {
+                            label("自动选择", "Automatic").to_owned()
+                        } else if grp.follow.as_ref() == Some(node) && !ps.nodes.contains_key(node)
+                        {
+                            format!("{} {node}", label("跟随", "Follow"))
+                        } else {
+                            format!("{node}{delay_suffix}")
+                        };
                         if let Ok(item) =
                             CheckMenuItem::with_id(app, &id, label, true, checked, None::<&str>)
                         {
                             let _ = sub.append(&item);
-                            proxy_map.insert(id, (grp.name.clone(), node.clone()));
+                            proxy_map.insert(
+                                id,
+                                ProxyChoice {
+                                    controller_id: ps.controller_id.clone(),
+                                    group: grp.name.clone(),
+                                    node: node.clone(),
+                                },
+                            );
                         }
                     }
                     let _ = menu.append(&sub);
@@ -816,13 +878,32 @@ pub fn setup_tray(
                     handle.exit(0);
                 }
                 other => {
-                    if let Some((group, node)) = reg_cb.lookup_proxy(other) {
+                    if let Some(ProxyChoice {
+                        controller_id,
+                        group,
+                        node,
+                    }) = reg_cb.lookup_proxy(other)
+                    {
                         tauri::async_runtime::spawn(async move {
-                            if o.select_proxy(&group, &node).await.is_ok() {
+                            let confirmed = o
+                                .select_proxy_for_controller(&controller_id, &group, &node)
+                                .await
+                                .is_ok()
+                                && o.get_proxies().await.is_ok_and(|ps| {
+                                    ps.controller_id == controller_id
+                                        && ps.groups.iter().any(|g| {
+                                            g.name == group && g.now.as_ref() == Some(&node)
+                                        })
+                                });
+                            if confirmed {
                                 let _ = handle.emit_to("main", "nodalroute://proxy-changed", (&group, &node));
+                            } else {
+                                show_main_window(&handle, Some("proxy-switch-error"));
                             }
                             reg_cb.request_rebuild();
                         });
+                    } else if other.starts_with("psel_") {
+                        show_main_window(&handle, Some("proxy-switch-error"));
                     } else if let Some(profile_id) = reg_cb.lookup_profile(other) {
                         tauri::async_runtime::spawn(async move {
                             let _ = o.start_or_reload_profile(&profile_id).await;
@@ -836,4 +917,48 @@ pub fn setup_tray(
 
     status::watch(tray, snapshots, evaluations, reg.english.subscribe(), initial);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_only_offers_selectors_and_keeps_the_global_exit_in_the_shortlist() {
+        let group = |name: &str, ty: &str| ProxyGroupInfo {
+            name: name.into(),
+            group_type: ty.into(),
+            all: vec!["A".into()],
+            now: Some("A".into()),
+            automatic: None,
+            effective: None,
+            follow: None,
+        };
+        let mut groups = vec![group("GLOBAL", "Fallback"), group("Auto", "URLTest")];
+        groups.extend((0..6).map(|i| group(&format!("AI-{i}"), "Selector")));
+        groups.push(group("Office", "selector"));
+        let menu = tray_selectors(groups, Some("Office"));
+        assert_eq!(menu.len(), 5);
+        assert_eq!(menu[0].name, "Office");
+        assert!(menu.iter().all(ProxyGroupInfo::is_selector));
+        let menu = tray_selectors(vec![group("GLOBAL", "Selector")], Some("GLOBAL"));
+        assert_eq!(menu[0].name, "GLOBAL");
+        let mut generated = group("GLOBAL", "Selector");
+        generated.follow = Some("Manual".into());
+        generated.automatic = Some("Automatic".into());
+        generated.all = vec!["Automatic".into(), "Manual".into(), "A".into()];
+        let mut auto = group("Auto", "Selector");
+        auto.automatic = Some("Private".into());
+        let groups = vec![group("Manual", "Selector"), generated, auto];
+        let menu = tray_selectors(groups.clone(), Some("GLOBAL"));
+        assert_eq!(
+            menu.iter().map(|g| &g.name).collect::<Vec<_>>(),
+            ["GLOBAL", "Auto"]
+        );
+        let menu = tray_selectors(groups, None);
+        assert_eq!(
+            menu.iter().map(|g| &g.name).collect::<Vec<_>>(),
+            ["Manual", "Auto"]
+        );
+    }
 }

@@ -191,7 +191,21 @@ window.__TAURI_INTERNALS__ = {
       }
       case "get_connection_count": return snap.tun_proxy_ready ? 12 : 0;
       case "get_connections": return {connections:[], upload_total:0, download_total:0};
-      case "get_proxies": return {groups:[], nodes:{}};
+      case "get_proxies":
+        if (window.planLost) throw {stage:"ApiProbe",message:"出口保护状态未确认，请重新启动 TUN 后再切换节点。"};
+        return structuredClone(window.proxyData ?? {groups:[], nodes:{}});
+      case "select_proxy": {
+        window.selections.push(arg);
+        if (window.failSwitch) throw {stage:"SelectorRejected",message:"HTTP 404",detail:"Resource not found"};
+        if (window.holdSwitch) await new Promise(resolve => window.resumeSwitch = resolve);
+        const group = window.proxyData.groups.find(g => g.name === arg.group);
+        group.now = arg.node;
+        if (group.automatic) group.effective = group.now === group.automatic ? "SG-Edison-01"
+          : window.proxyData.groups.find(g => g.name === arg.node)?.now ?? arg.node;
+        return;
+      }
+      case "test_proxy_delay": window.singleNode = arg.name; return 20;
+      case "test_proxies_batch": window.batchNodes = arg.names; return {};
       case "overview_selection": return [{kind:"group",tag:"Proxy"},{kind:"proxy",tag:"Tokyo"}];
       case "probe_target_path": {
         const {target} = arg;
@@ -1167,6 +1181,150 @@ def check_app_updates(page, capture):
     page.evaluate("localStorage.removeItem('nodalroute.language')")
 
 
+def check_proxy_switching(page, capture):
+    page.goto("https://app.test/")
+    expect(page.get_by_text("NodalRoute 待机中", exact=True)).to_be_visible()
+    page.evaluate("""() => {
+      window.selections = [];
+      const tags = ["SG-02","SG-Edison-01","US-Residential"];
+      window.proxyData = {
+        controller_id:"tun-1",global_outbound:"Manual-Exit",
+        groups:[
+          {name:"AI-Exit",type:"Selector",all:tags.slice(0,2),now:tags[0]},
+          {name:"Auto",type:"URLTest",all:tags.slice(0,2),now:tags[0]},
+          {name:"GLOBAL",type:"Fallback",all:["AI-Exit",...tags,"Manual-Exit"],now:"AI-Exit"},
+          {name:"Manual-Exit",type:"Selector",all:tags.slice(0,2),now:tags[1]}
+        ],nodes:Object.fromEntries(tags.map(name => [name,{name,type:"Trojan"}]))
+      };
+      snap = {...snap, revision:2, routing_mode:"global", tun_proxy_ready:true,
+        tun:{status:"active",pid:42,interface_name:"utunX",mixed_port:7891}};
+      publish("snapshot",snap)
+    }""")
+    page.keyboard.press("Meta+2")
+    manual = page.get_by_role("region", name="Manual-Exit", exact=True)
+    auto = page.get_by_role("region", name="Auto", exact=True)
+    inventory = page.get_by_role("region", name="全部节点", exact=True)
+    expect(manual.get_by_text("全局出口", exact=True)).to_be_visible()
+    expect(page.locator('section[id^="proxy-group-"]').first).to_have_attribute("aria-label", "Manual-Exit")
+    expect(auto).to_contain_text("自动选择 · 延迟优先")
+    expect(inventory).to_contain_text("仅测速")
+    expect(inventory.get_by_title("US-Residential · 未加入手动组")).to_be_visible()
+    expect(inventory.get_by_role("button", name=re.compile("切换全局出口"))).to_have_count(0)
+    expect(inventory.locator(".hig-node-grid > div")).to_have_count(3)
+    for group in (auto, inventory):
+        expect(group.get_by_text("SG-02", exact=True).last).to_be_visible()
+        expect(group.locator("[aria-pressed]")).to_have_count(0)
+        row = group.get_by_text("SG-02", exact=True).last
+        row.click()
+        row.click(button="right")
+        expect(page.get_by_role("menuitem", name="切换到此节点")).to_have_count(0)
+        expect(page.get_by_role("menuitem", name="复制节点名称")).to_be_visible()
+        page.keyboard.press("Escape")
+    capture("proxy-readonly")
+    inventory.get_by_title("点击单独测速").last.press("Enter")
+    page.wait_for_function('window.singleNode === "US-Residential"')
+    inventory.get_by_role("button", name="测速", exact=True).first.click()
+    page.wait_for_function("window.batchNodes?.length === 3")
+    assert page.evaluate("selections.length") == 0
+    inventory.get_by_text("SG-02", exact=True).click(button="right")
+    page.get_by_role("menuitem", name="在「Manual-Exit」中显示").click()
+    target = manual.get_by_role("button", name="SG-02", exact=True)
+    expect(target).to_be_focused()
+    expect(target).to_be_in_viewport()
+    assert page.evaluate("selections.length") == 0
+    page.evaluate("window.holdSwitch = true")
+    target.press("Space")
+    expect(manual.get_by_role("status")).to_contain_text("切换中")
+    expect(target).to_be_disabled()
+    page.evaluate("window.holdSwitch = false; resumeSwitch()")
+    expect(target).to_have_attribute("aria-pressed", "true")
+    assert page.evaluate("selections") == [{"controllerId":"tun-1","group":"Manual-Exit","node":"SG-02"}]
+    previous = manual.get_by_role("button", name="SG-Edison-01", exact=True)
+    previous.click(button="right")
+    page.get_by_role("menuitem", name="切换到此节点").click()
+    expect(previous).to_have_attribute("aria-pressed", "true")
+    page.evaluate("""proxyData.groups[3].now = "SG-02";
+      publish("eval-state", {route:22, running:false, interval_mins:5, report:null})""")
+    expect(target).to_have_attribute("aria-pressed", "true")
+    page.evaluate("""proxyData.groups[2] = {name:"GLOBAL",type:"Selector",all:["SG-02","SG-Edison-01"],now:"SG-02"};
+        proxyData.global_outbound = "GLOBAL" """)
+    page.get_by_title("刷新全部策略组状态").click()
+    real = page.get_by_role("region", name="GLOBAL", exact=True)
+    expect(real).to_contain_text("全局出口")
+    expect(inventory).to_have_count(0)
+    node = real.get_by_role("button", name="SG-Edison-01", exact=True)
+    node.click()
+    expect(node).to_have_attribute("aria-pressed", "true")
+    page.evaluate("""() => {
+      const nodes = Object.keys(proxyData.nodes);
+      nodes.forEach((name, i) => { proxyData.nodes[name].delay_ms = [61, 32, 171][i] });
+      proxyData.groups[1] = {name:"Auto",type:"Selector",all:["Auto · URLTest", ...nodes.slice(0,2)],
+        automatic:"Auto · URLTest",now:"Auto · URLTest",effective:"SG-Edison-01"};
+      proxyData.groups[2] = {name:"GLOBAL",type:"Selector",all:["GLOBAL · Auto","Manual-Exit",...nodes],
+        follow:"Manual-Exit",automatic:"GLOBAL · Auto",now:"Manual-Exit",effective:"SG-02"};
+    }""")
+    page.get_by_title("刷新全部策略组状态").click()
+    generated = page.get_by_role("region", name="全局代理", exact=True)
+    expect(generated).to_be_visible()
+    expect(manual).to_have_count(0)
+    expect(inventory).to_have_count(0)
+    expect(page.get_by_text(re.compile("URLTest|GLOBAL · Auto"))).to_have_count(0)
+    expect(generated.get_by_role("button", name="跟随 Manual-Exit", exact=True)).to_have_attribute("aria-pressed", "true")
+    global_node = generated.get_by_role("button", name="US-Residential", exact=True)
+    global_node.click()
+    expect(global_node).to_have_attribute("aria-pressed", "true")
+    expect(generated).to_contain_text("已固定")
+    auto_node = auto.get_by_role("button", name="SG-02", exact=True)
+    auto_node.press("Enter")
+    expect(auto).to_contain_text("已固定")
+    expect(auto_node).to_have_attribute("aria-pressed", "true")
+    auto_button = auto.get_by_role("button", name="自动选择", exact=True)
+    auto_button.press("Space")
+    expect(auto_button).to_have_attribute("aria-pressed", "true")
+    assert page.evaluate("selections.at(-1).node") == "Auto · URLTest"
+    expect(auto).not_to_contain_text("已固定")
+    expect(auto).to_contain_text("2 个节点")
+    page.set_viewport_size({"width": 1080, "height": 780})
+    page.mouse.move(0, 0)
+    page.evaluate('document.activeElement.blur(); document.querySelectorAll("*").forEach(e => { if(e.scrollTop) e.scrollTop = 0 })')
+    capture("proxy-selection")
+    page.emulate_media(color_scheme="dark", reduced_motion="reduce")
+    capture("proxy-selection-dark")
+    page.emulate_media(color_scheme="light", reduced_motion="no-preference")
+    generated.get_by_role("button", name="自动选择", exact=True).click()
+    expect(generated.get_by_role("button", name="自动选择", exact=True)).to_have_attribute("aria-pressed", "true")
+    assert page.evaluate("selections.at(-1).node") == "GLOBAL · Auto"
+    page.evaluate("window.batchNodes = null")
+    generated.get_by_role("button", name="测速", exact=True).first.click()
+    page.wait_for_function("window.batchNodes?.length === 3")
+    assert page.evaluate("batchNodes") == ["SG-02","SG-Edison-01","US-Residential"]
+    page.evaluate('snap = {...snap, revision:3, routing_mode:"rule"}; publish("snapshot",snap)')
+    expect(generated).to_have_count(0)
+    other = page.get_by_role("region", name="其他节点", exact=True)
+    expect(other).to_contain_text("全局模式下可选")
+    expect(other.locator("[aria-pressed]")).to_have_count(0)
+    expect(other.get_by_text("US-Residential", exact=True)).to_be_visible()
+    expect(other.get_by_text("SG-02", exact=True)).to_have_count(0)
+    other.get_by_title("点击单独测速").click()
+    page.wait_for_function('window.singleNode === "US-Residential"')
+    expect(target).to_have_attribute("aria-pressed", "true")
+    expect(auto_button).to_have_attribute("aria-pressed", "true")
+    page.set_viewport_size({"width": 880, "height": 600})
+    page.evaluate("window.failSwitch = true")
+    previous.press("Enter")
+    notice = page.get_by_role("region", name="系统通知")
+    expect(notice).to_contain_text("节点切换被拒绝，请刷新策略组后重新选择。")
+    expect(target).to_have_attribute("aria-pressed", "true")
+    expect(page.get_by_text("Resource not found")).to_have_count(0)
+    page.evaluate("window.planLost = true")
+    page.get_by_title("刷新全部策略组状态").click()
+    expect(notice).to_contain_text("出口保护状态未确认，请重新启动 TUN 后再切换节点。")
+    expect(target).to_have_count(0)
+    page.evaluate("window.planLost = false")
+    page.get_by_title("刷新全部策略组状态").click()
+    expect(target).to_have_attribute("aria-pressed", "true")
+
+
 def check_proxy_info_mode(page):
     def open_options():
         page.goto("https://app.test/")
@@ -1272,6 +1430,7 @@ def smoke(page):
     def nav(key):
         page.keyboard.press("Meta+" + key)
 
+    check_proxy_switching(page, capture)
     check_proxy_info_mode(page)
     check_workspace_layout(page)
     check_app_updates(page, capture)

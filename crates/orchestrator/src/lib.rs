@@ -5,6 +5,7 @@ mod backup;
 pub mod diagnostics;
 pub mod eval_engine;
 mod evaluation;
+mod global_auto;
 pub mod imports;
 mod launch;
 mod lifecycle;
@@ -126,6 +127,29 @@ struct OrchestratorData {
 }
 
 impl OrchestratorData {
+    // A live TUN controller can outlast its verified plan (recovery or an
+    // ambiguous policy reload). Its raw selectors include private helpers.
+    fn selection_context(&self) -> RouteResult<(ClashApiClient, Arc<link_monitor::LinkPaths>)> {
+        let client = self.proxy_client()?;
+        let plan = match self.snapshot.tun {
+            TunState::Active { .. } => self
+                .exit
+                .tun
+                .as_ref()
+                .filter(|_| !self.exit.tun_unverified)
+                .ok_or_else(|| {
+                    RouteError::new(
+                        FailureStage::ApiProbe,
+                        "出口保护状态未确认，请重新启动 TUN 后再切换节点。",
+                    )
+                })?,
+            _ => self.exit.user.as_ref().ok_or_else(|| {
+                RouteError::new(FailureStage::ApiProbe, "本机代理控制接口尚未就绪。")
+            })?,
+        };
+        Ok((client, plan.link_paths.clone()))
+    }
+
     fn profile(&self, id: &str) -> RouteResult<&ProfileMeta> {
         let profile = self
             .state
@@ -2201,12 +2225,57 @@ impl Orchestrator {
     }
 
     pub async fn get_proxies(&self) -> RouteResult<ProxiesSnapshot> {
-        let client = self.active_api_client().await?;
-        client.get_proxies().await
+        let (client, paths) = self.data.read().await.selection_context()?;
+        let mut proxies = client.get_proxies().await?;
+        proxies.global_outbound = paths.global.clone();
+        paths.layout.project(&mut proxies);
+        Ok(proxies)
     }
 
     pub async fn select_proxy(&self, group: &str, node: &str) -> RouteResult<()> {
+        let client = self.active_api_client().await?;
+        self.select_proxy_for_controller(client.controller_id(), group, node)
+            .await
+    }
+
+    /// Validate UI choices against the serving controller before revoking a lease
+    /// or pausing automation. The synthetic GLOBAL/Fallback is not a selector.
+    pub async fn select_proxy_for_controller(
+        &self,
+        controller_id: &str,
+        group: &str,
+        node: &str,
+    ) -> RouteResult<()> {
+        let stale = || {
+            RouteError::new(
+                FailureStage::SelectorRejected,
+                "策略组或节点已变化，请刷新后重新选择。",
+            )
+        };
+        // Only public choices from the applied graph, never a private selector.
+        let proxies = self.get_proxies().await?;
+        if proxies.controller_id != controller_id {
+            return Err(stale());
+        }
+        let choice = proxies
+            .groups
+            .iter()
+            .find(|g| g.name == group)
+            .ok_or_else(stale)?;
+        if !choice.is_selector() {
+            return Err(RouteError::new(
+                FailureStage::SelectorRejected,
+                "此策略组不支持手动切换，请在手动选择组中切换节点。",
+            ));
+        }
+        if !choice.all.iter().any(|n| n == node) {
+            return Err(stale());
+        }
         let _op = self.op_lock.lock().await;
+        let (current, paths) = self.data.read().await.selection_context()?;
+        if current.controller_id() != controller_id || paths.layout.is_internal(group) {
+            return Err(stale());
+        }
         self.select_proxy_locked(group, node).await
     }
 
@@ -2251,6 +2320,15 @@ impl Orchestrator {
             )
         };
 
+        Self::test_batch(&client, test_url, timeout_ms, names).await
+    }
+
+    async fn test_batch(
+        client: &ClashApiClient,
+        test_url: String,
+        timeout_ms: u64,
+        names: Vec<String>,
+    ) -> RouteResult<HashMap<String, Option<u64>>> {
         let sem = Arc::new(tokio::sync::Semaphore::new(10));
         let mut set = tokio::task::JoinSet::new();
         for name in names {

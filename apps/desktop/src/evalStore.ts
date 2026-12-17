@@ -307,3 +307,8 @@ function getSnapshot(): GlobalEvalState {
 export function useEvalState(): GlobalEvalState {
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
+
+// A large proxy grid only needs to refresh when the route changes.
+export function useRouteKey() {
+  return useSyncExternalStore(subscribe, () => state.routeKey);
+}

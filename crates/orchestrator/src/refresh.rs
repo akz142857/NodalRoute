@@ -147,11 +147,39 @@ fn weakens_prior(prior_ob: &Value, ob: &Value) -> bool {
         || (prior_ob["flow"] == "xtls-rprx-vision" && ob["flow"] != prior_ob["flow"])
 }
 
-fn check_change(old: &Value, new: &Value, settings: &AppSettings) -> RouteResult<()> {
+// Only undo our compiler's one recorded edit for comparison. Guessing from
+// outbound names would allow an explicit GLOBAL to mask a policy change.
+fn policy_route(output: &CompilationOutput) -> std::borrow::Cow<'_, Value> {
+    let mut route = std::borrow::Cow::Borrowed(&output.compiled_json["route"]);
+    if let Some((index, target)) = &output.generated_global {
+        route.to_mut()["rules"][*index]["outbound"] = Value::String(target.clone());
+    }
+    route
+}
+
+fn check_compiled_change(
+    old: &CompilationOutput,
+    new: &CompilationOutput,
+    settings: &AppSettings,
+) -> RouteResult<()> {
+    let same_route = if old.generated_global == new.generated_global {
+        old.compiled_json["route"] == new.compiled_json["route"]
+    } else {
+        policy_route(old) == policy_route(new)
+    };
+    check_policy(&old.compiled_json, &new.compiled_json, settings, same_route)
+}
+
+fn check_policy(
+    old: &Value,
+    new: &Value,
+    settings: &AppSettings,
+    same_route: bool,
+) -> RouteResult<()> {
     if source::proxy_count(new) == 0 {
         return Err(fail("No valid proxy nodes"));
     }
-    if old["route"] != new["route"]
+    if !same_route
         || old["dns"] != new["dns"]
         || old["inbounds"] != new["inbounds"]
         || old["experimental"] != new["experimental"]
@@ -299,19 +327,38 @@ fn check_change(old: &Value, new: &Value, settings: &AppSettings) -> RouteResult
 }
 
 fn disappeared(old: &Value, new: &Value, groups: &ProxiesSnapshot) -> usize {
+    let layout = singbox_compiler::selection::Layout::from_config(old);
     let old = tags(old);
     let new = tags(new);
-    groups
+    let current: HashMap<_, _> = groups
         .groups
         .iter()
-        .filter(|g| {
-            g.now.as_deref().is_some_and(|n| {
-                old.contains_key(g.name.as_str())
-                    && !new
-                        .get(g.name.as_str())
-                        .and_then(|v| v["outbounds"].as_array())
-                        .is_some_and(|xs| xs.iter().any(|x| x == n))
-            })
+        .filter(|g| g.name != "GLOBAL" || !g.group_type.eq_ignore_ascii_case("fallback"))
+        .filter_map(|g| Some((g.name.as_str(), g.now.as_deref().filter(|n| !n.is_empty())?)))
+        .collect();
+    let retained = |group: &str, member: &str| {
+        new.get(group)
+            .and_then(|v| v["outbounds"].as_array())
+            .is_some_and(|xs| xs.iter().any(|x| x == member))
+    };
+    // Count each public choice once. Automatic pins are represented by a
+    // private group, whose immediate member may itself be another policy.
+    current
+        .iter()
+        .filter(|&(&group, &member)| {
+            // Dropping the generated wrapper leaves an inherited choice
+            // unchanged: check_compiled_change verified the original route.
+            if group == "GLOBAL"
+                && !new.contains_key(group)
+                && layout.follow.as_deref() == Some(member)
+            {
+                return false;
+            }
+            old.contains_key(group)
+                && !layout.is_internal(group)
+                && (!retained(group, member)
+                    || (layout.is_internal(member)
+                        && current.get(member).is_some_and(|n| !retained(member, n))))
         })
         .count()
 }
@@ -455,8 +502,7 @@ impl Orchestrator {
                 }
                 let old = singbox_compiler::compile_profile(
                     &pid, &old_raw, kind, &overrides, &settings, None, None,
-                )?
-                .compiled_json;
+                )?;
                 let output = singbox_compiler::compile_profile(
                     &pid,
                     &raw,
@@ -464,11 +510,12 @@ impl Orchestrator {
                     &overrides,
                     &settings,
                     None,
-                    Some(&old),
+                    Some(&old.compiled_json),
                 )?;
                 let mut scoped = settings;
                 scoped.chain_proxies = scoped.effective_chains(&pid);
-                check_change(&old, &output.compiled_json, &scoped)?;
+                check_compiled_change(&old, &output, &scoped)?;
+                let old = old.compiled_json;
                 Ok(Prepared::Changed {
                     candidate: Box::new(Candidate {
                         pins: Default::default(),
@@ -499,7 +546,12 @@ impl Orchestrator {
         // wedged kernel cannot stall stop_kernel / panic_reset. Post-lock stamp
         // verification rejects any concurrent selector/route switch.
         let live_groups = if was_running && matches!(&prepared, Ok((_, Prepared::Changed { .. }))) {
-            self.get_proxies().await.ok()
+            // Presentation hides the selection inside automatic groups. The
+            // refresh confirmation must bind the actual serving selections.
+            match self.active_api_client().await {
+                Ok(client) => client.get_proxies().await.ok(),
+                Err(_) => None,
+            }
         } else {
             None
         };
@@ -837,6 +889,61 @@ impl Orchestrator {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn check_change(old: &Value, new: &Value, settings: &AppSettings) -> RouteResult<()> {
+        check_policy(old, new, settings, old["route"] == new["route"])
+    }
+
+    #[test]
+    fn refresh_compares_original_global_and_tracks_only_active_auto_members() {
+        let settings = AppSettings::default();
+        let compile = |nodes: &[&str], explicit: bool| {
+            let mut outs = vec![json!({"type":"urltest","tag":"Auto","outbounds":nodes})];
+            outs.extend(nodes.iter().map(|tag| {
+                json!({"type":"http","tag":tag,
+                "server":"127.0.0.1","server_port":8080})
+            }));
+            let mut raw = json!({"outbounds":outs,"route":{"final":"Auto","rules":[]}});
+            if explicit {
+                raw["route"]["rules"] = json!([{"clash_mode":"global","outbound":"A"}]);
+            }
+            singbox_compiler::compile_profile(
+                "p",
+                &raw.to_string(),
+                SourceKind::SingBoxJson,
+                &[],
+                &settings,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let two = compile(&["A", "B"], false);
+        let one = compile(&["A"], false);
+        let changed = compile(&["A"], true);
+        assert!(two.generated_global.is_some() && one.generated_global.is_none());
+        check_compiled_change(&two, &one, &settings).unwrap();
+        check_compiled_change(&one, &two, &settings).unwrap();
+        assert!(check_compiled_change(&two, &changed, &settings).is_err());
+        let auto = &two.compiled_json["outbounds"][0]["default"];
+        let mut live: ProxiesSnapshot = serde_json::from_value(json!({"nodes":{}, "groups":[
+            {"type":"Selector","name":"Auto","now":auto,"all":[auto,"A","B"]},
+            {"type":"URLTest","name":auto,"now":"B","all":["A","B"]},
+            {"type":"Selector","name":"GLOBAL","now":"Auto","all":["GLOBAL · Auto","Auto","A","B"]}
+        ]}))
+        .unwrap();
+        let missing =
+            |ps: &ProxiesSnapshot| disappeared(&two.compiled_json, &one.compiled_json, ps);
+        assert_eq!(missing(&live), 1);
+        live.groups[0].now = Some("A".into());
+        assert_eq!(missing(&live), 0);
+        live.groups[0].now = Some("B".into());
+        assert_eq!(missing(&live), 1);
+        live.groups[2].now = Some("B".into());
+        assert_eq!(missing(&live), 2);
+        live.groups[2].group_type = "Fallback".into();
+        assert_eq!(missing(&live), 1);
+    }
 
     #[test]
     fn refresh_never_retargets_a_direct_certificate_probe_or_drops_a_pin() {

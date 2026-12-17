@@ -893,6 +893,7 @@ mod prepared_tests {
             }
         });
         let lab = RuleLabPreview::new(CompilationOutput {
+            generated_global: None,
             compiled_json: doc,
             compiled_pretty: String::new(),
             sha256: String::new(),

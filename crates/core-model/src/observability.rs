@@ -10,6 +10,21 @@ pub struct ProxyGroupInfo {
     pub group_type: String,
     pub now: Option<String>,
     pub all: Vec<String>,
+    /// The real selector member that restores automatic routing.
+    #[serde(default)]
+    pub automatic: Option<String>,
+    /// Applied child of the automatic or inherited selection, for display only.
+    #[serde(default)]
+    pub effective: Option<String>,
+    /// Original target retained as the default of an app-created global selector.
+    #[serde(default)]
+    pub follow: Option<String>,
+}
+
+impl ProxyGroupInfo {
+    pub fn is_selector(&self) -> bool {
+        self.group_type.eq_ignore_ascii_case("selector")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,6 +39,12 @@ pub struct ProxyNodeInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProxiesSnapshot {
+    /// Identifies the controller that served these choices, including a recovered TUN.
+    #[serde(default)]
+    pub controller_id: String,
+    /// Unconditional global-mode target of the applied configuration, when known.
+    #[serde(default)]
+    pub global_outbound: Option<String>,
     pub groups: Vec<ProxyGroupInfo>,
     pub nodes: HashMap<String, ProxyNodeInfo>,
 }

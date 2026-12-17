@@ -141,7 +141,8 @@ pub(super) struct LinkPaths {
     groups: HashSet<String>,
     detours: HashMap<String, String>,
     rule: Option<String>,
-    global: Option<String>,
+    pub(super) global: Option<String>,
+    pub(super) layout: singbox_compiler::selection::Layout,
 }
 
 impl LinkPaths {
@@ -184,6 +185,7 @@ impl LinkPaths {
             detours,
             rule: rule.map(str::to_owned),
             global: global.map(str::to_owned),
+            layout: singbox_compiler::selection::Layout::from_config(doc),
         }
     }
 
@@ -216,7 +218,9 @@ impl LinkPaths {
                 if !seen.insert(tag) {
                     return None;
                 }
-                leg.push(self.step(tag));
+                if !self.layout.is_internal(tag) {
+                    leg.push(self.step(tag));
+                }
                 tag = now.get(tag)?;
             }
             if !seen.insert(tag) {
@@ -556,7 +560,12 @@ fn evaluate(
             let chain = req.route(rows, tun)?;
             Some(ObservedPath {
                 host: req.host.to_owned(),
-                steps: chain.iter().rev().map(|tag| paths.step(tag)).collect(),
+                steps: chain
+                    .iter()
+                    .rev()
+                    .filter(|tag| !paths.layout.is_internal(tag))
+                    .map(|tag| paths.step(tag))
+                    .collect(),
                 country_code: req.country_code.clone(),
             })
         })

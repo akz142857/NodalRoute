@@ -12,6 +12,7 @@ pub use managed_dns::validate_dns_settings;
 pub mod js_sandbox;
 pub mod override_engine;
 pub mod rule_lab;
+pub mod selection;
 pub mod uri_parser;
 
 use core_model::profile::{TUN_IPV4, TUN_IPV6};
@@ -252,6 +253,8 @@ pub fn compile_profile(
             "Unresolved outbound, DNS or rule reference",
         ));
     }
+    // Validate source references before creating any internal tags.
+    let generated_global = selection::install(&mut doc, &mut injected_rules)?;
     warnings.extend(diff_and_guard::schema_warnings(&doc));
 
     let provenance = diff_and_guard::build_rule_provenance(&doc, &default_origin, &injected_rules);
@@ -279,6 +282,7 @@ pub fn compile_profile(
     })?;
 
     Ok(CompilationOutput {
+        generated_global,
         compiled_json: doc,
         compiled_pretty,
         sha256,

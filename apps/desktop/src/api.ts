@@ -173,8 +173,8 @@ export const api = {
   getProxies: () => invoke<ProxiesSnapshot>("get_proxies"),
   overviewSelection: () => invoke<LinkStep[] | null>("overview_selection"),
   probeTargetPath: (target: PathTarget) => invoke<TargetPath>("probe_target_path", { target }),
-  selectProxy: (group: string, node: string) =>
-    invoke<void>("select_proxy", { group, node }),
+  selectProxy: (controllerId: string, group: string, node: string) =>
+    invoke<void>("select_proxy", { controllerId, group, node }),
   testProxyDelay: (name: string) => invoke<number>("test_proxy_delay", { name }),
   testProxiesBatch: (names: string[]) =>
     invoke<Record<string, number | null>>("test_proxies_batch", { names }),
@@ -356,6 +356,11 @@ export function formatRelativeTime(iso: string | null | undefined, nowMs = Date.
 export function formatError(err: unknown): string {
   if (typeof err === "object" && err !== null && "message" in err) {
     const e = err as { stage?: string; message: string; detail?: string; rolled_back?: boolean };
+    if (e.stage === "SelectorRejected" || e.stage === "selector_rejected") {
+      return e.message === "此策略组不支持手动切换，请在手动选择组中切换节点。"
+        ? tr("此策略组不支持手动切换，请在手动选择组中切换节点。")
+        : tr("节点切换被拒绝，请刷新策略组后重新选择。");
+    }
     if ((e.stage === "TunStart" || e.stage === "tun_start") &&
         typeof e.message === "string" && e.message.includes("Tailscale")) {
       return statusLabel(e.message) + (e.detail ? `\n${statusLabel(e.detail)}` : "");

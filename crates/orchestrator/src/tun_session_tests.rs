@@ -471,6 +471,9 @@ async fn real_tun_proxy_modes_dns_and_handoff() {
         let observed = status.clone();
         let resumed = reopened.initialize_with_tun(move || observed.clone()).await.unwrap();
         assert!(resumed.tun_proxy_ready && resumed.traffic_routed);
+        let ps = reopened.get_proxies().await.unwrap();
+        assert_eq!(ps.global_outbound.as_deref(), Some("GLOBAL"));
+        assert!(reopened.select_proxy("GLOBAL", "rule-node").await.is_err());
         assert!(matches!(resumed.system_proxy, SystemProxyState::Active {mixed_port, ..} if mixed_port == port));
         assert_eq!(std::fs::read(&paths.recovery_ledger).unwrap(), lease);
         assert_eq!(live().http_port, Some(port));
@@ -512,6 +515,10 @@ async fn real_tun_proxy_modes_dns_and_handoff() {
         let original_paths = app.exit_protection().await.paths;
         app.data.write().await.exit.tun = None;
         assert!(app.exit_protection().await.uncertain);
+        let unavailable = app.get_proxies().await.unwrap_err();
+        assert!(unavailable.message.contains("重新启动 TUN"));
+        let rejected = app.select_proxy("GLOBAL", "rule-node").await.unwrap_err();
+        assert_eq!(rejected.message, unavailable.message);
         let mut data = app.data.write().await;
         app.attach_tun_protection(&mut data, &client, recovered.plan.unwrap());
         drop(data);

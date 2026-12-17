@@ -1,10 +1,10 @@
-import { chainChoices, chainNodes, isGroup, reachable, type ChainNode } from "../chain";
+import { measuredExit, missingExitReason } from "../serviceExit";
+import { ChainEditor } from "./ChainEditor";
 import { statusLabel, tr, useExperience, useLanguage } from "../interface";
 import React, { Suspense, lazy, useEffect, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
-  ArrowRight,
   Bot,
   CheckCircle2,
   ChevronRight,
@@ -14,17 +14,15 @@ import {
   EyeOff,
   Gauge,
   Globe,
-  Link2,
   RefreshCw,
   Search,
   ShieldAlert,
   ShieldCheck,
-  Trash2,
   Wrench,
   XCircle,
   Zap,
 } from "lucide-react";
-import { api, formatBytes, formatError, maskIp } from "../api";
+import { api, formatBytes, formatError, maskIp, maskNodeName } from "../api";
 import { useEvalState } from "../evalStore";
 import { EvalControlBar } from "./EvalControlBar";
 import type { AiServiceId } from "./AiServiceDetailView";
@@ -36,13 +34,6 @@ const AiServiceDetailView = lazy(() =>
   import("./AiServiceDetailView").then((m) => ({ default: m.AiServiceDetailView })),
 );
 
-function maskEmbeddedIps(text: string, hideIp: boolean): string {
-  if (!hideIp || !text) return text;
-  return text.replace(
-    /\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b/g,
-    (_, a, b) => `${a}.${b}.*.*`,
-  );
-}
 import type {
   AppSettings,
   CloudflareDiagnosticsReport,
@@ -61,6 +52,8 @@ export type ProbeSection = "exit" | "matrix" | "ai" | "cloudflare" | "leaks" | "
 
 interface Props {
   embedded?: boolean;
+  // WebKit occlusion pauses probes but must not discard unfinished edits.
+  active: boolean;
   visible?: boolean;
   hideIp: boolean;
   onToggleHideIp: () => void;
@@ -84,6 +77,7 @@ const SECTION_TABS: { id: ProbeSection; label: string; icon: React.ReactNode }[]
 
 export const NetworkProbePanel: React.FC<Props> = ({
   embedded = false,
+  active,
   visible = true,
   hideIp,
   onToggleHideIp,
@@ -134,39 +128,13 @@ export const NetworkProbePanel: React.FC<Props> = ({
 
   // Hardening & Chain-Proxy state
   const [settings, setSettings] = useState<AppSettings | null>(null);
-  const [nodes, setNodes] = useState<Map<string, ChainNode> | null>(null);
-  const [landingTag, setLandingTag] = useState<string>("");
-  const [transitTag, setTransitTag] = useState<string>("");
-  const [autoSelectLanding, setAutoSelectLanding] = useState<boolean>(true);
   const [hardeningBusy, setHardeningBusy] = useState<boolean>(false);
 
-  const choices = React.useMemo(() => chainChoices(nodes, new Map(), settings?.chain_proxies ?? []),
-    [nodes, settings?.chain_proxies]);
-  const blockedExits = React.useMemo(() => reachable(choices.forward, transitTag), [choices, transitTag]);
   const needsHardeningContext = visible && (!embedded || section === "ai");
   useEffect(() => {
     if (!needsHardeningContext) return;
     let cancelled = false;
-    setNodes(null);
     api.getSettings().then(result => { if (!cancelled) setSettings(result); }).catch(() => {});
-    if (activeProfileId) {
-      api
-        .previewCompile(activeProfileId)
-        .then((compiled) => {
-          if (cancelled) return;
-          const current = chainNodes(compiled.compiled_json);
-          setNodes(current);
-          const leafTags = chainChoices(current, new Map(), []).exits.map(n => n.tag);
-          if (leafTags.length >= 2) {
-            const resCandidate =
-              leafTags.find((t) => /res|isp|home|static|住宅/i.test(t)) ?? leafTags[leafTags.length - 1];
-            const transitCandidate = leafTags.find((t) => t !== resCandidate && t !== "direct") ?? "";
-            setLandingTag((prev) => (prev && leafTags.includes(prev) ? prev : resCandidate));
-            setTransitTag((prev) => (prev && prev !== "direct" && leafTags.includes(prev) ? prev : transitCandidate));
-          }
-        })
-        .catch(() => {});
-    }
     return () => { cancelled = true; };
   }, [activeProfileId, needsHardeningContext]);
 
@@ -181,27 +149,6 @@ export const NetworkProbePanel: React.FC<Props> = ({
       const nextSettings = await api.getSettings();
       setSettings(nextSettings);
       onNotify(snap.kernel_ready ? successMsg : tr("更改已保存，下次启动内核或 TUN 时生效。"));
-    } catch (e) {
-      onNotify(formatError(e));
-    } finally {
-      setHardeningBusy(false);
-    }
-  };
-
-  const removeChainRule = async (id: string) => {
-    if (!settings) return;
-    setHardeningBusy(true);
-    try {
-      // Preferences (including the monitor switch) may have changed since this panel opened.
-      const latest = await api.getSettings();
-      const updated = await api.updateSettings({
-        ...latest,
-        chain_proxies: latest.chain_proxies.filter((r) => r.id !== id),
-      });
-      setSettings(updated);
-      const snap = await api.applyNetworkHardening({});
-      onSnapshotUpdate?.(snap);
-      onNotify(snap.kernel_ready ? tr("已移除链式落地规则并热重载内核") : tr("更改已保存，下次启动内核或 TUN 时生效。"));
     } catch (e) {
       onNotify(formatError(e));
     } finally {
@@ -823,12 +770,12 @@ export const NetworkProbePanel: React.FC<Props> = ({
                     </div>
                     <div className="mono flex justify-between text-[10.5px] text-[var(--ds-text-secondary)]">
                       <span>
-                        {aiReport.avg_latency_ms !== null
+                        {aiReport.avg_latency_ms != null
                           ? `${aiReport.avg_latency_ms} ms${aiReport.jitter_ms != null ? tr(" · 波动 {0} ms", aiReport.jitter_ms) : ""}`
                           : "--"}
                       </span>
                       <span>
-                        {aiReport.proxycheck_risk !== null ? `Risk ${aiReport.proxycheck_risk}` : ""}
+                        {aiReport.proxycheck_risk != null ? `Risk ${aiReport.proxycheck_risk}` : ""}
                       </span>
                     </div>
                   </div>
@@ -879,7 +826,9 @@ export const NetworkProbePanel: React.FC<Props> = ({
                             <ChevronRight className="h-3.5 w-3.5 text-[var(--ds-text-secondary)]/55 transition-transform group-hover:translate-x-0.5 group-hover:text-[var(--ds-accent)]" />
                           </div>
                           <div className="mono mt-0.5 truncate text-[11px] text-[var(--ds-text-secondary)]">
-                            {card.svc ? [card.svc.exit_country_code, statusLabel(card.svc.ip_type)].filter(Boolean).join(" · ") || "—" : "—"}
+                            {!card.svc ? "—" : measuredExit(card.svc)
+                              ? [card.svc.exit_trace?.host, card.svc.exit_country_code, statusLabel(card.svc.ip_type)].filter(Boolean).join(" · ")
+                              : tr("出口未确认")}
                           </div>
                         </div>
                         <div className="flex shrink-0 items-baseline gap-1">
@@ -901,7 +850,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
                       {card.svc?.breakdown && (
                         <div className="mono mt-1.5 flex items-center justify-between gap-2 text-[10px] text-[var(--ds-text-secondary)]/90">
                           <span className="flex items-center gap-2">
-                            <span>IP {card.svc.breakdown.ip_purity_score}</span>
+                            <span>IP {measuredExit(card.svc) ? card.svc.breakdown.ip_purity_score : "—"}</span>
                             <span className="opacity-40">·</span>
                             <span>{tr("门禁 ")}{card.svc.breakdown.gate_waf_score}</span>
                             <span className="opacity-40">·</span>
@@ -988,7 +937,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
                     <div className="flex justify-between py-1.5">
                       <span className="text-[var(--ds-text-secondary)]">{tr("响应 / 边缘波动")}</span>
                       <span className="mono">
-                        {aiReport.avg_latency_ms !== null
+                        {aiReport.avg_latency_ms != null
                           ? `${aiReport.avg_latency_ms} ms${aiReport.jitter_ms != null ? tr(" · 波动 {0} ms", aiReport.jitter_ms) : ""}`
                           : "-"}
                       </span>
@@ -996,11 +945,11 @@ export const NetworkProbePanel: React.FC<Props> = ({
                     <div className="flex justify-between py-1.5">
                       <span className="text-[var(--ds-text-secondary)]">{tr("风险 / 黑名单")}</span>
                       <span className="mono">
-                        {aiReport.proxycheck_risk !== null ? `Risk ${aiReport.proxycheck_risk}` : tr("未查")}
+                        {aiReport.proxycheck_risk != null ? `Risk ${aiReport.proxycheck_risk}` : tr("未查")}
                         {aiReport.dnsbl_total > 0 ? ` · ${aiReport.dnsbl_hits}/${aiReport.dnsbl_total}` : ""}
                       </span>
                     </div>
-                    {aiReport.ptr_hostname && (
+                    {!hideIp && aiReport.ptr_hostname && (
                       <div className="flex justify-between gap-2 py-1.5">
                         <span className="shrink-0 text-[var(--ds-text-secondary)]">{tr("PTR 反解")}</span>
                         <span className="mono truncate" title={aiReport.ptr_hostname}>
@@ -1049,7 +998,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
                         </div>
                         <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
                           <span className="rounded-full bg-black/6 px-2 py-0.5 text-[var(--ds-text-secondary)] dark:bg-white/10">
-                            {statusLabel(svc.ip_type)}
+                            {measuredExit(svc) ? statusLabel(svc.ip_type) : tr("出口未确认")}
                           </span>
                           {svc.cf_challenged ? (
                             <span className="rounded-full bg-[var(--ds-amber)]/15 px-2 py-0.5 text-[10.5px] font-medium text-[var(--ds-amber)]">
@@ -1060,7 +1009,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
                               {tr("WAF 放行")}
                             </span>
                           )}
-                          {svc.risk_source_score !== null && (
+                          {measuredExit(svc) && svc.risk_source_score !== null && (
                             <span
                               className={`mono rounded-full px-2 py-0.5 text-[10.5px] ${
                                 svc.risk_source_score >= 66
@@ -1074,7 +1023,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
                               {svc.subnet_devices && svc.subnet_devices > 0 ? tr(" · 同段 {0}台", svc.subnet_devices) : ""}
                             </span>
                           )}
-                          {svc.dnsbl_total > 0 && (
+                          {measuredExit(svc) && svc.dnsbl_total > 0 && (
                             <span
                               className={`mono rounded-full px-2 py-0.5 text-[10.5px] ${
                                 svc.dnsbl_hits > 0 || svc.tor_exit
@@ -1085,7 +1034,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
                               {svc.tor_exit ? tr("Tor 出口") : `DNSBL ${svc.dnsbl_hits}/${svc.dnsbl_total}`}
                             </span>
                           )}
-                          {svc.exit_ip && (
+                          {measuredExit(svc) && svc.exit_ip && (
                             <button
                               type="button"
                               onClick={() => jumpToIpIntel(svc.exit_ip!)}
@@ -1095,18 +1044,22 @@ export const NetworkProbePanel: React.FC<Props> = ({
                               {maskIp(svc.exit_ip, hideIp)}
                             </button>
                           )}
-                          {svc.exit_colo && (
+                          {measuredExit(svc) && svc.exit_colo && (
                             <span className="mono text-[10.5px] text-[var(--ds-text-secondary)]">
                               CF {svc.exit_colo}
                             </span>
                           )}
                         </div>
-                        {svc.ptr_hostname && (
+                        {!hideIp && measuredExit(svc) && svc.ptr_hostname && (
                           <div className="mono mt-1 truncate text-[10.5px] text-[var(--ds-text-secondary)]" title={svc.ptr_hostname}>
                             PTR: {svc.ptr_hostname}
                           </div>
                         )}
-                        <div className="mt-1.5 text-[11px] text-[var(--ds-text-secondary)]">{svc.region_note}</div>
+                        <div className="mt-1.5 text-[11px] text-[var(--ds-text-secondary)]">
+                          {[svc.exit_trace?.host, measuredExit(svc)
+                            ? [svc.exit_country_code, svc.region_supported == null ? tr("待确认") : svc.region_supported ? tr("正常支持") : tr("地区受限")].filter(Boolean).join(" · ")
+                            : tr(missingExitReason(svc))].filter(Boolean).join(" · ")}
+                        </div>
                         {svc.official_status && (
                           <div className="mt-1 text-[11px]">
                             {tr("官方状态：")}
@@ -1196,7 +1149,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
                               </span>
                             </div>
                             <div className="mono mt-0.5 break-all text-[11px] text-[var(--ds-text-secondary)]">
-                              {maskEmbeddedIps(ev.value, hideIp)}
+                              {maskNodeName(ev.value, hideIp)}
                             </div>
                           </div>
                         </div>
@@ -1211,7 +1164,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
                 <div className="mb-2 flex items-center justify-between px-1">
                   <h2 className="hig-section-header">{tr("网络加固与链式住宅落地")}</h2>
                   <span className="text-[11px] text-[var(--ds-text-secondary)]">
-                    {tr("直接编译进 sing-box 1.14 并自动热重载")}
+                    {tr("链式代理需确认目标组后应用")}
                   </span>
                 </div>
 
@@ -1295,113 +1248,15 @@ export const NetworkProbePanel: React.FC<Props> = ({
                     </button>
                   </div>
 
-                  <div className="h-px bg-[var(--ds-separator)]" />
-
-                  {/* Visual Residential Chain-Proxy Builder */}
-                  <div ref={chainSection} className="p-4">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 text-[13px] font-medium">
-                        <span className="flex h-6 w-6 items-center justify-center rounded-[7px] bg-[var(--ds-indigo)]/14 text-[var(--ds-indigo)]">
-                          <Link2 className="h-3.5 w-3.5" />
-                        </span>
-                        {tr("链式住宅落地 (Outbound Detour)")}
-                      </div>
-                      <span className="text-[11px] text-[var(--ds-text-secondary)]">
-                        {tr("流量先经中转节点，再从落地节点访问网站。")}
-                      </span>
-                    </div>
-
-                    {choices.exits.length >= 2 ? (
-                      <div className="mt-3 flex flex-wrap items-center gap-2">
-                        <label className="flex min-w-0 flex-[1_1_170px] items-center gap-1.5 text-[11.5px]">
-                          <span className="shrink-0 text-[var(--ds-text-secondary)]">{tr("中转节点")}</span>
-                          <select value={transitTag} onChange={e => {
-                            setTransitTag(e.target.value);
-                            if (reachable(choices.forward, e.target.value).has(landingTag)) setLandingTag("");
-                          }} className="hig-select flex-1 truncate">
-                            <option value="">{tr("选择中转节点")}</option>
-                            {choices.relays.filter(n => !isGroup(n)).map(n => (
-                              <option key={n.tag} value={n.tag}>{n.tag}</option>
-                            ))}
-                          </select>
-                        </label>
-                        <ArrowRight className="h-3.5 w-3.5 text-[var(--ds-text-secondary)]" />
-                        <label className="flex min-w-0 flex-[1_1_170px] items-center gap-1.5 text-[11.5px]">
-                          <span className="shrink-0 text-[var(--ds-text-secondary)]">{tr("落地节点")}</span>
-                          <select value={landingTag} onChange={e => setLandingTag(e.target.value)}
-                            className="hig-select flex-1 truncate">
-                            <option value="">{tr("选择落地节点")}</option>
-                            {choices.exits.map(n => (
-                              <option key={n.tag} value={n.tag} disabled={blockedExits.has(n.tag)}>{n.tag}</option>
-                            ))}
-                          </select>
-                        </label>
-                        <label className="flex cursor-pointer items-center gap-1.5 text-[11.5px] text-[var(--ds-text-secondary)]">
-                          <input
-                            type="checkbox"
-                            checked={autoSelectLanding}
-                            onChange={(e) => setAutoSelectLanding(e.target.checked)}
-                          />
-                          {tr("自动切组并复测")}
-                        </label>
-                        <button
-                          type="button"
-                          disabled={hardeningBusy || !landingTag || !transitTag || blockedExits.has(landingTag)}
-                          onClick={() =>
-                            applyHardeningAction(
-                              {
-                                chainRule: {
-                                  id: `chain-${landingTag}`,
-                                  enabled: true,
-                                  landing_tag: landingTag,
-                                  transit_tag: transitTag,
-                                },
-                                autoSelectChainLanding: autoSelectLanding,
-                              },
-                              autoSelectLanding
-                                ? tr("已应用链式代理 {0} → {1}，请检查策略组的实际选择。", transitTag, landingTag)
-                                : tr("已绑定链式落地：{0} 经由 {1} 拨号并热重载内核", landingTag, transitTag),
-                            )
-                          }
-                          className="rounded-full bg-[var(--ds-accent)] px-3.5 py-1 text-[11.5px] font-medium text-[var(--ds-on-accent)] disabled:opacity-45"
-                        >
-                          {tr("绑定并热重载")}
-                        </button>
-                      </div>
-                    ) : (
-                      <div className="mt-2 text-[11.5px] text-[var(--ds-text-secondary)]">
-                        {tr("当前配置至少需要 2 个独立代理节点才可配置链式落地。")}
-                      </div>
-                    )}
-
-                    {settings && settings.chain_proxies && settings.chain_proxies.length > 0 && (
-                      <div className="mt-3 divide-y divide-[var(--ds-separator)] overflow-hidden rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-surface)]/75">
-                        {settings.chain_proxies.map((rule) => (
-                          <div
-                            key={rule.id}
-                            className="flex items-center justify-between px-3 py-2 text-[11.5px]"
-                          >
-                            <span className="mono">
-                              <strong>{rule.transit_tag}</strong> → <strong>{rule.landing_tag}</strong>
-                            </span>
-                            <button
-                              type="button"
-                              disabled={hardeningBusy}
-                              onClick={() => removeChainRule(rule.id)}
-                              className="rounded-md p-1 text-[var(--ds-text-secondary)] hover:bg-[var(--ds-red)]/12 hover:text-[var(--ds-red)]"
-                              title={tr("移除该链式落地规则")}
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
                 </div>
               </section>
             </>
           )}
+
+          <div ref={chainSection}>
+            {active && <ChainEditor hideIp={hideIp} key={activeProfileId} profileId={activeProfileId}
+              onApplied={onSnapshotUpdate} />}
+          </div>
 
           {statusBoard && (
             <section>
@@ -1846,7 +1701,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
                     <div className="rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-surface)]/75 p-2.5">
                       <div className="text-[10.5px] text-[var(--ds-text-secondary)]">{tr("反向 DNS (PTR)")}</div>
                       <div className="mono mt-0.5 truncate font-medium">
-                        {intelReport.ptr ?? tr("无 PTR 记录")}
+                        {hideIp && intelReport.ptr ? tr("地址已隐藏") : intelReport.ptr ?? tr("无 PTR 记录")}
                       </div>
                     </div>
                     <div className="rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-surface)]/75 p-2.5">

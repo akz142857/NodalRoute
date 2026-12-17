@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { chainChoices, chainNodes, reachable } from "../src/chain.ts";
+import { chainChoices, chainNodes, chainScope, reachable } from "../src/chain.ts";
 
 const nodes = chainNodes({ outbounds: [
   { tag: "Office", type: "selector", outbounds: ["Auto", "A"] },
@@ -36,4 +36,42 @@ test("replacing or removing an unsaved chain changes available nodes immediately
   assert.deepEqual(reachable(draft.forward, "B"), new Set(["B", "D"]));
   const removed = chainChoices(nodes, saved, []);
   assert.deepEqual(reachable(removed.forward, "B"), new Set(["B"]));
+});
+
+test("shared detours require isolation and unchanged paths still require an explicit target", () => {
+  const map = chainNodes({outbounds: [
+    ...["Video", "AI", "Default"].map(tag => ({tag, type:"selector", outbounds:["Exit"]})),
+    {tag:"Exit",type:"http",detour:"A"},
+    {tag:"A",type:"socks"}, {tag:"B",type:"socks"},
+  ]});
+  const choices = chainChoices(map, new Map(), []);
+  assert.equal(chainScope(map, choices, "Exit", "A", "").group, "");
+  assert.equal(chainScope(map, choices, "Exit", "B", "foreign").group, "");
+  assert.deepEqual(chainScope(map, choices, "Exit", "B", "AI").conflicts, ["Default","Video"]);
+  assert.deepEqual(chainScope(map, choices, "Exit", "A", "AI").conflicts, []);
+  assert.deepEqual(chainScope(map, choices, "Exit", "", "AI").conflicts, ["Default","Video"]);
+});
+
+test("indirect consumers block switching even when the native detour is unchanged", () => {
+  const map = chainNodes({outbounds: [
+    {tag:"Parent",type:"urltest",outbounds:["AI"]},
+    {tag:"AI",type:"selector",outbounds:["Exit"]},
+    {tag:"Exit",type:"http",detour:"A"}, {tag:"A",type:"socks"},
+  ]});
+  const scope = chainScope(map, chainChoices(map, new Map(), []), "Exit", "A", "AI");
+  assert.deepEqual(scope.groups.map(g => g.tag), ["AI"]);
+  assert.deepEqual(scope.conflicts, ["Parent"]);
+});
+
+test("preview includes hidden parents, group detours and non-group consumers", () => {
+  const map = chainNodes({outbounds: [
+    {tag:"AI", type:"selector", outbounds:["Exit"], refs:["独立路由或默认出口","dns"]},
+    {tag:"Exit", type:"http", detour:"A", refs:["独立路由或默认出口"]},
+    {tag:"Other ", type:"selector", detour:"Exit", outbounds:["A"]},
+    {tag:"A", type:"socks"}, {tag:"B", type:"socks"},
+  ]});
+  const choices = chainChoices(map, new Map(), []);
+  assert.ok(!choices.relays.some(n => n.tag === "Other "));
+  assert.deepEqual(chainScope(map, choices, "Exit", "A", "AI").conflicts, ["dns"]);
+  assert.deepEqual(chainScope(map, choices, "Exit", "B", "AI").conflicts, ["Other ", "dns", "独立路由或默认出口"]);
 });

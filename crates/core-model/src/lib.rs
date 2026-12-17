@@ -27,13 +27,14 @@ pub use observability::{
 pub use probe::{
     AiEndpointProbe, AiReadinessReport, AiServiceDetailReport, AiServiceReadiness, AutoGuardConfig,
     AutoGuardEvent, BgpTopologyReport, BgpUpstreamPeer, CloudflareDiagnosticsReport,
-    CloudflareTierTrace, ConnectivityGroupSummary, ConnectivityMatrixReport, DnsResolverObservation,
-    DnsblEntry, EnvConsistencyCheck, EvalHistoryPoint, EvalHistorySnapshot, EvalStateSnapshot,
-    EvidenceItem, ExitSummaryReport, ExternalServiceStatus, GeoSourcePoint, IpGeoSummary,
-    IpIntelReport, LatencyTier, LeakDiagnosticsReport, NodeEvalStats, PolicyEndpointDef,
-    RdapLookupReport, RuleLabLiveProbe, ScoreBreakdown, ScoringPolicy, ScoringPolicyDocument,
-    ScoringProfileMode, ServiceIncidentItem, ServicePolicyDef, ServiceStatusBoardReport,
-    SiteProbeResult, SpeedTestResult, SplitExitEntry, StunObservation,
+    CloudflareTierTrace, ConnectivityGroupSummary, ConnectivityMatrixReport,
+    DnsResolverObservation, DnsblEntry, EnvConsistencyCheck, EvalHistoryPoint, EvalHistorySnapshot,
+    EvalStateSnapshot, EvidenceItem, ExitSummaryReport, ExternalServiceStatus, GeoSourcePoint,
+    IpGeoSummary, IpIntelReport, LatencyTier, LeakDiagnosticsReport, NodeEvalStats,
+    PolicyEndpointDef, RdapLookupReport, RuleLabLiveProbe, ScoreBreakdown, ScoringPolicy,
+    ScoringPolicyDocument, ScoringProfileMode, ServiceExitTrace, ServiceIncidentItem,
+    ServicePolicyDef, ServiceStatusBoardReport, SiteProbeResult, SpeedTestResult, SplitExitEntry,
+    StunObservation, TraceFailure,
 };
 pub use profile::{
     AppRouteAction, AppRouteRule, AppSettings, ChainProxyRule, CompilationOutput, ConfigDiffItem,

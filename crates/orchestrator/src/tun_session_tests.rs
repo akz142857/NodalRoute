@@ -88,6 +88,113 @@ async fn normal_quit_resumes_only_the_last_selected_proxy() {
 }
 
 #[tokio::test]
+async fn chain_recovery_preempts_launch_and_update_without_replaying_either() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = VaultPaths::from_root(dir.path().to_owned()).unwrap();
+    let mut app = Orchestrator::open_with_paths(paths.clone()).unwrap();
+    let services = Arc::new(Services::default());
+    app.proxy_backend = services.clone();
+    let raw = json!({"outbounds":[{"type":"direct","tag":"direct"}]}).to_string();
+    let first = app
+        .import_profile_text("first".into(), raw.clone(), None)
+        .await
+        .unwrap();
+    let owner = app
+        .import_profile_text("owner".into(), raw, None)
+        .await
+        .unwrap();
+    {
+        let mut data = app.data.write().await;
+        data.state.settings.auto_start_kernel = true;
+        data.state.settings.resume_traffic_on_launch = true;
+        // Make autostart eligible, without installing or launching a real core.
+        data.commit_kernels(vec![KernelVersionRecord {
+            id: "test".into(),
+            name: "test".into(),
+            path: paths.root.join("absent").to_string_lossy().into_owned(),
+            version: "test".into(),
+            sha256: String::new(),
+            source: KernelSource::CustomBinary,
+            added_at: Utc::now(),
+        }])
+        .unwrap();
+        assert_eq!(
+            data.snapshot.active_profile_id.as_deref(),
+            Some(first.id.as_str())
+        );
+        assert!(data.state.active_kernel_id.is_some());
+    }
+    let session = paths.root.join("launch-session.json");
+    let update = paths.root.join("update-session.json");
+    vault::save_json_atomic(
+        &update,
+        &json!({
+            "version":env!("CARGO_PKG_VERSION"),"created":Utc::now().timestamp(),
+            "kernel_id":"test","mode":"global",
+            "route":{"profile_id":first.id,"tun":false,"service_ids":["test"]}
+        }),
+    )
+    .unwrap();
+    vault::save_json_atomic(
+        &session,
+        &json!({
+            "profile_id":first.id,"tun":false,"service_ids":["test"]
+        }),
+    )
+    .unwrap();
+    vault::save_json_atomic(
+        &paths.root.join("chain-recovery.json"),
+        &json!({
+            "profile":owner.id,"group":"AI","landing":"Exit","before":null,"after":null,
+            "previous":"Base","expected":"Exit","version":"interrupted"
+        }),
+    )
+    .unwrap();
+    let snap = app
+        .initialize_with_tun(|| TunComponentStatus {
+            provider: "test".into(),
+            installed: false,
+            plist_path: String::new(),
+            running_pid: None,
+            active_utun: vec![],
+            verified_binary_path: None,
+        })
+        .await
+        .unwrap();
+    assert!(!snap.kernel_ready && !snap.traffic_routed);
+    assert_eq!(snap.active_profile_id.as_deref(), Some(owner.id.as_str()));
+    assert!(snap.last_error.unwrap().message.contains("链路变更未确认"));
+    assert_eq!(snap.routing_mode, RoutingMode::Rule);
+    assert!(!session.exists() && !update.exists() && chain::pending(&paths));
+    let mode = if snap.routing_mode == RoutingMode::Global {
+        RoutingMode::Rule
+    } else {
+        RoutingMode::Global
+    };
+    for action in [
+        ContextAction::SwitchRoutingMode { mode },
+        ContextAction::SwitchProfile {
+            profile_id: first.id,
+        },
+        ContextAction::EnableSystemProxy,
+    ] {
+        app.apply_wifi_action(action).await;
+        assert_eq!(app.get_snapshot().await.revision, snap.revision);
+    }
+    // Corrupt recovery data must also fail closed. A later explicit
+    // acknowledgement allows new events, without replaying the old one.
+    std::fs::write(paths.root.join("chain-recovery.json"), "{").unwrap();
+    app.apply_wifi_action(ContextAction::SwitchRoutingMode { mode })
+        .await;
+    assert_eq!(app.get_snapshot().await.routing_mode, snap.routing_mode);
+    std::fs::write(paths.root.join("chain-recovery.json"), "null").unwrap();
+    app.apply_wifi_action(ContextAction::SwitchRoutingMode { mode })
+        .await;
+    assert_eq!(app.get_snapshot().await.routing_mode, mode);
+    assert_eq!(*services.0.lock().unwrap(), NetworkServiceProxy::default());
+}
+
+#[tokio::test]
 async fn update_waits_for_explicit_conflict_resolution_and_preserves_external_proxy() {
     let dir = tempfile::tempdir().unwrap();
     let paths = VaultPaths::from_root(dir.path().to_owned()).unwrap();
@@ -375,6 +482,9 @@ async fn real_tun_proxy_modes_dns_and_handoff() {
         let observed = status.clone();
         let resumed = reopened.initialize_with_tun(move || observed.clone()).await.unwrap();
         assert!(resumed.tun_proxy_ready && resumed.traffic_routed);
+        let ps = reopened.get_proxies().await.unwrap();
+        assert_eq!(ps.global_outbound.as_deref(), Some("GLOBAL"));
+        assert!(reopened.select_proxy("GLOBAL", "rule-node").await.is_err());
         assert!(matches!(resumed.system_proxy, SystemProxyState::Active {mixed_port, ..} if mixed_port == port));
         assert_eq!(std::fs::read(&paths.recovery_ledger).unwrap(), lease);
         assert_eq!(live().http_port, Some(port));
@@ -416,6 +526,10 @@ async fn real_tun_proxy_modes_dns_and_handoff() {
         let original_paths = app.exit_protection().await.paths;
         app.data.write().await.exit.tun = None;
         assert!(app.exit_protection().await.uncertain);
+        let unavailable = app.get_proxies().await.unwrap_err();
+        assert!(unavailable.message.contains("重新启动 TUN"));
+        let rejected = app.select_proxy("GLOBAL", "rule-node").await.unwrap_err();
+        assert_eq!(rejected.message, unavailable.message);
         let mut data = app.data.write().await;
         app.attach_tun_protection(&mut data, &client, recovered.plan.unwrap());
         drop(data);

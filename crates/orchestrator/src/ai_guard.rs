@@ -266,6 +266,7 @@ fn plan(
     let cfg = &data.state.settings.ai_guard;
     let gate = Gate::read(data).ok();
     let armed = cfg.enabled
+        && !crate::chain::pending(&data.paths)
         && cfg.auto_switch
         && path.is_some_and(|p| {
             gate.as_ref().and_then(|g| g.authorized.as_ref()) == Some(&p.group_id)
@@ -369,9 +370,10 @@ impl Orchestrator {
         data.consecutive_guard_breaches = 0;
         data.ai_guard.streak = None;
         let active = data.active_kernel.as_ref().map(|k| k.profile_id.clone());
+        let pending = crate::chain::pending(&data.paths);
         if let Some(advice) = &mut data.ai_guard.advice {
             advice.id = Uuid::new_v4().to_string();
-            advice.armed = cfg.auto_switch
+            advice.armed = cfg.auto_switch && !pending
                 && active
                     .zip(advice.group.clone())
                     .is_some_and(|g| Some(digest(g)) == gate.authorized);

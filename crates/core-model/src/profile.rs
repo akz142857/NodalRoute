@@ -124,6 +124,10 @@ pub struct ConfigDiffItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompilationOutput {
+    /// Position and original outbound of the mode rule rewritten by this
+    /// compilation. Never take this provenance from a profile or IPC input.
+    #[serde(skip)]
+    pub generated_global: Option<(usize, String)>,
     pub compiled_json: serde_json::Value,
     pub compiled_pretty: String,
     pub sha256: String,
@@ -352,7 +356,15 @@ pub fn default_system_proxy_bypass() -> Vec<String> {
     ]
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Profile-specific replacement for a legacy global rule. An empty rule
+/// masks a deleted legacy entry without changing other subscriptions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopedChain {
+    pub group: String,
+    pub rule: Option<ChainProxyRule>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChainProxyRule {
     pub id: String,
     pub enabled: bool,
@@ -455,6 +467,8 @@ pub struct AppSettings {
     /// Visual chain-proxy landing rules (`landing_tag.detour = transit_tag`).
     #[serde(default)]
     pub chain_proxies: Vec<ChainProxyRule>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub profile_chains: std::collections::BTreeMap<String, std::collections::BTreeMap<String, ScopedChain>>,
     /// Per-process outbound routing & firewall rules (`process_name` -> Proxy / Direct / Block).
     #[serde(default)]
     pub app_route_rules: Vec<AppRouteRule>,
@@ -506,6 +520,7 @@ impl Default for AppSettings {
             block_ads_telemetry: false,
             ai_core_stability: true,
             chain_proxies: Vec::new(),
+            profile_chains: Default::default(),
             app_route_rules: Vec::new(),
             tailscale: TailscaleCoexistenceSettings::default(),
             auto_eval_interval_mins: default_auto_eval_interval_mins(),
@@ -534,4 +549,14 @@ fn default_log_level() -> String {
 
 fn default_auto_eval_interval_mins() -> u32 {
     5
+}
+
+impl AppSettings {
+    pub fn effective_chains(&self, profile: &str) -> Vec<ChainProxyRule> {
+        let Some(local) = self.profile_chains.get(profile) else {
+            return self.chain_proxies.clone();
+        };
+        self.chain_proxies.iter().filter(|r| !local.contains_key(r.landing_tag.trim()))
+            .cloned().chain(local.values().filter_map(|c| c.rule.clone())).collect()
+    }
 }

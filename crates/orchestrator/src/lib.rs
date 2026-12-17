@@ -1,11 +1,13 @@
 mod ai_guard;
 mod app_update;
 pub use app_update::AppUpdateGuard;
+pub mod chain;
 pub mod exit_protection;
 mod backup;
 pub mod diagnostics;
 pub mod eval_engine;
 mod evaluation;
+mod global_auto;
 pub mod imports;
 mod kernels;
 mod launch;
@@ -128,6 +130,29 @@ struct OrchestratorData {
 }
 
 impl OrchestratorData {
+    // A live TUN controller can outlast its verified plan (recovery or an
+    // ambiguous policy reload). Its raw selectors include private helpers.
+    fn selection_context(&self) -> RouteResult<(ClashApiClient, Arc<link_monitor::LinkPaths>)> {
+        let client = self.proxy_client()?;
+        let plan = match self.snapshot.tun {
+            TunState::Active { .. } => self
+                .exit
+                .tun
+                .as_ref()
+                .filter(|_| !self.exit.tun_unverified)
+                .ok_or_else(|| {
+                    RouteError::new(
+                        FailureStage::ApiProbe,
+                        "出口保护状态未确认，请重新启动 TUN 后再切换节点。",
+                    )
+                })?,
+            _ => self.exit.user.as_ref().ok_or_else(|| {
+                RouteError::new(FailureStage::ApiProbe, "本机代理控制接口尚未就绪。")
+            })?,
+        };
+        Ok((client, plan.link_paths.clone()))
+    }
+
     fn profile(&self, id: &str) -> RouteResult<&ProfileMeta> {
         let profile = self
             .state
@@ -229,6 +254,7 @@ impl OrchestratorData {
 pub struct Orchestrator {
     proxy_backend: Arc<dyn SystemProxyBackend>,
     op_lock: Arc<Mutex<()>>,
+    chain_lock: Arc<Mutex<()>>,
     audit_lock: Arc<Mutex<()>>,
     imports: Arc<Mutex<Option<imports::Pending>>>,
     refreshes: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
@@ -348,6 +374,7 @@ impl Orchestrator {
         Ok(Self {
             proxy_backend: Arc::new(NativeSystemProxyBackend),
             op_lock: Arc::new(Mutex::new(())),
+            chain_lock: Default::default(),
             audit_lock: Arc::new(Mutex::new(())),
             imports: Default::default(),
             refreshes: Default::default(),
@@ -679,8 +706,28 @@ impl Orchestrator {
                 }
             }
 
+            // Always consume last quit's one-shot intent, even when a chain
+            // recovery prevents startup. Never defer it to a later launch.
             let resume = launch::take_session(&guard);
             let update = app_update::take_session(&guard);
+            let recovery = chain::recovery_profile(&guard.paths);
+            let pending_chain = !matches!(recovery, Ok(None));
+            if pending_chain {
+                // Expose the owning profile for inspection without starting it.
+                if let Ok(Some(id)) = recovery
+                    && guard.active_kernel.is_none()
+                    && matches!(guard.snapshot.tun, TunState::Disabled)
+                    && guard.profile(&id).is_ok()
+                {
+                    guard.state.active_profile_id = Some(id.clone());
+                    guard.snapshot.active_profile_id = Some(id);
+                }
+                guard.snapshot.last_error = Some(RouteError::new(
+                    FailureStage::KernelPreflight,
+                    "上次链路变更未确认，已暂停自动启动。请到偏好设置的链式代理中检查。",
+                ));
+                return Ok(self.publish_locked(&mut guard));
+            }
             let auto_profile = if guard.state.settings.auto_start_kernel
                 && !lost_selection
                 && guard.state.active_kernel_id.is_some()
@@ -742,6 +789,11 @@ impl Orchestrator {
         // an automation paused by a manual choice or overwrite a newer decision.
         {
             let data = self.data.read().await;
+            if settings.chain_proxies != data.state.settings.chain_proxies
+                || settings.profile_chains != data.state.settings.profile_chains
+            {
+                return Err(chain::stale());
+            }
             settings.ai_guard = data.state.settings.ai_guard.clone();
             settings.scoring_profile_mode = data.state.settings.scoring_profile_mode;
             settings.scoring_policy_url = data.state.settings.scoring_policy_url.clone();
@@ -1582,6 +1634,7 @@ impl Orchestrator {
         let _op = self.op_lock.lock().await;
         let mut guard = self.data.write().await;
         guard.profile(profile_id)?;
+        chain::ensure_deletable(&guard.paths, profile_id)?;
         let tun_using_profile = match &guard.snapshot.tun {
             TunState::Active {
                 profile_id: Some(tid),
@@ -1609,6 +1662,9 @@ impl Orchestrator {
         vault::save_json_atomic(&guard.paths.profiles_index, &profiles)?;
         guard.state.profiles = profiles;
         guard.compile_cache.clear();
+        let cleanup = if guard.state.settings.profile_chains.contains_key(profile_id) {
+            guard.edit_settings(|s| { s.profile_chains.remove(profile_id); }).map(|_| ())
+        } else { Ok(()) };
         if guard.state.active_profile_id.as_deref() == Some(profile_id) {
             let next_id = guard.state.profiles.first().map(|p| p.id.clone());
             guard.state.active_profile_id = next_id.clone();
@@ -1627,7 +1683,7 @@ impl Orchestrator {
             )
             .with_detail(error.to_string()));
         }
-        Ok(())
+        cleanup
     }
 
     /// Graceful application-exit cleanup honoring `AppSettings.auto_restore_on_exit`
@@ -1760,6 +1816,10 @@ impl Orchestrator {
 
     pub async fn disable_system_proxy(&self) -> RouteResult<(RuntimeSnapshot, RecoveryReport)> {
         let _op = self.op_lock.lock().await;
+        self.disable_system_proxy_locked().await
+    }
+
+    async fn disable_system_proxy_locked(&self) -> RouteResult<(RuntimeSnapshot, RecoveryReport)> {
         let _ = self.revoke_exit_locked().await;
         let result = self.restore_proxy_locked().await;
         let mut guard = self.data.write().await;
@@ -2126,12 +2186,57 @@ impl Orchestrator {
     }
 
     pub async fn get_proxies(&self) -> RouteResult<ProxiesSnapshot> {
-        let client = self.active_api_client().await?;
-        client.get_proxies().await
+        let (client, paths) = self.data.read().await.selection_context()?;
+        let mut proxies = client.get_proxies().await?;
+        proxies.global_outbound = paths.global.clone();
+        paths.layout.project(&mut proxies);
+        Ok(proxies)
     }
 
     pub async fn select_proxy(&self, group: &str, node: &str) -> RouteResult<()> {
+        let client = self.active_api_client().await?;
+        self.select_proxy_for_controller(client.controller_id(), group, node)
+            .await
+    }
+
+    /// Validate UI choices against the serving controller before revoking a lease
+    /// or pausing automation. The synthetic GLOBAL/Fallback is not a selector.
+    pub async fn select_proxy_for_controller(
+        &self,
+        controller_id: &str,
+        group: &str,
+        node: &str,
+    ) -> RouteResult<()> {
+        let stale = || {
+            RouteError::new(
+                FailureStage::SelectorRejected,
+                "策略组或节点已变化，请刷新后重新选择。",
+            )
+        };
+        // Only public choices from the applied graph, never a private selector.
+        let proxies = self.get_proxies().await?;
+        if proxies.controller_id != controller_id {
+            return Err(stale());
+        }
+        let choice = proxies
+            .groups
+            .iter()
+            .find(|g| g.name == group)
+            .ok_or_else(stale)?;
+        if !choice.is_selector() {
+            return Err(RouteError::new(
+                FailureStage::SelectorRejected,
+                "此策略组不支持手动切换，请在手动选择组中切换节点。",
+            ));
+        }
+        if !choice.all.iter().any(|n| n == node) {
+            return Err(stale());
+        }
         let _op = self.op_lock.lock().await;
+        let (current, paths) = self.data.read().await.selection_context()?;
+        if current.controller_id() != controller_id || paths.layout.is_internal(group) {
+            return Err(stale());
+        }
         self.select_proxy_locked(group, node).await
     }
 
@@ -2176,6 +2281,15 @@ impl Orchestrator {
             )
         };
 
+        Self::test_batch(&client, test_url, timeout_ms, names).await
+    }
+
+    async fn test_batch(
+        client: &ClashApiClient,
+        test_url: String,
+        timeout_ms: u64,
+        names: Vec<String>,
+    ) -> RouteResult<HashMap<String, Option<u64>>> {
         let sem = Arc::new(tokio::sync::Semaphore::new(10));
         let mut set = tokio::task::JoinSet::new();
         for name in names {
@@ -2334,6 +2448,10 @@ impl Orchestrator {
 
     pub async fn set_routing_mode(&self, mode: RoutingMode) -> RouteResult<RuntimeSnapshot> {
         let _op = self.op_lock.lock().await;
+        self.set_routing_mode_locked(mode).await
+    }
+
+    async fn set_routing_mode_locked(&self, mode: RoutingMode) -> RouteResult<RuntimeSnapshot> {
         // All entry points (including tray and Wi-Fi rules) share this lock.
         // A second click must not revoke a lease or close live connections.
         {
@@ -2524,11 +2642,7 @@ impl Orchestrator {
         Ok(self.get_intel_api_keys_status().await)
     }
 
-    /// Applies one-click network strengthening settings (DNS leak protection, QUIC fallback,
-    /// TCP Fast Open, IPv6 leak disable, or chain-proxy landing rule) and hot-reloads the
-    /// active kernel immediately when running. When `auto_select_chain_landing` is true and a
-    /// `chain_rule` is bound, also switches matching Selector groups to `landing_tag` so the
-    /// residential exit takes effect in 1 click.
+    /// Legacy booleans never authorize a selector change.
     pub async fn apply_network_hardening(
         &self,
         enable_dns_override: Option<bool>,
@@ -2538,11 +2652,9 @@ impl Orchestrator {
         chain_rule: Option<ChainProxyRule>,
         auto_select_chain_landing: Option<bool>,
     ) -> RouteResult<RuntimeSnapshot> {
-        let landing_to_select = if auto_select_chain_landing.unwrap_or(false) {
-            chain_rule.as_ref().map(|r| r.landing_tag.clone())
-        } else {
-            None
-        };
+        if chain_rule.is_some() || auto_select_chain_landing == Some(true) {
+            return Err(chain::stale());
+        }
         let _op = self.op_lock.lock().await;
         let reload_pid = self.data.write().await.edit_settings(|s| {
             if let Some(v) = enable_dns_override {
@@ -2557,39 +2669,12 @@ impl Orchestrator {
             if let Some(true) = disable_ipv6 {
                 s.enable_ipv6 = false;
             }
-            if let Some(rule) = chain_rule {
-                // Upsert by landing_tag so binding a residential landing node replaces its previous transit cleanly
-                if let Some(existing) = s
-                    .chain_proxies
-                    .iter_mut()
-                    .find(|r| r.landing_tag == rule.landing_tag)
-                {
-                    *existing = rule;
-                } else {
-                    s.chain_proxies.push(rule);
-                }
-            }
         })?;
-
-        let snap = if let Some(pid) = reload_pid {
-            self.start_profile_locked(&pid).await?
+        if let Some(pid) = reload_pid {
+            self.start_profile_locked(&pid).await
         } else {
-            self.get_snapshot().await
-        };
-
-        if let Some(landing) = landing_to_select
-            && snap.kernel_ready
-            && let Ok(proxies) = self.get_proxies().await
-        {
-            for grp in proxies.groups {
-                if grp.group_type.eq_ignore_ascii_case("selector")
-                    && grp.all.iter().any(|c| c == &landing)
-                {
-                    let _ = self.select_proxy_locked(&grp.name, &landing).await;
-                }
-            }
+            Ok(self.get_snapshot().await)
         }
-        Ok(snap)
     }
 
     pub async fn probe_service_statuses(
@@ -2837,24 +2922,34 @@ impl Orchestrator {
                             .collect()
                     };
                     for action in actions {
-                        match action {
-                            ContextAction::SwitchRoutingMode { mode } => {
-                                let _ = self.set_routing_mode(mode).await;
-                            }
-                            ContextAction::SwitchProfile { profile_id } => {
-                                let _ = self.start_or_reload_profile(&profile_id).await;
-                            }
-                            ContextAction::DisableSystemProxy => {
-                                let _ = self.disable_system_proxy().await;
-                            }
-                            ContextAction::EnableSystemProxy => {
-                                let _ = self.enable_system_proxy(Vec::new()).await;
-                            }
-                        }
+                        self.apply_wifi_action(action).await;
                     }
                 }
             }
         }
+    }
+
+    async fn apply_wifi_action(&self, action: ContextAction) {
+        // An SSID event can arrive during launch or while a chain probe has
+        // released op_lock. Check the journal under the same lock as the write.
+        let _op = self.op_lock.lock().await;
+        if !matches!(action, ContextAction::DisableSystemProxy)
+            && chain::pending(&self.data.read().await.paths)
+        {
+            return;
+        }
+        let _ = match action {
+            ContextAction::SwitchRoutingMode { mode } => self.set_routing_mode_locked(mode).await,
+            ContextAction::SwitchProfile { profile_id } => {
+                self.start_profile_locked(&profile_id).await
+            }
+            ContextAction::EnableSystemProxy => {
+                self.enable_system_proxy_locked(Vec::new(), false).await
+            }
+            ContextAction::DisableSystemProxy => {
+                self.disable_system_proxy_locked().await.map(|(s, _)| s)
+            }
+        };
     }
 
     async fn active_api_client(&self) -> RouteResult<ClashApiClient> {

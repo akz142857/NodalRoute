@@ -234,6 +234,39 @@ async fn validates_exact_der_and_name_over_tls_and_salamander_quic() {
 }
 
 #[test]
+fn isolating_first_global_candidate_preserves_the_private_selector() {
+    use singbox_compiler::selection::{AUTO, Layout};
+
+    for count in [2, 3] {
+        let tags = &["bad", "ok", "other"][..count];
+        let mut outbounds = vec![json!({"type":"selector","tag":"Main","outbounds":tags})];
+        outbounds.extend(tags.iter().map(|tag| {
+            json!({"tag":tag,"type":"http","server":"127.0.0.1","server_port":8080})
+        }));
+        let raw = json!({"outbounds":outbounds,"route":{"final":"Main","rules":[]}});
+        let mut doc = singbox_compiler::compile_profile(
+            "test",
+            &raw.to_string(),
+            SourceKind::SingBoxJson,
+            &[],
+            &AppSettings::default(),
+            None,
+            None,
+        )
+        .unwrap()
+        .compiled_json;
+        assert!(Layout::from_config(&doc).is_internal(AUTO));
+        isolation::exclude(&mut doc, &["bad".to_owned()].into()).unwrap();
+        let layout = Layout::from_config(&doc);
+        assert!(layout.is_internal(AUTO));
+        assert_eq!(layout.follow.as_deref(), Some("Main"));
+        assert_eq!(layout.global_candidates, &tags[1..]);
+        assert_eq!(doc["outbounds"][0]["default"], "ok");
+        assert_eq!(doc["outbounds"][1], json!({"type":"block","tag":"bad"}));
+    }
+}
+
+#[test]
 fn isolation_preserves_healthy_members_and_cannot_fall_back_to_direct() {
     let mut output = compiled();
     let mut bad = output.compiled_json["outbounds"][1].clone();

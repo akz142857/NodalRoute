@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { observeExit, type ExitBaseline } from "./serviceExit";
 import { api } from "./api";
 import { useEvalState } from "./evalStore";
 import { tr } from "./interface";
@@ -39,12 +40,12 @@ export function describe(note: Note) {
 // Observe actual backend transitions even when the page isn't open. Never
 // sample the network here or count predictions as intercepted requests.
 export function useExitProtection(snapshot: RuntimeSnapshot, viewing: boolean) {
-  const { report } = useEvalState();
+  const { report: latest, routeKey, lastError } = useEvalState();
   const [status, setStatus] = useState<ExitStatus | null>(null);
   const [failed, setFailed] = useState(false);
   const [history, setHistory] = useState<Note[]>([]);
   const [changes, setChanges] = useState<ExitService[]>([]);
-  const prior = useRef(new Map<ExitService, string>());
+  const prior = useRef(new Map<string, ExitBaseline>());
   const last = useRef("");
   const lastToast = useRef(0);
   const generation = useRef(0);
@@ -62,7 +63,7 @@ export function useExitProtection(snapshot: RuntimeSnapshot, viewing: boolean) {
   useEffect(() => {
     void refresh();
     return () => { generation.current++; };
-  }, [refresh, snapshot.revision, snapshot.instance_id]);
+  }, [refresh, snapshot.revision, snapshot.instance_id, routeKey]);
   const viewingRef = useRef(viewing);
   viewingRef.current = viewing;
   const record = useCallback((note: Note) => {
@@ -104,22 +105,21 @@ export function useExitProtection(snapshot: RuntimeSnapshot, viewing: boolean) {
       affected: status.lease ? [status.lease.service] : risks.map(r => r.service) });
   }, [key, status, risks, active, record]);
 
-  // Same service, current app session, local memory only. A change in a
-  // diagnostic sample never grants or denies permission.
+  // Observations are local to one runtime/route and active policy.
+  // Exit status and evaluation arrive over independent IPC channels.
+  const report = active && !failed && !lastError && !status.uncertain &&
+    routeKey === `${snapshot.instance_id ?? ""}/${status.route}` ? latest : null;
+  const scope = JSON.stringify([routeKey, active?.mode, active?.services]);
+  useEffect(() => { prior.current.clear(); }, [scope]);
   useEffect(() => {
     if (!active || !report?.via_proxy) { setChanges([]); return; }
-    const changed: ExitService[] = [];
-    for (const service of services) {
-      if (!active.services.includes(service)) { prior.current.delete(service); continue; }
-      const ip = report.services?.find(s => s.id === service)?.exit_ip;
-      if (!ip) continue;
-      const previous = prior.current.get(service);
-      if (previous && previous !== ip) changed.push(service);
-      prior.current.set(service, ip);
-    }
+    const changed = active.services.filter(service => {
+      const sample = report.services?.find(s => s.id === service);
+      return sample && observeExit(prior.current, sample);
+    });
     setChanges(changed);
     if (changed.length) record({at: Date.now(), type:"changed", affected: changed, mode: active.mode});
-  }, [report?.generated_at, active?.services.join(), record]);
+  }, [report?.generated_at, scope, record]);
 
   return { status, accept, refresh, failed, history, changes, risks, report,
     attention: Boolean(unread || key || changes.length), clear: () => setHistory([]) };

@@ -19,21 +19,35 @@ pub const PROBE_USER_AGENT: &str = concat!("NodalRoute-Probe/", env!("CARGO_PKG_
 #[cfg(not(windows))]
 pub const PROBE_USER_AGENT: &str = concat!("NodalRoute-Probe/", env!("CARGO_PKG_VERSION"), " (macOS)");
 
+#[derive(Debug)]
+enum ProbeBodyError {
+    TooLarge,
+    Read(reqwest::Error),
+}
+
+impl ProbeBodyError {
+    fn message(self) -> &'static str {
+        match self {
+            Self::TooLarge => "Probe response exceeds size limit",
+            Self::Read(_) => "Unable to read probe response",
+        }
+    }
+}
+
 // These endpoints return small metadata documents, never throughput payloads.
 // Count actual decoded bytes even for chunked responses without Content-Length.
-async fn probe_body(mut resp: reqwest::Response, limit: usize) -> Result<Vec<u8>, &'static str> {
-    const TOO_LARGE: &str = "Probe response exceeds size limit";
+async fn probe_body(mut resp: reqwest::Response, limit: usize) -> Result<Vec<u8>, ProbeBodyError> {
     if resp.content_length().is_some_and(|n| n > limit as u64) {
-        return Err(TOO_LARGE);
+        return Err(ProbeBodyError::TooLarge);
     }
     let mut body = Vec::new();
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|_| "Unable to read probe response")?
+        .map_err(ProbeBodyError::Read)?
     {
         if chunk.len() > limit - body.len() {
-            return Err(TOO_LARGE);
+            return Err(ProbeBodyError::TooLarge);
         }
         body.extend_from_slice(&chunk);
     }
@@ -41,13 +55,13 @@ async fn probe_body(mut resp: reqwest::Response, limit: usize) -> Result<Vec<u8>
 }
 
 async fn probe_text(resp: reqwest::Response) -> Result<String, &'static str> {
-    let bytes = probe_body(resp, 512 * 1024).await?;
+    let bytes = probe_body(resp, 512 * 1024).await.map_err(ProbeBodyError::message)?;
     Ok(String::from_utf8(bytes)
         .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
 async fn probe_json(resp: reqwest::Response) -> Result<Value, &'static str> {
-    serde_json::from_slice(&probe_body(resp, 4 * 1024 * 1024).await?)
+    serde_json::from_slice(&probe_body(resp, 4 * 1024 * 1024).await.map_err(ProbeBodyError::message)?)
         .map_err(|_| "Invalid probe JSON")
 }
 

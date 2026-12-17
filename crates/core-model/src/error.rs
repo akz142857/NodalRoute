@@ -12,6 +12,7 @@ pub enum FailureStage {
     KernelPreflight,
     KernelSpawn,
     ApiProbe,
+    SelectorRejected,
     Rollback,
     SystemProxyRead,
     SystemProxyAuth,

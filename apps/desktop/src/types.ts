@@ -183,6 +183,9 @@ export interface KernelUpdateInfo {
 }
 
 export interface ProxyGroupInfo {
+  automatic?: string | null;
+  effective?: string | null;
+  follow?: string | null;
   name: string;
   type: string;
   now: string | null;
@@ -198,6 +201,8 @@ export interface ProxyNodeInfo {
 }
 
 export interface ProxiesSnapshot {
+  controller_id?: string;
+  global_outbound?: string | null;
   groups: ProxyGroupInfo[];
   nodes: Record<string, ProxyNodeInfo>;
 }
@@ -681,6 +686,7 @@ export interface AutoGuardEvent {
 }
 
 export interface EvalHistoryPoint {
+  samples?: { service: string; verified: boolean }[];
   timestamp: string;
   exit_ip: string | null;
   country_code: string | null;
@@ -786,6 +792,12 @@ export interface EvalStateSnapshot {
 export interface AiServiceReadiness {
   id: string;
   name: string;
+  exit_trace?: {
+    host: string;
+    checked_at: string;
+    country_code?: string | null;
+    error: "timeout" | "unavailable" | "invalid_response" | null;
+  } | null;
   score: number;
   score_label: string;
   breakdown?: ScoreBreakdown | null;

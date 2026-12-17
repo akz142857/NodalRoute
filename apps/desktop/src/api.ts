@@ -1,3 +1,4 @@
+import type { ChainChange, ChainOutcome, ChainPreview } from "./chain";
 import { statusLabel, tr } from "./interface";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -8,7 +9,6 @@ import type {
   AppSettings,
   AppUpdateStatus,
   AutoGuardConfig,
-  ChainProxyRule,
   CloudflareDiagnosticsReport,
   CompilationOutput,
   ConnectionsSnapshot,
@@ -173,8 +173,8 @@ export const api = {
   getProxies: () => invoke<ProxiesSnapshot>("get_proxies"),
   overviewSelection: () => invoke<LinkStep[] | null>("overview_selection"),
   probeTargetPath: (target: PathTarget) => invoke<TargetPath>("probe_target_path", { target }),
-  selectProxy: (group: string, node: string) =>
-    invoke<void>("select_proxy", { group, node }),
+  selectProxy: (controllerId: string, group: string, node: string) =>
+    invoke<void>("select_proxy", { controllerId, group, node }),
   testProxyDelay: (name: string) => invoke<number>("test_proxy_delay", { name }),
   testProxiesBatch: (names: string[]) =>
     invoke<Record<string, number | null>>("test_proxies_batch", { names }),
@@ -240,21 +240,19 @@ export const api = {
   getIntelApiKeysStatus: () => invoke<IntelApiKeysStatus>("get_intel_api_keys_status"),
   setIntelApiKeys: (ipapiIsKey: string | null, abuseipdbKey: string | null) =>
     invoke<IntelApiKeysStatus>("set_intel_api_keys", { ipapiIsKey, abuseipdbKey }),
+  chainPreview: (profile: string) => invoke<ChainPreview>("chain_preview", { profile }),
+  changeChain: (change: ChainChange) => invoke<ChainOutcome>("change_chain", { change }),
   applyNetworkHardening: (opts: {
     enableDnsOverride?: boolean;
     enableBlockQuic?: boolean;
     enableTcpFastOpen?: boolean;
     disableIpv6?: boolean;
-    chainRule?: ChainProxyRule;
-    autoSelectChainLanding?: boolean;
   }) =>
     invoke<RuntimeSnapshot>("apply_network_hardening", {
       enableDnsOverride: opts.enableDnsOverride ?? null,
       enableBlockQuic: opts.enableBlockQuic ?? null,
       enableTcpFastOpen: opts.enableTcpFastOpen ?? null,
       disableIpv6: opts.disableIpv6 ?? null,
-      chainRule: opts.chainRule ?? null,
-      autoSelectChainLanding: opts.autoSelectChainLanding ?? null,
     }),
   getLaunchAtLogin: () => invoke<boolean>("get_launch_at_login"),
   onLaunchAtLogin: (cb: (enabled: boolean) => void) =>
@@ -333,19 +331,7 @@ export const api = {
 // Display/quick-rule preference only. Automatic failover requires live path evidence.
 export const hasAiLabel = (name: string) => /(?:^|[^a-z0-9])(?:ai|openai)(?:$|[^a-z0-9])/i.test(name);
 
-export function maskIp(ip: string | null | undefined, hidden: boolean): string {
-  if (!ip) return "-";
-  if (!hidden) return ip;
-  if (ip.includes(".")) {
-    const parts = ip.split(".");
-    if (parts.length === 4) return `${parts[0]}.${parts[1]}.*.*`;
-  }
-  if (ip.includes(":")) {
-    const parts = ip.split(":");
-    return `${parts.slice(0, 2).join(":")}::****`;
-  }
-  return "***";
-}
+export { maskIp, maskNodeName } from "./ipPrivacy";
 
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -377,6 +363,11 @@ function translatePreflightMessage(message: string): string {
 export function formatError(err: unknown): string {
   if (typeof err === "object" && err !== null && "message" in err) {
     const e = err as { stage?: string; message: string; detail?: string; rolled_back?: boolean };
+    if (e.stage === "SelectorRejected" || e.stage === "selector_rejected") {
+      return e.message === "此策略组不支持手动切换，请在手动选择组中切换节点。"
+        ? tr("此策略组不支持手动切换，请在手动选择组中切换节点。")
+        : tr("节点切换被拒绝，请刷新策略组后重新选择。");
+    }
     if ((e.stage === "TunStart" || e.stage === "tun_start") &&
         typeof e.message === "string" && e.message.includes("Tailscale")) {
       return statusLabel(e.message) + (e.detail ? `\n${statusLabel(e.detail)}` : "");

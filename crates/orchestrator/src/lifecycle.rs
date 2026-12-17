@@ -70,6 +70,16 @@ impl Orchestrator {
         proposed: Option<&managed_rules::Record>,
         candidate_raw: Option<(String, pinning::Verified)>,
     ) -> RouteResult<RuntimeSnapshot> {
+        self.switch_with_chain_locked(profile_id, proposed, candidate_raw, None).await
+    }
+
+    pub(super) async fn switch_with_chain_locked(
+        &self,
+        profile_id: &str,
+        proposed: Option<&managed_rules::Record>,
+        candidate_raw: Option<(String, pinning::Verified)>,
+        chain: Option<&chain::Reload<'_>>,
+    ) -> RouteResult<RuntimeSnapshot> {
         let (candidate_raw, verified) = candidate_raw
             .map(|(raw, pins)| (Some(raw), Some(pins)))
             .unwrap_or_default();
@@ -158,7 +168,10 @@ impl Orchestrator {
         };
 
         let pid_owned = profile_id.to_string();
-        let settings_clone = settings.clone();
+        let mut settings_clone = settings.clone();
+        if let Some(change) = chain {
+            change.stage(&mut settings_clone);
+        }
         let compiled = tokio::task::spawn_blocking(move || {
             singbox_compiler::compile_profile(
                 &pid_owned,
@@ -190,6 +203,9 @@ impl Orchestrator {
             Some(&mut plan),
         )?;
         preflight_check_config(&bin_path, candidate.path()).await?;
+        if let Some(change) = chain {
+            change.commit(self, candidate.path()).await?;
+        }
         let runtime_path = paths.profile_runtime_path(profile_id);
         // Commit exactly the bytes checked, before taking down the previous instance.
         vault::commit_file(candidate, &runtime_path)?;

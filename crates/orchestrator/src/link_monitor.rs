@@ -10,6 +10,7 @@ use core_model::probe::{
     LinkTiming, ObservedPath,
 };
 use hyper_util::client::legacy::connect::HttpInfo;
+use net_probe::ai::trace_country;
 use singbox_compiler::exit_protection::PathKind;
 use singbox_manager::clash_api::ProbeConnection;
 use std::{
@@ -140,7 +141,8 @@ pub(super) struct LinkPaths {
     groups: HashSet<String>,
     detours: HashMap<String, String>,
     rule: Option<String>,
-    global: Option<String>,
+    pub(super) global: Option<String>,
+    pub(super) layout: singbox_compiler::selection::Layout,
 }
 
 impl LinkPaths {
@@ -183,6 +185,7 @@ impl LinkPaths {
             detours,
             rule: rule.map(str::to_owned),
             global: global.map(str::to_owned),
+            layout: singbox_compiler::selection::Layout::from_config(doc),
         }
     }
 
@@ -215,7 +218,9 @@ impl LinkPaths {
                 if !seen.insert(tag) {
                     return None;
                 }
-                leg.push(self.step(tag));
+                if !self.layout.is_internal(tag) {
+                    leg.push(self.step(tag));
+                }
                 tag = now.get(tag)?;
             }
             if !seen.insert(tag) {
@@ -270,6 +275,26 @@ impl Request {
         (matched.next().is_none() && !chain.is_empty()).then_some(chain)
     }
 }
+
+/// Match an independent, freshly opened mixed-port request to its live socket.
+pub(super) async fn response_chain(
+    api: &singbox_manager::ClashApiClient,
+    host: &'static str,
+    response: &reqwest::Response,
+) -> Option<Vec<String>> {
+    let info = response.extensions().get::<HttpInfo>()?;
+    let socket = Request {
+        host,
+        country_code: None,
+        latency: 0,
+        local: info.local_addr(),
+        remote: info.remote_addr(),
+    };
+    let rows = timeout(Duration::from_secs(1),
+        api.probe_connections_for(&[socket.local.port()])).await.ok()?.ok()?;
+    socket.route(&rows, false).map(<[String]>::to_vec)
+}
+
 
 struct ClientSlot {
     client: reqwest::Client,
@@ -410,20 +435,15 @@ enum Probe {
     Inconclusive,
 }
 
-fn trace_country(bytes: &[u8]) -> Option<String> {
-    let fields = net_probe::parse_cf_trace_body(std::str::from_utf8(bytes).ok()?);
-    fields.get("ip")?.parse::<IpAddr>().ok()?;
-    let loc = fields.get("loc")?;
-    (loc.len() == 2 && loc.bytes().all(|b| b.is_ascii_uppercase()) && loc != "XX")
-        .then(|| loc.clone())
-}
-
 async fn request(client: &reqwest::Client, target: Target) -> Probe {
     let start = Instant::now();
     let Ok(response) = client.get(target.url).send().await else {
         return Probe::Unavailable;
     };
     if response.status().as_u16() != target.status {
+        return Probe::Inconclusive;
+    }
+    if target.host == CLOUDFLARE.host && !net_probe::ai::complete_probe_response(&response) {
         return Probe::Inconclusive;
     }
     if response.content_length().is_some_and(|n| n > 8192) {
@@ -458,7 +478,7 @@ async fn request(client: &reqwest::Client, target: Target) -> Probe {
         }
     }
     if !trace.is_empty() {
-        result.country_code = trace_country(&trace);
+        result.country_code = trace_country(target.host, &trace);
     }
     Probe::VerifiedResponse(result)
 }
@@ -554,7 +574,12 @@ fn evaluate(
             let chain = req.route(rows, tun)?;
             Some(ObservedPath {
                 host: req.host.to_owned(),
-                steps: chain.iter().rev().map(|tag| paths.step(tag)).collect(),
+                steps: chain
+                    .iter()
+                    .rev()
+                    .filter(|tag| !paths.layout.is_internal(tag))
+                    .map(|tag| paths.step(tag))
+                    .collect(),
                 country_code: req.country_code.clone(),
             })
         })
@@ -1038,7 +1063,7 @@ mod tests {
             Probe::VerifiedResponse(request_at(11)),
             Probe::VerifiedResponse(Request {
                 host: CLOUDFLARE.host,
-                country_code: trace_country(b"ip=192.0.2.1\nloc=JP\n"),
+                country_code: trace_country(CLOUDFLARE.host, b"ip=1.1.1.1\nloc=JP\n"),
                 ..request_at(12)
             }),
         ];
@@ -1058,8 +1083,16 @@ mod tests {
         assert_eq!(other.steps[0].kind, LinkStepKind::Group);
         assert_eq!(other.steps[1].tag, "node");
         assert!(measure(&[google(), google()]).observed.is_none());
-        assert!(trace_country(b"ip=1\nloc=JP").is_none());
-        assert!(trace_country(b"ip=192.0.2.1\nloc=XX").is_none());
+        for sample in [
+            "ip=1\nloc=JP",
+            "ip=1.1.1.1\nloc=XX",
+            "ip=1.1.1.1\nloc=ZZ",
+            "ip=192.0.2.1\nloc=JP",
+            "ip=1.1.1.1\nloc=JP\nloc=US",
+            "ip=1.1.1.1\nloc=JP\nh=chatgpt.com",
+        ] {
+            assert!(trace_country(CLOUDFLARE.host, sample.as_bytes()).is_none());
+        }
     }
 
     #[test]

@@ -11,7 +11,7 @@ import {
   Sparkles,
   Trash2,
 } from "lucide-react";
-import { api, formatError, formatRelativeTime, maskIp } from "../api";
+import { api, formatError, formatRelativeTime, maskIp, maskNodeName } from "../api";
 import {
   guardMessage,
   setGlobalAiGuard,
@@ -144,7 +144,7 @@ const TrendChart: React.FC<{
     const node = sample.active_ai_node;
     return [
       labels[i], tr("AI 均值 {0}", aiSeries[i]), tr("网络 {0}", sample.network_score),
-      node && node === sample.exit_ip ? maskIp(node, hideIp) : node,
+      node && maskNodeName(node, hideIp),
       sample.cf_challenged && tr("WAF 挑战"),
     ].filter(Boolean).join(" · ");
   };
@@ -288,7 +288,7 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
     setSwitching(true);
     try {
       await api.switchAiGroupToBestNode(guardAdvice.id);
-      onNotify(tr("已手动切换至 {0}，自动切换已暂停", guardAdvice.candidate));
+      onNotify(tr("已手动切换至 {0}，自动切换已暂停", maskNodeName(guardAdvice.candidate, hideIp)));
     } catch (error) {
       onNotify(formatError(error));
     } finally {
@@ -463,7 +463,7 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
                 >
                   <div className="min-w-0">
                     <div className="truncate text-[12px] font-semibold">
-                      {st.node_name === st.exit_ip ? maskIp(st.exit_ip, hideIp) : st.node_name}
+                      {maskNodeName(st.node_name, hideIp)}
                     </div>
                     <div className="mt-0.5 text-[10.5px] tabular-nums text-[var(--ds-text-secondary)]">
                       {st.sample_count}{tr(" 次采样 · WAF 挑战 ")}{Math.round(st.waf_trigger_rate * 100)}%
@@ -603,7 +603,7 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
         <section className="@container mx-4 mb-3 space-y-2 rounded-xl bg-[var(--ds-surface)]/75 p-3 text-[11px]">
           <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
             <strong className="min-w-0 break-all font-medium">
-              {guardAdvice?.group && <>{guardAdvice.group} · {guardAdvice.current} · </>}
+              {guardAdvice?.group && <>{maskNodeName(guardAdvice.group, hideIp)} · {maskNodeName(guardAdvice.current ?? "—", hideIp)} · </>}
               {adviceLabel(guardAdvice?.reason)}
             </strong>
             {report && <time dateTime={report.generated_at} className="text-[var(--ds-text-secondary)]">{formatRelativeTime(report.generated_at)}</time>}
@@ -634,7 +634,7 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--ds-separator)] pt-2">
               <span>{serviceLabel(guardAdvice.service ?? "")} · {tr("平均 {0} 分 · {1} 次采样", guardAdvice.candidate_score, guardAdvice.candidate_samples)}</span>
               <button type="button" disabled={running || switching} className="hig-bezel max-w-full truncate rounded-md px-2.5 py-1 disabled:opacity-45" onClick={() => void applySuggestion()}>
-                {tr("切换到 {0}", guardAdvice.candidate)}
+                {tr("切换到 {0}", maskNodeName(guardAdvice.candidate, hideIp))}
               </button>
             </div>
           )}
@@ -643,7 +643,7 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
         {lastGuardEvent && (
           <div className="mx-4 mb-3 flex items-center gap-2 rounded-xl border border-[var(--ds-amber)]/30 bg-[var(--ds-amber)]/8 px-3 py-2 text-[11.5px]">
             <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-[var(--ds-amber)]" />
-            <span className="min-w-0 flex-1 truncate">{guardMessage(lastGuardEvent)}</span>
+            <span className="min-w-0 flex-1 truncate">{guardMessage(lastGuardEvent, hideIp)}</span>
             <span className="mono shrink-0 text-[10px] text-[var(--ds-text-secondary)]">
               {formatRelativeTime(lastGuardEvent.timestamp)}
             </span>

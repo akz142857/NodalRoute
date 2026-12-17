@@ -64,7 +64,10 @@ fn proxy_reachable(nodes: &HashMap<&str, &Value>, failed: &HashSet<String>) -> H
 pub(super) fn exclude(doc: &mut Value, failed: &HashSet<String>) -> Result<(), &'static str> {
     let invalid = "隔离后没有可用代理或策略组为空，请更换配置。";
     let required = "当前路由依赖异常节点，请更换节点后重试。";
-    if fixed_route(doc, failed)
+    let layout = singbox_compiler::selection::Layout::from_config(doc);
+    // The generated GLOBAL selector wraps the original fixed mode route.
+    if layout.follow.as_ref().is_some_and(|tag| failed.contains(tag))
+        || fixed_route(doc, failed)
         || (doc["route"]["final"].as_str().is_none()
             && doc["outbounds"][0]["tag"]
                 .as_str()
@@ -88,6 +91,11 @@ pub(super) fn exclude(doc: &mut Value, failed: &HashSet<String>) -> Result<(), &
             continue;
         }
         let selector = node["type"] == "selector";
+        // Preserve the generated auto selector's implicit default. Its
+        // concrete proxies are validated by Layout before isolation.
+        let internal = node["tag"]
+            .as_str()
+            .is_some_and(|tag| layout.is_internal(tag));
         let default_lost = node["default"]
             .as_str()
             .or_else(|| node["outbounds"][0].as_str())
@@ -102,7 +110,7 @@ pub(super) fn exclude(doc: &mut Value, failed: &HashSet<String>) -> Result<(), &
             .iter()
             .filter_map(Value::as_str)
             .filter(|n| proxies.contains(*n));
-        if selector && default_lost {
+        if selector && default_lost && !internal {
             let next = viable
                 .find(|n| !direct.contains(*n))
                 .ok_or(required)?

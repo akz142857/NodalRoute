@@ -1,0 +1,630 @@
+use super::*;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
+
+fn profile(shared: bool) -> Value {
+    let mut doc = json!({"outbounds":[
+        {"type":"selector","tag":"Default","outbounds":["base"]},
+        {"type":"selector","tag":"Video","outbounds":["video"]},
+        {"type":"selector","tag":"AI","outbounds":["base","exit"]},
+        {"type":"selector","tag":"Asia","outbounds":["relay"]},
+        {"type":"http","tag":"relay","server":"127.0.0.1","server_port":10001},
+        {"type":"http","tag":"exit","server":"127.0.0.1","server_port":10002},
+        {"type":"http","tag":"base","server":"127.0.0.1","server_port":10003},
+        {"type":"http","tag":"video","server":"127.0.0.1","server_port":10004}
+    ],"route":{"final":"Default","rules":[{"domain":"ai.test","outbound":"AI"},{"domain":"video.test","outbound":"Video"}]}});
+    if shared {
+        for i in [0, 1] {
+            doc["outbounds"][i]["outbounds"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("exit"));
+        }
+    }
+    doc
+}
+
+async fn fixture(doc: Value) -> (tempfile::TempDir, Orchestrator, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let app =
+        Orchestrator::open_with_paths(VaultPaths::from_root(dir.path().into()).unwrap()).unwrap();
+    let mut settings = app.get_settings().await;
+    settings.ai_core_stability = false;
+    settings.sniff.enabled = false;
+    app.update_settings(settings).await.unwrap();
+    let p = app
+        .import_profile_text("test".into(), doc.to_string(), None)
+        .await
+        .unwrap();
+    (dir, app, p.id)
+}
+async fn request(app: &Orchestrator, id: &str, action: Action) -> Change {
+    Change {
+        profile: id.into(),
+        group: "AI".into(),
+        landing: "exit".into(),
+        transit: "Asia".into(),
+        version: app.chain_preview(id).await.unwrap().version,
+        action,
+    }
+}
+
+#[tokio::test]
+async fn shared_consumers_and_old_boolean_never_write() {
+    let doc = profile(true);
+    let legacy: Vec<_> = doc["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|g| {
+            g["type"] == "selector" && g["outbounds"].as_array().unwrap().contains(&json!("exit"))
+        })
+        .collect();
+    assert_eq!(legacy.len(), 3);
+    let (_dir, app, id) = fixture(doc).await;
+    let c = request(&app, &id, Action::Apply).await;
+    let err = app.change_chain(c).await.err().unwrap();
+    assert!(
+        err.message.contains("Default") && err.message.contains("Video"),
+        "{err:?}"
+    );
+    let mut s = app.get_settings().await;
+    assert!(s.profile_chains.is_empty());
+    let r = ChainProxyRule {
+        id: "x".into(),
+        enabled: true,
+        landing_tag: "exit".into(),
+        transit_tag: "Asia".into(),
+    };
+    s.chain_proxies.push(r.clone());
+    assert!(app.update_settings(s).await.is_err());
+    assert!(
+        app.apply_network_hardening(Some(true), None, None, None, Some(r), Some(true))
+            .await
+            .is_err()
+    );
+    assert!(app.get_settings().await.chain_proxies.is_empty());
+    app.apply_network_hardening(None, Some(true), Some(true), Some(true), None, None)
+        .await
+        .unwrap();
+    assert!(app.get_settings().await.block_quic);
+}
+
+#[tokio::test]
+async fn drafts_stale_versions_cross_profile_and_restart() {
+    let (dir, app, id) = fixture(profile(false)).await;
+    let other = app
+        .import_profile_text("other".into(), profile(false).to_string(), None)
+        .await
+        .unwrap()
+        .id;
+    let mut bad = request(&app, &id, Action::Apply).await;
+    bad.group.clear();
+    assert!(app.change_chain(bad).await.is_err());
+    let stale = request(&app, &id, Action::Apply).await;
+    let draft = request(&app, &id, Action::Draft).await;
+    assert_eq!(app.change_chain(draft).await.unwrap().status, "draft");
+    assert!(app.change_chain(stale).await.is_err());
+    let open = || {
+        Orchestrator::open_with_paths(VaultPaths::from_root(dir.path().into()).unwrap()).unwrap()
+    };
+    let app = open();
+    let p = app.chain_preview(&id).await.unwrap();
+    assert!(p.rules.is_empty() && p.draft.is_some());
+    assert_eq!(
+        app.change_chain(request(&app, &id, Action::Apply).await)
+            .await
+            .unwrap()
+            .status,
+        "pending"
+    );
+    let app = open();
+    let doc = app.preview_compile(&id).await.unwrap().compiled_json;
+    assert_eq!(node(&doc, "exit").unwrap()["detour"], "Asia");
+    assert!(
+        node(
+            &app.preview_compile(&other).await.unwrap().compiled_json,
+            "exit"
+        )
+        .unwrap()["detour"]
+            .is_null()
+    );
+    assert!(app.chain_preview(&id).await.unwrap().draft.is_none());
+    for action in [Action::Disable, Action::Apply, Action::Remove] {
+        app.change_chain(request(&app, &id, action).await)
+            .await
+            .unwrap();
+    }
+    assert!(app.get_settings().await.profile_chains.is_empty());
+}
+
+#[test]
+fn mixed_cycle_nested_owner_and_other_consumers() {
+    let mut doc = profile(false);
+    doc["outbounds"][4]["detour"] = json!("exit");
+    assert!(validate_pair(&doc, "exit", "Asia").is_err());
+    assert!(validate_pair(&doc, "AI", "Asia").is_err());
+    doc["outbounds"][4]
+        .as_object_mut()
+        .unwrap()
+        .remove("detour");
+    doc["outbounds"][3]["type"] = json!("urltest");
+    validate_pair(&doc, "exit", "Asia").unwrap();
+    doc["route"]["rules"][0]["outbound"] = json!("exit");
+    assert!(scope(&doc, "exit", "AI", true).is_err());
+    assert!(scope(&doc, "exit", "AI", false).is_ok());
+    doc["dns"] = json!({"servers":[{"detour":"AI"}]});
+    assert!(scope(&doc, "exit", "AI", false).is_err());
+    doc["dns"] = Value::Null;
+    doc["outbounds"][0]["outbounds"] = json!(["AI"]);
+    assert!(scope(&doc, "exit", "AI", false).is_err());
+}
+
+fn evidence(status: u16) -> Verification {
+    Verification {
+        http: Some(status),
+        control_http: Some(200),
+        path: Some(true),
+        control_independent: true,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn never_grade_an_ambiguous_or_denied_response_as_success() {
+    assert_eq!(evidence(403).result(), "http_only");
+    assert_eq!(evidence(503).result(), "failed");
+    assert_eq!(
+        Verification {
+            path: None,
+            ..evidence(200)
+        }
+        .result(),
+        "unverified"
+    );
+    assert_eq!(
+        Verification {
+            control_independent: false,
+            ..evidence(503)
+        }
+        .result(),
+        "unverified"
+    );
+}
+
+#[tokio::test]
+async fn verification_requires_both_public_hosts_and_the_current_port() {
+    let (_dir, app, id) = fixture(profile(false)).await;
+    let host = "claude.ai";
+    let control = "www.cloudflare.com";
+    let runtime = {
+        let mut g = app.data.write().await;
+        let path = g.paths.run_dir.join(format!("{id}.tun.json"));
+        vault::save_json_atomic(&path, &json!({"dns":{"rules":[]}})).unwrap();
+        // A synthetic runtime is enough to check the decision before any I/O.
+        g.snapshot.tun = TunState::Active {
+            pid: Some(1),
+            interface_name: "test".into(),
+            provider: "test".into(),
+            stack: "mixed".into(),
+            mixed_port: Some(7890),
+            profile_id: Some(id),
+        };
+        g.exit.tun_client = Some(ClashApiClient::new("127.0.0.1:1", "test").unwrap());
+        app.publish_locked(&mut g);
+        path
+    };
+    assert!(app.can_verify_pair(host, control, 7890).await);
+    assert!(!app.can_verify_pair(host, control, 7891).await);
+    {
+        let mut data = app.data.write().await;
+        data.state.settings.dns_override.internal.suffixes = host.into();
+    }
+    assert!(!app.can_verify_pair(host, control, 7890).await);
+    app.data
+        .write()
+        .await
+        .state
+        .settings
+        .dns_override
+        .internal
+        .suffixes
+        .clear();
+    assert!(app.can_verify_pair(host, control, 7890).await);
+    vault::save_json_atomic(
+        &runtime,
+        &json!({"dns":{"rules":[
+            {"domain_suffix":["cloudflare.com"],"server":"nodalroute-internal-dns"}
+        ]}}),
+    )
+    .unwrap();
+    assert!(!app.can_verify_pair(host, control, 7890).await);
+}
+
+async fn start(app: &Orchestrator, id: &str) {
+    // Only live-core tests need a bound loopback port.
+    let mut settings = app.get_settings().await;
+    settings.mixed_port = allocate_loopback_port().unwrap();
+    app.update_settings(settings).await.unwrap();
+    app.register_kernel(
+        "test".into(),
+        std::env::var("NODAL_ROUTE_TEST_SING_BOX").unwrap(),
+        KernelSource::CustomBinary,
+    )
+    .await
+    .unwrap();
+    app.start_or_reload_profile(id).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs NODAL_ROUTE_TEST_SING_BOX"]
+async fn chain_selection_is_profile_local() {
+    let (_dir, app, id) = fixture(profile(false)).await;
+    let other = app
+        .import_profile_text("other".into(), profile(false).to_string(), None)
+        .await
+        .unwrap()
+        .id;
+    start(&app, &id).await;
+    let c = request(&app, &id, Action::Apply).await;
+    let result = app
+        .change_chain_with(c, async |_, _, _, _, _| evidence(200))
+        .await
+        .unwrap();
+    assert_eq!(result.status, "verified");
+    app.start_or_reload_profile(&other).await.unwrap();
+    let other_ai = app.read_selections().await.unwrap()["AI"].clone();
+    app.start_or_reload_profile(&id).await.unwrap();
+    let original_ai = app.read_selections().await.unwrap()["AI"].clone();
+    app.stop_kernel().await.unwrap();
+    assert_eq!(other_ai, "base");
+    assert_eq!(original_ai, "exit");
+}
+
+#[tokio::test]
+#[ignore = "needs NODAL_ROUTE_TEST_SING_BOX"]
+async fn live_mode_change_and_foreign_recovery_cannot_overwrite_state() {
+    let (dir, app, id) = fixture(profile(false)).await;
+    let other = app
+        .import_profile_text("other".into(), profile(false).to_string(), None)
+        .await
+        .unwrap()
+        .id;
+    start(&app, &id).await;
+    let c = request(&app, &id, Action::Apply).await;
+    let result = app
+        .change_chain_with(c, async |api, _, _, _, _| {
+            api.set_mode(RoutingMode::Global).await.unwrap();
+            evidence(503)
+        })
+        .await
+        .unwrap();
+    app.stop_kernel().await.unwrap();
+    assert_eq!(result.status, "superseded");
+    let paths = VaultPaths::from_root(dir.path().into()).unwrap();
+    assert!(
+        app.change_chain(request(&app, &other, Action::Acknowledge).await)
+            .await
+            .is_err()
+    );
+    assert!(app.delete_profile(&id).await.is_err());
+    assert!(pending(&paths));
+    app.change_chain(request(&app, &id, Action::Acknowledge).await)
+        .await
+        .unwrap();
+    assert!(!pending(&paths));
+}
+
+async fn header(socket: &mut TcpStream) -> String {
+    let mut bytes = Vec::new();
+    while bytes.len() < 2048 && !bytes.ends_with(b"\r\n\r\n") {
+        let Ok(b) = socket.read_u8().await else { break };
+        bytes.push(b);
+    }
+    String::from_utf8_lossy(&bytes).into()
+}
+
+#[tokio::test]
+#[ignore = "requires NODAL_ROUTE_TEST_SING_BOX and loopback sockets"]
+async fn real_chain_paths_rollback_and_manual_override() {
+    let mut doc = profile(false);
+    let server = crate::test_https::Server::new();
+    let tls_port = url::Url::parse(&server.origin).unwrap().port().unwrap();
+    doc["route"]["rules"][0]["domain"] = json!(["ai.test", "profile.example.org"]);
+    let mut ports = Vec::new();
+    for i in [5, 4, 6, 7] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        doc["outbounds"][i]["server_port"] = json!(port);
+        ports.push(port);
+        let exit = ports[0];
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let head = header(&mut s).await;
+                    if !head.starts_with("CONNECT ") {
+                        return;
+                    }
+                    s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+                    if i == 4 {
+                        assert!(head.starts_with(&format!("CONNECT 127.0.0.1:{exit} ")));
+                        let mut next = TcpStream::connect(("127.0.0.1", exit)).await.unwrap();
+                        tokio::io::copy_bidirectional(&mut s, &mut next)
+                            .await
+                            .unwrap();
+                    } else if head.starts_with("CONNECT profile.example.org:443 ")
+                        || head.starts_with("CONNECT control.example.org:443 ")
+                    {
+                        let mut next = TcpStream::connect(("127.0.0.1", tls_port)).await.unwrap();
+                        let _ = tokio::io::copy_bidirectional(&mut s, &mut next).await;
+                    } else {
+                        let _ = s.write_u8(i as u8).await;
+                    }
+                });
+            }
+        });
+    }
+    let (_dir, app, id) = fixture(doc.clone()).await;
+    start(&app, &id).await;
+    let paths = async |port: u16, ai: u8| {
+        for (host, marker) in [("ai.test", ai), ("video.test", 7), ("control.test", 6)] {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            s.write_all(
+                format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n").as_bytes(),
+            )
+            .await
+            .unwrap();
+            assert!(header(&mut s).await.contains("200"));
+            assert_eq!(s.read_u8().await.unwrap(), marker);
+        }
+    };
+    let port = app
+        .data
+        .read()
+        .await
+        .active_kernel
+        .as_ref()
+        .unwrap()
+        .mixed_port;
+    paths(port, 6).await;
+    let flag = server.dir.path().join("fail-head");
+    std::fs::write(&flag, b"").unwrap();
+    let probe = async |api: ClashApiClient, p, _, group: String, landing: String| {
+        paths(p, 5).await;
+        verify_pair(
+            &api,
+            p,
+            "profile.example.org",
+            "control.example.org",
+            &group,
+            &landing,
+            || server.client(),
+        )
+        .await
+    };
+    let c = request(&app, &id, Action::Apply).await;
+    let result = app.change_chain_with(c, probe).await.unwrap();
+    assert_eq!(result.status, "rolled_back", "{:?}", result.verification);
+    std::fs::remove_file(flag).unwrap();
+    assert!(app.get_settings().await.profile_chains.is_empty());
+    paths(port, 6).await;
+    let c = request(&app, &id, Action::Apply).await;
+    let result = app.change_chain_with(c, probe).await.unwrap();
+    assert_eq!(result.status, "verified", "{:?}", result.verification);
+    assert!(result.snapshot.kernel_ready);
+    app.select_proxy("AI", "base").await.unwrap();
+    let c = request(&app, &id, Action::Apply).await;
+    let result = app
+        .change_chain_with(c, async |_, _, _, _, _| {
+            app.select_proxy("AI", "base").await.unwrap();
+            evidence(503)
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.status, "superseded");
+    paths(port, 6).await;
+    assert!(app.chain_preview(&id).await.unwrap().recovery.is_some());
+    app.change_chain(request(&app, &id, Action::Acknowledge).await)
+        .await
+        .unwrap();
+    let change = request(&app, &id, Action::Apply).await;
+    let result = app
+        .change_chain_with(change, async |_, _, _, _, _| {
+            let mut g = app.data.write().await;
+            app.invalidate_eval_network(&mut g);
+            evidence(503)
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.status, "superseded");
+    paths(port, 5).await;
+    app.stop_kernel().await.unwrap();
+
+    // A shared native detour can be selected in just one top-level group.
+    // A different transit would alter all three and must stop before reload.
+    for i in [0, 1] {
+        doc["outbounds"][i]["outbounds"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("exit"));
+    }
+    doc["outbounds"][5]["detour"] = json!("Asia");
+    let (_shared_dir, shared, id) = fixture(doc).await;
+    start(&shared, &id).await;
+    let port = shared
+        .data
+        .read()
+        .await
+        .active_kernel
+        .as_ref()
+        .unwrap()
+        .mixed_port;
+    let mut blocked = request(&shared, &id, Action::Apply).await;
+    blocked.transit = "relay".into();
+    let rev = shared.get_snapshot().await.revision;
+    assert!(shared.change_chain(blocked).await.is_err());
+    assert_eq!(shared.get_snapshot().await.revision, rev);
+    paths(port, 6).await;
+    let change = request(&shared, &id, Action::Apply).await;
+    assert_eq!(
+        shared
+            .change_chain_with(change, probe)
+            .await
+            .unwrap()
+            .status,
+        "verified"
+    );
+    paths(port, 5).await;
+    shared.stop_kernel().await.unwrap();
+}
+
+// Use the real client and its 5 s timeout. A lost reply must not cause a
+// second PUT. Only a failed health check permits a compensating write.
+#[tokio::test]
+#[ignore = "requires NODAL_ROUTE_TEST_SING_BOX and loopback sockets"]
+async fn controller_faults_and_restart_never_replay_a_write() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let mut doc = profile(true);
+    doc["outbounds"][5]["detour"] = json!("Asia");
+    let (dir, app, id) = fixture(doc).await;
+    start(&app, &id).await;
+    for (fault, expected, writes) in [
+        ("reject", "write_failed", 1),
+        ("lost", "verified_after_error", 1),
+        ("unknown", "write_unknown", 1),
+        ("mismatch", "mismatch", 1),
+        ("read", "read_failed", 1),
+        ("undo", "rollback_failed", 2),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = ClashApiClient::new(&listener.local_addr().unwrap().to_string(), "").unwrap();
+        app.data
+            .write()
+            .await
+            .active_kernel
+            .as_mut()
+            .unwrap()
+            .api_client = api;
+        let count = Arc::new(AtomicUsize::new(0));
+        let puts = count.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let req = header(&mut socket).await;
+                let mut status = "200 OK";
+                let mut body = String::new();
+                if req.starts_with("PUT ") {
+                    assert!(req.starts_with("PUT /proxies/AI "));
+                    let n = puts.fetch_add(1, SeqCst);
+                    let len = req
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length: ")?
+                                .parse()
+                                .ok()
+                        })
+                        .unwrap();
+                    let mut payload = vec![0; len];
+                    socket.read_exact(&mut payload).await.unwrap();
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&payload).unwrap()["name"],
+                        if n == 0 { "exit" } else { "base" }
+                    );
+                    if matches!(fault, "lost" | "unknown") {
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(6)).await;
+                            drop(socket);
+                        });
+                        continue;
+                    }
+                    if fault == "reject" || n > 0 {
+                        status = "400 Bad Request";
+                    }
+                } else if req.starts_with("GET /configs ") {
+                    body = json!({"mode":"rule"}).to_string();
+                } else {
+                    let now = match (fault, puts.load(SeqCst)) {
+                        (_, 0) | ("reject" | "unknown", _) => "base",
+                        ("mismatch", _) => "third",
+                        ("read", _) => {
+                            status = "503 Unavailable";
+                            "base"
+                        }
+                        _ => "exit",
+                    };
+                    body=json!({"proxies":{"AI":{"type":"Selector","all":["base","exit","third"],"now":now},
+                        "Default":{"type":"Selector","all":["base","exit"],"now":"base"},
+                        "Video":{"type":"Selector","all":["video","exit"],"now":"video"},
+                        "Asia":{"type":"Selector","all":["relay"],"now":"relay"}}}).to_string();
+                }
+                let _=socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await;
+            }
+        });
+        let change = request(&app, &id, Action::Apply).await;
+        let result = app
+            .change_chain_with(change, async |_, _, _, _, _| {
+                assert!(matches!(fault, "lost" | "undo"));
+                evidence(if fault == "undo" { 503 } else { 200 })
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.status, expected, "{fault}");
+        assert_eq!(count.load(SeqCst), writes);
+        server.abort();
+        let paths = VaultPaths::from_root(dir.path().into()).unwrap();
+        if matches!(fault, "read" | "mismatch" | "undo" | "unknown") {
+            assert!(pending(&paths));
+            let reopened = Orchestrator::open_with_paths(paths.clone()).unwrap();
+            let preview = reopened.chain_preview(&id).await.unwrap();
+            assert_eq!(preview.recovery.unwrap()["previous"], "base");
+            assert!(
+                reopened
+                    .change_chain(request(&reopened, &id, Action::Apply).await)
+                    .await
+                    .is_err()
+            );
+            reopened
+                .change_chain(request(&reopened, &id, Action::Acknowledge).await)
+                .await
+                .unwrap();
+        }
+        assert!(!pending(&paths));
+    }
+    app.stop_kernel().await.unwrap();
+}
+
+#[tokio::test]
+async fn invalid_scoped_rule_can_be_removed_without_applying_the_fallback_graph() {
+    let (_dir, app, id) = fixture(profile(false)).await;
+    let other = app
+        .import_profile_text("other".into(), profile(false).to_string(), None)
+        .await
+        .unwrap()
+        .id;
+    app.change_chain(request(&app, &id, Action::Apply).await)
+        .await
+        .unwrap();
+    let mut renamed = profile(false);
+    renamed["outbounds"][3]["tag"] = json!("Renamed");
+    let raw = app.data.read().await.paths.profile_raw_path(&id);
+    std::fs::write(raw, renamed.to_string()).unwrap();
+    assert!(app.chain_preview(&id).await.unwrap().repair_only);
+    let mut apply = request(&app, &id, Action::Apply).await;
+    apply.transit = "Renamed".into();
+    assert!(app.change_chain(apply).await.is_err());
+    let remove = request(&app, &id, Action::Remove).await;
+    let active = request(&app, &other, Action::Apply).await;
+    app.change_chain(active).await.unwrap();
+    // A write to another profile invalidates the settings version.
+    assert!(app.change_chain(remove).await.is_err());
+    let mut remove = request(&app, &id, Action::Remove).await;
+    remove.group.clear();
+    app.change_chain(remove).await.unwrap();
+    let preview = app.chain_preview(&id).await.unwrap();
+    assert!(!preview.repair_only && preview.rules.is_empty());
+    let unaffected = app.chain_preview(&other).await.unwrap();
+    assert_eq!(unaffected.rules.len(), 1);
+    assert!(unaffected.rules[0].enabled && unaffected.offline_removals.is_empty());
+}

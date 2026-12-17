@@ -50,6 +50,16 @@ impl Drop for RunningGuard {
     }
 }
 
+fn mark_eval_failed(data: &mut OrchestratorData, err: &RouteError) {
+    if let Some(previous) = data.cached_ai_report.take() {
+        data.previous_ai_report = Some(previous);
+    }
+    data.service_detail_cache.clear();
+    data.ai_guard.advice = None;
+    data.consecutive_guard_breaches = 0;
+    data.last_eval_error = Some(err.message.clone());
+}
+
 impl Orchestrator {
     pub(super) fn notify_eval_auto_locked(&self, data: &OrchestratorData) {
         if data.state.settings.auto_eval_interval_mins > 0 {
@@ -212,7 +222,7 @@ impl Orchestrator {
             }
             let port = self.active_mixed_port_nonblocking();
             if let Err(err) = data.check_ai_probe(None, port) {
-                data.last_eval_error = Some(err.message.clone());
+                mark_eval_failed(&mut data, &err);
                 self.publish_eval_locked(&mut data);
                 return Err(err);
             }
@@ -273,7 +283,7 @@ impl Orchestrator {
                 data = app.data.write().await;
                 if data.eval_route == route {
                     data.previous_ai_report = None;
-                    data.cached_ai_report = Some(report.clone());
+                    data.set_current_report(report.clone());
                     if app.ai_report_tx.receiver_count() > 0 {
                         let _ = app.ai_report_tx.send(report.clone());
                     }
@@ -286,9 +296,7 @@ impl Orchestrator {
             };
             if data.eval_route == route {
                 if let Err(err) = &result {
-                    data.ai_guard.advice = None;
-                    data.consecutive_guard_breaches = 0;
-                    data.last_eval_error = Some(err.message.clone());
+                    mark_eval_failed(&mut data, err);
                 }
                 data.eval_completed_at = Some((
                     Instant::now(),
@@ -339,6 +347,19 @@ mod tests {
             "generated_at":"2026-12-16T06:34:11Z"
         }))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn failed_evaluation_does_not_resurrect_current_evidence_on_retry() {
+        let (_dir, app) = fixture();
+        let mut data = app.data.write().await;
+        data.cached_ai_report = Some(report());
+        mark_eval_failed(&mut data, &route_error());
+        mark_eval_failed(&mut data, &route_error());
+        data.last_eval_error = None;
+        let snapshot = app.publish_eval_locked(&mut data);
+        assert!(snapshot.report.is_none() && snapshot.previous_report.is_some());
+        assert_eq!(snapshot.route, 0);
     }
 
     #[tokio::test]

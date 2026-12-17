@@ -1,3 +1,4 @@
+import { measuredExit, missingExitReason } from "../serviceExit";
 import { statusLabel, tr, useLanguage } from "../interface";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
@@ -19,7 +20,7 @@ import {
   Wrench,
   Zap,
 } from "lucide-react";
-import { api, formatError, formatRelativeTime, maskIp } from "../api";
+import { api, formatError, formatRelativeTime, maskIp, maskNodeName } from "../api";
 import { triggerGlobalEval, useEvalState } from "../evalStore";
 import type {
   AiServiceDetailReport,
@@ -389,8 +390,8 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
     onNotify,
   }) => {
     const language = useLanguage();
-    const { report: aiReport, previousReport, running: evalRunning, hydrated } = useEvalState();
-    const [loaded, setDetail] = useState<AiServiceDetailReport | null>(null);
+    const { report: aiReport, routeKey, previousReport, running: evalRunning, hydrated } = useEvalState();
+    const [loaded, setDetail] = useState<{tag: string; report: AiServiceDetailReport} | null>(null);
     const [detailLoading, setDetailLoading] = useState(false);
     const [repairBusy, setRepairBusy] = useState<string | null>(null);
     const [dnsblFilter, setDnsblFilter] = useState<string>("all");
@@ -400,13 +401,16 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
     const meta = SERVICE_META[serviceId];
     const svc = aiReport?.services.find((s) => s.id === serviceId) ?? null;
 
-    const expectedExit = svc?.exit_ip ?? aiReport?.exit_geo?.ip;
-    const detail = !expectedExit || loaded?.exit_ip === expectedExit ? loaded : null;
-    // Split-route services must not inherit the default exit IP's geo/ASN/abuse fields (I46).
-    const sameExitAsDefault = !svc?.exit_ip || !aiReport?.exit_geo?.ip || svc.exit_ip === aiReport.exit_geo.ip;
+    const exitIp = measuredExit(svc);
+    const trace = svc?.exit_trace;
+    const cacheTag = `${routeKey}:${serviceId}:${aiReport?.generated_at ?? ""}`;
+    const detail = loaded?.tag === cacheTag && loaded.report.service_id === serviceId
+      && loaded.report.exit_ip === exitIp ? loaded.report : null;
+    const ptr = !hideIp && exitIp ? detail?.ptr ?? svc?.ptr_hostname ?? undefined : undefined;
+    const sameExitAsDefault = !!exitIp && exitIp === aiReport?.exit_geo?.ip;
     const svcGeo = sameExitAsDefault ? aiReport?.exit_geo ?? null : null;
     const detailGeo = detail?.geo_sources[0] ?? null;
-    const svcCountry = svcGeo?.country ?? detailGeo?.country ?? detail?.rdap_country ?? svc?.exit_country_code ?? null;
+    const svcCountry = exitIp ? svc?.exit_country_code ?? svcGeo?.country ?? detailGeo?.country ?? null : null;
     const svcCity = svcGeo?.city ?? detailGeo?.city ?? null;
     const svcAsn = svcGeo?.asn ?? (detail?.bgp_topology ? `AS${detail.bgp_topology.source_asn}` : null);
     const svcOrg = svcGeo?.org ?? detail?.bgp_topology?.source_name ?? detail?.rdap_name ?? null;
@@ -415,7 +419,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
     const dnsblHits = detail?.dnsbl_listed_count ?? svc?.dnsbl_hits ?? 0;
     const dnsblAnswers = detail?.dnsbl_total_count ?? svc?.dnsbl_total ?? 0;
     // DNSBL zones cover IPv4 only. An IPv6 exit is not applicable, not incomplete.
-    const dnsblApplicable = detail ? detail.dnsbl.length > 0 : !expectedExit?.includes(":");
+    const dnsblApplicable = detail ? detail.dnsbl.length > 0 : !!exitIp && !exitIp.includes(":");
     const incomplete = dnsblApplicable && (!dnsblAnswers || dnsblAnswers < (detail?.dnsbl.length ?? 13));
     const requestGenRef = React.useRef(0);
     const mountedRef = React.useRef(true);
@@ -431,7 +435,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
     }, []);
 
     const loadDetail = useCallback(
-      async (force = false) => {
+      async (force = false, tag = cacheTag) => {
         const gen = ++requestGenRef.current;
         setDetailLoading(true);
         try {
@@ -440,7 +444,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
             api.getEvalHistory(),
           ]);
           if (!mountedRef.current || requestGenRef.current !== gen) return;
-          if (dRes.status === "fulfilled") setDetail(dRes.value);
+          if (dRes.status === "fulfilled") setDetail({tag, report: dRes.value});
           else {
             loadedForReportRef.current = null;
             onNotify(formatError(dRes.reason));
@@ -452,10 +456,9 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
           }
         }
       },
-      [serviceId, onNotify],
+      [serviceId, cacheTag, onNotify],
     );
 
-    const cacheTag = `${serviceId}:${aiReport?.generated_at ?? ""}`;
     useEffect(() => {
       if (!visible || !hydrated || refreshingAllRef.current || (!aiReport && (previousReport || evalRunning))) return;
       if (loadedForReportRef.current === cacheTag) return;
@@ -468,8 +471,8 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
       try {
         const report = await triggerGlobalEval();
         if (mountedRef.current && report) {
-          loadedForReportRef.current = `${serviceId}:${report.generated_at}`;
-          await loadDetail(true);
+          loadedForReportRef.current = `${routeKey}:${serviceId}:${report.generated_at}`;
+          await loadDetail(true, loadedForReportRef.current);
         }
       } finally {
         refreshingAllRef.current = false;
@@ -518,12 +521,12 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
         });
       }
 
-      if (svc && svc.region_supported === false) {
+      if (exitIp && svc && svc.region_supported === false) {
         items.push({
           id: "region-blocked",
           severity: "error",
           title: tr("当前出口地区 ({0}) 不受 {1} 支持", svc.exit_country_code ?? tr("受限"), meta.short),
-          reason: tr("继续访问极易触发 HTTP 403 地区拒绝甚至账号封禁，必须切换至美/日/新/欧等支持区域。"),
+          reason: tr("该主机的实测地区在受限列表中。请核对该服务的分流规则和实际连接。"),
           actions: [
             {
               label: tr("锁定四大 AI 核心分流"),
@@ -538,12 +541,12 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
         });
       }
 
-      if (svc && (svc.cf_challenged || svc.ip_type.includes("机房") || svc.ip_type.includes("代理"))) {
+      if (svc && (svc.cf_challenged || (exitIp && (svc.ip_type.includes("机房") || svc.ip_type.includes("代理"))))) {
         items.push({
           id: "waf-hosting",
           severity: svc.cf_challenged ? "error" : "warning",
           title: svc.cf_challenged
-            ? tr("触发 Cloudflare WAF 拦截，且出口为{0}", statusLabel(svc.ip_type))
+            ? tr("CF 挑战拦截")
             : tr("出口 IP 为{0}（非纯净住宅宽带）", statusLabel(svc.ip_type)),
           reason: svc.cf_challenged
             ? tr("实测网页端返回 cf-mitigated: challenge（常见于共享机房/VPS 段），建议使用住宅落地或切换低风险节点。")
@@ -589,7 +592,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
         return ms.length > 0 ? Math.round(ms.reduce((a, b) => a + b, 0) / ms.length) : null;
       })();
       const hasUnreachable = (svc?.endpoints ?? []).some((e) => !e.reachable);
-      if (hasUnreachable || (avgEpMs !== null && avgEpMs > 900) || (aiReport?.jitter_ms ?? 0) > 120) {
+      if (hasUnreachable || (avgEpMs !== null && avgEpMs > 900)) {
         items.push({
           id: "latency-quic",
           severity: hasUnreachable ? "error" : "warning",
@@ -616,7 +619,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
         });
       }
 
-      if (aiReport?.env_consistency.timezone_match === false) {
+      if (sameExitAsDefault && aiReport?.env_consistency.timezone_match === false) {
         items.push({
           id: "tz-mismatch",
           severity: "info",
@@ -627,7 +630,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
       }
 
       return items;
-    }, [language, aiReport, svc, detail, meta.short, onJumpToChainHardening, onSnapshotUpdate, onNotify, loadDetail]);
+    }, [language, aiReport, svc, detail, exitIp, sameExitAsDefault, meta.short, onJumpToChainHardening, onSnapshotUpdate, onNotify, loadDetail]);
 
     const dnsblCategories = useMemo(() => {
       const counts: Record<string, number> = {};
@@ -667,7 +670,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
           ip: p.exit_ip ?? "-",
           country: p.country_code,
           score,
-          node: p.active_ai_node,
+          node: p.samples?.some(s => s.verified && s.service === serviceId) ? p.active_ai_node : null,
         });
       }
       return seen;
@@ -675,9 +678,8 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
 
     const score = svc?.score ?? 0;
     const tier = scoreTierShort(score);
-    const exitIp = svc?.exit_ip ?? detail?.exit_ip ?? aiReport?.exit_geo?.ip ?? null;
-    const exitCountryCode =
-      svc?.exit_country_code ?? aiReport?.exit_geo?.country_code ?? null;
+    const exitCountryCode = exitIp ? svc?.exit_country_code : null;
+    const supported = exitIp ? svc?.region_supported : null;
     const dnsObs = detail?.leaks?.dns_observations.find((d) => d.path === "proxy") ??
       detail?.leaks?.dns_observations[0];
     const stunObs = detail?.leaks?.stun_observations.find((s) => s.path === "proxy_socks5_udp") ??
@@ -775,7 +777,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
             <div className="flex items-center justify-between gap-2 text-[10.5px] font-semibold uppercase tracking-wide text-[var(--ds-text-secondary)]">
               <span className="flex items-center gap-1.5">
                 <Cloud className="h-3.5 w-3.5 text-[var(--ds-amber)]" />
-                {tr("Cloudflare 边缘出口")}
+                {tr("通用出口参考")}
               </span>
               {aiReport?.cloudflare_colo && (
                 <span className="mono text-[10px] text-[var(--ds-accent)]">
@@ -798,7 +800,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
             <div className="flex items-center justify-between gap-2 text-[10.5px] font-semibold uppercase tracking-wide text-[var(--ds-text-secondary)]">
               <span className="flex items-center gap-1.5">
                 {meta.icon}
-                {meta.short}{tr(" 实测出口 IP")}
+                {trace?.host ?? meta.short} · {tr("出口实测")}
               </span>
               {exitIp && aiReport?.direct_exit?.ip && (
                 <span
@@ -808,31 +810,36 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                       : "bg-[var(--ds-amber)]/15 text-[var(--ds-amber)]"
                   }`}
                 >
-                  {exitIp !== aiReport.direct_exit.ip ? tr("已走代理") : tr("与直连相同")}
+                  {exitIp !== aiReport.direct_exit.ip ? tr("与直连不同") : tr("与直连相同")}
                 </span>
               )}
             </div>
             <div className="mono mt-2 flex items-center gap-2 text-[16px] font-bold tracking-tight">
-              <span>{countryFlag(exitCountryCode)}</span>
-              <button
-                type="button"
-                disabled={!exitIp}
-                onClick={() => exitIp && onJumpToIpIntel(exitIp)}
-                className="truncate text-left hover:text-[var(--ds-accent)]"
-                title={tr("点击前往 IP 情报页深入查询")}
-              >
-                {maskIp(exitIp, hideIp)}
-              </button>
+              {exitIp ? <>
+                <span>{countryFlag(exitCountryCode)}</span>
+                <button
+                  type="button"
+                  onClick={() => onJumpToIpIntel(exitIp)}
+                  className="truncate text-left hover:text-[var(--ds-accent)]"
+                  title={tr("点击前往 IP 情报页深入查询")}
+                >
+                  {maskIp(exitIp, hideIp)}
+                </button>
+              </> : <span className="text-[var(--ds-text-secondary)]">{tr("出口未确认")}</span>}
             </div>
             <div className="mt-1 truncate text-[11px] text-[var(--ds-text-secondary)]">
-              {[
+              {exitIp ? [
                 svcCountry,
-                svc?.exit_colo ? `CF ${svc.exit_colo}` : null,
+                exitIp && svc?.exit_colo ? `CF ${svc.exit_colo}` : null,
                 svcOrg,
               ]
                 .filter(Boolean)
-                .join(" · ") || "-"}
+                .join(" · ") || "—" : tr(missingExitReason(svc))}
             </div>
+            {trace && <div className="mt-1 text-[11px] text-[var(--ds-text-secondary)]">
+              {[exitIp && (exitIp.includes(":") ? "IPv6" : "IPv4"), formatRelativeTime(trace.checked_at),
+                tr("仅代表该主机")].filter(Boolean).join(" · ")}
+            </div>}
           </div>
         </div>
 
@@ -879,7 +886,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
               {svc?.breakdown && (
                 <div className="mt-3 flex flex-wrap items-center justify-center gap-1.5 text-[10px]">
                   <span className="mono rounded-md bg-black/5 px-1.5 py-0.5 text-[var(--ds-text-secondary)] dark:bg-white/8">
-                    IP {svc.breakdown.ip_purity_score}
+                    IP {exitIp ? svc.breakdown.ip_purity_score : "—"}
                   </span>
                   <span className="mono rounded-md bg-black/5 px-1.5 py-0.5 text-[var(--ds-text-secondary)] dark:bg-white/8">
                     {tr("门禁 ")}{svc.breakdown.gate_waf_score}
@@ -896,16 +903,16 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                 <span className="text-[var(--ds-text-secondary)]">{meta.short}{tr(" 支持地区")}</span>
                 <span
                   className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
-                    svc?.region_supported === true
+                    supported === true
                       ? "bg-[var(--ds-green)]/14 text-[var(--ds-green)]"
-                      : svc?.region_supported === false
+                      : supported === false
                         ? "bg-[var(--ds-red)]/14 text-[var(--ds-red)]"
                         : "bg-black/6 text-[var(--ds-text-secondary)] dark:bg-white/10"
                   }`}
                 >
-                  {svc?.region_supported === true
+                  {supported === true
                     ? tr("正常支持")
-                    : svc?.region_supported === false
+                    : supported === false
                       ? tr("地区受限")
                       : tr("待确认")}
                 </span>
@@ -925,6 +932,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
             </div>
           </div>
 
+          {exitIp ? <>
           {/* IP Attributes & Native/Broadcast Card */}
           <div className="hig-card rounded-2xl p-4 text-[12px]">
             <div className="text-[10.5px] font-semibold uppercase tracking-wide text-[var(--ds-text-secondary)]">
@@ -984,9 +992,9 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
               </div>
               <div className="flex items-center justify-between gap-2 py-1.5">
                 <span className="shrink-0 text-[var(--ds-text-secondary)]">RPKI / PTR</span>
-                <span className="mono truncate text-[10.5px]" title={detail?.ptr ?? svc?.ptr_hostname ?? undefined}>
+                <span className="mono truncate text-[10.5px]" title={ptr}>
                   {detail?.rpki_status === "valid" ? "RPKI ✓" : detail?.rpki_status ?? "-"}
-                  {(detail?.ptr ?? svc?.ptr_hostname) ? ` · ${detail?.ptr ?? svc?.ptr_hostname}` : ""}
+                  {ptr ? ` · ${ptr}` : ""}
                 </span>
               </div>
             </div>
@@ -1082,11 +1090,17 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                     : svcAbuseConfidence !== null &&
                         svcAbuseConfidence !== undefined
                       ? `AbuseIPDB ${svcAbuseConfidence}%`
-                      : tr("无记录")}
+                      : svcIpapiAbuser === false ? tr("无记录") : tr("待确认")}
                 </span>
               </div>
             </div>
           </div>
+          </> : <div className="hig-card flex flex-col justify-center gap-1 rounded-2xl p-5 @min-[760px]:col-span-2">
+            <div className="text-[13px] font-semibold">{tr("出口未确认")}</div>
+            <p className="text-[12px] text-[var(--ds-text-secondary)]">
+              {tr("缺少独立出口样本，无法判断该服务的 IP 属性和信誉。仍可查看下方各主机的连接结果。")}
+            </p>
+          </div>}
         </div>
 
         {/* ③ Actionable Root-Cause & One-Click Repair Card (NodalRoute Core Advantage) */}
@@ -1099,16 +1113,14 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
             <span className="text-[11px] text-[var(--ds-text-secondary)]">
               {repairItems.length > 0
                 ? tr("发现 {0} 项可优化点", repairItems.length)
-                : tr("当前环境健康")}
+                : tr("暂无修复建议")}
             </span>
           </div>
 
           {repairItems.length === 0 ? (
             <div className="flex items-center gap-2.5 px-4 py-4 text-[12px] text-[var(--ds-green)]">
               <CheckCircle2 className="h-4 w-4 shrink-0" />
-              <span>
-                {tr("当前 ")}{meta.short}{tr(" 出口纯净、无 WAF 挑战且无 DNS/UDP 泄露，暂无需额外修复操作。")}
-              </span>
+              <span>{tr("本次检测未发现需要调整的设置。")}</span>
             </div>
           ) : (
             <div className="divide-y divide-[var(--ds-separator)]">
@@ -1221,7 +1233,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
           <div className="hig-card rounded-2xl p-4 text-[12px]">
             <div className="flex items-center justify-between">
               <span className="text-[10.5px] font-semibold uppercase tracking-wide text-[var(--ds-text-secondary)]">
-                {tr("DNS 泄露检测")}
+                {tr("通用网络 · DNS 泄露检测")}
               </span>
               <button
                 type="button"
@@ -1271,7 +1283,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
           <div className="hig-card rounded-2xl p-4 text-[12px]">
             <div className="flex items-center justify-between">
               <span className="text-[10.5px] font-semibold uppercase tracking-wide text-[var(--ds-text-secondary)]">
-                {tr("UDP / STUN 泄露检测")}
+                {tr("通用网络 · UDP / STUN 泄露检测")}
               </span>
               <button
                 type="button"
@@ -1464,7 +1476,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
               <div className="flex items-center justify-between gap-2 py-1.5">
                 <span className="text-[var(--ds-text-secondary)]">{tr("时区")}</span>
                 <div className="flex items-center gap-1.5">
-                  {aiReport?.env_consistency.timezone_match !== null &&
+                  {sameExitAsDefault && aiReport?.env_consistency.timezone_match !== null &&
                     aiReport?.env_consistency.timezone_match !== undefined && (
                       <span
                         className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
@@ -1512,10 +1524,10 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
             <div className="flex items-center justify-between">
               <div>
                 <div className="text-[10.5px] font-semibold uppercase tracking-wide text-[var(--ds-text-secondary)]">
-                  {meta.short}{tr(" 出口 IP 历史记录")}
+                  {tr("通用出口与 {0} 评分", meta.short)}
                 </div>
                 <div className="mt-0.5 text-[10.5px] text-[var(--ds-text-secondary)]">
-                  {tr("100% 本地隐私存储，自动记录近 24 小时每次实测出口与得分")}
+                  {tr("近 24 小时的 IP 来自通用检测，服务可能使用其他出口。")}
                 </div>
               </div>
               {serviceHistoryRows.length > 0 && (
@@ -1557,7 +1569,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                       <span className="mono truncate font-medium">{maskIp(row.ip, hideIp)}</span>
                       {row.node && row.node !== row.ip && (
                         <span className="truncate text-[10.5px] text-[var(--ds-text-secondary)]">
-                          · {row.node}
+                          · {maskNodeName(row.node, hideIp)}
                         </span>
                       )}
                     </div>

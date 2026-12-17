@@ -577,7 +577,10 @@ impl ScoringEngine {
             let c_reach = svc.endpoints.iter().filter(|e| e.reachable).count();
             let p_geo_blocked = p_svc.endpoints.iter().any(|e| e.geo_blocked);
             let c_geo_blocked = svc.endpoints.iter().any(|e| e.geo_blocked);
-            let same_security = p_svc.exit_ip == svc.exit_ip
+            let same_security = svc.measured_exit().is_some()
+                && p_svc.measured_exit() == svc.measured_exit()
+                && p_svc.exit_trace.as_ref().map(|t| &t.host)
+                    == svc.exit_trace.as_ref().map(|t| &t.host)
                 && p_svc.cf_challenged == svc.cf_challenged
                 && p_geo_blocked == c_geo_blocked
                 && p_svc.region_supported == svc.region_supported

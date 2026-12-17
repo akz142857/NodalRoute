@@ -158,6 +158,25 @@ pub struct AiEndpointProbe {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TraceFailure {
+    Timeout,
+    Unavailable,
+    InvalidResponse,
+}
+
+/// An observation of one HTTPS host, never a claim about every service endpoint.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceExitTrace {
+    pub host: String,
+    pub checked_at: String,
+    /// Raw trace location, independent of any geolocation fallback.
+    #[serde(default)]
+    pub country_code: Option<String>,
+    pub error: Option<TraceFailure>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiServiceReadiness {
     pub id: String,
@@ -166,6 +185,9 @@ pub struct AiServiceReadiness {
     pub score: u8,
     #[serde(default)]
     pub score_label: String,
+    /// Older reports and services without their own trace have no attributable exit.
+    #[serde(default)]
+    pub exit_trace: Option<ServiceExitTrace>,
     #[serde(default)]
     pub exit_ip: Option<String>,
     #[serde(default)]
@@ -200,6 +222,23 @@ pub struct AiServiceReadiness {
     pub official_status: Option<String>,
     pub official_indicator: Option<String>,
     pub endpoints: Vec<AiEndpointProbe>,
+}
+
+impl AiServiceReadiness {
+    pub fn measured_exit(&self) -> Option<&str> {
+        let trace = self.exit_trace.as_ref()?;
+        let expected = match self.id.as_str() {
+            "claude" => "claude.ai",
+            "openai" => "chatgpt.com",
+            _ => return None,
+        };
+        if trace.error.is_some() || trace.host != expected
+            || chrono::DateTime::parse_from_rfc3339(&trace.checked_at).is_err()
+        {
+            return None;
+        }
+        self.exit_ip.as_deref().filter(|ip| ip.parse::<std::net::IpAddr>().is_ok())
+    }
 }
 
 /// Scenario-specific scoring weight profile (Engine v2.0+).

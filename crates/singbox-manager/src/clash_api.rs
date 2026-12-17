@@ -679,6 +679,7 @@ fn connection_record(c: &Value) -> Option<ConnectionRecord> {
 
 #[derive(Debug, Clone)]
 pub struct ClashApiClient {
+    controller_id: String,
     base_url: String,
     secret: String,
     http: Client,
@@ -696,6 +697,7 @@ impl ClashApiClient {
                     .with_detail(e.to_string())
             })?;
         Ok(Self {
+            controller_id: uuid::Uuid::new_v4().to_string(),
             base_url: format!("http://{addr}"),
             secret: secret.into(),
             http,
@@ -709,6 +711,10 @@ impl ClashApiClient {
 
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    pub fn controller_id(&self) -> &str {
+        &self.controller_id
     }
 
     pub fn secret(&self) -> &str {
@@ -799,6 +805,9 @@ impl ClashApiClient {
                         group_type: p_type,
                         now,
                         all,
+                        automatic: None,
+                        effective: None,
+                        follow: None,
                     });
                 } else {
                     nodes.insert(
@@ -816,7 +825,12 @@ impl ClashApiClient {
         }
 
         groups.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(ProxiesSnapshot { groups, nodes })
+        Ok(ProxiesSnapshot {
+            controller_id: self.controller_id.clone(),
+            global_outbound: None,
+            groups,
+            nodes,
+        })
     }
 
     pub async fn select_proxy(&self, group: &str, node: &str) -> RouteResult<()> {
@@ -837,7 +851,11 @@ impl ClashApiClient {
             let status = resp.status();
             let text = error_detail(resp).await;
             return Err(RouteError::new(
-                FailureStage::ApiProbe,
+                if status.is_client_error() && status.as_u16() != 408 {
+                    FailureStage::SelectorRejected
+                } else {
+                    FailureStage::ApiProbe
+                },
                 format!("Proxy switch rejected with HTTP {status}"),
             )
             .with_detail(text));
@@ -852,6 +870,8 @@ impl ClashApiClient {
         timeout_ms: u64,
     ) -> RouteResult<u64> {
         let encoded_name = encode_path_segment(name);
+        // The controller parses this query as a signed 16-bit millisecond value.
+        let timeout_ms = timeout_ms.min(i16::MAX as u64);
         let resp = self
             .http
             .get(format!("{}/proxies/{encoded_name}/delay", self.base_url))

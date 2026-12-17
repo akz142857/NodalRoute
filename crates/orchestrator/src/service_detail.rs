@@ -21,18 +21,17 @@ pub(super) struct DetailKey {
 impl DetailKey {
     fn new(data: &OrchestratorData, port: Option<u16>, service: &str) -> Self {
         let report = data.cached_ai_report.as_ref();
-        let svc = report.and_then(|r| r.services.iter().find(|s| s.id == service));
-        let default = report.and_then(|r| r.exit_geo.as_ref());
-        let ip = svc
-            .and_then(|s| s.exit_ip.clone())
-            .or_else(|| default.map(|g| g.ip.clone()));
-        let geo = default.filter(|g| Some(&g.ip) == ip.as_ref()).cloned();
-        let country = svc
-            .and_then(|s| s.exit_country_code.clone())
-            .or_else(|| geo.as_ref()?.country_code.clone());
-        let colo = svc
-            .and_then(|s| s.exit_colo.clone())
-            .or_else(|| report?.cloudflare_colo.clone());
+        // Default metadata can enrich a measured address, never supply the address.
+        let svc = report
+            .and_then(|r| r.services.iter().find(|s| s.id == service))
+            .filter(|s| s.measured_exit().is_some());
+        let ip = svc.and_then(|s| s.exit_ip.clone());
+        let geo = report
+            .and_then(|r| r.exit_geo.as_ref())
+            .filter(|g| Some(&g.ip) == ip.as_ref())
+            .cloned();
+        let country = svc.and_then(|s| s.exit_trace.as_ref()?.country_code.clone());
+        let colo = svc.and_then(|s| s.exit_colo.clone());
         Self {
             route: data.eval_route,
             port,
@@ -47,7 +46,27 @@ impl DetailKey {
 type Entry = Arc<OnceCell<(Instant, RouteResult<AiServiceDetailReport>)>>;
 pub(super) type DetailCache = HashMap<DetailKey, Entry>;
 
-fn reserve(cache: &mut DetailCache, key: &DetailKey, force: bool) -> Entry {
+impl OrchestratorData {
+    pub(super) fn set_current_report(&mut self, report: core_model::AiReadinessReport) {
+        self.cached_ai_report = Some(report);
+        if self.service_detail_cache.is_empty() {
+            return;
+        }
+        // Invalidate at the transition, not just at completion. A -> B -> A
+        // can otherwise reattach an old in-flight lookup to a later sample.
+        let port = self.proxy_port();
+        let current: Vec<_> = self
+            .cached_ai_report
+            .iter()
+            .flat_map(|report| &report.services)
+            .map(|service| DetailKey::new(self, port, &service.id))
+            .collect();
+        self.service_detail_cache
+            .retain(|key, _| current.contains(key));
+    }
+}
+
+fn reserve(cache: &mut DetailCache, key: &DetailKey, force: bool) -> Option<Entry> {
     cache.retain(|_, cell| match cell.get() {
         None => Arc::strong_count(cell) > 1,
         Some((at, result)) => {
@@ -57,7 +76,7 @@ fn reserve(cache: &mut DetailCache, key: &DetailKey, force: bool) -> Entry {
     if let Some(entry) = cache.get(key)
         && (!force || entry.get().is_none())
     {
-        return entry.clone();
+        return Some(entry.clone());
     }
     // Replacing an existing completed key on force=true must never evict a different entry (I44).
     cache.remove(key);
@@ -71,12 +90,12 @@ fn reserve(cache: &mut DetailCache, key: &DetailKey, force: bool) -> Entry {
             cache.remove(&oldest);
         } else {
             // All slots are busy. Never evict someone else's pending result.
-            return Arc::default();
+            return None;
         }
     }
     let entry = Entry::default();
     cache.insert(key.clone(), entry.clone());
-    entry
+    Some(entry)
 }
 
 impl Orchestrator {
@@ -112,29 +131,34 @@ impl Orchestrator {
     {
         let (key, entry) = {
             let mut data = self.data.write().await;
-            let port = self.active_mixed_port_nonblocking();
+            let port = data.proxy_port();
             data.check_ai_probe(None, port)?;
             let key = DetailKey::new(&data, port, &service);
-            let entry = reserve(&mut data.service_detail_cache, &key, force);
+            let entry =
+                reserve(&mut data.service_detail_cache, &key, force).ok_or_else(route_error)?;
             (key, entry)
         };
         let (_, result) = tokio::select! {
             biased;
             _ = self.route_changed(key.route) => return Err(route_error()),
             result = entry.get_or_init(|| async {
-                let result = fetch(key.clone(), service.clone()).await;
+                let result = fetch(key.clone(), service.clone()).await.and_then(|report| {
+                    if report.exit_ip == key.ip { Ok(report) } else { Err(route_error()) }
+                });
                 (Instant::now(), result)
             }) => result,
         };
         {
-            // Only a route or port change invalidates the evidence. A newer report on
-            // the same route (rotated colo, another geo source) or a concurrent force
-            // refresh does not: the result still describes the IP it names, and the
-            // view only shows it while that IP is the expected exit.
+            // A new report is compatible only when all probe inputs still match.
             let data = self.data.read().await;
-            let port = self.active_mixed_port_nonblocking();
+            let port = data.proxy_port();
             data.check_ai_probe(None, port)?;
-            if data.eval_route != key.route || port != key.port {
+            if DetailKey::new(&data, port, &service) != key
+                || !data
+                    .service_detail_cache
+                    .get(&key)
+                    .is_some_and(|active| Arc::ptr_eq(active, &entry))
+            {
                 return Err(route_error());
             }
         }
@@ -166,9 +190,139 @@ mod tests {
         .unwrap()
     }
 
+    fn sample() -> core_model::AiReadinessReport {
+        serde_json::from_value(serde_json::json!({
+            "via_proxy": true, "risk_score": 0, "risk_label": "", "risk_reasons": [],
+            "exit_geo": {"ip":"203.0.113.55","country_code":"JP","source":"generic"},
+            "cloudflare_colo": "NRT", "env_consistency":{"notes":[]},
+            "services":[{"id":"claude","name":"Claude","exit_ip":"203.0.113.12",
+                "exit_country_code":"US","region_note":"","status":"ok","endpoints":[],
+                "exit_trace":{"host":"claude.ai","country_code":"US","checked_at":"2026-12-16T06:34:10Z","error":null}}],
+            "generated_at":"2026-12-16T06:34:11Z"
+        })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn split_exit_and_legacy_reports_do_not_inherit_default_evidence() {
+        let (_dir, app) = fixture();
+        let mut data = app.data.write().await;
+        data.cached_ai_report = Some(sample());
+        let key = DetailKey::new(&data, None, "claude");
+        assert_eq!(key.ip.as_deref(), Some("203.0.113.12"));
+        assert_eq!(key.country.as_deref(), Some("US"));
+        assert!(key.geo.is_none() && key.colo.is_none());
+        let mut fallback = sample();
+        fallback.services[0]
+            .exit_trace
+            .as_mut()
+            .unwrap()
+            .country_code = None;
+        data.cached_ai_report = Some(fallback);
+        assert!(DetailKey::new(&data, None, "claude").country.is_none());
+        let mut legacy = serde_json::to_value(sample()).unwrap();
+        legacy["services"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("exit_trace");
+        data.cached_ai_report = Some(serde_json::from_value(legacy).unwrap());
+        for name in ["claude", "gemini"] {
+            let key = DetailKey::new(&data, None, name);
+            assert!(
+                key.ip.is_none()
+                    && key.country.is_none()
+                    && key.colo.is_none()
+                    && key.geo.is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn same_ip_cannot_publish_old_colo_or_unrelated_host() {
+        let (_dir, app) = fixture();
+        let mut report = sample();
+        let trace = report.services[0].exit_trace.as_mut().unwrap();
+        trace.host = "chatgpt.com".into();
+        assert!(report.services[0].measured_exit().is_none());
+        report = sample();
+        report.services[0].exit_trace.as_mut().unwrap().checked_at = "unknown".into();
+        assert!(report.services[0].measured_exit().is_none());
+        app.data.write().await.cached_ai_report = Some(sample());
+        let other = app.clone();
+        let detail = app
+            .detail_with("claude".into(), false, |_, id| async move {
+                let mut report = sample();
+                report.services[0].exit_colo = Some("LAX".into());
+                other.data.write().await.cached_ai_report = Some(report);
+                Ok(result(&id))
+            })
+            .await;
+        assert!(detail.is_err());
+    }
+
+    #[tokio::test]
+    async fn same_route_cannot_publish_detail_after_evidence_is_lost() {
+        let (_dir, app) = fixture();
+        app.data.write().await.cached_ai_report = Some(sample());
+        let other = app.clone();
+        let detail = app
+            .detail_with("claude".into(), false, |_, id| async move {
+                let mut report = sample();
+                report.services[0].exit_trace = None;
+                other.data.write().await.cached_ai_report = Some(report);
+                Ok(result(&id))
+            })
+            .await;
+        assert!(detail.is_err());
+    }
+
+    #[tokio::test]
+    async fn cleared_detail_cannot_publish_after_identical_evidence_returns() {
+        let (_dir, app) = fixture();
+        app.data.write().await.cached_ai_report = Some(sample());
+        let stale = app
+            .detail_with("claude".into(), false, async |_, id: String| {
+                // The evaluation failed and recovered while the older lookup
+                // was still pending. Same route, address, and metadata.
+                app.data.write().await.service_detail_cache.clear();
+                Ok(result(&id))
+            })
+            .await;
+        assert!(stale.is_err());
+    }
+
+    #[tokio::test]
+    async fn same_route_return_to_an_old_exit_starts_a_new_lookup() {
+        let (_dir, app) = fixture();
+        app.data.write().await.set_current_report(sample());
+        let stale = app
+            .detail_with("claude".into(), false, async |_, id: String| {
+                let mut data = app.data.write().await;
+                let mut changed = sample();
+                changed.services[0].exit_ip = Some("8.8.8.8".into());
+                data.set_current_report(changed);
+                data.set_current_report(sample());
+                Ok(result(&id))
+            })
+            .await;
+        assert!(stale.is_err());
+        let fresh = app
+            .detail_with("claude".into(), false, async |_, id: String| {
+                app.data.write().await.set_current_report(sample());
+                Ok(result(&id))
+            })
+            .await;
+        assert!(fresh.is_ok());
+    }
+
     #[tokio::test]
     async fn same_evidence_joins_inflight_and_reuses_only_success() {
         let (_dir, app) = fixture();
+        let mut report = sample();
+        let mut openai = report.services[0].clone();
+        openai.id = "openai".into();
+        openai.exit_trace.as_mut().unwrap().host = "chatgpt.com".into();
+        report.services.push(openai);
+        app.data.write().await.cached_ai_report = Some(report);
         let calls = &AtomicUsize::new(0);
         let load = |name: &str, force| {
             app.detail_with(name.into(), force, |_, id| async move {
@@ -181,7 +335,7 @@ mod tests {
         assert_eq!(a.unwrap().service_id, "claude");
         assert_eq!(b.unwrap().service_id, "openai");
         for _ in 0..100 {
-            assert_eq!(load("gemini", false).await.unwrap().service_id, "gemini");
+            assert_eq!(load("openai", false).await.unwrap().service_id, "openai");
         }
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         load("claude", true).await.unwrap();
@@ -193,6 +347,7 @@ mod tests {
         );
         load("claude", false).await.unwrap();
         assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert!(load("gemini", false).await.is_err());
     }
 
     #[tokio::test]
@@ -231,7 +386,9 @@ mod tests {
                 }))
                 .unwrap();
                 app2.data.write().await.cached_ai_report = Some(report);
-                Ok(result(&id))
+                let mut detail = result(&id);
+                detail.exit_ip = None;
+                Ok(detail)
             })
             .await;
         assert_eq!(result.unwrap().service_id, "claude");
@@ -243,10 +400,10 @@ mod tests {
         let data = app.data.read().await;
         let key = DetailKey::new(&data, Some(7890), "openai");
         let mut cache = DetailCache::new();
-        let old = reserve(&mut cache, &key, false);
+        let old = reserve(&mut cache, &key, false).unwrap();
         old.set((Instant::now() - TTL, Ok(result("openai"))))
             .unwrap();
-        let new = reserve(&mut cache, &key, false);
+        let new = reserve(&mut cache, &key, false).unwrap();
         assert!(!Arc::ptr_eq(&old, &new));
         for other in [
             DetailKey {
@@ -258,8 +415,32 @@ mod tests {
                 ..key.clone()
             },
         ] {
-            assert!(!Arc::ptr_eq(&new, &reserve(&mut cache, &other, false)));
+            assert!(!Arc::ptr_eq(
+                &new,
+                &reserve(&mut cache, &other, false).unwrap()
+            ));
         }
+    }
+
+    #[tokio::test]
+    async fn full_cache_joins_pending_work_without_starting_untracked_requests() {
+        let (_dir, app) = fixture();
+        let data = app.data.read().await;
+        let base = DetailKey::new(&data, Some(7890), "claude");
+        let mut cache = DetailCache::new();
+        let active: Vec<_> = (0..MAX_KEYS)
+            .map(|i| {
+                let key = DetailKey {
+                    colo: Some(i.to_string()),
+                    ..base.clone()
+                };
+                let entry = reserve(&mut cache, &key, false).unwrap();
+                (key, entry)
+            })
+            .collect();
+        assert!(reserve(&mut cache, &base, false).is_none());
+        let joined = reserve(&mut cache, &active[0].0, true).unwrap();
+        assert!(Arc::ptr_eq(&active[0].1, &joined));
     }
 
     #[tokio::test]
@@ -275,12 +456,12 @@ mod tests {
             })
             .collect();
         for key in &keys {
-            let entry = reserve(&mut cache, key, false);
+            let entry = reserve(&mut cache, key, false).unwrap();
             entry.set((Instant::now(), Ok(result("openai")))).unwrap();
         }
         assert_eq!(cache.len(), MAX_KEYS);
         // Force-refreshing the newest key must replace only itself, never evicting keys[0].
-        let replaced = reserve(&mut cache, &keys[MAX_KEYS - 1], true);
+        let replaced = reserve(&mut cache, &keys[MAX_KEYS - 1], true).unwrap();
         assert_eq!(cache.len(), MAX_KEYS);
         assert!(cache.contains_key(&keys[0]));
         assert!(Arc::ptr_eq(&replaced, &cache[&keys[MAX_KEYS - 1]]));

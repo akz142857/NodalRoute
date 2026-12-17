@@ -365,6 +365,11 @@ export default function App() {
 
     api
       .onNavigate((tab) => {
+        if (!disposed && tab === "proxy-switch-error") {
+          notify(tr("未能确认节点切换，请刷新策略组并检查当前节点。"));
+          if (!settingsOpenRef.current && !document.querySelector("dialog:modal")) goTab("proxies");
+          return;
+        }
         if (!disposed && tab === "dns-scene-review") {
           notify(tr("网络已变化，请在偏好设置中确认内网 DNS 场景。"));
           return;
@@ -1015,6 +1020,7 @@ export default function App() {
             {visitedTabs.proxies && (
               <div className={nav === "proxies" ? pageScrollClass : "hidden"}>
                 <ProxiesPage
+                  visible={nav === "proxies" && windowVisible && !settingsOpen}
                   kernelReady={!!connectionSession}
                   session={connectionSession}
                   routingMode={snapshot.routing_mode}
@@ -1065,6 +1071,7 @@ export default function App() {
             {visitedTabs.diagnostics && (
               <div className={nav === "diagnostics" ? pageScrollClass : "hidden"}>
                 <DiagnosticsPage
+                  active={nav === "diagnostics" && !settingsOpen}
                   visible={nav === "diagnostics" && windowVisible && !settingsOpen}
                   hideIp={hideIp}
                   onToggleHideIp={toggleHideIp}
@@ -1110,6 +1117,7 @@ export default function App() {
               <div className={nav === "activity" ? "h-full min-w-0 px-6 pt-2 pb-4" : "hidden"}>
                 <ActivityPage
                   routingMode={snapshot.routing_mode}
+                  active={nav === "activity" && !settingsOpen}
                   visible={nav === "activity" && windowVisible && !settingsOpen}
                   session={connectionSession}
                   onSnapshotUpdate={setSnapshot}
@@ -1136,6 +1144,7 @@ export default function App() {
       {settingsEntry && (
         <Suspense fallback={<PageLoadingFallback />}>
           <SettingsPage
+            hideIp={hideIp}
             entry={settingsEntry}
             update={update}
             snapshot={snapshot}

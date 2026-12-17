@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod managed_rules;
+#[cfg(test)]
+mod offline_ipc;
 #[cfg(target_os = "macos")]
 mod titlebar;
 mod tray;
@@ -431,14 +433,17 @@ async fn probe_target_path(
 
 #[tauri::command]
 async fn select_proxy(
-    app: AppHandle,
     state: State<'_, AppState>,
+    controller_id: String,
     group: String,
     node: String,
 ) -> CmdResult<()> {
-    state.orch.select_proxy(&group, &node).await?;
-    tray::rebuild_tray_menu(&app, &state.orch, &state.tray_reg).await;
-    Ok(())
+    // The snapshot worker serializes tray updates, including this selection.
+    state
+        .orch
+        .select_proxy_for_controller(&controller_id, &group, &node)
+        .await
+        .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -837,6 +842,19 @@ async fn set_intel_api_keys(
         .set_intel_api_keys(ipapi_is_key, abuseipdb_key)
         .await
         .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn chain_preview(state: State<'_, AppState>, profile: String) -> CmdResult<orchestrator::chain::Preview> {
+    state.orch.chain_preview(&profile).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn change_chain(
+    state: State<'_, AppState>,
+    change: orchestrator::chain::Change,
+) -> CmdResult<orchestrator::chain::Outcome> {
+    state.orch.change_chain(change).await.map_err(Into::into)
 }
 
 #[tauri::command]
@@ -1421,6 +1439,8 @@ fn main() {
             switch_ai_group_to_best_node,
             get_intel_api_keys_status,
             set_intel_api_keys,
+            chain_preview,
+            change_chain,
             apply_network_hardening,
             probe_service_statuses,
             probe_leaks,
@@ -1533,9 +1553,17 @@ fn main() {
             // Forward unified evaluation state (running / interval / engine version / report) to all windows
             let mut eval_rx = o1.watch_eval_state();
             let eval_handle = app_handle.clone();
+            let eval_tray = tray_reg_setup.clone();
+            let mut last_route = eval_rx.borrow().route;
             tauri::async_runtime::spawn(async move {
                 while eval_rx.changed().await.is_ok() {
                     let state = eval_rx.borrow_and_update().clone();
+                    // An automatic selection or rollback can change the route
+                    // without changing the runtime snapshot.
+                    if last_route != state.route {
+                        last_route = state.route;
+                        eval_tray.request_rebuild();
+                    }
                     let _ = eval_handle.emit("nodalroute://eval-state", state);
                 }
             });
@@ -1554,6 +1582,7 @@ fn main() {
                 let _upd = o_init.spawn_kernel_auto_updater();
                 let _eval = o_init.spawn_ai_readiness_monitor();
                 let _link = o_init.spawn_link_monitor();
+                let _global_auto = o_init.spawn_global_auto();
                 if !cfg!(debug_assertions) && o_init.get_settings().await.check_app_updates_on_startup {
                     let _ = updates::check(&update_app, true).await;
                 }

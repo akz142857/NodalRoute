@@ -1,3 +1,4 @@
+import { measuredExit } from "../serviceExit";
 import { isWindows } from "../platform";
 import { statusLabel, tr, useExperience, useLanguage } from "../interface";
 import React from "react";
@@ -717,10 +718,9 @@ export const OverviewPage: React.FC<Props> = React.memo(({
                       {svc ? (
                         <>
                           <span className="mono text-[var(--ds-text-primary)]/85">
-                            {svc.exit_country_code ?? "-"}
+                            {measuredExit(svc) ? svc.exit_country_code ?? "—" : tr("出口未确认")}
                           </span>
-                          <span>·</span>
-                          <span className="truncate">{statusLabel(svc.ip_type)}</span>
+                          {measuredExit(svc) && <span className="truncate">· {svc.exit_trace?.host}</span>}
                           {detailed && apiEp?.reachable && apiEp.latency_ms !== null && (
                             <>
                               <span>·</span>

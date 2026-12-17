@@ -1,0 +1,903 @@
+//! Single-profile, single-selector chain changes. A PUT acknowledgement is
+//! never evidence of the final selection. Recovery records confer no authority.
+use super::*;
+use core_model::profile::ScopedChain;
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+#[cfg(test)]
+mod tests;
+
+type Selections = BTreeMap<String, String>;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Draft {
+    landing: String,
+    transit: String,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    Draft,
+    Apply,
+    Disable,
+    Remove,
+    Acknowledge,
+}
+
+#[derive(Deserialize)]
+pub struct Change {
+    profile: String,
+    version: String,
+    group: String,
+    landing: String,
+    transit: String,
+    action: Action,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Record {
+    profile: String,
+    group: String,
+    landing: String,
+    before: Option<ScopedChain>,
+    after: Option<ScopedChain>,
+    previous: String,
+    expected: String,
+    version: String,
+}
+
+#[derive(Serialize)]
+pub struct Preview {
+    version: String,
+    outbounds: Vec<Value>,
+    rules: Vec<ChainProxyRule>,
+    repair_only: bool,
+    offline_removals: Vec<String>,
+    draft: Option<Draft>,
+    recovery: Option<Value>,
+    selections: Selections,
+    running: bool,
+    tun: bool,
+}
+
+#[derive(Serialize)]
+pub struct Outcome {
+    status: &'static str,
+    snapshot: RuntimeSnapshot,
+    verification: Option<Verification>,
+}
+
+fn invalid(reason: &str) -> RouteError {
+    RouteError::new(FailureStage::SchemaGuard, reason)
+}
+
+pub(super) fn stale() -> RouteError {
+    invalid("配置、内核或线路已变化，请刷新链式代理预览并重新确认。")
+}
+
+fn journal(paths: &VaultPaths) -> PathBuf {
+    paths.root.join("chain-recovery.json")
+}
+pub(super) fn recovery_profile(paths: &VaultPaths) -> RouteResult<Option<String>> {
+    Ok(vault::load_json_or_default::<Option<Record>>(&journal(paths))?.map(|r| r.profile))
+}
+pub(super) fn pending(paths: &VaultPaths) -> bool {
+    !matches!(recovery_profile(paths), Ok(None))
+}
+
+fn read_doc(path: &Path) -> RouteResult<Value> {
+    serde_json::from_slice(&std::fs::read(path).map_err(|_| stale())?).map_err(|_| stale())
+}
+
+pub(super) fn ensure_deletable(paths: &VaultPaths, id: &str) -> RouteResult<()> {
+    if recovery_profile(paths)?.as_deref() == Some(id) {
+        return Err(invalid("请先在链式代理中核对并确认该订阅的恢复记录。"));
+    }
+    Ok(())
+}
+
+fn node<'a>(doc: &'a Value, tag: &str) -> Option<&'a Value> {
+    doc["outbounds"]
+        .as_array()?
+        .iter()
+        .find(|n| n["tag"] == tag)
+}
+
+fn validate_pair(doc: &Value, landing: &str, transit: &str) -> RouteResult<()> {
+    let mut nodes = doc["outbounds"].as_array().ok_or_else(stale)?.clone();
+    for tag in [landing, transit] {
+        if tag.is_empty()
+            || tag.trim() != tag
+            || node(doc, tag).is_none_or(|n| {
+                matches!(
+                    n["type"].as_str(),
+                    None | Some("" | "direct" | "block" | "dns")
+                )
+            })
+        {
+            return Err(invalid("当前配置中缺少节点，请核对名称"));
+        }
+    }
+    if transit == "direct"
+        || matches!(
+            node(doc, landing).unwrap()["type"].as_str(),
+            Some("selector" | "urltest")
+        )
+    {
+        return Err(invalid("落地必须是独立代理节点"));
+    }
+    nodes.iter_mut().find(|n| n["tag"] == landing).unwrap()["detour"] = json!(transit);
+    singbox_compiler::source::validate_graph(&nodes)
+        .map_err(|_| invalid("中转与落地形成循环，请更换节点。"))
+}
+
+fn scope(doc: &Value, landing: &str, group: &str, changing: bool) -> RouteResult<()> {
+    if node(doc, group).is_none_or(|g| {
+        g["type"] != "selector"
+            || !g["outbounds"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|m| m == landing))
+    }) {
+        return Err(invalid("请明确选择包含该落地的目标策略组。"));
+    }
+    let conflicts =
+        singbox_compiler::chain_consumers(doc, if changing { landing } else { "" }, group);
+    if !conflicts.is_empty() {
+        return Err(invalid(&format!(
+            "链路还影响 {}，请拆分独立落地或取消。",
+            conflicts.join("、")
+        )));
+    }
+    Ok(())
+}
+
+async fn selections(api: &ClashApiClient) -> RouteResult<Selections> {
+    let groups = tokio::time::timeout(Duration::from_secs(2), api.get_proxies())
+        .await
+        .map_err(|_| invalid("回读策略组超时，请检查内核。"))??
+        .groups;
+    let mut result = Selections::new();
+    for g in groups.into_iter().filter(|g| g.is_selector()) {
+        let current = g.now.filter(|s| g.all.contains(s)).ok_or_else(stale)?;
+        if result.insert(g.name, current).is_some() {
+            return Err(stale());
+        }
+    }
+    Ok(result)
+}
+
+async fn checked_selections(api: &ClashApiClient, mode: RoutingMode) -> RouteResult<Selections> {
+    let expected = match mode {
+        RoutingMode::Rule => "rule",
+        RoutingMode::Global => "global",
+        RoutingMode::Direct => "direct",
+    };
+    let (groups, live) = tokio::try_join!(selections(api), async {
+        tokio::time::timeout(Duration::from_secs(2), api.current_mode())
+            .await
+            .map_err(|_| stale())?
+    })?;
+    if !live.eq_ignore_ascii_case(expected) {
+        return Err(stale());
+    }
+    Ok(groups)
+}
+
+struct Context {
+    preview: Preview,
+    doc: Value,
+    paths: VaultPaths,
+    settings: AppSettings,
+    api: Option<ClashApiClient>,
+}
+
+impl Orchestrator {
+    async fn chain_context(&self, id: &str) -> RouteResult<Context> {
+        let (stamp, paths, settings, api, tun, instance, raw, kind, overrides) = {
+            let g = self.data.read().await;
+            let k = g.active_kernel.as_ref();
+            if k.is_some_and(|k| k.profile_id != id) {
+                return Err(stale());
+            }
+            let kind = g.profile(id)?.source_kind;
+            let raw = std::fs::read_to_string(g.paths.profile_raw_path(id)).map_err(|_| stale())?;
+            (
+                refresh::stamp(&g, id)?,
+                g.paths.clone(),
+                g.state.settings.clone(),
+                k.map(|k| k.api_client.clone()),
+                !matches!(g.snapshot.tun, TunState::Disabled),
+                g.snapshot.instance_id.clone(),
+                raw,
+                kind,
+                g.state.overrides.clone(),
+            )
+        };
+        let record: Option<Record> = vault::load_json_or_default(&journal(&paths))?;
+        let draft: Option<Draft> =
+            vault::load_json_or_default(&paths.profile_dir(id).join("chain-draft.json"))?;
+        let rules = settings.effective_chains(id);
+        let profile = id.to_owned();
+        let mut current = settings.clone();
+        let (mut doc, repair_only) = tokio::task::spawn_blocking(move || {
+            // Keep a repair path when a new override invalidates a previously saved binding.
+            let compile = |s: &AppSettings| {
+                singbox_compiler::compile_profile(&profile, &raw, kind, &overrides, s, None, None)
+            };
+            match compile(&current) {
+                Err(_) if current.profile_chains.remove(&profile).is_some() => {
+                    Ok::<_, RouteError>((compile(&current)?.compiled_json, true))
+                }
+                result => Ok((result?.compiled_json, false)),
+            }
+        })
+        .await
+        .map_err(|_| stale())??;
+        let layout = singbox_compiler::selection::Layout::from_config(&doc);
+        let selected = if let Some(api) = &api {
+            selections(api).await?
+        } else {
+            if !tun {
+                layout.restore_offline_topology(&mut doc);
+            }
+            Selections::new()
+        };
+        let owner = if let Some(r) = &record {
+            Some(self.data.read().await.profile(&r.profile)?.name.clone())
+        } else {
+            None
+        };
+        let recovery = record.as_ref().map(|r| {
+            let actual = settings
+                .profile_chains
+                .get(&r.profile)
+                .and_then(|m| m.get(&r.landing));
+            let state = if actual == r.before.as_ref() {
+                "before"
+            } else if actual == r.after.as_ref() {
+                "after"
+            } else {
+                "changed"
+            };
+            json!({
+                "profile": r.profile, "profile_name": owner, "group": r.group, "landing": r.landing,
+                "previous": r.previous, "expected": r.expected, "state": state,
+                "current": if r.profile==id {selected.get(&r.group)} else {None},
+                "before": r.before, "after": r.after,
+            })
+        });
+        let version = hex::encode(Sha256::digest(
+            serde_json::to_vec(&(
+                &stamp,
+                instance,
+                &doc,
+                repair_only,
+                &selected,
+                &record,
+                &draft,
+            ))
+            .map_err(|_| stale())?,
+        ));
+        let refs = singbox_compiler::chain_references(&doc);
+        // Keep reverse dependencies for conflict checks, but never offer an
+        // implementation selector as a relay or a scoped chain target.
+        let outbounds = doc["outbounds"].as_array().into_iter().flatten().filter_map(|n| {
+            let tag = n["tag"].as_str()?;
+            if layout.is_internal(tag) { return None; }
+            let kind = if tag == "GLOBAL" && layout.follow.is_some() {
+                Some("")
+            } else if layout.has_automatic(tag) {
+                Some("urltest")
+            } else {
+                n["type"].as_str()
+            };
+            Some(json!({
+                "refs":refs.get(tag),
+                "tag":tag, "type":kind, "detour":n["detour"].as_str(),
+                "outbounds":n["outbounds"].as_array().into_iter().flatten()
+                    .filter_map(Value::as_str).filter(|n| !layout.is_internal(n)).collect::<Vec<_>>(),
+            }))
+        }).collect();
+        // A disabled binding can outlive its selector or either endpoint. Its
+        // exact profile-local record remains removable while fully stopped.
+        let offline_removals = settings
+            .profile_chains
+            .get(id)
+            .into_iter()
+            .flatten()
+            .filter_map(|(landing, entry)| {
+                let rule = entry.rule.as_ref()?;
+                (api.is_none() && !tun && recovery.is_none() && (repair_only || !rule.enabled))
+                    .then(|| landing.clone())
+            })
+            .collect();
+        let preview = Preview {
+            version,
+            outbounds,
+            rules,
+            repair_only,
+            offline_removals,
+            draft,
+            recovery,
+            selections: selected,
+            running: api.is_some(),
+            tun,
+        };
+        Ok(Context {
+            preview,
+            doc,
+            paths,
+            settings,
+            api,
+        })
+    }
+
+    pub async fn chain_preview(&self, profile: &str) -> RouteResult<Preview> {
+        // Read-only previews never wait on the controller under the writer lock.
+        // The write path reproduces and compares the complete version under lock.
+        Ok(self.chain_context(profile).await?.preview)
+    }
+}
+
+pub(super) struct Reload<'a> {
+    record: &'a Record,
+    undo: bool,
+    expected: &'a Selections,
+}
+
+impl Reload<'_> {
+    pub(super) fn stage(&self, s: &mut AppSettings) {
+        let r = self.record;
+        let value = if self.undo { &r.before } else { &r.after };
+        let map = s.profile_chains.entry(r.profile.clone()).or_default();
+        if let Some(entry) = value {
+            map.insert(r.landing.clone(), entry.clone());
+        } else {
+            map.remove(&r.landing);
+        }
+        if map.is_empty() {
+            s.profile_chains.remove(&r.profile);
+        }
+    }
+
+    // Called after sing-box check and before the old process is stopped.
+    pub(super) async fn commit(&self, app: &Orchestrator, path: &Path) -> RouteResult<()> {
+        let r = self.record;
+        let (mut old, api) = {
+            let g = app.data.read().await;
+            let k = g
+                .active_kernel
+                .as_ref()
+                .filter(|k| k.profile_id == r.profile)
+                .ok_or_else(stale)?;
+            (read_doc(&k.config_path)?, k.api_client.clone())
+        };
+        let mut new = read_doc(path)?;
+        scope(&new, &r.landing, &r.group, true)?;
+        for doc in [&mut old, &mut new] {
+            let ob = doc["outbounds"]
+                .as_array_mut()
+                .and_then(|a| a.iter_mut().find(|n| n["tag"] == r.landing))
+                .and_then(Value::as_object_mut)
+                .ok_or_else(stale)?;
+            ob.remove("detour");
+            if let Some(api) = doc
+                .pointer_mut("/experimental/clash_api")
+                .and_then(Value::as_object_mut)
+            {
+                api.remove("external_controller");
+                api.remove("secret");
+            }
+        }
+        let mode = app.data.read().await.snapshot.routing_mode;
+        if old != new || checked_selections(&api, mode).await? != *self.expected {
+            return Err(stale());
+        }
+        app.data.write().await.edit_settings(|s| self.stage(s))?;
+        Ok(())
+    }
+}
+
+#[derive(Default, Debug, Serialize)]
+struct Verification {
+    host: Option<&'static str>,
+    http: Option<u16>,
+    control_http: Option<u16>,
+    path: Option<bool>,
+    control_independent: bool,
+    challenged: bool,
+}
+
+impl Verification {
+    fn result(&self) -> &'static str {
+        if !self.control_independent
+            || !matches!(self.control_http, Some(200..=299))
+            || self.path.is_none()
+        {
+            return "unverified";
+        }
+        if self.path == Some(false) || (!self.challenged && matches!(self.http, Some(500..=599))) {
+            return "failed";
+        }
+        if self.challenged || !matches!(self.http, Some(200..=299)) {
+            return "http_only";
+        }
+        "verified"
+    }
+}
+
+async fn check(
+    builder: reqwest::ClientBuilder,
+    api: &ClashApiClient,
+    port: u16,
+    host: &'static str,
+) -> Option<(u16, bool, Option<Vec<String>>)> {
+    let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).ok()?;
+    let client = builder
+        .no_proxy()
+        .proxy(proxy)
+        .timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(net_probe::PROBE_USER_AGENT)
+        .build()
+        .ok()?;
+    let response = client.head(format!("https://{host}/")).send().await.ok()?;
+    let path = link_monitor::response_chain(api, host, &response).await;
+    Some((
+        response.status().as_u16(),
+        response.headers().contains_key("cf-mitigated"),
+        path,
+    ))
+}
+
+async fn verify(
+    app: &Orchestrator,
+    api: ClashApiClient,
+    port: u16,
+    doc: Value,
+    group: String,
+    landing: String,
+) -> Verification {
+    let route = singbox_compiler::rule_lab::predictor(&doc);
+    let target = singbox_compiler::exit_protection::Service::ALL
+        .into_iter()
+        .map(|s| s.host())
+        .chain(["www.gstatic.com"])
+        .find(|host| {
+            route(
+                &RuleLabInput {
+                    target: host.to_string(),
+                    port: Some(443),
+                    network: "tcp".into(),
+                    process_name: None,
+                },
+                RoutingMode::Rule,
+            )
+            .final_outbound
+                == group
+        });
+    let Some(host) = target else {
+        return Verification::default();
+    };
+    let control = "www.cloudflare.com";
+    // Match target-path probing: a configured or still-applied private DNS
+    // suffix on either side disqualifies the pair, even over the mixed port.
+    if !app.can_verify_pair(host, control, port).await {
+        return Verification::default();
+    }
+    verify_pair(
+        &api,
+        port,
+        host,
+        control,
+        &group,
+        &landing,
+        reqwest::Client::builder,
+    )
+    .await
+}
+
+async fn verify_pair(
+    api: &ClashApiClient,
+    port: u16,
+    host: &'static str,
+    control: &'static str,
+    group: &str,
+    landing: &str,
+    builder: impl Fn() -> reqwest::ClientBuilder,
+) -> Verification {
+    let (target, control) = tokio::join!(
+        check(builder(), api, port, host),
+        check(builder(), api, port, control)
+    );
+    Verification {
+        host: Some(host),
+        http: target.as_ref().map(|r| r.0),
+        control_http: control.as_ref().map(|r| r.0),
+        challenged: target.as_ref().is_some_and(|r| r.1),
+        path: target
+            .and_then(|r| r.2)
+            .filter(|chain| chain.len() >= 2 && chain.iter().any(|n| n == group))
+            .map(|chain| chain.iter().any(|n| n == landing)),
+        control_independent: control.is_some_and(|r| {
+            !r.1 && r
+                .2
+                .is_some_and(|c| !c.iter().any(|n| n == group || n == landing))
+        }),
+    }
+}
+
+impl Orchestrator {
+    async fn can_verify_pair(&self, host: &str, control: &str, port: u16) -> bool {
+        let Ok((route, Some(active), [true, true])) =
+            self.public_probe_hosts([Some(host), Some(control)]).await
+        else {
+            return false;
+        };
+        let data = self.data.read().await;
+        active == port
+            && data.eval_route == route
+            && data.proxy_port() == Some(port)
+            && data.snapshot.tun_issue.is_none()
+            && data.check_ai_probe(None, Some(port)).is_ok()
+    }
+
+    async fn outcome(&self, status: &'static str, verification: Option<Verification>) -> Outcome {
+        Outcome {
+            status,
+            snapshot: self.get_snapshot().await,
+            verification,
+        }
+    }
+
+    pub async fn change_chain(&self, change: Change) -> RouteResult<Outcome> {
+        self.change_chain_with(change, |api, port, doc, group, landing| {
+            verify(self, api, port, doc, group, landing)
+        })
+        .await
+    }
+
+    async fn change_chain_with<F, Fut>(&self, c: Change, probe: F) -> RouteResult<Outcome>
+    where
+        F: FnOnce(ClashApiClient, u16, Value, String, String) -> Fut,
+        Fut: std::future::Future<Output = Verification>,
+    {
+        let _flight = self
+            .chain_lock
+            .try_lock()
+            .map_err(|_| invalid("链路操作进行中，请稍后刷新。"))?;
+        let op = self.op_lock.lock().await;
+        let Context {
+            preview,
+            doc,
+            paths,
+            settings,
+            api,
+        } = self.chain_context(&c.profile).await?;
+        if preview.version != c.version {
+            return Err(stale());
+        }
+        let file = journal(&paths);
+        let clear = || vault::save_json_atomic(&file, &Option::<Record>::None);
+        if c.action == Action::Acknowledge
+            && preview
+                .recovery
+                .as_ref()
+                .is_some_and(|r| r["profile"] == c.profile)
+        {
+            clear()?;
+            return Ok(self.outcome("acknowledged", None).await);
+        }
+        if preview.recovery.is_some() || c.action == Action::Acknowledge {
+            return Err(stale());
+        }
+        if preview.repair_only && c.action != Action::Remove {
+            return Err(stale());
+        }
+        let layout = singbox_compiler::selection::Layout::from_config(&doc);
+        if matches!(c.action, Action::Apply | Action::Draft)
+            && (layout.is_internal(&c.group)
+                || layout.has_automatic(&c.group)
+                || layout.is_internal(&c.transit)
+                || (layout.follow.is_some() && c.transit == "GLOBAL"))
+        {
+            return Err(stale());
+        }
+        let draft = paths.profile_dir(&c.profile).join("chain-draft.json");
+        if matches!(c.action, Action::Apply | Action::Draft) {
+            validate_pair(&doc, &c.landing, &c.transit)?;
+        }
+        if c.action == Action::Draft {
+            vault::save_json_atomic(
+                &draft,
+                &Draft {
+                    landing: c.landing,
+                    transit: c.transit,
+                },
+            )?;
+            return Ok(self.outcome("draft", None).await);
+        }
+        let activate = c.action == Action::Apply;
+        let old = preview
+            .rules
+            .iter()
+            .find(|r| r.landing_tag.trim() == c.landing);
+        if !activate && old.is_none_or(|r| r.transit_tag != c.transit) {
+            return Err(stale());
+        }
+        let before = settings
+            .profile_chains
+            .get(&c.profile)
+            .and_then(|m| m.get(&c.landing))
+            .cloned();
+        let same = activate && node(&doc, &c.landing).is_some_and(|n| n["detour"] == c.transit);
+        if preview.repair_only || (c.action == Action::Remove && c.group.is_empty()) {
+            if !preview.offline_removals.contains(&c.landing)
+                || before.as_ref().and_then(|b| b.rule.as_ref()) != old
+            {
+                return Err(stale());
+            }
+        } else {
+            scope(&doc, &c.landing, &c.group, !same)?;
+        }
+        let after = if same {
+            before.clone()
+        } else if c.action == Action::Remove
+            && !settings
+                .chain_proxies
+                .iter()
+                .any(|r| r.landing_tag.trim() == c.landing)
+        {
+            None
+        } else {
+            Some(ScopedChain {
+                group: c.group.clone(),
+                rule: (c.action != Action::Remove).then(|| ChainProxyRule {
+                    id: format!("chain-{}", c.landing),
+                    enabled: activate,
+                    landing_tag: c.landing.clone(),
+                    transit_tag: c.transit.clone(),
+                }),
+            })
+        };
+        let selected = preview.selections;
+        let previous = selected.get(&c.group).cloned().unwrap_or_default();
+        let expected = if activate {
+            c.landing.clone()
+        } else {
+            previous.clone()
+        };
+        let record = Record {
+            profile: c.profile,
+            group: c.group,
+            landing: c.landing,
+            before,
+            after,
+            previous,
+            expected,
+            version: c.version,
+        };
+        let r = &record;
+        let reload = Reload {
+            record: r,
+            undo: false,
+            expected: &selected,
+        };
+        let clear_draft = || {
+            if preview
+                .draft
+                .as_ref()
+                .is_some_and(|d| d.landing == r.landing && d.transit == c.transit)
+            {
+                vault::save_json_atomic(&draft, &Option::<Draft>::None)?;
+            }
+            Ok::<_, RouteError>(())
+        };
+        let Some(api) = api else {
+            // No controller to select against. Validate the actual compiled graph,
+            // but never queue a selection or restart a privileged TUN process.
+            let mut candidate = settings;
+            reload.stage(&mut candidate);
+            let (kind, overrides) = {
+                let g = self.data.read().await;
+                (
+                    g.profile(&r.profile)?.source_kind,
+                    g.state.overrides.clone(),
+                )
+            };
+            let raw = self.get_profile_raw(&r.profile).await?;
+            let id = r.profile.clone();
+            tokio::task::spawn_blocking(move || {
+                singbox_compiler::compile_profile(
+                    &id, &raw, kind, &overrides, &candidate, None, None,
+                )
+            })
+            .await
+            .map_err(|_| stale())??;
+            self.data.write().await.edit_settings(|s| reload.stage(s))?;
+            clear_draft()?;
+            return Ok(self
+                .outcome(
+                    if preview.tun {
+                        "tun_pending"
+                    } else if c.action == Action::Remove {
+                        "removed"
+                    } else {
+                        "pending"
+                    },
+                    None,
+                )
+                .await);
+        };
+        let mode = self.data.read().await.snapshot.routing_mode;
+        if preview.tun || r.previous.is_empty() || checked_selections(&api, mode).await? != selected
+        {
+            return Err(stale());
+        }
+        let runtime = read_doc(&paths.profile_runtime_path(&r.profile))?;
+        scope(&runtime, &r.landing, &r.group, !same)?;
+        if runtime["outbounds"] != doc["outbounds"] {
+            return Err(stale());
+        }
+        vault::save_json_atomic(&file, r)?;
+        if r.before != r.after
+            && let Err(e) = self
+                .switch_with_chain_locked(&r.profile, None, None, Some(&reload))
+                .await
+        {
+            let current = self.get_settings().await;
+            if current.profile_chains == settings.profile_chains {
+                clear()?;
+                return Err(e);
+            }
+            // A process failure may already have restored the prior kernel.
+            // Restore settings only with positive evidence of that configuration.
+            if e.rolled_back && self.read_selections().await.as_ref() == Some(&selected) {
+                let undo = Reload {
+                    undo: true,
+                    ..reload
+                };
+                self.data.write().await.edit_settings(|s| undo.stage(s))?;
+                clear()?;
+                return Ok(self.outcome("reload_restored", None).await);
+            }
+            return Ok(self.outcome("reload_unknown", None).await);
+        }
+        if self.read_selections().await.as_ref() != Some(&selected) {
+            return Ok(self.outcome("reload_mismatch", None).await);
+        }
+        if !activate {
+            clear()?;
+            clear_draft()?;
+            return Ok(self.outcome("updated", None).await);
+        }
+        let write = if r.previous != r.expected {
+            self.select_proxy_locked(&r.group, &r.expected).await
+        } else {
+            self.pause_manual_group(&r.group).await
+        };
+        let mut applied = selected.clone();
+        applied.insert(r.group.clone(), r.expected.clone());
+        let read = self.read_selections().await;
+        let Some(observed) = read else {
+            return Ok(self.outcome("read_failed", None).await);
+        };
+        if observed != applied {
+            if observed == selected
+                && write
+                    .as_ref()
+                    .is_err_and(|e| e.stage == FailureStage::SelectorRejected)
+            {
+                if r.before != r.after && !self.undo_chain(r, &selected, &selected).await {
+                    return Ok(self.outcome("rollback_failed", None).await);
+                }
+                clear()?;
+                return Ok(self.outcome("write_failed", None).await);
+            }
+            // A lost reply and unchanged selection do not prove a late PUT cannot arrive.
+            return Ok(self
+                .outcome(
+                    if write.is_err() {
+                        "write_unknown"
+                    } else {
+                        "mismatch"
+                    },
+                    None,
+                )
+                .await);
+        }
+        if write.is_err() && r.previous == r.expected {
+            return Ok(self.outcome("write_unknown", None).await);
+        }
+        let (version, route, api, port, actual, rule_mode) = {
+            let g = self.data.read().await;
+            let k = g.active_kernel.as_ref().ok_or_else(stale)?;
+            (
+                refresh::stamp(&g, &r.profile)?,
+                g.eval_route,
+                k.api_client.clone(),
+                k.mixed_port,
+                read_doc(&k.config_path)?,
+                g.snapshot.routing_mode == RoutingMode::Rule,
+            )
+        };
+        if !node(&actual, &r.landing).is_some_and(|n| n["detour"] == c.transit) {
+            return Ok(self.outcome("mismatch", None).await);
+        }
+        drop(op);
+        let evidence = if rule_mode {
+            tokio::select! {
+                biased;
+                _ = self.route_changed(route) => Verification::default(),
+                result = probe(api, port, actual, r.group.clone(), r.expected.clone()) => result,
+            }
+        } else {
+            Verification::default()
+        };
+        let _op = self.op_lock.lock().await;
+        if vault::load_json_or_default::<Option<Record>>(&file)?.as_ref() != Some(r)
+            || refresh::stamp(&*self.data.read().await, &r.profile).ok() != Some(version)
+            || self.read_selections().await.as_ref() != Some(&applied)
+        {
+            return Ok(self.outcome("superseded", Some(evidence)).await);
+        }
+        let mut result = evidence.result();
+        if result == "failed" {
+            if !self.undo_chain(r, &applied, &selected).await {
+                return Ok(self.outcome("rollback_failed", Some(evidence)).await);
+            }
+            result = "rolled_back";
+        }
+        clear()?;
+        clear_draft()?;
+        Ok(self
+            .outcome(
+                if write.is_err() && result == "verified" {
+                    "verified_after_error"
+                } else {
+                    result
+                },
+                Some(evidence),
+            )
+            .await)
+    }
+
+    async fn read_selections(&self) -> Option<Selections> {
+        let mode = self.data.read().await.snapshot.routing_mode;
+        checked_selections(&self.active_api_client().await.ok()?, mode)
+            .await
+            .ok()
+    }
+
+    async fn undo_chain(&self, r: &Record, applied: &Selections, selected: &Selections) -> bool {
+        if r.before != r.after
+            && self
+                .switch_with_chain_locked(
+                    &r.profile,
+                    None,
+                    None,
+                    Some(&Reload {
+                        record: r,
+                        undo: true,
+                        expected: applied,
+                    }),
+                )
+                .await
+                .is_err()
+        {
+            return false;
+        }
+        let current = self.read_selections().await;
+        if current.as_ref() == Some(selected) {
+            return true;
+        }
+        if current.as_ref() != Some(applied) {
+            return false;
+        }
+        let _ack = self.select_proxy_locked(&r.group, &r.previous).await;
+        self.read_selections().await.as_ref() == Some(selected)
+    }
+}

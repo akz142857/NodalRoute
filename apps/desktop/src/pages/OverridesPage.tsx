@@ -1,4 +1,5 @@
 import { isWindows } from "../platform";
+import { previewGroups } from "../proxyGroups";
 import { formatCompilationWarning, tr, useLanguage } from "../interface";
 import { RuleList } from "../components/RuleList";
 import { ManagedRules } from "../components/ManagedRules";
@@ -113,16 +114,18 @@ function extractAvailableProxyGroups(compiledJson: unknown): string[] {
   const outbounds = (compiledJson as { outbounds?: unknown }).outbounds;
   if (!Array.isArray(outbounds)) return [];
 
-  const groups: string[] = [];
+  const policies = [];
   for (const item of outbounds) {
     if (!item || typeof item !== "object") continue;
     const tag = (item as { tag?: unknown }).tag;
     const type = (item as { type?: unknown }).type;
     if (typeof tag !== "string" || typeof type !== "string") continue;
     if (type === "selector" || type === "urltest") {
-      groups.push(tag);
+      const all: string[] = Array.isArray(item.outbounds) ? item.outbounds : [];
+      policies.push({ name: tag, type, now: item.default ?? null, all });
     }
   }
+  const groups = previewGroups(policies).filter(g => !g.follow).map(g => g.name);
 
   groups.sort((a, b) => {
     const rank = (name: string) => {

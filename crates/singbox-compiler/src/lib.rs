@@ -1,4 +1,5 @@
 mod chain;
+pub use chain::{chain_consumers, chain_references};
 pub mod clash_translator;
 pub mod diff_and_guard;
 mod internal_dns;
@@ -11,6 +12,7 @@ pub use managed_dns::validate_dns_settings;
 pub mod js_sandbox;
 pub mod override_engine;
 pub mod rule_lab;
+pub mod selection;
 pub mod uri_parser;
 
 use core_model::profile::{TUN_IPV4, TUN_IPV6};
@@ -110,6 +112,15 @@ pub fn compile_profile(
         route.entry("rules").or_insert_with(|| json!([]));
     }
 
+    let mut scoped;
+    let settings = if settings.profile_chains.contains_key(profile_id) {
+        scoped = settings.clone();
+        scoped.chain_proxies = settings.effective_chains(profile_id);
+        &scoped
+    } else {
+        settings
+    };
+
     // Apply structured settings (log level, DNS override/FakeIP/Hosts, Sniff exclusions)
     apply_structured_settings(&mut doc, settings, &mut injected_rules)?;
 
@@ -188,6 +199,16 @@ pub fn compile_profile(
     // Keep private domains ahead of public resolvers even after subscription overrides.
     internal_dns::apply(&mut doc, &settings.dns_override.internal, &mut injected_rules)?;
 
+    // The kernel persists selector choices by tag. Profiles share the database
+    // file, so scope both selections and the existing DNS cache namespace.
+    if runtime.is_some()
+        && let Some(cache) = doc.pointer_mut("/experimental/cache_file").and_then(Value::as_object_mut)
+    {
+        let dns = cache.get("cache_id").and_then(Value::as_str).unwrap_or_default();
+        let id = hex::encode(Sha256::digest(format!("{profile_id}\0{dns}")));
+        cache.insert("cache_id".into(), json!(id));
+    }
+
     // A missing node, a cycle or a later override can invalidate a configured chain.
     // Check the final graph rather than reporting the user's intent as applied.
     if (source_kind != SourceKind::UriList
@@ -212,6 +233,19 @@ pub fn compile_profile(
             "Overrides cannot change pinned Hysteria2 or AnyTLS security settings",
         ));
     }
+    if let Some(local) = settings.profile_chains.get(profile_id) {
+        for (landing, entry) in local {
+            if let Some(rule) = entry.rule.as_ref().filter(|r| r.enabled) {
+                let consumers = chain_consumers(&doc, landing, &entry.group);
+                if rule.landing_tag != *landing || !consumers.is_empty()
+                    || !chain::applied(&doc, landing, &rule.transit_tag) {
+                    return Err(source::invalid(format!(
+                        "链路无法限定到 {}，请核对成员、覆写或共享引用 {}", entry.group, consumers.join("、")
+                    )));
+                }
+            }
+        }
+    }
     chain::check_result(&doc, &settings.chain_proxies, &mut warnings);
     if doc.get("outbounds").is_some() && diff_and_guard::verify_referential_integrity(&doc).is_err()
     {
@@ -219,6 +253,8 @@ pub fn compile_profile(
             "Unresolved outbound, DNS or rule reference",
         ));
     }
+    // Validate source references before creating any internal tags.
+    let generated_global = selection::install(&mut doc, &mut injected_rules)?;
     warnings.extend(diff_and_guard::schema_warnings(&doc));
 
     let provenance = diff_and_guard::build_rule_provenance(&doc, &default_origin, &injected_rules);
@@ -246,6 +282,7 @@ pub fn compile_profile(
     })?;
 
     Ok(CompilationOutput {
+        generated_global,
         compiled_json: doc,
         compiled_pretty,
         sha256,

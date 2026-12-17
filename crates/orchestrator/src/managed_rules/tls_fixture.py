@@ -9,6 +9,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def do_HEAD(self):
+        self.protocol_version = "HTTP/1.1"
+        self.close_connection = False
+        fail = self.headers.get("Host") == "profile.example.org" and Path("fail-head").exists()
+        self.send_response(503 if fail else 200)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_GET(self):
         path = self.path.split("?", 1)[0]
         if path in ("/start", "/nodes", "/other", "/slow"):

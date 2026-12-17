@@ -18,6 +18,7 @@ const sections = [
 export type ActivitySubtab = typeof sections[number][0];
 
 interface Props {
+  active: boolean;
   visible: boolean;
   onTabChange: (tab: ActivitySubtab) => void;
   session: string | null;
@@ -39,7 +40,7 @@ interface Props {
 }
 
 export const ActivityPage = memo(function ActivityPage({
-  visible, onTabChange, session, routingMode, conns, logs, profiles, activeProfileId, hideIp, onToggleHideIp, onSnapshotUpdate,
+  active, visible, onTabChange, session, routingMode, conns, logs, profiles, activeProfileId, hideIp, onToggleHideIp, onSnapshotUpdate,
   requestedSubtab, requestedProbeSection, navNonce, onRefresh, onClearLogs, onPanicReset, onNotify,
 }: Props) {
   useLanguage();
@@ -125,7 +126,7 @@ export const ActivityPage = memo(function ActivityPage({
         <Doctor visible={visible} onLeaks={() => openProbe("leaks")} onReset={onPanicReset} hideIp={hideIp} />
       )}
       {(visitedProbe || tab === "probe") && (
-        <Probe embedded visible={visible && tab === "probe"} activeProfileId={activeProfileId} onSnapshotUpdate={onSnapshotUpdate}
+        <Probe embedded active={active && tab === "probe"} visible={visible && tab === "probe"} activeProfileId={activeProfileId} onSnapshotUpdate={onSnapshotUpdate}
           hideIp={hideIp} onToggleHideIp={onToggleHideIp} initialSection={probe.section}
           initialIntelQuery={probe.query} navNonce={probe.nonce} onNotify={onNotify} />
       )}

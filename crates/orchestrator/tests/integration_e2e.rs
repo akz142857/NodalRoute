@@ -328,6 +328,8 @@ if (cmd === 'run') {{
       res.writeHead(200, {{ 'content-type': 'application/json' }});
       res.end(JSON.stringify({{
         proxies: {{
+          GLOBAL: {{ type: 'Fallback', now: groupName, all: [groupName, nodeName] }},
+          Auto: {{ type: 'URLTest', now: nodeName, all: [nodeName] }},
           [groupName]: {{ type: 'Selector', now: selected, all: [nodeName, 'direct'] }},
           [nodeName]: {{ type: 'VLESS', udp: true, alive: true, history: [{{ delay: 42 }}] }},
           direct: {{ type: 'Direct', udp: true, alive: true }}
@@ -483,6 +485,21 @@ async fn e2e_kernel_forwarding_cjk_api_rollback_and_crash_watchdog() {
     assert_eq!(unchanged.revision, before.revision);
     assert_eq!(orch.get_connections().await.unwrap().connections.len(), 1);
     assert_eq!(orch.get_connection_count().await.unwrap(), 1);
+    let choices = orch.get_proxies().await.unwrap();
+    let before = orch.get_snapshot().await.revision;
+    for (id, group, node) in [
+        (choices.controller_id.as_str(), "GLOBAL", "🇭🇰 香港 / 01"),
+        (&choices.controller_id, "Auto", "🇭🇰 香港 / 01"),
+        (&choices.controller_id, "🚀 节点选择", "unlisted"),
+        ("retired-controller", "🚀 节点选择", "direct"),
+    ] {
+        let error = orch
+            .select_proxy_for_controller(id, group, node)
+            .await
+            .unwrap_err();
+        assert_eq!(error.stage, core_model::FailureStage::SelectorRejected);
+        assert_eq!(orch.get_snapshot().await.revision, before);
+    }
     orch.select_proxy("🚀 节点选择", "🇭🇰 香港 / 01")
         .await
         .unwrap();
@@ -891,6 +908,68 @@ async fn real_sing_box_loopback_only() {
     assert!(!paths.recovery_ledger.exists());
 }
 
+#[tokio::test]
+#[ignore = "requires NODAL_ROUTE_TEST_SING_BOX and local loopback sockets"]
+async fn real_virtual_global_and_explicit_selector() {
+    use core_model::{FailureStage, KernelSource, RoutingMode};
+    use serde_json::json;
+    let tmp = TempDir::new().unwrap();
+    let app =
+        Orchestrator::open_with_paths(VaultPaths::from_root(tmp.path().into()).unwrap()).unwrap();
+    let binary = std::env::var("NODAL_ROUTE_TEST_SING_BOX").unwrap();
+    app.register_kernel("integration".into(), binary, KernelSource::CustomBinary)
+        .await
+        .unwrap();
+    let mut settings = app.get_settings().await;
+    settings.mixed_port = singbox_manager::allocate_loopback_port().unwrap();
+    settings.ai_core_stability = false;
+    app.update_settings(settings).await.unwrap();
+    let mut retired = None;
+    for target in ["Manual-Exit", "GLOBAL"] {
+        // First outbound is deliberately different from the global-mode route.
+        let doc = json!({
+            "outbounds":[
+                {"type":"selector","tag":"AI-Exit","outbounds":["A","B"]},
+                {"type":"selector","tag":target,"outbounds":["A","B"]},
+                {"type":"http","tag":"A","server":"127.0.0.1","server_port":10001},
+                {"type":"http","tag":"B","server":"127.0.0.1","server_port":10002}
+            ],
+            "route":{"final":"AI-Exit","rules":[{"clash_mode":"global","outbound":target}]}
+        });
+        let profile = app
+            .import_profile_text(target.into(), doc.to_string(), None)
+            .await
+            .unwrap();
+        app.start_or_reload_profile(&profile.id).await.unwrap();
+        app.set_routing_mode(RoutingMode::Global).await.unwrap();
+        let ps = app.get_proxies().await.unwrap();
+        assert_eq!(ps.global_outbound.as_deref(), Some(target));
+        let global = ps.groups.iter().find(|g| g.name == "GLOBAL").unwrap();
+        if let Some(old) = retired.as_deref() {
+            assert!(global.is_selector());
+            assert!(
+                app.select_proxy_for_controller(old, "AI-Exit", "B")
+                    .await
+                    .is_err()
+            );
+        } else {
+            assert_eq!(global.group_type, "Fallback");
+            let err = app.select_proxy("GLOBAL", "B").await.unwrap_err();
+            assert_eq!(err.stage, FailureStage::SelectorRejected);
+        }
+        app.select_proxy_for_controller(&ps.controller_id, target, "B")
+            .await
+            .unwrap();
+        let updated = app.get_proxies().await.unwrap();
+        for (group, expected) in [(target, "B"), ("AI-Exit", "A")] {
+            let g = updated.groups.iter().find(|g| g.name == group).unwrap();
+            assert_eq!(g.now.as_deref(), Some(expected));
+        }
+        retired = Some(ps.controller_id);
+        app.stop_kernel().await.unwrap();
+    }
+}
+
 /// Give each outbound tag a distinct loopback sink, including "direct".
 /// No listener forwards the CONNECT request or resolves its destination.
 #[tokio::test]
@@ -1074,7 +1153,9 @@ async fn real_settings_dns_sniff_chain_loopback() {
         transit_tag: "transit".into(),
         landing_tag: "landing".into(),
     }];
-    app.update_settings(settings).await.unwrap();
+    // A pre-upgrade vault with an existing global rule.
+    orchestrator::vault::save_json_atomic(&paths.settings_file, &settings).unwrap();
+    let app = Orchestrator::open_with_paths(paths.clone()).unwrap();
     let raw = json!({
         "inbounds":[
             {"type":"direct","tag":"resolver","network":"tcp","listen":"127.0.0.1","listen_port":dns_port,"override_address":"127.0.0.1","override_port":53},
@@ -1207,4 +1288,179 @@ async fn macos_coexistence_read_only() {
         before.iter().all(|s| after.contains(s)),
         "network state changed during observation"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires NODAL_ROUTE_TEST_SING_BOX and loopback sockets"]
+async fn real_independent_global_and_pinnable_urltest() {
+    use core_model::{KernelSource, RoutingMode};
+    use orchestrator::exit_protection::{Mode, Policy, Service};
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::{Duration, timeout};
+
+    async fn check_exit(port: u16, host: &str, expected: &TcpListener) {
+        timeout(Duration::from_secs(3), async {
+            let mut request = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            request
+                .write_all(
+                    format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n").as_bytes(),
+                )
+                .await
+                .unwrap();
+            loop {
+                let (mut conn, _) = expected.accept().await.unwrap();
+                let mut buf = [0; 1024];
+                let n = conn.read(&mut buf).await.unwrap();
+                // Native URLTest can also reach these sinks, but only for its
+                // own loopback URL. Never forward or resolve any request.
+                if String::from_utf8_lossy(&buf[..n]).starts_with(&format!("CONNECT {host}:443 ")) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("wrong exit for {host}"));
+    }
+    let a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let c = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tmp = TempDir::new().unwrap();
+    let app =
+        Orchestrator::open_with_paths(VaultPaths::from_root(tmp.path().into()).unwrap()).unwrap();
+    let binary = std::env::var("NODAL_ROUTE_TEST_SING_BOX").unwrap();
+    app.register_kernel("integration".into(), binary, KernelSource::CustomBinary)
+        .await
+        .unwrap();
+    let mut settings = app.get_settings().await;
+    settings.mixed_port = singbox_manager::allocate_loopback_port().unwrap();
+    let port = settings.mixed_port;
+    settings.sniff.enabled = false;
+    settings.ai_core_stability = false;
+    app.update_settings(settings).await.unwrap();
+    let policy = Policy {
+        mode: Mode::Confirm,
+        ..Policy::default()
+    };
+    app.set_exit_protection(policy.clone(), app.exit_protection().await.revision, false)
+        .await
+        .unwrap();
+    let raw = json!({
+        "outbounds":[
+            {"type":"selector","tag":"Manual-Exit","outbounds":["A","B"]},
+            {"type":"selector","tag":"AI-Exit","outbounds":["A","B"]},
+            {"type":"urltest","tag":"自动 / Auto","outbounds":["A","B"],"url":"http://127.0.0.1:1/check"},
+            {"type":"http","tag":"A","server":"127.0.0.1","server_port":a.local_addr().unwrap().port()},
+            {"type":"http","tag":"B","server":"127.0.0.1","server_port":b.local_addr().unwrap().port()},
+            {"type":"http","tag":"C","server":"127.0.0.1","server_port":c.local_addr().unwrap().port()}
+        ],
+        "route":{"final":"Manual-Exit","rules":[
+            {"domain":["api.openai.com"],"outbound":"AI-Exit"},
+            {"domain":["test.invalid"],"outbound":"自动 / Auto"}
+        ]}
+    });
+    let profile = app
+        .import_profile_text("wrapped".into(), raw.to_string(), None)
+        .await
+        .unwrap();
+    app.start_or_reload_profile(&profile.id).await.unwrap();
+    let ps = app.get_proxies().await.unwrap();
+    assert_eq!(ps.groups.len(), 4, "{:?}", ps.groups);
+    let auto = ps.groups.iter().find(|g| g.name == "自动 / Auto").unwrap();
+    let restore = auto.automatic.as_deref().unwrap();
+    assert_eq!(auto.now.as_deref(), Some(restore));
+    let global = ps.groups.iter().find(|g| g.name == "GLOBAL").unwrap();
+    assert_eq!(global.follow.as_deref(), Some("Manual-Exit"));
+    assert!(global.is_selector());
+    app.select_proxy("Manual-Exit", "B").await.unwrap();
+    app.select_proxy(&auto.name, "B").await.unwrap();
+    app.set_routing_mode(RoutingMode::Global).await.unwrap();
+    let status = app.exit_protection().await;
+    assert_eq!(status.applied, Some(policy.clone()));
+    app.allow_exit(status.route, Service::Claude).await.unwrap();
+    assert!(
+        app.select_proxy(global.automatic.as_ref().unwrap(), "B")
+            .await
+            .is_err()
+    );
+    assert!(app.select_proxy(&auto.name, "C").await.is_err());
+    assert!(app.exit_protection().await.lease.is_some());
+    app.select_proxy("GLOBAL", "C").await.unwrap();
+    assert!(app.exit_protection().await.lease.is_none());
+    check_exit(port, "api.openai.com", &c).await;
+    check_exit(port, "test.invalid", &c).await;
+    for restart in [false, true] {
+        if restart {
+            app.stop_kernel().await.unwrap();
+            app.start_or_reload_profile(&profile.id).await.unwrap();
+        }
+        app.set_routing_mode(RoutingMode::Rule).await.unwrap();
+        check_exit(port, "api.openai.com", &a).await;
+        check_exit(port, "test.invalid", &b).await;
+        check_exit(port, "other.invalid", &b).await;
+        let applied = app.get_proxies().await.unwrap();
+        for (group, expected) in [
+            ("Manual-Exit", "B"),
+            ("AI-Exit", "A"),
+            ("GLOBAL", "C"),
+            ("自动 / Auto", "B"),
+        ] {
+            let g = applied.groups.iter().find(|g| g.name == group).unwrap();
+            assert_eq!(
+                g.now.as_deref(),
+                Some(expected),
+                "{group}, restart={restart}"
+            );
+        }
+        assert_eq!(app.exit_protection().await.applied, Some(policy.clone()));
+    }
+    app.select_proxy(&auto.name, restore).await.unwrap();
+    app.select_proxy("GLOBAL", "Manual-Exit").await.unwrap();
+    let applied = app.get_proxies().await.unwrap();
+    let g = applied.groups.iter().find(|g| g.name == "GLOBAL").unwrap();
+    assert_eq!(g.effective.as_deref(), Some("B"));
+    assert_eq!(
+        applied
+            .groups
+            .iter()
+            .find(|g| g.name == auto.name)
+            .unwrap()
+            .now
+            .as_deref(),
+        Some(restore)
+    );
+    app.set_routing_mode(RoutingMode::Global).await.unwrap();
+    check_exit(port, "api.openai.com", &b).await;
+    assert_eq!(
+        app.get_profile_raw(&profile.id).await.unwrap(),
+        raw.to_string()
+    );
+
+    // A refreshed subscription drops the pinned global node and removes the
+    // Auto pin from that group's membership. Neither may become a direct exit.
+    app.select_proxy("GLOBAL", "C").await.unwrap();
+    app.select_proxy(&auto.name, "B").await.unwrap();
+    app.stop_kernel().await.unwrap();
+    let mut refreshed = raw;
+    refreshed["outbounds"].as_array_mut().unwrap().pop();
+    refreshed["outbounds"][2]["outbounds"] = json!(["A"]);
+    app.save_profile_raw(&profile.id, refreshed.to_string())
+        .await
+        .unwrap();
+    app.start_or_reload_profile(&profile.id).await.unwrap();
+    let ps = app.get_proxies().await.unwrap();
+    for (name, expect) in [
+        ("GLOBAL", "Manual-Exit"),
+        (&auto.name, restore),
+        ("Manual-Exit", "B"),
+        ("AI-Exit", "A"),
+    ] {
+        let g = ps.groups.iter().find(|g| g.name == name).unwrap();
+        assert_eq!(g.now.as_deref(), Some(expect), "{name}");
+    }
+    assert!(app.select_proxy("GLOBAL", "C").await.is_err());
+    assert!(app.select_proxy(&auto.name, "B").await.is_err());
+    assert_eq!(app.exit_protection().await.applied, Some(policy));
+    app.stop_kernel().await.unwrap();
 }

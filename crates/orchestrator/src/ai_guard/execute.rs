@@ -34,7 +34,7 @@ fn reserve(data: &OrchestratorData, path: &GuardPath) -> RouteResult<bool> {
     let cfg = &data.state.settings.ai_guard;
     let mut gate = Gate::read(data)?;
     let now = Utc::now();
-    if !cfg.enabled
+    if crate::chain::pending(&data.paths) || !cfg.enabled
         || !cfg.auto_switch
         || gate.authorized.as_ref() != Some(&path.group_id)
         || !gate.available(&path.group_id, now)

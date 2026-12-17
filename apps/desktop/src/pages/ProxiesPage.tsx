@@ -1,6 +1,7 @@
 import { tr, useLanguage } from "../interface";
 import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
+  Activity,
   AlignJustify,
   AlignLeft,
   ArrowUpDown,
@@ -24,6 +25,8 @@ import {
   X,
 } from "lucide-react";
 import type { ProxiesSnapshot, ProxyGroupInfo, ProxyNodeInfo, RoutingMode } from "../types";
+import { useRouteKey } from "../evalStore";
+import { isInventory, isProxyNode, isSelector, previewGroups, proxyGroups } from "../proxyGroups";
 import { api, formatError, hasAiLabel } from "../api";
 import { copyTextToClipboard } from "../utils/clipboard";
 import { ContextMenu, type ContextMenuItem } from "../components/ContextMenu";
@@ -64,17 +67,6 @@ function loadViewPrefs(): ProxyViewPrefs {
   }
 }
 
-function isHiddenSystemGroup(group: ProxyGroupInfo, routingMode: RoutingMode): boolean {
-  const upper = group.name.toUpperCase();
-  if (upper === "GLOBAL") {
-    return routingMode !== "global";
-  }
-  if (upper === "DIRECT" || upper === "REJECT" || upper === "COMPATIBLE" || upper === "PASS") {
-    return true;
-  }
-  return group.name.startsWith(".") || group.name.startsWith("_");
-}
-
 function formatProtocolLabel(raw?: string | null): string {
   if (!raw) return "Selector";
   const low = raw.toLowerCase();
@@ -95,6 +87,7 @@ function formatProtocolLabel(raw?: string | null): string {
 }
 
 interface Props {
+  visible: boolean;
   session: string | null;
   kernelReady: boolean;
   routingMode: RoutingMode;
@@ -134,7 +127,7 @@ function extractStaticProxiesSnapshot(compiledJson: unknown): ProxiesSnapshot {
       groups.push({
         name: item.tag,
         type: item.type,
-        now: item.default ?? item.outbounds[0] ?? null,
+        now: item.default ?? null,
         all: item.outbounds.filter((m): m is string => typeof m === "string"),
       });
     } else {
@@ -145,7 +138,7 @@ function extractStaticProxiesSnapshot(compiledJson: unknown): ProxiesSnapshot {
         delay_ms: null,
         alive: null,
       };
-      if (item.type !== "direct" && item.type !== "block" && item.type !== "dns") {
+      if (isProxyNode(item.type)) {
         standaloneTags.push(item.tag);
       }
     }
@@ -160,7 +153,8 @@ function extractStaticProxiesSnapshot(compiledJson: unknown): ProxiesSnapshot {
     });
   }
 
-  return { groups, nodes };
+  const policies = previewGroups(groups);
+  return { groups: policies, nodes, global_outbound: policies.find(g => g.follow)?.name };
 }
 
 function modeLabel(mode: RoutingMode): string {
@@ -170,6 +164,7 @@ function modeLabel(mode: RoutingMode): string {
 }
 
 export const ProxiesPage: React.FC<Props> = React.memo(({
+  visible: pageVisible,
   session,
   kernelReady,
   routingMode,
@@ -184,6 +179,11 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
   onNotify,
 }) => {
   useLanguage();
+  const routeKey = useRouteKey();
+  const selecting = useRef<string | null>(null);
+  const [switching, setSwitching] = useState<{ group: string; node: string } | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [testingNodes, setTestingNodes] = useState<Set<string>>(() => new Set());
   const [data, setData] = useState<ProxiesSnapshot | null>(null);
   const [previewData, setPreviewData] = useState<ProxiesSnapshot | null>(null);
   const [groupFilters, setGroupFilters] = useState<Record<string, string>>({});
@@ -332,9 +332,19 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
     const version = ++loadVersion.current;
     try {
       const result = await api.getProxies();
-      if (version === loadVersion.current && session === currentSession.current) setData(result);
+      if (version !== loadVersion.current || session !== currentSession.current) return;
+      setLoadFailed(false);
+      setData(result);
+      return result;
     } catch (e) {
-      if (version === loadVersion.current) onNotify(formatError(e));
+      if (version === loadVersion.current && session === currentSession.current) {
+        // A failed read can mean the serving controller lost its verified
+        // plan. Never leave previously confirmed choices actionable.
+        setData(null);
+        setMenu(null);
+        setLoadFailed(true);
+        onNotify(formatError(e));
+      }
     }
   };
 
@@ -343,41 +353,53 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
     const version = ++loadVersion.current;
     try {
       const out = await api.previewCompile(activeProfileId);
-      if (version === loadVersion.current) setPreviewData(extractStaticProxiesSnapshot(out.compiled_json));
+      if (version === loadVersion.current) {
+        setLoadFailed(false);
+        setPreviewData(extractStaticProxiesSnapshot(out.compiled_json));
+      }
     } catch (e) {
-      if (version === loadVersion.current) onNotify(formatError(e));
+      if (version === loadVersion.current) {
+        setLoadFailed(true);
+        onNotify(formatError(e));
+      }
     }
   };
 
   useEffect(() => {
     setData(null);
+    setLoadFailed(false);
+    setTestingNodes(new Set());
     setPreviewData(null);
     setTimedOutNodes({});
     setMenu(null);
     setTestingGroup(null);
-    if (session) void loadLive();
-    else void loadPreview();
+    selecting.current = null;
+    setSwitching(null);
+    if (!session) void loadPreview();
     return () => { loadVersion.current++; };
   }, [session, activeProfileId]);
 
+  // A retained tab must also reflect tray changes, automatic switches and rollbacks.
+  useEffect(() => {
+    setMenu(null);
+    if (pageVisible && session && !selecting.current) void loadLive();
+  }, [pageVisible, session, activeProfileId, routeKey]);
+
+  // Native URLTest updates its choice without sending a route-change event.
+  const trackingAuto = data?.groups.some(g => g.automatic && g.now === g.automatic);
+  useEffect(() => {
+    if (!pageVisible || !session || !trackingAuto) return;
+    const timer = window.setInterval(() => {
+      if (!selecting.current && document.visibilityState === "visible") void loadLive();
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [pageVisible, session, trackingAuto]);
+
   const effectiveData = kernelReady ? data : previewData;
-
-  const { visibleGroups, hiddenGroupCount } = useMemo(() => {
-    const allGroups = effectiveData?.groups ?? [];
-    if (viewPrefs.showHiddenGroups) {
-      return { visibleGroups: allGroups, hiddenGroupCount: 0 };
-    }
-    const nonHidden = allGroups.filter((g) => !isHiddenSystemGroup(g, routingMode));
-    if (nonHidden.length === 0 && allGroups.length > 0) {
-      // Never leave the user with an empty screen if all groups are system groups
-      return { visibleGroups: allGroups, hiddenGroupCount: 0 };
-    }
-    return {
-      visibleGroups: nonHidden,
-      hiddenGroupCount: allGroups.length - nonHidden.length,
-    };
-  }, [effectiveData, viewPrefs.showHiddenGroups, routingMode]);
-
+  const { visibleGroups, primary, policyCount, hiddenGroupCount, manualGroups, hiddenMembers } = useMemo(
+    () => proxyGroups(effectiveData, routingMode, viewPrefs.showHiddenGroups),
+    [effectiveData, routingMode, viewPrefs.showHiddenGroups],
+  );
   const hasCustomViewPrefs =
     viewPrefs.showHiddenGroups ||
     viewPrefs.hideUnavailableNodes ||
@@ -387,7 +409,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
   const totalUniqueNodes = useMemo(() => {
     if (!effectiveData) return 0;
     return Object.values(effectiveData.nodes).filter(
-      (n) => n.type !== "direct" && n.type !== "block" && n.type !== "dns",
+      (n) => isProxyNode(n.type),
     ).length;
   }, [effectiveData]);
 
@@ -413,18 +435,33 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
     return false;
   };
 
-  const handleSelect = async (group: string, node: string) => {
-    if (!ensureKernelForAction()) return;
+  const handleSelect = async (group: ProxyGroupInfo, node: string) => {
+    if (!session || session !== currentSession.current || selecting.current ||
+        !isSelector(group) || !data?.controller_id) return;
+    selecting.current = session;
+    setSwitching({ group: group.name, node });
     try {
-      await api.selectProxy(group, node);
-      await loadLive();
+      await api.selectProxy(data.controller_id, group.name, node);
+      const latest = await loadLive();
+      if (latest && (latest.controller_id !== data.controller_id ||
+          latest.groups.find(g => g.name === group.name)?.now !== node)) {
+        onNotify(tr("未能确认节点切换，请刷新策略组并检查当前节点。"));
+      }
     } catch (e) {
+      if (session !== currentSession.current) return;
       onNotify(formatError(e));
+      await loadLive();
+    } finally {
+      if (selecting.current === session) {
+        selecting.current = null;
+        setSwitching(null);
+      }
     }
   };
 
   const handleTestSingle = async (nodeName: string) => {
-    if (!ensureKernelForAction()) return;
+    if (!ensureKernelForAction() || testingNodes.has(nodeName)) return;
+    setTestingNodes(prev => new Set(prev).add(nodeName));
     try {
       const ms = await api.testProxyDelay(nodeName);
       if (currentSession.current !== session) return;
@@ -434,6 +471,14 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
       if (currentSession.current !== session) return;
       setTimedOutNodes((prev) => ({ ...prev, [nodeName]: true }));
       onNotify(formatError(err));
+    } finally {
+      if (currentSession.current === session) {
+        setTestingNodes(prev => {
+          const next = new Set(prev);
+          next.delete(nodeName);
+          return next;
+        });
+      }
     }
   };
 
@@ -453,19 +498,22 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
       });
       await loadLive();
     } catch (err) {
-      onNotify(formatError(err));
+      if (currentSession.current === session) onNotify(formatError(err));
     } finally {
       if (currentSession.current === session) setTestingGroup(null);
     }
   };
 
-  const locateCurrent = (groupName: string, activeNode: string | null) => {
+  const revealNode = (groupName: string, activeNode: string | null) => {
     setCollapsed((prev) => ({ ...prev, [groupName]: false }));
+    setGroupFilters((prev) => ({ ...prev, [groupName]: "" }));
     if (!activeNode) return;
     requestAnimationFrame(() => {
-      document
-        .getElementById(`node-${groupName}-${activeNode}`)
-        ?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      const row = document.getElementById(JSON.stringify([groupName, activeNode]));
+      row?.querySelector<HTMLButtonElement>("button[aria-pressed]")?.focus({ preventScroll: true });
+      const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      row?.scrollIntoView({ behavior: reduceMotion ? "instant" : "smooth", block: "center" });
+      if (!reduceMotion) row?.animate([{ backgroundColor: "var(--ds-control-bg)" }, {}], 900);
     });
   };
 
@@ -500,10 +548,12 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
           <h1 className="text-[20px] font-semibold tracking-tight">{tr("策略组与节点")}</h1>
           <p className="mt-0.5 text-[12px] text-[var(--ds-text-secondary)] tabular-nums">
             {effectiveData
-              ? tr("{0} 个策略组{1} · {2} 个出站节点", visibleGroups.length, hiddenGroupCount > 0 ? tr("（已隐藏 {0} 个）", hiddenGroupCount) : "", totalUniqueNodes)
-              : tr("加载配置中...")}
+              ? tr("{0} 个策略组{1} · {2} 个出站节点", policyCount, hiddenGroupCount > 0 ? tr("（已隐藏 {0} 个）", hiddenGroupCount) : "", totalUniqueNodes)
+              : loadFailed ? tr("节点列表加载失败，请点击刷新重试。") : tr("加载配置中...")}
             {" · "}
             {modeLabel(routingMode)}
+            {kernelReady && routingMode === "global" && data?.global_outbound && !primary &&
+              <> · {tr("全局出口 · {0}", data.global_outbound)}</>}
             {!kernelReady && tr(" · 静态预览")}
           </p>
         </div>
@@ -728,7 +778,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
               </div>
               <p className="mt-0.5 text-[11.5px] text-[var(--ds-text-secondary)]">
                 {hasKernel
-                  ? tr("当前展示配置静态节点预览，启动后即可实时切换策略组并批量测速。")
+                  ? tr("启动代理后可测速，并在手动选择组中切换节点。")
                   : tr("节点切换与测速需要 sing-box 内核支持，可一键下载官方最新版或手动指定路径。")}
               </p>
             </div>
@@ -785,6 +835,27 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
               : viewPrefs.sortMode;
             const isSortedByDelay = groupSortMode === "delay";
             const isAiGroup = hasAiLabel(group.name);
+            const ungrouped = group.type === "Ungrouped";
+            const inventory = ungrouped || isInventory(group);
+            const generated = !!group.follow;
+            const title = ungrouped ? tr("其他节点") : inventory ? tr("全部节点")
+              : generated ? tr("全局代理") : group.name;
+            const selectable = kernelReady && isSelector(group);
+            const auto = group.type.toLowerCase() === "urltest" || !!group.automatic;
+            const follow = group.follow && !effectiveData.nodes[group.follow] ? group.follow : null;
+            const current = group.effective || (group.now === group.automatic ? null : group.now);
+            const readOnly = kernelReady && !selectable;
+            const behavior = ungrouped ? tr("全局模式下可选")
+              : inventory ? tr("仅测速")
+              : generated && group !== primary ? tr("全局模式下生效")
+              : group.automatic && kernelReady ? group.now === group.automatic ? tr("自动选择")
+                : follow && group.now === follow ? tr("跟随 {0}", follow) : tr("已固定")
+              : auto ? tr("自动选择 · 延迟优先")
+              : isSelector(group) ? tr("手动选择") : tr("只读");
+            const strategies = [group.automatic, follow].filter((s): s is string => !!s);
+            const members = group.all.filter(n => !strategies.includes(n));
+            const choiceLabel = (name: string) => name === group.automatic ? tr("自动选择")
+              : name === follow ? tr("跟随 {0}", name) : name;
 
             const isNodeUnavailable = (nodeName: string) => {
               if (!kernelReady) return false;
@@ -798,7 +869,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
               );
             };
 
-            const textFiltered = group.all.filter((n) => n.toLowerCase().includes(filterText));
+            const textFiltered = members.filter((n) => n.toLowerCase().includes(filterText));
             const availFiltered = viewPrefs.hideUnavailableNodes
               ? textFiltered.filter((n) => n === group.now || !isNodeUnavailable(n))
               : textFiltered;
@@ -810,7 +881,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
               return ms != null && ms > 0 ? ms : Number.MAX_SAFE_INTEGER - 1;
             };
 
-            const visible =
+            const sorted =
               groupSortMode === "delay"
                 ? [...availFiltered].sort((a, b) => delayRank(a) - delayRank(b))
                 : groupSortMode === "name"
@@ -819,18 +890,21 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                     )
                   : availFiltered;
 
+            const visible = [...strategies.filter(n => choiceLabel(n).toLowerCase().includes(filterText)), ...sorted];
             const isCompact = viewPrefs.infoMode === "compact";
 
             return (
               <section
                 key={group.name}
-                aria-label={group.name}
+                id={`proxy-group-${group.name}`}
+                aria-label={title}
                 className="hig-card overflow-hidden rounded-2xl"
               >
                 {/* Refined Apple Group Header */}
                 <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
                   <button
                     type="button"
+                    aria-expanded={!isCollapsed}
                     onClick={() => setCollapsed((p) => ({ ...p, [group.name]: !isCollapsed }))}
                     className="flex min-w-0 flex-1 items-center gap-3 text-left active:scale-100!"
                   >
@@ -841,7 +915,11 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                           : "bg-[var(--ds-accent)]/14 text-[var(--ds-accent)]"
                       }`}
                     >
-                      {isAiGroup ? (
+                      {inventory || generated ? (
+                        <Globe className="h-3.5 w-3.5" />
+                      ) : auto ? (
+                        <Activity className="h-3.5 w-3.5" />
+                      ) : isAiGroup ? (
                         <Sparkles className="h-3.5 w-3.5" />
                       ) : (
                         <SlidersHorizontal className="h-3.5 w-3.5" />
@@ -851,21 +929,24 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="truncate text-[14px] font-semibold tracking-[-0.01em]">
-                          {group.name}
+                          {title}
                         </span>
-                        {kernelReady && group.now ? (
+                        {group === primary && !generated && (
+                          <span className="text-[11px] font-semibold text-[var(--ds-accent)]">{tr("全局出口")}</span>
+                        )}
+                        {kernelReady && current ? (
                           <span className="inline-flex max-w-[180px] items-center gap-1.5 truncate rounded-full bg-[var(--ds-accent)]/12 px-2 py-0.5 text-[11px] font-medium text-[var(--ds-accent)]">
                             <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--ds-accent)]" />
-                            <span className="truncate">{group.now}</span>
+                            <span className="truncate">{current}</span>
                           </span>
-                        ) : (
+                        ) : !kernelReady && (
                           <span className="rounded-full bg-black/5 px-2 py-0.5 text-[10.5px] text-[var(--ds-text-secondary)] dark:bg-white/8">
                             {tr("静态预览")}
                           </span>
                         )}
                       </div>
                       <div className="mt-0.5 text-[11px] text-[var(--ds-text-secondary)] tabular-nums">
-                        {formatProtocolLabel(group.type)} · {visible.length}{tr(" 个节点")}
+                        {behavior} · {sorted.length}{tr(" 个节点")}
                         {hiddenUnavailableCount > 0 && tr("（已隐藏 {0} 个不可用）", hiddenUnavailableCount)}
                       </div>
                     </div>
@@ -898,12 +979,14 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                       </div>
                     )}
 
-                    <button
+                    {kernelReady && <button
                       type="button"
-                      disabled={testingGroup === group.name || !kernelReady}
-                      onClick={() => handleTestGroup(group.name, group.all)}
+                      disabled={testingGroup !== null}
+                      onClick={() => handleTestGroup(group.name, members)}
                       className="hig-bezel inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-[11.5px] font-medium disabled:opacity-40"
-                      title={tr("测试整组节点延迟")}
+                      title={testingGroup !== null && testingGroup !== group.name
+                        ? tr("正在测试「{0}」，请等待测速结束。", testingGroup)
+                        : tr("测试整组节点延迟")}
                     >
                       <Gauge
                         className={`h-3.5 w-3.5 text-[var(--ds-accent)] ${
@@ -911,7 +994,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                         }`}
                       />
                       {testingGroup === group.name ? tr("测速中") : tr("测速")}
-                    </button>
+                    </button>}
 
                     <div className="inline-flex h-7 items-center rounded-lg border border-[var(--ds-separator)] bg-[var(--ds-control-bg)] p-0.5">
                       <button
@@ -945,15 +1028,14 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                       >
                         <ArrowUpDown className="h-3.5 w-3.5" />
                       </button>
-                      <button
+                      {kernelReady && group.now && <button
                         type="button"
-                        disabled={!kernelReady}
-                        onClick={() => locateCurrent(group.name, group.now)}
+                        onClick={() => revealNode(group.name, group.now)}
                         className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)] disabled:opacity-35"
                         title={tr("定位当前选中节点")}
                       >
                         <Crosshair className="h-3.5 w-3.5" />
-                      </button>
+                      </button>}
                     </div>
 
                     <button
@@ -973,11 +1055,20 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
 
                 {/* Size-Aware Apple Node Bento Grid */}
                 {!isCollapsed && (
-                  <div className="border-t border-[var(--ds-separator)] p-3">
-                    <div className="hig-node-grid">
+                  <div className={`border-t border-[var(--ds-separator)] ${readOnly ? "px-4 py-1.5" : "p-3"}`}>
+                    <div className={`hig-node-grid ${readOnly ? "gap-x-6! gap-y-0!" : ""}`} role="list">
                       {visible.map((nodeName) => {
+                        const strategy = strategies.includes(nodeName);
+                        const displayName = choiceLabel(nodeName);
                         const info = effectiveData.nodes[nodeName];
                         const selected = kernelReady && group.now === nodeName;
+                        const pending = switching?.group === group.name && switching.node === nodeName;
+                        const owner = manualGroups.get(nodeName);
+                        const hiddenOnly = !owner && hiddenMembers.has(nodeName);
+                        const hint = ungrouped ? tr("全局模式下可选")
+                          : owner ? tr("可在「{0}」中切换", owner)
+                          : hiddenOnly ? tr("可在显示选项中开启「显示隐藏代理组」。") : tr("未加入手动组");
+                        const testing = testingNodes.has(nodeName);
                         const unavailable = isNodeUnavailable(nodeName);
                         const delay = unavailable ? null : info?.delay_ms;
                         const hasDelay = delay != null && delay > 0;
@@ -1002,38 +1093,36 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
 
                         return (
                           <div
-                            id={`node-${group.name}-${nodeName}`}
+                            role="listitem"
+                            id={JSON.stringify([group.name, nodeName])}
                             key={nodeName}
-                            role="button"
-                            tabIndex={0}
-                            onClick={() => handleSelect(group.name, nodeName)}
-                            onKeyDown={(e) => {
-                              if (e.target !== e.currentTarget || e.nativeEvent.isComposing || e.keyCode === 229 || e.repeat) return;
-                              if (e.key === "Enter" || e.key === " ") {
-                                e.preventDefault();
-                                handleSelect(group.name, nodeName);
-                              }
-                            }}
+                            title={readOnly ? `${nodeName} · ${hint}` : undefined}
                             onContextMenu={(e) => {
                               e.preventDefault();
+                              if (strategy) return;
                               setMenu({
                                 x: e.clientX,
                                 y: e.clientY,
                                 items: [
-                                  {
+                                  ...(selectable && !switching ? [{
                                     id: "select",
                                     label: tr("切换到此节点"),
-                                    onSelect: () => handleSelect(group.name, nodeName),
-                                  },
-                                  {
+                                    onSelect: () => handleSelect(group, nodeName),
+                                  }] : []),
+                                  ...(readOnly && owner && (!viewPrefs.hideUnavailableNodes || !unavailable) ? [{
+                                    id: "reveal",
+                                    label: tr("在「{0}」中显示", owner),
+                                    onSelect: () => revealNode(owner, nodeName),
+                                  }] : []),
+                                  ...(kernelReady && !testing ? [{
                                     id: "delay",
                                     label: tr("测试节点延迟"),
                                     onSelect: () => handleTestSingle(nodeName),
-                                  },
+                                  }] : []),
                                   {
                                     id: "copy",
                                     label: tr("复制节点名称"),
-                                    separatorBefore: true,
+                                    separatorBefore: kernelReady,
                                     onSelect: () => {
                                       void copyTextToClipboard(
                                         nodeName,
@@ -1045,105 +1134,78 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                                 ],
                               });
                             }}
-                            className={`group rounded-xl px-3.5 transition ${
+                            className={`relative transition ${readOnly ? "" : "rounded-xl px-3.5"} ${
                               isCompact
                                 ? "flex h-[42px] items-center justify-between gap-2.5"
                                 : "flex min-h-[60px] flex-col justify-center gap-1.5 py-2.5"
                             } ${
-                              selected
-                                ? "bg-[var(--ds-accent)]/14 ring-1 ring-[var(--ds-accent)]/65"
-                                : "border border-[var(--ds-separator)] bg-[var(--ds-surface)]/80 hover:border-[var(--ds-text-secondary)]/30 hover:bg-[var(--ds-surface)]"
+                              !selectable
+                                ? readOnly ? "" : "bg-[var(--ds-control-bg)]/50"
+                                : selected
+                                  ? "bg-[var(--ds-accent)]/14 ring-1 ring-[var(--ds-accent)]/65"
+                                  : "border border-[var(--ds-separator)] bg-[var(--ds-surface)]/80 hover:border-[var(--ds-text-secondary)]/30 hover:bg-[var(--ds-surface)]"
                             }`}
                           >
-                            {isCompact ? (
-                              <>
-                                <div className="flex min-w-0 flex-1 items-center gap-2">
-                                  {selected && (
-                                    <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-[var(--ds-accent)] text-white">
-                                      <Check className="h-2.5 w-2.5 stroke-[3]" />
-                                    </span>
-                                  )}
-                                  <span
-                                    className={`truncate text-[13px] tracking-[-0.01em] ${
-                                      selected
-                                        ? "font-semibold text-[var(--ds-text-primary)]"
-                                        : "font-medium"
-                                    }`}
-                                  >
-                                    {nodeName}
-                                  </span>
-                                </div>
-
-                                {kernelReady ? (
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      handleTestSingle(nodeName);
-                                    }}
-                                    className={`mono ml-auto shrink-0 rounded-md px-1.5 py-0.5 text-right text-[12px] font-medium tabular-nums transition hover:bg-black/6 dark:hover:bg-white/10 ${delayTextClass}`}
-                                    title={tr("点击单独测速")}
-                                  >
-                                    {unavailable ? tr("超时") : hasDelay ? `${delay} ms` : tr("测速")}
-                                  </button>
-                                ) : (
-                                  <span className="mono ml-auto shrink-0 text-[11px] text-[var(--ds-text-secondary)]/55">
-                                    --
-                                  </span>
-                                )}
-                              </>
-                            ) : (
-                              <>
-                                <div className="flex min-w-0 items-center gap-2">
-                                  {selected && (
-                                    <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-[var(--ds-accent)] text-white">
-                                      <Check className="h-2.5 w-2.5 stroke-[3]" />
-                                    </span>
-                                  )}
-                                  <span
-                                    className={`truncate text-[13px] tracking-[-0.01em] ${
-                                      selected
-                                        ? "font-semibold text-[var(--ds-text-primary)]"
-                                        : "font-medium"
-                                    }`}
-                                  >
-                                    {nodeName}
-                                  </span>
-                                </div>
-
-                                <div className="flex items-center justify-between gap-2">
-                                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                                    <span className="mono rounded-md bg-black/6 px-1.5 py-0.5 text-[10px] font-medium text-[var(--ds-text-secondary)] dark:bg-white/10">
-                                      {formatProtocolLabel(info?.type)}
-                                    </span>
-                                    {info?.udp === true && (
-                                      <span className="mono rounded-md bg-black/5 px-1.5 py-0.5 text-[10px] text-[var(--ds-text-secondary)]/85 dark:bg-white/8">
-                                        udp
-                                      </span>
-                                    )}
-                                  </div>
-
-                                  {kernelReady ? (
-                                    <button
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        handleTestSingle(nodeName);
-                                      }}
-                                      className={`mono ml-auto inline-flex shrink-0 items-center gap-1.5 rounded-md px-1.5 py-0.5 text-right text-[11.5px] font-medium tabular-nums transition hover:bg-black/6 dark:hover:bg-white/10 ${delayTextClass}`}
-                                      title={tr("点击单独测速")}
-                                    >
-                                      <span className={`h-1.5 w-1.5 rounded-full ${dotClass}`} />
-                                      {unavailable ? tr("超时") : hasDelay ? `${delay} ms` : tr("测速")}
-                                    </button>
-                                  ) : (
-                                    <span className="mono ml-auto shrink-0 text-[11px] text-[var(--ds-text-secondary)]/55">
-                                      --
-                                    </span>
-                                  )}
-                                </div>
-                              </>
+                            {selectable && (
+                              <button
+                                type="button"
+                                className="absolute inset-0 rounded-xl"
+                                aria-label={displayName}
+                                aria-pressed={selected}
+                                aria-disabled={!!switching}
+                                onKeyDown={e => {
+                                  if ((e.key === "Enter" || e.key === " ") &&
+                                      (e.nativeEvent.isComposing || e.keyCode === 229 || e.repeat)) e.preventDefault();
+                                }}
+                                onClick={() => handleSelect(group, nodeName)}
+                              />
                             )}
+                            <div className="flex min-w-0 flex-1 items-center gap-2">
+                              {selected && selectable && (
+                                <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-[var(--ds-accent)] text-white">
+                                  <Check className="h-2.5 w-2.5 stroke-[3]" />
+                                </span>
+                              )}
+                              <div className="min-w-0">
+                                <div className={`truncate text-[13px] tracking-[-0.01em] ${selected
+                                  ? "font-semibold text-[var(--ds-text-primary)]" : "font-medium"}`}>
+                                  {displayName}
+                                </div>
+                              </div>
+                              {pending && (
+                                <span role="status" className="shrink-0 text-[11px] text-[var(--ds-accent)]">
+                                  {tr("切换中…")}
+                                </span>
+                              )}
+                            </div>
+
+                            {!strategy && <div className="flex items-center justify-between gap-2">
+                              {!isCompact && (
+                                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                                  <span className="mono rounded-md bg-black/6 px-1.5 py-0.5 text-[10px] font-medium text-[var(--ds-text-secondary)] dark:bg-white/10">
+                                    {formatProtocolLabel(info?.type)}
+                                  </span>
+                                  {info?.udp === true && (
+                                    <span className="mono rounded-md bg-black/5 px-1.5 py-0.5 text-[10px] text-[var(--ds-text-secondary)] dark:bg-white/8">
+                                      udp
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+                              {kernelReady && (
+                                <button
+                                  type="button"
+                                  disabled={testing}
+                                  onClick={() => handleTestSingle(nodeName)}
+                                  className={`relative mono ml-auto inline-flex shrink-0 items-center gap-1.5 rounded-md px-1.5 py-0.5 text-right font-medium tabular-nums transition hover:bg-black/6 dark:hover:bg-white/10 ${isCompact ? "text-[12px]" : "text-[11.5px]"} ${readOnly && !hasDelay && !unavailable ? "text-[var(--ds-accent)]" : delayTextClass}`}
+                                  aria-label={tr("测试「{0}」的延迟", nodeName)}
+                                  title={tr("点击单独测速")}
+                                >
+                                  {!isCompact && <span className={`h-1.5 w-1.5 rounded-full ${dotClass}`} />}
+                                  {testing ? tr("测速中") : unavailable ? tr("超时") : hasDelay ? `${delay} ms` : tr("测速")}
+                                </button>
+                              )}
+                            </div>}
                           </div>
                         );
                       })}
@@ -1163,7 +1225,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
           })}
       </div>
 
-      {effectiveData && effectiveData.groups.length === 0 && (
+      {effectiveData && visibleGroups.length === 0 && (
         <div className="hig-card rounded-2xl p-10 text-center text-[12px] text-[var(--ds-text-secondary)]">
           {tr("当前配置中未解析出可展示的策略组或代理节点，请前往「分流覆写」页检查编译后的 sing-box JSON 与告警。")}
         </div>

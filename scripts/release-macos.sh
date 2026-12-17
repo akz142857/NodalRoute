@@ -10,7 +10,8 @@ app="$stage/NodalRoute.app"
 src="$out/source"
 git diff --quiet HEAD -- scripts/release-macos.sh scripts/verify-macos.sh scripts/github-release.py scripts/update_package.py scripts/clean_build.py
 version=$(python3 -B scripts/github-release.py check)
-git diff --quiet HEAD -- "docs/releases/$version.md" apps/desktop/src-tauri/tauri.conf.json
+git diff --quiet HEAD -- "docs/releases/$version.md" "docs/releases/$version-windows.md" \
+  apps/desktop/src-tauri/tauri.conf.json apps/desktop/src-tauri/tauri.windows.conf.json scripts/windows-update.py
 file="NodalRoute_${version}_universal.dmg"
 dmg="$out/$file"
 

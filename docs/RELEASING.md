@@ -1,13 +1,13 @@
-# 发布 macOS 正式版
+# 同步发布 macOS 和 Windows 正式版
 
-发布使用受信任的 Mac 和 GitHub Actions。Mac 负责构建、Developer ID 签名和 [Apple 公证](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)。GitHub 验证同一提交的 CI、草稿与下载的磁盘映像，通过后才创建版本标签并公开 Latest Release。
+发布使用受信任的 Mac 和 GitHub Actions。Mac 负责构建、Developer ID 签名和 [Apple 公证](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)。Windows 安装包来自同一提交的 Windows installer 工作流。两个平台共用一份草稿，所有文件验证通过后才创建版本标签并公开 Latest Release。
 
 ## 准备
 
 - 使用 macOS、Xcode 26 或更新版本、Rust 1.95.0、Node 24、pnpm 10.32.1 和已登录的 GitHub CLI。安装两个 Rust 目标，运行 `rustup target add aarch64-apple-darwin x86_64-apple-darwin`。
 - 在钥匙串安装团队 `V49J3X8K3S` 的 Developer ID Application 证书及配对私钥。用 `security find-identity -v -p codesigning` 选择证书，把 40 位大写指纹设为 `APPLE_SIGNING_IDENTITY`。
 - 公证优先使用 `APPLE_NOTARY_PROFILE` 指定已配置的 notarytool 钥匙串配置。也支持在签名步骤设置 `APPLE_API_KEY_PATH`、`APPLE_API_KEY`（Key ID）和 `APPLE_API_ISSUER`。先用 `xcrun notarytool history --keychain-profile "$APPLE_NOTARY_PROFILE"` 核对访问权限。凭据保留在本机。不要把私钥、密码或环境文件提交到仓库或 Release。
-- 同步根 Cargo.toml、Cargo.lock、桌面 package.json 和 tauri.conf.json 的版本，准备 `docs/releases/<版本>.md`。在 main 推送全部发布改动。PR 和 main 推送都会运行 CI。只有 main 上对应提交的 CI 成功才允许发布。
+- 同步根 Cargo.toml、Cargo.lock、桌面 package.json 和 tauri.conf.json 的版本，准备 `docs/releases/<版本>.md` 和 `docs/releases/<版本>-windows.md`。在 main 推送全部发布改动。对应提交的 CI 和 Windows installer 均成功后才允许发布。
 - [Tauri 更新签名](https://v2.tauri.app/plugin/updater/)使用 NodalRoute 独立密钥。客户端公钥在 `apps/desktop/src-tauri/tauri.conf.json`。签名机默认读取 `~/.tauri/nodalroute.key`，也可用 `TAURI_SIGNING_PRIVATE_KEY_PATH` 指定文件。若私钥加密，仅在 sign 时提供 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。私钥权限设为 `0600`，另存加密备份。丢失旧私钥后，已安装客户端无法直接信任新密钥，需要重新分发 DMG。
 
 ## 执行
@@ -17,12 +17,15 @@
 ```sh
 ./scripts/release-macos.sh build
 ./scripts/release-macos.sh sign
+python3 -B scripts/github-release.py windows
+python3 -B scripts/windows-update.py "target/distribution/$(git rev-parse HEAD)"
 ./scripts/release-macos.sh stage
 ```
 
 1. build 只读取 HEAD 归档中的源码，用锁文件构建前端、两种架构的 Rust 发行版和原生图标。输出目录是 `target/distribution/<提交 SHA>/`。应用通过现有内核管理功能单独安装 sing-box。
 2. sign 对应用启用 Hardened Runtime 和安全时间戳，先提交应用 ZIP 并装订票据，再封装、签名、公证并装订 DMG。两次提交的 ID 和结果保存在输出目录。用同一份已装订的 Universal 应用生成 `NodalRoute.app.tar.gz`，签名绑定版本号。脚本挂载只读映像，验证双架构、团队、版本、源提交、Gatekeeper 和公证票据，逐文件对比更新包，使用客户端内置公钥在临时目录验签并替换测试应用。仅此步骤需要 Apple 凭据和更新私钥。
-3. stage 复核 main 与 CI，将 DMG、`NodalRoute.app.tar.gz`、`NodalRoute.app.tar.gz.sig`、`latest.json`、`SHA256SUMS` 上传到草稿，并[触发工作流](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)。Release 正文和清单的 notes 均取自同一份版本说明。GitHub 在 macOS 上重新下载五份文件并核验，独立发布任务再核对 main、CI、正文和所有文件的摘要。公开后核实标签、[Latest 清单](https://github.com/akz142857/NodalRoute/releases/latest/download/latest.json)和两种架构的版本化下载地址。
+3. windows 下载并校验 Windows x64 的 CI 产物，拒绝覆盖已有安装包。`windows-update.py` 使用同一把更新私钥签署安装包，生成独立的 `latest-windows.json` 和 `SHA256SUMS-windows`。更新签名与 Authenticode 代码签名相互独立。
+4. stage 比对 CI 安装包、用客户端公钥验签并复核磁盘映像，将两个平台的八个文件纳入总表 `SHA256SUMS`。九个文件共同上传到草稿，并[触发工作流](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)。GitHub 重新下载并核验全部文件，独立发布任务再核对 main、两项 CI、正文和所有文件的摘要。公开后核实标签、`latest.json`、`latest-windows.json` 和版本化下载地址。
 
 ## 构建文件清理
 

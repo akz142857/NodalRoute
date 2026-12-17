@@ -1,4 +1,4 @@
-"""Release a notarized Universal DMG and its signed Tauri update via a draft."""
+"""Publish both desktop installers and signed updates in a single verified draft."""
 import hashlib
 import json
 import os
@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import zipfile
 
 import update_package as updater
 
@@ -46,27 +47,65 @@ def version_check():
 
 def gate():
     require(api("git/ref/heads/main")["object"]["sha"] == revision, "main moved")
-    runs = api(f"actions/workflows/ci.yml/runs?branch=main&event=push&head_sha={revision}")
-    latest = next((r for r in runs["workflow_runs"] if r["head_sha"] == revision), None)
-    require(latest and latest["conclusion"] == "success", "CI must pass on this commit")
+    def passed_run(workflow):
+        runs = api(f"actions/workflows/{workflow}/runs?branch=main&event=push&head_sha={revision}")
+        latest = next((r for r in runs["workflow_runs"] if r["head_sha"] == revision), None)
+        require(latest and latest["conclusion"] == "success", f"{workflow} must pass on this commit")
+        return latest["id"]
+
+    passed_run("ci.yml")
+    run_id = passed_run("windows.yml")
     refs = api(f"git/matching-refs/tags/{tag}")
     require(not any(r["ref"] == f"refs/tags/{tag}" for r in refs), f"Tag {tag} already exists")
+    return run_id
 
 
-def checksums(digests):
-    return "".join(f"{digests[name]}  {name}\n" for name in payloads).encode()
+def windows_artifact(run_id):
+    artifacts = api(f"actions/runs/{run_id}/artifacts")["artifacts"]
+    matches = [a for a in artifacts if a["name"] == "NodalRoute-windows-x64" and not a["expired"]]
+    require(len(matches) == 1, "Expected one Windows installer artifact")
+    artifact = matches[0]
+    with tempfile.TemporaryDirectory() as directory:
+        archive = Path(directory) / "windows.zip"
+        with archive.open("wb") as dest:
+            subprocess.run(["gh", "api", f"repos/{REPO}/actions/artifacts/{artifact['id']}/zip"],
+                           stdout=dest, check=True)
+        require(artifact.get("digest") == "sha256:" + hashlib.sha256(archive.read_bytes()).hexdigest(),
+                "Windows artifact digest mismatch")
+        with zipfile.ZipFile(archive) as z:
+            require(z.namelist() == [installer] and 0 < z.getinfo(installer).file_size <= 256 * 1024 * 1024,
+                    "Unexpected Windows artifact contents")
+            return z.read(installer)
 
 
-def local_checksums(out):
-    return checksums({name: hashlib.sha256((out / name).read_bytes()).hexdigest() for name in payloads})
+def checksums(digests, names):
+    return "".join(f"{digests[name]}  {name}\n" for name in names).encode()
 
 
-def check_files(out):
-    sums = local_checksums(out)
+def local_checksums(out, names):
+    return checksums({name: hashlib.sha256((out / name).read_bytes()).hexdigest() for name in names}, names)
+
+
+def check_files(out, names):
+    sums = local_checksums(out, names)
     require((out / "SHA256SUMS").read_bytes() == sums, "Invalid release checksums")
     require((out / updater.MANIFEST).read_bytes() == updater.manifest(out, version, notes, REPO),
             "Update manifest does not match version, notes or signature")
     return hashlib.sha256(sums).hexdigest()
+
+
+def check_windows(out, run_id):
+    require((out / "SHA256SUMS-windows").read_bytes() == local_checksums(out, windows),
+            "Invalid Windows checksums")
+    require((out / installer).read_bytes() == windows_artifact(run_id),
+            "Installer differs from tested Windows artifact")
+    manifest = json.loads((out / "latest-windows.json").read_bytes())
+    signature = (out / (installer + ".sig")).read_text().strip()
+    expected = {"url": f"https://github.com/{REPO}/releases/download/{tag}/{installer}",
+                "signature": signature}
+    require(signature and manifest == {"version": version, "notes": windows_notes.read_text().strip(),
+                                       "platforms": {"windows-x86_64": expected}},
+            "Windows manifest mismatch")
 
 
 def validate_draft(release_id, digest):
@@ -80,17 +119,29 @@ def validate_draft(release_id, digest):
             and all(a["state"] == "uploaded" and re.fullmatch(r"sha256:[0-9a-f]{64}", a.get("digest") or "")
                     for a in assets), "Unexpected release assets")
     digests = {a["name"]: a["digest"].split(":")[1] for a in assets}
-    require(hashlib.sha256(checksums(digests)).hexdigest() == digests["SHA256SUMS"] == digest,
+    require(hashlib.sha256(checksums(digests, payloads)).hexdigest() == digests["SHA256SUMS"] == digest,
             "Draft assets changed")
     require((draft["body"] or "").replace("\r\n", "\n").strip() == notes.read_text().strip(),
             "Draft release notes changed")
     return {a["name"]: a["id"] for a in assets}
 
 
-def stage():
+def stage(run_id):
     dmg = out / filename
-    digest = check_files(out)
+    # Signing writes macOS-only checksums. A retried stage may already have combined them.
+    combined = local_checksums(out, payloads)
+    if (out / "SHA256SUMS").read_bytes() != combined:
+        check_files(out, mac)
+    check_windows(out, run_id)
+    env = dict(os.environ, NODALROUTE_UPDATE_DIR=str(out))
+    env.pop("NODALROUTE_TEST_PUBLIC_KEY", None)
+    subprocess.run(["cargo", "test", "--locked", "-p", "nodalroute-desktop",
+                    "updates::tests::signed_windows_installer", "--", "--ignored", "--exact"],
+                   env=env, check=True)
     subprocess.run(["scripts/verify-macos.sh", dmg, version, revision, out / updater.ARCHIVE], check=True)
+    (out / "SHA256SUMS.tmp").write_bytes(combined)
+    (out / "SHA256SUMS.tmp").replace(out / "SHA256SUMS")
+    digest = check_files(out, payloads)
     subprocess.run(["gh", "release", "create", tag, *(out / name for name in payloads),
                     out / "SHA256SUMS", "--repo", REPO, "--draft",
                     "--target", revision, "--title", f"NodalRoute {version}",
@@ -102,14 +153,15 @@ def stage():
                     "-f", f"release_id={rid}", "-f", f"sha256={digest}"], check=True)
 
 
-def verify(assets, digest):
+def verify(assets, digest, run_id):
     with tempfile.TemporaryDirectory() as directory:
         for name, asset_id in assets.items():
             with (Path(directory) / name).open("wb") as dest:
                 subprocess.run(["gh", "api", f"repos/{REPO}/releases/assets/{asset_id}",
                                 "-H", "Accept: application/octet-stream"], stdout=dest, check=True)
         downloaded = Path(directory)
-        require(check_files(downloaded) == digest, "Download mismatch")
+        require(check_files(downloaded, payloads) == digest, "Download mismatch")
+        check_windows(downloaded, run_id)
         # The verifier never executes the mounted release or needs a GitHub token.
         env = {k: v for k, v in os.environ.items() if k not in {"GH_TOKEN", "GITHUB_TOKEN"}}
         subprocess.run(["scripts/verify-macos.sh", downloaded / filename, version, revision,
@@ -136,29 +188,38 @@ if __name__ == "__main__":
     revision = command("git", "rev-parse", "HEAD")
     out = ROOT / "target" / "distribution" / revision
     notes = ROOT / "docs" / "releases" / f"{version}.md"
-    payloads = (filename, updater.ARCHIVE, updater.SIGNATURE, updater.MANIFEST)
+    mac = (filename, updater.ARCHIVE, updater.SIGNATURE, updater.MANIFEST)
+    installer = f"NodalRoute_{version}_x64-setup.exe"
+    windows = (installer, installer + ".sig", "latest-windows.json")
+    windows_notes = ROOT / "docs" / "releases" / f"{version}-windows.md"
+    payloads = (*mac, *windows, "SHA256SUMS-windows")
     if mode == "updater":
         updater.build(out, version, notes, REPO)
         sys.exit(0)
     if mode == "checksums":
-        sys.stdout.buffer.write(local_checksums(out))
+        sys.stdout.buffer.write(local_checksums(out, mac))
         sys.exit(0)
     if mode == "cleanup":
         from clean_build import clean_release
         require(args == [revision], "Release commit changed")
-        check_files(out)
+        check_files(out, mac if (out / "SHA256SUMS").read_bytes() == local_checksums(out, mac) else payloads)
         clean_release(revision)
         sys.exit(0)
-    gate()
-    if mode == "stage":
-        stage()
+    run_id = gate()
+    if mode == "windows":
+        data = windows_artifact(run_id)
+        out.mkdir(parents=True, exist_ok=True)
+        with (out / installer).open("xb") as dest:
+            dest.write(data)
+    elif mode == "stage":
+        stage(run_id)
     else:
         require(os.environ.get("GITHUB_SHA") == revision and os.environ.get("GITHUB_REPOSITORY") == REPO
                 and os.environ.get("GITHUB_REF") == "refs/heads/main", "Expected Actions on main")
         rid, digest = os.environ["RELEASE_ID"], os.environ["SUMS_SHA256"]
         assets = validate_draft(rid, digest)
         if mode == "verify":
-            verify(assets, digest)
+            verify(assets, digest, run_id)
         elif mode == "publish":
             publish(rid)
         else:

@@ -650,6 +650,9 @@ pub enum PathTarget {
 
 #[derive(Debug, Serialize)]
 pub struct TargetPath {
+    /// Same identity as the eval-state event, even if IPC responses overtake it.
+    pub instance_id: String,
+    pub route: u64,
     pub path: ObservedPath,
     pub checked_at: chrono::DateTime<chrono::Utc>,
     pub http_status: u16,

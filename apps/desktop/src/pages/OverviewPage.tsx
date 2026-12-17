@@ -158,7 +158,8 @@ const ScoreRing: React.FC<{ score: number | null; size?: number; strokeWidth?: n
 };
 
 interface Props {
-  visible: boolean;
+  active: boolean;
+  windowVisible: boolean;
   snapshot: RuntimeSnapshot;
   profiles: ProfileMeta[];
   connCount: number;
@@ -187,7 +188,8 @@ interface Props {
 }
 
 export const OverviewPage: React.FC<Props> = React.memo(({
-  visible,
+  active,
+  windowVisible,
   snapshot,
   profiles,
   connCount,
@@ -210,6 +212,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
   stealthSummary,
   onGoLocalNetwork,
 }) => {
+  const visible = active && windowVisible;
   useLanguage();
   const { detailed } = useExperience();
   const { report, previousReport, running: evaluating, lastError } = useEvalState();
@@ -410,7 +413,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
       )}
 
       {session && !snapshot.tun_issue && (
-        <OverviewPath snapshot={snapshot} session={session} visible={visible} hideIp={hideIp} />
+        <OverviewPath snapshot={snapshot} session={session} active={active} visible={visible} hideIp={hideIp} />
       )}
 
       {/* Section 1: Apple System Settings Grouped Takeover Controls */}

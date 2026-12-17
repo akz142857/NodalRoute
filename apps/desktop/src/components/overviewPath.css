@@ -51,6 +51,8 @@
 }
 .path-toggle { margin-left: auto; color: var(--ds-accent); }
 .path-summary[aria-expanded=true] .path-toggle svg { transform: rotate(180deg); }
+.path-previous { margin-bottom: 10px; }
+.path-previous strong { color: var(--ds-text-primary); }
 #path-detail {
   margin: 0 12px 12px;
   padding: 12px 14px;

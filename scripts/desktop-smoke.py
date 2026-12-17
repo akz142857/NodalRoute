@@ -1218,7 +1218,8 @@ def smoke(page):
     nav("3")
     page.get_by_text("线路 1", exact=True).click()
     activation = page.get_by_role("dialog", name="启用此配置")
-    expect(activation).to_contain_text("核对证书和服务器名称")
+    expect(activation).to_contain_text("直连带指纹的节点验证证书")
+    expect(activation).to_contain_text("验证失败的节点会被隔离")
     activation.get_by_role("button", name="取消").click()
     expect(activation).to_have_count(0)
     nav("4")
@@ -1410,18 +1411,24 @@ def smoke(page):
     expect(dialog).to_contain_text("模拟恢复失败")
     page.keyboard.press("Escape")
     nav("1")
-    page.evaluate("""publish("snapshot",{...snap,revision:3,kernel:{status:"running",pid:6,
+    page.evaluate("""publish("snapshot",{...snap,revision:3,
+        isolated_nodes:["Hysteria2 #35 · 证书指纹与订阅不符，请更新订阅或联系服务商。"],
+        kernel:{status:"running",pid:6,
         started_at:"t",kernel_version:"1.13",mixed_port:7891},kernel_ready:true});
         publish("snapshot",{...snap,revision:2})""")
     expect(page.locator(".overview-signal h1")).to_have_attribute("title", "内核就绪 · 未接管")
     page.emulate_media(color_scheme="dark", reduced_motion="reduce")
     page.evaluate("""Promise.all(document.getAnimations()
       .filter(a=>a.effect?.getTiming().iterations !== Infinity).map(a=>a.finished.catch(()=>{})))""")
+    isolated = page.get_by_text("内核已隔离 1 个节点", exact=True)
+    isolated.click()
+    expect(page.get_by_text("Hysteria2 #35 · 证书指纹与订阅不符", exact=False)).to_be_visible()
+    isolated.click()
     capture("running-dark")
     page.get_by_role("button", name="关闭通知", exact=True).evaluate_all("buttons => buttons.forEach(el => el.click())")
     check_daily_signal(page, capture)
     page.evaluate("""() => {
-      publish("snapshot", {...snap,revision:4,kernel:{status:"running",pid:6,
+      publish("snapshot", window.snap = {...snap,revision:4,kernel:{status:"running",pid:6,
         started_at:"t",kernel_version:"1.14.9",mixed_port:7891},kernel_ready:true,
         routing_mode:"global",traffic_routed:true,system_proxy:{status:"active",services:["Wi-Fi"]}});
       publish("telemetry",{kind:"traffic",up:11542,down:51200});
@@ -1438,6 +1445,7 @@ def smoke(page):
         }))}});
     }""")
     expect(page.get_by_text("需要验证", exact=True)).to_be_visible()
+    expect(isolated).to_have_count(0)
     expect(page.get_by_text("有响应", exact=True)).to_be_visible()
     expect(page.get_by_text("无响应", exact=True)).to_be_visible()
     expect(page.get_by_text("请求受限", exact=True)).to_be_visible()

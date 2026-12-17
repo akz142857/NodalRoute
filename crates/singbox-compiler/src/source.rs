@@ -264,7 +264,11 @@ pub fn detect_source_kind(raw: &str) -> RouteResult<SourceKind> {
 /// usable unpinned outbound, even when handed to an older sing-box.
 pub const PIN_PREFIX: &str = "nodalroute-cert-sha256:";
 
-pub(crate) fn certificate_pin(value: &str, allow_ca: bool) -> Result<String, &'static str> {
+pub(crate) fn certificate_pin(
+    value: &str,
+    allow_ca: bool,
+    pin_only: bool,
+) -> Result<String, &'static str> {
     let text = value.trim();
     let bad = "invalid certificate SHA-256 fingerprint";
     if text.len() != 64 && !(text.len() == 95 && text.split(':').all(|v| v.len() == 2)) {
@@ -274,7 +278,12 @@ pub(crate) fn certificate_pin(value: &str, allow_ca: bool) -> Result<String, &'s
     if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(bad);
     }
-    let mode = if allow_ca { "clash" } else { "leaf" };
+    let mode = match (allow_ca, pin_only) {
+        (true, true) => "clash-spki",
+        (true, false) => "clash",
+        (false, true) => "leaf-spki",
+        (false, false) => "leaf",
+    };
     Ok(format!("{PIN_PREFIX}{mode}:{}", hex.to_ascii_lowercase()))
 }
 

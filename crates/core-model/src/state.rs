@@ -128,6 +128,10 @@ pub struct RuntimeSnapshot {
     pub tun_dns_ready: Option<bool>,
     /// True when at least one inbound path (system proxy or TUN) is actively routing OS traffic.
     pub traffic_routed: bool,
+    #[serde(default)]
+    pub isolated_nodes: Vec<String>,
+    #[serde(default)]
+    pub tun_isolated_nodes: Vec<String>,
     pub last_error: Option<crate::error::RouteError>,
     pub updated_at: DateTime<Utc>,
 }
@@ -148,6 +152,8 @@ impl Default for RuntimeSnapshot {
             tun_issue: None,
             tun_dns_ready: None,
             traffic_routed: false,
+            isolated_nodes: Vec::new(),
+            tun_isolated_nodes: Vec::new(),
             last_error: None,
             updated_at: Utc::now(),
         }

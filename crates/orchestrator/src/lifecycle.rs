@@ -21,6 +21,7 @@ impl OrchestratorData {
         if let Some(watchdog) = self.watchdog_task.take() {
             watchdog.abort();
         }
+        self.snapshot.isolated_nodes.clear();
         self.exit.user = None;
         self.exit.reset_lease();
         self.active_kernel.take()
@@ -173,16 +174,18 @@ impl Orchestrator {
         .map_err(|e| RouteError::new(FailureStage::CompileOverride, e.to_string()))??;
 
         let compiled = managed_rules::resolve(&paths, profile_id, compiled, proposed)?;
-        let compiled = match verified {
-            Some(pins) => pins.apply(compiled)?,
-            None => pinning::resolve(compiled).await?,
+        let pins = match verified {
+            Some(pins) => pins,
+            None => pinning::Verified::prepare(&compiled.compiled_json).await?,
         };
+        let resolved = pins.apply(compiled)?;
+        let compiled = &resolved.output;
         let bin_path = PathBuf::from(&kernel_rec.path);
         let policy = self.data.read().await.exit.policy.clone();
         let mut plan = exit_protection::Plan::prepare(&compiled.compiled_json, policy, false);
         let candidate = retention::stage(
             &paths.run_dir,
-            &compiled,
+            compiled,
             retention::Sink::UserKernel,
             Some(&mut plan),
         )?;
@@ -191,14 +194,15 @@ impl Orchestrator {
         // Commit exactly the bytes checked, before taking down the previous instance.
         vault::commit_file(candidate, &runtime_path)?;
 
-        let previous = {
+        let (previous, previous_warnings) = {
             let mut guard = self.data.write().await;
+            let previous_warnings = std::mem::take(&mut guard.snapshot.isolated_nodes);
             let old = guard.detach_kernel();
             guard.snapshot.kernel = KernelState::Starting {
                 profile_id: profile_id.into(),
             };
             self.publish_locked(&mut guard);
-            old
+            (old, previous_warnings)
         };
         let mut rollback = None;
         if let Some(mut old) = previous {
@@ -225,10 +229,13 @@ impl Orchestrator {
         .await;
         match launched {
             Ok(handle) => {
+                let isolated = resolved.isolated.clone();
                 let saved = self
-                    .save_last_good(&paths, profile_id, compiled.compiled_json)
+                    .save_last_good(&paths, profile_id, resolved.into_archive())
                     .await;
-                let snap = self.adopt_kernel(handle, plan, saved.clone().err()).await?;
+                let snap = self
+                    .adopt_kernel(handle, plan, saved.clone().err(), isolated)
+                    .await?;
                 saved.map(|_| snap)
             }
             Err(mut err) => {
@@ -248,8 +255,14 @@ impl Orchestrator {
                     {
                         Ok((handle, previous_plan)) => {
                             err.rolled_back = true;
-                            if let Err(proxy_error) =
-                                self.adopt_kernel(handle, previous_plan, Some(err.clone())).await
+                            if let Err(proxy_error) = self
+                                .adopt_kernel(
+                                    handle,
+                                    previous_plan,
+                                    Some(err.clone()),
+                                    previous_warnings,
+                                )
+                                .await
                             {
                                 err = append_failure(err, proxy_error);
                             }
@@ -338,7 +351,7 @@ impl Orchestrator {
                 doc = tokio::task::spawn_blocking(move || {
                     let raw = std::fs::read_to_string(path).ok()?;
                     let template = imports::translated(&raw, profile.source_kind).ok()??;
-                    pinning::rollback_matches(&template, &doc).then_some(doc)
+                    pinning::restore(&template, doc)
                 })
                 .await
                 .ok()
@@ -397,6 +410,7 @@ impl Orchestrator {
         handle: ManagedKernelProcess,
         mut plan: exit_protection::Plan,
         error: Option<RouteError>,
+        isolated: Vec<String>,
     ) -> RouteResult<RuntimeSnapshot> {
         let port = handle.mixed_port;
         // The TUN and child caches can contain different modes.
@@ -429,6 +443,7 @@ impl Orchestrator {
             api_addr: handle.api_addr.clone(),
             started_at: Utc::now(),
         };
+        guard.snapshot.isolated_nodes = isolated;
         guard.snapshot.last_error = reconcile.as_ref().err().cloned().or(error);
         guard.exit.user = Some(plan);
         guard.active_kernel = Some(handle);

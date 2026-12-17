@@ -52,6 +52,8 @@ export type ProbeSection = "exit" | "matrix" | "ai" | "cloudflare" | "leaks" | "
 
 interface Props {
   embedded?: boolean;
+  // WebKit occlusion pauses probes but must not discard unfinished edits.
+  active: boolean;
   visible?: boolean;
   hideIp: boolean;
   onToggleHideIp: () => void;
@@ -75,6 +77,7 @@ const SECTION_TABS: { id: ProbeSection; label: string; icon: React.ReactNode }[]
 
 export const NetworkProbePanel: React.FC<Props> = ({
   embedded = false,
+  active,
   visible = true,
   hideIp,
   onToggleHideIp,
@@ -1251,7 +1254,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
           )}
 
           <div ref={chainSection}>
-            {needsHardeningContext && <ChainEditor hideIp={hideIp} key={activeProfileId} profileId={activeProfileId}
+            {active && <ChainEditor hideIp={hideIp} key={activeProfileId} profileId={activeProfileId}
               onApplied={onSnapshotUpdate} />}
           </div>
 

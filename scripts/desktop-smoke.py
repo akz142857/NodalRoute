@@ -1652,6 +1652,18 @@ def smoke(page):
     expect(probe_relay.locator('option[value="AI"]')).to_have_js_property("disabled", True)
     page.get_by_role("combobox", name="目标策略组").select_option("AI")
     expect(page.get_by_role("button", name="应用并复测")).to_be_enabled()
+    # WebKit occludes a covered native window. Returning must not lose edits
+    # or trigger a chain write. Wait for separate renders of both transitions.
+    for hidden in (True, False):
+        page.evaluate("""hidden => {
+          if (hidden) Object.defineProperty(document,"hidden",{value:true,configurable:true});
+          else delete document.hidden;
+          document.dispatchEvent(new Event("visibilitychange"));
+          return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        }""", hidden)
+    expect(probe_relay).to_have_value("Asia")
+    expect(probe_exit).to_have_value("US-01")
+    expect(page.get_by_role("combobox", name="目标策略组")).to_have_value("AI")
     probe_relay.evaluate("el => el.scrollIntoView({block:'center'})")
     expect(page.locator("body")).not_to_contain_text("undefined ms")
     expect(page.locator("body")).not_to_contain_text("Risk undefined")

@@ -4,6 +4,52 @@
 
 本次审查覆盖[开发方案](CLAUDE-CAGE-DEVELOPMENT-PLAN.md)的两个工作包，包括尚未提交的新文件。表中的修复前行为指分支上首轮实现，历史验收记录见 [A1–A3](SERVICE-EXIT-VALIDATION.md) 和 [A4–A6](CHAIN-APPLICATION-VALIDATION.md)。
 
+## d24b6b3 后的真实环境验收
+
+2026-12-17，macOS arm64。使用独立临时数据目录、1.1.0 双平台更新包和 sing-box 1.14.9。核对了官方 darwin-arm64 压缩包 SHA-256，并确认执行文件与包内二进制一致。保留原有系统代理、TUN、Wi-Fi 与睡眠状态。
+
+| 场景 | 证据 |
+| --- | --- |
+| 补齐此前 33 项 | 第一轮 Rust **290/290**，含原有 288 项和 B4 离线 2 项。此前未跑的 23 项默认忽略和 10 项过滤用例均执行，包含真实内核、TLS/QUIC、回环测试、系统网络诊断、只读 Tailscale 共存和模拟 TUN 会话。 |
+| 链路和恢复 | [真实链路用例](../crates/orchestrator/src/chain/tests.rs)另行重复 **30/30**，覆盖共享拒绝、切换、失败补偿和用户手选优先。控制器丢响应、重启不重放在工作区另有覆盖。[四协议回环](../scripts/protocol-loopback.py)的 VLESS、Trojan、Hysteria2、AnyTLS 请求均到达对应接收端，错误密钥、证书、凭据及不可达 UDP 对照通过。 |
+| 公网服务出口 | 临时复制同一版本 net-probe，仅加入调用私有 `ServiceTrace::probe` 的测试入口。通过机器原有本地 HTTP 代理，禁用重定向，分别向 claude.ai、chatgpt.com 请求公开 Trace，三轮共 **6/6** 返回有效地址和地区。只记录是否有效，无登录、无完整 IP 记录。本项不验证账号权限、其他 API 主机或指定落地。 |
+| 原生 Tauri 窗口 | 普通构建可以启动，系统辅助功能未返回 WebView 控件。改用临时 QA 构建，独立应用标识，在真实 macOS WebView 内由脚本选择控件，调用真实 IPC，无模拟后端。手工鼠标、键盘操作和视觉效果未验收。另有 Chromium、WebKit 两套模拟 IPC 回归。 |
+| 真实接管边界 | 按用户要求不切换系统代理、不启停全机 TUN，不操作实体 Wi-Fi 或睡眠。未验证真实接管恢复、物理切网或唤醒。未使用 Windows 实机。Windows 的更新包验签与原生安装分开统计，[Windows TUN](../crates/tun-provider/src/lib.rs) 当前明确不可用。 |
+
+### 窗口遮挡导致链路选择丢失
+
+1. 独立订阅配置包含 AI 组、Base、Exit、Relay。关闭自动启动、自动更新和自动评估。在「偏好设置 → 链式代理」选择 Relay → Exit、目标 AI，取消后通过 `chain_preview` 确认规则为空。重新保存，确认只写入一条规则且内核未启动。
+2. 返回应用进入「网络检测 → 核心 AI 评估」。修复前原生 WebKit 报告 `document.hidden=true` 时不挂载编辑器。另在 Chromium 选择三个值后模拟遮挡和恢复，两个节点变为空值，目标组消失。原生测试驱动初次未区分托盘窗口和主窗口，另有等待退出超时。限定主窗口并采用异步退出后，单独定位到可见性问题。
+3. [页面状态](../apps/desktop/src/App.tsx)区分当前页面与窗口可见性。[网络检测面板](../apps/desktop/src/components/NetworkProbePanel.tsx)按页面和订阅决定编辑器生命周期，后台检测仍按可见性暂停。切走页面或更换订阅时继续隔离上下文。
+4. 修复后，原生 WebView 在相同隐藏状态下可从第二入口查看规则、点击「检查规则」并回读 Exit。退出后用同一临时目录重启，确认 Relay → Exit 仍存在且内核未启动。[浏览器回归](../scripts/desktop-smoke.py)验证遮挡前后三个选择一致，未产生链路写入。
+
+### 修复后全量回归
+
+- Rust 工作区 **291 通过，0 失败，0 忽略，0 过滤**。对照此前日志中的 23 个忽略用例名和离线命令中的 10 个过滤名，均出现在本轮执行记录中。291 项包含 A 阶段的 288 项、B4 的 2 项离线测试和 1 项真实演练。演练内的重复轮次不累加到用例数。
+- [B4 真实故障演练](B4-VALIDATION.md#真实内核演练)修复后另行重复三批共 **270 轮**，正确保护、移除保护、错误 DNS 各 90 轮。全量命令再运行一批 90 轮，单独计入工作区用例。
+- 前端 Node **19/19**（另有 7 项未纳入本提交的 B5 实验测试通过），TypeScript、Vite、全目标严格 Clippy、macOS arm64 嵌入前端调试构建、CLI 构建、清理脚本 **4/4**、两份 macOS 脚本语法、1.1.0 版本一致性及 Z3 **146/146** 通过。Chromium、WebKit 均通过新增遮挡用例及原有全套交互。B5 离线任务页没有进行真人试用。
+
+- 双平台更新包验签、一次性密钥签名及篡改拒绝测试均通过。四协议复跑有 4 个接收端成功请求，负对照均被阻止。结束时复核 HTTP、HTTPS 和 SOCKS 开关与端口、默认接口均与测试前相同，测试桌面和 sing-box 进程均已退出。
+
+在仓库根目录使用空的临时 `NODAL_ROUTE_HOME`，`NODAL_ROUTE_TEST_SING_BOX` 指向可信本机内核，`NODALROUTE_UPDATE_DIR` 指向含 macOS 和 Windows 清单及签名产物的 1.1.0 目录。不要覆盖内置公钥。依赖已缓存时可按下列命令复跑。Cargo 离线选项不阻止测试创建回环连接。原生窗口驱动和公网 Trace 检测是独立临时验收，未加入默认测试。
+
+```sh
+cargo test --locked --offline --workspace --no-fail-fast -- --include-ignored --test-threads=1
+cargo clippy --locked --offline --workspace --all-targets -- -D warnings
+node --test apps/desktop/tests/*.test.mjs
+pnpm --dir apps/desktop build
+cargo build --locked --offline -p nodalroute-desktop --features tauri/custom-protocol
+cargo build --locked --offline -p cli
+python3 -B scripts/protocol-loopback.py
+python3 -B scripts/desktop-smoke.py
+BROWSER=webkit python3 -B scripts/desktop-smoke.py
+python3 -B scripts/check-invariants.py
+python3 -B scripts/test_clean_build.py
+CARGO_NET_OFFLINE=true python3 -B scripts/update-smoke.py
+```
+
+以下保留合并时的离线记录。
+
 ## 1.1.0 合并后回归
 
 当前分支从 `2bb3702` 快进到 `origin/main` 的 `38c4c14`，合入 4 个版本文件和 2 份发布说明，无冲突。更新本记录前核对了合并前后的 68 个未提交路径，文件摘要和删除状态均一致。本轮在合并后的工作区直接运行，包含 A1–A6 的未提交改动。

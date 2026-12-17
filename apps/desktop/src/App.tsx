@@ -1065,6 +1065,7 @@ export default function App() {
             {visitedTabs.diagnostics && (
               <div className={nav === "diagnostics" ? pageScrollClass : "hidden"}>
                 <DiagnosticsPage
+                  active={nav === "diagnostics" && !settingsOpen}
                   visible={nav === "diagnostics" && windowVisible && !settingsOpen}
                   hideIp={hideIp}
                   onToggleHideIp={toggleHideIp}
@@ -1110,6 +1111,7 @@ export default function App() {
               <div className={nav === "activity" ? "h-full min-w-0 px-6 pt-2 pb-4" : "hidden"}>
                 <ActivityPage
                   routingMode={snapshot.routing_mode}
+                  active={nav === "activity" && !settingsOpen}
                   visible={nav === "activity" && windowVisible && !settingsOpen}
                   session={connectionSession}
                   onSnapshotUpdate={setSnapshot}

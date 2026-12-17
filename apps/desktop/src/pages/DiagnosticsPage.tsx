@@ -5,6 +5,7 @@ import { NetworkProbePanel, type ProbeSection } from "../components/NetworkProbe
 import type { AiServiceId } from "../components/AiServiceDetailView";
 
 interface Props {
+  active: boolean;
   visible: boolean;
   hideIp: boolean;
   onToggleHideIp: () => void;
@@ -17,6 +18,7 @@ interface Props {
 }
 
 export const DiagnosticsPage: React.FC<Props> = React.memo(({
+  active,
   visible,
   hideIp,
   onToggleHideIp,
@@ -38,6 +40,7 @@ export const DiagnosticsPage: React.FC<Props> = React.memo(({
       </div>
 
       <NetworkProbePanel
+        active={active}
         visible={visible}
         hideIp={hideIp}
         onToggleHideIp={onToggleHideIp}

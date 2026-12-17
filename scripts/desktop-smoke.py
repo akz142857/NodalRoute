@@ -2,6 +2,7 @@
 
 All network requests are fulfilled from dist or denied. IPC uses synthetic fixtures.
 Pass a directory to retain screenshots for manual review. Set BROWSER=webkit for WebKit.
+For B5 experiments, set B5_DESKTOP_VARIANT to A, B or C after running compare.mjs.
 """
 import os
 from pathlib import Path
@@ -12,7 +13,14 @@ from urllib.parse import urlsplit
 from playwright.sync_api import expect, sync_playwright
 from activity_smoke import ACTIVITY, check_activity
 
-DIST = (Path(__file__).resolve().parents[1] / "apps/desktop/dist").resolve()
+ROOT = Path(__file__).resolve().parents[1]
+DESKTOP = ROOT / "apps/desktop"
+DIST = (DESKTOP / "dist").resolve()
+VARIANT = os.environ.get("B5_DESKTOP_VARIANT")
+if VARIANT is not None:
+    if VARIANT not in ("A", "B", "C"):
+        raise ValueError("Expected B5_DESKTOP_VARIANT=A, B or C")
+    DIST = (ROOT / "target/b5-compare" / VARIANT).resolve()
 MOCK = r"""
 const profiles = Array.from({length: 12}, (_, i) => ({
   id: "p"+i, name: i ? "线路 "+i : "日常网络 · 上海 / Singapore · Long profile name for a small window",
@@ -418,7 +426,8 @@ def check_overview_signal(page, capture):
     target("重新检测")
     expect(detail).to_contain_text("新加坡 · SG")
     check_summary(["Gemini ·", "Tokyo"], "Google 识别地区", "新加坡")
-    expect(detail.locator(".path-caption span").first).to_have_text("Google 识别地区为新加坡。")
+    prefix = "gemini.google.com · " if VARIANT in ("B", "C") else ""
+    expect(detail.locator(".path-caption span").first).to_have_text(prefix + "Google 识别地区为新加坡。")
     expect(detail).not_to_contain_text("日本")
     capture("target-gemini")
     page.evaluate('window.geminiRegion = null')
@@ -2093,7 +2102,7 @@ def smoke(page):
     expect(page.get_by_text("配置检查通过，尚未验证登录或互通。", exact=False)).to_be_visible()
     assert count("check_embedded_support") == 1
     capture("embedded-check")
-    tray = (DIST.parent / "src-tauri/src/tray.rs").read_text()
+    tray = (DESKTOP / "src-tauri/src/tray.rs").read_text()
     page.set_viewport_size({
         axis.lower(): int(re.search(rf"POPOVER_{axis}_LOGICAL: f64 = (\d+)\.0;", tray)[1])
         for axis in ("WIDTH", "HEIGHT")

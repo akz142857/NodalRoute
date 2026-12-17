@@ -58,7 +58,8 @@ export function GeneralSettings({ settings, change, login, setLogin, onNotify }:
       <Toggle title={tr("登录时打开 NodalRoute")} value={login ?? false} disabled={login === null}
         hint={login === null ? tr("暂时无法读取登录项状态。") : tr("登录 macOS 后自动打开应用。")} onChange={setLogin} />
       <Toggle title={tr("启动时自动运行内核")} hint={tr("使用上次选中的订阅配置。")}
-        value={settings.auto_start_kernel} onChange={auto_start_kernel => change({ auto_start_kernel })} />
+        value={settings.auto_start_kernel}
+        onChange={auto_start_kernel => change(auto_start_kernel ? { auto_start_kernel } : { auto_start_kernel, resume_traffic_on_launch: false })} />
       <Toggle title={tr("启动时恢复流量接管")}
         hint={!settings.auto_start_kernel ? tr("请先开启「启动时自动运行内核」。")
           : isWindows ? tr("恢复正常退出前的系统代理，保留其他应用的代理设置。")

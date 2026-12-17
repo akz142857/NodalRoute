@@ -2072,7 +2072,8 @@ impl Orchestrator {
         .map_err(|e| RouteError::new(FailureStage::CompileOverride, e.to_string()))??;
 
         let compiled = managed_rules::resolve(&paths, &profile_id, compiled, None)?;
-        let compiled = pinning::resolve(compiled).await?;
+        let resolved = pinning::Verified::prepare(&compiled.compiled_json).await?.apply(compiled)?;
+        let compiled = resolved.output;
         let tun_cfg_path = paths.run_dir.join(format!("{profile_id}.tun.json"));
         let policy = self.data.read().await.exit.policy.clone();
         let mut plan = exit_protection::Plan::prepare(&compiled.compiled_json, policy, true);
@@ -2130,6 +2131,7 @@ impl Orchestrator {
             let guard_verified = live_mode.is_some() && plan.verify_live(&tun_client, mixed_port).await;
             let mut data = self.data.write().await;
             data.snapshot.tun = tun.clone();
+            data.snapshot.tun_isolated_nodes = resolved.isolated;
             if let Some(mode) = live_mode {
                 if data.profile(&profile_id).is_ok_and(|p| {
                     p.pending_activation || p.refresh_notice.as_deref() == Some("tun_rebuild")
@@ -2931,6 +2933,7 @@ impl Orchestrator {
 
     fn publish_locked(&self, guard: &mut OrchestratorData) -> RuntimeSnapshot {
         if !matches!(guard.snapshot.tun, TunState::Active { .. }) {
+            guard.snapshot.tun_isolated_nodes.clear();
             guard.snapshot.tun_dns_ready = None;
             guard.snapshot.tun_issue = None;
             guard.exit.tun = None;

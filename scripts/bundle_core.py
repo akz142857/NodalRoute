@@ -148,16 +148,24 @@ def source_kit(out, src, modules):
             inputs["source/" + file.relative_to(src).as_posix()] = file
     out.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(out, "w") as kit:
-        kit.writestr(zipfile.ZipInfo("README.txt"), source_note())
+        kit.writestr(zipfile.ZipInfo("README.txt"), source_note(),
+                     compress_type=zipfile.ZIP_DEFLATED)
         for name, file in sorted(inputs.items()):
-            kit.writestr(zipfile.ZipInfo(name), file.read_bytes())
+            method = zipfile.ZIP_STORED if name.endswith(".zip") else zipfile.ZIP_DEFLATED
+            kit.writestr(zipfile.ZipInfo(name), file.read_bytes(), compress_type=method)
 
 
 def verify_kit(path):
+    fixed = {"README.txt", "scripts/bundle_core.py", "LICENSE",
+             "licenses/GPL-3.0.txt", "licenses/Wintun.txt"}
     with zipfile.ZipFile(path) as kit:
+        names = kit.namelist()
+        require(len(names) == len(set(names)) and fixed.issubset(names)
+                and all(name in fixed or name.startswith(("proxy/", "source/")) for name in names),
+                "Unexpected entries in sing-box source kit")
         for prefix, expected in [("proxy/", MODULES_SHA256), ("source/", TREE_SHA256)]:
             manifest = hashlib.sha256()
-            for name in sorted(n for n in kit.namelist() if n.startswith(prefix)):
+            for name in sorted(n for n in names if n.startswith(prefix)):
                 manifest.update(name.encode() + b"\0" + hashlib.sha256(kit.read(name)).digest())
             require(manifest.hexdigest() == expected, f"Unexpected {prefix} digest: {manifest.hexdigest()}")
         require(kit.read("scripts/bundle_core.py") == Path(__file__).read_bytes()

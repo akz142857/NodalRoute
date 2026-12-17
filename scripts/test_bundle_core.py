@@ -44,11 +44,16 @@ def test_bundle():
             subprocess.run([sys.executable, "-B", script, target, "--output", out],
                            cwd=offline, env=env, check=True)
             assert core.digest(out / binary.name) == core.digest(binary), f"{target} offline build differs"
-        # A dropped dependency or missing GPL text must block publication.
+        # A dropped dependency, extra entry or missing GPL text must block publication.
+        extra_kit = work / "extra-entry.zip"
+        extra_kit.write_bytes(kit.read_bytes())
+        with zipfile.ZipFile(extra_kit, "a") as archive:
+            archive.writestr("unexpected.txt", b"invalid")
         with zipfile.ZipFile(kit, "a") as archive:
             archive.writestr("proxy/unexpected.zip", b"invalid")
         (work / "macos/GPL-3.0.txt").unlink()
-        for check, path in [(core.verify_kit, kit), (core.verify_notices, work / "macos")]:
+        for check, path in [(core.verify_kit, extra_kit), (core.verify_kit, kit),
+                            (core.verify_notices, work / "macos")]:
             try:
                 check(path)
             except SystemExit:

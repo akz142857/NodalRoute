@@ -13,13 +13,23 @@ pub(super) fn auto_update_allowed(state: &VaultState) -> bool {
 }
 
 fn bundled_paths(exe: &Path) -> Vec<PathBuf> {
+    bundled_paths_for(exe, cfg!(target_os = "macos") && !cfg!(any(debug_assertions, test)))
+}
+
+fn bundled_paths_for(exe: &Path, strict_macos: bool) -> Vec<PathBuf> {
     let Some(dir) = exe.parent() else {
         return Vec::new();
     };
     #[cfg(target_os = "macos")]
-    if !cfg!(any(debug_assertions, test)) && !dir.ends_with("Contents/MacOS") {
-        return Vec::new();
+    if strict_macos {
+        return if dir.ends_with("Contents/MacOS") {
+            vec![dir.join("sing-box")] // Signed helper in Contents/MacOS only.
+        } else {
+            Vec::new()
+        };
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = strict_macos;
     #[cfg(windows)]
     let paths = vec![dir.join("cores/sing-box.exe")];
     #[cfg(unix)]
@@ -39,11 +49,10 @@ fn inspect(path: &Path, source: KernelSource) -> Option<KernelVersionRecord> {
     if (source == KernelSource::Bundled && path.is_symlink()) || !path.is_file() {
         return None;
     }
-    // Authenticate the release helper before executing it or refreshing the TUN digest.
+    // Authenticate every release helper before executing it or refreshing the TUN digest.
     #[cfg(target_os = "macos")]
     if !cfg!(any(debug_assertions, test))
         && source == KernelSource::Bundled
-        && path.ends_with("Contents/MacOS/sing-box")
         && !std::process::Command::new("/usr/bin/codesign")
             .args(["--verify", "--strict", "--all-architectures",
                    r#"-R=identifier "com.claycosmos.nodalroute.sing-box" and anchor apple generic and certificate leaf[subject.OU] = "V49J3X8K3S" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"#])
@@ -191,5 +200,18 @@ mod tests {
         let remaining = discover(&cores, updated, Some(&exe)).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].source, KernelSource::ManagedDownload);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn strict_macos_release_only_checks_signed_helper_in_macos_dir() {
+        let exe = Path::new("/Applications/NodalRoute.app/Contents/MacOS/NodalRoute");
+        assert_eq!(
+            bundled_paths_for(exe, true),
+            vec![PathBuf::from(
+                "/Applications/NodalRoute.app/Contents/MacOS/sing-box"
+            )]
+        );
+        assert!(bundled_paths_for(Path::new("/usr/local/bin/nodalroute"), true).is_empty());
     }
 }

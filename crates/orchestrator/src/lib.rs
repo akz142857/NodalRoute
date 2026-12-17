@@ -1,4 +1,6 @@
 mod ai_guard;
+mod app_update;
+pub use app_update::AppUpdateGuard;
 pub mod exit_protection;
 mod backup;
 pub mod diagnostics;
@@ -631,7 +633,7 @@ impl Orchestrator {
                 SystemProxyState::Conflict { conflicts: report.conflicts }
             })
         }).await.map_err(|e| RouteError::new(FailureStage::SystemProxyRestore, e.to_string()))?;
-        let (snap, maybe_auto_profile, resume) = {
+        let (snap, maybe_auto_profile, resume, update) = {
             let mut guard = self.data.write().await;
             guard.snapshot.system_proxy = proxy.unwrap_or_else(|err| {
                 let message = err.to_string();
@@ -678,6 +680,7 @@ impl Orchestrator {
             }
 
             let resume = launch::take_session(&guard);
+            let update = app_update::take_session(&guard);
             let auto_profile = if guard.state.settings.auto_start_kernel
                 && !lost_selection
                 && guard.state.active_kernel_id.is_some()
@@ -692,8 +695,13 @@ impl Orchestrator {
                 None
             };
 
-            (self.publish_locked(&mut guard), auto_profile, resume)
+            (self.publish_locked(&mut guard), auto_profile, resume, update)
         };
+
+        // A verified update carries its own one-shot intent, including staying stopped.
+        if let Some(update) = update {
+            return Ok(self.resume_update_locked(update).await);
+        }
 
         if let Some(pid) = maybe_auto_profile {
             if let Ok(started) = self.start_profile_locked(&pid).await {
@@ -1620,22 +1628,6 @@ impl Orchestrator {
             .with_detail(error.to_string()));
         }
         Ok(())
-    }
-
-    /// Hold the mutation lock until exit so the tray and background tasks cannot
-    /// reactivate a route between the last safety check and app replacement.
-    pub async fn reserve_app_update(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-        let operation = self.op_lock.clone().try_lock_owned().ok()?;
-        let data = self.data.read().await;
-        (data.active_kernel.is_none()
-            && matches!(
-                data.snapshot.kernel,
-                KernelState::Stopped | KernelState::Error { .. }
-            )
-            && matches!(data.snapshot.tun, TunState::Disabled)
-            && matches!(data.snapshot.system_proxy, SystemProxyState::Disabled)
-            && matches!(data.paths.recovery_ledger.try_exists(), Ok(false)))
-        .then_some(operation)
     }
 
     /// Graceful application-exit cleanup honoring `AppSettings.auto_restore_on_exit`

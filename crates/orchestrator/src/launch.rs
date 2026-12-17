@@ -5,8 +5,8 @@ use super::*;
 #[derive(Serialize, Deserialize)]
 pub(super) struct Session {
     pub(super) profile_id: String,
-    tun: bool,
-    service_ids: Vec<String>,
+    pub(super) tun: bool,
+    pub(super) service_ids: Vec<String>,
 }
 
 fn enabled(data: &OrchestratorData) -> bool {
@@ -28,6 +28,11 @@ pub(super) fn save_session(data: &OrchestratorData) -> RouteResult<()> {
         }
         return Ok(());
     };
+    vault::save_json_atomic(&path, &capture(data, profile_id)?)
+}
+
+pub(super) fn capture(data: &OrchestratorData, profile_id: String) -> RouteResult<Session> {
+    let snap = &data.snapshot;
     let tun = matches!(snap.tun, TunState::Active { .. })
         && snap.tun_issue.is_none()
         && snap.tun_proxy_ready;
@@ -48,14 +53,11 @@ pub(super) fn save_session(data: &OrchestratorData) -> RouteResult<()> {
             service_ids.push(record.service_id.clone());
         }
     }
-    vault::save_json_atomic(
-        &path,
-        &Session {
-            profile_id,
-            tun,
-            service_ids,
-        },
-    )
+    Ok(Session {
+        profile_id,
+        tun,
+        service_ids,
+    })
 }
 
 pub(super) fn take_session(data: &OrchestratorData) -> Option<Session> {

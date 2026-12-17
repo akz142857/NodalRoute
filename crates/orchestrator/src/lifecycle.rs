@@ -474,7 +474,14 @@ impl Orchestrator {
 
     pub async fn stop_kernel(&self) -> RouteResult<RuntimeSnapshot> {
         let _op = self.op_lock.lock().await;
-        let restore = self.restore_proxy_locked().await;
+        let restore = self.restore_proxy_locked().await.map(|_| ());
+        self.finish_kernel_stop_locked(restore).await
+    }
+
+    pub(super) async fn finish_kernel_stop_locked(
+        &self,
+        restore: RouteResult<()>,
+    ) -> RouteResult<RuntimeSnapshot> {
         let handle = self.data.write().await.detach_kernel();
         if let Some(mut handle) = handle {
             handle.shutdown().await?;

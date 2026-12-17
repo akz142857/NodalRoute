@@ -147,11 +147,11 @@ async fn route_mutations_and_unresolved_recovery_block_updates() {
     let paths = orchestrator::vault::VaultPaths::from_root(dir.path().into()).unwrap();
     let ledger = paths.recovery_ledger.clone();
     let orch = orchestrator::Orchestrator::open_with_paths(paths).unwrap();
-    let guard = orch.reserve_app_update().await.unwrap();
-    assert!(orch.reserve_app_update().await.is_none());
+    let guard = orch.reserve_app_update(env!("CARGO_PKG_VERSION")).await.unwrap();
+    assert!(orch.reserve_app_update(env!("CARGO_PKG_VERSION")).await.is_none());
     drop(guard);
     fs::write(ledger, b"unresolved").unwrap();
-    assert!(orch.reserve_app_update().await.is_none());
+    assert!(orch.reserve_app_update(env!("CARGO_PKG_VERSION")).await.is_none());
 }
 
 // Offline acceptance with a real signed archive. Only the test binary may override

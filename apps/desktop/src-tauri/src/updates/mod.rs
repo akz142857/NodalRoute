@@ -13,7 +13,7 @@ use std::{
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 use tauri_plugin_updater::Update;
-use tokio::sync::{OwnedMutexGuard, oneshot};
+use tokio::sync::oneshot;
 
 use crate::{AppState, tray};
 
@@ -66,7 +66,7 @@ struct Session {
     update: Option<Update>,
     verified: Option<Arc<Vec<u8>>>,
     cancel: Option<oneshot::Sender<()>>,
-    exit_guard: Option<OwnedMutexGuard<()>>,
+    exit_guard: Option<orchestrator::AppUpdateGuard>,
 }
 
 impl Session {
@@ -283,23 +283,22 @@ pub async fn install_app_update(window: WebviewWindow) -> Result<(), &'static st
     })?;
 
     let result = async {
+        // Check that replacement is possible before interrupting a working route.
+        let exe = std::env::current_exe().map_err(|_| Failure::Location)?;
+        let bundle = package::installed_bundle(&exe)?;
         let guard = app
             .state::<AppState>()
             .orch
-            .reserve_app_update()
+            .reserve_app_update(&update.version)
             .await
             .ok_or(Failure::Busy)?;
-        let bundle = tokio::task::spawn_blocking(move || {
-            let exe = std::env::current_exe().map_err(|_| Failure::Location)?;
-            let bundle = package::installed_bundle(&exe)?;
-            // Tauri re-verifies the payload, then swaps the bundle or hands off to NSIS.
-            update
-                .install(bytes.as_slice())
-                .map_err(|_| Failure::Install)?;
-            Ok::<_, Failure>(bundle)
-        })
-        .await
-        .map_err(|_| Failure::Install)??;
+        // Tauri re-verifies the payload, then swaps the bundle or hands off to NSIS.
+        let installed = tokio::task::spawn_blocking(move || update.install(bytes.as_slice()))
+            .await;
+        if !matches!(installed, Ok(Ok(()))) {
+            guard.rollback().await;
+            return Err(Failure::Install);
+        }
         Ok::<_, Failure>((package::relaunch(&bundle), guard))
     }
     .await;

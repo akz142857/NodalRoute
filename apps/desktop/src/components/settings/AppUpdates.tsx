@@ -1,12 +1,11 @@
 import { isWindows } from "../../platform";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Download, ExternalLink, LoaderCircle, RefreshCw } from "lucide-react";
 import { api, formatBytes } from "../../api";
 import { tr, useLanguage } from "../../interface";
 import { proxyChangeSummary } from "../../runtime";
 import type { AppUpdateController } from "../../hooks/useAppUpdate";
 import type { AppUpdateStatus, RuntimeSnapshot } from "../../types";
-import { ConfirmSheet } from "../ConfirmSheet";
 import { Group, Row, Toggle, type SettingsEditor } from "./Controls";
 
 const messages = {
@@ -31,7 +30,7 @@ type Props = SettingsEditor & {
   onOverview: () => void;
 };
 
-function installBlock({ kernel, tun, system_proxy: proxy }: RuntimeSnapshot, dirty: boolean, appBusy: boolean) {
+function installBlock({ kernel, tun, tun_issue, tun_proxy_ready, system_proxy: proxy }: RuntimeSnapshot, dirty: boolean, appBusy: boolean) {
   if (dirty) return { message: tr("请先保存或撤销偏好设置中的更改。") };
   if (appBusy || tun.status === "installing" || !["stopped", "error", "running"].includes(kernel.status)) {
     return { message: tr("请等待当前操作完成。") };
@@ -39,13 +38,9 @@ function installBlock({ kernel, tun, system_proxy: proxy }: RuntimeSnapshot, dir
   if (proxy.status === "conflict") {
     return { message: proxyChangeSummary(proxy.conflicts), action: "proxy" };
   }
-  if (tun.status === "active" || tun.status === "residual_detected") {
-    return { message: tr("请在「全局概览」关闭 TUN。如果内核仍在运行，请点按「停止」。"), action: "overview" };
-  }
-  if (kernel.status === "running") {
-    return { message: tr("内核正在运行。请在「全局概览」点按「停止」后再安装。"), action: "overview" };
-  }
-  if (tun.status !== "disabled" || proxy.status !== "disabled") {
+  if ((tun.status === "active" && (tun_issue || !tun_proxy_ready))
+    || (proxy.status === "active" && kernel.status !== "running" && tun.status !== "active")
+    || !["disabled", "active"].includes(tun.status) || !["disabled", "active"].includes(proxy.status)) {
     return { message: tr("网络设置尚未还原，请在「全局概览」检查网络状态。"), action: "overview" };
   }
   return null;
@@ -53,12 +48,14 @@ function installBlock({ kernel, tun, system_proxy: proxy }: RuntimeSnapshot, dir
 
 export function AppUpdates({ settings, change, update, dirty, snapshot, appBusy, onProxyOptions, onOverview }: Props) {
   const language = useLanguage();
-  const [confirm, setConfirm] = useState(false);
+  // Leaving this page, cancelling or encountering a blocker disarms automatic installation.
+  const installVersion = useRef<string | null>(null);
   const [actionError, setActionError] = useState(false);
   const { status, failed, reconnect } = update;
   const phase = status?.phase;
   const block = installBlock(snapshot, dirty, appBusy);
   const error = status?.error === "busy" && block ? null : status?.error;
+  const tunStopFailed = error === "busy" && snapshot.tun.status === "active" && snapshot.last_error?.stage === "tun_stop";
   const working = phase === "checking" || phase === "verifying" || phase === "installing";
   const summary = phase === "checking" ? tr("检查中…")
     : phase === "current" ? tr("已是最新版本。")
@@ -68,10 +65,21 @@ export function AppUpdates({ settings, change, update, dirty, snapshot, appBusy,
     : phase === "installed" ? tr("更新已安装")
     : phase === "downloading" ? tr("正在下载 {0}", status?.version)
     : status?.version ? tr("可更新至 {0}", status.version) : "";
+  const blocked = !!block;
+  useEffect(() => {
+    if (!installVersion.current) return;
+    if (blocked || failed || status?.error || status?.version !== installVersion.current || phase === "available") {
+      installVersion.current = null;
+    } else if (phase === "ready") {
+      installVersion.current = null;
+      void run(api.installAppUpdate);
+    }
+  }, [blocked, failed, phase, status?.error, status?.version, status?.revision]);
+
   async function run(action: () => Promise<void>) {
     setActionError(false);
     try { await action(); }
-    catch { setActionError(true); }
+    catch { installVersion.current = null; setActionError(true); }
   }
   return <>
     <Group title="NodalRoute" note={status?.checked_at
@@ -87,16 +95,24 @@ export function AppUpdates({ settings, change, update, dirty, snapshot, appBusy,
           </div>
         </div>
         {failed ? <button className="pref-button" onClick={reconnect}>{tr("重试")}</button>
-          : phase === "downloading" ? <button className="pref-button" onClick={() => void run(api.cancelAppUpdate)}>{tr("取消下载")}</button>
+          : phase === "downloading" ? <button className="pref-button" onClick={() => { installVersion.current = null; void run(api.cancelAppUpdate); }}>{tr("取消下载")}</button>
           : phase === "ready" ? <button className="pref-button pref-primary" disabled={!!block}
-            aria-describedby={block ? "update-block" : undefined} onClick={() => setConfirm(true)}>{tr("安装并重启…")}</button>
+            aria-describedby={block ? "update-block" : undefined} onClick={() => void run(api.installAppUpdate)}>{tr("安装并重启")}</button>
           : !working && phase !== "installed" && <>
-            <button className="pref-button" disabled={!status} onClick={() => void run(api.checkAppUpdate)}>
-              <RefreshCw className="size-3.5" aria-hidden />{tr("检查更新")}
+            <button className="pref-button" disabled={!status} aria-label={tr("检查更新")}
+              title={tr("检查更新")} onClick={() => void run(api.checkAppUpdate)}>
+              <RefreshCw className="size-3.5" aria-hidden />{phase !== "available" && tr("检查更新")}
             </button>
-            {phase === "available" && <button className="pref-button pref-primary" onClick={() => void run(api.downloadAppUpdate)}>
-              <Download className="size-3.5" aria-hidden />{tr("下载更新")}
-            </button>}
+            {phase === "available" && <>
+              <button className="pref-button" onClick={() => void run(api.downloadAppUpdate)}>{tr("仅下载")}</button>
+              <button className="pref-button pref-primary" disabled={blocked}
+                aria-describedby={block ? "update-block" : undefined} onClick={() => {
+                  installVersion.current = status?.version ?? null;
+                  void run(api.downloadAppUpdate);
+                }}>
+                <Download className="size-3.5" aria-hidden />{tr("更新并重启")}
+              </button>
+            </>}
           </>}
       </div>
       {status && phase === "downloading" && <div className="pref-row">
@@ -105,9 +121,15 @@ export function AppUpdates({ settings, change, update, dirty, snapshot, appBusy,
         <span className="text-xs tabular-nums">{formatBytes(status.downloaded)}{status.total ? " / " + formatBytes(status.total) : ""}</span>
       </div>}
       {(failed || actionError || error) && <p role="alert" className="px-4 py-3 text-xs text-[var(--ds-red)]">
-        {failed || actionError ? tr("更新操作未完成，请重试。") : error && tr(messages[error])}
+        {failed || actionError ? tr("更新操作未完成，请重试。")
+          : tunStopFailed ? tr("未能关闭 TUN，更新已暂停。请重试并允许管理员授权。")
+          : error && tr(messages[error])}
       </p>}
-      {phase === "ready" && block && <div className="pref-row">
+      {(phase === "available" || phase === "ready") && !block && <p className="pref-hint px-4 py-3">
+        {tr("请先保存编辑。安装时会暂停代理，重启后恢复原状态。")}
+        {!isWindows && tr("TUN 可能需要管理员授权。")}
+      </p>}
+      {(phase === "available" || phase === "ready") && block && <div className="pref-row">
         <div id="update-block" role="status" className="min-w-0 flex-1 wrap-anywhere text-xs">
           {block.message}
           {block.action === "proxy" && <p className="pref-hint">{tr("安装前，请在「代理选项」中确认如何处理上次的还原记录。")}</p>}
@@ -121,7 +143,7 @@ export function AppUpdates({ settings, change, update, dirty, snapshot, appBusy,
       <div className="select-text px-4 py-3 leading-relaxed whitespace-pre-wrap wrap-anywhere">{status.notes.trim()}</div>
     </Group>}
     <Group title={tr("更新设置")}>
-      <Toggle title={tr("启动时检查应用更新")} hint={tr("仅检查 NodalRoute 正式版。下载和安装都需要你确认。")}
+      <Toggle title={tr("启动时检查应用更新")} hint={tr("仅检查正式版，由你决定何时更新。")}
         value={settings.check_app_updates_on_startup}
         onChange={check_app_updates_on_startup => change({ check_app_updates_on_startup })} />
       <Row title="GitHub Releases">
@@ -130,12 +152,5 @@ export function AppUpdates({ settings, change, update, dirty, snapshot, appBusy,
         </button>
       </Row>
     </Group>
-    {confirm && <ConfirmSheet title={tr("安装 NodalRoute {0} 并重启？", status?.version)}
-      message={tr("请先保存其他页面的编辑内容。安装后应用会退出并重新打开，现有订阅和偏好设置将保留。")}
-      action={tr("安装并重启")} destructive={false} onCancel={() => setConfirm(false)}
-      onConfirm={async () => {
-        if (block) throw new Error(block.message);
-        await run(api.installAppUpdate);
-      }} />}
   </>;
 }

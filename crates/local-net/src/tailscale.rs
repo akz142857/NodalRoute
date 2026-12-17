@@ -39,6 +39,10 @@ pub fn find_tailscale_cli() -> Option<PathBuf> {
 // The local daemon may be stalled. Never leave a child running past the UI deadline.
 async fn run_cli(cli: &Path, args: &[&str], seconds: u64) -> std::io::Result<Output> {
     let mut cmd = tokio::process::Command::new(cli);
+    // Finder/launchd provide no terminal. The macOS GUI and CLI share a
+    // binary, which otherwise can return a GUI startup error with exit 0.
+    #[cfg(target_os = "macos")]
+    cmd.env("TAILSCALE_BE_CLI", "1");
     cmd.args(args).kill_on_drop(true);
     tokio::time::timeout(Duration::from_secs(seconds), cmd.output()).await?
 }
@@ -552,6 +556,10 @@ pub fn assess_network(
 }
 
 pub fn check_tun_conflict(report: &TailscaleStatusReport) -> RouteResult<()> {
+    check_tun_start(report, false)
+}
+
+pub fn check_tun_start(report: &TailscaleStatusReport, allow_unverified: bool) -> RouteResult<()> {
     if report.backend_state == "Stopped" && report.error.is_none() && !report.running {
         return Ok(());
     }
@@ -561,7 +569,7 @@ pub fn check_tun_conflict(report: &TailscaleStatusReport) -> RouteResult<()> {
             "正在使用 Tailscale Exit Node。启用 TUN 前请先取消出口节点。",
         ));
     }
-    if let Some(reason) = &report.error {
+    if !allow_unverified && let Some(reason) = &report.error {
         return Err(RouteError::new(
             FailureStage::TunStart,
             "重试后仍无法确认 Tailscale 出口状态，TUN 未启动。",
@@ -873,6 +881,27 @@ mod tests {
             let report = scripted_cli(&format!("echo '{raw}'"), &["status --json"]).await;
             check_tun_conflict(&report).unwrap();
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn gui_binary_is_always_invoked_in_cli_mode() {
+        let report = scripted_cli(
+            r#"[ "$TAILSCALE_BE_CLI" = 1 ] || exit 1
+            echo '{"BackendState":"Running"}'"#,
+            &["status --json"],
+        )
+        .await;
+        assert!(report.running);
+    }
+
+    #[test]
+    fn one_time_confirmation_cannot_override_a_selected_exit() {
+        let unknown = status("invalid");
+        assert!(check_tun_conflict(&unknown).is_err());
+        check_tun_start(&unknown, true).unwrap();
+        let active = status(r#"{"BackendState":"Running","ExitNodeStatus":{"ID":"selected"}}"#);
+        assert!(check_tun_start(&active, true).is_err());
     }
 
     #[cfg(unix)]

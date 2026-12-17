@@ -27,6 +27,9 @@ import type {
   KernelUpdateInfo,
   KernelVersionRecord,
   LanRadarReport,
+  LinkStep,
+  PathTarget,
+  TargetPath,
   LeakDiagnosticsReport,
   LocalNetworkSnapshot,
   LogEntry,
@@ -163,11 +166,13 @@ export const api = {
   listNetworkServices: () => invoke<NetworkServiceProxy[]>("list_network_services"),
 
   tunStatus: () => invoke<TunComponentStatus>("tun_status"),
-  enableTun: () => invoke<RuntimeSnapshot>("enable_tun"),
+  enableTun: (allowUnverified = false) => invoke<RuntimeSnapshot>("enable_tun", { allowUnverified }),
   disableTun: () => invoke<RuntimeSnapshot>("disable_tun"),
   uninstallTun: () => invoke<RuntimeSnapshot>("uninstall_tun"),
 
   getProxies: () => invoke<ProxiesSnapshot>("get_proxies"),
+  overviewSelection: () => invoke<LinkStep[] | null>("overview_selection"),
+  probeTargetPath: (target: PathTarget) => invoke<TargetPath>("probe_target_path", { target }),
   selectProxy: (group: string, node: string) =>
     invoke<void>("select_proxy", { group, node }),
   testProxyDelay: (name: string) => invoke<number>("test_proxy_delay", { name }),

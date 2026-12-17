@@ -418,6 +418,7 @@ pub struct AppSettings {
     pub default_test_url: String,
     pub test_timeout_ms: u64,
     pub auto_start_kernel: bool,
+    pub resume_traffic_on_launch: bool,
     pub auto_restore_on_exit: bool,
     #[serde(default = "default_true")]
     pub check_app_updates_on_startup: bool,
@@ -488,6 +489,7 @@ impl Default for AppSettings {
             default_test_url: "https://www.gstatic.com/generate_204".to_string(),
             test_timeout_ms: 5000,
             auto_start_kernel: false,
+            resume_traffic_on_launch: false,
             auto_restore_on_exit: true,
             check_app_updates_on_startup: true,
             auto_update_kernel: true,

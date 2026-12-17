@@ -1,4 +1,5 @@
 import { experiences } from "../../experience";
+import { isWindows } from "../../platform";
 import { setExperience, useExperience, setAppearance, setLanguage, tr, useAppearance, useLanguage } from "../../interface";
 import { useState } from "react";
 import { Check, ChevronRight, Clipboard, Download, RefreshCw, Undo2 } from "lucide-react";
@@ -58,6 +59,13 @@ export function GeneralSettings({ settings, change, login, setLogin, onNotify }:
         hint={login === null ? tr("暂时无法读取登录项状态。") : tr("登录 macOS 后自动打开应用。")} onChange={setLogin} />
       <Toggle title={tr("启动时自动运行内核")} hint={tr("使用上次选中的订阅配置。")}
         value={settings.auto_start_kernel} onChange={auto_start_kernel => change({ auto_start_kernel })} />
+      <Toggle title={tr("启动时恢复流量接管")}
+        hint={!settings.auto_start_kernel ? tr("请先开启「启动时自动运行内核」。")
+          : isWindows ? tr("恢复正常退出前的系统代理，保留其他应用的代理设置。")
+          : tr("恢复正常退出前的系统代理和 TUN。保留其他应用的代理设置，启动 TUN 可能需要管理员授权。")}
+        disabled={!settings.auto_start_kernel}
+        value={settings.auto_start_kernel && settings.resume_traffic_on_launch}
+        onChange={resume_traffic_on_launch => change({ resume_traffic_on_launch })} />
       <Toggle title={tr("退出时还原系统代理")} hint={tr("还原 NodalRoute 接管前的设置，保留其他应用所做的更改。")}
         value={settings.auto_restore_on_exit} onChange={auto_restore_on_exit => change({ auto_restore_on_exit })} />
     </Group>

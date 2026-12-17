@@ -32,7 +32,7 @@ export const OverviewSignal = React.memo(function OverviewSignal({
   onGoDoctor: () => void;
   children: React.ReactNode;
 }) {
-  const { grade, label, tone, running, summary, details, sample, fault, state } = useLinkDisplay(snapshot, visible);
+  const { grade, label, tone, showQuality, summary, details, sample, fault, state } = useLinkDisplay(snapshot, visible);
   const [showCore, setShowCore] = useState(false);
   useEffect(() => { if (!grade || fault) setShowCore(false); }, [grade, fault]);
   const direct = snapshot.routing_mode === "direct";
@@ -54,7 +54,7 @@ export const OverviewSignal = React.memo(function OverviewSignal({
     <div className="overview-signal flex min-w-0 flex-1 items-center gap-4" data-grade={grade} data-state={state} data-signal-tone={tone} data-visible={animate || undefined}>
       <button type="button" className="signal-icon" disabled={!grade} aria-pressed={fault ? undefined : showCore}
         aria-label={fault ? tr("打开网络医生") : grade ? (showCore ? tr("查看最近检测结果") : tr("查看内核信息")) : heading}
-        title={fault ? details + "\n" + tr("打开网络医生") : running ? details : undefined}
+        title={fault ? details + "\n" + tr("打开网络医生") : showQuality ? details : undefined}
         onClick={fault ? onGoDoctor : () => setShowCore(v => !v)}>
         <Crystal grade={grade} sample={sample} />
       </button>
@@ -63,7 +63,7 @@ export const OverviewSignal = React.memo(function OverviewSignal({
           <h1 className="select-none text-[18px] font-semibold tracking-tight" title={heading}>
             {shortHeading ? <><span className="signal-full">{heading}</span><span className="signal-short">{shortHeading}</span></> : heading}
           </h1>
-          {running && <span className="signal-label" aria-live="polite" title={details} aria-label={badge}>{label}</span>}
+          {showQuality && <span className="signal-label" aria-live="polite" title={details} aria-label={badge}>{label}</span>}
         </div>
         {summary && (!showCore || fault)
           ? <div className="mt-0.5 flex min-w-0 items-center gap-2 text-[12px] text-[var(--ds-text-secondary)] tabular-nums">

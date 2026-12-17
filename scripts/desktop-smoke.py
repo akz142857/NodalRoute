@@ -57,7 +57,7 @@ window.setUpdate = changes => {
 };
 window.settings = {
   check_app_updates_on_startup:true,
-  mixed_port:7890, allow_lan:false, auto_start_kernel:false, auto_restore_on_exit:true,
+  mixed_port:7890, allow_lan:false, auto_start_kernel:false, resume_traffic_on_launch:false, auto_restore_on_exit:true,
   auto_update_kernel:true, enable_ipv6:false, block_quic:false, tcp_fast_open:false,
   block_ads_telemetry:false, ai_core_stability:true, store_fakeip:true, log_level:"info",
   default_test_url:"https://www.gstatic.com/generate_204", test_timeout_ms:5000, auto_eval_interval_mins:5, link_monitor_enabled:true,
@@ -113,7 +113,9 @@ window.__TAURI_INTERNALS__ = {
       case "check_embedded_support": return {version:"1.14.9",accepted:true};
       case "inspect_local_network": return {hostname:"test",routes:[],dns_servers:[],interfaces:[],mitm_check:{status:"ok",summary:"ok"}};
       case "inspect_tailscale": return window.tsReport || {installed:false,running:false,conflict_warnings:[],peers:[],self_ips:[]};
-      case "enable_tun": throw window.tunError || Error("unexpected TUN startup");
+      case "enable_tun":
+        (window.tunAttempts ||= []).push(arg.allowUnverified);
+        throw window.tunError || Error("unexpected TUN startup");
       case "managed_rule_status": return {sources:[{identity:"sample",tag:"geoip-cn",host:"example.org",proxy:false}],
         running:false,loaded:false,record:null,route:0,tun_busy:false};
       case "get_settings":
@@ -171,6 +173,18 @@ window.__TAURI_INTERNALS__ = {
       case "get_connection_count": return snap.tun_proxy_ready ? 12 : 0;
       case "get_connections": return {connections:[], upload_total:0, download_total:0};
       case "get_proxies": return {groups:[], nodes:{}};
+      case "overview_selection": return [{kind:"group",tag:"Proxy"},{kind:"proxy",tag:"Tokyo"}];
+      case "probe_target_path": {
+        const {target} = arg;
+        if (window.failTarget) throw {message:"未收到目标站点的 HTTPS 响应，请重试。"};
+        const host = {gpt:"chatgpt.com",claude:"claude.ai",gemini:"gemini.google.com",direct:"www.cloudflare.com"}[target];
+        const country_code = {gpt:"US",claude:"JP",gemini:window.geminiRegion ?? null,direct:"SG"}[target];
+        const steps = target === "direct" ? [] : [{kind:"group",tag:"AI"},{kind:"proxy",tag:target==="gpt"?"Seattle":"Tokyo"}];
+        const data = {path:{host,country_code,steps},checked_at:new Date().toISOString(),
+          http_status:target==="claude"?403:200,latency_ms:217,port:7891,tun_interface:null};
+        if (window.deferTarget) return new Promise(resolve=>{window.finishTarget=()=>resolve(data);window.deferTarget=false});
+        return data;
+      }
       case "stop_kernel": throw {message:"模拟停止失败 " + "x".repeat(400)};
       case "show_main_window": window.openedTab=arg.tab; return;
       case "abandon_system_proxy_conflict":
@@ -324,14 +338,133 @@ def check_overview_signal(page, capture):
       for (let i=0; i<60; i++) publish("telemetry",{kind:"traffic",
         down:Math.round(1100000*(1+Math.sin(i*.41))**2),up:Math.round(430000*(1+Math.cos(i*.57))**2)});
     }""")
+    path = page.locator(".overview-path")
+    expect(page.locator(".overview-hero + .overview-path + section #sec-takeover")).to_be_visible()
+    page.evaluate("""() => {
+      window.testPath = steps => quality(180,5,{observed:{host:"www.cloudflare.com",country_code:"JP",steps}});
+      testPath([{kind:"group",tag:"Proxy"},{kind:"proxy",tag:"Tokyo"}]);
+    }""")
+    summary = path.locator(".path-summary")
+    def check_summary(node, label, region):
+        expect(summary.locator(".path-node > *")).to_have_text(node)
+        expect(summary.locator(".path-exit span")).to_have_text(label)
+        expect(summary.locator(".path-exit b")).to_have_text(region)
+    check_summary(["当前节点", "Tokyo"], "探测出口", "日本")
+    summary.click()
+    check_summary(["当前节点", "Tokyo"], "出口", "日本")
+    expect(path.locator("li")).to_have_count(4)
+    expect(path.locator(".path-track")).to_contain_text("Tokyo")
+    expect(path.locator(".path-caption span").first).to_have_text("访问 Cloudflare 时，出口在日本。")
+    expect(path.locator(".path-hint")).to_have_count(0)
+    assert page.evaluate("!calls.includes('probe_target_path')")
+    capture("observed-path")
+    detail = path.locator("#path-detail")
+    def target(name):
+        detail.get_by_role("button", name=name, exact=True).click()
+    target("GPT")
+    check_summary(["GPT ·", "Seattle"], "出口", "美国")
+    expect(detail.locator(".path-track")).to_contain_text("Seattle")
+    expect(detail).to_contain_text("访问 chatgpt.com 时，出口在美国。")
+    expect(detail).not_to_contain_text("日本")
+    capture("target-gpt")
+    target("Claude")
+    check_summary(["Claude ·", "Tokyo"], "出口", "日本")
+    expect(detail).to_contain_text("claude.ai")
+    expect(detail).to_contain_text("HTTP 403")
+    page.evaluate("window.deferTarget=true")
+    target("GPT")
+    expect(detail).to_contain_text("正在检测访问 GPT")
+    check_summary(["GPT"], "出口", "检测中…")
+    target("Gemini")
+    page.evaluate("finishTarget()")
+    expect(detail).to_contain_text("gemini.google.com 已响应，Google 识别的地区未知。")
+    check_summary(["Gemini ·", "Tokyo"], "Google 识别地区", "待确认")
+    expect(detail).not_to_contain_text("美国")
+    expect(detail).not_to_contain_text("日本")
+    page.evaluate('window.geminiRegion = "SG"')
+    target("重新检测")
+    expect(detail).to_contain_text("新加坡 · SG")
+    check_summary(["Gemini ·", "Tokyo"], "Google 识别地区", "新加坡")
+    expect(detail.locator(".path-caption span").first).to_have_text("Google 识别地区为新加坡。")
+    expect(detail).not_to_contain_text("日本")
+    capture("target-gemini")
+    page.evaluate('window.geminiRegion = null')
+    target("重新检测")
+    expect(detail).to_contain_text("Google 识别的地区未知。")
+    check_summary(["Gemini ·", "Tokyo"], "Google 识别地区", "待确认")
+    expect(detail).not_to_contain_text("新加坡")
+    target("直连")
+    check_summary(["系统直连"], "出口", "新加坡")
+    expect(detail).to_contain_text("系统路由")
+    expect(detail).to_contain_text("访问 Cloudflare 时，出口在新加坡。")
+    expect(detail.locator(".path-hint")).to_have_text("直连仍可能受 VPN 或 TUN 影响。")
+    expect(detail).not_to_contain_text("Tokyo")
+    summary.click()
+    check_summary(["当前节点", "Tokyo"], "探测出口", "日本")
+    summary.click()
+    expect(detail.get_by_role("button", name="默认", exact=True)).to_have_attribute("aria-pressed", "true")
+    check_summary(["当前节点", "Tokyo"], "出口", "日本")
+    target("直连")
+    check_summary(["系统直连"], "出口", "新加坡")
+    page.evaluate("window.failTarget=true")
+    target("重新检测")
+    expect(detail).to_contain_text("未收到目标站点")
+    check_summary(["直连"], "出口", "检测失败")
+    expect(detail).not_to_contain_text("新加坡")
+    page.evaluate("window.failTarget=false")
+    page.evaluate("window.deferTarget=true")
+    target("GPT")
+    check_summary(["GPT"], "出口", "检测中…")
+    summary.click()
+    page.evaluate("finishTarget()")
+    check_summary(["当前节点", "Tokyo"], "探测出口", "日本")
+    summary.click()
+    check_summary(["当前节点", "Tokyo"], "出口", "日本")
+    target("GPT")
+    check_summary(["GPT ·", "Seattle"], "出口", "美国")
+    target("默认")
+    check_summary(["当前节点", "Tokyo"], "出口", "日本")
+    page.evaluate("""publish("eval-state", window.latestEval = {running:false,interval_mins:0,report:null,
+      ...linkSample(180,5,{checked_at:new Date(Date.now()-95000).toISOString(),
+      observed:{host:"www.cloudflare.com",country_code:"JP",steps:[{kind:"proxy",tag:"Tokyo"}]}})})""")
+    expect(path).to_contain_text("上次出口")
+    page.evaluate("delete window.latestEval")
+    page.evaluate("""quality(180,5,{source:{kind:"kernel",pid:6,started_at:"another-session"},
+      observed:{host:"www.cloudflare.com",country_code:"JP",steps:[{kind:"proxy",tag:"Tokyo"}]}})""")
+    expect(path).not_to_contain_text("日本")
+    page.evaluate("""testPath([...Array.from({length:5}, (_,i)=>({kind:"proxy",tag:"proxy-"+i})),
+      {kind:"proxy",tag:"US-West-".repeat(20)}])""")
+    expect(path.locator("li")).to_have_count(9)
+    expect(path).to_contain_text("配置路径")
+    assert path.evaluate("el=>el.scrollWidth === el.clientWidth")
+    page.evaluate('quality(180,5,{observed:{host:"www.gstatic.com",country_code:null,steps:[{kind:"direct",tag:"direct"}]}})')
+    expect(path).not_to_contain_text("日本")
+    expect(path).to_contain_text("www.gstatic.com 已响应，出口地区未知。")
+    check_summary(["实测节点", "直连"], "出口", "待确认")
+    path.locator(".path-summary").click()
     for ms, jitter, grade in [(180, 5, "5"), (460, 15, "4"), (510, 36, "3"), (910, 85, "2"), (1501, 8, "2")]:
         page.evaluate("([ms,j]) => quality(ms,j)", [ms, jitter])
         expect(signal).to_have_attribute("data-grade", grade)
         expect(signal.locator("circle.lit")).to_have_count(int(grade))
-    for extra in [{"mode": "direct"}, {"checked_at": "2000-01-01T00:00:00Z"}, {"samples": []},
+    for extra in [{"mode": "direct"}, {"samples": []},
                   {"source":{"kind":"kernel","pid":6,"started_at":"restarted"}}]:
         page.evaluate("extra => quality(120,4,extra)", extra)
         expect(signal).to_have_attribute("data-grade", "0")
+    # Stale samples, including old failures, must not make a connectivity claim.
+    for condition in ["healthy", "failed", "checking"]:
+        reads = page.evaluate("calls.filter(c => c === 'get_eval_state').length")
+        page.evaluate("""condition => {
+          const checked_at = new Date(Date.now() - (condition === "checking" ? 21000 : 91000)).toISOString();
+          window.latestEval = {...linkSample(120, 4, {condition, checked_at}), running:false, interval_mins:0, report:null};
+          publish("eval-state", latestEval);
+        }""", condition)
+        expect(signal).to_have_attribute("data-state", "expired")
+        expect(signal.locator("h1")).to_have_text("系统代理已接管")
+        expect(signal.locator("p")).to_have_text("全局代理")
+        expect(signal.locator(".signal-label")).to_have_count(0)
+        expect(signal.locator("circle.lit")).to_have_count(0)
+        page.wait_for_function("n => calls.filter(c => c === 'get_eval_state').length === n + 1", arg=reads)
+    page.evaluate("delete window.latestEval")
     page.evaluate("quality(210,5)")
     expect(signal).to_have_attribute("data-grade", "5")
     expect(chart).to_be_enabled()
@@ -426,14 +559,23 @@ def check_tailscale_guard(page):
     tun = page.get_by_role("switch", name="TUN 虚拟网卡增强")
     tun.click()
     notice = page.get_by_role("region", name="系统通知")
-    expect(notice).to_contain_text("重试后仍无法确认 Tailscale 出口状态，TUN 未启动。")
-    expect(notice).to_contain_text("查询 Tailscale 状态超时，请检查本机服务。")
-    expect(notice).not_to_contain_text("[TunStart]")
+    dialog = page.get_by_role("dialog", name="仍要启动 TUN？")
+    expect(dialog).to_contain_text("重试后仍无法确认 Tailscale 出口状态，TUN 未启动。")
+    expect(dialog).to_contain_text("查询 Tailscale 状态超时，请检查本机服务。")
+    expect(dialog).not_to_contain_text("[TunStart]")
+    dialog.get_by_role("button", name="取消").click()
+    assert page.evaluate("tunAttempts") == [False]
     expect(tun).not_to_be_checked()
-    page.evaluate("""publish('tun-start-error', {stage:'TunStart',
-        message:'正在使用 Tailscale Exit Node。启用 TUN 前请先取消出口节点。'})""")
+    page.evaluate("publish('tun-start-error', tunError)")
+    expect(dialog).to_be_visible()
+    page.evaluate("""window.tunError = {...tunError,
+        message:'正在使用 Tailscale Exit Node。启用 TUN 前请先取消出口节点。'}""")
+    dialog.get_by_role("button", name="仅本次继续").click()
+    expect(dialog).not_to_be_visible()
     expect(notice).to_contain_text("正在使用 Tailscale Exit Node。启用 TUN 前请先取消出口节点。")
-    assert page.evaluate("calls.filter(cmd => cmd === 'enable_tun').length") == 1
+    tun.click()
+    assert page.evaluate("tunAttempts") == [False, True, False]
+    expect(dialog).not_to_be_visible()
     page.keyboard.press("Meta+6")
     page.get_by_text("Tailscale 组网", exact=True).first.click()
     stopped = page.get_by_text("Tailscale 已停止，当前未使用出口节点。", exact=True)
@@ -757,10 +899,15 @@ def check_interface(page, capture):
     expect(page.get_by_role("heading", level=1)).to_have_css("color", "rgb(29, 29, 31)")
     expect(page.get_by_text("外观", exact=True)).to_have_css("color", "rgb(29, 29, 31)")
     capture("settings-zh-light")
+    resume = page.get_by_role("switch", name="启动时恢复流量接管")
+    expect(resume).to_be_disabled()
     page.get_by_role("switch", name="启动时自动运行内核").click()
+    expect(resume).not_to_be_checked()
+    resume.click()
     page.get_by_role("combobox", name="语言", exact=True).select_option("en")
     expect(root).to_have_attribute("lang", "en")
     expect(page.get_by_role("switch", name="Start core on launch")).to_have_attribute("aria-checked", "true")
+    expect(page.get_by_role("switch", name="Resume traffic routing on launch")).to_be_checked()
     page.get_by_role("button", name="Revert", exact=True).click()
     expect(page.get_by_role("switch", name="Start core on launch")).to_have_attribute("aria-checked", "false")
     theme = page.get_by_role("combobox", name="Appearance", exact=True)
@@ -1315,12 +1462,19 @@ def smoke(page):
     page.get_by_role("button", name="关闭通知", exact=True).evaluate_all("buttons => buttons.forEach(el => el.click())")
     page.mouse.move(0, 0)
     check_eval_transition(page)
-    for w, h in [(1080,890), (1080,920), (1060,720), (1024,680), (880,600)]:
+    for w, h in [(1080,890), (1080,920), (1080,1050), (1060,720), (1024,680), (880,600)]:
         page.set_viewport_size({"width":w,"height":h})
         capture(f"overview-{w}-{h}" if h == 890 else f"overview-{w}")
         bounds = page.locator(".overview-scroll").evaluate("""el => [
           el.scrollWidth-el.clientWidth, el.scrollHeight-el.clientHeight]""")
         assert bounds == [0, 0], (w, h, bounds)
+        summary = page.locator(".path-summary")
+        top = summary.bounding_box()["y"]
+        for expanded in ("true", "false"):
+            summary.click()
+            expect(summary).to_have_attribute("aria-expanded", expanded)
+            after = summary.bounding_box()["y"]
+            assert abs(after - top) < 1, (w, h, expanded, top, after)
     check_overview_signal(page, capture)
     # An older IPC reply, a restart, then a delayed event from the retired process.
     page.evaluate("""() => {

@@ -119,6 +119,9 @@ fn is_conf_section(head: &str) -> bool {
 
 #[inline]
 fn has_uri_scheme(s: &str) -> bool {
+    if without_prefix(s, r"vless\://").is_some() {
+        return true;
+    }
     let Some((scheme, _)) = s.split_once("://") else {
         return false;
     };

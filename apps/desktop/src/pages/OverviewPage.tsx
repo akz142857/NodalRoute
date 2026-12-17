@@ -37,6 +37,7 @@ import { EvalControlBar } from "../components/EvalControlBar";
 import type { AiServiceId } from "../components/AiServiceDetailView";
 import { OverviewSignal } from "../components/OverviewSignal";
 import { OverviewTraffic } from "../components/OverviewTraffic";
+import { OverviewPath } from "../components/OverviewPath";
 
 function AssessmentSummary({ responses, endpoints }: { responses: number; endpoints: number }) {
   const policy = useExperience();
@@ -390,6 +391,10 @@ export const OverviewPage: React.FC<Props> = React.memo(({
             </pre>
           )}
         </div>
+      )}
+
+      {session && !snapshot.tun_issue && (
+        <OverviewPath snapshot={snapshot} session={session} visible={visible} hideIp={hideIp} />
       )}
 
       {/* Section 1: Apple System Settings Grouped Takeover Controls */}

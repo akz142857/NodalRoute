@@ -52,7 +52,7 @@ pub(super) fn clean(raw: String, kind: SourceKind, skip: bool) -> RouteResult<St
     Ok(review.clean)
 }
 
-pub(super) const SOURCE_REVISION: u8 = 1;
+pub(super) const SOURCE_REVISION: u8 = 2;
 
 /// Offline source-only interpretation shared by migration and rollback.
 /// Do not run user overrides, fetch rule sets, or open subscription secrets.

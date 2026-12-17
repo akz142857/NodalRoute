@@ -5,6 +5,7 @@ pub mod diagnostics;
 pub mod eval_engine;
 mod evaluation;
 pub mod imports;
+mod launch;
 mod lifecycle;
 mod link_monitor;
 pub mod local_ops;
@@ -708,7 +709,7 @@ impl Orchestrator {
                 SystemProxyState::Conflict { conflicts: report.conflicts }
             })
         }).await.map_err(|e| RouteError::new(FailureStage::SystemProxyRestore, e.to_string()))?;
-        let (snap, maybe_auto_profile) = {
+        let (snap, maybe_auto_profile, resume) = {
             let mut guard = self.data.write().await;
             guard.snapshot.system_proxy = proxy.unwrap_or_else(|err| {
                 let message = err.to_string();
@@ -743,27 +744,34 @@ impl Orchestrator {
                 }
             }
 
+            let resume = launch::take_session(&guard);
             let auto_profile = if guard.state.settings.auto_start_kernel
                 && guard.state.active_kernel_id.is_some()
                 && matches!(guard.snapshot.tun, TunState::Disabled)
             {
-                guard
-                    .state
-                    .active_profile_id
-                    .clone()
+                resume
+                    .as_ref()
+                    .map(|session| session.profile_id.clone())
+                    .or_else(|| guard.state.active_profile_id.clone())
                     .filter(|id| guard.profile(id).is_ok_and(|p| !p.pending_activation))
             } else {
                 None
             };
 
-            (self.publish_locked(&mut guard), auto_profile)
+            (self.publish_locked(&mut guard), auto_profile, resume)
         };
 
-        drop(_op);
-        if let Some(pid) = maybe_auto_profile
-            && let Ok(started_snap) = self.start_or_reload_profile(&pid).await
-        {
-            return Ok(started_snap);
+        if let Some(pid) = maybe_auto_profile {
+            if let Ok(started) = self.start_profile_locked(&pid).await {
+                if let Some(session) = resume
+                    && matches!(started.system_proxy, SystemProxyState::Disabled)
+                    && started.kernel_ready
+                {
+                    return Ok(self.resume_traffic_locked(session).await);
+                }
+                return Ok(started);
+            }
+            return Ok(self.get_snapshot().await);
         }
 
         Ok(snap)
@@ -1679,7 +1687,14 @@ impl Orchestrator {
     /// Graceful application-exit cleanup honoring `AppSettings.auto_restore_on_exit`
     /// and stopping active TUN / user-mode kernel instances.
     pub async fn shutdown_on_exit(&self) {
-        let auto_restore = self.data.read().await.state.settings.auto_restore_on_exit;
+        let auto_restore = {
+            let _op = self.op_lock.lock().await;
+            let data = self.data.read().await;
+            if let Err(error) = launch::save_session(&data) {
+                tracing::warn!("Could not save launch session: {error}");
+            }
+            data.state.settings.auto_restore_on_exit
+        };
         if auto_restore {
             let _ = self.stop_kernel().await;
         } else {
@@ -1708,6 +1723,14 @@ impl Orchestrator {
 
     pub async fn enable_system_proxy(&self, services: Vec<String>) -> RouteResult<RuntimeSnapshot> {
         let _op = self.op_lock.lock().await;
+        self.enable_system_proxy_locked(services, false).await
+    }
+
+    async fn enable_system_proxy_locked(
+        &self,
+        services: Vec<String>,
+        resume: bool,
+    ) -> RouteResult<RuntimeSnapshot> {
         self.revoke_exit_locked().await?;
         let (ledger_path, mixed_port, bypass_domains, tun) = {
             let guard = self.data.read().await;
@@ -1734,12 +1757,17 @@ impl Orchestrator {
         }
         let backend = self.proxy_backend.clone();
         let res = tokio::task::spawn_blocking(move || {
-            SystemProxyController::new(backend).enable_system_proxy_with_bypass(
-                &ledger_path,
-                &services,
-                mixed_port,
-                &bypass_domains,
-            )
+            let controller = SystemProxyController::new(backend);
+            if resume {
+                controller.resume_system_proxy(&ledger_path, &services, mixed_port, &bypass_domains)
+            } else {
+                controller.enable_system_proxy_with_bypass(
+                    &ledger_path,
+                    &services,
+                    mixed_port,
+                    &bypass_domains,
+                )
+            }
         })
         .await
         .map_err(|e| RouteError::new(FailureStage::SystemProxyWrite, e.to_string()))?;
@@ -1861,10 +1889,21 @@ impl Orchestrator {
     }
 
     pub async fn enable_tun(&self) -> RouteResult<RuntimeSnapshot> {
+        self.enable_tun_after_confirmation(false).await
+    }
+
+    pub async fn enable_tun_after_confirmation(
+        &self,
+        allow_unverified: bool,
+    ) -> RouteResult<RuntimeSnapshot> {
+        let _op = self.op_lock.lock().await;
+        self.enable_tun_locked(allow_unverified).await
+    }
+
+    async fn enable_tun_locked(&self, allow_unverified: bool) -> RouteResult<RuntimeSnapshot> {
         if cfg!(windows) {
             return Err(RouteError::new(FailureStage::TunStart, "TUN is unavailable on Windows"));
         }
-        let _op = self.op_lock.lock().await;
         let snapshot = self.get_snapshot().await;
         match snapshot.tun {
             TunState::Active { .. } => return Ok(snapshot),
@@ -1875,7 +1914,8 @@ impl Orchestrator {
         }
         // A cached report may predate an exit-node change in the external client.
         // Reject before creating a snapshot, prompting for privileges or touching routes.
-        local_net::tailscale::check_tun_conflict(&self.inspect_tailscale(true).await?)?;
+        let report = self.inspect_tailscale(true).await?;
+        local_net::tailscale::check_tun_start(&report, allow_unverified)?;
         self.enable_tun_with(|bin, config, run| {
             retention::prepare(run)?;
             LaunchdTunProvider.start(bin, config, run)

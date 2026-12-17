@@ -123,6 +123,14 @@ fn scan(raw: &str, keep_text: bool) -> RouteResult<UriReview> {
             continue;
         }
         let link = source::without_prefix(text, "shadowrocket://add/").unwrap_or(text);
+        // Some chat clients escape the scheme delimiter in pasted links.
+        let normalized;
+        let link = if let Some(rest) = source::without_prefix(link, r"vless\://") {
+            normalized = format!("vless://{rest}");
+            normalized.as_str()
+        } else {
+            link
+        };
         if link.contains(['\r', '\n']) {
             return Err(invalid(format!("Line {n}: invalid node link")));
         }
@@ -150,7 +158,7 @@ fn scan(raw: &str, keep_text: bool) -> RouteResult<UriReview> {
             // Classify Shadowrocket VMess variants before general query checks.
             parse_vmess_uri(rest, n)
         } else if raw_scheme.eq_ignore_ascii_case("vless") {
-            parse_typed_uri(Scheme::Vless, rest, n)
+            parse_vless_uri(rest, n)
         } else if raw_scheme.eq_ignore_ascii_case("trojan") {
             parse_typed_uri(Scheme::Trojan, rest, n)
         } else if raw_scheme.eq_ignore_ascii_case("hy2")
@@ -293,6 +301,7 @@ struct UriParams<'a> {
     congestion_control: Option<Cow<'a, str>>,
     encryption: Option<Cow<'a, str>>,
     xtls: Option<Cow<'a, str>>,
+    remarks: Option<Cow<'a, str>>,
 }
 
 #[inline]
@@ -316,7 +325,7 @@ fn set_param<'a>(
     Ok(())
 }
 
-fn parse_query_params<'a>(raw: &'a str, n: usize) -> Result<UriParams<'a>, String> {
+fn parse_query_params(raw: &str, n: usize, vless: bool) -> Result<UriParams<'_>, String> {
     let mut p = UriParams::default();
     if raw.is_empty() {
         return Ok(p);
@@ -334,7 +343,14 @@ fn parse_query_params<'a>(raw: &'a str, n: usize) -> Result<UriParams<'a>, Strin
             || key.eq_ignore_ascii_case("servername")
             || key.eq_ignore_ascii_case("server-name")
         {
+            let val = if vless && val.contains(r"\.") {
+                Cow::Owned(val.replace(r"\.", "."))
+            } else {
+                val
+            };
             set_param(&mut p.sni, val, n)?;
+        } else if vless && key.eq_ignore_ascii_case("remarks") {
+            set_param(&mut p.remarks, val, n)?;
         } else if key.eq_ignore_ascii_case("pbk")
             || key.eq_ignore_ascii_case("publickey")
             || key.eq_ignore_ascii_case("public-key")
@@ -347,6 +363,9 @@ fn parse_query_params<'a>(raw: &'a str, n: usize) -> Result<UriParams<'a>, Strin
             set_param(&mut p.sid, val, n)?;
         } else if key.eq_ignore_ascii_case("fp")
             || key.eq_ignore_ascii_case("client-fingerprint")
+            || (vless
+                && key.eq_ignore_ascii_case("fingerprint")
+                && source::is_valid_utls_fingerprint(&val))
         {
             set_param(&mut p.fp, val, n)?;
         } else if key.eq_ignore_ascii_case("type")
@@ -496,10 +515,39 @@ fn parse_authority<'a>(
     })
 }
 
+fn parse_vless_uri(rest: &str, index: usize) -> Result<(Value, bool), String> {
+    let end = rest.find(['?', '#']).unwrap_or(rest.len());
+    let (authority, suffix) = rest.split_at(end);
+    if authority.contains('@') {
+        return parse_typed_uri(Scheme::Vless, rest, index);
+    }
+    // Shadowrocket packs [none]:UUID@host:port into Base64. Decode only
+    // the authority so it cannot inject a new query, fragment or node.
+    let invalid = || format!("Line {index}: invalid encoded VLESS authority");
+    let decoded = decode_base64_flexible(&percent_decode_cow(
+        authority.strip_suffix('/').unwrap_or(authority),
+    ))
+    .ok_or_else(invalid)?;
+    if decoded.contains(['?', '#', '/', '\\']) || decoded.chars().any(char::is_control) {
+        return Err(invalid());
+    }
+    let (user, endpoint) = decoded.split_once('@').ok_or_else(invalid)?;
+    let id = match user.split_once(':') {
+        Some((method, id)) if method.is_empty() || method.eq_ignore_ascii_case("none") => id,
+        None => user,
+        _ => return Err(format!("Line {index}: unsupported VLESS encryption")),
+    };
+    if !matches!(id.len(), 32 | 36) || endpoint.contains('@') {
+        return Err(invalid());
+    }
+    let id = uuid::Uuid::try_parse(id).map_err(|_| invalid())?;
+    parse_typed_uri(Scheme::Vless, &format!("{id}@{endpoint}{suffix}"), index)
+}
+
 fn parse_typed_uri(scheme: Scheme, rest: &str, index: usize) -> Result<(Value, bool), String> {
     let default_port = matches!(scheme, Scheme::Hysteria2 | Scheme::AnyTls).then_some(443);
     let auth = parse_authority(rest, default_port, index)?;
-    let q = parse_query_params(auth.query, index)?;
+    let q = parse_query_params(auth.query, index, scheme == Scheme::Vless)?;
 
     if q.pin.is_some() && (!matches!(scheme, Scheme::Hysteria2 | Scheme::AnyTls) || q.fp.is_some())
     {
@@ -538,8 +586,32 @@ fn parse_typed_uri(scheme: Scheme, rest: &str, index: usize) -> Result<(Value, b
         return Err(format!("Line {index}: conflicting TLS flags"));
     }
 
-    let ty = q.ty.as_deref().unwrap_or("tcp");
+    let mut ty = q.ty.as_deref().unwrap_or("tcp");
+    if scheme == Scheme::Vless
+        && let Some(obfs) = q.obfs.as_deref()
+    {
+        let transport = match obfs.to_ascii_lowercase().as_str() {
+            "none" | "tcp" => "tcp",
+            "h2" => "h2",
+            "ws" | "websocket" => "ws",
+            "grpc" => "grpc",
+            _ => return Err(format!("Line {index}: unsupported VLESS obfs")),
+        };
+        if q.ty.is_some() && !ty.eq_ignore_ascii_case(transport) {
+            return Err(format!("Line {index}: conflicting VLESS transports"));
+        }
+        ty = transport;
+    }
+    let h2 = scheme == Scheme::Vless && ty.eq_ignore_ascii_case("h2");
+    if h2
+        && (!matches!(sec, "tls" | "reality") || q.flow.is_some() || q.xtls.as_deref() == Some("2"))
+    {
+        return Err(format!(
+            "Line {index}: VLESS H2 requires TLS without Vision"
+        ));
+    }
     if !ty.eq_ignore_ascii_case("tcp")
+        && !h2
         && !(matches!(scheme, Scheme::Vless | Scheme::Trojan)
             && (ty.eq_ignore_ascii_case("ws")
                 || ty.eq_ignore_ascii_case("grpc")
@@ -584,9 +656,15 @@ fn parse_typed_uri(scheme: Scheme, rest: &str, index: usize) -> Result<(Value, b
         return Err(format!("Line {index}: invalid Hysteria2 obfs"));
     }
 
-    let tag = match auth.fragment {
-        Some(frag) => percent_decode_cow(frag).into_owned(),
-        None => format!("{}-{}-{}-{index}", scheme.tag_prefix(), auth.host, auth.port),
+    let tag = match (auth.fragment, q.remarks.as_deref()) {
+        (Some(frag), _) => percent_decode_cow(frag).into_owned(),
+        (None, Some(remarks)) => remarks.to_owned(),
+        _ => format!(
+            "{}-{}-{}-{index}",
+            scheme.tag_prefix(),
+            auth.host,
+            auth.port
+        ),
     };
 
     let mut ob = Map::with_capacity(8);
@@ -783,7 +861,7 @@ fn parse_ss_uri_checked(rest: &str, index: usize) -> Result<(Value, bool), Strin
     };
     let (main_part, raw_query) = without_frag.split_once('?').unwrap_or((without_frag, ""));
     if !raw_query.is_empty() {
-        let q = parse_query_params(raw_query, index)?;
+        let q = parse_query_params(raw_query, index, false)?;
         let wants_tls = q.tls.as_deref().is_some_and(|v| !str_is_false(v))
             || q.security
                 .as_deref()
@@ -1007,7 +1085,16 @@ fn parse_vmess_uri(rest: &str, index: usize) -> Result<(Value, bool), String> {
 }
 
 fn build_uri_transport(ty: &str, q: &UriParams<'_>) -> Option<Value> {
-    if ty.eq_ignore_ascii_case("ws") {
+    if ty.eq_ignore_ascii_case("h2") {
+        let mut http = json!({"type":"http"});
+        if let Some(path) = q.path.as_deref() {
+            http["path"] = Value::String(path.into());
+        }
+        if let Some(host) = q.host.as_deref() {
+            http["host"] = json!([host]);
+        }
+        Some(http)
+    } else if ty.eq_ignore_ascii_case("ws") {
         let mut ws = Map::with_capacity(3);
         ws.insert("type".into(), Value::String("ws".into()));
         if let Some(path) = q.path.as_deref() {

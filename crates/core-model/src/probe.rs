@@ -578,6 +578,48 @@ pub enum LinkSource {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinkStep {
+    pub tag: String,
+    pub kind: LinkStepKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkStepKind {
+    Group,
+    Proxy,
+    Direct,
+    Outbound,
+}
+
+/// One socket's policy chain, never combined with a different target's IP data.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObservedPath {
+    pub host: String,
+    pub steps: Vec<LinkStep>,
+    pub country_code: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PathTarget {
+    Gpt,
+    Claude,
+    Gemini,
+    Direct,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TargetPath {
+    pub path: ObservedPath,
+    pub checked_at: chrono::DateTime<chrono::Utc>,
+    pub http_status: u16,
+    pub latency_ms: u64,
+    pub port: u16,
+    pub tun_interface: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LinkHealth {
     pub condition: LinkCondition,
     pub checked_at: chrono::DateTime<chrono::Utc>,
@@ -585,6 +627,8 @@ pub struct LinkHealth {
     pub source: LinkSource,
     pub port: u16,
     pub host: Option<String>,
+    #[serde(default)]
+    pub observed: Option<ObservedPath>,
     /// Newest first. Shared by the main window and tray, never persisted.
     pub samples: Vec<LinkTiming>,
 }

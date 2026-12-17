@@ -22,6 +22,37 @@ impl Drop for Cleanup {
 }
 
 #[tokio::test]
+async fn encoded_vless_preview_and_save_are_offline() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as BASE64};
+    let (_temp, paths, app) = setup();
+    let id = "11111111-2222-3333-4444-555555555555";
+    let key = BASE64.encode([7u8; 32]);
+    let a = BASE64.encode(format!("none:{id}@192.0.2.1:443"));
+    let b = BASE64.encode(format!(":{id}@192.0.2.2:443"));
+    let raw = format!(
+        "vless://{a}?remarks=one&tls=1&xtls=2&peer=example.org&pbk={key}&fingerprint=chrome\n\
+         vless://{b}?remarks=two&tls=1&peer=example.net&obfs=h2&pbk={key}"
+    );
+    let preview = app.preview_import(raw, false, false).await.unwrap();
+    assert_eq!(
+        (preview.nodes, preview.blocked, preview.unsupported),
+        (2, 0, 0)
+    );
+    let summary = serde_json::to_string(&preview).unwrap();
+    for private in [&a, &b, &key, id] {
+        assert!(!summary.contains(private));
+    }
+    let profile = app
+        .save_import(&preview.token.unwrap(), "local".into(), true, false)
+        .await
+        .unwrap();
+    assert_eq!(profile.proxy_count, 2);
+    assert!(!profile.has_remote_url);
+    assert!(!app.get_snapshot().await.kernel_ready);
+    assert!(!paths.recovery_ledger.exists());
+}
+
+#[tokio::test]
 async fn preview_is_offline_single_use_and_never_echoes_input() {
     let (_temp, paths, app) = setup();
     let before = app.get_snapshot().await;

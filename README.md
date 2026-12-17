@@ -131,7 +131,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 
 </details>
 
-[版本说明](docs/releases/) · [开发方案](DEVELOPMENT.md) · [架构设计](docs/adr/001-architecture-and-singbox-control.md) · [运行时不变量](docs/INVARIANTS.md) · [发布流程](docs/RELEASING.md)
+[版本说明](docs/releases/) · [开发方案](docs/DEVELOPMENT.md) · [架构设计](docs/adr/001-architecture-and-singbox-control.md) · [运行时不变量](docs/INVARIANTS.md) · [发布流程](docs/RELEASING.md)
 
 ## 开源许可
 

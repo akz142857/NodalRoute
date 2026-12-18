@@ -10,6 +10,13 @@ pub const MIN_ROLLBACK_WINDOW_SECS: u64 = 60;
 pub const DEFAULT_ROLLBACK_WINDOW_SECS: u64 = 90;
 pub const MAX_ROLLBACK_WINDOW_SECS: u64 = 180;
 
+/// Project-locked sing-box baseline version (referenced in docs/SELF-HOSTED-SING-BOX.md).
+/// Represents NodalRoute's project baseline and is NOT guaranteed to be the latest upstream release.
+pub const PROJECT_LOCKED_SINGBOX_VERSION: &str = "1.14.9";
+pub const DEFAULT_PATROL_INTERVAL_MINS: u32 = 60;
+pub const ALLOWED_PATROL_INTERVAL_MINS: &[u32] = &[15, 30, 60, 180, 360, 720, 1440];
+pub const MAX_PATROL_HISTORY_PER_NODE: usize = 12;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SelfHostedProtocol {
@@ -662,4 +669,751 @@ pub struct HardeningRollbackResult {
     pub summary: String,
     #[serde(default)]
     pub post_audit: Option<SelfHostedAuditReport>,
+}
+
+// ---------------------------------------------------------------------------
+// P1: Read-Only Server Monitoring (Debian 13 systemd sing-box)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MonitorSamplingState {
+    /// First sample or counter baseline reset: instantaneous values are present,
+    /// while rate/delta metrics (CPU %, RX/TX B/s) are unknown (`None`).
+    BaselineOnly,
+    /// Delta metrics computed against a valid previous monotonic baseline.
+    Computed,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ServerProcessStatus {
+    pub unit_name: String,
+    pub active_state: String,
+    pub sub_state: String,
+    #[serde(default)]
+    pub main_pid: Option<u32>,
+    /// Uptime of `sing-box.service` process (seconds); `None` when inactive or unknown.
+    #[serde(default)]
+    pub process_uptime_secs: Option<u64>,
+    /// Uptime of the host OS (seconds); `None` when unknown.
+    #[serde(default)]
+    pub host_uptime_secs: Option<u64>,
+    #[serde(default)]
+    pub restart_count: Option<u64>,
+    /// Whether the bound node's inbound port is actively listening on the server.
+    #[serde(default)]
+    pub inbound_port_listening: Option<bool>,
+    /// `"tcp"` for SS2022, `"udp"` for Hysteria2, or `"unknown"`.
+    pub inbound_protocol_family: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ServerResourceMetrics {
+    /// Host-wide CPU usage percentage (0..=100) computed from `/proc/stat` delta.
+    #[serde(default)]
+    pub host_cpu_percent: Option<f64>,
+    #[serde(default)]
+    pub host_cpu_cores: Option<u32>,
+    #[serde(default)]
+    pub load_avg_1m: Option<f64>,
+    #[serde(default)]
+    pub load_avg_5m: Option<f64>,
+    #[serde(default)]
+    pub load_avg_15m: Option<f64>,
+    /// `sing-box` process CPU percentage (100% = 1 full core) from cgroup/proc delta.
+    #[serde(default)]
+    pub process_cpu_percent: Option<f64>,
+    #[serde(default)]
+    pub host_mem_total_bytes: Option<u64>,
+    #[serde(default)]
+    pub host_mem_used_bytes: Option<u64>,
+    #[serde(default)]
+    pub host_mem_available_bytes: Option<u64>,
+    #[serde(default)]
+    pub host_mem_used_percent: Option<f64>,
+    /// `sing-box` process resident set size (`VmRSS` in bytes).
+    #[serde(default)]
+    pub process_rss_bytes: Option<u64>,
+    /// `sing-box.service` systemd cgroup `MemoryCurrent` in bytes.
+    #[serde(default)]
+    pub process_memory_current_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ServerNetworkMetrics {
+    /// Explicit measurement scope: `"host_nic"` (host NIC total, NOT single inbound).
+    pub scope: String,
+    #[serde(default)]
+    pub interface_name: Option<String>,
+    /// Host NIC receive rate (bytes/sec) from monotonic counter delta; `None` if unknown/baseline.
+    #[serde(default)]
+    pub rx_bytes_per_sec: Option<f64>,
+    /// Host NIC transmit rate (bytes/sec) from monotonic counter delta; `None` if unknown/baseline.
+    #[serde(default)]
+    pub tx_bytes_per_sec: Option<f64>,
+    #[serde(default)]
+    pub rx_bytes_total: Option<u64>,
+    #[serde(default)]
+    pub tx_bytes_total: Option<u64>,
+    #[serde(default)]
+    pub delta_window_secs: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ServerConnectionMetrics {
+    pub inbound_port: u16,
+    /// `"tcp"` for SS2022, `"udp"` for Hysteria2.
+    pub inbound_protocol_family: String,
+    /// Established TCP connections on the bound inbound port (SS2022 TCP only).
+    #[serde(default)]
+    pub inbound_tcp_established: Option<u64>,
+    /// Bound UDP sockets on the bound inbound port (Hysteria2 UDP; socket count != QUIC streams).
+    #[serde(default)]
+    pub inbound_udp_sockets: Option<u64>,
+    /// All non-listening TCP sockets owned by `sing-box` PID (inbound + outbound).
+    #[serde(default)]
+    pub process_tcp_connections: Option<u64>,
+    /// All UDP sockets owned by `sing-box` PID.
+    #[serde(default)]
+    pub process_udp_sockets: Option<u64>,
+    /// Host-wide TCP established connections (`/proc/net/tcp*`).
+    #[serde(default)]
+    pub host_tcp_established: Option<u64>,
+    /// Host-wide UDP sockets (`/proc/net/udp*`).
+    #[serde(default)]
+    pub host_udp_sockets: Option<u64>,
+    /// Explicit note clarifying UDP/QUIC socket semantics vs TCP connections.
+    #[serde(default)]
+    pub udp_metric_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelfHostedMonitorSample {
+    pub binding_id: String,
+    pub profile_id: String,
+    pub node_tag: String,
+    pub endpoint: SelfHostedEndpoint,
+    pub sampled_at: DateTime<Utc>,
+    pub sampling_state: MonitorSamplingState,
+    #[serde(default)]
+    pub delta_window_secs: Option<f64>,
+    pub process: ServerProcessStatus,
+    pub resources: ServerResourceMetrics,
+    pub network: ServerNetworkMetrics,
+    pub connections: ServerConnectionMetrics,
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------
+// P1: Read-Only LLM Joint Diagnostics (OpenAI, Claude, Gemini, Antigravity)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LlmServiceId {
+    Openai,
+    Claude,
+    Gemini,
+    Antigravity,
+}
+
+impl LlmServiceId {
+    pub const ALL: [Self; 4] = [Self::Openai, Self::Claude, Self::Gemini, Self::Antigravity];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Openai => "openai",
+            Self::Claude => "claude",
+            Self::Gemini => "gemini",
+            Self::Antigravity => "antigravity",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Openai => "OpenAI / ChatGPT",
+            Self::Claude => "Claude",
+            Self::Gemini => "Gemini",
+            Self::Antigravity => "Antigravity",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeEndpointOutcome {
+    /// 2xx/3xx response without WAF/geo block.
+    Ok,
+    /// HTTP 401 Unauthorized — endpoint responded over HTTPS and expects credentials; not outage.
+    AuthRequired,
+    /// HTTP 400 Bad Request — probe request rejected; host responded, neither AuthRequired nor outage nor verified usable.
+    BadRequest,
+    /// HTTP 404 Not Found — probe path does not exist; host responded, neither AuthRequired nor outage nor verified usable.
+    NotFound,
+    /// HTTP 405 Method Not Allowed — probe HTTP method rejected; host responded, neither AuthRequired nor outage nor verified usable.
+    MethodNotAllowed,
+    /// HTTP 429 rate limit — reachable, NEVER misreported as service outage.
+    RateLimited,
+    /// Cloudflare WAF / challenge (`cf-mitigated`) — reachable, egress IP challenged.
+    WafChallenge,
+    /// Explicit regional restriction marker in response.
+    GeoBlocked,
+    /// Plain HTTP 403 Forbidden (without explicit WAF/geo evidence) — cause uncertain
+    /// (credentials/permissions or access policy), consistent across web & API; NEVER outage.
+    AccessRestricted,
+    /// Upstream HTTP 5xx response.
+    ServerError5xx,
+    DnsError,
+    TlsError,
+    ConnectError,
+    Timeout,
+    /// Not probed or attribution unavailable — NEVER misreported as failure or outage.
+    Untested,
+}
+
+impl ProbeEndpointOutcome {
+    /// 2xx/3xx or HTTP 401 Unauthorized: confirmed reachable without restriction or probe mismatch.
+    pub fn is_healthy_reachable(self) -> bool {
+        matches!(self, Self::Ok | Self::AuthRequired)
+    }
+
+    /// Any non-5xx HTTP response proving the host answered over HTTPS (not a transport failure or outage).
+    pub fn is_non_outage_http_response(self) -> bool {
+        matches!(
+            self,
+            Self::Ok
+                | Self::AuthRequired
+                | Self::BadRequest
+                | Self::NotFound
+                | Self::MethodNotAllowed
+                | Self::RateLimited
+                | Self::WafChallenge
+                | Self::GeoBlocked
+                | Self::AccessRestricted
+        )
+    }
+
+    /// HTTP 400/404/405: host responded over HTTPS (not outage), NOT AuthRequired, and NOT proof of usability.
+    pub fn is_probe_indeterminate_4xx(self) -> bool {
+        matches!(
+            self,
+            Self::BadRequest | Self::NotFound | Self::MethodNotAllowed
+        )
+    }
+
+    /// Confirmed upstream egress restriction backed by explicit evidence (WAF challenge, geo marker, or HTTP 429).
+    pub fn is_confirmed_egress_restricted(self) -> bool {
+        matches!(
+            self,
+            Self::GeoBlocked | Self::WafChallenge | Self::RateLimited
+        )
+    }
+
+    pub fn is_egress_restricted(self) -> bool {
+        matches!(
+            self,
+            Self::GeoBlocked | Self::WafChallenge | Self::RateLimited | Self::AccessRestricted
+        )
+    }
+
+    pub fn is_transport_failure(self) -> bool {
+        matches!(
+            self,
+            Self::DnsError | Self::TlsError | Self::ConnectError | Self::Timeout
+        )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EndpointProbeObservation {
+    pub endpoint_id: String,
+    pub label: String,
+    /// Fixed official domain only (never arbitrary URLs or credentials).
+    pub host: String,
+    pub is_api: bool,
+    pub reachable: bool,
+    #[serde(default)]
+    pub http_status: Option<u16>,
+    #[serde(default)]
+    pub latency_ms: Option<u64>,
+    pub outcome: ProbeEndpointOutcome,
+    #[serde(default)]
+    pub error_kind: Option<String>,
+    pub checked_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OfficialServiceSnapshot {
+    /// Status source IDs from `net_probe::ai::status` (usable with `open_service_status`).
+    #[serde(default)]
+    pub source_ids: Vec<String>,
+    /// `"none"`, `"minor"`, `"major"`, `"critical"`, `"maintenance"`, or `"unknown"`.
+    pub indicator: String,
+    pub description: String,
+    #[serde(default)]
+    pub active_incidents: Vec<String>,
+    #[serde(default)]
+    pub affected_components: Vec<String>,
+    /// Explicit coverage caveat (e.g. Google feeds exclude AI Studio / consumer accounts).
+    #[serde(default)]
+    pub coverage_note: Option<String>,
+    pub checked_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalProbeAttribution {
+    /// Live sing-box `/connections` socket tuple confirmed traversal through this selected node.
+    SelectedNodeVerified,
+    /// Live routing/connections showed this service went to `direct` or a DIFFERENT node.
+    RoutedToOtherOutbound,
+    /// Local routing mode is `direct`.
+    RoutingModeDirect,
+    /// Local sing-box kernel/TUN is not running.
+    KernelNotRunning,
+    /// Running kernel belongs to a different profile than this self-hosted binding.
+    DifferentProfileActive,
+    /// Selected node is currently isolated locally (e.g. cert pin validation failure).
+    NodeIsolated,
+    /// Local AI Exit Protection paused or blocked probing (never bypassed).
+    ExitProtectionBlocked,
+    /// Probe ran via local proxy, but live socket chain could not be confirmed.
+    Unverified,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalServiceProbeSnapshot {
+    pub attribution: LocalProbeAttribution,
+    pub expected_node_tag: String,
+    #[serde(default)]
+    pub observed_chain: Vec<String>,
+    pub routing_mode: String,
+    pub via_tun: bool,
+    pub exit_protection_mode: String,
+    #[serde(default)]
+    pub exit_protection_path: Option<String>,
+    #[serde(default)]
+    pub endpoints: Vec<EndpointProbeObservation>,
+    #[serde(default)]
+    pub note: Option<String>,
+    pub checked_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerServiceProbeSnapshot {
+    pub ssh_reachable: bool,
+    #[serde(default)]
+    pub endpoints: Vec<EndpointProbeObservation>,
+    #[serde(default)]
+    pub note: Option<String>,
+    pub checked_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosisVerdict {
+    Healthy,
+    OfficialIncident,
+    ServerEgress,
+    NodeLink,
+    LocalIssue,
+    Uncertain,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosisConfidence {
+    High,
+    Medium,
+    Low,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LlmJointServiceDiagnosis {
+    pub service_id: LlmServiceId,
+    pub service_name: String,
+    pub verdict: DiagnosisVerdict,
+    pub confidence: DiagnosisConfidence,
+    pub summary: String,
+    #[serde(default)]
+    pub possible_causes: Vec<String>,
+    #[serde(default)]
+    pub suggestions: Vec<String>,
+    pub official: OfficialServiceSnapshot,
+    pub server_probe: ServerServiceProbeSnapshot,
+    pub local_probe: LocalServiceProbeSnapshot,
+    pub checked_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DiagnosisServerSummary {
+    pub ssh_reachable: bool,
+    #[serde(default)]
+    pub ssh_error: Option<String>,
+    #[serde(default)]
+    pub unit_active_state: Option<String>,
+    #[serde(default)]
+    pub unit_sub_state: Option<String>,
+    #[serde(default)]
+    pub inbound_port_listening: Option<bool>,
+    pub inbound_protocol_family: String,
+    #[serde(default)]
+    pub host_cpu_percent: Option<f64>,
+    #[serde(default)]
+    pub host_cpu_cores: Option<u32>,
+    #[serde(default)]
+    pub load_avg_1m: Option<f64>,
+    #[serde(default)]
+    pub host_mem_used_percent: Option<f64>,
+    #[serde(default)]
+    pub process_rss_bytes: Option<u64>,
+    #[serde(default)]
+    pub process_uptime_secs: Option<u64>,
+    pub resource_pressure: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DiagnosisLocalContext {
+    pub kernel_ready: bool,
+    pub active_profile_matches: bool,
+    pub routing_mode: String,
+    pub via_tun: bool,
+    pub node_isolated: bool,
+    pub exit_protection_mode: String,
+    pub exit_protection_uncertain: bool,
+    #[serde(default)]
+    pub selected_in_groups: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelfHostedLlmDiagnosisReport {
+    pub diagnosis_id: String,
+    pub binding_id: String,
+    pub profile_id: String,
+    pub node_tag: String,
+    pub endpoint: SelfHostedEndpoint,
+    pub generated_at: DateTime<Utc>,
+    pub server: DiagnosisServerSummary,
+    pub local_context: DiagnosisLocalContext,
+    pub services: Vec<LlmJointServiceDiagnosis>,
+}
+
+// ---------------------------------------------------------------------------
+// P2: Multi-Server Fleet Management, Periodic Read-Only Patrol, &
+//     Read-Only Remote Kernel Upgrade / Rollback Assessment
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PatrolHealthStatus {
+    #[default]
+    NeverChecked,
+    Healthy,
+    Warning,
+    Critical,
+    Offline,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PatrolTriggerKind {
+    Manual,
+    ManualAll,
+    Scheduled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PatrolAnomalyKind {
+    SshUnreachable,
+    ServiceInactive,
+    InboundNotListening,
+    CriticalSecurityRisk,
+    SecurityWarning,
+    CertExpired,
+    CertExpiringSoon,
+    CertFingerprintDrift,
+    CertMissing,
+    ResourcePressure,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatrolAnomalySummary {
+    /// Stable deduplication key (excludes volatile counts/timestamps within the same severity tier).
+    pub key: String,
+    pub kind: PatrolAnomalyKind,
+    pub severity: AuditSeverity,
+    pub title: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelfHostedPatrolPolicy {
+    /// Explicit per-node opt-in; ALWAYS defaults to `false`.
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_patrol_interval_mins")]
+    pub interval_mins: u32,
+    /// Non-null when patrol was automatically disabled for safety (e.g. `ssh_rebound`,
+    /// `subscription_node_changed`, `subscription_source_changed`, `binding_invalid`).
+    #[serde(default)]
+    pub disabled_reason: Option<String>,
+    #[serde(default)]
+    pub bound_node_tag: Option<String>,
+    #[serde(default)]
+    pub bound_endpoint: Option<SelfHostedEndpoint>,
+    #[serde(default)]
+    pub bound_ssh: Option<SshTargetConfig>,
+    #[serde(default)]
+    pub updated_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub revision: u64,
+}
+
+fn default_patrol_interval_mins() -> u32 {
+    DEFAULT_PATROL_INTERVAL_MINS
+}
+
+impl Default for SelfHostedPatrolPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_mins: DEFAULT_PATROL_INTERVAL_MINS,
+            disabled_reason: None,
+            bound_node_tag: None,
+            bound_endpoint: None,
+            bound_ssh: None,
+            updated_at: None,
+            revision: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatrolAlertState {
+    #[serde(default)]
+    pub in_alert_state: bool,
+    #[serde(default)]
+    pub active_signature: Option<String>,
+    #[serde(default)]
+    pub active_keys: Vec<String>,
+    #[serde(default)]
+    pub active_max_severity: Option<AuditSeverity>,
+    #[serde(default)]
+    pub last_notified_signature: Option<String>,
+    #[serde(default)]
+    pub last_notified_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PatrolHistoryEntry {
+    pub checked_at: DateTime<Utc>,
+    pub trigger: PatrolTriggerKind,
+    pub health: PatrolHealthStatus,
+    #[serde(default)]
+    pub sing_box_version: Option<String>,
+    #[serde(default)]
+    pub unit_active_state: Option<String>,
+    #[serde(default)]
+    pub inbound_port_listening: Option<bool>,
+    #[serde(default)]
+    pub critical_count: u32,
+    #[serde(default)]
+    pub warn_count: u32,
+    #[serde(default)]
+    pub anomaly_keys: Vec<String>,
+    pub summary: String,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SelfHostedPatrolNodeState {
+    #[serde(default)]
+    pub in_progress: bool,
+    #[serde(default)]
+    pub health: PatrolHealthStatus,
+    #[serde(default)]
+    pub last_checked_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub next_check_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub sing_box_version: Option<String>,
+    #[serde(default)]
+    pub binary_path: Option<String>,
+    #[serde(default)]
+    pub unit_active_state: Option<String>,
+    #[serde(default)]
+    pub inbound_port_listening: Option<bool>,
+    #[serde(default)]
+    pub cert_days_until_expiry: Option<i64>,
+    #[serde(default)]
+    pub cert_fingerprint_drifted: bool,
+    #[serde(default)]
+    pub critical_count: u32,
+    #[serde(default)]
+    pub warn_count: u32,
+    #[serde(default)]
+    pub active_anomalies: Vec<PatrolAnomalySummary>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub last_trigger: Option<PatrolTriggerKind>,
+    #[serde(default)]
+    pub alert_state: PatrolAlertState,
+    #[serde(default)]
+    pub history: Vec<PatrolHistoryEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelfHostedPatrolAlertKind {
+    AnomalyDetected,
+    AnomalyChanged,
+    Recovered,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelfHostedPatrolAlertEvent {
+    pub event_id: String,
+    pub kind: SelfHostedPatrolAlertKind,
+    pub binding_id: String,
+    pub profile_id: String,
+    pub profile_name: String,
+    pub node_tag: String,
+    pub ssh_label: String,
+    pub health: PatrolHealthStatus,
+    pub title: String,
+    pub detail: String,
+    #[serde(default)]
+    pub anomaly_keys: Vec<String>,
+    pub occurred_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteVersionComparison {
+    BehindBaseline,
+    MatchesBaseline,
+    AheadOfBaseline,
+    PrereleaseOrCustom,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelfHostedFleetNodeItem {
+    pub binding: SelfHostedNodeRecord,
+    pub profile_name: String,
+    pub profile_exists: bool,
+    pub is_active_profile: bool,
+    #[serde(default)]
+    pub current_node_tag: Option<String>,
+    pub endpoint_present_in_profile: bool,
+    pub protocol_supported_for_audit: bool,
+    pub patrol_policy: SelfHostedPatrolPolicy,
+    pub patrol_state: SelfHostedPatrolNodeState,
+    #[serde(default)]
+    pub installed_version: Option<String>,
+    pub version_comparison: RemoteVersionComparison,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelfHostedFleetOverview {
+    pub generated_at: DateTime<Utc>,
+    pub project_locked_singbox_version: String,
+    pub patrol_all_in_progress: bool,
+    pub items: Vec<SelfHostedFleetNodeItem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PatrolBatchItemOutcome {
+    Succeeded,
+    Failed,
+    Skipped,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelfHostedPatrolAllItemResult {
+    pub binding_id: String,
+    pub profile_id: String,
+    pub node_tag: String,
+    pub outcome: PatrolBatchItemOutcome,
+    pub health: PatrolHealthStatus,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelfHostedPatrolAllReport {
+    pub started_at: DateTime<Utc>,
+    pub finished_at: DateTime<Utc>,
+    pub total: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub skipped: usize,
+    pub results: Vec<SelfHostedPatrolAllItemResult>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpgradePlanReadiness {
+    ReadyForManualPlan,
+    Blocked,
+    NoUpgradeNeeded,
+    DowngradeWarning,
+    AuditRequired,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpgradeImpactScope {
+    pub unit_name: String,
+    pub config_mode: String,
+    pub config_path: String,
+    #[serde(default)]
+    pub co_hosted_inbounds: Vec<CoHostedInboundSummary>,
+    pub co_hosted_bindings_count: usize,
+    pub restart_required: bool,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteUpgradeAssessment {
+    pub binding_id: String,
+    pub profile_id: String,
+    pub node_tag: String,
+    pub endpoint: SelfHostedEndpoint,
+    pub assessed_at: DateTime<Utc>,
+    #[serde(default)]
+    pub source_audit_id: Option<String>,
+    #[serde(default)]
+    pub source_audited_at: Option<DateTime<Utc>>,
+    pub audit_stale: bool,
+    /// Strictly `false` in P2: remote kernel upgrade/rollback execution is disabled pending real-host acceptance.
+    pub execution_supported: bool,
+    pub execution_disabled_reason: String,
+    #[serde(default)]
+    pub installed_version_raw: Option<String>,
+    #[serde(default)]
+    pub installed_version_parsed: Option<String>,
+    #[serde(default)]
+    pub binary_path: Option<String>,
+    pub project_locked_version: String,
+    pub baseline_is_not_latest_note: String,
+    pub version_comparison: RemoteVersionComparison,
+    pub readiness: UpgradePlanReadiness,
+    #[serde(default)]
+    pub blockers: Vec<String>,
+    #[serde(default)]
+    pub risks: Vec<String>,
+    pub impact_scope: UpgradeImpactScope,
+    #[serde(default)]
+    pub backup_preparation: Vec<String>,
+    #[serde(default)]
+    pub rollback_preparation: Vec<String>,
+    #[serde(default)]
+    pub verification_steps: Vec<String>,
+    #[serde(default)]
+    pub unverified_items: Vec<String>,
 }

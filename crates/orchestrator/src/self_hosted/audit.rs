@@ -5,10 +5,11 @@
 use chrono::Utc;
 use core_model::{
     AuditFinding, AuditSeverity, AuthAuditSummary, DEFAULT_ROLLBACK_WINDOW_SECS, DeploymentSummary,
-    FailureStage, FilePermissionSummary, FirewallSummary, HardeningActionPreview, HardeningPreview,
-    IsolationSummary, ListenersSummary, MAX_ROLLBACK_WINDOW_SECS, MIN_ROLLBACK_WINDOW_SECS,
-    RouteError, RouteResult, SelfHostedAuditReport, SelfHostedEndpoint, SelfHostedProtocol,
-    TlsAuditSummary, VersionSummary, normalize_sha256_hex, redaction,
+    DropInAuditSummary, FailureStage, FilePermissionSummary, FirewallSummary,
+    HardeningActionPreview, HardeningPreview, IsolationSummary, ListenersSummary,
+    MAX_ROLLBACK_WINDOW_SECS, MIN_ROLLBACK_WINDOW_SECS, RouteError, RouteResult,
+    SelfHostedAuditReport, SelfHostedEndpoint, SelfHostedProtocol, TlsAuditSummary, VersionSummary,
+    normalize_sha256_hex, redaction,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -760,6 +761,50 @@ fn evaluate_findings(
     findings
 }
 
+/// Validates a single `[Service]` drop-in directive string (`Key=Value`) against the
+/// strict read-only pure-hardening allowlist mirrored in `AUDIT_SCRIPT`.
+/// Allows truly empty `AmbientCapabilities=` (after trimming surrounding whitespace) and
+/// existing `CapabilityBoundingSet=` / `CAP_NET_BIND_SERVICE`; rejects any non-empty
+/// `AmbientCapabilities`, `~`, or unknown/privilege-expanding directive.
+pub(crate) fn is_pure_hardening_dropin_directive(raw: &str) -> bool {
+    let Some((raw_key, raw_val)) = raw.split_once('=') else {
+        return false;
+    };
+    let key = raw_key.trim();
+    let val = raw_val.trim();
+    let lower = val.to_ascii_lowercase();
+    match key {
+        "NoNewPrivileges"
+        | "PrivateTmp"
+        | "PrivateDevices"
+        | "ProtectKernelTunables"
+        | "ProtectKernelModules"
+        | "ProtectKernelLogs"
+        | "ProtectControlGroups"
+        | "RestrictSUIDSGID"
+        | "LockPersonality"
+        | "RestrictNamespaces" => matches!(lower.as_str(), "yes" | "true" | "1"),
+        "ProtectSystem" => matches!(lower.as_str(), "strict" | "full" | "yes" | "true"),
+        "ProtectHome" => matches!(lower.as_str(), "yes" | "true" | "read-only"),
+        "SystemCallArchitectures" => lower == "native",
+        "UMask" => matches!(lower.as_str(), "0077" | "0027" | "077" | "027"),
+        "CapabilityBoundingSet" => matches!(val, "" | "CAP_NET_BIND_SERVICE"),
+        "AmbientCapabilities" => val.is_empty(),
+        _ => false,
+    }
+}
+
+/// Defense-in-depth drop-in compatibility check shared by P0 audit hardening eligibility
+/// and P2 read-only upgrade assessment.
+pub(crate) fn is_pure_hardening_dropin_compatible(detail: &DropInAuditSummary) -> bool {
+    detail.compatible_pure_hardening
+        && detail.rejected_reason.is_none()
+        && detail
+            .directives
+            .iter()
+            .all(|d| is_pure_hardening_dropin_directive(d))
+}
+
 fn check_cert_paths_safe(permissions: &[FilePermissionSummary]) -> Result<(), String> {
     for p in permissions {
         if !matches!(p.role.as_str(), "tls_certificate" | "tls_private_key") || !p.exists {
@@ -849,11 +894,11 @@ fn evaluate_hardening_eligibility(
         }
         let detail = deployment.dropin_details.iter().find(|d| &d.path == dp);
         match detail {
-            Some(d) if d.compatible_pure_hardening => {}
+            Some(d) if is_pure_hardening_dropin_compatible(d) => {}
             Some(d) => blockers.push(format!(
                 "现有 drop-in（{}）内容包含非纯加固项或存在冲突（{}），已拒绝执行。",
                 dp,
-                d.rejected_reason.as_deref().unwrap_or("unknown")
+                d.rejected_reason.as_deref().unwrap_or("non_whitelisted_directive")
             )),
             None => blockers.push(format!(
                 "无法按内容核验现有 drop-in（{}），拒绝按文件名放行，已中止加固。",

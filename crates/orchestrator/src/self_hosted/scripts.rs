@@ -93,6 +93,7 @@ PURE_HARDENING_VALUES = {
     "SystemCallArchitectures": {"native"},
     "UMask": {"0077", "0027", "077", "027"},
     "CapabilityBoundingSet": {"", "CAP_NET_BIND_SERVICE"},
+    "AmbientCapabilities": {""},
 }
 
 def run(cmd, timeout=6, use_sudo=False):
@@ -251,7 +252,8 @@ def list_cfg_dir_json():
     return sorted(set(found))
 
 def inspect_dropin(path):
-    raw = read_file_bytes(path, 65536)
+    max_bytes = 65536
+    raw = read_file_bytes(path, max_bytes + 1)
     if raw is None:
         return {
             "path": path,
@@ -259,7 +261,29 @@ def inspect_dropin(path):
             "directives": [],
             "rejected_reason": "unreadable_dropin",
         }
-    text = raw.decode("utf-8", errors="replace")
+    if len(raw) > max_bytes:
+        return {
+            "path": path,
+            "compatible_pure_hardening": False,
+            "directives": [],
+            "rejected_reason": "oversized_dropin",
+        }
+    if b"\x00" in raw:
+        return {
+            "path": path,
+            "compatible_pure_hardening": False,
+            "directives": [],
+            "rejected_reason": "invalid_dropin_encoding",
+        }
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return {
+            "path": path,
+            "compatible_pure_hardening": False,
+            "directives": [],
+            "rejected_reason": "invalid_dropin_encoding",
+        }
     section = None
     directives = []
     for raw_line in text.splitlines():
@@ -294,7 +318,9 @@ def inspect_dropin(path):
                 "directives": directives[:32],
                 "rejected_reason": f"non_hardening_directive:{key[:40]}",
             }
-        norm_val = val.lower() if key != "CapabilityBoundingSet" else val
+        norm_val = (
+            val if key in ("CapabilityBoundingSet", "AmbientCapabilities") else val.lower()
+        )
         if norm_val not in allowed:
             return {
                 "path": path,
@@ -1661,3 +1687,640 @@ fi
 
 run_rollback "$@"
 "#;
+
+/// Strictly read-only server telemetry snapshot script for Debian 13 systemd sing-box.
+/// Invocation: `sh -s -- monitor <protocol> <port>`
+/// - Never writes files, never installs agents, never reads config.json, passwords, or private keys.
+/// - Emits a single bounded whitelisted JSON object with raw monotonic counters for delta calculation.
+pub const MONITOR_SCRIPT: &str = r###"set -eu
+export LC_ALL=C
+MODE="${1:-}"
+PROTO="${2:-}"
+PORT="${3:-0}"
+[ "$MODE" = "monitor" ] || { echo "invalid mode" >&2; exit 2; }
+case "$PROTO" in
+  shadowsocks|hysteria2) ;;
+  *) echo "unsupported protocol" >&2; exit 2 ;;
+esac
+case "$PORT" in
+  ""|*[!0-9]*) echo "invalid port" >&2; exit 2 ;;
+esac
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "python3_required" >&2
+  exit 3
+fi
+
+SUDO_PREFIX=""
+CAN_PRIV=0
+if [ "$(id -u)" -eq 0 ]; then
+  CAN_PRIV=1
+elif command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
+  SUDO_PREFIX="sudo -n"
+  CAN_PRIV=1
+fi
+
+export NR_PROTO="$PROTO"
+export NR_PORT="$PORT"
+export NR_CAN_PRIV="$CAN_PRIV"
+export NR_SUDO="$SUDO_PREFIX"
+
+python3 - <<'PY'
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+
+PROTO = os.environ.get("NR_PROTO", "")
+PORT = int(os.environ.get("NR_PORT", "0") or "0")
+CAN_PRIV = os.environ.get("NR_CAN_PRIV", "0") == "1"
+SUDO = os.environ.get("NR_SUDO", "").split() if os.environ.get("NR_SUDO") else []
+
+def run(cmd, timeout=4, use_sudo=False):
+    full = (SUDO + cmd) if (use_sudo and SUDO) else cmd
+    try:
+        p = subprocess.run(full, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout
+    except Exception:
+        return -1, ""
+
+def parse_int(val):
+    try:
+        v = int(str(val).strip())
+        if v < 0 or v >= 18446744073709551615:
+            return None
+        return v
+    except Exception:
+        return None
+
+mono_ns = time.monotonic_ns()
+host_uptime_secs = None
+try:
+    with open("/proc/uptime", "r", encoding="utf-8") as f:
+        part = f.read().split()[0]
+        host_uptime_secs = int(float(part))
+except Exception:
+    pass
+
+# Host CPU raw counters from /proc/stat
+host_cpu_total_jiffies = None
+host_cpu_idle_jiffies = None
+host_cpu_cores = os.cpu_count()
+try:
+    with open("/proc/stat", "r", encoding="utf-8") as f:
+        first = f.readline().strip().split()
+        if len(first) >= 5 and first[0] == "cpu":
+            vals = [int(x) for x in first[1:11]]
+            host_cpu_total_jiffies = sum(vals)
+            host_cpu_idle_jiffies = vals[3] + (vals[4] if len(vals) > 4 else 0)
+except Exception:
+    pass
+
+load_avg = [None, None, None]
+try:
+    with open("/proc/loadavg", "r", encoding="utf-8") as f:
+        parts = f.read().split()
+        for idx in range(3):
+            if idx < len(parts):
+                load_avg[idx] = round(float(parts[idx]), 2)
+except Exception:
+    pass
+
+# Host memory from /proc/meminfo
+host_mem_total_bytes = None
+host_mem_available_bytes = None
+try:
+    mem_free = None
+    buffers = None
+    cached = None
+    with open("/proc/meminfo", "r", encoding="utf-8") as f:
+        for line in f:
+            if line.startswith("MemTotal:"):
+                host_mem_total_bytes = int(line.split()[1]) * 1024
+            elif line.startswith("MemAvailable:"):
+                host_mem_available_bytes = int(line.split()[1]) * 1024
+            elif line.startswith("MemFree:"):
+                mem_free = int(line.split()[1]) * 1024
+            elif line.startswith("Buffers:"):
+                buffers = int(line.split()[1]) * 1024
+            elif line.startswith("Cached:"):
+                cached = int(line.split()[1]) * 1024
+    if host_mem_available_bytes is None and mem_free is not None:
+        host_mem_available_bytes = mem_free + (buffers or 0) + (cached or 0)
+except Exception:
+    pass
+
+# systemd sing-box.service status (read-only)
+unit_props = {}
+if shutil.which("systemctl") and os.path.isdir("/run/systemd/system"):
+    props = [
+        "ActiveState", "SubState", "MainPID",
+        "ActiveEnterTimestampMonotonic", "NRestarts",
+        "CPUUsageNSec", "MemoryCurrent",
+    ]
+    rc, out = run(["systemctl", "show", "sing-box.service", "--no-pager"] + [f"-p{p}" for p in props])
+    if rc == 0:
+        for line in out.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                unit_props[k] = v.strip()
+
+active_state = unit_props.get("ActiveState") or "unknown"
+sub_state = unit_props.get("SubState") or "unknown"
+main_pid_raw = parse_int(unit_props.get("MainPID"))
+main_pid = main_pid_raw if (main_pid_raw is not None and main_pid_raw > 0) else None
+restart_count = parse_int(unit_props.get("NRestarts"))
+process_memory_current_bytes = parse_int(unit_props.get("MemoryCurrent"))
+process_cpu_ns = parse_int(unit_props.get("CPUUsageNSec"))
+
+process_uptime_secs = None
+enter_mono_us = parse_int(unit_props.get("ActiveEnterTimestampMonotonic"))
+if active_state == "active" and enter_mono_us is not None and enter_mono_us > 0:
+    now_mono_us = mono_ns // 1000
+    if now_mono_us >= enter_mono_us:
+        process_uptime_secs = (now_mono_us - enter_mono_us) // 1_000_000
+
+process_rss_bytes = None
+if main_pid is not None:
+    try:
+        with open(f"/proc/{main_pid}/status", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    process_rss_bytes = int(line.split()[1]) * 1024
+                    break
+    except Exception:
+        pass
+    if process_cpu_ns is None:
+        try:
+            clk = os.sysconf("SC_CLK_TCK")
+            with open(f"/proc/{main_pid}/stat", "r", encoding="utf-8") as f:
+                raw_stat = f.read()
+            rparen = raw_stat.rfind(")")
+            if rparen != -1 and clk > 0:
+                rest = raw_stat[rparen + 2:].split()
+                if len(rest) > 12:
+                    ticks = int(rest[11]) + int(rest[12])
+                    process_cpu_ns = (ticks * 1_000_000_000) // clk
+        except Exception:
+            pass
+
+# Host NIC RX/TX raw counters (explicit host_nic scope)
+def pick_default_iface():
+    try:
+        with open("/proc/net/route", "r", encoding="utf-8") as f:
+            next(f, None)
+            for line in f:
+                cols = line.split()
+                if len(cols) >= 4 and cols[1] == "00000000":
+                    return cols[0]
+    except Exception:
+        pass
+    if shutil.which("ip"):
+        rc, out = run(["ip", "-o", "-6", "route", "show", "default"])
+        if rc == 0:
+            m = re.search(r"\bdev\s+([^\s]+)", out)
+            if m:
+                return m.group(1)
+    return None
+
+VIRTUAL_PREFIXES = ("lo", "docker", "veth", "br-", "virbr", "tailscale", "wg", "tun", "tap")
+default_iface = pick_default_iface()
+net_interface = None
+net_rx_bytes = None
+net_tx_bytes = None
+try:
+    dev_map = {}
+    with open("/proc/net/dev", "r", encoding="utf-8") as f:
+        for line in f.readlines()[2:]:
+            if ":" not in line:
+                continue
+            name, rest = line.split(":", 1)
+            name = name.strip()
+            cols = rest.split()
+            if len(cols) >= 9:
+                dev_map[name] = (int(cols[0]), int(cols[8]))
+    if default_iface and default_iface in dev_map:
+        net_interface = default_iface
+        net_rx_bytes, net_tx_bytes = dev_map[default_iface]
+    else:
+        phys = [
+            (k, v) for k, v in dev_map.items()
+            if k != "lo" and not k.startswith(VIRTUAL_PREFIXES)
+        ]
+        if len(phys) == 1:
+            net_interface = phys[0][0]
+            net_rx_bytes, net_tx_bytes = phys[0][1]
+        elif len(phys) > 1:
+            net_interface = "non_loopback_sum"
+            net_rx_bytes = sum(v[0] for _, v in phys)
+            net_tx_bytes = sum(v[1] for _, v in phys)
+except Exception:
+    pass
+
+# Host & inbound TCP/UDP counts from /proc/net/* (always readable, no secrets)
+def scan_proc_net(paths, match_port, target_states=None):
+    total = 0
+    matched = 0
+    readable = False
+    port_hex = f"{match_port:04X}"
+    for p in paths:
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                lines = f.readlines()[1:]
+                readable = True
+                for line in lines:
+                    cols = line.split()
+                    if len(cols) < 4:
+                        continue
+                    local = cols[1]
+                    st = cols[3].upper()
+                    if target_states is not None and st not in target_states:
+                        continue
+                    total += 1
+                    if ":" in local and local.rsplit(":", 1)[1].upper() == port_hex:
+                        matched += 1
+        except Exception:
+            pass
+    if not readable:
+        return None, None
+    return total, matched
+
+host_tcp_established, inbound_tcp_est_raw = scan_proc_net(
+    ["/proc/net/tcp", "/proc/net/tcp6"], PORT, {"01"}
+)
+_, inbound_tcp_listen_count = scan_proc_net(
+    ["/proc/net/tcp", "/proc/net/tcp6"], PORT, {"0A"}
+)
+host_udp_sockets, inbound_udp_raw = scan_proc_net(
+    ["/proc/net/udp", "/proc/net/udp6"], PORT, None
+)
+
+inbound_protocol_family = "udp" if PROTO == "hysteria2" else "tcp"
+if PROTO == "hysteria2":
+    inbound_port_listening = (inbound_udp_raw > 0) if inbound_udp_raw is not None else None
+    inbound_tcp_established = None
+    inbound_udp_sockets = inbound_udp_raw
+else:
+    inbound_port_listening = (inbound_tcp_listen_count > 0) if inbound_tcp_listen_count is not None else None
+    inbound_tcp_established = inbound_tcp_est_raw
+    inbound_udp_sockets = None
+
+# sing-box process socket counts via ss -p (only when PID visibility is verified)
+process_tcp_connections = None
+process_udp_sockets = None
+if main_pid is not None and shutil.which("ss"):
+    pid_token_a = f"pid={main_pid},"
+    pid_token_b = f"pid={main_pid})"
+    same_uid = False
+    try:
+        same_uid = os.stat(f"/proc/{main_pid}").st_uid == os.geteuid()
+    except Exception:
+        same_uid = False
+    use_priv = CAN_PRIV
+    pid_visible = False
+    if use_priv:
+        rc_vis, out_vis = run(["ss", "-H", "-tulnp"], use_sudo=True)
+        pid_visible = (rc_vis == 0 and "users:((" in out_vis)
+    elif same_uid:
+        rc_vis, out_vis = run(["ss", "-H", "-atunp"], use_sudo=False)
+        pid_visible = (rc_vis == 0 and (pid_token_a in out_vis or pid_token_b in out_vis))
+    if pid_visible:
+        rc_t, out_t = run(["ss", "-H", "-tnp"], use_sudo=use_priv)
+        if rc_t == 0:
+            cnt = 0
+            for line in out_t.splitlines():
+                if pid_token_a in line or pid_token_b in line:
+                    cnt += 1
+            process_tcp_connections = cnt
+        rc_u, out_u = run(["ss", "-H", "-a", "-unp"], use_sudo=use_priv)
+        if rc_u == 0:
+            cnt = 0
+            for line in out_u.splitlines():
+                if pid_token_a in line or pid_token_b in line:
+                    cnt += 1
+            process_udp_sockets = cnt
+
+result = {
+    "mono_ns": mono_ns,
+    "host_uptime_secs": host_uptime_secs,
+    "unit_name": "sing-box.service",
+    "active_state": active_state[:32],
+    "sub_state": sub_state[:32],
+    "main_pid": main_pid,
+    "process_uptime_secs": process_uptime_secs,
+    "restart_count": restart_count,
+    "inbound_port_listening": inbound_port_listening,
+    "inbound_protocol_family": inbound_protocol_family,
+    "host_cpu_total_jiffies": host_cpu_total_jiffies,
+    "host_cpu_idle_jiffies": host_cpu_idle_jiffies,
+    "host_cpu_cores": host_cpu_cores,
+    "load_avg_1m": load_avg[0],
+    "load_avg_5m": load_avg[1],
+    "load_avg_15m": load_avg[2],
+    "process_cpu_ns": process_cpu_ns,
+    "host_mem_total_bytes": host_mem_total_bytes,
+    "host_mem_available_bytes": host_mem_available_bytes,
+    "process_rss_bytes": process_rss_bytes,
+    "process_memory_current_bytes": process_memory_current_bytes,
+    "net_interface": net_interface[:64] if isinstance(net_interface, str) else None,
+    "net_rx_bytes": net_rx_bytes,
+    "net_tx_bytes": net_tx_bytes,
+    "inbound_tcp_established": inbound_tcp_established,
+    "inbound_udp_sockets": inbound_udp_sockets,
+    "process_tcp_connections": process_tcp_connections,
+    "process_udp_sockets": process_udp_sockets,
+    "host_tcp_established": host_tcp_established,
+    "host_udp_sockets": host_udp_sockets,
+}
+print(json.dumps(result, ensure_ascii=False))
+PY
+"###;
+
+/// Strictly read-only server availability + fixed official HTTPS LLM endpoint probe script.
+/// Invocation: `sh -s -- diagnose <protocol> <port>`
+/// - Never accepts arbitrary URLs; probes ONLY the 8 hardcoded official HTTPS endpoints.
+/// - Never writes files, never modifies server state, never sends credentials/tokens,
+///   never returns response bodies, headers, server IPs, or secrets.
+pub const DIAGNOSE_SCRIPT: &str = r###"set -eu
+export LC_ALL=C
+MODE="${1:-}"
+PROTO="${2:-}"
+PORT="${3:-0}"
+[ "$MODE" = "diagnose" ] || { echo "invalid mode" >&2; exit 2; }
+case "$PROTO" in
+  shadowsocks|hysteria2) ;;
+  *) echo "unsupported protocol" >&2; exit 2 ;;
+esac
+case "$PORT" in
+  ""|*[!0-9]*) echo "invalid port" >&2; exit 2 ;;
+esac
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "python3_required" >&2
+  exit 3
+fi
+
+export NR_PROTO="$PROTO"
+export NR_PORT="$PORT"
+
+python3 - <<'PY'
+import concurrent.futures
+import json
+import os
+import shutil
+import socket
+import ssl
+import subprocess
+import time
+import urllib.error
+import urllib.request
+
+PROTO = os.environ.get("NR_PROTO", "")
+PORT = int(os.environ.get("NR_PORT", "0") or "0")
+
+FIXED_ENDPOINTS = [
+    ("openai_web", "https://chatgpt.com/", False),
+    ("openai_api", "https://api.openai.com/v1/models", True),
+    ("claude_web", "https://claude.ai/", False),
+    ("claude_api", "https://api.anthropic.com/v1/messages", True),
+    ("gemini_web", "https://gemini.google.com/", False),
+    ("gemini_api", "https://generativelanguage.googleapis.com/v1beta/models", True),
+    ("antigravity_web", "https://antigravity.google/", False),
+    ("antigravity_api", "https://cloudcode-pa.googleapis.com/", True),
+]
+
+GEO_MARKERS = (
+    "unsupported_country_region_territory",
+    "country, region, or territory not supported",
+    "not available in your country",
+    "region is not supported",
+    "user location is not supported",
+)
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+def read_cpu_sample():
+    try:
+        with open("/proc/stat", "r", encoding="utf-8") as f:
+            first = f.readline().strip().split()
+            if len(first) >= 5 and first[0] == "cpu":
+                vals = [int(x) for x in first[1:11]]
+                return sum(vals), vals[3] + (vals[4] if len(vals) > 4 else 0)
+    except Exception:
+        pass
+    return None, None
+
+def parse_int(val):
+    try:
+        v = int(str(val).strip())
+        if v < 0 or v >= 18446744073709551615:
+            return None
+        return v
+    except Exception:
+        return None
+
+cpu_t1, cpu_i1 = read_cpu_sample()
+
+def classify_err(exc):
+    if isinstance(exc, socket.timeout) or isinstance(exc, TimeoutError):
+        return "timeout"
+    if isinstance(exc, ssl.SSLError):
+        return "tls_error"
+    if isinstance(exc, socket.gaierror):
+        return "dns_error"
+    if isinstance(exc, urllib.error.URLError):
+        reason = exc.reason
+        if isinstance(reason, socket.timeout) or isinstance(reason, TimeoutError):
+            return "timeout"
+        if isinstance(reason, ssl.SSLError):
+            return "tls_error"
+        if isinstance(reason, socket.gaierror):
+            return "dns_error"
+        msg = str(reason).lower()
+        if "timed out" in msg or "timeout" in msg:
+            return "timeout"
+        if "ssl" in msg or "tls" in msg or "certificate" in msg:
+            return "tls_error"
+        if "name or service not known" in msg or "temporary failure in name resolution" in msg or "getaddrinfo" in msg:
+            return "dns_error"
+        return "connect_error"
+    msg = str(exc).lower()
+    if "timed out" in msg or "timeout" in msg:
+        return "timeout"
+    if "ssl" in msg or "tls" in msg or "certificate" in msg:
+        return "tls_error"
+    return "connect_error"
+
+def probe_one(item):
+    ep_id, url, is_api = item
+    ctx = ssl.create_default_context()
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        NoRedirect(),
+        urllib.request.HTTPSHandler(context=ctx),
+    )
+    req = urllib.request.Request(
+        url,
+        method=("GET" if is_api else "HEAD"),
+        headers={"User-Agent": "NodalRoute-Diag/1.0", "Accept": "*/*"},
+    )
+    t0 = time.monotonic()
+    try:
+        with opener.open(req, timeout=5) as resp:
+            status = int(resp.status)
+            cf_mit = resp.headers.get("cf-mitigated")
+            return {
+                "endpoint_id": ep_id,
+                "http_status": status,
+                "latency_ms": int((time.monotonic() - t0) * 1000),
+                "cf_mitigated": (str(cf_mit)[:32] if cf_mit else None),
+                "geo_blocked": False,
+                "error_kind": None,
+            }
+    except urllib.error.HTTPError as he:
+        status = int(he.code)
+        cf_mit = he.headers.get("cf-mitigated") if he.headers else None
+        geo = False
+        if status in (400, 403) and not cf_mit:
+            try:
+                snippet = he.read(2048).decode("utf-8", errors="ignore").lower()
+                geo = any(m in snippet for m in GEO_MARKERS)
+            except Exception:
+                geo = False
+        return {
+            "endpoint_id": ep_id,
+            "http_status": status,
+            "latency_ms": int((time.monotonic() - t0) * 1000),
+            "cf_mitigated": (str(cf_mit)[:32] if cf_mit else None),
+            "geo_blocked": geo,
+            "error_kind": None,
+        }
+    except Exception as exc:
+        return {
+            "endpoint_id": ep_id,
+            "http_status": None,
+            "latency_ms": None,
+            "cf_mitigated": None,
+            "geo_blocked": False,
+            "error_kind": classify_err(exc),
+        }
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+    probes = list(pool.map(probe_one, FIXED_ENDPOINTS))
+
+cpu_t2, cpu_i2 = read_cpu_sample()
+host_cpu_percent = None
+if cpu_t1 is not None and cpu_t2 is not None and cpu_i1 is not None and cpu_i2 is not None:
+    dt = cpu_t2 - cpu_t1
+    di = cpu_i2 - cpu_i1
+    if dt > 0 and 0 <= di <= dt:
+        host_cpu_percent = round(((dt - di) / dt) * 100.0, 1)
+
+unit_props = {}
+if shutil.which("systemctl") and os.path.isdir("/run/systemd/system"):
+    try:
+        p = subprocess.run(
+            [
+                "systemctl", "show", "sing-box.service", "--no-pager",
+                "-pActiveState", "-pSubState", "-pMainPID", "-pActiveEnterTimestampMonotonic",
+            ],
+            capture_output=True, text=True, timeout=4,
+        )
+        if p.returncode == 0:
+            for line in p.stdout.splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    unit_props[k] = v.strip()
+    except Exception:
+        pass
+
+active_state = unit_props.get("ActiveState") or "unknown"
+sub_state = unit_props.get("SubState") or "unknown"
+main_pid_raw = parse_int(unit_props.get("MainPID"))
+main_pid = main_pid_raw if (main_pid_raw is not None and main_pid_raw > 0) else None
+process_uptime_secs = None
+enter_mono_us = parse_int(unit_props.get("ActiveEnterTimestampMonotonic"))
+if active_state == "active" and enter_mono_us is not None and enter_mono_us > 0:
+    now_mono_us = time.monotonic_ns() // 1000
+    if now_mono_us >= enter_mono_us:
+        process_uptime_secs = (now_mono_us - enter_mono_us) // 1_000_000
+
+process_rss_bytes = None
+if main_pid is not None:
+    try:
+        with open(f"/proc/{main_pid}/status", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    process_rss_bytes = int(line.split()[1]) * 1024
+                    break
+    except Exception:
+        pass
+
+load_avg_1m = None
+try:
+    with open("/proc/loadavg", "r", encoding="utf-8") as f:
+        load_avg_1m = round(float(f.read().split()[0]), 2)
+except Exception:
+    pass
+
+host_mem_total = None
+host_mem_avail = None
+try:
+    with open("/proc/meminfo", "r", encoding="utf-8") as f:
+        for line in f:
+            if line.startswith("MemTotal:"):
+                host_mem_total = int(line.split()[1]) * 1024
+            elif line.startswith("MemAvailable:"):
+                host_mem_avail = int(line.split()[1]) * 1024
+except Exception:
+    pass
+
+host_mem_used_percent = None
+if host_mem_total and host_mem_total > 0 and host_mem_avail is not None and host_mem_avail <= host_mem_total:
+    host_mem_used_percent = round(((host_mem_total - host_mem_avail) / host_mem_total) * 100.0, 1)
+
+def port_listening(proto, port):
+    paths = ["/proc/net/udp", "/proc/net/udp6"] if proto == "hysteria2" else ["/proc/net/tcp", "/proc/net/tcp6"]
+    port_hex = f"{port:04X}"
+    readable = False
+    for path in paths:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                lines = f.readlines()[1:]
+                readable = True
+                for line in lines:
+                    cols = line.split()
+                    if len(cols) < 4:
+                        continue
+                    local = cols[1]
+                    st = cols[3].upper()
+                    if proto != "hysteria2" and st != "0A":
+                        continue
+                    if ":" in local and local.rsplit(":", 1)[1].upper() == port_hex:
+                        return True
+        except Exception:
+            pass
+    return False if readable else None
+
+result = {
+    "server": {
+        "unit_active_state": active_state[:32],
+        "unit_sub_state": sub_state[:32],
+        "inbound_port_listening": port_listening(PROTO, PORT),
+        "inbound_protocol_family": "udp" if PROTO == "hysteria2" else "tcp",
+        "host_cpu_percent": host_cpu_percent,
+        "host_cpu_cores": os.cpu_count(),
+        "load_avg_1m": load_avg_1m,
+        "host_mem_used_percent": host_mem_used_percent,
+        "process_rss_bytes": process_rss_bytes,
+        "process_uptime_secs": process_uptime_secs,
+    },
+    "probes": probes,
+}
+print(json.dumps(result, ensure_ascii=False))
+PY
+"###;

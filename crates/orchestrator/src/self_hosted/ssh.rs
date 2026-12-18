@@ -15,6 +15,8 @@ use tokio::process::Command;
 pub const MAX_STDOUT_BYTES: usize = 256 * 1024;
 pub const MAX_STDERR_BYTES: usize = 32 * 1024;
 pub const AUDIT_TIMEOUT: Duration = Duration::from_secs(18);
+pub const MONITOR_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DIAGNOSE_TIMEOUT: Duration = Duration::from_secs(20);
 pub const HARDENING_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[derive(Debug, Clone)]

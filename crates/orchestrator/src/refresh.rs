@@ -905,6 +905,8 @@ impl Orchestrator {
             e.rolled_back = true;
             return Err(e);
         }
+        self.reconcile_self_hosted_profile_change(id, &candidate.output.compiled_json)
+            .await;
         Ok(candidate.output)
     }
 }

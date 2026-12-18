@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
+  Activity,
   AlertTriangle,
+  ArrowUpCircle,
   CheckCircle2,
   Fingerprint,
   Info,
@@ -12,6 +14,7 @@ import {
   Shield,
   ShieldAlert,
   ShieldCheck,
+  Stethoscope,
   Trash2,
 } from "lucide-react";
 import { api, formatError, formatRelativeTime } from "../api";
@@ -31,11 +34,17 @@ import type {
   SelfHostedNodeStatus,
 } from "../types";
 import { AppleSheet } from "./AppleSheet";
+import { SelfHostedLlmDiagnosisPanel, SelfHostedMonitorPanel } from "./SelfHostedP1Panels";
+import { SelfHostedUpgradePanel } from "./SelfHostedUpgradePanel";
+
+export type SelfHostedSheetTab = "security" | "monitor" | "diagnose" | "upgrade";
 
 interface Props {
   profileId: string;
   nodeTag: string;
   kernelReady: boolean;
+  pageVisible?: boolean;
+  initialTab?: SelfHostedSheetTab;
   onClose: () => void;
   onChanged: () => void;
   onNotify: (msg: string) => void;
@@ -58,12 +67,15 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
   profileId,
   nodeTag,
   kernelReady,
+  pageVisible = true,
+  initialTab = "security",
   onClose,
   onChanged,
   onNotify,
 }) => {
   useLanguage();
 
+  const [activeTab, setActiveTab] = useState<SelfHostedSheetTab>(initialTab);
   const [loading, setLoading] = useState(true);
   const [status, setStatus] = useState<SelfHostedNodeStatus | null>(null);
   const [error, setError] = useState<string>("");
@@ -117,6 +129,10 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
       setLoading(false);
     }
   };
+
+  useEffect(() => {
+    setActiveTab(initialTab);
+  }, [initialTab, profileId, nodeTag]);
 
   useEffect(() => {
     void loadStatus();
@@ -186,6 +202,7 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
     try {
       const report = await api.auditSelfHostedNode(profileId, nodeTag);
       setAudit(report);
+      onChanged();
       onNotify(tr("只读安全体检已完成。"));
     } catch (e) {
       setError(formatError(e));
@@ -329,7 +346,7 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
           ? `${nodeTag} · ${endpoint.protocol}://${endpoint.server}:${endpoint.server_port}`
           : nodeTag
       }
-      maxWidthClass="w-[min(700px,calc(100vw-2rem))]"
+      maxWidthClass="w-[min(780px,calc(100vw-2rem))]"
       dismissOnBackdrop={!busy}
       onClose={() => {
         if (!busy) onClose();
@@ -351,6 +368,105 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
         </div>
       ) : (
         <div className="space-y-4 text-[12.5px]">
+          {/* Mode Switcher: Security & Hardening (P0) / Server Monitor (P1) / LLM Joint Diagnostics (P1) */}
+          <div
+            role="tablist"
+            aria-label={tr("自建节点功能切换")}
+            className="inline-flex flex-wrap items-center gap-1 rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-control-bg)] p-1"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "security"}
+              onClick={() => setActiveTab("security")}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                activeTab === "security"
+                  ? "bg-[var(--ds-surface-elevated)] text-[var(--ds-accent)] shadow-2xs"
+                  : "text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
+              }`}
+            >
+              <Shield className="h-3.5 w-3.5" />
+              {tr("安全与加固")}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "monitor"}
+              onClick={() => setActiveTab("monitor")}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                activeTab === "monitor"
+                  ? "bg-[var(--ds-surface-elevated)] text-[var(--ds-accent)] shadow-2xs"
+                  : "text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
+              }`}
+            >
+              <Activity className="h-3.5 w-3.5" />
+              {tr("服务器监控")}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "diagnose"}
+              onClick={() => setActiveTab("diagnose")}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                activeTab === "diagnose"
+                  ? "bg-[var(--ds-surface-elevated)] text-[var(--ds-accent)] shadow-2xs"
+                  : "text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
+              }`}
+            >
+              <Stethoscope className="h-3.5 w-3.5" />
+              {tr("大模型联合诊断")}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "upgrade"}
+              onClick={() => setActiveTab("upgrade")}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                activeTab === "upgrade"
+                  ? "bg-[var(--ds-surface-elevated)] text-[var(--ds-accent)] shadow-2xs"
+                  : "text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
+              }`}
+            >
+              <ArrowUpCircle className="h-3.5 w-3.5" />
+              {tr("升级评估")}
+            </button>
+          </div>
+
+          <div className={activeTab === "monitor" ? "" : "hidden"}>
+            <SelfHostedMonitorPanel
+              profileId={profileId}
+              nodeTag={nodeTag}
+              status={status}
+              activeTab={activeTab === "monitor"}
+              pageVisible={pageVisible}
+              disabled={busy}
+              onNotify={onNotify}
+            />
+          </div>
+
+          <div className={activeTab === "diagnose" ? "" : "hidden"}>
+            <SelfHostedLlmDiagnosisPanel
+              profileId={profileId}
+              nodeTag={nodeTag}
+              status={status}
+              disabled={busy}
+              onNotify={onNotify}
+            />
+          </div>
+
+          <div className={activeTab === "upgrade" ? "" : "hidden"}>
+            <SelfHostedUpgradePanel
+              profileId={profileId}
+              nodeTag={nodeTag}
+              status={status}
+              activeTab={activeTab === "upgrade"}
+              disabled={busy}
+              onAuditRefreshed={() => onChanged()}
+              onNotify={onNotify}
+            />
+          </div>
+
+          <div className={activeTab === "security" ? "space-y-4" : "hidden"}>
           {error && (
             <div
               role="alert"
@@ -497,6 +613,38 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
                 </div>
               )}
             </div>
+
+            {hasSsh && status?.protocol_supported_for_audit && (
+              <div className="flex flex-wrap items-center gap-2 border-t border-[var(--ds-separator)]/70 pt-2.5">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => setActiveTab("monitor")}
+                  className="hig-bezel inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-[var(--ds-text-primary)] disabled:opacity-40"
+                >
+                  <Activity className="h-3.5 w-3.5 text-[var(--ds-accent)]" />
+                  {tr("进入服务器监控")}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => setActiveTab("diagnose")}
+                  className="hig-bezel inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-[var(--ds-text-primary)] disabled:opacity-40"
+                >
+                  <Stethoscope className="h-3.5 w-3.5 text-[var(--ds-accent)]" />
+                  {tr("进入大模型联合诊断")}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => setActiveTab("upgrade")}
+                  className="hig-bezel inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-[var(--ds-text-primary)] disabled:opacity-40"
+                >
+                  <ArrowUpCircle className="h-3.5 w-3.5 text-[var(--ds-accent)]" />
+                  {tr("升级与回滚评估")}
+                </button>
+              </div>
+            )}
           </section>
 
           {/* Section 2: Read-Only Security Audit */}
@@ -928,6 +1076,7 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
               </div>
             )}
           </section>
+          </div>
         </div>
       )}
     </AppleSheet>

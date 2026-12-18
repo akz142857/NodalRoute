@@ -29,6 +29,11 @@ impl OrchestratorData {
 }
 
 impl Orchestrator {
+    #[cfg(not(target_os = "macos"))]
+    pub(super) async fn check_or_recover_port(&self, port: u16, lan: bool) -> RouteResult<()> {
+        check_mixed_port(port, lan)
+    }
+
     /// Compiles candidate config, runs `sing-box check`, spawns runtime with ephemeral loopback
     /// clash_api + random secret, rolls back on failure, and reconciles active system proxy port.
     pub async fn start_or_reload_profile(&self, profile_id: &str) -> RouteResult<RuntimeSnapshot> {
@@ -152,7 +157,7 @@ impl Orchestrator {
         // (freed before spawning the new kernel) instead of ping-ponging 7890 <-> 7891.
         let active_mixed_port = settings.mixed_port;
         if own_mixed_port != Some(active_mixed_port) {
-            check_mixed_port(active_mixed_port, settings.allow_lan)?;
+            self.check_or_recover_port(active_mixed_port, settings.allow_lan).await?;
         }
         let api_port = separate_api_port(active_mixed_port)?;
         let api_addr = format!("127.0.0.1:{api_port}");
@@ -450,6 +455,8 @@ impl Orchestrator {
         error: Option<RouteError>,
         isolated: Vec<String>,
     ) -> RouteResult<RuntimeSnapshot> {
+        #[cfg(target_os = "macos")]
+        kernel_handoff::remember(&handle);
         let port = handle.mixed_port;
         // The TUN and child caches can contain different modes.
         let requested = {

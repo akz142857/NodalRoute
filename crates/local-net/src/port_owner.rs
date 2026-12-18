@@ -2,6 +2,9 @@
 //! Keep executable paths and process birth times out of IPC and diagnostics.
 use serde::Serialize;
 
+#[cfg(target_os = "macos")]
+pub mod owned;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Owner {
     pub pid: u32,
@@ -13,6 +16,7 @@ pub struct Owner {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(target_os = "macos", derive(serde::Serialize, serde::Deserialize))]
 struct Identity {
     path: std::path::PathBuf,
     uid: u32,
@@ -55,6 +59,11 @@ fn eligible(_: &Identity) -> bool {
 
 #[cfg(target_os = "macos")]
 fn identity(pid: u32) -> Option<Identity> {
+    identity_with_parent(pid).map(|(id, _)| id)
+}
+
+#[cfg(target_os = "macos")]
+fn identity_with_parent(pid: u32) -> Option<(Identity, u32)> {
     use std::os::unix::ffi::OsStrExt;
     let pid = i32::try_from(pid).ok().filter(|p| *p > 1)?;
     let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
@@ -84,10 +93,15 @@ fn identity(pid: u32) -> Option<Identity> {
         return None;
     }
     let path = std::path::Path::new(std::ffi::OsStr::from_bytes(&bytes[..len as usize]));
-    path.is_absolute().then(|| Identity {
-        path: path.to_owned(),
-        uid: info.pbi_uid,
-        started: (info.pbi_start_tvsec, info.pbi_start_tvusec),
+    path.is_absolute().then(|| {
+        (
+            Identity {
+                path: path.to_owned(),
+                uid: info.pbi_uid,
+                started: (info.pbi_start_tvsec, info.pbi_start_tvusec),
+            },
+            info.pbi_ppid,
+        )
     })
 }
 
@@ -245,16 +259,13 @@ pub fn listeners(_: u16, _: bool, _: bool) -> Vec<Owner> {
 /// under the orchestrator operation lock immediately before this call.
 #[cfg(target_os = "macos")]
 pub fn stop(owner: &Owner, protected: &[u32], force: bool) -> bool {
-    use nix::sys::signal::{Signal, kill};
+    let Some(token) = owned::AuditToken::read(owner.pid) else {
+        return false;
+    };
     if !owner.releasable(protected) || identity(owner.pid) != owner.identity {
         return false;
     }
-    let signal = if force {
-        Signal::SIGKILL
-    } else {
-        Signal::SIGTERM
-    };
-    kill(nix::unistd::Pid::from_raw(owner.pid as i32), signal).is_ok()
+    token.signal(if force { libc::SIGKILL } else { libc::SIGTERM })
 }
 
 #[cfg(not(target_os = "macos"))]

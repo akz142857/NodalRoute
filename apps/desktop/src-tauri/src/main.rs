@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app_icons;
+#[cfg(target_os = "macos")]
+mod instance;
 mod managed_rules;
 #[cfg(test)]
 mod offline_ipc;
@@ -1470,7 +1472,13 @@ fn main() {
         }
         (guard, Orchestrator::open_with_paths(paths).expect("Failed initializing NodalRoute orchestrator"))
     };
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let (instance, orch) = {
+        let paths = orchestrator::vault::VaultPaths::resolve().expect("Cannot resolve user vault");
+        let Some(instance) = instance::acquire(&paths.root) else { return };
+        (instance, Orchestrator::open_with_paths(paths).expect("Failed initializing NodalRoute orchestrator"))
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
     let orch = Orchestrator::open().expect("Failed initializing NodalRoute orchestrator");
     let tray_reg = Arc::new(tray::TrayMenuRegistry::default());
     let orch_setup = orch.clone();
@@ -1896,6 +1904,24 @@ fn main() {
                 #[cfg(target_os = "macos")]
                 recovery::stop();
                 let o = orch_exit.clone();
+                #[cfg(target_os = "macos")]
+                if let Some(version) = instance.replacement_version() {
+                    let guard = tauri::async_runtime::block_on(o.reserve_app_update(&version));
+                    if let Some(guard) = guard {
+                        // A permission prompt can outlast the waiting replacement.
+                        if instance.replacement_version().as_ref() == Some(&version) {
+                            app_handle.state::<updates::Updates>().hold_handoff(guard);
+                            return;
+                        }
+                        tauri::async_runtime::block_on(guard.rollback());
+                    }
+                    // Keep the old instance in control when its route cannot safely stop.
+                    api.prevent_exit();
+                    shutdown_once.store(false, std::sync::atomic::Ordering::SeqCst);
+                    tray::cancel_quitting();
+                    recovery::sync();
+                    return;
+                }
                 tauri::async_runtime::block_on(async move {
                     let _ = tokio::time::timeout(
                         std::time::Duration::from_secs(4),

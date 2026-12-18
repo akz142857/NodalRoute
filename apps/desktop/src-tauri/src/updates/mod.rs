@@ -153,6 +153,11 @@ impl Updates {
         Ok(value)
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn hold_handoff(&self, guard: orchestrator::AppUpdateGuard) {
+        self.0.lock().expect("update state").exit_guard = Some(guard);
+    }
+
     pub fn handle_exit(&self, api: &tauri::ExitRequestApi) -> bool {
         let session = self.0.lock().expect("update state");
         if session.status.phase == Phase::Installing {

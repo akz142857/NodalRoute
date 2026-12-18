@@ -29,6 +29,11 @@ pub fn mark_quitting() {
     QUITTING.store(true, Ordering::SeqCst);
 }
 
+#[cfg(target_os = "macos")]
+pub fn cancel_quitting() {
+    QUITTING.store(false, Ordering::SeqCst);
+}
+
 pub fn is_quitting() -> bool {
     QUITTING.load(Ordering::SeqCst)
 }

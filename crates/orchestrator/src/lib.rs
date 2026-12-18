@@ -11,6 +11,8 @@ pub mod eval_engine;
 mod evaluation;
 mod global_auto;
 pub mod imports;
+#[cfg(target_os = "macos")]
+mod kernel_handoff;
 mod kernels;
 mod launch;
 mod lifecycle;
@@ -2163,7 +2165,7 @@ impl Orchestrator {
             (data.snapshot.routing_mode, data.mode_initialized, handoff)
         };
         if !handoff {
-            check_mixed_port(mixed_port, allow_lan)?;
+            self.check_or_recover_port(mixed_port, allow_lan).await?;
         }
         let api_port = lifecycle::separate_api_port(mixed_port)?;
         let rt_inj = RuntimeInjection {

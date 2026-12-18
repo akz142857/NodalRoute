@@ -99,9 +99,9 @@ flowchart TD
 
 相关实现：
 
-- [exit_protection.rs](/Users/ziy/Code/ClayCosmos/NodalRoute/crates/orchestrator/src/exit_protection.rs)
-- [内核保护规则编译](/Users/ziy/Code/ClayCosmos/NodalRoute/crates/singbox-compiler/src/exit_protection.rs)
-- [TUN 在线策略验证](/Users/ziy/Code/ClayCosmos/NodalRoute/crates/orchestrator/src/exit_protection/live_tun.rs)
+- [exit_protection.rs](../crates/orchestrator/src/exit_protection.rs)
+- [内核保护规则编译](../crates/singbox-compiler/src/exit_protection.rs)
+- [TUN 在线策略验证](../crates/orchestrator/src/exit_protection/live_tun.rs)
 
 当前核心判断仍然偏向于**路由是否经过代理**。
 
@@ -155,7 +155,7 @@ flowchart TD
 
 目前出口变化主要通过前端会话内的 IP 比较产生提醒。
 
-[exitProtection.ts 第 108 行](/Users/ziy/Code/ClayCosmos/NodalRoute/apps/desktop/src/exitProtection.ts#L108)
+[exitProtection.ts 第 108 行](../apps/desktop/src/exitProtection.ts#L108)
 
 存在几个产品上的限制：
 
@@ -244,13 +244,13 @@ flowchart LR
 
 涉及代码：
 
-- [chain.rs](/Users/ziy/Code/ClayCosmos/NodalRoute/crates/singbox-compiler/src/chain.rs)
-- [refresh.rs](/Users/ziy/Code/ClayCosmos/NodalRoute/crates/orchestrator/src/refresh.rs#L212)
-- [AI Guard](/Users/ziy/Code/ClayCosmos/NodalRoute/crates/orchestrator/src/ai_guard.rs)
+- [chain.rs](../crates/singbox-compiler/src/chain.rs)
+- [refresh.rs](../crates/orchestrator/src/refresh.rs#L212)
+- [AI Guard](../crates/orchestrator/src/ai_guard.rs)
 
 但目前智能守护为了确保归因明确，会排除包含 `detour` 的候选节点。
 
-[ai_guard/path.rs 第 113 行](/Users/ziy/Code/ClayCosmos/NodalRoute/crates/orchestrator/src/ai_guard/path.rs#L113)
+[ai_guard/path.rs 第 113 行](../crates/orchestrator/src/ai_guard/path.rs#L113)
 
 因此两套能力还没有真正结合起来。
 
@@ -301,15 +301,15 @@ https://chatgpt.com/cdn-cgi/trace
 
 但是当服务专属 Trace 未取得 IP 时，`resolve_service_geo` 可能返回默认出口信息。
 
-[ai.rs 第 540 行](/Users/ziy/Code/ClayCosmos/NodalRoute/crates/net-probe/src/ai.rs#L540)
+[ai.rs 第 540 行](../crates/net-probe/src/ai.rs#L540)
 
 随后 `build_ai_service` 又会使用地理信息中的 IP 作为出口地址。
 
-[ai.rs 第 1017 行](/Users/ziy/Code/ClayCosmos/NodalRoute/crates/net-probe/src/ai.rs#L1017)
+[ai.rs 第 1017 行](../crates/net-probe/src/ai.rs#L1017)
 
 Gemini 和 Antigravity 当前直接使用默认出口及通用 Cloudflare Trace 信息。
 
-[ai.rs 第 589 行](/Users/ziy/Code/ClayCosmos/NodalRoute/crates/net-probe/src/ai.rs#L589)
+[ai.rs 第 589 行](../crates/net-probe/src/ai.rs#L589)
 
 这会产生一个非常现实的反例。
 
@@ -364,8 +364,8 @@ Claude-Cage 有一项值得借鉴的实现：主动在专用诊断通道模拟�
 
 NodalRoute 已经有相当好的基础：
 
-- [DNS 与 STUN 泄露检测](/Users/ziy/Code/ClayCosmos/NodalRoute/crates/net-probe/src/leaks.rs)
-- [真实内核出口保护测试](/Users/ziy/Code/ClayCosmos/NodalRoute/crates/orchestrator/tests/exit_protection.rs)
+- [DNS 与 STUN 泄露检测](../crates/net-probe/src/leaks.rs)
+- [真实内核出口保护测试](../crates/orchestrator/tests/exit_protection.rs)
 - TUN 规则版本探测
 - 本地回环接收端集成测试
 
@@ -469,7 +469,7 @@ Cage 将 DNS 分成不同用途。
 - 加密 DNS 配置检查
 - DNS 泄露诊断
 
-[managed_dns.rs](/Users/ziy/Code/ClayCosmos/NodalRoute/crates/singbox-compiler/src/managed_dns.rs)
+[managed_dns.rs](../crates/singbox-compiler/src/managed_dns.rs)
 
 因此不需要重新设计整个 DNS 系统。
 
@@ -522,11 +522,11 @@ Claude-Cage 在应用代理配置时，会区分：
 
 **自动切组并复测**
 
-[NetworkProbePanel.tsx 第 1340 行](/Users/ziy/Code/ClayCosmos/NodalRoute/apps/desktop/src/components/NetworkProbePanel.tsx#L1340)
+[NetworkProbePanel.tsx 第 1340 行](../apps/desktop/src/components/NetworkProbePanel.tsx#L1340)
 
 后端实现中，会遍历所有包含目标落地节点的 Selector，并分别尝试切换。
 
-[lib.rs 第 2580 行](/Users/ziy/Code/ClayCosmos/NodalRoute/crates/orchestrator/src/lib.rs#L2580)
+[lib.rs 第 2580 行](../crates/orchestrator/src/lib.rs#L2580)
 
 当前代码路径有三个问题：
 
@@ -560,7 +560,7 @@ Claude-Cage 在应用代理配置时，会区分：
 确认完成 / 返回明确失败 / 安全回退
 ```
 
-可以复用现有 [AI Guard 自动切换验证逻辑](/Users/ziy/Code/ClayCosmos/NodalRoute/crates/orchestrator/src/ai_guard/execute.rs)，同时保留用户手动操作优先的并发保护。
+可以复用现有 [AI Guard 自动切换验证逻辑](../crates/orchestrator/src/ai_guard/execute.rs)，同时保留用户手动操作优先的并发保护。
 
 ---
 
@@ -646,7 +646,7 @@ Claude-Cage 的 `cage agent` 命令设计也很值得学习。
 
 NodalRoute 已经具备相当丰富的 CLI。
 
-[crates/cli/src/main.rs](/Users/ziy/Code/ClayCosmos/NodalRoute/crates/cli/src/main.rs)
+[crates/cli/src/main.rs](../crates/cli/src/main.rs)
 
 未来可以扩展为以下形式，命令名仅为设计建议。
 
@@ -798,7 +798,7 @@ Claude-Cage 自身仍在其[安全说明](https://github.com/Lee-xeo/Claude-Cage
 
 # 六、必须建立的安全不变量
 
-如果采用这些设计，我建议把以下条件加入 NodalRoute 现有的 [INVARIANTS.md](/Users/ziy/Code/ClayCosmos/NodalRoute/docs/INVARIANTS.md) 验证体系。
+如果采用这些设计，我建议把以下条件加入 NodalRoute 现有的 [INVARIANTS.md](INVARIANTS.md) 验证体系。
 
 | 编号 | 必须始终成立的条件 |
 |---|---|

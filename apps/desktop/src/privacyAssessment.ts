@@ -27,10 +27,20 @@ export function assess(state?: PrivacyState, browser?: BrowserReport, native?: L
     !browser.web.length || !browser.candidates.some(([kind]) => kind === "srflx" || kind === "prflx") ||
     dnsComparison(browser,native) !== "overlap" || !native.proxy_exit_ip) return "unknown";
   if (state.exposure.transport?.includes("unknown") || !state.exposure.transport?.length) return "unknown";
+  const coverage = native.coverage;
+  if (!native.proxy_running || coverage?.system_path !== "system_default" || !coverage.local_public_available ||
+    native.direct_exit_ip !== native.proxy_exit_ip || !browser.web.includes(native.proxy_exit_ip)) return "unknown";
+  // The direct probe can fall back to a different STUN server. A matching IP
+  // alone does not establish a comparison against the same destination.
   const observed = native.stun_observations.filter(o => o.ok && o.mapped_ip);
-  if (!["direct_udp","proxy_socks5_udp"].every(path => observed.some(o => o.path === path && o.mapped_ip === native.proxy_exit_ip)) ||
-    !browser.web.includes(native.proxy_exit_ip) || observed.some(o => !browser.web.includes(o.mapped_ip!)) ||
-    (state.ipv6 === "tunnel" && !browser.web.some(ip => ip.includes(":")))) return "unknown";
+  const paired = (ip: string) => observed.some(system =>
+    system.path === "direct_udp" && system.server && system.mapped_ip === ip &&
+    observed.some(proxy => proxy.path === "proxy_socks5_udp" &&
+      proxy.server === system.server && proxy.mapped_ip === ip));
+  if (!coverage.address_families.includes("IPv4") || native.proxy_exit_ip.includes(":") ||
+    !paired(native.proxy_exit_ip) || observed.some(o => !browser.web.includes(o.mapped_ip!))) return "unknown";
+  if (state.ipv6 === "tunnel" && (!coverage.address_families.includes("IPv6") ||
+    !browser.web.some(ip => ip.includes(":") && paired(ip)))) return "unknown";
   return "sample";
 }
 

@@ -12,9 +12,33 @@ const browser = {
   resolvers:["8.8.8.8"], environment:{ platform:"MacIntel",renderer:"Apple M4",language:"en-US",chinese_font:true }
 };
 const native = {
+  coverage:{system_path:"system_default",local_public_available:true,address_families:["IPv4"]},
+  direct_exit_ip:"1.1.1.1",proxy_running:true,
   dns_observations:["proxy","direct"].map(path => ({path,resolver_ip:"8.8.8.8"})),
-  proxy_exit_ip:"1.1.1.1",stun_observations:["direct_udp","proxy_socks5_udp"].map(path => ({path,ok:true,mapped_ip:"1.1.1.1"}))
+  proxy_exit_ip:"1.1.1.1",stun_observations:["direct_udp","proxy_socks5_udp"].map(path => ({path,server:"primary",ok:true,mapped_ip:"1.1.1.1"}))
 };
+
+test("legacy or incomparable native paths cannot produce a passing sample", () => {
+  const [system, proxy] = native.stun_observations;
+  for (const patch of [
+    {coverage:undefined}, {coverage:{...native.coverage,local_public_available:false}},
+    {direct_exit_ip:"9.9.9.9"}, {proxy_running:false},
+    {stun_observations:[{...system,server:"fallback"},proxy]},
+  ]) assert.equal(assess(state,browser,{...native,...patch}),"unknown");
+});
+
+test("an active IPv6 path needs a complete matching UDP pair as well as HTTP", () => {
+  const dual = {...state,ipv6:"tunnel"};
+  const v6 = "2606:4700:4700::1111";
+  const web = {...browser,web:[...browser.web,v6]};
+  const pair = native.stun_observations.map(o => ({...o,server:"ipv6",mapped_ip:v6}));
+  const probe = rows => assess(dual,web,{...native,
+    coverage:{...native.coverage,address_families:["IPv4","IPv6"]},
+    stun_observations:[...native.stun_observations,...rows]});
+  assert.equal(probe([]),"unknown");
+  assert.equal(probe(pair.slice(0,1)),"unknown");
+  assert.equal(probe(pair),"sample");
+});
 
 test("confirmed leaks override other grades even with incomplete evidence", () => {
   assert.equal(assess(undefined,{exposed:true}),"danger");

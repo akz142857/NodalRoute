@@ -110,8 +110,7 @@ pub async fn inspect(
         read("/usr/sbin/scutil", &["--proxy"])
     );
     let table = table.unwrap_or_default();
-    let mut out = Exposure::default();
-    out.proxy_settings = settings.filter(|s| s.contains("<dictionary>")).map(|s| {
+    let proxy_settings = settings.filter(|s| s.contains("<dictionary>")).map(|s| {
         [
             ("HTTPEnable", "HTTP"),
             ("HTTPSEnable", "HTTPS"),
@@ -129,6 +128,10 @@ pub async fn inspect(
         .map(|(_, name)| name.to_string())
         .collect()
     });
+    let mut out = Exposure {
+        proxy_settings,
+        ..Default::default()
+    };
     let Some(pid) = pid else {
         return out;
     };

@@ -344,7 +344,7 @@ pub fn parse_stun_binding_response(buf: &[u8], expected_txn: &[u8; 12]) -> Optio
         return None;
     }
 
-    if msg_len % 4 != 0 || 20 + msg_len != buf.len() {
+    if !msg_len.is_multiple_of(4) || 20 + msg_len != buf.len() {
         return None;
     }
     let end = buf.len();

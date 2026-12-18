@@ -220,11 +220,14 @@ window.__TAURI_INTERNALS__ = {
       case "get_connections": return {connections:[], upload_total:0, download_total:0};
       case "get_traffic_stats": {
         const range = arg?.range || "today";
+        if (!["today", "last_3d", "last_7d", "last_14d", "last_30d", "all"].includes(range)) {
+          throw {stage:"SchemaGuard", message:`invalid range: ${range}`};
+        }
         if (window.trafficCleared) {
           return {
             range, lifetime:{upload:0,download:0}, session:{upload:0,download:0},
             today_date:"2026-12-18", today:{upload:0,download:0},
-            last_7d:{upload:0,download:0}, last_30d:{upload:0,download:0},
+            last_3d:{upload:0,download:0}, last_7d:{upload:0,download:0}, last_14d:{upload:0,download:0}, last_30d:{upload:0,download:0},
             first_recorded_at:null, updated_at:null,
             daily_30d:Array.from({length:30}, (_,i)=>({key:`2026-11-${String(i+1).padStart(2,"0")}`,upload:0,download:0})),
             monthly:[], apps:[]
@@ -236,7 +239,9 @@ window.__TAURI_INTERNALS__ = {
           session:{upload:500_000, download:2_000_000},
           today_date:"2026-12-18",
           today:{upload:1_000_000, download:4_000_000},
+          last_3d:{upload:1_800_000, download:7_200_000},
           last_7d:{upload:2_500_000, download:10_000_000},
+          last_14d:{upload:3_200_000, download:13_000_000},
           last_30d:{upload:4_000_000, download:16_000_000},
           first_recorded_at:"2026-12-01T00:00:00Z",
           updated_at:"2026-12-18T00:00:00Z",
@@ -248,7 +253,8 @@ window.__TAURI_INTERNALS__ = {
           apps:[
             {kind:{kind:"app",name:"Safari"}, upload:700_000, download:3_000_000, proxy_bytes:3_200_000, direct_bytes:500_000, connections:12},
             {kind:{kind:"app",name:"curl"}, upload:200_000, download:800_000, proxy_bytes:1_000_000, direct_bytes:0, connections:3},
-            {kind:{kind:"unknown"}, upload:100_000, download:200_000, proxy_bytes:300_000, direct_bytes:0, connections:1}
+            {kind:{kind:"unknown"}, upload:50_000, download:100_000, proxy_bytes:150_000, direct_bytes:0, connections:1},
+            {kind:{kind:"unattributed"}, upload:50_000, download:100_000, proxy_bytes:0, direct_bytes:0, connections:0}
           ]
         };
       }
@@ -258,7 +264,7 @@ window.__TAURI_INTERNALS__ = {
           range:arg?.range || "today",
           lifetime:{upload:0,download:0}, session:{upload:0,download:0},
           today_date:"2026-12-18", today:{upload:0,download:0},
-          last_7d:{upload:0,download:0}, last_30d:{upload:0,download:0},
+          last_3d:{upload:0,download:0}, last_7d:{upload:0,download:0}, last_14d:{upload:0,download:0}, last_30d:{upload:0,download:0},
           first_recorded_at:null, updated_at:null,
           daily_30d:Array.from({length:30}, (_,i)=>({key:`2026-11-${String(i+1).padStart(2,"0")}`,upload:0,download:0})),
           monthly:[], apps:[]
@@ -2277,25 +2283,49 @@ def check_traffic_page(page):
     page.set_viewport_size({"width": 880, "height": 600})
     page.goto("https://app.test/index.html")
     page.get_by_role("button", name="流量统计").click()
-    kpis = page.locator(".traffic-kpi")
-    expect(kpis).to_have_count(4)
+    kpis = page.locator(".tstats-kpi")
+    expect(kpis).to_have_count(5)
     assert kpis.first.evaluate("el => el.tagName") == "DIV"
-    expect(page.locator(".traffic-app-table")).to_contain_text("Safari")
+    # Bar chart must stay strictly inside its card and above the toolbar (no CSS collision).
+    card_box = page.locator(".tstats-card").bounding_box()
+    bars_box = page.locator(".tstats-bars").bounding_box()
+    tools_box = page.locator(".tstats-tools").bounding_box()
+    assert card_box and bars_box and tools_box
+    assert bars_box["y"] + bars_box["height"] <= card_box["y"] + card_box["height"] + 1
+    assert card_box["y"] + card_box["height"] <= tools_box["y"] + 1
+    expect(page.locator(".tstats-app-table")).to_contain_text("Safari")
+    # `unknown` and `unattributed` merge into a single "系统" row in the UI.
+    expect(page.locator(".tstats-app-table tbody tr")).to_have_count(3)
+    expect(page.locator(".tstats-app-table")).to_contain_text("系统")
+    # Table headers must not overflow their fixed-layout cells.
+    assert page.locator(".tstats-app-table th").evaluate_all(
+        "ths => ths.every(th => th.scrollWidth <= th.clientWidth + 1)"
+    )
+    # Trend chart switches cleanly between 7d / 14d / 30d.
+    chart_seg = page.locator(".tstats-card .tstats-seg")
+    chart_seg.get_by_role("button", name="近 7 天", exact=True).click()
+    expect(page.locator(".tstats-bar-col")).to_have_count(7)
+    chart_seg.get_by_role("button", name="近 30 天", exact=True).click()
+    expect(page.locator(".tstats-bar-col")).to_have_count(30)
+    chart_seg.get_by_role("button", name="近 14 天", exact=True).click()
     # Roving tabindex: exactly one bar button is in the default Tab order.
-    expect(page.locator('.traffic-bar-col[tabindex="0"]')).to_have_count(1)
-    page.locator('.traffic-bar-col[tabindex="0"]').focus()
+    expect(page.locator('.tstats-bar-col[tabindex="0"]')).to_have_count(1)
+    page.locator('.tstats-bar-col[tabindex="0"]').focus()
     page.keyboard.press("ArrowLeft")
-    expect(page.locator('.traffic-bar-col[tabindex="0"]')).to_have_count(1)
+    expect(page.locator('.tstats-bar-col[tabindex="0"]')).to_have_count(1)
     # Cmd+F focuses search field and filters apps.
     page.keyboard.press("Meta+f")
     search = page.get_by_role("textbox", name="搜索应用或进程")
     expect(search).to_be_focused()
     search.fill("Safari")
-    expect(page.locator(".traffic-app-table tbody tr")).to_have_count(1)
+    expect(page.locator(".tstats-app-table tbody tr")).to_have_count(1)
     search.press("Escape")
-    # Range switch queries backend and reset clears stats after confirmation.
-    page.get_by_role("button", name="全部永久", exact=True).click()
-    page.get_by_role("button", name="清零统计…").click()
+    # Range switch queries backend across all four ranges, and reset clears stats after confirmation.
+    tools = page.locator(".tstats-tools")
+    for label in ("近 3 天", "近 7 天", "近 14 天", "近 30 天"):
+        tools.get_by_role("button", name=label, exact=True).click()
+    tools.get_by_role("button", name="刷新", exact=True).click()
+    tools.get_by_role("button", name="清零统计…").click()
     dialog = page.get_by_role("dialog", name="清零全部流量统计？")
     expect(dialog).to_be_visible()
     dialog.get_by_role("button", name="清零统计", exact=True).click()

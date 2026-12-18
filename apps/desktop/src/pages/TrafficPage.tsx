@@ -6,18 +6,18 @@ import { tr, useLanguage } from "../interface";
 import { modifier, primaryKey } from "../platform";
 import type {
   AppTrafficBucket,
-  TrafficAppKind,
   TrafficRange,
   TrafficStatsSnapshot,
   TrafficTotals,
 } from "../types";
 import "./traffic.css";
 
-type ChartMode = "14d" | "30d" | "monthly";
+type ChartMode = "7d" | "14d" | "30d";
 
 // Bounded module-level icon cache (`null` = probed, no local .app bundle icon).
 const MAX_CLIENT_ICON_CACHE = 512;
 const appIconCache = new Map<string, string | null>();
+const inFlightIcons = new Set<string>();
 
 function cacheIcon(app: string, uri: string | null) {
   if (!appIconCache.has(app) && appIconCache.size >= MAX_CLIENT_ICON_CACHE) {
@@ -37,31 +37,23 @@ function sumTotals(t: TrafficTotals) {
   return t.upload + t.download;
 }
 
-function formatDateBadge(iso: string | null): string | null {
-  if (!iso) return null;
-  const parsed = new Date(iso);
-  if (Number.isNaN(parsed.getTime())) return null;
-  const y = parsed.getFullYear();
-  const m = String(parsed.getMonth() + 1).padStart(2, "0");
-  const d = String(parsed.getDate()).padStart(2, "0");
-  return `${y}-${m}-${d}`;
-}
-
-function appRowKey(kind: TrafficAppKind): string {
-  return kind.kind === "app" ? `app:${kind.name}` : kind.kind;
-}
-
-function appDisplayName(kind: TrafficAppKind): string {
-  switch (kind.kind) {
-    case "app": return kind.name;
-    case "unknown": return tr("系统 / 未知进程");
-    case "other": return tr("其他应用");
-    case "unattributed": return tr("短连接 / 后台未归属");
-  }
+interface TrafficRow {
+  rowKey: string;
+  appName: string | null;
+  iconKind: "app" | "system" | "other";
+  displayName: string;
+  upload: number;
+  download: number;
+  total: number;
+  proxy_bytes: number;
+  direct_bytes: number;
+  connections: number;
+  hasUnattributed: boolean;
+  muted: boolean;
 }
 
 export const TrafficPage = memo(function TrafficPage({ visible, running, onNotify }: Props) {
-  useLanguage();
+  const language = useLanguage();
   const [stats, setStats] = useState<TrafficStatsSnapshot | null>(null);
   const [range, setRange] = useState<TrafficRange>("today");
   const [chartMode, setChartMode] = useState<ChartMode>("14d");
@@ -80,6 +72,11 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
   const searchRef = useRef<HTMLInputElement>(null);
   const chartRef = useRef<HTMLDivElement>(null);
   const barRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   const load = useCallback(async (targetRange: TrafficRange, manual = false) => {
     if (resettingRef.current && !manual) return;
@@ -151,11 +148,8 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
 
   const chartPoints = useMemo(() => {
     if (!stats) return [];
-    if (chartMode === "monthly") {
-      return stats.monthly.map(p => ({ ...p, shortLabel: p.key.slice(2) }));
-    }
-    const slice = chartMode === "14d" ? stats.daily_30d.slice(-14) : stats.daily_30d;
-    return slice.map(p => ({ ...p, shortLabel: p.key.slice(5) }));
+    const days = chartMode === "7d" ? 7 : chartMode === "14d" ? 14 : 30;
+    return stats.daily_30d.slice(-days).map(p => ({ ...p, shortLabel: p.key.slice(5) }));
   }, [stats, chartMode]);
 
   const chartMax = useMemo(
@@ -168,16 +162,74 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
     : -1;
   const activeBar = safeBarIdx >= 0 ? chartPoints[safeBarIdx] : null;
 
-  const rows = useMemo(() => {
+  // Unify backend `unknown` and `unattributed` buckets into a single "系统" row in UI,
+  // preserving backend T3 conservation invariants untouched.
+  const rows = useMemo<TrafficRow[]>(() => {
     const items = stats?.apps ?? [];
-    return items.map((item: AppTrafficBucket) => ({
-      ...item,
-      rowKey: appRowKey(item.kind),
-      displayName: appDisplayName(item.kind),
-      total: item.upload + item.download,
-      muted: item.kind.kind !== "app",
-    }));
-  }, [stats]);
+    const out: TrafficRow[] = [];
+    let systemRow: TrafficRow | null = null;
+    for (const item of items as AppTrafficBucket[]) {
+      const total = item.upload + item.download;
+      if (item.kind.kind === "unknown" || item.kind.kind === "unattributed") {
+        if (!systemRow) {
+          systemRow = {
+            rowKey: "system",
+            appName: null,
+            iconKind: "system",
+            displayName: tr("系统"),
+            upload: 0,
+            download: 0,
+            total: 0,
+            proxy_bytes: 0,
+            direct_bytes: 0,
+            connections: 0,
+            hasUnattributed: false,
+            muted: true,
+          };
+        }
+        systemRow.upload += item.upload;
+        systemRow.download += item.download;
+        systemRow.total += total;
+        systemRow.proxy_bytes += item.proxy_bytes;
+        systemRow.direct_bytes += item.direct_bytes;
+        systemRow.connections += item.connections;
+        if (item.kind.kind === "unattributed") systemRow.hasUnattributed = true;
+      } else if (item.kind.kind === "app") {
+        out.push({
+          rowKey: `app:${item.kind.name}`,
+          appName: item.kind.name,
+          iconKind: "app",
+          displayName: item.kind.name,
+          upload: item.upload,
+          download: item.download,
+          total,
+          proxy_bytes: item.proxy_bytes,
+          direct_bytes: item.direct_bytes,
+          connections: item.connections,
+          hasUnattributed: false,
+          muted: false,
+        });
+      } else {
+        out.push({
+          rowKey: "other",
+          appName: null,
+          iconKind: "other",
+          displayName: tr("其他应用"),
+          upload: item.upload,
+          download: item.download,
+          total,
+          proxy_bytes: item.proxy_bytes,
+          direct_bytes: item.direct_bytes,
+          connections: item.connections,
+          hasUnattributed: false,
+          muted: true,
+        });
+      }
+    }
+    if (systemRow && systemRow.total > 0) out.push(systemRow);
+    out.sort((a, b) => b.total - a.total || Number(a.muted) - Number(b.muted) || a.rowKey.localeCompare(b.rowKey));
+    return out;
+  }, [stats, language]);
 
   const term = query.trim().toLowerCase();
   const filteredRows = useMemo(
@@ -189,40 +241,41 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
     if (!visible || !rows.length) return;
     const missing: string[] = [];
     for (const r of rows) {
-      if (r.kind.kind === "app" && !appIconCache.has(r.kind.name)) {
-        missing.push(r.kind.name);
+      if (r.appName && !appIconCache.has(r.appName) && !inFlightIcons.has(r.appName)) {
+        missing.push(r.appName);
+        inFlightIcons.add(r.appName);
         if (missing.length >= 64) break;
       }
     }
     if (!missing.length) return;
-    let cancelled = false;
     api.getAppIcons(missing).then(icons => {
-      if (cancelled) return;
       for (const app of missing) {
         cacheIcon(app, icons[app] ?? null);
       }
-      bumpIcons(n => n + 1);
-    }).catch(() => {});
-    return () => { cancelled = true; };
+      if (mountedRef.current) bumpIcons(n => n + 1);
+    }).catch(() => {}).finally(() => {
+      for (const app of missing) inFlightIcons.delete(app);
+    });
   }, [visible, rows]);
 
   const periodTotals = useMemo<TrafficTotals>(() => {
     if (!stats) return { upload: 0, download: 0 };
-    switch (range) {
+    switch (stats.range) {
       case "today": return stats.today;
+      case "last_3d": return stats.last_3d;
       case "last_7d": return stats.last_7d;
+      case "last_14d": return stats.last_14d;
       case "last_30d": return stats.last_30d;
       case "all": return stats.lifetime;
     }
-  }, [stats, range]);
+  }, [stats]);
 
   // Backend guarantees sum(apps) <= periodTotals (Invariant T3).
   const denomBytes = sumTotals(periodTotals);
-  const sinceDate = formatDateBadge(stats?.first_recorded_at ?? null);
   const hasAnyData = stats ? sumTotals(stats.lifetime) > 0 : false;
   const loading = stats === null;
 
-  // Non-interactive KPI summary cards in canonical order: Today / 7d / 30d / All.
+  // Non-interactive KPI summary cards in canonical order: Today / 3d / 7d / 14d / 30d.
   const kpis: { key: TrafficRange; label: string; totals: TrafficTotals; foot?: string }[] = [
     {
       key: "today",
@@ -233,30 +286,37 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
         : (running ? tr("实时累计中") : tr("等待代理启动")),
     },
     {
+      key: "last_3d",
+      label: tr("近 3 天"),
+      totals: stats?.last_3d ?? { upload: 0, download: 0 },
+      foot: tr("含今日"),
+    },
+    {
       key: "last_7d",
       label: tr("近 7 天"),
       totals: stats?.last_7d ?? { upload: 0, download: 0 },
       foot: tr("含今日"),
     },
     {
-      key: "last_30d",
-      label: tr("近 30 天"),
-      totals: stats?.last_30d ?? { upload: 0, download: 0 },
+      key: "last_14d",
+      label: tr("近 14 天"),
+      totals: stats?.last_14d ?? { upload: 0, download: 0 },
       foot: tr("含今日"),
     },
     {
-      key: "all",
-      label: tr("永久累计"),
-      totals: stats?.lifetime ?? { upload: 0, download: 0 },
-      foot: sinceDate ? tr("自 {0} 起", sinceDate) : tr("永久保留，手动清零"),
+      key: "last_30d",
+      label: tr("近 30 天"),
+      totals: stats?.last_30d ?? { upload: 0, download: 0 },
+      foot: tr("最多保留 30 天"),
     },
   ];
 
   const ranges: readonly [TrafficRange, string][] = [
     ["today", tr("今日")],
+    ["last_3d", tr("近 3 天")],
     ["last_7d", tr("近 7 天")],
+    ["last_14d", tr("近 14 天")],
     ["last_30d", tr("近 30 天")],
-    ["all", tr("全部永久")],
   ];
 
   const handleBarKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
@@ -277,47 +337,45 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
   };
 
   return (
-    <div className="traffic-page">
-      <div className="traffic-scroll">
-        <div className="traffic-stack">
+    <div className="tstats-page">
+      <div className="tstats-stack">
           {/* 4 non-interactive KPI summary cards */}
-          <section className="traffic-kpi-grid" aria-label={tr("流量统计汇总")}>
+          <section className="tstats-kpi-grid" aria-label={tr("流量统计汇总")}>
             {kpis.map(kpi => (
-              <div key={kpi.key} className="traffic-kpi hig-card">
-                <span className="traffic-kpi-label">{kpi.label}</span>
-                <span className="traffic-kpi-value mono tabular-nums">
+              <div key={kpi.key} className="tstats-kpi hig-card">
+                <span className="tstats-kpi-label">{kpi.label}</span>
+                <span className="tstats-kpi-value mono tabular-nums">
                   {loading ? "—" : formatBytes(sumTotals(kpi.totals))}
                 </span>
-                <span className="traffic-kpi-split mono tabular-nums">
-                  <span className="traffic-down">↓ {loading ? "—" : formatBytes(kpi.totals.download)}</span>
-                  <span aria-hidden="true">·</span>
-                  <span className="traffic-up">↑ {loading ? "—" : formatBytes(kpi.totals.upload)}</span>
+                <span className="tstats-kpi-split mono tabular-nums">
+                  <span className="tstats-down">↓ {loading ? "—" : formatBytes(kpi.totals.download)}</span>
+                  <span className="tstats-up">↑ {loading ? "—" : formatBytes(kpi.totals.upload)}</span>
                 </span>
-                {kpi.foot && <span className="traffic-kpi-foot truncate">{kpi.foot}</span>}
+                {kpi.foot && <span className="tstats-kpi-foot truncate">{kpi.foot}</span>}
               </div>
             ))}
           </section>
 
           {/* Trend Bar Chart with roving tabindex */}
-          <section className="traffic-card hig-card">
-            <div className="traffic-head">
+          <section className="tstats-card hig-card">
+            <div className="tstats-head">
               <div className="min-w-0">
                 <h3>{tr("流量趋势")}</h3>
                 {activeBar && (
-                  <p aria-live="polite" className="traffic-muted mono mt-0.5 text-[11px] tabular-nums">
+                  <p aria-live="polite" className="tstats-muted mono mt-0.5 text-[11px] tabular-nums">
                     {activeBar.key} · {tr("合计")} {formatBytes(activeBar.upload + activeBar.download)}
                     {" · "}
-                    <span className="traffic-down">↓ {formatBytes(activeBar.download)}</span>
+                    <span className="tstats-down">↓ {formatBytes(activeBar.download)}</span>
                     {" · "}
-                    <span className="traffic-up">↑ {formatBytes(activeBar.upload)}</span>
+                    <span className="tstats-up">↑ {formatBytes(activeBar.upload)}</span>
                   </p>
                 )}
               </div>
-              <div className="traffic-seg" role="group" aria-label={tr("趋势粒度")}>
+              <div className="tstats-seg" role="group" aria-label={tr("趋势粒度")}>
                 {([
+                  ["7d", tr("近 7 天")],
                   ["14d", tr("近 14 天")],
                   ["30d", tr("近 30 天")],
-                  ["monthly", tr("按月汇总")],
                 ] as const).map(([id, label]) => (
                   <button
                     key={id}
@@ -332,18 +390,18 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
             </div>
 
             {chartPoints.length === 0 ? (
-              <div className="traffic-muted py-6 text-center">{tr("暂无历史趋势数据")}</div>
+              <div className="tstats-muted py-6 text-center">{tr("暂无历史趋势数据")}</div>
             ) : (
               <div
                 ref={chartRef}
-                className="traffic-chart"
+                className="tstats-chart"
                 onMouseLeave={() => {
                   if (!chartRef.current?.contains(document.activeElement)) {
                     setActiveBarIdx(null);
                   }
                 }}
               >
-                <div className="traffic-bars" role="group" aria-label={tr("流量趋势")}>
+                <div className="tstats-bars" data-mode={chartMode} role="group" aria-label={tr("流量趋势")}>
                   {chartPoints.map((pt, idx) => {
                     const total = pt.upload + pt.download;
                     const downPct = total > 0 ? (pt.download / chartMax) * 100 : 0;
@@ -361,52 +419,52 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
                         type="button"
                         tabIndex={isActive ? 0 : -1}
                         aria-pressed={isActive}
-                        className={"traffic-bar-col" + (isActive ? " is-active" : "")}
+                        className={"tstats-bar-col" + (isActive ? " is-active" : "")}
                         onMouseEnter={() => setActiveBarIdx(idx)}
                         onFocus={() => setActiveBarIdx(idx)}
                         onClick={() => setActiveBarIdx(idx)}
                         onKeyDown={e => handleBarKeyDown(e, idx)}
                         aria-label={`${pt.key}: ${formatBytes(total)}, ↓ ${formatBytes(pt.download)}, ↑ ${formatBytes(pt.upload)}`}
                       >
-                        <span className="traffic-bar-track">
+                        <span className="tstats-bar-track">
                           {total > 0 ? (
                             <span
-                              className="traffic-bar-stack"
+                              className="tstats-bar-stack"
                               style={{ height: `${Math.max(4, downPct + upPct)}%` }}
                             >
                               {pt.upload > 0 && (
                                 <span
-                                  className="traffic-bar-up"
+                                  className="tstats-bar-up"
                                   style={{ height: `${(pt.upload / total) * 100}%` }}
                                 />
                               )}
                               {pt.download > 0 && (
                                 <span
-                                  className="traffic-bar-down"
+                                  className="tstats-bar-down"
                                   style={{ height: `${(pt.download / total) * 100}%` }}
                                 />
                               )}
                             </span>
                           ) : (
-                            <span className="traffic-bar-zero" />
+                            <span className="tstats-bar-zero" />
                           )}
                         </span>
-                        <span className="traffic-bar-tick mono">{showTick ? pt.shortLabel : ""}</span>
+                        <span className="tstats-bar-tick mono">{showTick ? pt.shortLabel : ""}</span>
                       </button>
                     );
                   })}
                 </div>
-                <div className="traffic-legend">
-                  <span><i className="traffic-dot-down" />{tr("下载")}</span>
-                  <span><i className="traffic-dot-up" />{tr("上传")}</span>
+                <div className="tstats-legend">
+                  <span><i className="tstats-dot-down" />{tr("下载")}</span>
+                  <span><i className="tstats-dot-up" />{tr("上传")}</span>
                 </div>
               </div>
             )}
           </section>
 
           {/* Canonical Range Control + Search + Actions */}
-          <div className="traffic-tools">
-            <div className="traffic-seg" role="group" aria-label={tr("应用统计时间范围")}>
+          <div className="tstats-tools">
+            <div className="tstats-seg" role="group" aria-label={tr("应用统计时间范围")}>
               {ranges.map(([id, label]) => (
                 <button
                   key={id}
@@ -418,11 +476,11 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
                 </button>
               ))}
             </div>
-            <span className="traffic-count">
+            <span className="tstats-count">
               {filteredRows.length !== rows.length && <>{filteredRows.length} / </>}
               {rows.length} {tr("项")}
             </span>
-            <div className="traffic-search" title={tr("在当前列表中查找 (⌘F)")}>
+            <div className="tstats-search" title={tr("在当前列表中查找 (⌘F)")}>
               <Search size={14} aria-hidden="true" />
               <input
                 ref={searchRef}
@@ -448,7 +506,7 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
             </div>
             <button
               type="button"
-              className="traffic-btn hig-bezel"
+              className="tstats-btn hig-bezel"
               disabled={refreshing}
               onClick={() => void load(range, true)}
               title={tr("立即刷新流量统计")}
@@ -458,7 +516,7 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
             </button>
             <button
               type="button"
-              className="traffic-btn hig-bezel traffic-danger"
+              className="tstats-btn hig-bezel tstats-danger"
               disabled={!hasAnyData}
               onClick={() => setConfirmReset(true)}
             >
@@ -468,35 +526,39 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
           </div>
 
           {/* Per-App Breakdown Table */}
-          <div className="traffic-table-card hig-card">
-            <table className="traffic-app-table" aria-label={tr("应用流量排行")}>
+          <div className="tstats-table-card hig-card">
+            <table className="tstats-app-table" aria-label={tr("应用流量排行")}>
               <thead>
                 <tr>
                   <th>{tr("应用")}</th>
                   <th>{tr("占比")}</th>
-                  <th className="traffic-route-col">{tr("代理 / 直连")}</th>
+                  <th className="tstats-route-col">{tr("代理 / 直连")}</th>
                   <th>{tr("上传 / 下载")}</th>
                   <th>{tr("合计")}</th>
                 </tr>
               </thead>
               <tbody>
                 {filteredRows.map(row => {
-                  const sharePct = denomBytes > 0 ? (row.total / denomBytes) * 100 : 0;
+                  const sharePct = denomBytes > 0 ? Math.min(100, (row.total / denomBytes) * 100) : 0;
                   const routedSum = row.proxy_bytes + row.direct_bytes;
-                  const proxyPct = routedSum > 0 ? (row.proxy_bytes / routedSum) * 100 : 0;
-                  const isUnattributed = row.kind.kind === "unattributed";
-                  const iconUrl = row.kind.kind === "app" ? appIconCache.get(row.kind.name) : null;
+                  const barBase = row.hasUnattributed ? Math.max(row.total, routedSum) : routedSum;
+                  const proxyPct = barBase > 0 ? (row.proxy_bytes / barBase) * 100 : 0;
+                  const directPct = barBase > 0 ? (row.direct_bytes / barBase) * 100 : 0;
+                  const unattrPct = row.hasUnattributed && barBase > routedSum
+                    ? ((barBase - routedSum) / barBase) * 100
+                    : 0;
+                  const iconUrl = row.appName ? appIconCache.get(row.appName) : null;
                   return (
-                    <tr key={row.rowKey} className={row.muted ? "traffic-muted" : undefined}>
+                    <tr key={row.rowKey} className={row.muted ? "tstats-muted" : undefined}>
                       <td>
-                        <div className="traffic-app-cell">
+                        <div className="tstats-app-cell">
                           {iconUrl ? (
-                            <img src={iconUrl} alt="" className="traffic-app-icon" draggable={false} />
+                            <img src={iconUrl} alt="" className="tstats-app-icon" draggable={false} />
                           ) : (
-                            <span className="traffic-app-fallback" aria-hidden="true">
-                              {row.kind.kind === "unknown" ? (
+                            <span className="tstats-app-fallback" aria-hidden="true">
+                              {row.iconKind === "system" ? (
                                 <Cpu size={14} />
-                              ) : row.kind.kind === "other" || isUnattributed ? (
+                              ) : row.iconKind === "other" ? (
                                 <Layers size={14} />
                               ) : (
                                 <Terminal size={14} />
@@ -507,40 +569,39 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
                             <div className="truncate font-medium" title={row.displayName}>
                               {row.displayName}
                             </div>
-                            {row.connections > 0 && (
-                              <div className="traffic-muted text-[11px] tabular-nums">
+                            {row.connections > 0 ? (
+                              <div className="tstats-muted text-[11px] tabular-nums">
                                 {tr("{0} 次连接", row.connections)}
                               </div>
-                            )}
-                            {isUnattributed && (
-                              <div className="traffic-muted text-[11px]">
-                                {tr("短连接或后台期间产生")}
+                            ) : row.iconKind === "system" && (
+                              <div className="tstats-muted text-[11px]">
+                                {tr("系统进程与短连接")}
                               </div>
                             )}
                           </div>
                         </div>
                       </td>
                       <td>
-                        <div className="traffic-share">
-                          <span className="traffic-share-bar" aria-hidden="true">
-                            {isUnattributed ? (
+                        <div className="tstats-share">
+                          <span className="tstats-share-bar" aria-hidden="true">
+                            {row.hasUnattributed && routedSum === 0 ? (
                               <span
-                                className="traffic-share-muted"
+                                className="tstats-share-muted"
                                 style={{ width: `${Math.max(2, sharePct)}%` }}
                               />
                             ) : (
                               <span
-                                className="traffic-share-fill"
+                                className="tstats-share-fill"
                                 style={{ width: `${Math.max(2, sharePct)}%` }}
                               >
                                 {row.proxy_bytes > 0 && (
-                                  <span className="traffic-share-proxy" style={{ width: `${proxyPct}%` }} />
+                                  <span className="tstats-share-proxy" style={{ width: `${proxyPct}%` }} />
                                 )}
                                 {row.direct_bytes > 0 && (
-                                  <span
-                                    className="traffic-share-direct"
-                                    style={{ width: `${100 - proxyPct}%` }}
-                                  />
+                                  <span className="tstats-share-direct" style={{ width: `${directPct}%` }} />
+                                )}
+                                {unattrPct > 0 && (
+                                  <span className="tstats-share-muted" style={{ width: `${unattrPct}%` }} />
                                 )}
                               </span>
                             )}
@@ -550,25 +611,25 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
                           </span>
                         </div>
                       </td>
-                      <td className="traffic-route-col mono text-[11px] tabular-nums">
-                        {isUnattributed ? (
-                          <span className="traffic-muted">—</span>
+                      <td className="tstats-route-col mono text-[11px] tabular-nums">
+                        {row.hasUnattributed ? (
+                          <span className="tstats-muted">—</span>
                         ) : (
                           <>
                             <div className="truncate">
-                              <span className="traffic-up">{tr("代理")}</span> {formatBytes(row.proxy_bytes)}
+                              <span className="tstats-up">{tr("代理")}</span> {formatBytes(row.proxy_bytes)}
                             </div>
                             <div className="truncate">
-                              <span className="traffic-down">{tr("直连")}</span> {formatBytes(row.direct_bytes)}
+                              <span className="tstats-down">{tr("直连")}</span> {formatBytes(row.direct_bytes)}
                             </div>
                           </>
                         )}
                       </td>
-                      <td className="traffic-num mono tabular-nums">
+                      <td className="tstats-num mono tabular-nums">
                         <div>↑ {formatBytes(row.upload)}</div>
                         <div>↓ {formatBytes(row.download)}</div>
                       </td>
-                      <td className="traffic-num mono font-medium tabular-nums">
+                      <td className="tstats-num mono font-medium tabular-nums">
                         {formatBytes(row.total)}
                       </td>
                     </tr>
@@ -577,7 +638,7 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
               </tbody>
             </table>
             {!filteredRows.length && (
-              <div role="status" className="traffic-empty">
+              <div role="status" className="tstats-empty">
                 <BarChart3 />
                 <span>
                   {loading
@@ -594,19 +655,18 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
                       ? tr("尝试更换搜索关键词或切换时间范围。")
                       : running
                         ? tr("正在自动累计经过内核的全部流量，产生网络请求后会在此显示每个应用的明细。")
-                        : tr("启动代理或开启 TUN 后，系统将永久累计全部流量并按应用归类。")}
+                        : tr("启动代理或开启 TUN 后，系统将按应用累计流量，数据最多保留 30 天。")}
                   </p>
                 )}
               </div>
             )}
           </div>
         </div>
-      </div>
 
       {confirmReset && (
         <ConfirmSheet
           title={tr("清零全部流量统计？")}
-          message={tr("将永久清空历史累计总流量、每日/每月趋势及各应用排行。正在运行中的连接不受影响，之后的新流量将从零重新累计。")}
+          message={tr("将清空已保存的近 30 天流量统计、每日趋势及各应用排行。正在运行中的连接不受影响，之后的新流量将从零重新累计。")}
           action={tr("清零统计")}
           destructive
           onCancel={() => setConfirmReset(false)}

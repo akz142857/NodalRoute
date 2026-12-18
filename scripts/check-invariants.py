@@ -960,7 +960,7 @@ check("T4 stable ephemeral key computes exact incremental deltas and never resum
 # T5. Non-canonical or future clock-skew date keys must be dropped before bounding retention.
 t_ret = variables("Int", "validDays futureOrBadDays limit")
 t_ret += """
-(assert (and (= limit 90) (<= 0 validDays limit) (>= futureOrBadDays 0)))
+(assert (and (= limit 30) (<= 0 validDays limit) (>= futureOrBadDays 0)))
 (define-fun keptWithoutFilter () Int (ite (> (+ validDays futureOrBadDays) limit) (- validDays (- (+ validDays futureOrBadDays) limit)) validDays))
 (define-fun keptWithFilter () Int validDays)
 """

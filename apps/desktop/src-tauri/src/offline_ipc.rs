@@ -173,12 +173,28 @@ fn chain_preview_and_save_survive_desktop_restart_without_starting_a_core() {
 fn traffic_stats_and_app_icons_ipc_work_offline() {
     let dir = tempfile::tempdir().unwrap();
     let invoke = desktop(&dir);
-    let snap = invoke("get_traffic_stats", json!({"range":"today"})).unwrap();
-    assert_eq!(snap["range"], "today");
-    assert_eq!(snap["lifetime"]["upload"], 0);
-    assert_eq!(snap["daily_30d"].as_array().unwrap().len(), 30);
-    let cleared = invoke("reset_traffic_stats", json!({"range":"all"})).unwrap();
-    assert_eq!(cleared["range"], "all");
+    for range in ["today", "last_3d", "last_7d", "last_14d", "last_30d", "all"] {
+        let snap = invoke("get_traffic_stats", json!({"range": range})).unwrap();
+        assert_eq!(snap["range"], range);
+        assert_eq!(snap["lifetime"]["upload"], 0);
+        assert_eq!(snap["last_3d"]["upload"], 0);
+        assert_eq!(snap["last_14d"]["upload"], 0);
+        assert_eq!(snap["daily_30d"].as_array().unwrap().len(), 30);
+    }
+    // Legacy camel-less snake_case aliases remain accepted for compatibility.
+    for (alias, expected) in [
+        ("last3d", "last_3d"),
+        ("last7d", "last_7d"),
+        ("last14d", "last_14d"),
+        ("last30d", "last_30d"),
+    ] {
+        assert_eq!(
+            invoke("get_traffic_stats", json!({"range": alias})).unwrap()["range"],
+            expected
+        );
+    }
+    let cleared = invoke("reset_traffic_stats", json!({"range":"last_30d"})).unwrap();
+    assert_eq!(cleared["range"], "last_30d");
     let icons = invoke("get_app_icons", json!({"apps":["../etc/passwd"]})).unwrap();
     assert_eq!(icons, json!({}));
 }

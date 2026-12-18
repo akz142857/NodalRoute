@@ -866,6 +866,13 @@ fn ingest_at(
             );
         }
     }
+    // A live connection beyond the scanned prefix keeps its baseline (T9). Its
+    // stored counters stay put, so the next in-window delta covers the gap once.
+    for conn in snap.connections.iter().skip(MAX_SEEN_CONNS) {
+        if let Some(seen) = inner.seen_conns.get_mut(&conn.id) {
+            seen.epoch = epoch;
+        }
+    }
     inner.seen_conns.retain(|_, v| v.epoch == epoch);
 
     // Z3-proven conservation transition (T1 & T3): acc' = max(acc, snap, app + app_delta).
@@ -2014,6 +2021,36 @@ mod tests {
         };
         assert!(!ingest_at(&mut inner, &sid, &s5, false, d2, Utc::now()));
         assert_eq!(inner.ledger.lifetime.upload, 170);
+    }
+
+    #[test]
+    fn t9_connection_outside_scan_window_is_not_counted_twice() {
+        // Counterexample to conservation: with more than MAX_SEEN_CONNS live
+        // connections, one that leaves the scanned prefix for a single sample
+        // was evicted and its cumulative bytes were attributed again on return.
+        let mut inner = fresh_inner();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 19).unwrap();
+        let sid = SessionId::Verified("kernel:7:100".into());
+        let fillers: Vec<_> = (0..MAX_SEEN_CONNS)
+            .map(|i| make_conn(&format!("f{i}"), None, false, 0, 0))
+            .collect();
+        let tracked = make_conn("a", Some("/usr/bin/curl"), false, 100, 0);
+        let sample = |front: bool| {
+            let mut connections = fillers.clone();
+            if front {
+                connections.insert(0, tracked.clone());
+            } else {
+                connections.push(tracked.clone());
+            }
+            TrafficConnectionsSample { upload_total: 100, download_total: 0, connections }
+        };
+        assert!(ingest_at(&mut inner, &sid, &sample(true), true, day, Utc::now()));
+        ingest_at(&mut inner, &sid, &sample(false), true, day, Utc::now());
+        ingest_at(&mut inner, &sid, &sample(true), true, day, Utc::now());
+        assert_eq!(inner.ledger.lifetime.upload, 100);
+        let view = build_snapshot(&inner.ledger, &inner.session, day, TrafficRange::Today);
+        let attributed: u64 = view.apps.iter().map(|a| a.upload).sum();
+        assert_eq!(attributed, 100);
     }
 
     #[test]

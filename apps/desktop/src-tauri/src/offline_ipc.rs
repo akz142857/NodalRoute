@@ -8,6 +8,10 @@ use tauri::{
 };
 
 fn desktop(dir: &tempfile::TempDir) -> impl Fn(&str, Value) -> Result<Value, Value> {
+    desktop_as(dir, "main")
+}
+
+fn desktop_as(dir: &tempfile::TempDir, label: &str) -> impl Fn(&str, Value) -> Result<Value, Value> {
     let paths = orchestrator::vault::VaultPaths::from_root(dir.path().into()).unwrap();
     let app = test::mock_builder()
         .manage(AppState {
@@ -15,7 +19,7 @@ fn desktop(dir: &tempfile::TempDir) -> impl Fn(&str, Value) -> Result<Value, Val
             tray_reg: Arc::default(),
             app_icons: Arc::default(),
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(guarded(tauri::generate_handler![
             get_snapshot,
             import_profile_text,
             save_profile_raw,
@@ -32,10 +36,10 @@ fn desktop(dir: &tempfile::TempDir) -> impl Fn(&str, Value) -> Result<Value, Val
             self_hosted::get_self_hosted_node_status,
             self_hosted::mark_self_hosted_node,
             self_hosted::unbind_self_hosted_node
-        ])
+        ]))
         .build(test::mock_context(test::noop_assets()))
         .unwrap();
-    let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+    let window = tauri::WebviewWindowBuilder::new(&app, label, Default::default())
         .build()
         .unwrap();
     move |cmd, body| {
@@ -59,6 +63,33 @@ fn desktop(dir: &tempfile::TempDir) -> impl Fn(&str, Value) -> Result<Value, Val
             },
         )
         .map(|response| response.deserialize().unwrap())
+    }
+}
+
+#[test]
+fn tray_popover_reaches_only_its_allowlisted_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let tray = desktop_as(&dir, tray::TRAY_POPOVER_LABEL);
+    assert!(tray("get_snapshot", json!({})).is_ok());
+    for (cmd, args) in [
+        ("get_traffic_stats", json!({})),
+        ("reset_traffic_stats", json!({})),
+        ("set_exit_protection", json!({"policy":{"mode":"block","services":[]},"revision":0,"reload":false})),
+    ] {
+        let err = tray(cmd, args).unwrap_err();
+        assert_eq!(err["stage"], "Permission", "{cmd}");
+    }
+    let other = desktop_as(&dir, "injected");
+    assert_eq!(other("get_snapshot", json!({})).unwrap_err()["stage"], "Permission");
+    assert!(desktop(&dir)("get_traffic_stats", json!({})).is_ok());
+}
+
+#[test]
+fn tray_allowlist_names_only_registered_commands() {
+    let source = include_str!("main.rs");
+    for cmd in TRAY_COMMANDS {
+        assert!(source.contains(&format!("fn {cmd}(")), "{cmd}");
+        assert!(source.contains(&format!("            {cmd},\n")), "{cmd} not registered");
     }
 }
 

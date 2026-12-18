@@ -64,6 +64,52 @@ impl From<core_model::RouteError> for ApiError {
 
 type CmdResult<T> = Result<T, ApiError>;
 
+/// Commands the tray popover may call. Every command is available to `main`;
+/// any other webview label is denied. Keep in sync with `TrayPopover.tsx` and
+/// the parts of `evalStore.ts` it uses.
+const TRAY_COMMANDS: &[&str] = &[
+    "get_snapshot",
+    "list_profiles",
+    "get_settings",
+    "get_eval_state",
+    "probe_ai_readiness",
+    "start_profile",
+    "stop_kernel",
+    "set_routing_mode",
+    "enable_system_proxy",
+    "disable_system_proxy",
+    "enable_tun",
+    "disable_tun",
+    "copy_proxy_env_vars",
+    "open_data_dir",
+    "show_main_window",
+    "hide_tray_popover",
+];
+
+/// Central IPC authorization (I64). Previously only a handful of commands checked
+/// the caller's label, so the popover could reach process kills, kernel
+/// registration and TUN uninstall.
+fn may_invoke(window: &str, command: &str) -> bool {
+    window == "main" || (window == tray::TRAY_POPOVER_LABEL && TRAY_COMMANDS.contains(&command))
+}
+
+fn guarded<R: tauri::Runtime>(
+    handler: impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static,
+) -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
+    move |invoke| {
+        if !may_invoke(invoke.message.webview_ref().label(), invoke.message.command()) {
+            invoke.resolver.reject(ApiError {
+                stage: "Permission".into(),
+                message: "This window cannot use this command".into(),
+                detail: None,
+                rolled_back: false,
+            });
+            return true;
+        }
+        handler(invoke)
+    }
+}
+
 #[tauri::command]
 async fn get_snapshot(state: State<'_, AppState>) -> CmdResult<RuntimeSnapshot> {
     Ok(state.orch.get_snapshot().await)
@@ -1492,7 +1538,7 @@ fn main() {
             tray_reg,
             app_icons: Arc::new(app_icons::AppIconCache::default()),
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(guarded(tauri::generate_handler![
             updates::app_update_status,
             updates::check_app_update,
             updates::download_app_update,
@@ -1656,7 +1702,7 @@ fn main() {
             hide_tray_popover,
             copy_proxy_env_vars,
             open_data_dir,
-        ])
+        ]))
         .setup(move |app| {
             app.manage(updates::Updates::new(app.package_info().version.to_string()));
             let app_handle = app.handle().clone();

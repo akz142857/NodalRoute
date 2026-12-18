@@ -1,8 +1,6 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
-  Activity,
   AlertTriangle,
-  ArrowUpCircle,
   CheckCircle2,
   Fingerprint,
   Info,
@@ -14,7 +12,6 @@ import {
   Shield,
   ShieldAlert,
   ShieldCheck,
-  Stethoscope,
   Trash2,
 } from "lucide-react";
 import { api, formatError, formatRelativeTime } from "../api";
@@ -355,11 +352,11 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
   const binding = status?.binding;
   const hasSsh = Boolean(binding?.ssh);
 
-  const tabs: { id: SelfHostedSheetTab; label: string; icon: React.ReactNode }[] = [
-    { id: "security", label: tr("安全与加固"), icon: <Shield className="h-3.5 w-3.5" /> },
-    { id: "monitor", label: tr("服务器监控"), icon: <Activity className="h-3.5 w-3.5" /> },
-    { id: "diagnose", label: tr("大模型联合诊断"), icon: <Stethoscope className="h-3.5 w-3.5" /> },
-    { id: "upgrade", label: tr("升级评估"), icon: <ArrowUpCircle className="h-3.5 w-3.5" /> },
+  const tabs: { id: SelfHostedSheetTab; label: string; title: string }[] = [
+    { id: "security", label: tr("安全"), title: tr("安全与加固") },
+    { id: "monitor", label: tr("监控"), title: tr("服务器监控") },
+    { id: "diagnose", label: tr("诊断"), title: tr("大模型联合诊断") },
+    { id: "upgrade", label: tr("升级"), title: tr("升级评估") },
   ];
 
   const handleTabKeyDown = (e: React.KeyboardEvent, idx: number) => {
@@ -382,12 +379,54 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
     endpoint ? `${endpoint.protocol}://${endpoint.server}:${endpoint.server_port}` : null,
   ].filter(Boolean);
 
+  // Segmented control (HIG): equal-width segments, short labels, one line.
+  const segmented = (
+    <div
+      role="tablist"
+      aria-label={tr("自建节点功能切换")}
+      className="grid grid-cols-4 gap-0.5 rounded-lg bg-[var(--ds-control-bg)] p-0.5"
+    >
+      {tabs.map((tab, idx) => {
+        const selected = activeTab === tab.id;
+        return (
+          <button
+            key={tab.id}
+            ref={(el) => {
+              tabRefs.current[tab.id] = el;
+            }}
+            id={`${tabBaseId}-tab-${tab.id}`}
+            type="button"
+            role="tab"
+            title={tab.title}
+            aria-selected={selected}
+            aria-controls={`${tabBaseId}-panel-${tab.id}`}
+            tabIndex={selected ? 0 : -1}
+            data-initial-focus={selected ? "" : undefined}
+            disabled={loading && !status}
+            onKeyDown={(e) => handleTabKeyDown(e, idx)}
+            onClick={() => setActiveTab(tab.id)}
+            className={`truncate rounded-md px-3 py-1 text-xs font-medium transition-colors disabled:opacity-40 ${
+              selected
+                ? "bg-[var(--ds-surface-elevated)] text-[var(--ds-text-primary)] shadow-2xs"
+                : "text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
+            }`}
+          >
+            {tab.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+
   return (
     <AppleSheet
       open
       title={tr("自建节点安全管理")}
       subtitle={subtitleParts.join(" · ")}
       maxWidthClass="w-[min(780px,calc(100vw-2rem))]"
+      heightClass="h-[min(720px,calc(100vh-2.5rem))]"
+      toolbar={segmented}
+      scrollKey={activeTab}
       dismissOnBackdrop={!busy}
       onClose={() => {
         if (!busy) onClose();
@@ -397,9 +436,9 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
           type="button"
           disabled={busy}
           onClick={onClose}
-          className="hig-bezel rounded-lg px-4 py-1.5 text-xs font-medium disabled:opacity-40"
+          className="rounded-lg bg-[var(--ds-accent)] px-4 py-1.5 text-xs font-medium text-[var(--ds-on-accent)] disabled:opacity-40"
         >
-          {tr("关闭窗口")}
+          {tr("完成")}
         </button>
       }
     >
@@ -409,41 +448,15 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
         </div>
       ) : (
         <div className="space-y-4 text-[12.5px]">
-          {/* WAI-ARIA Tabs with roving tabIndex and keyboard arrow/Home/End support */}
-          <div
-            role="tablist"
-            aria-label={tr("自建节点功能切换")}
-            className="inline-flex flex-wrap items-center gap-1 rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-control-bg)] p-1"
-          >
-            {tabs.map((tab, idx) => {
-              const selected = activeTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  ref={(el) => {
-                    tabRefs.current[tab.id] = el;
-                  }}
-                  id={`${tabBaseId}-tab-${tab.id}`}
-                  type="button"
-                  role="tab"
-                  aria-selected={selected}
-                  aria-controls={`${tabBaseId}-panel-${tab.id}`}
-                  tabIndex={selected ? 0 : -1}
-                  data-initial-focus={selected ? "" : undefined}
-                  onKeyDown={(e) => handleTabKeyDown(e, idx)}
-                  onClick={() => setActiveTab(tab.id)}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-                    selected
-                      ? "bg-[var(--ds-surface-elevated)] text-[var(--ds-accent)] shadow-2xs"
-                      : "text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
-                  }`}
-                >
-                  {tab.icon}
-                  {tab.label}
-                </button>
-              );
-            })}
-          </div>
+          {error && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-xl border border-[var(--ds-red)]/35 bg-[var(--ds-red)]/10 px-3.5 py-2.5 text-xs text-[var(--ds-red)]"
+            >
+              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
+              <span className="whitespace-pre-wrap break-words">{error}</span>
+            </div>
+          )}
 
           <div
             role="tabpanel"
@@ -504,16 +517,6 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
             hidden={activeTab !== "security"}
             className={activeTab === "security" ? "space-y-4" : "hidden"}
           >
-          {error && (
-            <div
-              role="alert"
-              className="flex items-start gap-2 rounded-xl border border-[var(--ds-red)]/35 bg-[var(--ds-red)]/10 px-3.5 py-2.5 text-xs text-[var(--ds-red)]"
-            >
-              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
-              <span className="whitespace-pre-wrap break-words">{error}</span>
-            </div>
-          )}
-
           {/* Section 1: Endpoint & SSH Binding */}
           <section className="rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-surface)]/70 p-3.5 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -556,9 +559,14 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
               </div>
             )}
 
-            <p className="text-[11.5px] leading-relaxed text-[var(--ds-text-secondary)]">
-              {tr("按当前本地配置与真实端点持久化，不随订阅同步，订阅刷新绝不触发 SSH。SSH 仅在主窗口显式调用，使用系统 OpenSSH（BatchMode=yes、StrictHostKeyChecking=yes）复用本机已有密钥/Agent，禁止端口转发与意外代理。")}
-            </p>
+            <details className="group text-[11.5px] text-[var(--ds-text-secondary)]">
+              <summary className="cursor-default select-none text-[var(--ds-accent)] marker:text-[var(--ds-text-secondary)]">
+                {tr("SSH 如何连接")}
+              </summary>
+              <p className="mt-1.5 leading-relaxed">
+                {tr("按当前本地配置与真实端点持久化，不随订阅同步，订阅刷新绝不触发 SSH。SSH 仅在主窗口显式调用，使用系统 OpenSSH（BatchMode=yes、StrictHostKeyChecking=yes）复用本机已有密钥/Agent，禁止端口转发与意外代理。")}
+              </p>
+            </details>
 
             <form
               className="space-y-3"
@@ -919,7 +927,7 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
                     inputMode="numeric"
                     className="hig-input h-7 w-14 rounded-md px-2 text-center text-xs mono"
                   />
-                  <span>s</span>
+                  <span>{tr("秒")}</span>
                 </label>
                 <button
                   type="button"

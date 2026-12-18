@@ -1707,6 +1707,12 @@ fn main() {
             app.manage(updates::Updates::new(app.package_info().version.to_string()));
             let app_handle = app.handle().clone();
             let o1 = orch_setup.clone();
+            // Fresh installs open at login by default. Dev builds never register their binary.
+            if orch_setup.is_first_run() && !cfg!(debug_assertions)
+                && let Err(err) = orch_setup.set_launch_at_login(true)
+            {
+                tracing::warn!("Failed enabling launch at login on first run: {}", err.message);
+            }
             tray::setup_tray(&app_handle, orch_setup.clone(), tray_reg_setup.clone())?;
 
             // Intercept red close button on "main" so closing hides to tray instead of
@@ -1971,13 +1977,18 @@ fn main() {
                     recovery::sync();
                     return;
                 }
-                tauri::async_runtime::block_on(async move {
-                    let _ = tokio::time::timeout(
+                let finished = tauri::async_runtime::block_on(async {
+                    tokio::time::timeout(
                         std::time::Duration::from_secs(4),
                         o.shutdown_on_exit(),
                     )
-                    .await;
+                    .await
+                    .is_ok()
                 });
+                if !finished {
+                    // Never leave our own kernel listening on the mixed port after quit.
+                    o.kill_kernel_now();
+                }
             }
         }
     });

@@ -166,6 +166,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = VaultPaths::from_root(dir.path().to_owned()).unwrap();
         let app = Orchestrator::open_with_paths(paths.clone()).unwrap();
+        let mut opted_out = app.get_settings().await;
+        opted_out.auto_start_kernel = false;
+        opted_out.resume_traffic_on_launch = false;
+        app.update_settings(opted_out).await.unwrap();
         let mut imported = bundle();
         imported.settings["auto_start_kernel"] = json!(true);
         imported.settings["resume_traffic_on_launch"] = json!(true);

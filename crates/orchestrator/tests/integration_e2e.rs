@@ -439,7 +439,21 @@ async fn e2e_kernel_forwarding_cjk_api_rollback_and_crash_watchdog() {
         .await
         .unwrap();
 
+    // A different proxy owns our configured port. Never start on a substitute.
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = busy.local_addr().unwrap().port();
+    let mut settings = orch.get_settings().await;
+    settings.mixed_port = port;
+    orch.update_settings(settings).await.unwrap();
+    let err = orch.start_or_reload_profile(&p_good.id).await.unwrap_err();
+    assert!(err.message.contains(&format!("{port}（TCP）已被占用")));
+    let failed = orch.get_snapshot().await;
+    assert!(!failed.kernel_ready);
+    assert_eq!(failed.last_error.unwrap().message, err.message);
+    assert!(!paths.profile_runtime_path(&p_good.id).exists());
+    drop(busy);
     let snap = orch.start_or_reload_profile(&p_good.id).await.unwrap();
+    assert_eq!(orch.effective_mixed_port().await, port);
     assert!(snap.kernel_ready);
     let live_identity = snap.kernel.clone();
     assert!(orch.delete_profile(&p_good.id).await.is_err());

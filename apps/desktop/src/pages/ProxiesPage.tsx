@@ -20,16 +20,25 @@ import {
   Play,
   RefreshCw,
   Search,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   X,
 } from "lucide-react";
-import type { ProxiesSnapshot, ProxyGroupInfo, ProxyNodeInfo, RoutingMode } from "../types";
+import type {
+  ProxiesSnapshot,
+  ProxyGroupInfo,
+  ProxyNodeInfo,
+  RoutingMode,
+  SelfHostedNodeRecord,
+} from "../types";
 import { useRouteKey } from "../evalStore";
 import { isInventory, isProxyNode, isSelector, previewGroups, proxyGroups } from "../proxyGroups";
+import { indexSelfHostedByTag } from "../selfHosted";
 import { api, formatError, hasAiLabel } from "../api";
 import { copyTextToClipboard } from "../utils/clipboard";
 import { ContextMenu, type ContextMenuItem } from "../components/ContextMenu";
+import { SelfHostedNodeSheet } from "../components/SelfHostedNodeSheet";
 
 type ProxySortMode = "default" | "delay" | "name";
 type ProxyInfoMode = "compact" | "detailed";
@@ -193,6 +202,8 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
   const [timedOutNodes, setTimedOutNodes] = useState<Record<string, boolean>>({});
   const [testingGroup, setTestingGroup] = useState<string | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; items: ContextMenuItem[] } | null>(null);
+  const [selfHostedNodes, setSelfHostedNodes] = useState<SelfHostedNodeRecord[]>([]);
+  const [selfHostedSheetNode, setSelfHostedSheetNode] = useState<string | null>(null);
   const [viewPrefs, setViewPrefs] = useState<ProxyViewPrefs>(loadViewPrefs);
   const [viewMenuOpen, setViewMenuOpen] = useState(false);
 
@@ -365,6 +376,19 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
     }
   };
 
+  const loadSelfHostedNodes = async (profileId = activeProfileId) => {
+    if (!profileId) {
+      setSelfHostedNodes([]);
+      return;
+    }
+    try {
+      const list = await api.listSelfHostedNodes(profileId);
+      setSelfHostedNodes(list);
+    } catch {
+      setSelfHostedNodes([]);
+    }
+  };
+
   useEffect(() => {
     setData(null);
     setLoadFailed(false);
@@ -372,10 +396,12 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
     setPreviewData(null);
     setTimedOutNodes({});
     setMenu(null);
+    setSelfHostedSheetNode(null);
     setTestingGroup(null);
     selecting.current = null;
     setSwitching(null);
     if (!session) void loadPreview();
+    void loadSelfHostedNodes(activeProfileId);
     return () => { loadVersion.current++; };
   }, [session, activeProfileId]);
 
@@ -394,6 +420,11 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
     }, 30_000);
     return () => window.clearInterval(timer);
   }, [pageVisible, session, trackingAuto]);
+
+  const selfHostedByTag = useMemo(
+    () => indexSelfHostedByTag(selfHostedNodes),
+    [selfHostedNodes],
+  );
 
   const effectiveData = kernelReady ? data : previewData;
   const { visibleGroups, primary, policyCount, hiddenGroupCount, manualGroups, hiddenMembers } = useMemo(
@@ -1070,6 +1101,9 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                           : hiddenOnly ? tr("可在显示选项中开启「显示隐藏代理组」。") : tr("未加入手动组");
                         const testing = testingNodes.has(nodeName);
                         const unavailable = isNodeUnavailable(nodeName);
+                        const shBinding = selfHostedByTag.get(nodeName);
+                        const canManageSelfHosted =
+                          !strategy && Boolean(activeProfileId) && isProxyNode(info?.type);
                         const delay = unavailable ? null : info?.delay_ms;
                         const hasDelay = delay != null && delay > 0;
                         const dotClass = unavailable
@@ -1119,10 +1153,32 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                                     label: tr("测试节点延迟"),
                                     onSelect: () => handleTestSingle(nodeName),
                                   }] : []),
+                                  ...(canManageSelfHosted ? [{
+                                    id: "self-hosted-manage",
+                                    label: shBinding
+                                      ? tr("自建节点安全体检与加固")
+                                      : tr("标记为自建节点（安全体检 / 加固）"),
+                                    separatorBefore: true,
+                                    onSelect: () => setSelfHostedSheetNode(nodeName),
+                                  }] : []),
+                                  ...(canManageSelfHosted && shBinding && activeProfileId ? [{
+                                    id: "self-hosted-unbind",
+                                    label: tr("解绑自建节点"),
+                                    danger: true,
+                                    onSelect: () => {
+                                      void api
+                                        .unbindSelfHostedNode(activeProfileId, nodeName)
+                                        .then(() => {
+                                          void loadSelfHostedNodes(activeProfileId);
+                                          onNotify(tr("已解除自建节点绑定并清理本地可信指纹。"));
+                                        })
+                                        .catch((err) => onNotify(formatError(err)));
+                                    },
+                                  }] : []),
                                   {
                                     id: "copy",
                                     label: tr("复制节点名称"),
-                                    separatorBefore: kernelReady,
+                                    separatorBefore: kernelReady || canManageSelfHosted,
                                     onSelect: () => {
                                       void copyTextToClipboard(
                                         nodeName,
@@ -1167,9 +1223,24 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                                 </span>
                               )}
                               <div className="min-w-0">
-                                <div className={`truncate text-[13px] tracking-[-0.01em] ${selected
-                                  ? "font-semibold text-[var(--ds-text-primary)]" : "font-medium"}`}>
-                                  {displayName}
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <div className={`truncate text-[13px] tracking-[-0.01em] ${selected
+                                    ? "font-semibold text-[var(--ds-text-primary)]" : "font-medium"}`}>
+                                    {displayName}
+                                  </div>
+                                  {shBinding && (
+                                    <span
+                                      className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-[var(--ds-accent)]/12 px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--ds-accent)]"
+                                      title={
+                                        shBinding.trusted_cert_pin
+                                          ? tr("自建节点 · 已绑定可信叶证书指纹")
+                                          : tr("自建节点")
+                                      }
+                                    >
+                                      <ShieldCheck className="h-2.5 w-2.5" />
+                                      {!isCompact && (shBinding.trusted_cert_pin ? tr("已钉证") : tr("自建"))}
+                                    </span>
+                                  )}
                                 </div>
                               </div>
                               {pending && (
@@ -1232,6 +1303,21 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
       )}
 
       {menu && <ContextMenu x={menu.x} y={menu.y} items={menu.items} onClose={() => setMenu(null)} />}
+
+      {selfHostedSheetNode && activeProfileId && (
+        <SelfHostedNodeSheet
+          profileId={activeProfileId}
+          nodeTag={selfHostedSheetNode}
+          kernelReady={kernelReady}
+          onClose={() => setSelfHostedSheetNode(null)}
+          onChanged={() => {
+            void loadSelfHostedNodes(activeProfileId);
+            if (kernelReady) void loadLive();
+            else void loadPreview();
+          }}
+          onNotify={onNotify}
+        />
+      )}
     </div>
   );
 });

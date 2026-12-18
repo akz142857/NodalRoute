@@ -23,6 +23,7 @@ pub mod pinning;
 pub mod port_conflict;
 mod refresh;
 mod retention;
+pub mod self_hosted;
 mod service_detail;
 mod privacy;
 pub mod subscription;
@@ -132,6 +133,7 @@ struct OrchestratorData {
     local_cache: LocalTelemetryCache,
     port_ticket: Option<port_conflict::Ticket>,
     last_applied_ssid: Option<String>,
+    self_hosted_records: Vec<core_model::SelfHostedNodeRecord>,
 }
 
 impl OrchestratorData {
@@ -281,6 +283,7 @@ pub struct Orchestrator {
     eval_inflight: Arc<Mutex<()>>,
     eval_trigger: Arc<Notify>,
     browser_check: privacy::PendingCheck,
+    self_hosted: Arc<self_hosted::SelfHostedRuntime>,
 }
 
 impl Orchestrator {
@@ -315,6 +318,10 @@ impl Orchestrator {
         settings
             .link_monitor_enabled
             .get_or_insert(settings.auto_eval_interval_mins > 0);
+        let self_hosted_records: Vec<core_model::SelfHostedNodeRecord> =
+            vault::load_json_or_default(&paths.self_hosted_nodes)?;
+        settings.local_trusted_cert_pins =
+            self_hosted::build_local_trusted_pin_map(&self_hosted_records);
         let scoring_policy = eval_engine::load_policy_document(&paths.scoring_policy_file);
         let eval_history = eval_engine::load_eval_history(&paths.eval_history_file);
         let last_guard_event = eval_history.guard_events.last().cloned();
@@ -375,6 +382,7 @@ impl Orchestrator {
             local_cache: LocalTelemetryCache::default(),
             port_ticket: None,
             last_applied_ssid: None,
+            self_hosted_records,
         };
         let (latest_eval, _) = watch::channel(Arc::new(Self::build_eval_state_locked(&data, 0)));
 
@@ -403,7 +411,17 @@ impl Orchestrator {
             eval_inflight: Arc::new(Mutex::new(())),
             eval_trigger: Arc::new(Notify::new()),
             browser_check: Default::default(),
+            self_hosted: Arc::new(self_hosted::SelfHostedRuntime::default()),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_self_hosted_runtime(
+        mut self,
+        runtime: self_hosted::SelfHostedRuntime,
+    ) -> Self {
+        self.self_hosted = Arc::new(runtime);
+        self
     }
 
     pub fn subscribe_snapshots(&self) -> broadcast::Receiver<RuntimeSnapshot> {
@@ -805,6 +823,8 @@ impl Orchestrator {
             settings.ai_guard = data.state.settings.ai_guard.clone();
             settings.scoring_profile_mode = data.state.settings.scoring_profile_mode;
             settings.scoring_policy_url = data.state.settings.scoring_policy_url.clone();
+            settings.local_trusted_cert_pins =
+                data.state.settings.local_trusted_cert_pins.clone();
         }
         self.update_settings_locked(settings).await
     }
@@ -1673,6 +1693,7 @@ impl Orchestrator {
         let cleanup = if guard.state.settings.profile_chains.contains_key(profile_id) {
             guard.edit_settings(|s| { s.profile_chains.remove(profile_id); }).map(|_| ())
         } else { Ok(()) };
+        let sh_cleanup = self_hosted::cleanup_profile_records_locked(&mut guard, profile_id);
         if guard.state.active_profile_id.as_deref() == Some(profile_id) {
             let next_id = guard.state.profiles.first().map(|p| p.id.clone());
             guard.state.active_profile_id = next_id.clone();
@@ -1691,7 +1712,7 @@ impl Orchestrator {
             )
             .with_detail(error.to_string()));
         }
-        cleanup
+        cleanup.and(sh_cleanup)
     }
 
     /// Graceful application-exit cleanup honoring `AppSettings.auto_restore_on_exit`
@@ -2468,10 +2489,13 @@ impl Orchestrator {
                 }));
             }
 
+            let mut export_settings = guard.state.settings.clone();
+            // Never export machine-local trusted self-hosted cert pins in WebDAV backups.
+            export_settings.local_trusted_cert_pins.clear();
             let bundle = sync_backup::BackupBundle {
                 version: 1,
                 exported_at: Utc::now().to_rfc3339(),
-                settings: serde_json::to_value(&guard.state.settings).unwrap_or_default(),
+                settings: serde_json::to_value(&export_settings).unwrap_or_default(),
                 overrides: serde_json::to_value(&guard.state.overrides).unwrap_or_default(),
                 profiles: Value::Array(profiles_payload),
             };

@@ -1,3 +1,4 @@
+pub use net_probe::{browser::{BrowserReport, zone as privacy_zone}, privacy::Routes as PrivacyRoutes};
 mod ai_guard;
 mod app_update;
 pub use app_update::AppUpdateGuard;
@@ -21,6 +22,7 @@ pub mod pinning;
 mod refresh;
 mod retention;
 mod service_detail;
+mod privacy;
 pub mod subscription;
 #[cfg(test)]
 mod test_https;
@@ -275,6 +277,7 @@ pub struct Orchestrator {
     runtime_dns_cache: Arc<local_ops::RuntimeDnsCache>,
     eval_inflight: Arc<Mutex<()>>,
     eval_trigger: Arc<Notify>,
+    browser_check: privacy::PendingCheck,
 }
 
 impl Orchestrator {
@@ -395,6 +398,7 @@ impl Orchestrator {
             eval_state_tx,
             eval_inflight: Arc::new(Mutex::new(())),
             eval_trigger: Arc::new(Notify::new()),
+            browser_check: Default::default(),
         })
     }
 
@@ -2181,6 +2185,10 @@ impl Orchestrator {
 
     pub async fn uninstall_tun(&self) -> RouteResult<RuntimeSnapshot> {
         let _op = self.op_lock.lock().await;
+        #[cfg(target_os = "macos")]
+        if tun_provider::kill_switch::installed() {
+            return Err(RouteError::new(FailureStage::TunUninstall, "请先在虚拟网卡 TUN 设置中解除全机断线保护。"));
+        }
         self.stop_tun_locked(false, || LaunchdTunProvider.uninstall())
             .await
     }
@@ -2244,6 +2252,13 @@ impl Orchestrator {
         self.revoke_exit_locked().await?;
         let client = self.active_api_client().await?;
         self.pause_manual_group(group).await?;
+        #[cfg(target_os = "macos")]
+        let selected = if tun_provider::kill_switch::installed() {
+            self.protected_selection(&client, group, node).await
+        } else {
+            client.select_proxy(group, node).await
+        };
+        #[cfg(not(target_os = "macos"))]
         let selected = client.select_proxy(group, node).await;
         let mut guard = self.data.write().await;
         self.invalidate_eval_route(&mut guard);
@@ -2452,6 +2467,10 @@ impl Orchestrator {
     }
 
     async fn set_routing_mode_locked(&self, mode: RoutingMode) -> RouteResult<RuntimeSnapshot> {
+        #[cfg(target_os = "macos")]
+        if mode != RoutingMode::Global && tun_provider::kill_switch::installed() {
+            return Err(RouteError::new(FailureStage::TunStart, "请先在虚拟网卡 TUN 设置中解除全机断线保护。"));
+        }
         // All entry points (including tray and Wi-Fi rules) share this lock.
         // A second click must not revoke a lease or close live connections.
         {

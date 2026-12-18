@@ -112,7 +112,7 @@ impl Orchestrator {
                 key.country.as_deref(),
                 key.colo.as_deref(),
                 key.port,
-                true,
+                force,
             )
             .await
         })

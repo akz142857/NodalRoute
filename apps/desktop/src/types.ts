@@ -911,7 +911,44 @@ export interface StunObservation {
   error: string | null;
 }
 
+export type ListenerScope = "loopback" | "external" | "local_test" | "unknown";
+export interface Exposure {
+  transport: ("tls_configured" | "unverified_tls" | "plain_proxy" | "unknown")[];
+  mixed: ListenerScope;
+  controller: ListenerScope;
+  auth_required: boolean | null;
+  proxy_settings: string[] | null;
+}
+export interface PrivacyRoutes {
+  ipv4: PrivacyPath;
+  ipv6: PrivacyPath;
+  exposure: Exposure;
+}
+export interface BrowserReport {
+  environment: {
+    ua: string; platform: string; renderer: string; language: string; timezone: string;
+    offset: number; voice_languages: string[]; chinese_font: boolean | null; chrome_major: number | null;
+  } | null;
+  dns_source: string | null;
+  resolver_origins: string[];
+  dns_failed: boolean;
+  web: string[];
+  candidates: ["host" | "srflx" | "prflx" | "relay", string][];
+  hidden: number;
+  resolvers: string[];
+  dns_a: boolean;
+  dns_aaaa: boolean;
+  ice_complete: boolean;
+  exposed: boolean;
+  differs: boolean;
+  has_reference: boolean;
+  generated_at: string;
+}
+
+export type PrivacyPath = "tunnel" | "outside" | "unavailable" | "unknown";
+
 export interface LeakDiagnosticsReport {
+  coverage?: { system_path: string; dns_target: string; local_public_available: boolean; address_families: string[] };
   proxy_running: boolean;
   proxy_exit_ip: string | null;
   proxy_exit_country: string | null;

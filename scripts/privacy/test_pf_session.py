@@ -1,0 +1,158 @@
+"""Exercise the embedded PF session script with local stubs. Never invoke PF."""
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+SOURCE = Path(__file__).resolve().parents[2] / "crates/tun-provider/src/pf-session.sh"
+STUB = r'''
+pf=stub
+stub() {
+    case "$*" in
+        "-sr") if [ -f layout ]; then cat layout; else echo 'anchor "com.apple/*" all'; fi ;;
+        "-a com.apple -s Anchors") echo '100.test' ;;
+        "-v -s Interfaces") echo 'en0' ;;
+        "-ss") if [ -e states ]; then echo existing; fi ;;
+        "-si") if [ -e enabled ]; then echo 'Status: Enabled'; fi ;;
+        "-E") touch enabled; echo 'Token: 12345' >&2 ;;
+        "-X 12345") rm enabled ;;
+        "-nv -a $anchor -f -") cat ;;
+        "-nv -a $anchor -f session/input") cat session/input ;;
+        "-a $anchor -f session/input") cp session/input active ;;
+        "-a $anchor -f -") cat > active ;;
+        "-a $anchor -sr")
+            if [ -e active ] && [ -e interrupt ]; then rm interrupt; return 1; fi
+            if [ -e active ]; then cat active; fi ;;
+        "-a $anchor -F rules") rm active ;;
+        *) echo "unexpected command: $*" >&2; return 1 ;;
+    esac
+}
+'''
+
+
+class Session(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        source = SOURCE.read_text().replace("pf=/sbin/pfctl", STUB).replace(
+            "dir=/private/var/run/com.claycosmos.nodalroute.pf", "dir=session")
+        self.script = source[:source.index("live_tun()")] + (
+            "live_tun() { [ ! -e lost ]; }\n") + source[source.index("release()"):]
+        self.script = self.script.replace("/private/var/run/com.claycosmos.nodalroute.pf.lock", "lock")
+        self.script = self.script.replace("/bin/launchctl", "test_launch").replace("/sbin/ifconfig", "interfaces")
+        self.script = self.script.replace('case "$1" in\narm)', r"""
+fingerprint() { if [ -f changed ]; then echo altered; else echo pinned; fi; }
+start_watch() { echo fixture > session/session; }
+watching() { return 0; }
+test_launch() {
+    if [ -f unloaded ]; then return 1; fi
+    if [ "$1" = kickstart ]; then echo restarted > session/restart; return 0; fi
+    if [ -f session/restart ]; then echo 'pid = 19'; fi
+    if [ -f replaced ]; then echo 'pid = 33'; fi
+    if [ -f current ] && [ ! -f session/restart ]; then echo 'pid = 12'; fi
+}
+uplink() { echo en7; }
+interfaces() { printf 'utun22: UP\n inet 172.19.0.1\n'; }
+case "$1" in
+arm)""")
+        self.assertNotIn("/bin/launchctl", self.script)
+        self.assertNotIn("/sbin/pfctl", self.script)
+        self.assertNotIn("/private/var", self.script)
+
+    def invoke(self, action, ok=True, iface="utun1", pid="12", extra=""):
+        p = subprocess.run(["/bin/sh", "-c", self.script, "test", action, iface, pid,
+                            extra if action == "recover" else extra + 'block drop out quick all label "nodalroute-lock"'],
+                           cwd=self.root, capture_output=True, text=True, timeout=5)
+        self.assertEqual(p.returncode == 0, ok, p.stderr)
+        if ok:
+            self.assertEqual(p.stdout.strip(), "ok")
+
+    def test_restart_rebinds_changed_interface_and_updates_pid(self):
+        self.invoke("arm", extra="pass out on utun1 all\n")
+        self.invoke("recover", iface="fixture")
+        self.assertIn("on utun22 ", (self.root / "active").read_text())
+        self.assertTrue((self.root / "session/live").read_text().startswith("utun22 19 "))
+        self.invoke("verify")
+
+    def test_recovery_rejects_mutation_bootout_foreign_pid_and_stale_session(self):
+        self.invoke("arm")
+        self.invoke("recover", False, iface="stale")
+        for case in ("changed", "unloaded", "replaced"):
+            flag = self.root / case
+            flag.touch()
+            self.invoke("recover", False, iface="fixture")
+            self.assertFalse((self.root / "session/restart").exists())
+            self.assertTrue((self.root / "active").exists())
+            flag.unlink()
+        self.invoke("release")
+
+    def test_rebind_only_on_confirmed_new_uplink(self):
+        self.invoke("arm")
+        (self.root / "current").touch()
+        self.invoke("recover", False, iface="fixture", extra="en0")
+        self.assertFalse((self.root / "session/restart").exists())
+        self.invoke("recover", iface="fixture", extra="en7")
+        self.assertTrue((self.root / "session/live").read_text().startswith("utun22 19 "))
+
+    def test_retarget_does_not_flush_or_accept_stale_pid(self):
+        self.invoke("arm")
+        self.invoke("retarget", False, pid="99")
+        self.invoke("retarget", extra="pass out on utun1 all\n")
+        self.assertIn("on utun1 ", (self.root / "active").read_text())
+        self.invoke("verify")
+        self.invoke("release")
+
+    def test_disconnect_does_not_release(self):
+        self.invoke("arm")
+        self.invoke("verify")
+        self.invoke("arm", False)
+        (self.root / "lost").touch()
+        self.invoke("verify", False)
+        self.assertTrue((self.root / "active").exists())
+        self.invoke("release")
+        self.invoke("release")
+        self.assertEqual(list(self.root.iterdir()), [self.root / "lost"])
+
+    def test_reject_preexisting_states(self):
+        (self.root / "states").touch()
+        self.invoke("arm", False)
+        self.assertEqual(list(self.root.iterdir()), [self.root / "states"])
+
+    def test_system_sharing_layout_and_unknown_rules(self):
+        layout = self.root / "layout"
+        system = ('scrub-anchor "com.apple/*" all fragment reassemble\n'
+                  'scrub-anchor "com.apple.internet-sharing" all fragment reassemble\n'
+                  'anchor "com.apple/*" all\nanchor "com.apple.internet-sharing" all\n')
+        layout.write_text(system)
+        self.invoke("arm")
+        self.invoke("release")
+        for extra in ['pass out quick all\n', 'anchor "other" all\n']:
+            layout.write_text(extra + system)
+            self.invoke("arm", False)
+        layout.write_text('anchor "com.apple.internet-sharing" all\nanchor "com.apple/*" all\n')
+        self.invoke("arm", False)
+
+    def test_rollback_on_readback_failure(self):
+        (self.root / "interrupt").touch()
+        self.invoke("arm", False)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_verify_rejects_new_states_without_flushing(self):
+        self.invoke("arm")
+        (self.root / "states").touch()
+        self.invoke("verify", False)
+        self.invoke("release")
+        self.assertEqual(list(self.root.iterdir()), [self.root / "states"])
+
+    def test_foreign_rules_are_never_removed(self):
+        self.invoke("arm")
+        path = self.root / "active"
+        path.write_text("foreign")
+        self.invoke("verify", False)
+        self.invoke("release", False)
+        self.assertEqual(path.read_text(), "foreign")
+
+
+if __name__ == "__main__":
+    unittest.main()

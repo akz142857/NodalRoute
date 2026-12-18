@@ -1,4 +1,5 @@
 pub mod dns;
+pub mod kill_switch;
 use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
@@ -175,7 +176,7 @@ impl LaunchdTunProvider {
     }
 
     fn run_privileged_shell(script: &str, stage: FailureStage) -> RouteResult<String> {
-        let escaped = script.replace('\\', "\\\\").replace('"', "\\\"");
+        let escaped = script.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
         let apple_script = format!("do shell script \"{escaped}\" with administrator privileges");
         let out = Command::new("/usr/bin/osascript")
             .args(["-e", &apple_script])

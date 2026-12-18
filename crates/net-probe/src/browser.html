@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NodalRoute · WebRTC & DNS</title>
+<style nonce="{{nonce}}">
+:root {color-scheme:light dark; font:16px/1.6 system-ui}
+main {max-width:34rem; margin:12vh auto; padding:1.6rem}
+small {color:#6484a8;font-weight:600} h1 {font-size:1.55rem}
+button {font:inherit;background:#1465d2;color:white;border:0;border-radius:12px;padding:.5em 1.2em;cursor:pointer}
+button:disabled {opacity:.6}
+</style>
+<main><small>NodalRoute · WebRTC &amp; DNS</small><h1></h1><p></p><button disabled></button><div role="status"></div></main>
+<script nonce="{{nonce}}">
+const zone = "{{zone}}", token = location.hash.slice(1);
+history.replaceState(null, "", "/");
+const cn = navigator.language.startsWith("zh"), message = (zh,en) => cn ? zh : en;
+document.documentElement.lang = cn ? "zh" : "en";
+const button = document.querySelector("button"), statusLine = document.querySelector("[role=status]");
+document.querySelector("h1").textContent = message("检查当前浏览器的网络路径","Check this browser’s network path");
+document.querySelector("p").textContent = message(
+  "检测将联系 Cloudflare STUN 和 "+(zone || "ipify")+"，对方可见公网地址。代理可用时还会通过 Mullvad 采样 DNS。语言、时区、UA、GPU、语音语言和中文字体样本仅在本机显示，无需摄像头或麦克风。",
+  "This contacts Cloudflare STUN and "+(zone || "ipify")+". They can see your public IP. With an active proxy Mullvad may also observe your DNS resolvers. Language, time zone, UA, GPU, voice locales and Chinese font samples stay on this device. No camera or microphone required.");
+button.textContent = message("开始检测","Start check");
+const failed = message("链接无效或已过期。请回到 NodalRoute 重新检测。","Invalid or expired link. Restart the check in NodalRoute.");
+if (/^[0-9a-f]{32}$/.test(token)) button.disabled = false;
+else statusLine.textContent = failed;
+async function observe(target, sample) {
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), 7000);
+  try {
+    const response = await fetch(target,{signal:abort.signal, credentials:"omit", cache:"no-store",redirect:"error"});
+    if (!response.ok) return;
+    const value = await response.json();
+    if (typeof value.ip === "string") sample.web.push(value.ip);
+    if (zone && Array.isArray(value.resolvers)) {
+      sample.resolvers = [...new Set([...sample.resolvers,...value.resolvers])].slice(0,32);
+      sample.dns_a ||= value.a === true;
+      sample.dns_aaaa ||= value.aaaa === true;
+    }
+  } finally { clearTimeout(timer); }
+}
+async function gather(sample) {
+  const pc = new RTCPeerConnection({iceServers:[{urls:"stun:stun.cloudflare.com:3478"}]});
+  let timer;
+  try {
+    const done = new Promise(resolve => {
+      timer = setTimeout(resolve,8000);
+      pc.onicecandidate = e => {
+        const c = e.candidate;
+        if (!c) { sample.complete = true; resolve(); return; }
+        if (c.type && sample.candidates.length < 64) {
+          sample.candidates.push({kind:c.type,address:c.address || ""});
+        }
+      };
+    });
+    pc.createDataChannel("probe");
+    await Promise.race([done, pc.createOffer().then(v => pc.setLocalDescription(v)).then(() => done)]);
+  } finally { clearTimeout(timer); pc.close(); }
+}
+async function environment() {
+  const env = {ua:navigator.userAgent.slice(0,512), language:navigator.language,
+    platform:navigator.platform, timezone:Intl.DateTimeFormat().resolvedOptions().timeZone || "",
+    offset:new Date().getTimezoneOffset(), renderer:"", voice_languages:[], chinese_font:null,
+    chrome_major:Number(navigator.userAgentData?.brands?.find(b => b.brand==="Google Chrome")?.version)||null};
+  try {
+    const gl=document.createElement("canvas").getContext("webgl");
+    const ext=gl?.getExtension("WEBGL_debug_renderer_info");
+    if (ext) env.renderer=String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL)).slice(0,256);
+    gl?.getExtension("WEBGL_lose_context")?.loseContext();
+  } catch {}
+  try {
+    const fonts=["PingFangSC-Regular","PingFang SC Regular","MicrosoftYaHei","SimSun"].map(name=>new FontFace("sample",'local("'+name+'")').load());
+    env.chinese_font=await Promise.race([Promise.any(fonts).then(()=>true,()=>null),
+      new Promise(resolve=>setTimeout(()=>resolve(null),500))]);
+  } catch {}
+  try {
+    const speech=window.speechSynthesis;
+    if (!speech.getVoices().length) await new Promise(resolve=>setTimeout(resolve,350));
+    env.voice_languages=[...new Set(speech.getVoices().map(v=>v.lang).filter(v=>v && v.length<=32))].slice(0,12);
+  } catch {}
+  return env;
+}
+async function challenge(url) {
+  if (!url) return;
+  try {
+    await fetch(url,{mode:"cors",credentials:"omit",redirect:"error",cache:"no-store",signal:AbortSignal.timeout(3500)});
+  } catch {} // A DNS lookup can succeed even when HTTP fails.
+  await new Promise(resolve=>setTimeout(resolve,500));
+}
+button.onclick = async () => {
+  button.disabled = true;
+  statusLine.textContent = message("检测中…","Checking…");
+  const headers = {"X-Session": token, "Content-Type":"application/json"};
+  try {
+    const start=await fetch("/start",{method:"POST",headers});
+    if (!start.ok) throw Error();
+    const url=await start.json();
+    const sample = {web:[],candidates:[],resolvers:[],complete:false,dns_a:false,dns_aaaa:false};
+    const targets = zone ? ["v4","v6"].map(f => "https://"+f+"-"+crypto.randomUUID()+"."+zone+"/observe")
+      : ["https://api64.ipify.org?format=json"];
+    await Promise.allSettled([gather(sample),challenge(url),environment().then(e=>sample.environment=e),...targets.map(url => observe(url,sample))]);
+    const response = await fetch("/result",{method:"POST",headers,body:JSON.stringify(sample)});
+    if (!response.ok) throw Error();
+    statusLine.textContent = message("采样结束。请回到 NodalRoute 查看结果，可以关闭此页。","Sampling finished. Return to NodalRoute for results. You can close this tab.");
+  } catch { statusLine.textContent = failed; }
+};
+</script></html>

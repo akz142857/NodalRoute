@@ -24,6 +24,8 @@ impl OrchestratorData {
         &self,
         epoch: u64,
     ) -> Option<(ClashApiClient, Arc<link_monitor::LinkPaths>)> {
+        #[cfg(target_os = "macos")]
+        if tun_provider::kill_switch::installed() { return None; }
         if self.snapshot.routing_mode != RoutingMode::Global
             || self.eval_route != epoch
             || self.exit.uncertain

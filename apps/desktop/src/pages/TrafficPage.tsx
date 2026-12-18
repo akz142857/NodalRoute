@@ -15,8 +15,17 @@ import "./traffic.css";
 
 type ChartMode = "14d" | "30d" | "monthly";
 
-// Module-level icon cache (`null` = probed, no local .app bundle icon).
+// Bounded module-level icon cache (`null` = probed, no local .app bundle icon).
+const MAX_CLIENT_ICON_CACHE = 512;
 const appIconCache = new Map<string, string | null>();
+
+function cacheIcon(app: string, uri: string | null) {
+  if (!appIconCache.has(app) && appIconCache.size >= MAX_CLIENT_ICON_CACHE) {
+    const oldest = appIconCache.keys().next().value;
+    if (oldest !== undefined) appIconCache.delete(oldest);
+  }
+  appIconCache.set(app, uri);
+}
 
 interface Props {
   visible: boolean;
@@ -66,7 +75,10 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
   // newer range selections or a freshly cleared state (Invariant T7 / I8 / I30).
   const reqGen = useRef(0);
   const resettingRef = useRef(false);
+  const rangeRef = useRef(range);
+  rangeRef.current = range;
   const searchRef = useRef<HTMLInputElement>(null);
+  const chartRef = useRef<HTMLDivElement>(null);
   const barRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
   const load = useCallback(async (targetRange: TrafficRange, manual = false) => {
@@ -121,17 +133,21 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
 
   const handleReset = useCallback(async () => {
     resettingRef.current = true;
+    const resetRange = range;
     const gen = ++reqGen.current;
     try {
-      const next = await api.resetTrafficStats(range);
-      if (gen === reqGen.current) {
+      const next = await api.resetTrafficStats(resetRange);
+      if (gen === reqGen.current && rangeRef.current === resetRange) {
         setStats(next);
       }
       onNotify(tr("已清零流量统计"));
     } finally {
       resettingRef.current = false;
+      if (rangeRef.current !== resetRange) {
+        void load(rangeRef.current, false);
+      }
     }
-  }, [range, onNotify]);
+  }, [range, onNotify, load]);
 
   const chartPoints = useMemo(() => {
     if (!stats) return [];
@@ -183,7 +199,7 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
     api.getAppIcons(missing).then(icons => {
       if (cancelled) return;
       for (const app of missing) {
-        appIconCache.set(app, icons[app] ?? null);
+        cacheIcon(app, icons[app] ?? null);
       }
       bumpIcons(n => n + 1);
     }).catch(() => {});
@@ -319,7 +335,15 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
             {chartPoints.length === 0 ? (
               <div className="traffic-muted py-6 text-center">{tr("暂无历史趋势数据")}</div>
             ) : (
-              <div className="traffic-chart" onMouseLeave={() => setActiveBarIdx(null)}>
+              <div
+                ref={chartRef}
+                className="traffic-chart"
+                onMouseLeave={() => {
+                  if (!chartRef.current?.contains(document.activeElement)) {
+                    setActiveBarIdx(null);
+                  }
+                }}
+              >
                 <div className="traffic-bars" role="group" aria-label={tr("流量趋势")}>
                   {chartPoints.map((pt, idx) => {
                     const total = pt.upload + pt.download;

@@ -41,6 +41,17 @@ enum SessionId {
     Ephemeral(u64),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EphemeralKey {
+    Tun {
+        pid: Option<u32>,
+        interface_name: String,
+    },
+    Kernel {
+        started_at_ms: i64,
+    },
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct SessionHighWater {
     key: String,
@@ -242,6 +253,8 @@ struct TrackerInner {
     seen_conns: HashMap<String, SeenConnection>,
     /// Active session tracked in RAM (handles both `Verified` and `Ephemeral` lifetimes).
     active_session: Option<(SessionId, u64, u64)>,
+    /// Stable in-memory ephemeral session ID for the current unverified target until idle/change.
+    ephemeral_session: Option<(EphemeralKey, u64)>,
     last_compacted_day: Option<NaiveDate>,
     version: u64,
     cache: Option<SnapshotCache>,
@@ -281,6 +294,7 @@ impl TrafficTracker {
                 session: TrafficTotals::default(),
                 seen_conns: HashMap::new(),
                 active_session: None,
+                ephemeral_session: None,
                 last_compacted_day: Some(today),
                 version: 1,
                 cache: None,
@@ -329,7 +343,20 @@ impl TrafficTracker {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.seen_conns.clear();
         inner.active_session = None;
+        inner.ephemeral_session = None;
         inner.dirty
+    }
+
+    fn ephemeral_session_id(&self, key: EphemeralKey) -> SessionId {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((existing, id)) = &inner.ephemeral_session
+            && existing == &key
+        {
+            return SessionId::Ephemeral(*id);
+        }
+        let id = EPHEMERAL_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+        inner.ephemeral_session = Some((key, id));
+        SessionId::Ephemeral(id)
     }
 
     pub(crate) fn needs_initial_sample(&self) -> bool {
@@ -686,22 +713,24 @@ fn ingest_at(
     }
 }
 
-/// Drops invalid/future clock-skew keys before enforcing daily and monthly bounds (Invariant T5).
+/// Drops invalid/non-canonical/future clock-skew keys before enforcing daily and monthly bounds (Invariant T5).
 fn compact_ledger(ledger: &mut PersistedTrafficLedger, today: NaiveDate) -> bool {
-    let today_str = today.format("%Y-%m-%d").to_string();
     let today_month = today.format("%Y-%m").to_string();
     let mut changed = false;
 
     let orig_daily = ledger.daily.len();
     ledger.daily.retain(|date, _| {
-        NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok_and(|d| d <= today)
+        date.len() == 10
+            && NaiveDate::parse_from_str(date, "%Y-%m-%d")
+                .is_ok_and(|d| d <= today && d.format("%Y-%m-%d").to_string() == *date)
     });
     changed |= ledger.daily.len() != orig_daily;
 
     let orig_monthly = ledger.monthly.len();
     ledger.monthly.retain(|month, _| {
         month.len() == 7
-            && NaiveDate::parse_from_str(&format!("{month}-01"), "%Y-%m-%d").is_ok()
+            && NaiveDate::parse_from_str(&format!("{month}-01"), "%Y-%m-%d")
+                .is_ok_and(|d| d.format("%Y-%m").to_string() == *month)
             && month.as_str() <= today_month.as_str()
     });
     changed |= ledger.monthly.len() != orig_monthly;
@@ -745,7 +774,6 @@ fn compact_ledger(ledger: &mut PersistedTrafficLedger, today: NaiveDate) -> bool
     ledger.lifetime_apps.cap_named(MAX_LIFETIME_APPS);
     changed |= ledger.lifetime_apps.named.len() != before;
 
-    let _ = today_str;
     changed
 }
 
@@ -1058,7 +1086,10 @@ impl Orchestrator {
                 },
                 _,
             ) => verified_tun_session(*pid, interface_name).unwrap_or_else(|| {
-                SessionId::Ephemeral(EPHEMERAL_SESSION_SEQ.fetch_add(1, Ordering::Relaxed))
+                self.traffic.ephemeral_session_id(EphemeralKey::Tun {
+                    pid: *pid,
+                    interface_name: interface_name.clone(),
+                })
             }),
             (
                 _,
@@ -1068,8 +1099,10 @@ impl Orchestrator {
             ) if *pid > 0 => {
                 SessionId::Verified(format!("kernel:{pid}:{}", started_at.timestamp_millis()))
             }
-            (_, KernelState::Running { .. }) => {
-                SessionId::Ephemeral(EPHEMERAL_SESSION_SEQ.fetch_add(1, Ordering::Relaxed))
+            (_, KernelState::Running { started_at, .. }) => {
+                self.traffic.ephemeral_session_id(EphemeralKey::Kernel {
+                    started_at_ms: started_at.timestamp_millis(),
+                })
             }
             _ => return None,
         };
@@ -1238,7 +1271,6 @@ mod macos_proc {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     const PROC_PIDLISTFDS: i32 = 1;
-    const PROC_PIDTBSDINFO: i32 = 3;
     const PROC_PIDFDSOCKETINFO: i32 = 3;
     const PROX_FDTYPE_SOCKET: u32 = 2;
     const SOCKINFO_IN: i32 = 1;
@@ -1247,9 +1279,12 @@ mod macos_proc {
     const INI_IPV6: u8 = 2;
     const TSI_S_LISTEN: i32 = 1;
 
-    const SIZEOF_PROC_BSDINFO: usize = 136;
-    const OFF_BSD_START_SEC: usize = 120;
-    const OFF_BSD_START_USEC: usize = 128;
+    const CTL_KERN: i32 = 1;
+    const KERN_PROC: i32 = 14;
+    const KERN_PROC_PID: i32 = 1;
+    const SIZEOF_KINFO_PROC: usize = 648;
+    const OFF_KP_START_SEC: usize = 0;
+    const OFF_KP_START_USEC: usize = 8;
 
     const SIZEOF_SOCKET_FDINFO: usize = 792;
     const OFF_SOI_KIND: usize = 256;
@@ -1287,6 +1322,14 @@ mod macos_proc {
             buffersize: i32,
         ) -> i32;
         fn proc_pidpath(pid: i32, buffer: *mut c_void, buffersize: u32) -> i32;
+        fn sysctl(
+            name: *const i32,
+            namelen: u32,
+            oldp: *mut c_void,
+            oldlenp: *mut usize,
+            newp: *const c_void,
+            newlen: usize,
+        ) -> i32;
     }
 
     pub(super) struct SocketOwners {
@@ -1407,14 +1450,22 @@ mod macos_proc {
                     continue;
                 };
                 if !is_tcp && ip.is_unspecified() {
-                    udp_wildcard
-                        .entry((ip.is_ipv6(), lport))
-                        .and_modify(|slot| {
-                            if *slot != Some(pid) {
-                                *slot = None;
-                            }
-                        })
-                        .or_insert(Some(pid));
+                    let mut record_wildcard = |v6: bool| {
+                        udp_wildcard
+                            .entry((v6, lport))
+                            .and_modify(|slot| {
+                                if *slot != Some(pid) {
+                                    *slot = None;
+                                }
+                            })
+                            .or_insert(Some(pid));
+                    };
+                    if vflag & INI_IPV4 != 0 {
+                        record_wildcard(false);
+                    }
+                    if vflag & INI_IPV6 != 0 {
+                        record_wildcard(true);
+                    }
                 } else {
                     exact.insert((is_tcp, ip, lport), pid);
                 }
@@ -1426,29 +1477,41 @@ mod macos_proc {
         }
     }
 
+    /// Reads `kinfo_proc.kp_proc.p_starttime` via `sysctl(KERN_PROC_PID)` so root-owned
+    /// LaunchDaemon TUN processes are verified without privileges (unlike `PROC_PIDTBSDINFO`).
     pub(super) fn process_start_time(pid: u32) -> Option<(u64, u64)> {
         let pid_i32 = i32::try_from(pid).ok()?;
-        let mut buf = [0u8; SIZEOF_PROC_BSDINFO];
-        // SAFETY: `buf` is a valid writable buffer of `SIZEOF_PROC_BSDINFO` bytes.
+        let mib = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid_i32];
+        let mut buf = [0u8; SIZEOF_KINFO_PROC];
+        let mut len = buf.len();
+        // SAFETY: `mib` has 4 elements and `buf` is a writable `SIZEOF_KINFO_PROC`-byte buffer.
         let r = unsafe {
-            proc_pidinfo(
-                pid_i32,
-                PROC_PIDTBSDINFO,
-                0,
+            sysctl(
+                mib.as_ptr(),
+                mib.len() as u32,
                 buf.as_mut_ptr().cast::<c_void>(),
-                SIZEOF_PROC_BSDINFO as i32,
+                &mut len,
+                std::ptr::null(),
+                0,
             )
         };
-        if r as usize != SIZEOF_PROC_BSDINFO {
+        if r != 0 || len < SIZEOF_KINFO_PROC {
             return None;
         }
-        let sec = u64::from_ne_bytes(buf[OFF_BSD_START_SEC..OFF_BSD_START_SEC + 8].try_into().ok()?);
-        let usec = u64::from_ne_bytes(
-            buf[OFF_BSD_START_USEC..OFF_BSD_START_USEC + 8]
+        let sec = i64::from_ne_bytes(
+            buf[OFF_KP_START_SEC..OFF_KP_START_SEC + 8]
                 .try_into()
                 .ok()?,
         );
-        (sec > 0).then_some((sec, usec))
+        let usec = i32::from_ne_bytes(
+            buf[OFF_KP_START_USEC..OFF_KP_START_USEC + 4]
+                .try_into()
+                .ok()?,
+        );
+        if sec <= 0 || usec < 0 {
+            return None;
+        }
+        Some((sec as u64, usec as u64))
     }
 
     pub(super) fn pid_path(pid: u32) -> String {
@@ -1531,6 +1594,7 @@ mod tests {
             session: TrafficTotals::default(),
             seen_conns: HashMap::new(),
             active_session: None,
+            ephemeral_session: None,
             last_compacted_day: None,
             version: 1,
             cache: None,
@@ -1675,6 +1739,22 @@ mod tests {
                 apps: StoredAppGroup::default(),
             },
         );
+        ledger.daily.insert(
+            "20-1-1".into(),
+            StoredDailyBucket {
+                upload: 111,
+                download: 111,
+                apps: StoredAppGroup::default(),
+            },
+        );
+        ledger.daily.insert(
+            "2026-1-5".into(),
+            StoredDailyBucket {
+                upload: 222,
+                download: 222,
+                apps: StoredAppGroup::default(),
+            },
+        );
         ledger.monthly.insert(
             "2099-01".into(),
             TrafficTotals {
@@ -1685,6 +1765,8 @@ mod tests {
 
         assert!(compact_ledger(&mut ledger, today));
         assert!(!ledger.daily.contains_key("2099-01-01"));
+        assert!(!ledger.daily.contains_key("20-1-1"));
+        assert!(!ledger.daily.contains_key("2026-1-5"));
         assert!(!ledger.monthly.contains_key("2099-01"));
         assert_eq!(ledger.daily.len(), MAX_DAILY_RETENTION);
         assert!(ledger.daily.contains_key("2026-12-18"));
@@ -1762,11 +1844,49 @@ mod tests {
         assert_eq!(quarantined.len(), 1);
     }
 
+    #[test]
+    fn ephemeral_session_stays_stable_within_run_and_rotates_after_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = TrafficTracker::open(dir.path().join("traffic-stats.json"));
+        let key = EphemeralKey::Tun {
+            pid: None,
+            interface_name: "utun9".into(),
+        };
+        let sid1 = tracker.ephemeral_session_id(key.clone());
+        let sid2 = tracker.ephemeral_session_id(key.clone());
+        assert_eq!(sid1, sid2);
+
+        let s1 = ConnectionsSnapshot {
+            upload_total: 1_000,
+            download_total: 2_000,
+            connections: vec![],
+        };
+        let s2 = ConnectionsSnapshot {
+            upload_total: 1_500,
+            download_total: 2_500,
+            connections: vec![],
+        };
+        assert!(tracker.ingest(&sid1, &s1, false));
+        assert!(tracker.ingest(&sid2, &s2, false));
+        assert_eq!(
+            tracker.snapshot(TrafficRange::All).lifetime,
+            TrafficTotals {
+                upload: 1_500,
+                download: 2_500,
+            }
+        );
+
+        tracker.mark_idle();
+        let sid3 = tracker.ephemeral_session_id(key);
+        assert_ne!(sid1, sid3);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
-    fn libproc_resolves_current_process_start_time_and_path() {
+    fn libproc_resolves_current_and_root_process_start_time_and_path() {
         let pid = std::process::id();
         assert!(macos_proc::process_start_time(pid).is_some());
+        assert!(macos_proc::process_start_time(1).is_some());
         assert!(!macos_proc::pid_path(pid).is_empty());
     }
 }

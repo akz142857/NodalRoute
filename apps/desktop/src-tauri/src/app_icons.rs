@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::Notify;
+use tokio::sync::watch;
 use tokio::time::timeout;
 
 const MAX_BATCH: usize = 64;
@@ -13,7 +13,7 @@ const RENDER_TIMEOUT: Duration = Duration::from_secs(2);
 struct CacheState {
     entries: HashMap<String, Option<String>>,
     order: VecDeque<String>,
-    in_flight: HashMap<String, Arc<Notify>>,
+    in_flight: HashMap<String, watch::Sender<bool>>,
 }
 
 impl CacheState {
@@ -52,8 +52,8 @@ impl Drop for FlightCleanup {
         }
         let mut st = self.cache.state.lock().unwrap_or_else(|e| e.into_inner());
         for key in self.keys.drain(..) {
-            if let Some(notify) = st.in_flight.remove(&key) {
-                notify.notify_waiters();
+            if let Some(tx) = st.in_flight.remove(&key) {
+                let _ = tx.send(true);
             }
         }
     }
@@ -85,10 +85,11 @@ impl AppIconCache {
                     if let Some(uri) = cached {
                         out.insert(app, uri.clone());
                     }
-                } else if let Some(notify) = st.in_flight.get(&key) {
-                    waits.push((app, key, notify.clone()));
+                } else if let Some(tx) = st.in_flight.get(&key) {
+                    waits.push((app, key, tx.subscribe()));
                 } else {
-                    st.in_flight.insert(key.clone(), Arc::new(Notify::new()));
+                    let (tx, _) = watch::channel(false);
+                    st.in_flight.insert(key.clone(), tx);
                     to_render.push((key, app, trusted.map(ToOwned::to_owned)));
                 }
             }
@@ -120,8 +121,8 @@ impl AppIconCache {
                         out.insert(app, data_url.clone());
                     }
                     st.insert_bounded(key.clone(), uri);
-                    if let Some(notify) = st.in_flight.remove(&key) {
-                        notify.notify_waiters();
+                    if let Some(tx) = st.in_flight.remove(&key) {
+                        let _ = tx.send(true);
                     }
                 }
                 cleanup.keys.clear();
@@ -131,8 +132,8 @@ impl AppIconCache {
 
         if !waits.is_empty() {
             let _ = timeout(RENDER_TIMEOUT, async {
-                for (_, _, notify) in &waits {
-                    notify.notified().await;
+                for (_, _, rx) in &mut waits {
+                    let _ = rx.wait_for(|&done| done).await;
                 }
             })
             .await;
@@ -173,6 +174,8 @@ fn allowed_app_roots() -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
     let mut raw = vec![
         PathBuf::from("/Applications"),
         PathBuf::from("/System/Applications"),
+        PathBuf::from("/System/Cryptexes/App/System/Applications"),
+        PathBuf::from("/System/Volumes/Preboot/Cryptexes/App/System/Applications"),
         PathBuf::from("/System/Library/CoreServices"),
     ];
     if let Ok(home) = std::env::var("HOME")
@@ -375,11 +378,42 @@ mod tests {
             .await;
         let uri = result
             .get("Safari")
-            .or_else(|| result.get("Calculator"))
-            .expect("expected at least one built-in macOS app icon");
+            .expect("expected Safari icon via Cryptex root");
         assert!(uri.starts_with("data:image/png;base64,iVBORw0KGgo"));
         assert!(!result.contains_key("Link"));
         assert!(!result.contains_key("VolumeApp"));
         assert!(!result.contains_key("../etc/passwd"));
+    }
+
+    #[tokio::test]
+    async fn in_flight_waiter_does_not_hang_if_sender_completes_first() {
+        let cache = Arc::new(AppIconCache::default());
+        let (tx, _) = watch::channel(false);
+        {
+            let mut st = cache.state.lock().unwrap();
+            st.in_flight.insert("PendingApp".into(), tx.clone());
+        }
+        let waiter = cache.clone();
+        let handle = tokio::spawn(async move {
+            waiter
+                .resolve_batch(vec!["PendingApp".into()], HashMap::new())
+                .await
+        });
+        // Complete before or during wait: watch channel never loses the completion signal.
+        {
+            let mut st = cache.state.lock().unwrap();
+            st.insert_bounded("PendingApp".into(), Some("data:image/png;base64,AA==".into()));
+            if let Some(sender) = st.in_flight.remove("PendingApp") {
+                let _ = sender.send(true);
+            }
+        }
+        let resolved = timeout(Duration::from_millis(500), handle)
+            .await
+            .expect("waiter must not stall until RENDER_TIMEOUT")
+            .unwrap();
+        assert_eq!(
+            resolved.get("PendingApp").map(String::as_str),
+            Some("data:image/png;base64,AA==")
+        );
     }
 }

@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
 use crate::probe::{AutoGuardConfig, ScoringProfileMode};
+use crate::self_hosted::LocalTrustedCertPin;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -469,6 +470,10 @@ pub struct AppSettings {
     pub chain_proxies: Vec<ChainProxyRule>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub profile_chains: std::collections::BTreeMap<String, std::collections::BTreeMap<String, ScopedChain>>,
+    /// Local-only trusted Hysteria2 leaf SHA-256 certificate pins keyed by local profile ID.
+    /// Never exported in backups and never accepted from untrusted settings updates.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub local_trusted_cert_pins: std::collections::BTreeMap<String, Vec<LocalTrustedCertPin>>,
     /// Per-process outbound routing & firewall rules (`process_name` -> Proxy / Direct / Block).
     #[serde(default)]
     pub app_route_rules: Vec<AppRouteRule>,
@@ -521,6 +526,7 @@ impl Default for AppSettings {
             ai_core_stability: true,
             chain_proxies: Vec::new(),
             profile_chains: Default::default(),
+            local_trusted_cert_pins: Default::default(),
             app_route_rules: Vec::new(),
             tailscale: TailscaleCoexistenceSettings::default(),
             auto_eval_interval_mins: default_auto_eval_interval_mins(),

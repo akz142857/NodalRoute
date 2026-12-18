@@ -3,6 +3,7 @@
 mod managed_rules;
 #[cfg(test)]
 mod offline_ipc;
+mod self_hosted;
 #[cfg(target_os = "macos")]
 mod titlebar;
 mod tray;
@@ -1508,6 +1509,17 @@ fn main() {
             managed_rules::stage_managed_rule,
             managed_rules::apply_managed_rule,
             managed_rules::remove_managed_rule,
+            self_hosted::list_self_hosted_nodes,
+            self_hosted::get_self_hosted_node_status,
+            self_hosted::mark_self_hosted_node,
+            self_hosted::unbind_self_hosted_node,
+            self_hosted::audit_self_hosted_node,
+            self_hosted::verify_self_hosted_cert_pin,
+            self_hosted::apply_self_hosted_cert_pin,
+            self_hosted::revoke_self_hosted_cert_pin,
+            self_hosted::preview_self_hosted_hardening,
+            self_hosted::apply_self_hosted_hardening,
+            self_hosted::rollback_self_hosted_hardening,
             simulate_rule_lab,
             run_doctor,
             apply_doctor_repair,

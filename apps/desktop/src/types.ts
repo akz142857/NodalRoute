@@ -1389,3 +1389,305 @@ export interface ExitStatus {
   domains: Record<ExitService, string[]>;
   uncertain: boolean;
 }
+
+export type SelfHostedProtocol = "shadowsocks" | "hysteria2" | "other";
+
+export interface SelfHostedEndpoint {
+  protocol: SelfHostedProtocol;
+  server: string;
+  server_port: number;
+  sni: string | null;
+}
+
+export interface SshTargetConfig {
+  user: string;
+  host: string;
+  port: number;
+}
+
+export interface TrustedCertPin {
+  leaf_sha256: string;
+  pin_only: boolean;
+  bound_at: string;
+  verified_via_ssh_host: string;
+  subject_cn: string | null;
+  not_after: string | null;
+}
+
+export interface SelfHostedNodeRecord {
+  id: string;
+  profile_id: string;
+  last_node_tag: string;
+  endpoint: SelfHostedEndpoint;
+  ssh: SshTargetConfig | null;
+  trusted_cert_pin: TrustedCertPin | null;
+  last_backup_id: string | null;
+  marked_at: string;
+  updated_at: string;
+}
+
+export interface SelfHostedNodeStatus {
+  profile_id: string;
+  node_tag: string;
+  endpoint: SelfHostedEndpoint | null;
+  protocol_supported_for_audit: boolean;
+  tls_pin_supported: boolean;
+  has_salamander: boolean;
+  outbound_insecure: boolean;
+  binding: SelfHostedNodeRecord | null;
+}
+
+export type AuditSeverity = "pass" | "info" | "warn" | "critical";
+
+export interface AuditFinding {
+  id: string;
+  category: string;
+  severity: AuditSeverity;
+  title: string;
+  detail: string;
+  remediation: string | null;
+}
+
+export interface DropInAuditSummary {
+  path: string;
+  compatible_pure_hardening: boolean;
+  directives: string[];
+  rejected_reason: string | null;
+}
+
+export interface DeploymentSummary {
+  os_id: string;
+  os_pretty: string;
+  is_debian: boolean;
+  systemd_available: boolean;
+  unit_name: string;
+  unit_load_state: string;
+  unit_active_state: string;
+  unit_sub_state: string;
+  unit_fragment_path: string | null;
+  unit_dropins: string[];
+  dropin_details?: DropInAuditSummary[];
+  config_path: string;
+  config_exists: boolean;
+  config_mode?: string;
+  has_state_dir_flag?: boolean;
+  config_dir_extra_json?: string[];
+  single_file_deployment: boolean;
+  other_singbox_units: string[];
+  exec_start_summary: string | null;
+  state_digest?: string | null;
+  can_privilege_escalate: boolean;
+}
+
+export interface VersionSummary {
+  sing_box_version: string | null;
+  binary_path: string | null;
+}
+
+export interface IsolationSummary {
+  service_user: string | null;
+  service_group: string | null;
+  runs_as_root: boolean;
+  no_new_privileges: boolean | null;
+  protect_system: string | null;
+  protect_home: string | null;
+  private_tmp: boolean | null;
+  private_devices: boolean | null;
+  protect_kernel_tunables: boolean | null;
+  protect_kernel_modules?: boolean | null;
+  protect_kernel_logs?: boolean | null;
+  protect_control_groups: boolean | null;
+  restrict_suid_sgid: boolean | null;
+  lock_personality: boolean | null;
+  restrict_namespaces?: boolean | null;
+  system_call_architectures?: string | null;
+  umask?: string | null;
+  capability_bounding_set: string | null;
+  nodalroute_dropin_present: boolean;
+  nodalroute_backup_count: number;
+  latest_backup_id: string | null;
+}
+
+export interface FilePermissionSummary {
+  role: string;
+  path: string;
+  exists: boolean;
+  mode_octal: string | null;
+  owner: string | null;
+  group: string | null;
+  world_readable: boolean;
+  world_writable: boolean;
+  group_writable: boolean;
+}
+
+export interface FirewallSummary {
+  backend: string;
+  active: boolean | null;
+  default_incoming: string | null;
+  note: string | null;
+}
+
+export interface MatchedInboundSummary {
+  inbound_type: string;
+  tag: string | null;
+  listen: string | null;
+  listen_port: number;
+  protocol_family: string;
+  ss_method: string | null;
+  is_ss_2022: boolean | null;
+  has_salamander_obfs: boolean | null;
+  has_masquerade: boolean | null;
+}
+
+export interface ListeningPortSummary {
+  proto: string;
+  bind_addr: string;
+  port: number;
+  is_loopback: boolean;
+  process_matches_singbox: boolean;
+}
+
+export interface CoHostedInboundSummary {
+  inbound_type: string;
+  tag: string | null;
+  listen_port: number;
+  protocol_family: string;
+}
+
+export interface ListenersSummary {
+  matched_inbound: MatchedInboundSummary | null;
+  all_inbounds?: CoHostedInboundSummary[];
+  listening_ports: ListeningPortSummary[];
+  clash_api_enabled: boolean;
+  clash_api_listen: string | null;
+  clash_api_has_secret: boolean | null;
+  clash_api_exposed_externally: boolean;
+}
+
+export interface TlsAuditSummary {
+  applicable: boolean;
+  enabled: boolean | null;
+  cert_path: string | null;
+  key_path_configured: boolean;
+  leaf_sha256: string | null;
+  spki_sha256_b64: string | null;
+  subject_cn: string | null;
+  san_dns_names: string[];
+  not_before: string | null;
+  not_after: string | null;
+  days_until_expiry: number | null;
+  self_signed: boolean | null;
+  is_ca: boolean | null;
+}
+
+export interface AuthAuditSummary {
+  protocol: string;
+  ss_method: string | null;
+  ss_2022_enabled: boolean | null;
+  user_count: number | null;
+  salamander_enabled: boolean | null;
+  password_present: boolean;
+  password_length_ok: boolean | null;
+  weak_findings: string[];
+}
+
+export interface SelfHostedAuditReport {
+  audit_id: string;
+  audit_digest: string;
+  binding_id: string;
+  profile_id: string;
+  node_tag: string;
+  endpoint: SelfHostedEndpoint;
+  audited_at: string;
+  deployment: DeploymentSummary;
+  version: VersionSummary;
+  isolation: IsolationSummary;
+  permissions: FilePermissionSummary[];
+  firewall: FirewallSummary;
+  listeners: ListenersSummary;
+  tls: TlsAuditSummary;
+  auth: AuthAuditSummary;
+  findings: AuditFinding[];
+  hardening_eligible: boolean;
+  hardening_blockers: string[];
+}
+
+export interface CertPinVerification {
+  verification_token: string;
+  profile_id: string;
+  node_tag: string;
+  endpoint: SelfHostedEndpoint;
+  ssh_leaf_sha256: string;
+  spki_sha256_b64: string | null;
+  handshake_matched: boolean;
+  name_matched: boolean;
+  pin_only: boolean;
+  subject_cn: string | null;
+  not_after: string | null;
+  days_until_expiry: number | null;
+  existing_pin_sha256: string | null;
+  drift_detected: boolean;
+  expires_at: string;
+}
+
+export interface CertPinApplyResult {
+  binding: SelfHostedNodeRecord;
+  reloaded: boolean;
+  reload_note: string | null;
+}
+
+export interface HardeningActionPreview {
+  kind: string;
+  target_path: string;
+  summary: string;
+  before: string | null;
+  after: string | null;
+}
+
+export interface HardeningPreview {
+  plan_id: string;
+  audit_id: string;
+  binding_id: string;
+  profile_id: string;
+  node_tag: string;
+  eligible: boolean;
+  blockers: string[];
+  rollback_window_secs: number;
+  backup_dir_preview: string;
+  dropin_path: string;
+  dropin_content: string;
+  actions: HardeningActionPreview[];
+  co_hosted_inbounds?: CoHostedInboundSummary[];
+  restart_impact_notice?: string | null;
+  explicit_exclusions: string[];
+  expires_at: string;
+}
+
+export type HardeningOutcomeStatus =
+  | "applied_verified"
+  | "rolled_back_after_failure"
+  | "pending_server_auto_rollback"
+  | "aborted_before_change";
+
+export interface HardeningApplyResult {
+  status: HardeningOutcomeStatus;
+  backup_id: string | null;
+  rollback_window_secs: number;
+  ssh_verified: boolean;
+  forwarding_verified: boolean;
+  forwarding_delay_ms: number | null;
+  disarmed_auto_rollback: boolean;
+  summary: string;
+  detail: string | null;
+  post_audit: SelfHostedAuditReport | null;
+}
+
+export interface HardeningRollbackResult {
+  backup_id: string;
+  restored: boolean;
+  ssh_verified: boolean;
+  forwarding_verified: boolean | null;
+  forwarding_delay_ms: number | null;
+  summary: string;
+  post_audit: SelfHostedAuditReport | null;
+}

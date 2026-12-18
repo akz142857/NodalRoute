@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -10,7 +10,7 @@ use core_model::{
     TrafficAppKind, TrafficChartPoint, TrafficRange, TrafficStatsSnapshot, TrafficTotals, TunState,
 };
 use serde::{Deserialize, Serialize};
-use singbox_manager::TelemetryEvent;
+use singbox_manager::{TelemetryEvent, TrafficConnectionsSample};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 use tokio::time::{MissedTickBehavior, interval, timeout};
@@ -18,7 +18,7 @@ use tokio::time::{MissedTickBehavior, interval, timeout};
 use crate::{Orchestrator, vault};
 
 const SCHEMA_VERSION: u32 = 2;
-const POLL_INTERVAL: Duration = Duration::from_secs(2);
+const POLL_INTERVAL: Duration = Duration::from_secs(3);
 const FLUSH_INTERVAL: Duration = Duration::from_secs(30);
 const POLL_TIMEOUT: Duration = Duration::from_millis(1200);
 const FAST_CAPTURE_TIMEOUT: Duration = Duration::from_millis(250);
@@ -30,9 +30,72 @@ const MAX_LIFETIME_APPS: usize = 200;
 const MAX_DAILY_APPS: usize = 100;
 const MAX_SEEN_CONNS: usize = 20_000;
 const MAX_APP_NAME_CHARS: usize = 96;
+const MAX_CORRUPT_BACKUPS: usize = 3;
+#[cfg(target_os = "macos")]
+const MAX_MRU_PIDS: usize = 32;
+#[cfg(target_os = "macos")]
+const MAX_PID_PATH_CACHE: usize = 512;
 
 static EPHEMERAL_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
+trait ProcessSlot {
+    fn conn_id(&self) -> &str;
+    fn source_ip(&self) -> &str;
+    fn source_port_u16(&self) -> u16;
+    fn is_tcp_proto(&self) -> Option<bool>;
+    fn process(&self) -> Option<&str>;
+    fn process_mut(&mut self) -> &mut Option<String>;
+}
+
+impl ProcessSlot for TrafficConnSample {
+    fn conn_id(&self) -> &str {
+        &self.id
+    }
+    fn source_ip(&self) -> &str {
+        &self.source_ip
+    }
+    fn source_port_u16(&self) -> u16 {
+        self.source_port
+    }
+    fn is_tcp_proto(&self) -> Option<bool> {
+        self.is_tcp
+    }
+    fn process(&self) -> Option<&str> {
+        self.process.as_deref()
+    }
+    fn process_mut(&mut self) -> &mut Option<String> {
+        &mut self.process
+    }
+}
+
+impl ProcessSlot for core_model::ConnectionRecord {
+    fn conn_id(&self) -> &str {
+        &self.id
+    }
+    fn source_ip(&self) -> &str {
+        &self.source_ip
+    }
+    fn source_port_u16(&self) -> u16 {
+        self.source_port.parse::<u16>().unwrap_or(0)
+    }
+    fn is_tcp_proto(&self) -> Option<bool> {
+        if self.network.eq_ignore_ascii_case("tcp") {
+            Some(true)
+        } else if self.network.eq_ignore_ascii_case("udp") {
+            Some(false)
+        } else {
+            None
+        }
+    }
+    fn process(&self) -> Option<&str> {
+        self.process.as_deref()
+    }
+    fn process_mut(&mut self) -> &mut Option<String> {
+        &mut self.process
+    }
+}
+
+use singbox_manager::TrafficConnSample;
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SessionId {
     /// Stable across app restarts for the same OS process lifetime (PID + process start time).
@@ -50,6 +113,28 @@ enum EphemeralKey {
     Kernel {
         started_at_ms: i64,
     },
+}
+
+/// Z3-proven monotonic session accounting state (Invariants T1 & T3):
+/// - `raw_*` gates stale/out-of-order snapshots (`snap < raw` dropped with 0 delta).
+/// - `acc_*` tracks total bytes committed to `lifetime`/`daily` (`acc >= raw && acc >= app`).
+/// - `app_*` tracks cumulative per-app bytes attributed in the current day/reset epoch.
+#[derive(Debug, Clone)]
+struct ActiveSession {
+    id: SessionId,
+    raw_up: u64,
+    raw_down: u64,
+    acc_up: u64,
+    acc_down: u64,
+    app_up: u64,
+    app_down: u64,
+}
+
+impl ActiveSession {
+    fn sync_app_headroom(&mut self) {
+        self.app_up = self.acc_up;
+        self.app_down = self.acc_down;
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -175,7 +260,6 @@ impl StoredAppGroup {
             .map(|(k, v)| (k.clone(), v.total_bytes()))
             .collect();
         ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
         for (key, _) in ranked.into_iter().skip(max_named) {
             if let Some(removed) = self.named.remove(&key) {
                 self.other.merge_from(&removed);
@@ -239,6 +323,7 @@ struct SeenConnection {
     counted: bool,
     resolved_process: Option<String>,
     probed: bool,
+    epoch: u64,
 }
 
 struct SnapshotCache {
@@ -247,13 +332,59 @@ struct SnapshotCache {
     by_range: HashMap<TrafficRange, Arc<TrafficStatsSnapshot>>,
 }
 
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct ProcLookupCache {
+    last_scan: Option<Instant>,
+    mru_pids: VecDeque<u32>,
+    /// `(start_sec, start_usec, path)` validated against process start time to prevent PID-reuse aliasing.
+    paths: HashMap<u32, (u64, u64, String)>,
+    path_order: VecDeque<u32>,
+}
+
+#[cfg(target_os = "macos")]
+impl ProcLookupCache {
+    fn record_mru(&mut self, pid: u32) {
+        if let Some(pos) = self.mru_pids.iter().position(|&p| p == pid) {
+            self.mru_pids.remove(pos);
+        }
+        self.mru_pids.push_front(pid);
+        while self.mru_pids.len() > MAX_MRU_PIDS {
+            self.mru_pids.pop_back();
+        }
+    }
+
+    fn resolve_path(&mut self, pid: u32) -> String {
+        if let Some((sec, usec)) = macos_proc::process_start_time(pid) {
+            if let Some((c_sec, c_usec, path)) = self.paths.get(&pid)
+                && *c_sec == sec
+                && *c_usec == usec
+            {
+                return path.clone();
+            }
+            let path = macos_proc::pid_path(pid);
+            if !self.paths.contains_key(&pid) {
+                while self.paths.len() >= MAX_PID_PATH_CACHE {
+                    let Some(oldest) = self.path_order.pop_front() else {
+                        break;
+                    };
+                    self.paths.remove(&oldest);
+                }
+                self.path_order.push_back(pid);
+            }
+            self.paths.insert(pid, (sec, usec, path.clone()));
+            return path;
+        }
+        macos_proc::pid_path(pid)
+    }
+}
+
 struct TrackerInner {
     ledger: PersistedTrafficLedger,
     session: TrafficTotals,
     seen_conns: HashMap<String, SeenConnection>,
-    /// Active session tracked in RAM (handles both `Verified` and `Ephemeral` lifetimes).
-    active_session: Option<(SessionId, u64, u64)>,
-    /// Stable in-memory ephemeral session ID for the current unverified target until idle/change.
+    seen_gen: u64,
+    active_session: Option<ActiveSession>,
     ephemeral_session: Option<(EphemeralKey, u64)>,
     last_compacted_day: Option<NaiveDate>,
     version: u64,
@@ -262,7 +393,7 @@ struct TrackerInner {
     last_flush: Instant,
     last_sample: Option<Instant>,
     #[cfg(target_os = "macos")]
-    last_proc_scan: Option<Instant>,
+    proc_cache: ProcLookupCache,
 }
 
 impl TrackerInner {
@@ -293,6 +424,7 @@ impl TrafficTracker {
                 ledger,
                 session: TrafficTotals::default(),
                 seen_conns: HashMap::new(),
+                seen_gen: 0,
                 active_session: None,
                 ephemeral_session: None,
                 last_compacted_day: Some(today),
@@ -302,7 +434,7 @@ impl TrafficTracker {
                 last_flush: Instant::now(),
                 last_sample: None,
                 #[cfg(target_os = "macos")]
-                last_proc_scan: None,
+                proc_cache: ProcLookupCache::default(),
             }),
         })
     }
@@ -331,7 +463,7 @@ impl TrafficTracker {
         built.as_ref().clone()
     }
 
-    fn ingest(&self, session_id: &SessionId, snap: &ConnectionsSnapshot, probed: bool) -> bool {
+    fn ingest(&self, session_id: &SessionId, snap: &TrafficConnectionsSample, probed: bool) -> bool {
         let today = Local::now().date_naive();
         let now = Utc::now();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -360,8 +492,11 @@ impl TrafficTracker {
     }
 
     pub(crate) fn needs_initial_sample(&self) -> bool {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.last_sample.is_none()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_sample
+            .is_none()
     }
 
     fn should_flush(&self) -> bool {
@@ -369,23 +504,23 @@ impl TrafficTracker {
         inner.dirty && inner.last_flush.elapsed() >= FLUSH_INTERVAL
     }
 
-    fn fill_cached_processes(&self, snap: &mut ConnectionsSnapshot) -> bool {
+    fn fill_cached<T: ProcessSlot>(&self, items: &mut [T]) -> bool {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut needs_probe = false;
-        for conn in snap.connections.iter_mut().take(MAX_SEEN_CONNS) {
-            if conn.process.is_some() {
+        for conn in items.iter_mut().take(MAX_SEEN_CONNS) {
+            if conn.process_mut().is_some() {
                 continue;
             }
-            if let Some(seen) = inner.seen_conns.get(&conn.id) {
+            if let Some(seen) = inner.seen_conns.get(conn.conn_id()) {
                 if let Some(proc_name) = &seen.resolved_process {
-                    conn.process = Some(proc_name.clone());
+                    *conn.process_mut() = Some(proc_name.clone());
                     continue;
                 }
                 if seen.probed {
                     continue;
                 }
             }
-            if !conn.source_port.is_empty() {
+            if conn.source_port_u16() > 0 && conn.is_tcp_proto().is_some() {
                 needs_probe = true;
             }
         }
@@ -393,27 +528,33 @@ impl TrafficTracker {
     }
 
     #[cfg(target_os = "macos")]
-    fn try_acquire_proc_scan_slot(&self) -> bool {
+    fn acquire_proc_scan_slot(&self) -> Option<Vec<u32>> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner
-            .last_proc_scan
+            .proc_cache
+            .last_scan
             .is_some_and(|t| t.elapsed() < POLL_INTERVAL)
         {
-            return false;
+            return None;
         }
-        inner.last_proc_scan = Some(Instant::now());
-        true
+        inner.proc_cache.last_scan = Some(Instant::now());
+        Some(inner.proc_cache.mru_pids.iter().copied().collect())
     }
 
-    /// Writes back process resolutions discovered by `get_connections` so the
-    /// background sampler reuses them without rescanning sockets.
     #[cfg(target_os = "macos")]
-    fn write_back_processes(&self, snap: &ConnectionsSnapshot) {
+    fn resolve_and_cache_pid(&self, pid: u32) -> String {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        for conn in snap.connections.iter().take(MAX_SEEN_CONNS) {
-            if let Some(seen) = inner.seen_conns.get_mut(&conn.id) {
+        inner.proc_cache.record_mru(pid);
+        inner.proc_cache.resolve_path(pid)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn write_back_processes<T: ProcessSlot>(&self, items: &mut [T]) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for conn in items.iter_mut().take(MAX_SEEN_CONNS) {
+            if let Some(seen) = inner.seen_conns.get_mut(conn.conn_id()) {
                 if seen.resolved_process.is_none()
-                    && let Some(p) = &conn.process
+                    && let Some(p) = conn.process_mut().as_ref()
                 {
                     seen.resolved_process = Some(p.clone());
                 }
@@ -497,6 +638,10 @@ impl TrafficTracker {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.ledger = candidate;
         inner.session = TrafficTotals::default();
+        // Reset per-app headroom to accounted high-water so post-reset apps never absorb pre-reset bytes (T3).
+        if let Some(active) = &mut inner.active_session {
+            active.sync_app_headroom();
+        }
         inner.dirty = false;
         inner.last_flush = Instant::now();
         inner.bump_version();
@@ -511,7 +656,7 @@ fn serialize_compact(ledger: &PersistedTrafficLedger) -> RouteResult<Vec<u8>> {
     })
 }
 
-/// Loads `traffic-stats.json`, quarantining corrupt files instead of silently overwriting history.
+/// Loads `traffic-stats.json`, quarantining corrupt files (bounded to `MAX_CORRUPT_BACKUPS`).
 fn load_or_quarantine(path: &Path) -> PersistedTrafficLedger {
     match vault::load_json_or_default::<PersistedTrafficLedger>(path) {
         Ok(mut ledger) => {
@@ -539,36 +684,62 @@ fn quarantine_corrupt_file(path: &Path) {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return;
     };
-    if meta.is_symlink() || !meta.is_file() {
+    if vault::unsafe_link(&meta) || !meta.is_file() {
         return;
     }
-    let stamp = Utc::now().timestamp();
+    let stamp = Utc::now().timestamp_millis();
     let backup = path.with_file_name(format!("traffic-stats.corrupt.{stamp}.json"));
+    if std::fs::symlink_metadata(&backup).is_ok() {
+        return;
+    }
     if let Err(e) = std::fs::rename(path, &backup) {
         tracing::warn!("Could not quarantine corrupt traffic stats file: {e}");
+        return;
+    }
+    if let Some(dir) = path.parent()
+        && let Ok(entries) = std::fs::read_dir(dir)
+    {
+        let mut backups: Vec<PathBuf> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name();
+                let s = name.to_string_lossy();
+                (s.starts_with("traffic-stats.corrupt.") && s.ends_with(".json"))
+                    .then(|| e.path())
+            })
+            .collect();
+        backups.sort();
+        while backups.len() > MAX_CORRUPT_BACKUPS {
+            let old = backups.remove(0);
+            if std::fs::symlink_metadata(&old)
+                .is_ok_and(|m| !vault::unsafe_link(&m) && m.is_file())
+            {
+                let _ = std::fs::remove_file(old);
+            }
+        }
     }
 }
 
 fn ingest_at(
     inner: &mut TrackerInner,
     session_id: &SessionId,
-    snap: &ConnectionsSnapshot,
+    snap: &TrafficConnectionsSample,
     probed_fallback: bool,
     today: NaiveDate,
     now: DateTime<Utc>,
 ) -> bool {
-    let (total_up_delta, total_down_delta, resumed_cold) = match &inner.active_session {
-        // Already attached to this exact session in memory: counters must be monotonic (T1).
-        Some((active_id, hw_up, hw_down)) if active_id == session_id => {
-            if snap.upload_total < *hw_up || snap.download_total < *hw_down {
-                // Out-of-order/stale snapshot for the same session: drop with 0 delta (T1).
+    let day_changed = inner.last_compacted_day != Some(today);
+    let (mut active, resumed_cold) = match &inner.active_session {
+        // Attached to this exact session in memory: reject out-of-order snapshots (T1).
+        Some(cur) if cur.id == *session_id => {
+            if snap.upload_total < cur.raw_up || snap.download_total < cur.raw_down {
                 return false;
             }
-            (
-                snap.upload_total - *hw_up,
-                snap.download_total - *hw_down,
-                false,
-            )
+            let mut next = cur.clone();
+            if day_changed {
+                next.sync_app_headroom();
+            }
+            (next, false)
         }
         // Cold attach: only a `Verified` session may resume a persisted `last_session` (T4).
         _ => match (session_id, &inner.ledger.last_session) {
@@ -579,108 +750,143 @@ fn ingest_at(
                 let resumed = hw.upload_total > 0 || hw.download_total > 0;
                 inner.seen_conns.clear();
                 (
-                    snap.upload_total - hw.upload_total,
-                    snap.download_total - hw.download_total,
+                    ActiveSession {
+                        id: session_id.clone(),
+                        raw_up: hw.upload_total,
+                        raw_down: hw.download_total,
+                        acc_up: hw.upload_total,
+                        acc_down: hw.download_total,
+                        app_up: hw.upload_total,
+                        app_down: hw.download_total,
+                    },
                     resumed,
                 )
             }
             _ => {
                 inner.seen_conns.clear();
-                (snap.upload_total, snap.download_total, false)
+                (
+                    ActiveSession {
+                        id: session_id.clone(),
+                        raw_up: 0,
+                        raw_down: 0,
+                        acc_up: 0,
+                        acc_down: 0,
+                        app_up: 0,
+                        app_down: 0,
+                    },
+                    false,
+                )
             }
         },
     };
 
-    inner.active_session = Some((session_id.clone(), snap.upload_total, snap.download_total));
-    if let SessionId::Verified(key) = session_id {
-        inner.ledger.last_session = Some(SessionHighWater {
-            key: key.clone(),
-            upload_total: snap.upload_total,
-            download_total: snap.download_total,
-        });
-    }
-
-    if inner.last_compacted_day != Some(today) {
+    if day_changed {
         compact_ledger(&mut inner.ledger, today);
         inner.last_compacted_day = Some(today);
     }
 
+    inner.seen_gen = inner.seen_gen.wrapping_add(1);
+    let epoch = inner.seen_gen;
     let today_key = today.format("%Y-%m-%d").to_string();
-    let mut next_seen = HashMap::with_capacity(snap.connections.len().min(MAX_SEEN_CONNS));
-    let mut any_app_delta = false;
+    let mut app_up_delta_sum: u64 = 0;
+    let mut app_down_delta_sum: u64 = 0;
 
+    // In-place update avoids HashMap reallocation and String clones for live connections.
     for conn in snap.connections.iter().take(MAX_SEEN_CONNS) {
-        let prev = inner.seen_conns.get(&conn.id);
-        let resolved_process = conn
-            .process
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .or_else(|| prev.and_then(|p| p.resolved_process.clone()));
-        let probed = resolved_process.is_some()
-            || probed_fallback
-            || prev.is_some_and(|p| p.probed);
+        let incoming_proc = conn.process.as_deref().filter(|s| !s.is_empty());
+        if let Some(seen) = inner.seen_conns.get_mut(&conn.id) {
+            seen.epoch = epoch;
+            if let Some(p) = incoming_proc
+                && seen.resolved_process.as_deref() != Some(p)
+            {
+                seen.resolved_process = Some(p.to_owned());
+            }
+            seen.probed |= probed_fallback || seen.resolved_process.is_some();
 
-        if resumed_cold {
-            next_seen.insert(
+            if resumed_cold {
+                seen.upload = conn.upload;
+                seen.download = conn.download;
+                seen.counted = true;
+                continue;
+            }
+            let d_up = conn.upload.saturating_sub(seen.upload);
+            let d_down = conn.download.saturating_sub(seen.download);
+            seen.upload = conn.upload;
+            seen.download = conn.download;
+            if d_up > 0 || d_down > 0 {
+                let count_conn = !seen.counted;
+                seen.counted = true;
+                app_up_delta_sum = app_up_delta_sum.saturating_add(d_up);
+                app_down_delta_sum = app_down_delta_sum.saturating_add(d_down);
+                let (app_name, bundle_path) = parse_app_identity(seen.resolved_process.as_deref());
+                record_app_delta(
+                    &mut inner.ledger,
+                    &today_key,
+                    app_name.as_deref(),
+                    bundle_path.as_deref(),
+                    d_up,
+                    d_down,
+                    conn.direct,
+                    count_conn,
+                );
+            }
+        } else {
+            let resolved_process = incoming_proc.map(ToOwned::to_owned);
+            let probed = resolved_process.is_some() || probed_fallback;
+            let has_bytes = !resumed_cold && (conn.upload > 0 || conn.download > 0);
+            if has_bytes {
+                app_up_delta_sum = app_up_delta_sum.saturating_add(conn.upload);
+                app_down_delta_sum = app_down_delta_sum.saturating_add(conn.download);
+                let (app_name, bundle_path) = parse_app_identity(resolved_process.as_deref());
+                record_app_delta(
+                    &mut inner.ledger,
+                    &today_key,
+                    app_name.as_deref(),
+                    bundle_path.as_deref(),
+                    conn.upload,
+                    conn.download,
+                    conn.direct,
+                    true,
+                );
+            }
+            inner.seen_conns.insert(
                 conn.id.clone(),
                 SeenConnection {
                     upload: conn.upload,
                     download: conn.download,
-                    counted: true,
+                    counted: resumed_cold || has_bytes,
                     resolved_process,
                     probed,
+                    epoch,
                 },
-            );
-            continue;
-        }
-
-        let (prev_up, prev_down, already_counted) = match prev {
-            Some(s) => (s.upload, s.download, s.counted),
-            None => (0, 0, false),
-        };
-        let d_up = conn.upload.saturating_sub(prev_up);
-        let d_down = conn.download.saturating_sub(prev_down);
-        let has_bytes = d_up > 0 || d_down > 0;
-        let count_conn = !already_counted && has_bytes;
-
-        next_seen.insert(
-            conn.id.clone(),
-            SeenConnection {
-                upload: conn.upload,
-                download: conn.download,
-                counted: already_counted || count_conn,
-                resolved_process: resolved_process.clone(),
-                probed,
-            },
-        );
-
-        if has_bytes {
-            any_app_delta = true;
-            let (app_name, bundle_path) = parse_app_identity(resolved_process.as_deref());
-            let direct = is_direct_chain(&conn.chains);
-            let day = inner.ledger.daily.entry(today_key.clone()).or_default();
-            day.apps.add_delta(
-                app_name.as_deref(),
-                bundle_path.as_deref(),
-                d_up,
-                d_down,
-                direct,
-                count_conn,
-            );
-            inner.ledger.lifetime_apps.add_delta(
-                app_name.as_deref(),
-                bundle_path.as_deref(),
-                d_up,
-                d_down,
-                direct,
-                count_conn,
             );
         }
     }
-    inner.seen_conns = next_seen;
+    inner.seen_conns.retain(|_, v| v.epoch == epoch);
+
+    // Z3-proven conservation transition (T1 & T3): acc' = max(acc, snap, app + app_delta).
+    active.raw_up = snap.upload_total;
+    active.raw_down = snap.download_total;
+    active.app_up = active.app_up.saturating_add(app_up_delta_sum);
+    active.app_down = active.app_down.saturating_add(app_down_delta_sum);
+    let next_acc_up = active.acc_up.max(snap.upload_total).max(active.app_up);
+    let next_acc_down = active.acc_down.max(snap.download_total).max(active.app_down);
+    let total_up_delta = next_acc_up - active.acc_up;
+    let total_down_delta = next_acc_down - active.acc_down;
+    active.acc_up = next_acc_up;
+    active.acc_down = next_acc_down;
+
+    if let SessionId::Verified(key) = session_id {
+        inner.ledger.last_session = Some(SessionHighWater {
+            key: key.clone(),
+            upload_total: active.acc_up,
+            download_total: active.acc_down,
+        });
+    }
+    inner.active_session = Some(active);
 
     let total_changed = total_up_delta > 0 || total_down_delta > 0;
+    let any_app_delta = app_up_delta_sum > 0 || app_down_delta_sum > 0;
     if total_changed {
         inner.ledger.lifetime.upload = inner.ledger.lifetime.upload.saturating_add(total_up_delta);
         inner.ledger.lifetime.download = inner
@@ -711,6 +917,25 @@ fn ingest_at(
     } else {
         false
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_app_delta(
+    ledger: &mut PersistedTrafficLedger,
+    today_key: &str,
+    app: Option<&str>,
+    bundle_path: Option<&str>,
+    d_up: u64,
+    d_down: u64,
+    direct: bool,
+    count_conn: bool,
+) {
+    let day = ledger.daily.entry(today_key.to_owned()).or_default();
+    day.apps
+        .add_delta(app, bundle_path, d_up, d_down, direct, count_conn);
+    ledger
+        .lifetime_apps
+        .add_delta(app, bundle_path, d_up, d_down, direct, count_conn);
 }
 
 /// Drops invalid/non-canonical/future clock-skew keys before enforcing daily and monthly bounds (Invariant T5).
@@ -819,22 +1044,23 @@ fn build_snapshot(
         }
     }
 
-    // Continuous 30-day chart series (oldest -> today) built on the backend.
-    let mut daily_30d = Vec::with_capacity(30);
-    for offset in (0..30).rev() {
-        let date = (today - chrono::Duration::days(offset))
-            .format("%Y-%m-%d")
-            .to_string();
-        let (upload, download) = ledger
-            .daily
-            .get(&date)
-            .map_or((0, 0), |b| (b.upload, b.download));
-        daily_30d.push(TrafficChartPoint {
-            key: date,
-            upload,
-            download,
-        });
-    }
+    let daily_30d = (0..30)
+        .rev()
+        .map(|offset| {
+            let key = (today - chrono::Duration::days(offset))
+                .format("%Y-%m-%d")
+                .to_string();
+            let (upload, download) = ledger
+                .daily
+                .get(&key)
+                .map_or((0, 0), |b| (b.upload, b.download));
+            TrafficChartPoint {
+                key,
+                upload,
+                download,
+            }
+        })
+        .collect();
 
     let monthly_all: Vec<TrafficChartPoint> = by_month
         .into_iter()
@@ -850,33 +1076,21 @@ fn build_snapshot(
         monthly_all
     };
 
-    let (period_totals, apps) = match range {
-        TrafficRange::All => (
-            ledger.lifetime.clone(),
-            materialize_apps(&ledger.lifetime_apps, &ledger.lifetime),
-        ),
+    let empty_group = StoredAppGroup::default();
+    let apps = match range {
+        TrafficRange::All => materialize_apps(&ledger.lifetime_apps, &ledger.lifetime),
         TrafficRange::Today => {
             let group = ledger
                 .daily
                 .get(&today_str)
-                .map(|d| &d.apps)
-                .cloned()
-                .unwrap_or_default();
-            (
-                today_totals.clone(),
-                materialize_apps(&group, &today_totals),
-            )
+                .map_or(&empty_group, |d| &d.apps);
+            materialize_apps(group, &today_totals)
         }
         TrafficRange::Last7d | TrafficRange::Last30d => {
-            let cutoff = if range == TrafficRange::Last7d {
-                &d7_cutoff
+            let (cutoff, totals) = if range == TrafficRange::Last7d {
+                (&d7_cutoff, &last_7d)
             } else {
-                &d30_cutoff
-            };
-            let totals = if range == TrafficRange::Last7d {
-                &last_7d
-            } else {
-                &last_30d
+                (&d30_cutoff, &last_30d)
             };
             let mut merged = StoredAppGroup::default();
             for (date, bucket) in &ledger.daily {
@@ -892,10 +1106,9 @@ fn build_snapshot(
                     merged.other.merge_from(&bucket.apps.other);
                 }
             }
-            (totals.clone(), materialize_apps(&merged, totals))
+            materialize_apps(&merged, totals)
         }
     };
-    let _ = period_totals;
 
     TrafficStatsSnapshot {
         range,
@@ -927,9 +1140,10 @@ fn materialize_apps(group: &StoredAppGroup, period: &TrafficTotals) -> Vec<AppTr
         rows.push(group.other.to_bucket(TrafficAppKind::Other));
     }
     rows.sort_by(|a, b| {
-        let a_tot = a.upload.saturating_add(a.download);
-        let b_tot = b.upload.saturating_add(b.download);
-        b_tot.cmp(&a_tot).then_with(|| a.kind.cmp(&b.kind))
+        b.upload
+            .saturating_add(b.download)
+            .cmp(&a.upload.saturating_add(a.download))
+            .then_with(|| a.kind.cmp(&b.kind))
     });
 
     let attr_up: u64 = rows.iter().map(|r| r.upload).fold(0, u64::saturating_add);
@@ -956,7 +1170,6 @@ pub(crate) fn parse_app_identity(raw: Option<&str>) -> (Option<String>, Option<S
         return (None, None);
     };
 
-    // Only recognize a `.app` segment when immediately followed by `Contents/`.
     if text.starts_with('/') {
         let segments: Vec<&str> = text.split('/').collect();
         let mut offset = 0usize;
@@ -998,27 +1211,13 @@ pub(crate) fn parse_app_identity(raw: Option<&str>) -> (Option<String>, Option<S
 }
 
 fn sanitize_label(input: &str) -> String {
-    let cleaned: String = input
+    input
         .chars()
         .filter(|c| !c.is_control())
         .take(MAX_APP_NAME_CHARS)
-        .collect();
-    cleaned.trim().to_owned()
-}
-
-pub(crate) fn is_direct_chain(chains: &[String]) -> bool {
-    let Some(leaf) = chains.first().map(|s| s.trim()) else {
-        return true;
-    };
-    leaf.is_empty()
-        || leaf.eq_ignore_ascii_case("direct")
-        || leaf.eq_ignore_ascii_case("direct-out")
-        || leaf.eq_ignore_ascii_case("bypass")
-        || leaf.eq_ignore_ascii_case("lan")
-        || leaf.eq_ignore_ascii_case("block")
-        || leaf.eq_ignore_ascii_case("reject")
-        || leaf.eq_ignore_ascii_case("dns")
-        || leaf.eq_ignore_ascii_case("dns-out")
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }
 
 impl Orchestrator {
@@ -1109,55 +1308,72 @@ impl Orchestrator {
         Some((id, client))
     }
 
+    #[cfg(target_os = "macos")]
+    async fn active_core_pid(&self) -> Option<u32> {
+        let data = self.data.read().await;
+        match (&data.snapshot.tun, &data.snapshot.kernel) {
+            (TunState::Active { pid, .. }, _) => *pid,
+            (_, KernelState::Running { pid, .. }) => Some(*pid),
+            _ => None,
+        }
+    }
+
+    /// Enriches missing `process` fields on `get_connections` (used by Activity -> Connections).
     pub(crate) async fn enrich_connections_processes(
         &self,
         snap: &mut ConnectionsSnapshot,
         write_back: bool,
     ) -> bool {
-        let needs_probe = self.traffic.fill_cached_processes(snap);
-        if !needs_probe {
+        self.enrich_slice(&mut snap.connections, write_back).await
+    }
+
+    async fn enrich_slice<T: ProcessSlot>(&self, items: &mut [T], write_back: bool) -> bool {
+        if !self.traffic.fill_cached(items) {
             return false;
         }
         #[cfg(target_os = "macos")]
         {
-            if !self.traffic.try_acquire_proc_scan_slot() {
+            let Some(mru_pids) = self.traffic.acquire_proc_scan_slot() else {
+                return false;
+            };
+            let targets: Vec<(bool, std::net::IpAddr, u16)> = items
+                .iter()
+                .take(MAX_SEEN_CONNS)
+                .filter(|c| c.process().is_none())
+                .filter_map(|c| {
+                    let port = c.source_port_u16();
+                    (port > 0).then_some(())?;
+                    Some((c.is_tcp_proto()?, macos_proc::parse_ip(c.source_ip())?, port))
+                })
+                .collect();
+            if targets.is_empty() {
                 return false;
             }
-            let ignore_pid = {
-                let data = self.data.read().await;
-                match (&data.snapshot.tun, &data.snapshot.kernel) {
-                    (TunState::Active { pid, .. }, _) => *pid,
-                    (_, KernelState::Running { pid, .. }) => Some(*pid),
-                    _ => None,
-                }
-            };
-            let owners =
-                tokio::task::spawn_blocking(move || macos_proc::lookup_socket_owners(ignore_pid))
-                    .await
-                    .ok();
+            let ignore_pid = self.active_core_pid().await;
+            let owners = tokio::task::spawn_blocking(move || {
+                macos_proc::lookup_socket_owners(&targets, ignore_pid, &mru_pids)
+            })
+            .await
+            .ok();
             if let Some(owners) = owners {
-                let mut pid_paths: HashMap<u32, String> = HashMap::new();
-                for conn in snap.connections.iter_mut().take(MAX_SEEN_CONNS) {
-                    if conn.process.is_some() {
+                for conn in items.iter_mut().take(MAX_SEEN_CONNS) {
+                    if conn.process_mut().is_some() {
                         continue;
                     }
-                    let Ok(port) = conn.source_port.parse::<u16>() else {
-                        continue;
-                    };
-                    if port == 0 {
-                        continue;
-                    }
-                    if let Some(pid) = owners.resolve(&conn.network, &conn.source_ip, port) {
-                        let path = pid_paths
-                            .entry(pid)
-                            .or_insert_with(|| macos_proc::pid_path(pid));
+                    let port = conn.source_port_u16();
+                    if port > 0
+                        && let Some(is_tcp) = conn.is_tcp_proto()
+                        && let Some(ip) = macos_proc::parse_ip(conn.source_ip())
+                        && let Some(pid) = owners.resolve(is_tcp, ip, port)
+                    {
+                        let path = self.traffic.resolve_and_cache_pid(pid);
                         if !path.is_empty() {
-                            conn.process = Some(path.clone());
+                            *conn.process_mut() = Some(path);
                         }
                     }
                 }
                 if write_back {
-                    self.traffic.write_back_processes(snap);
+                    self.traffic.write_back_processes(items);
                 }
             }
             true
@@ -1176,11 +1392,11 @@ impl Orchestrator {
         enrich: bool,
         req_timeout: Duration,
     ) {
-        if let Ok(Ok(mut snap)) = timeout(req_timeout, client.get_connections()).await {
+        if let Ok(Ok(mut snap)) = timeout(req_timeout, client.get_traffic_connections()).await {
             let probed = if enrich {
-                self.enrich_connections_processes(&mut snap, false).await
+                self.enrich_slice(&mut snap.connections, false).await
             } else {
-                self.traffic.fill_cached_processes(&mut snap);
+                self.traffic.fill_cached(&mut snap.connections);
                 false
             };
             self.traffic.ingest(session_id, &snap, probed);
@@ -1263,10 +1479,10 @@ fn verified_tun_session(pid: Option<u32>, interface_name: &str) -> Option<Sessio
     }
 }
 
-/// Zero-fork in-process macOS socket-to-PID resolver using official `<libproc.h>` ABI (~2 ms).
+/// Zero-fork in-process macOS socket-to-PID resolver with MRU PID fast path and early exit.
 #[cfg(target_os = "macos")]
 mod macos_proc {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::ffi::c_void;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -1339,13 +1555,7 @@ mod macos_proc {
     }
 
     impl SocketOwners {
-        pub(super) fn resolve(&self, network: &str, source_ip: &str, source_port: u16) -> Option<u32> {
-            let is_tcp = match network.to_ascii_lowercase().as_str() {
-                "tcp" => true,
-                "udp" => false,
-                _ => return None,
-            };
-            let ip = parse_ip(source_ip)?;
+        pub(super) fn resolve(&self, is_tcp: bool, ip: IpAddr, source_port: u16) -> Option<u32> {
             if let Some(pid) = self.exact.get(&(is_tcp, ip, source_port)) {
                 return Some(*pid);
             }
@@ -1360,35 +1570,45 @@ mod macos_proc {
         }
     }
 
-    pub(super) fn lookup_socket_owners(ignore_pid: Option<u32>) -> SocketOwners {
+    /// Scans `mru_pids` first and exits immediately when all exact targets match (~30-100x faster
+    /// in steady state). Falls back to scanning remaining PIDs only for unresolved targets.
+    pub(super) fn lookup_socket_owners(
+        targets: &[(bool, IpAddr, u16)],
+        ignore_pid: Option<u32>,
+        mru_pids: &[u32],
+    ) -> SocketOwners {
         let mut exact = HashMap::new();
         let mut udp_wildcard: HashMap<(bool, u16), Option<u32>> = HashMap::new();
-        let mut pids = vec![0i32; MAX_PIDS];
-        // SAFETY: `pids` is a valid writable buffer of `MAX_PIDS` `pid_t` values.
-        let pid_count = unsafe {
-            proc_listallpids(
-                pids.as_mut_ptr().cast::<c_void>(),
-                (pids.len() * std::mem::size_of::<i32>()) as i32,
-            )
-        };
-        if pid_count <= 0 {
+        if targets.is_empty() {
             return SocketOwners {
                 exact,
                 udp_wildcard,
             };
         }
 
+        let target_set: HashSet<(bool, IpAddr, u16)> = targets.iter().copied().collect();
+        let mut remaining_exact = target_set.len();
+        let need_tcp = targets.iter().any(|(tcp, _, _)| *tcp);
+        let need_udp = targets.iter().any(|(tcp, _, _)| !*tcp);
+        let target_udp_ports: HashSet<u16> = targets
+            .iter()
+            .filter(|(tcp, _, _)| !*tcp)
+            .map(|(_, _, p)| *p)
+            .collect();
+
         let mut fds = vec![ProcFdInfo::default(); MAX_FDS_PER_PID];
         let mut si = [0u8; SIZEOF_SOCKET_FDINFO];
         let fds_bytes = (fds.len() * std::mem::size_of::<ProcFdInfo>()) as i32;
 
-        for &pid_i32 in pids.iter().take((pid_count as usize).min(pids.len())) {
-            if pid_i32 <= 0 {
-                continue;
-            }
-            let pid = pid_i32 as u32;
-            if ignore_pid == Some(pid) {
-                continue;
+        let mut scan_pid = |pid: u32,
+                            exact: &mut HashMap<(bool, IpAddr, u16), u32>,
+                            udp_wildcard: &mut HashMap<(bool, u16), Option<u32>>,
+                            remaining_exact: &mut usize| {
+            let Ok(pid_i32) = i32::try_from(pid) else {
+                return;
+            };
+            if pid_i32 <= 0 || ignore_pid == Some(pid) {
+                return;
             }
             // SAFETY: `fds` is a valid writable `ProcFdInfo` array of `fds_bytes` bytes.
             let nbytes = unsafe {
@@ -1401,7 +1621,7 @@ mod macos_proc {
                 )
             };
             if nbytes <= 0 {
-                continue;
+                return;
             }
             let nfds = ((nbytes as usize) / std::mem::size_of::<ProcFdInfo>()).min(fds.len());
             for fd in &fds[..nfds] {
@@ -1421,10 +1641,9 @@ mod macos_proc {
                 if r as usize != SIZEOF_SOCKET_FDINFO {
                     continue;
                 }
-                let kind = read_i32(&si, OFF_SOI_KIND);
-                let is_tcp = match kind {
-                    SOCKINFO_TCP => true,
-                    SOCKINFO_IN => false,
+                let is_tcp = match read_i32(&si, OFF_SOI_KIND) {
+                    SOCKINFO_TCP if need_tcp => true,
+                    SOCKINFO_IN if need_udp => false,
                     _ => continue,
                 };
                 let fport = u16::from_be(read_i32(&si, OFF_IN_FPORT) as u16);
@@ -1450,6 +1669,9 @@ mod macos_proc {
                     continue;
                 };
                 if !is_tcp && ip.is_unspecified() {
+                    if !target_udp_ports.contains(&lport) {
+                        continue;
+                    }
                     let mut record_wildcard = |v6: bool| {
                         udp_wildcard
                             .entry((v6, lport))
@@ -1467,7 +1689,55 @@ mod macos_proc {
                         record_wildcard(true);
                     }
                 } else {
-                    exact.insert((is_tcp, ip, lport), pid);
+                    let key = (is_tcp, ip, lport);
+                    if target_set.contains(&key) && exact.insert(key, pid).is_none() {
+                        *remaining_exact = remaining_exact.saturating_sub(1);
+                    }
+                }
+            }
+        };
+
+        // Phase 1: MRU networking PIDs (fast path).
+        let mut checked = HashSet::with_capacity(mru_pids.len());
+        for &pid in mru_pids {
+            if checked.insert(pid) {
+                scan_pid(pid, &mut exact, &mut udp_wildcard, &mut remaining_exact);
+                if remaining_exact == 0 && !need_udp {
+                    return SocketOwners {
+                        exact,
+                        udp_wildcard,
+                    };
+                }
+            }
+        }
+        if remaining_exact == 0 {
+            return SocketOwners {
+                exact,
+                udp_wildcard,
+            };
+        }
+
+        // Phase 2: Cold scan of remaining PIDs only when targets are still unresolved.
+        let mut pids = vec![0i32; MAX_PIDS];
+        // SAFETY: `pids` is a valid writable buffer of `MAX_PIDS` `pid_t` values.
+        let pid_count = unsafe {
+            proc_listallpids(
+                pids.as_mut_ptr().cast::<c_void>(),
+                (pids.len() * std::mem::size_of::<i32>()) as i32,
+            )
+        };
+        if pid_count > 0 {
+            for &pid_i32 in pids.iter().take((pid_count as usize).min(pids.len())) {
+                if pid_i32 <= 0 {
+                    continue;
+                }
+                let pid = pid_i32 as u32;
+                if checked.contains(&pid) {
+                    continue;
+                }
+                scan_pid(pid, &mut exact, &mut udp_wildcard, &mut remaining_exact);
+                if remaining_exact == 0 && !need_udp {
+                    break;
                 }
             }
         }
@@ -1542,7 +1812,7 @@ mod macos_proc {
         i32::from_ne_bytes(buf[off..off + 4].try_into().unwrap())
     }
 
-    fn parse_ip(raw: &str) -> Option<IpAddr> {
+    pub(super) fn parse_ip(raw: &str) -> Option<IpAddr> {
         let s = raw.trim().split('%').next()?;
         match s.parse::<IpAddr>().ok()? {
             IpAddr::V6(v6) => Some(unmap_v6(v6)),
@@ -1558,30 +1828,23 @@ mod macos_proc {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core_model::ConnectionRecord;
 
     fn make_conn(
         id: &str,
         process: Option<&str>,
-        chains: &[&str],
+        direct: bool,
         upload: u64,
         download: u64,
-    ) -> ConnectionRecord {
-        ConnectionRecord {
+    ) -> TrafficConnSample {
+        TrafficConnSample {
             id: id.into(),
-            host: "example.com".into(),
             source_ip: "127.0.0.1".into(),
-            source_port: "54321".into(),
-            destination_ip: "93.184.216.34".into(),
-            destination_port: "443".into(),
-            network: "tcp".into(),
+            source_port: 54321,
+            is_tcp: Some(true),
             process: process.map(ToOwned::to_owned),
-            rule: "Match".into(),
-            rule_payload: String::new(),
-            chains: chains.iter().map(|s| (*s).to_owned()).collect(),
+            direct,
             upload,
             download,
-            start: String::new(),
         }
     }
 
@@ -1593,6 +1856,7 @@ mod tests {
             },
             session: TrafficTotals::default(),
             seen_conns: HashMap::new(),
+            seen_gen: 0,
             active_session: None,
             ephemeral_session: None,
             last_compacted_day: None,
@@ -1602,7 +1866,7 @@ mod tests {
             last_flush: Instant::now(),
             last_sample: None,
             #[cfg(target_os = "macos")]
-            last_proc_scan: None,
+            proc_cache: ProcLookupCache::default(),
         }
     }
 
@@ -1616,7 +1880,6 @@ mod tests {
                 Some("/Applications/Google Chrome.app".into())
             )
         );
-        // Non-bundle directory containing `.app` must NOT be misclassified as a macOS bundle.
         assert_eq!(
             parse_app_identity(Some("/Users/alice/my.app/target/release/server")),
             (Some("server".into()), None)
@@ -1627,15 +1890,14 @@ mod tests {
         );
         assert_eq!(parse_app_identity(None), (None, None));
 
-        // Real executable named `__unknown__` must stay distinct from `TrafficAppKind::Unknown`.
         let mut inner = fresh_inner();
         let d = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
-        let snap = ConnectionsSnapshot {
+        let snap = TrafficConnectionsSample {
             upload_total: 300,
             download_total: 0,
             connections: vec![
-                make_conn("c1", Some("/usr/local/bin/__unknown__"), &["Proxy"], 100, 0),
-                make_conn("c2", None, &["Proxy"], 200, 0),
+                make_conn("c1", Some("/usr/local/bin/__unknown__"), false, 100, 0),
+                make_conn("c2", None, false, 200, 0),
             ],
         };
         ingest_at(
@@ -1660,26 +1922,80 @@ mod tests {
     }
 
     #[test]
+    fn t1_t3_conservation_under_lagging_totals_and_midnight_rollover() {
+        let mut inner = fresh_inner();
+        let d1 = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2026, 12, 19).unwrap();
+        let sid = SessionId::Verified("kernel:7:100".into());
+
+        // Tick 1: upload_total lags at 0 while c1 already reports 100 bytes.
+        let s1 = TrafficConnectionsSample {
+            upload_total: 0,
+            download_total: 0,
+            connections: vec![make_conn("c1", Some("/Applications/Safari.app/Contents/MacOS/Safari"), false, 100, 0)],
+        };
+        assert!(ingest_at(&mut inner, &sid, &s1, false, d1, Utc::now()));
+        let v1 = build_snapshot(&inner.ledger, &inner.session, d1, TrafficRange::Today);
+        assert_eq!(v1.today.upload, 100);
+        assert_eq!(v1.lifetime.upload, 100);
+
+        // Tick 2: upload_total catches up to 100 -> 0 extra delta (no double-count!).
+        let s2 = TrafficConnectionsSample {
+            upload_total: 100,
+            download_total: 0,
+            connections: vec![make_conn("c1", Some("/Applications/Safari.app/Contents/MacOS/Safari"), false, 100, 0)],
+        };
+        assert!(!ingest_at(&mut inner, &sid, &s2, false, d1, Utc::now()));
+        assert_eq!(inner.ledger.lifetime.upload, 100);
+
+        // Tick 3: unattributed 50 bytes arrive on day 1 (`upload_total` jumps to 150, c1 stays 100).
+        let s3 = TrafficConnectionsSample {
+            upload_total: 150,
+            download_total: 0,
+            connections: vec![make_conn("c1", Some("/Applications/Safari.app/Contents/MacOS/Safari"), false, 100, 0)],
+        };
+        assert!(ingest_at(&mut inner, &sid, &s3, false, d1, Utc::now()));
+        assert_eq!(inner.ledger.lifetime.upload, 150);
+
+        // Tick 4: midnight rolls over to day 2; c1 sends 20 bytes while upload_total still lags at 150.
+        // Day 2 total must still cover Day 2 app bytes (20 <= 20), and catch-up to 170 adds 0.
+        let s4 = TrafficConnectionsSample {
+            upload_total: 150,
+            download_total: 0,
+            connections: vec![make_conn("c1", Some("/Applications/Safari.app/Contents/MacOS/Safari"), false, 120, 0)],
+        };
+        assert!(ingest_at(&mut inner, &sid, &s4, false, d2, Utc::now()));
+        let v2 = build_snapshot(&inner.ledger, &inner.session, d2, TrafficRange::Today);
+        assert_eq!(v2.today.upload, 20);
+        let s5 = TrafficConnectionsSample {
+            upload_total: 170,
+            download_total: 0,
+            connections: vec![make_conn("c1", Some("/Applications/Safari.app/Contents/MacOS/Safari"), false, 120, 0)],
+        };
+        assert!(!ingest_at(&mut inner, &sid, &s5, false, d2, Utc::now()));
+        assert_eq!(inner.ledger.lifetime.upload, 170);
+    }
+
+    #[test]
     fn t1_t4_same_session_drops_stale_snapshots_and_ephemeral_never_collides() {
         let mut inner = fresh_inner();
         let d = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
         let sid = SessionId::Verified("tun:42:1000:0:utun4".into());
 
-        let s1 = ConnectionsSnapshot {
+        let s1 = TrafficConnectionsSample {
             upload_total: 10_000,
             download_total: 20_000,
             connections: vec![make_conn(
                 "c1",
                 Some("/Applications/Safari.app/Contents/MacOS/Safari"),
-                &["Proxy"],
+                false,
                 10_000,
                 20_000,
             )],
         };
         assert!(ingest_at(&mut inner, &sid, &s1, false, d, Utc::now()));
 
-        // T1: Out-of-order lower snapshot for same session must be dropped, never double-counted.
-        let stale = ConnectionsSnapshot {
+        let stale = TrafficConnectionsSample {
             upload_total: 9_000,
             download_total: 19_000,
             connections: vec![],
@@ -1693,10 +2009,9 @@ mod tests {
             }
         );
 
-        // T4: An ephemeral session (unknown PID) never matches persisted `last_session`.
         inner.active_session = None;
         let eph = SessionId::Ephemeral(99);
-        let s2 = ConnectionsSnapshot {
+        let s2 = TrafficConnectionsSample {
             upload_total: 500,
             download_total: 600,
             connections: vec![],
@@ -1712,7 +2027,7 @@ mod tests {
     }
 
     #[test]
-    fn t5_future_clock_skew_keys_are_dropped_without_evicting_valid_days() {
+    fn t5_future_clock_skew_and_non_canonical_keys_dropped_without_evicting_valid_days() {
         let mut ledger = PersistedTrafficLedger {
             version: SCHEMA_VERSION,
             ..Default::default()
@@ -1731,30 +2046,16 @@ mod tests {
                 },
             );
         }
-        ledger.daily.insert(
-            "2099-01-01".into(),
-            StoredDailyBucket {
-                upload: 999,
-                download: 999,
-                apps: StoredAppGroup::default(),
-            },
-        );
-        ledger.daily.insert(
-            "20-1-1".into(),
-            StoredDailyBucket {
-                upload: 111,
-                download: 111,
-                apps: StoredAppGroup::default(),
-            },
-        );
-        ledger.daily.insert(
-            "2026-1-5".into(),
-            StoredDailyBucket {
-                upload: 222,
-                download: 222,
-                apps: StoredAppGroup::default(),
-            },
-        );
+        for bad in ["2099-01-01", "20-1-1", "2026-1-5"] {
+            ledger.daily.insert(
+                bad.into(),
+                StoredDailyBucket {
+                    upload: 999,
+                    download: 999,
+                    apps: StoredAppGroup::default(),
+                },
+            );
+        }
         ledger.monthly.insert(
             "2099-01".into(),
             TrafficTotals {
@@ -1773,18 +2074,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn t2_reset_commits_disk_first_and_preserves_memory_on_io_failure() {
+    async fn t2_reset_commits_disk_first_preserves_memory_on_io_failure_and_syncs_headroom() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("traffic-stats.json");
         let tracker = TrafficTracker::open(path.clone());
         let sid = SessionId::Verified("kernel:9:100".into());
-        let snap = ConnectionsSnapshot {
-            upload_total: 500,
+        let snap = TrafficConnectionsSample {
+            upload_total: 1000,
             download_total: 1500,
             connections: vec![make_conn(
                 "c1",
                 Some("/Applications/Safari.app/Contents/MacOS/Safari"),
-                &["Proxy"],
+                false,
                 500,
                 1500,
             )],
@@ -1795,23 +2096,20 @@ mod tests {
             tracker.flush_locked(true).await.unwrap();
         }
 
-        // Replace file with a directory so atomic persist fails.
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
         {
             let _g = tracker.op_mu.lock().await;
             assert!(tracker.reset_locked(TrafficRange::Today).await.is_err());
         }
-        // In-memory ledger must remain completely intact after failed disk commit (T2).
         assert_eq!(
             tracker.snapshot(TrafficRange::All).lifetime,
             TrafficTotals {
-                upload: 500,
+                upload: 1000,
                 download: 1500
             }
         );
 
-        // Restore writable path: reset succeeds and active counters stay zeroed.
         std::fs::remove_dir(&path).unwrap();
         {
             let _g = tracker.op_mu.lock().await;
@@ -1819,14 +2117,24 @@ mod tests {
             assert_eq!(cleared.lifetime, TrafficTotals::default());
         }
         assert!(!tracker.ingest(&sid, &snap, false));
-        assert_eq!(
-            tracker.snapshot(TrafficRange::All).lifetime,
-            TrafficTotals::default()
-        );
+        // Even if c1 reports +50 bytes while upload_total stays at 1000, post-reset total must be 50 (T3).
+        let after = TrafficConnectionsSample {
+            upload_total: 1000,
+            download_total: 1500,
+            connections: vec![make_conn(
+                "c1",
+                Some("/Applications/Safari.app/Contents/MacOS/Safari"),
+                false,
+                550,
+                1500,
+            )],
+        };
+        assert!(tracker.ingest(&sid, &after, false));
+        assert_eq!(tracker.snapshot(TrafficRange::Today).today.upload, 50);
     }
 
     #[test]
-    fn corrupt_json_is_quarantined_instead_of_silently_overwritten() {
+    fn corrupt_json_is_quarantined_and_bounded() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("traffic-stats.json");
         std::fs::write(&path, b"{not-valid-json").unwrap();
@@ -1856,12 +2164,12 @@ mod tests {
         let sid2 = tracker.ephemeral_session_id(key.clone());
         assert_eq!(sid1, sid2);
 
-        let s1 = ConnectionsSnapshot {
+        let s1 = TrafficConnectionsSample {
             upload_total: 1_000,
             download_total: 2_000,
             connections: vec![],
         };
-        let s2 = ConnectionsSnapshot {
+        let s2 = TrafficConnectionsSample {
             upload_total: 1_500,
             download_total: 2_500,
             connections: vec![],

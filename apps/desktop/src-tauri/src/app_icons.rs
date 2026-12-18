@@ -38,8 +38,8 @@ pub struct AppIconCache {
     state: Mutex<CacheState>,
 }
 
-/// Ensures `in_flight` notifications are always released even if a blocking render
-/// panics or times out.
+/// Ensures `in_flight` watchers are always released even if a blocking render
+/// panics or times out before completing all items.
 struct FlightCleanup {
     cache: Arc<AppIconCache>,
     keys: Vec<String>,
@@ -61,8 +61,9 @@ impl Drop for FlightCleanup {
 
 impl AppIconCache {
     /// Resolves icons strictly from backend-recorded `.app` bundle paths and canonicalized
-    /// local macOS application directories. Deduplicates concurrent renders and bounds
-    /// cache size via FIFO eviction.
+    /// local macOS application directories. Hoists root canonicalization once per batch,
+    /// commits each icon incrementally as it renders, and deduplicates concurrent waiters
+    /// via a loss-free watch channel (Invariant T8).
     pub async fn resolve_batch(
         self: &Arc<Self>,
         apps: Vec<String>,
@@ -81,7 +82,11 @@ impl AppIconCache {
                 }
                 let trusted = trusted_bundles.get(&app).map(String::as_str);
                 let key = cache_key(&app, trusted);
-                if let Some(cached) = st.entries.get(&key) {
+                if let Some(cached) = st
+                    .entries
+                    .get(&key)
+                    .or_else(|| st.entries.get(&app).filter(|v| v.is_some()))
+                {
                     if let Some(uri) = cached {
                         out.insert(app, uri.clone());
                     }
@@ -96,38 +101,50 @@ impl AppIconCache {
         }
 
         if !to_render.is_empty() {
-            let mut cleanup = FlightCleanup {
-                cache: self.clone(),
-                keys: to_render.iter().map(|(k, _, _)| k.clone()).collect(),
-            };
-            let work = to_render;
-            let rendered = timeout(
-                RENDER_TIMEOUT,
-                tokio::task::spawn_blocking(move || {
-                    work.into_iter()
-                        .map(|(key, app, trusted)| {
-                            let uri = render_icon_for_app(&app, trusted.as_deref());
-                            (key, app, uri)
-                        })
-                        .collect::<Vec<_>>()
-                }),
-            )
-            .await;
-
-            if let Ok(Ok(results)) = rendered {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                for (key, app, uri) in results {
-                    if let Some(data_url) = &uri {
-                        out.insert(app, data_url.clone());
+            let rendered_keys: Vec<(String, String)> = to_render
+                .iter()
+                .map(|(k, app, _)| (app.clone(), k.clone()))
+                .collect();
+            let cache_for_task = self.clone();
+            let handle = tokio::task::spawn_blocking(move || {
+                let mut cleanup = FlightCleanup {
+                    cache: cache_for_task.clone(),
+                    keys: to_render.iter().map(|(k, _, _)| k.clone()).collect(),
+                };
+                #[cfg(target_os = "macos")]
+                let roots = AllowedRoots::discover();
+                for (key, app, trusted) in to_render {
+                    #[cfg(target_os = "macos")]
+                    let uri = roots
+                        .resolve_bundle_path(&app, trusted.as_deref())
+                        .and_then(|path| render_bundle_icon_data_url(&path));
+                    #[cfg(not(target_os = "macos"))]
+                    let uri: Option<String> = {
+                        let _ = (&app, &trusted);
+                        None
+                    };
+                    let mut st = cache_for_task
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if uri.is_some() && key != app {
+                        st.insert_bounded(app, uri.clone());
                     }
                     st.insert_bounded(key.clone(), uri);
                     if let Some(tx) = st.in_flight.remove(&key) {
                         let _ = tx.send(true);
                     }
+                    cleanup.keys.retain(|k| k != &key);
                 }
-                cleanup.keys.clear();
+            });
+            // Even if the batch times out midway, every icon completed so far is already cached.
+            let _ = timeout(RENDER_TIMEOUT, handle).await;
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            for (app, key) in rendered_keys {
+                if let Some(Some(uri)) = st.entries.get(&key) {
+                    out.insert(app, uri.clone());
+                }
             }
-            drop(cleanup);
         }
 
         if !waits.is_empty() {
@@ -157,110 +174,103 @@ fn cache_key(app: &str, bundle_path: Option<&str>) -> String {
 }
 
 #[cfg(target_os = "macos")]
-fn render_icon_for_app(app: &str, bundle_path: Option<&str>) -> Option<String> {
-    let path = resolve_bundle_path(app, bundle_path)?;
-    render_bundle_icon_data_url(&path)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn render_icon_for_app(_app: &str, _bundle_path: Option<&str>) -> Option<String> {
-    None
+struct AllowedRoots {
+    raw: Vec<std::path::PathBuf>,
+    canonical: Vec<std::path::PathBuf>,
 }
 
 #[cfg(target_os = "macos")]
-fn allowed_app_roots() -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
-    use std::path::PathBuf;
-
-    let mut raw = vec![
-        PathBuf::from("/Applications"),
-        PathBuf::from("/System/Applications"),
-        PathBuf::from("/System/Cryptexes/App/System/Applications"),
-        PathBuf::from("/System/Volumes/Preboot/Cryptexes/App/System/Applications"),
-        PathBuf::from("/System/Library/CoreServices"),
-    ];
-    if let Ok(home) = std::env::var("HOME")
-        && !home.is_empty()
-    {
-        raw.push(PathBuf::from(home).join("Applications"));
+impl AllowedRoots {
+    fn discover() -> Self {
+        use std::path::PathBuf;
+        let mut raw = vec![
+            PathBuf::from("/Applications"),
+            PathBuf::from("/System/Applications"),
+            PathBuf::from("/System/Cryptexes/App/System/Applications"),
+            PathBuf::from("/System/Volumes/Preboot/Cryptexes/App/System/Applications"),
+            PathBuf::from("/System/Library/CoreServices"),
+        ];
+        if let Ok(home) = std::env::var("HOME")
+            && !home.is_empty()
+        {
+            raw.push(PathBuf::from(home).join("Applications"));
+        }
+        let canonical = raw
+            .iter()
+            .filter_map(|p| std::fs::canonicalize(p).ok())
+            .collect();
+        Self { raw, canonical }
     }
-    let canonical = raw
-        .iter()
-        .filter_map(|p| std::fs::canonicalize(p).ok())
-        .collect();
-    (raw, canonical)
-}
 
-#[cfg(target_os = "macos")]
-fn resolve_bundle_path(app: &str, trusted_bundle: Option<&str>) -> Option<std::path::PathBuf> {
-    use std::path::{Component, Path, PathBuf};
-
-    let (raw_roots, canonical_roots) = allowed_app_roots();
-
-    let validate = |candidate: &Path| -> Option<PathBuf> {
+    fn validate(&self, candidate: &std::path::Path) -> Option<std::path::PathBuf> {
+        use std::path::Component;
         if !candidate.is_absolute()
             || candidate
                 .components()
                 .any(|c| matches!(c, Component::ParentDir))
+            || !self.raw.iter().any(|root| candidate.starts_with(root))
         {
             return None;
         }
-        // Lexical pre-check avoids touching untrusted or automounted roots like /Volumes.
-        if !raw_roots.iter().any(|root| candidate.starts_with(root)) {
-            return None;
-        }
-        let ext = candidate.extension().and_then(|e| e.to_str())?;
-        if !ext.eq_ignore_ascii_case("app") {
+        if !candidate
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+        {
             return None;
         }
         let meta = std::fs::symlink_metadata(candidate).ok()?;
         if meta.is_symlink() || !meta.is_dir() {
             return None;
         }
-        // Canonical check blocks ancestor-directory symlink escapes.
         let canonical = std::fs::canonicalize(candidate).ok()?;
-        if !canonical_roots
+        if !self
+            .canonical
             .iter()
             .any(|root| canonical.starts_with(root))
+            || !canonical
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("app"))
         {
-            return None;
-        }
-        let canonical_ext = canonical.extension().and_then(|e| e.to_str())?;
-        if !canonical_ext.eq_ignore_ascii_case("app") {
             return None;
         }
         let plist = canonical.join("Contents").join("Info.plist");
         let plist_meta = std::fs::symlink_metadata(&plist).ok()?;
-        if plist_meta.is_symlink() || !plist_meta.is_file() {
-            return None;
-        }
-        Some(canonical)
-    };
-
-    if let Some(raw) = trusted_bundle.map(str::trim).filter(|s| !s.is_empty())
-        && let Some(valid) = validate(Path::new(raw))
-    {
-        return Some(valid);
+        (!plist_meta.is_symlink() && plist_meta.is_file()).then_some(canonical)
     }
 
-    if app.is_empty()
-        || app.contains('/')
-        || app.contains('\\')
-        || app.contains('\0')
-        || app == "."
-        || app == ".."
-    {
-        return None;
-    }
-
-    let bundle_name = format!("{app}.app");
-    let mut probe_dirs = raw_roots.clone();
-    probe_dirs.push(PathBuf::from("/System/Applications/Utilities"));
-    for dir in probe_dirs {
-        if let Some(valid) = validate(&dir.join(&bundle_name)) {
+    fn resolve_bundle_path(
+        &self,
+        app: &str,
+        trusted_bundle: Option<&str>,
+    ) -> Option<std::path::PathBuf> {
+        if let Some(raw) = trusted_bundle.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(valid) = self.validate(std::path::Path::new(raw))
+        {
             return Some(valid);
         }
+        if app.is_empty()
+            || app.contains(['/', '\\', '\0'])
+            || matches!(app, "." | "..")
+        {
+            return None;
+        }
+        let bundle_name = format!("{app}.app");
+        for dir in self
+            .raw
+            .iter()
+            .map(std::path::Path::new)
+            .chain(std::iter::once(std::path::Path::new(
+                "/System/Applications/Utilities",
+            )))
+        {
+            if let Some(valid) = self.validate(&dir.join(&bundle_name)) {
+                return Some(valid);
+            }
+        }
+        None
     }
-    None
 }
 
 #[cfg(target_os = "macos")]
@@ -280,8 +290,7 @@ fn render_bundle_icon_data_url(bundle: &std::path::Path) -> Option<String> {
     let path_str = bundle.to_str()?;
     autoreleasepool(|_| {
         let ns_path = NSString::from_str(path_str);
-        let workspace = NSWorkspace::sharedWorkspace();
-        let image = workspace.iconForFile(&ns_path);
+        let image = NSWorkspace::sharedWorkspace().iconForFile(&ns_path);
 
         // SAFETY: Passing a null `planes` pointer allocates an RGBA bitmap buffer
         // managed by `NSBitmapImageRep` with valid 48x48 dimensions.
@@ -399,10 +408,12 @@ mod tests {
                 .resolve_batch(vec!["PendingApp".into()], HashMap::new())
                 .await
         });
-        // Complete before or during wait: watch channel never loses the completion signal.
         {
             let mut st = cache.state.lock().unwrap();
-            st.insert_bounded("PendingApp".into(), Some("data:image/png;base64,AA==".into()));
+            st.insert_bounded(
+                "PendingApp".into(),
+                Some("data:image/png;base64,AA==".into()),
+            );
             if let Some(sender) = st.in_flight.remove("PendingApp") {
                 let _ = sender.send(true);
             }

@@ -216,12 +216,11 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
     }
   }, [stats, range]);
 
-  const denomBytes = Math.max(
-    sumTotals(periodTotals),
-    rows.reduce((acc, r) => acc + r.total, 0),
-  );
+  // Backend guarantees sum(apps) <= periodTotals (Invariant T3).
+  const denomBytes = sumTotals(periodTotals);
   const sinceDate = formatDateBadge(stats?.first_recorded_at ?? null);
   const hasAnyData = stats ? sumTotals(stats.lifetime) > 0 : false;
+  const loading = stats === null;
 
   // Non-interactive KPI summary cards in canonical order: Today / 7d / 30d / All.
   const kpis: { key: TrafficRange; label: string; totals: TrafficTotals; foot?: string }[] = [
@@ -287,12 +286,12 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
               <div key={kpi.key} className="traffic-kpi hig-card">
                 <span className="traffic-kpi-label">{kpi.label}</span>
                 <span className="traffic-kpi-value mono tabular-nums">
-                  {formatBytes(sumTotals(kpi.totals))}
+                  {loading ? "—" : formatBytes(sumTotals(kpi.totals))}
                 </span>
                 <span className="traffic-kpi-split mono tabular-nums">
-                  <span className="traffic-down">↓ {formatBytes(kpi.totals.download)}</span>
+                  <span className="traffic-down">↓ {loading ? "—" : formatBytes(kpi.totals.download)}</span>
                   <span aria-hidden="true">·</span>
-                  <span className="traffic-up">↑ {formatBytes(kpi.totals.upload)}</span>
+                  <span className="traffic-up">↑ {loading ? "—" : formatBytes(kpi.totals.upload)}</span>
                 </span>
                 {kpi.foot && <span className="traffic-kpi-foot truncate">{kpi.foot}</span>}
               </div>
@@ -305,7 +304,7 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
               <div className="min-w-0">
                 <h3>{tr("流量趋势")}</h3>
                 {activeBar && (
-                  <p className="traffic-muted mono mt-0.5 text-[11px] tabular-nums">
+                  <p aria-live="polite" className="traffic-muted mono mt-0.5 text-[11px] tabular-nums">
                     {activeBar.key} · {tr("合计")} {formatBytes(activeBar.upload + activeBar.download)}
                     {" · "}
                     <span className="traffic-down">↓ {formatBytes(activeBar.download)}</span>
@@ -367,7 +366,7 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
                         onFocus={() => setActiveBarIdx(idx)}
                         onClick={() => setActiveBarIdx(idx)}
                         onKeyDown={e => handleBarKeyDown(e, idx)}
-                        aria-label={`${pt.key}: ${formatBytes(total)}`}
+                        aria-label={`${pt.key}: ${formatBytes(total)}, ↓ ${formatBytes(pt.download)}, ↑ ${formatBytes(pt.upload)}`}
                       >
                         <span className="traffic-bar-track">
                           {total > 0 ? (
@@ -581,19 +580,23 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
               <div role="status" className="traffic-empty">
                 <BarChart3 />
                 <span>
-                  {term
-                    ? tr("没有匹配的应用记录")
-                    : hasAnyData
-                      ? tr("当前时间范围暂无流量记录")
-                      : tr("暂无流量统计记录")}
+                  {loading
+                    ? tr("加载工作区中...")
+                    : term
+                      ? tr("没有匹配的应用记录")
+                      : hasAnyData
+                        ? tr("当前时间范围暂无流量记录")
+                        : tr("暂无流量统计记录")}
                 </span>
-                <p>
-                  {term
-                    ? tr("尝试更换搜索关键词或切换时间范围。")
-                    : running
-                      ? tr("正在自动累计经过内核的全部流量，产生网络请求后会在此显示每个应用的明细。")
-                      : tr("启动代理或开启 TUN 后，系统将永久累计全部流量并按应用归类。")}
-                </p>
+                {!loading && (
+                  <p>
+                    {term
+                      ? tr("尝试更换搜索关键词或切换时间范围。")
+                      : running
+                        ? tr("正在自动累计经过内核的全部流量，产生网络请求后会在此显示每个应用的明细。")
+                        : tr("启动代理或开启 TUN 后，系统将永久累计全部流量并按应用归类。")}
+                  </p>
+                )}
               </div>
             )}
           </div>

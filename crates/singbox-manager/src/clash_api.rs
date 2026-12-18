@@ -430,6 +430,180 @@ fn parse_probe_connections_for(
     Ok(out)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrafficConnSample {
+    pub id: String,
+    pub source_ip: String,
+    pub source_port: u16,
+    pub is_tcp: Option<bool>,
+    pub process: Option<String>,
+    pub direct: bool,
+    pub upload: u64,
+    pub download: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrafficConnectionsSample {
+    pub download_total: u64,
+    pub upload_total: u64,
+    pub connections: Vec<TrafficConnSample>,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct TrafficDetails {
+    download_total: u64,
+    upload_total: u64,
+    #[serde(deserialize_with = "read_traffic_connections")]
+    connections: Vec<TrafficConnSample>,
+}
+
+fn is_direct_leaf(leaf: &str) -> bool {
+    let leaf = leaf.trim();
+    leaf.is_empty()
+        || leaf.eq_ignore_ascii_case("direct")
+        || leaf.eq_ignore_ascii_case("direct-out")
+        || leaf.eq_ignore_ascii_case("bypass")
+        || leaf.eq_ignore_ascii_case("lan")
+        || leaf.eq_ignore_ascii_case("block")
+        || leaf.eq_ignore_ascii_case("reject")
+        || leaf.eq_ignore_ascii_case("dns")
+        || leaf.eq_ignore_ascii_case("dns-out")
+}
+
+/// Evaluates direct vs. proxy from `chains[0]` without allocating a `Vec<String>`.
+fn read_chains_is_direct<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    use std::borrow::Cow;
+    struct FirstLeaf;
+    impl<'de> serde::de::Visitor<'de> for FirstLeaf {
+        type Value = bool;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("chain array")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+            let mut direct = true;
+            let mut seen_str = false;
+            while let Some(elem) = seq.next_element::<Option<Cow<'de, str>>>()? {
+                if !seen_str
+                    && let Some(s) = elem
+                {
+                    direct = is_direct_leaf(&s);
+                    seen_str = true;
+                }
+            }
+            Ok(direct)
+        }
+        ignore_non_matching!(bool, true; unit, bool, ints, float, str, map);
+    }
+    d.deserialize_any(FirstLeaf)
+}
+
+fn read_traffic_connections<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<TrafficConnSample>, D::Error> {
+    use std::borrow::Cow;
+
+    #[derive(Default, serde::Deserialize)]
+    #[serde(default)]
+    struct SlimMeta<'a> {
+        #[serde(borrow, rename = "sourceIP", deserialize_with = "read_opt_string")]
+        source_ip: Option<Cow<'a, str>>,
+        #[serde(rename = "sourcePort", deserialize_with = "read_port")]
+        source_port: u16,
+        #[serde(borrow, deserialize_with = "read_opt_string")]
+        network: Option<Cow<'a, str>>,
+        #[serde(borrow, rename = "processPath", deserialize_with = "read_opt_string")]
+        process_path: Option<Cow<'a, str>>,
+        #[serde(borrow, deserialize_with = "read_opt_string")]
+        process: Option<Cow<'a, str>>,
+    }
+
+    fn present_slim_meta<'de, D2: serde::Deserializer<'de>>(
+        d: D2,
+    ) -> Result<Option<SlimMeta<'de>>, D2::Error> {
+        struct MetaOrNull;
+        impl<'de> serde::de::Visitor<'de> for MetaOrNull {
+            type Value = Option<SlimMeta<'de>>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("metadata object or null")
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(Some(SlimMeta::default()))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                serde::Deserialize::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(Some)
+            }
+        }
+        d.deserialize_any(MetaOrNull)
+    }
+
+    #[derive(serde::Deserialize)]
+    struct SlimConn<'a> {
+        #[serde(default, borrow, deserialize_with = "read_opt_string")]
+        id: Option<Cow<'a, str>>,
+        #[serde(default, borrow, deserialize_with = "present_slim_meta")]
+        metadata: Option<SlimMeta<'a>>,
+        #[serde(default = "default_true", deserialize_with = "read_chains_is_direct")]
+        chains: bool,
+        #[serde(default, deserialize_with = "read_opt_u64")]
+        upload: u64,
+        #[serde(default, deserialize_with = "read_opt_u64")]
+        download: u64,
+    }
+
+    fn default_true() -> bool {
+        true
+    }
+
+    struct Read;
+    impl<'de> serde::de::Visitor<'de> for Read {
+        type Value = Vec<TrafficConnSample>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("connection list or null")
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut rows = Vec::new();
+            while let Some(raw) = seq.next_element::<SlimConn<'de>>()? {
+                let (Some(id), Some(meta)) = (raw.id, raw.metadata) else {
+                    continue;
+                };
+                let is_tcp = match meta.network.as_deref() {
+                    Some(n) if n.eq_ignore_ascii_case("tcp") => Some(true),
+                    Some(n) if n.eq_ignore_ascii_case("udp") => Some(false),
+                    _ => None,
+                };
+                let process = meta
+                    .process_path
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| meta.process.filter(|s| !s.is_empty()))
+                    .map(Cow::into_owned);
+                rows.push(TrafficConnSample {
+                    id: id.into_owned(),
+                    source_ip: meta.source_ip.map(Cow::into_owned).unwrap_or_default(),
+                    source_port: meta.source_port,
+                    is_tcp,
+                    process,
+                    direct: raw.chains,
+                    upload: raw.upload,
+                    download: raw.download,
+                });
+            }
+            Ok(rows)
+        }
+    }
+    d.deserialize_any(Read)
+}
+
 #[derive(Default, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Details {
@@ -959,6 +1133,15 @@ impl ClashApiClient {
         })
     }
 
+    pub async fn get_traffic_connections(&self) -> RouteResult<TrafficConnectionsSample> {
+        let details: TrafficDetails = self.fetch_connections().await?;
+        Ok(TrafficConnectionsSample {
+            download_total: details.download_total,
+            upload_total: details.upload_total,
+            connections: details.connections,
+        })
+    }
+
     async fn fetch_connections_bytes(&self) -> RouteResult<Vec<u8>> {
         let resp = self
             .http
@@ -1272,6 +1455,62 @@ mod tests {
         assert!(encoded.contains("%23"));
         assert!(encoded.contains("%3F"));
         assert_eq!(encode_path_segment("SG-Node_1.0~a"), "SG-Node_1.0~a");
+    }
+
+    #[test]
+    fn traffic_projection_matches_full_details() {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "downloadTotal": 12345,
+            "uploadTotal": 6789,
+            "connections": [
+                {
+                    "id": "c1",
+                    "metadata": {
+                        "network": "tcp",
+                        "sourceIP": "127.0.0.1",
+                        "sourcePort": "54321",
+                        "destinationIP": "93.184.216.34",
+                        "destinationPort": "443",
+                        "host": "example.com",
+                        "processPath": "/Applications/Safari.app/Contents/MacOS/Safari"
+                    },
+                    "upload": 100,
+                    "download": 200,
+                    "chains": ["Proxy-US", "Auto"],
+                    "rule": "Match"
+                },
+                {
+                    "id": "c2",
+                    "metadata": {
+                        "network": "UDP",
+                        "sourceIP": "::1",
+                        "sourcePort": 5353,
+                        "process": "curl"
+                    },
+                    "upload": 50,
+                    "download": 75,
+                    "chains": ["DIRECT"]
+                }
+            ]
+        }))
+        .unwrap();
+        let slim: TrafficDetails = serde_json::from_slice(&body).unwrap();
+        assert_eq!(slim.download_total, 12345);
+        assert_eq!(slim.upload_total, 6789);
+        assert_eq!(slim.connections.len(), 2);
+        assert_eq!(slim.connections[0].id, "c1");
+        assert_eq!(slim.connections[0].source_port, 54321);
+        assert_eq!(slim.connections[0].is_tcp, Some(true));
+        assert!(!slim.connections[0].direct);
+        assert_eq!(
+            slim.connections[0].process.as_deref(),
+            Some("/Applications/Safari.app/Contents/MacOS/Safari")
+        );
+        assert_eq!(slim.connections[1].id, "c2");
+        assert_eq!(slim.connections[1].source_port, 5353);
+        assert_eq!(slim.connections[1].is_tcp, Some(false));
+        assert!(slim.connections[1].direct);
+        assert_eq!(slim.connections[1].process.as_deref(), Some("curl"));
     }
 }
 

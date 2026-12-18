@@ -35,10 +35,11 @@ import type {
 } from "../types";
 import { useRouteKey } from "../evalStore";
 import { isInventory, isProxyNode, isSelector, previewGroups, proxyGroups } from "../proxyGroups";
-import { indexSelfHostedByTag, summarizeFleetOverview } from "../selfHosted";
+import { indexSelfHostedByTag } from "../selfHosted";
 import { refreshSelfHostedFleet, useSelfHostedFleet } from "../selfHostedPatrolStore";
 import { api, formatError, hasAiLabel } from "../api";
 import { copyTextToClipboard } from "../utils/clipboard";
+import { ConfirmSheet } from "../components/ConfirmSheet";
 import { ContextMenu, type ContextMenuItem } from "../components/ContextMenu";
 import { SelfHostedFleetSheet } from "../components/SelfHostedFleetSheet";
 import { SelfHostedNodeSheet, type SelfHostedSheetTab } from "../components/SelfHostedNodeSheet";
@@ -208,15 +209,17 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
   const [selfHostedNodes, setSelfHostedNodes] = useState<SelfHostedNodeRecord[]>([]);
   const [selfHostedSheetTarget, setSelfHostedSheetTarget] = useState<{
     profileId: string;
+    profileName?: string;
     nodeTag: string;
     tab: SelfHostedSheetTab;
+    returnToFleet?: boolean;
+  } | null>(null);
+  const [pendingUnbind, setPendingUnbind] = useState<{
+    profileId: string;
+    nodeTag: string;
   } | null>(null);
   const [fleetOpen, setFleetOpen] = useState(false);
-  const { overview: fleetOverview } = useSelfHostedFleet();
-  const fleetSummary = useMemo(
-    () => summarizeFleetOverview(fleetOverview.items),
-    [fleetOverview.items],
-  );
+  const { overview: fleetOverview, summary: fleetSummary } = useSelfHostedFleet();
   const [viewPrefs, setViewPrefs] = useState<ProxyViewPrefs>(loadViewPrefs);
   const [viewMenuOpen, setViewMenuOpen] = useState(false);
 
@@ -390,15 +393,16 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
   };
 
   const loadSelfHostedNodes = async (profileId = activeProfileId) => {
+    const version = loadVersion.current;
     if (!profileId) {
       setSelfHostedNodes([]);
       return;
     }
     try {
       const list = await api.listSelfHostedNodes(profileId);
-      setSelfHostedNodes(list);
+      if (version === loadVersion.current) setSelfHostedNodes(list);
     } catch {
-      setSelfHostedNodes([]);
+      if (version === loadVersion.current) setSelfHostedNodes([]);
     }
   };
 
@@ -640,7 +644,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
             />
             <span>{tr("自建服务器")}</span>
             {fleetSummary.totalNodes > 0 && (
-              <span className="mono rounded-full bg-black/6 px-1.5 py-0.2 text-[10px] dark:bg-white/10">
+              <span className="mono rounded-full bg-[var(--ds-control-bg)] px-1.5 py-0.5 text-[10px]">
                 {fleetSummary.totalNodes}
               </span>
             )}
@@ -649,6 +653,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
             )}
             {fleetSummary.attention && (
               <span
+                role="img"
                 aria-label={tr("自建服务器存在异常")}
                 className="h-1.5 w-1.5 rounded-full bg-[var(--ds-red)]"
               />
@@ -1268,14 +1273,10 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                                     label: tr("解绑自建节点"),
                                     danger: true,
                                     onSelect: () => {
-                                      void api
-                                        .unbindSelfHostedNode(activeProfileId, nodeName)
-                                        .then(() => {
-                                          void loadSelfHostedNodes(activeProfileId);
-                                          void refreshSelfHostedFleet();
-                                          onNotify(tr("已解除自建节点绑定并清理本地可信指纹。"));
-                                        })
-                                        .catch((err) => onNotify(formatError(err)));
+                                      setPendingUnbind({
+                                        profileId: activeProfileId,
+                                        nodeTag: nodeName,
+                                      });
                                     },
                                   }] : []),
                                   {
@@ -1413,8 +1414,17 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
           onClose={() => setFleetOpen(false)}
           onLocateNode={locateSelfHostedNode}
           onOpenNodeManage={(pid, tag, tab = "security") => {
+            const matchedItem = fleetOverview.items.find(
+              (i) => i.binding.profile_id === pid && (i.current_node_tag ?? i.binding.last_node_tag) === tag,
+            );
             setFleetOpen(false);
-            setSelfHostedSheetTarget({ profileId: pid, nodeTag: tag, tab });
+            setSelfHostedSheetTarget({
+              profileId: pid,
+              profileName: matchedItem && !matchedItem.is_active_profile ? matchedItem.profile_name : undefined,
+              nodeTag: tag,
+              tab,
+              returnToFleet: true,
+            });
           }}
           onNotify={onNotify}
         />
@@ -1424,11 +1434,16 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
         <SelfHostedNodeSheet
           key={`${selfHostedSheetTarget.profileId}:${selfHostedSheetTarget.nodeTag}`}
           profileId={selfHostedSheetTarget.profileId}
+          profileName={selfHostedSheetTarget.profileName}
           nodeTag={selfHostedSheetTarget.nodeTag}
           kernelReady={kernelReady && selfHostedSheetTarget.profileId === activeProfileId}
           pageVisible={pageVisible}
           initialTab={selfHostedSheetTarget.tab}
-          onClose={() => setSelfHostedSheetTarget(null)}
+          onClose={() => {
+            const shouldReturn = Boolean(selfHostedSheetTarget.returnToFleet);
+            setSelfHostedSheetTarget(null);
+            if (shouldReturn) setFleetOpen(true);
+          }}
           onChanged={() => {
             void loadSelfHostedNodes(activeProfileId);
             void refreshSelfHostedFleet();
@@ -1436,6 +1451,33 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
             else void loadPreview();
           }}
           onNotify={onNotify}
+        />
+      )}
+
+      {pendingUnbind && (
+        <ConfirmSheet
+          title={tr("解绑自建节点")}
+          message={tr(
+            "确定解除节点「{0}」的自建绑定吗？将同时清除 SSH 配置、本地可信证书指纹与定期巡检策略（不会修改远端服务器）。",
+            pendingUnbind.nodeTag,
+          )}
+          action={tr("确认解绑")}
+          onCancel={() => setPendingUnbind(null)}
+          onConfirm={async () => {
+            const target = pendingUnbind;
+            try {
+              await api.unbindSelfHostedNode(target.profileId, target.nodeTag);
+              if (target.profileId === activeProfileId) {
+                void loadSelfHostedNodes(activeProfileId);
+              }
+              void refreshSelfHostedFleet();
+              onNotify(tr("已解除自建节点绑定并清理本地可信指纹。"));
+            } catch (err) {
+              onNotify(formatError(err));
+            } finally {
+              setPendingUnbind(null);
+            }
+          }}
         />
       )}
     </div>

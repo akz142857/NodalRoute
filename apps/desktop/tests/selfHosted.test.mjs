@@ -13,6 +13,7 @@ import {
   formatShortFingerprint,
   groupFleetNodesByServer,
   indexSelfHostedByTag,
+  needsFleetAttention,
   normalizeServerHost,
   planMonitorFinish,
   planMonitorTrigger,
@@ -502,4 +503,100 @@ test("P2 patrol alert toast formatting omits raw SSH address and fleet counts se
   assert.equal(groups.length, 1);
   assert.equal(groups[0].worstHealth, "warning");
   assert.equal(groups[0].anomalyCount, 1);
+});
+
+test("S3 & S8 frontend SSH canonical validation and fleet attention count parity", () => {
+  for (const badHost of [
+    "::ffff:127.0.0.1",
+    "::ffff:169.254.169.254",
+    "127.0.0.2",
+    "169.254.1.2",
+    "0.1.2.3",
+    "fe80::1",
+    "foo..bar.com",
+    "bad_host.example.com",
+  ]) {
+    assert.equal(
+      validateSshForm("admin", badHost, 22).ok,
+      false,
+      `expected ${badHost} to be rejected`,
+    );
+  }
+  assert.equal(validateSshForm("admin", "2001:db8::1", 22).ok, true);
+
+  const mkNode = (id, overrides = {}) => ({
+    binding: {
+      id,
+      profile_id: "p1",
+      last_node_tag: id,
+      endpoint: { protocol: "shadowsocks", server: "198.51.100.20", server_port: 8080, sni: null },
+      ssh: { user: "admin", host: "198.51.100.20", port: 2222 },
+      trusted_cert_pin: null,
+      last_backup_id: null,
+      marked_at: "2026-12-18T10:00:00Z",
+      updated_at: "2026-12-18T10:00:00Z",
+    },
+    profile_name: "Prod",
+    profile_exists: true,
+    is_active_profile: true,
+    current_node_tag: id,
+    endpoint_present_in_profile: true,
+    protocol_supported_for_audit: true,
+    patrol_policy: {
+      enabled: false,
+      interval_mins: 60,
+      disabled_reason: null,
+      bound_node_tag: null,
+      bound_endpoint: null,
+      bound_ssh: null,
+      updated_at: null,
+      revision: 0,
+    },
+    patrol_state: {
+      in_progress: false,
+      health: "never_checked",
+      last_checked_at: null,
+      next_check_at: null,
+      sing_box_version: null,
+      binary_path: null,
+      unit_active_state: null,
+      inbound_port_listening: null,
+      cert_days_until_expiry: null,
+      cert_fingerprint_drifted: false,
+      critical_count: 0,
+      warn_count: 0,
+      active_anomalies: [],
+      last_error: null,
+      last_trigger: null,
+      alert_state: {
+        in_alert_state: false,
+        active_signature: null,
+        active_keys: [],
+        active_max_severity: null,
+        last_notified_signature: null,
+        last_notified_at: null,
+      },
+      history: [],
+    },
+    installed_version: null,
+    version_comparison: "unknown",
+    ...overrides,
+  });
+
+  const healthy = mkNode("n1", {
+    patrol_state: { ...mkNode("n1").patrol_state, health: "healthy" },
+  });
+  const autoDisabled = mkNode("n2", {
+    patrol_policy: { ...mkNode("n2").patrol_policy, disabled_reason: "ssh_rebound" },
+  });
+  const missingEp = mkNode("n3", {
+    endpoint_present_in_profile: false,
+  });
+
+  const items = [healthy, autoDisabled, missingEp];
+  const summary = summarizeFleetOverview(items);
+  assert.equal(summary.serverCount, 1);
+  assert.equal(summary.attentionCount, items.filter(needsFleetAttention).length);
+  assert.equal(summary.attentionCount, 2);
+  assert.equal(summary.criticalOrOfflineCount + summary.warningCount, 0);
 });

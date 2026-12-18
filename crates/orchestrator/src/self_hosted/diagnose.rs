@@ -225,34 +225,10 @@ fn clean_short(raw: &str, max_len: usize) -> String {
     }
 }
 
-/// Strips IP literals and SSH host strings in addition to standard secret/URL redaction
-/// so diagnostic output never leaks server/client addresses or tokens.
+/// Strips IPv4/IPv6 literals and SSH host strings (case-insensitively) in addition to standard
+/// secret/URL redaction so diagnostic output never leaks server/client addresses or tokens.
 pub fn redact_diagnosis_text(raw: &str, forbidden_hosts: &[&str], max_len: usize) -> String {
-    let mut text = redaction::redact_diagnostic_text(raw);
-    for host in forbidden_hosts {
-        let h = host.trim();
-        if h.len() >= 4 {
-            text = text.replace(h, "[REDACTED-HOST]");
-        }
-    }
-    // Mask any bare IPv4 literals that might remain in low-level transport messages.
-    let mut out_tokens = Vec::new();
-    for tok in text.split_whitespace() {
-        let stripped = tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | ':' | '"' | '\''));
-        let host_part = stripped.rsplit_once(':').map_or(stripped, |(h, _)| h);
-        if host_part.parse::<IpAddr>().is_ok() {
-            out_tokens.push("[REDACTED-IP]");
-        } else {
-            out_tokens.push(tok);
-        }
-    }
-    let joined = out_tokens.join(" ");
-    let trimmed = joined.trim();
-    if trimmed.chars().count() <= max_len {
-        trimmed.to_string()
-    } else {
-        trimmed.chars().take(max_len).collect()
-    }
+    super::patrol::redact_sensitive_text(raw, forbidden_hosts, false, max_len)
 }
 
 pub fn untested_endpoints(
@@ -624,6 +600,18 @@ pub fn evaluate_service_diagnosis(
     let loc_all_healthy =
         !loc_eps.is_empty() && loc_eps.iter().all(|e| e.outcome.is_healthy_reachable());
     let loc_any_transport_fail = loc_eps.iter().any(|e| e.outcome.is_transport_failure());
+    let loc_all_transport_fail =
+        !loc_eps.is_empty() && loc_eps.iter().all(|e| e.outcome.is_transport_failure());
+    // Per-endpoint correlation: a verified local transport failure only proves `NodeLink` when
+    // the server itself received a non-outage HTTPS response on THAT SAME endpoint (avoiding
+    // cross-endpoint attribution fallacy when e.g. Web succeeded on both and API timed out on both).
+    let has_same_endpoint_node_link_divergence = loc_eps.iter().any(|loc_ep| {
+        loc_ep.outcome.is_transport_failure()
+            && srv_eps.iter().any(|srv_ep| {
+                srv_ep.endpoint_id == loc_ep.endpoint_id
+                    && srv_ep.outcome.is_non_outage_http_response()
+            })
+    });
     let loc_any_confirmed_egress = loc_eps
         .iter()
         .any(|e| e.outcome.is_confirmed_egress_restricted());
@@ -727,6 +715,39 @@ pub fn evaluate_service_diagnosis(
             DiagnosisConfidence::High,
             "自建节点服务不可用、入站未监听或已在本地隔离，属于节点链路/自建服务问题。".into(),
         )
+    } else if server.ssh_reachable
+        && loc_verified
+        && loc_all_transport_fail
+        && has_same_endpoint_node_link_divergence
+    {
+        // 2b. Every verified local probe failed transport while the server reached matching
+        // official HTTPS endpoints — prioritize `NodeLink` even if one VPS web endpoint saw WAF.
+        causes.push(
+            "服务器侧直连官方 HTTPS 端点有响应，但本机经此自建节点转发的全部端点均发生传输/TLS/超时失败。"
+                .into(),
+        );
+        if srv_any_confirmed_egress {
+            let restricted = describe_endpoints(srv_eps, |e| {
+                e.outcome.is_confirmed_egress_restricted()
+            });
+            causes.push(format!(
+                "另检测到服务器出口访问 {restricted} 存在限制/验证，请先恢复节点转发链路后再复测出口。"
+            ));
+        }
+        if server.resource_pressure {
+            causes.push("服务器当前 CPU/内存或负载偏高，可能导致转发拥塞或丢包。".into());
+        }
+        if server.inbound_protocol_family == "udp" {
+            suggestions.push("Hysteria2 基于 UDP/QUIC：请检查本地运营商 UDP QoS/限速、客户端混淆与叶证书指纹及服务器防火墙 UDP 端口。".into());
+        } else {
+            suggestions.push("Shadowsocks 2022 基于 TCP：请检查客户端到服务器 TCP 链路丢包、加密/PSK 一致性及服务器防火墙 TCP 端口。".into());
+        }
+        (
+            DiagnosisVerdict::NodeLink,
+            DiagnosisConfidence::High,
+            "服务器出口有 HTTPS 响应，但本机经此自建节点的转发链路全部失败，优先判断为节点链路问题。"
+                .into(),
+        )
     } else if server.ssh_reachable && srv_any_confirmed_egress {
         // 3a. Confirmed server-side egress restriction with explicit evidence (WAF / Geo / 429).
         // Explicit WAF/Geo/429 evidence takes priority over untested local kernel or 400/404/405.
@@ -777,7 +798,13 @@ pub fn evaluate_service_diagnosis(
                 ));
             }
         }
-        if loc_kernel_not_running {
+        if local_routing_blocked {
+            causes.push(
+                "同时检测到本机当前未通过此自建节点路由该服务（本地配置/分流或出口保护限制）。"
+                    .into(),
+            );
+            suggestions.push("如需验证本机经此自建节点的端到端链路，请调整本地策略组或路由模式后复测。".into());
+        } else if loc_kernel_not_running {
             causes.push("本机 sing-box 内核未运行，未执行经此自建节点的本地实测（不据此判定为本地故障）。".into());
             suggestions.push("如需验证本机经此自建节点的端到端链路，请先启动当前配置并选中该节点后重新诊断。".into());
         }
@@ -870,9 +897,10 @@ pub fn evaluate_service_diagnosis(
             },
             "本机代理状态、分流路由或出口保护导致流量未经过此自建节点，属于本地配置或路由问题。".into(),
         )
-    } else if server.ssh_reachable && srv_any_http_responded && loc_verified && loc_any_transport_fail {
-        // 5. Server can reach official HTTPS, yet local probe through THIS selected node failed!
-        causes.push("服务器侧直连官方 HTTPS 端点有正常 HTTPS 响应，但本机经此自建节点转发探测发生传输/TLS/超时失败。".into());
+    } else if server.ssh_reachable && loc_verified && has_same_endpoint_node_link_divergence {
+        // 5. Server reached a matching official HTTPS endpoint, yet local probe through THIS
+        // selected node failed transport on THAT SAME endpoint!
+        causes.push("服务器侧直连对应官方 HTTPS 端点有正常 HTTPS 响应，但本机经此自建节点转发探测该端点发生传输/TLS/超时失败。".into());
         if server.resource_pressure {
             causes.push("服务器当前 CPU/内存或负载偏高，可能导致转发拥塞或丢包。".into());
         }
@@ -1447,21 +1475,30 @@ fn rule_has_public_runtime_ip_match(rule: &Value, routing_mode: RoutingMode) -> 
         };
     }
 
+    let inverted = map.get("invert").and_then(Value::as_bool) == Some(true);
+    // An inverted rule with `ip_cidr` / `ip_is_private` matches when its inner conjunction is false
+    // (including when non-443 port/network fields differ), so check inverted IP rules BEFORE
+    // short-circuiting on `rule_allows_https_443`.
+    if inverted {
+        if map.get("ip_is_private").and_then(Value::as_bool) == Some(true) {
+            return true;
+        }
+        if map
+            .get("ip_cidr")
+            .is_some_and(|v| !json_str_values(v).is_empty())
+        {
+            return true;
+        }
+    }
+
     if !rule_allows_https_443(map, routing_mode) {
         return false;
     }
 
-    let inverted = map.get("invert").and_then(Value::as_bool) == Some(true);
-    if map.get("ip_is_private").and_then(Value::as_bool) == Some(true) && inverted {
-        return true;
-    }
     if let Some(ip_cidr) = map.get("ip_cidr") {
         let cidrs = json_str_values(ip_cidr);
         if cidrs.is_empty() {
             return false;
-        }
-        if inverted {
-            return true;
         }
         return cidrs.iter().any(|c| !is_strictly_private_cidr(c));
     }
@@ -1816,17 +1853,34 @@ pub async fn probe_local_endpoints_live(
 
                     // Read at most 2 KiB ONLY on 400/403 without cf-mitigated to check geo markers,
                     // then immediately discard body (never persisted or returned).
+                    // HTTP HEAD returns no body, so fall back to a bounded GET on 400/403 for web
+                    // endpoints when already verified through this node.
                     let mut geo_blocked = false;
                     if matches!(status_code, 400 | 403) && cf_mit.is_none() {
                         let mut buf = Vec::new();
-                        while let Ok(Some(chunk)) = resp.chunk().await {
-                            let rem = 2048usize.saturating_sub(buf.len());
-                            if rem == 0 {
-                                break;
+                        if def.is_api {
+                            while let Ok(Some(chunk)) = resp.chunk().await {
+                                let rem = 2048usize.saturating_sub(buf.len());
+                                if rem == 0 {
+                                    break;
+                                }
+                                buf.extend_from_slice(&chunk[..chunk.len().min(rem)]);
+                                if buf.len() >= 2048 {
+                                    break;
+                                }
                             }
-                            buf.extend_from_slice(&chunk[..chunk.len().min(rem)]);
-                            if buf.len() >= 2048 {
-                                break;
+                        } else if observed_chain.is_some()
+                            && let Ok(mut get_resp) = client.get(def.url).send().await
+                        {
+                            while let Ok(Some(chunk)) = get_resp.chunk().await {
+                                let rem = 2048usize.saturating_sub(buf.len());
+                                if rem == 0 {
+                                    break;
+                                }
+                                buf.extend_from_slice(&chunk[..chunk.len().min(rem)]);
+                                if buf.len() >= 2048 {
+                                    break;
+                                }
                             }
                         }
                         let lower = String::from_utf8_lossy(&buf).to_ascii_lowercase();

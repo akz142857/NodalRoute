@@ -153,9 +153,12 @@ pub fn validate_ssh_host(host: &str) -> RouteResult<()> {
         ));
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
-        let disallowed = match ip {
+        // Canonicalize IPv4-mapped IPv6 addresses (e.g. ::ffff:127.0.0.1, ::ffff:169.254.169.254)
+        // so dual-stack stacks cannot bypass loopback / link-local / 0.0.0.0/8 restrictions.
+        let disallowed = match ip.to_canonical() {
             IpAddr::V4(v4) => {
-                v4.is_loopback()
+                v4.octets()[0] == 0
+                    || v4.is_loopback()
                     || v4.is_unspecified()
                     || v4.is_multicast()
                     || v4.is_link_local()

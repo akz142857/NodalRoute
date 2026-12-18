@@ -2,10 +2,8 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowUpCircle,
-  CheckCircle2,
   ClipboardCheck,
   HelpCircle,
-  Info,
   RefreshCw,
   RotateCcw,
   ShieldAlert,
@@ -19,6 +17,7 @@ import type {
   SelfHostedNodeStatus,
   UpgradePlanReadiness,
 } from "../types";
+import { BulletCard, InlineBanner, StatusPill, type BadgeTone } from "./SelfHostedUi";
 
 export interface UpgradePanelProps {
   profileId: string;
@@ -30,64 +29,33 @@ export interface UpgradePanelProps {
   onNotify: (msg: string) => void;
 }
 
-function comparisonMeta(cmp: RemoteVersionComparison): { label: string; badgeClass: string } {
+function comparisonMeta(cmp: RemoteVersionComparison): { label: string; tone: BadgeTone } {
   switch (cmp) {
     case "behind_baseline":
-      return {
-        label: tr("低于锁定基线"),
-        badgeClass: "border-[var(--ds-amber)]/40 bg-[var(--ds-amber)]/14 text-[var(--ds-amber)]",
-      };
+      return { label: tr("低于锁定基线"), tone: "warn" };
     case "matches_baseline":
-      return {
-        label: tr("已与锁定基线一致"),
-        badgeClass: "border-[var(--ds-green)]/35 bg-[var(--ds-green)]/12 text-[var(--ds-green)]",
-      };
+      return { label: tr("已与锁定基线一致"), tone: "ok" };
     case "ahead_of_baseline":
-      return {
-        label: tr("高于锁定基线（勿默认降级）"),
-        badgeClass: "border-[var(--ds-red)]/35 bg-[var(--ds-red)]/12 text-[var(--ds-red)]",
-      };
+      return { label: tr("高于锁定基线（勿默认降级）"), tone: "danger" };
     case "prerelease_or_custom":
-      return {
-        label: tr("预发布 / 自定义版本"),
-        badgeClass: "border-[var(--ds-indigo)]/40 bg-[var(--ds-indigo)]/12 text-[var(--ds-indigo)]",
-      };
+      return { label: tr("预发布 / 自定义版本"), tone: "indigo" };
     default:
-      return {
-        label: tr("版本未知"),
-        badgeClass:
-          "border-[var(--ds-separator)] bg-[var(--ds-control-bg)] text-[var(--ds-text-secondary)]",
-      };
+      return { label: tr("版本未知"), tone: "neutral" };
   }
 }
 
-function readinessMeta(readiness: UpgradePlanReadiness): { label: string; badgeClass: string } {
+function readinessMeta(readiness: UpgradePlanReadiness): { label: string; tone: BadgeTone } {
   switch (readiness) {
     case "ready_for_manual_plan":
-      return {
-        label: tr("满足人工升级评估前提"),
-        badgeClass: "border-[var(--ds-accent)]/40 bg-[var(--ds-accent)]/12 text-[var(--ds-accent)]",
-      };
+      return { label: tr("满足人工升级评估前提"), tone: "accent" };
     case "no_upgrade_needed":
-      return {
-        label: tr("无需升级至锁定基线"),
-        badgeClass: "border-[var(--ds-green)]/35 bg-[var(--ds-green)]/12 text-[var(--ds-green)]",
-      };
+      return { label: tr("无需升级至锁定基线"), tone: "ok" };
     case "downgrade_warning":
-      return {
-        label: tr("阻断：存在降级风险"),
-        badgeClass: "border-[var(--ds-red)]/35 bg-[var(--ds-red)]/12 text-[var(--ds-red)]",
-      };
+      return { label: tr("阻断：存在降级风险"), tone: "danger" };
     case "blocked":
-      return {
-        label: tr("存在阻断条件"),
-        badgeClass: "border-[var(--ds-red)]/35 bg-[var(--ds-red)]/12 text-[var(--ds-red)]",
-      };
+      return { label: tr("存在阻断条件"), tone: "danger" };
     default:
-      return {
-        label: tr("需先执行只读体检"),
-        badgeClass: "border-[var(--ds-amber)]/40 bg-[var(--ds-amber)]/14 text-[var(--ds-amber)]",
-      };
+      return { label: tr("需先执行只读体检"), tone: "warn" };
   }
 }
 
@@ -102,6 +70,9 @@ export const SelfHostedUpgradePanel: React.FC<UpgradePanelProps> = ({
 }) => {
   useLanguage();
   const bindingId = status?.binding?.id ?? null;
+  const sshKey = status?.binding?.ssh
+    ? `${status.binding.ssh.user}@${status.binding.ssh.host}:${status.binding.ssh.port}`
+    : "";
   const hasBinding = Boolean(status?.binding);
   const hasSsh = Boolean(status?.binding?.ssh);
   const protocolSupported = Boolean(status?.protocol_supported_for_audit);
@@ -111,45 +82,75 @@ export const SelfHostedUpgradePanel: React.FC<UpgradePanelProps> = ({
   const [assessment, setAssessment] = useState<RemoteUpgradeAssessment | null>(null);
   const [error, setError] = useState("");
   const reqSeqRef = useRef(0);
+  const refreshingRef = useRef(false);
+  // Keep callback props in refs so parent re-renders NEVER recreate `loadAssessment`,
+  // re-fire the effect, or cancel an in-flight SSH audit.
+  const onAuditRefreshedRef = useRef(onAuditRefreshed);
+  onAuditRefreshedRef.current = onAuditRefreshed;
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
+
+  useEffect(() => {
+    return () => {
+      reqSeqRef.current += 1;
+    };
+  }, []);
 
   const loadAssessment = useCallback(
     async (refreshAudit: boolean) => {
       if (!hasBinding) {
+        reqSeqRef.current += 1;
         setAssessment(null);
+        setError("");
         return;
       }
+      if (!refreshAudit && refreshingRef.current) return;
       const seq = ++reqSeqRef.current;
       setError("");
-      if (refreshAudit) setRefreshingAudit(true);
-      else setLoading(true);
+      if (refreshAudit) {
+        refreshingRef.current = true;
+        setRefreshingAudit(true);
+      } else {
+        setLoading(true);
+      }
       try {
         const res = await api.assessSelfHostedUpgrade(profileId, nodeTag, refreshAudit);
         if (seq !== reqSeqRef.current) return;
         setAssessment(res);
         if (refreshAudit) {
-          onAuditRefreshed?.();
-          onNotify(tr("已刷新只读升级与回滚评估计划（未执行任何远端变更）。"));
+          onAuditRefreshedRef.current?.();
+          onNotifyRef.current(tr("已刷新只读升级与回滚评估计划（未执行任何远端变更）。"));
         }
       } catch (e) {
         if (seq !== reqSeqRef.current) return;
         setError(formatError(e));
       } finally {
         if (seq === reqSeqRef.current) {
+          refreshingRef.current = false;
           setLoading(false);
           setRefreshingAudit(false);
         }
       }
     },
-    [hasBinding, nodeTag, onAuditRefreshed, onNotify, profileId],
+    [hasBinding, nodeTag, profileId],
   );
 
+  // Clear stale assessment immediately when binding or SSH target changes / is removed.
   useEffect(() => {
-    if (!activeTab || !hasBinding) return;
+    if (!hasBinding) {
+      reqSeqRef.current += 1;
+      setAssessment(null);
+      setError("");
+      return;
+    }
+    if (!activeTab) return;
     // Strictly offline/cached read on tab open — NEVER spawns SSH automatically.
     void loadAssessment(false);
-  }, [activeTab, hasBinding, bindingId, loadAssessment]);
+  }, [activeTab, hasBinding, bindingId, sshKey, loadAssessment]);
 
   const busyNow = disabled || loading || refreshingAudit;
+  const cmp = assessment ? comparisonMeta(assessment.version_comparison) : null;
+  const ready = assessment ? readinessMeta(assessment.readiness) : null;
 
   return (
     <section className="rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-surface)]/70 p-3.5 space-y-3">
@@ -157,9 +158,9 @@ export const SelfHostedUpgradePanel: React.FC<UpgradePanelProps> = ({
         <div className="flex flex-wrap items-center gap-2 font-semibold">
           <ArrowUpCircle className="h-4 w-4 text-[var(--ds-accent)]" />
           <span>{tr("远端内核升级与回滚评估（只读计划）")}</span>
-          <span className="rounded-full bg-[var(--ds-control-bg)] px-2 py-0.5 text-[10.5px] font-normal text-[var(--ds-text-secondary)]">
+          <StatusPill tone="neutral" className="font-normal">
             {tr("仅只读评估 · 不执行远端升级")}
-          </span>
+          </StatusPill>
         </div>
 
         <button
@@ -175,62 +176,52 @@ export const SelfHostedUpgradePanel: React.FC<UpgradePanelProps> = ({
         </button>
       </div>
 
-      {/* Explicit non-execution boundary notice */}
-      <div className="flex items-start gap-2 rounded-lg border border-[var(--ds-accent)]/30 bg-[var(--ds-accent)]/8 px-3 py-2 text-[11.5px] text-[var(--ds-text-primary)]">
-        <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--ds-accent)]" />
-        <div className="space-y-0.5">
-          <div className="font-medium">{tr("远程内核升级与回滚自动执行尚未开放")}</div>
-          <p className="text-[11px] leading-relaxed text-[var(--ds-text-secondary)]">
-            {assessment?.execution_disabled_reason ??
-              tr(
-                "按前期约定，远程内核升级与回滚执行须在真机验收后实施；此处仅提供只读版本对比、阻断/风险评估、影响范围与人工备份/回滚/验证清单，绝不执行远端写入、下载或替换。",
-              )}
-          </p>
-        </div>
-      </div>
+      <InlineBanner tone="info">
+        <div className="font-medium">{tr("远程内核升级与回滚自动执行尚未开放")}</div>
+        <p className="mt-0.5 text-[11px] leading-relaxed text-[var(--ds-text-secondary)]">
+          {assessment?.execution_disabled_reason ??
+            tr(
+              "按前期约定，远程内核升级与回滚执行须在真机验收后实施；此处仅提供只读版本对比、阻断/风险评估、影响范围与人工备份/回滚/验证清单，绝不执行远端写入、下载或替换。",
+            )}
+        </p>
+      </InlineBanner>
 
       {!hasBinding && (
-        <div className="rounded-lg border border-[var(--ds-amber)]/35 bg-[var(--ds-amber)]/10 px-3 py-2 text-[11.5px] text-[var(--ds-amber)]">
+        <InlineBanner tone="warning">
           {tr("请先在「安全与加固」页签中将该节点标记为自建并绑定 SSH 主机。")}
-        </div>
+        </InlineBanner>
       )}
 
-      {error && (
-        <div
-          role="alert"
-          className="flex items-start gap-2 rounded-lg border border-[var(--ds-red)]/35 bg-[var(--ds-red)]/10 px-3 py-2 text-[11.5px] text-[var(--ds-red)]"
-        >
-          <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-          <span className="whitespace-pre-wrap break-words">{error}</span>
-        </div>
-      )}
+      {error && <InlineBanner tone="error">{error}</InlineBanner>}
 
       {loading && !assessment && (
-        <div className="py-6 text-center text-xs text-[var(--ds-text-secondary)]">
+        <div role="status" className="py-6 text-center text-xs text-[var(--ds-text-secondary)]">
           {tr("正在生成只读升级与回滚评估计划…")}
         </div>
       )}
 
-      {assessment && (
+      {assessment && cmp && ready && (
         <div className="space-y-3 text-[11.5px]">
-          {/* Version & Readiness Overview */}
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             <div className="rounded-lg bg-[var(--ds-control-bg)] p-2.5 space-y-1">
               <div className="flex items-center justify-between gap-2 font-medium">
                 <span>{tr("远端已装版本 vs 项目锁定基线")}</span>
-                <span
-                  className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${comparisonMeta(assessment.version_comparison).badgeClass}`}
-                >
-                  {comparisonMeta(assessment.version_comparison).label}
-                </span>
+                <StatusPill tone={cmp.tone}>{cmp.label}</StatusPill>
               </div>
               <div className="mono text-xs text-[var(--ds-text-primary)]">
-                {tr("远端已装")}：{assessment.installed_version_parsed ?? assessment.installed_version_raw ?? tr("未知")}
+                {tr("远端已装")}
+                {": "}
+                {assessment.installed_version_parsed ??
+                  assessment.installed_version_raw ??
+                  tr("未知")}
                 {" → "}
-                {tr("锁定基线")}：v{assessment.project_locked_version}
+                {tr("锁定基线")}
+                {": "}v{assessment.project_locked_version}
               </div>
               <div className="mono text-[10.5px] text-[var(--ds-text-secondary)]">
-                {tr("二进制路径")}：{assessment.binary_path ?? tr("未检测")}
+                {tr("二进制路径")}
+                {": "}
+                {assessment.binary_path ?? tr("未检测")}
               </div>
               <div className="text-[10.5px] leading-relaxed text-[var(--ds-text-secondary)]">
                 {assessment.baseline_is_not_latest_note}
@@ -240,11 +231,7 @@ export const SelfHostedUpgradePanel: React.FC<UpgradePanelProps> = ({
             <div className="rounded-lg bg-[var(--ds-control-bg)] p-2.5 space-y-1">
               <div className="flex items-center justify-between gap-2 font-medium">
                 <span>{tr("评估结论与影响范围")}</span>
-                <span
-                  className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${readinessMeta(assessment.readiness).badgeClass}`}
-                >
-                  {readinessMeta(assessment.readiness).label}
-                </span>
+                <StatusPill tone={ready.tone}>{ready.label}</StatusPill>
               </div>
               <div className="text-[11px] text-[var(--ds-text-primary)]">
                 {assessment.impact_scope.summary}
@@ -273,95 +260,45 @@ export const SelfHostedUpgradePanel: React.FC<UpgradePanelProps> = ({
             </div>
           </div>
 
-          {/* Blockers */}
-          {assessment.blockers.length > 0 && (
-            <div className="rounded-lg border border-[var(--ds-red)]/35 bg-[var(--ds-red)]/8 p-3 space-y-1.5">
-              <div className="flex items-center gap-1.5 font-semibold text-[var(--ds-red)]">
-                <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
-                <span>{tr("阻断条件（{0}）", assessment.blockers.length)}</span>
-              </div>
-              <ul className="list-disc pl-5 space-y-1 text-[11px] text-[var(--ds-text-primary)]">
-                {assessment.blockers.map((item, idx) => (
-                  <li key={idx}>{item}</li>
-                ))}
-              </ul>
-            </div>
-          )}
+          <BulletCard
+            icon={<ShieldAlert className="h-3.5 w-3.5 shrink-0" />}
+            title={tr("阻断条件（{0}）", assessment.blockers.length)}
+            items={assessment.blockers}
+            tone="danger"
+          />
 
-          {/* Risks */}
-          {assessment.risks.length > 0 && (
-            <div className="rounded-lg border border-[var(--ds-amber)]/35 bg-[var(--ds-amber)]/10 p-3 space-y-1.5">
-              <div className="flex items-center gap-1.5 font-semibold text-[var(--ds-amber)]">
-                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                <span>{tr("风险与维护注意事项（{0}）", assessment.risks.length)}</span>
-              </div>
-              <ul className="list-disc pl-5 space-y-1 text-[11px] text-[var(--ds-text-primary)]">
-                {assessment.risks.map((item, idx) => (
-                  <li key={idx}>{item}</li>
-                ))}
-              </ul>
-            </div>
-          )}
+          <BulletCard
+            icon={<AlertTriangle className="h-3.5 w-3.5 shrink-0" />}
+            title={tr("风险与维护注意事项（{0}）", assessment.risks.length)}
+            items={assessment.risks}
+            tone="warning"
+          />
 
-          {/* Backup & Rollback Preparation */}
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-            <div className="rounded-lg border border-[var(--ds-separator)] bg-[var(--ds-control-bg)]/55 p-3 space-y-1.5">
-              <div className="flex items-center gap-1.5 font-semibold text-[var(--ds-text-primary)]">
-                <ShieldCheck className="h-3.5 w-3.5 text-[var(--ds-accent)]" />
-                <span>{tr("升级前备份准备")}</span>
-              </div>
-              <ul className="list-disc pl-4 space-y-1 text-[11px] text-[var(--ds-text-secondary)]">
-                {assessment.backup_preparation.map((step, idx) => (
-                  <li key={idx}>{step}</li>
-                ))}
-              </ul>
-            </div>
-
-            <div className="rounded-lg border border-[var(--ds-separator)] bg-[var(--ds-control-bg)]/55 p-3 space-y-1.5">
-              <div className="flex items-center gap-1.5 font-semibold text-[var(--ds-text-primary)]">
-                <RotateCcw className="h-3.5 w-3.5 text-[var(--ds-amber)]" />
-                <span>{tr("回滚准备与恢复预案")}</span>
-              </div>
-              <ul className="list-disc pl-4 space-y-1 text-[11px] text-[var(--ds-text-secondary)]">
-                {assessment.rollback_preparation.map((step, idx) => (
-                  <li key={idx}>{step}</li>
-                ))}
-              </ul>
-            </div>
+            <BulletCard
+              icon={<ShieldCheck className="h-3.5 w-3.5 text-[var(--ds-accent)]" />}
+              title={tr("升级前备份准备")}
+              items={assessment.backup_preparation}
+            />
+            <BulletCard
+              icon={<RotateCcw className="h-3.5 w-3.5 text-[var(--ds-amber)]" />}
+              title={tr("回滚准备与恢复预案")}
+              items={assessment.rollback_preparation}
+            />
           </div>
 
-          {/* Verification Steps */}
-          <div className="rounded-lg border border-[var(--ds-separator)] bg-[var(--ds-control-bg)]/55 p-3 space-y-1.5">
-            <div className="flex items-center gap-1.5 font-semibold text-[var(--ds-text-primary)]">
-              <ClipboardCheck className="h-3.5 w-3.5 text-[var(--ds-green)]" />
-              <span>{tr("人工变更后验证步骤")}</span>
-            </div>
-            <ol className="list-decimal pl-5 space-y-1 text-[11px] text-[var(--ds-text-secondary)]">
-              {assessment.verification_steps.map((step, idx) => (
-                <li key={idx}>{step}</li>
-              ))}
-            </ol>
-          </div>
+          <BulletCard
+            icon={<ClipboardCheck className="h-3.5 w-3.5 text-[var(--ds-green)]" />}
+            title={tr("人工变更后验证步骤")}
+            items={assessment.verification_steps}
+            ordered
+          />
 
-          {/* Explicit Unverified Items */}
-          <div className="rounded-lg border border-[var(--ds-separator)] bg-[var(--ds-surface)]/80 p-3 space-y-1.5">
-            <div className="flex items-center gap-1.5 font-semibold text-[var(--ds-text-secondary)]">
-              <HelpCircle className="h-3.5 w-3.5 shrink-0" />
-              <span>{tr("明确未验证项（只读评估边界）")}</span>
-            </div>
-            <ul className="list-disc pl-5 space-y-1 text-[11px] text-[var(--ds-text-secondary)]">
-              {assessment.unverified_items.map((item, idx) => (
-                <li key={idx}>{item}</li>
-              ))}
-            </ul>
-          </div>
-
-          <div className="flex items-center gap-1.5 text-[10.5px] text-[var(--ds-text-secondary)]">
-            <CheckCircle2 className="h-3.5 w-3.5 text-[var(--ds-green)] shrink-0" />
-            <span>
-              {tr("本评估严格只读：不写入远端文件、不联网下载安装包、不执行二进制替换或重启。")}
-            </span>
-          </div>
+          <BulletCard
+            icon={<HelpCircle className="h-3.5 w-3.5 shrink-0 text-[var(--ds-text-secondary)]" />}
+            title={tr("明确未验证项（只读评估边界）")}
+            items={assessment.unverified_items}
+          />
         </div>
       )}
     </section>

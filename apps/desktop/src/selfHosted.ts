@@ -23,7 +23,62 @@ export interface SshValidationResult {
 }
 
 const SSH_USER_RE = /^[A-Za-z0-9._][A-Za-z0-9._-]{0,63}$/;
-const SSH_HOST_RE = /^[A-Za-z0-9.:_-]{1,253}$/;
+const SSH_HOST_RE = /^[A-Za-z0-9.:-]{1,253}$/;
+const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+
+function isDisallowedIpv4(ip: string): boolean {
+  const m = IPV4_RE.exec(ip);
+  if (!m) return false;
+  const octets = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  if (octets.some((n) => n > 255)) return true;
+  const [a, b] = octets;
+  return (
+    a === 0 ||
+    a === 127 ||
+    (a === 169 && b === 254) ||
+    (a >= 224 && a <= 239) ||
+    (a === 255 && b === 255 && octets[2] === 255 && octets[3] === 255)
+  );
+}
+
+function isDisallowedHost(host: string): boolean {
+  if (
+    !host ||
+    host.startsWith("-") ||
+    host.includes("..") ||
+    !SSH_HOST_RE.test(host) ||
+    host === "localhost" ||
+    host.endsWith(".localhost")
+  ) {
+    return true;
+  }
+  if (IPV4_RE.test(host)) {
+    return isDisallowedIpv4(host);
+  }
+  if (host.includes(":")) {
+    // Reject loopback, unspecified, link-local, multicast, and IPv4-mapped loopback/link-local/0.0.0.0/8.
+    const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(host);
+    if (mapped) return isDisallowedIpv4(mapped[1]);
+    return (
+      host === "::1" ||
+      host === "::" ||
+      host.startsWith("fe80:") ||
+      host.startsWith("fe8") ||
+      host.startsWith("fe9") ||
+      host.startsWith("fea") ||
+      host.startsWith("feb") ||
+      host.startsWith("ff")
+    );
+  }
+  const labels = host.split(".");
+  return labels.some(
+    (label) =>
+      !label ||
+      label.length > 63 ||
+      label.startsWith("-") ||
+      label.endsWith("-"),
+  );
+}
 
 export function normalizeServerHost(raw: string): string {
   const trimmed = raw.trim();
@@ -44,17 +99,7 @@ export function validateSshForm(
     return { ok: false, errorKey: "ssh_user_invalid" };
   }
   const host = normalizeServerHost(hostRaw);
-  if (
-    !host ||
-    host.startsWith("-") ||
-    !SSH_HOST_RE.test(host) ||
-    host === "localhost" ||
-    host.endsWith(".localhost") ||
-    host === "127.0.0.1" ||
-    host === "::1" ||
-    host === "0.0.0.0" ||
-    host === "::"
-  ) {
+  if (isDisallowedHost(host)) {
     return { ok: false, errorKey: "ssh_host_invalid" };
   }
   const portNum = typeof portRaw === "number" ? portRaw : Number(String(portRaw).trim());
@@ -430,24 +475,44 @@ export interface FleetOverviewSummary {
   inProgressCount: number;
   criticalOrOfflineCount: number;
   warningCount: number;
+  attentionCount: number;
   behindBaselineCount: number;
   attention: boolean;
+}
+
+/**
+ * Single source of truth for whether a fleet node appears in the "Attention / Warnings"
+ * filter tab and its badge counter — prevents badge/list count divergence.
+ */
+export function needsFleetAttention(item: SelfHostedFleetNodeItem): boolean {
+  return (
+    item.patrol_state.active_anomalies.length > 0 ||
+    item.patrol_state.health === "critical" ||
+    item.patrol_state.health === "offline" ||
+    item.patrol_state.health === "warning" ||
+    Boolean(item.patrol_policy.disabled_reason) ||
+    !item.endpoint_present_in_profile
+  );
 }
 
 export function summarizeFleetOverview(
   items: SelfHostedFleetNodeItem[],
 ): FleetOverviewSummary {
-  const groups = groupFleetNodesByServer(items);
-  const serverCount = groups.filter((g) => g.hasSsh).length;
+  const sshServers = new Set<string>();
   let sshBoundCount = 0;
   let patrolEnabledCount = 0;
   let inProgressCount = 0;
   let criticalOrOfflineCount = 0;
   let warningCount = 0;
+  let attentionCount = 0;
   let behindBaselineCount = 0;
 
   for (const item of items) {
-    if (item.binding.ssh) sshBoundCount += 1;
+    const ssh = item.binding.ssh;
+    if (ssh) {
+      sshBoundCount += 1;
+      sshServers.add(`${ssh.user}@${normalizeServerHost(ssh.host)}:${ssh.port}`);
+    }
     if (item.patrol_policy.enabled) patrolEnabledCount += 1;
     if (item.patrol_state.in_progress) inProgressCount += 1;
     if (
@@ -458,6 +523,9 @@ export function summarizeFleetOverview(
     } else if (item.patrol_state.health === "warning") {
       warningCount += 1;
     }
+    if (needsFleetAttention(item)) {
+      attentionCount += 1;
+    }
     if (item.version_comparison === "behind_baseline") {
       behindBaselineCount += 1;
     }
@@ -465,12 +533,13 @@ export function summarizeFleetOverview(
 
   return {
     totalNodes: items.length,
-    serverCount,
+    serverCount: sshServers.size,
     sshBoundCount,
     patrolEnabledCount,
     inProgressCount,
     criticalOrOfflineCount,
     warningCount,
+    attentionCount,
     behindBaselineCount,
     attention: criticalOrOfflineCount > 0,
   };

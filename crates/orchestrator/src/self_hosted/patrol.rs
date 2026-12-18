@@ -38,6 +38,22 @@ pub struct StoredPatrolRecord {
     pub state: SelfHostedPatrolNodeState,
 }
 
+impl StoredPatrolRecord {
+    /// Safely disarms periodic patrol, records `reason`, increments policy revision,
+    /// and clears `next_check_at`. Returns `true` if anything actually changed.
+    pub fn disable_for_reason(&mut self, reason: impl Into<String>, now: DateTime<Utc>) -> bool {
+        if !self.policy.enabled && self.state.next_check_at.is_none() {
+            return false;
+        }
+        self.policy.enabled = false;
+        self.policy.disabled_reason = Some(reason.into());
+        self.policy.updated_at = Some(now);
+        self.policy.revision = self.policy.revision.saturating_add(1);
+        self.state.next_check_at = None;
+        true
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SelfHostedPatrolStore {
     #[serde(default = "default_patrol_store_version")]
@@ -125,9 +141,9 @@ pub fn evaluate_schedule_slot(
     }
     let lateness_secs = (now - due).num_seconds().max(0);
     let interval_secs = i64::from(safe_mins) * 60;
-    // Allow normal scheduler jitter (up to max(120s, interval/2)), beyond which we treat
-    // the cycle as missed (e.g. sleep/wake) and skip forward cleanly without catch-up bursts.
-    let grace_secs = (interval_secs / 2).max(120);
+    // Allow normal scheduler jitter (capped at 120s, or interval/4 if shorter), beyond which we
+    // treat the cycle as missed (e.g. sleep/wake) and skip forward cleanly without catch-up bursts.
+    let grace_secs = (interval_secs / 4).min(120);
     if lateness_secs > grace_secs {
         ScheduleDecision::SkipMissed {
             rescheduled_to: advance_future_slot(due, safe_mins, now),
@@ -185,11 +201,7 @@ pub fn normalize_store_on_load(
                         .is_none_or(|ep| !ep.matches_endpoint(&r.endpoint))
             });
             if ssh_mismatch {
-                entry.policy.enabled = false;
-                entry.policy.disabled_reason = Some("binding_changed".into());
-                entry.policy.updated_at = Some(now);
-                entry.policy.revision = entry.policy.revision.saturating_add(1);
-                entry.state.next_check_at = None;
+                entry.disable_for_reason("binding_changed", now);
                 changed = true;
             } else if entry.state.next_check_at.is_none_or(|due| due <= now) {
                 // Skip missed cycles accumulated while the application was not running.
@@ -292,6 +304,7 @@ fn looks_like_ip_or_hostport(token: &str) -> bool {
                 | ','
                 | ';'
                 | ':'
+                | '.'
                 | '"'
                 | '\''
                 | '（'
@@ -304,17 +317,19 @@ fn looks_like_ip_or_hostport(token: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    if trimmed.parse::<IpAddr>().is_ok() {
+    let without_cidr = trimmed
+        .split_once('/')
+        .filter(|(_, p)| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(trimmed, |(ip, _)| ip);
+    // Check full IP literal BEFORE splitting on ':' so bare IPv6 (e.g. 2001:db8::1) is matched.
+    if without_cidr.parse::<IpAddr>().is_ok() {
         return true;
     }
-    if let Some((host, port)) = trimmed.rsplit_once(':')
+    if let Some((host, port)) = without_cidr.rsplit_once(':')
         && !port.is_empty()
         && port.bytes().all(|b| b.is_ascii_digit())
     {
-        let unbracketed = host
-            .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .unwrap_or(host);
+        let unbracketed = host.trim_matches(['[', ']']);
         if unbracketed.parse::<IpAddr>().is_ok() {
             return true;
         }
@@ -322,44 +337,101 @@ fn looks_like_ip_or_hostport(token: &str) -> bool {
     false
 }
 
+fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() {
+        return haystack.to_string();
+    }
+    let lower_hay = haystack.to_ascii_lowercase();
+    let lower_needle = needle.to_ascii_lowercase();
+    if !lower_hay.contains(&lower_needle) {
+        return haystack.to_string();
+    }
+    let mut out = String::with_capacity(haystack.len());
+    let mut cursor = 0usize;
+    let h_bytes = haystack.as_bytes();
+    let n_bytes = lower_needle.as_bytes();
+    while cursor < h_bytes.len() {
+        if cursor + n_bytes.len() <= h_bytes.len()
+            && h_bytes[cursor..cursor + n_bytes.len()]
+                .iter()
+                .zip(n_bytes)
+                .all(|(a, b)| a.to_ascii_lowercase() == *b)
+        {
+            out.push_str(replacement);
+            cursor += n_bytes.len();
+        } else {
+            let ch = haystack[cursor..].chars().next().unwrap();
+            out.push(ch);
+            cursor += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn redact_addr_segment(seg: &str) -> String {
+    if let Some((k, v)) = seg.split_once('=')
+        && !k.is_empty()
+        && !v.is_empty()
+        && looks_like_ip_or_hostport(v)
+    {
+        return format!("{k}=[REDACTED-ADDR]");
+    }
+    if let Some((_, host_part)) = seg.split_once('@')
+        && looks_like_ip_or_hostport(host_part)
+    {
+        return "[REDACTED-ADDR]".to_string();
+    }
+    if looks_like_ip_or_hostport(seg) {
+        return "[REDACTED-ADDR]".to_string();
+    }
+    seg.to_string()
+}
+
 fn redact_inline_addrs(input: &str) -> String {
     let mut out_tokens = Vec::new();
     for tok in input.split_whitespace() {
-        if let Some((k, v)) = tok.split_once('=')
-            && !k.is_empty()
-            && !v.is_empty()
-            && looks_like_ip_or_hostport(v)
-        {
-            out_tokens.push(format!("{k}=[REDACTED-ADDR]"));
+        // Also split comma/semicolon-delimited sub-tokens (e.g. `host=203.0.113.10,port=22`).
+        if tok.contains([',', ';', '/']) && !looks_like_ip_or_hostport(tok) {
+            let mut rebuilt = String::with_capacity(tok.len());
+            let mut start = 0usize;
+            for (idx, ch) in tok.char_indices() {
+                if matches!(ch, ',' | ';' | '/') {
+                    rebuilt.push_str(&redact_addr_segment(&tok[start..idx]));
+                    rebuilt.push(ch);
+                    start = idx + ch.len_utf8();
+                }
+            }
+            rebuilt.push_str(&redact_addr_segment(&tok[start..]));
+            out_tokens.push(rebuilt);
             continue;
         }
-        if let Some((_, host_part)) = tok.split_once('@')
-            && looks_like_ip_or_hostport(host_part)
-        {
-            out_tokens.push("[REDACTED-ADDR]".to_string());
-            continue;
-        }
-        if looks_like_ip_or_hostport(tok) {
-            out_tokens.push("[REDACTED-ADDR]".to_string());
-            continue;
-        }
-        out_tokens.push(tok.to_string());
+        out_tokens.push(redact_addr_segment(tok));
     }
     out_tokens.join(" ")
 }
 
-/// Sanitizes patrol summaries, anomaly descriptions, and alert details so credentials,
-/// URLs, server/SSH host addresses, IP literals, and remote filesystem paths never leak.
-pub fn sanitize_patrol_text(raw: &str, forbidden_hosts: &[&str], max_chars: usize) -> String {
+/// Shared sanitizer for patrol summaries, diagnosis errors, and alert details so credentials,
+/// URLs, server/SSH host addresses (case-insensitively), IPv4/IPv6 literals, and optional
+/// remote filesystem paths never leak.
+pub fn redact_sensitive_text(
+    raw: &str,
+    forbidden_hosts: &[&str],
+    redact_paths: bool,
+    max_chars: usize,
+) -> String {
     let mut text = sanitize_ssh_message(raw, max_chars.saturating_mul(2).max(256));
     for host in forbidden_hosts {
         let h = host.trim();
         if h.len() >= 4 {
-            text = text.replace(h, "[REDACTED-HOST]");
+            text = replace_ascii_case_insensitive(&text, h, "[REDACTED-HOST]");
         }
     }
-    let no_paths = redact_inline_paths(&text);
-    let no_addrs = redact_inline_addrs(&no_paths);
+    let after_paths = if redact_paths {
+        redact_inline_paths(&text)
+    } else {
+        text
+    };
+    let no_addrs = redact_inline_addrs(&after_paths);
     let trimmed = no_addrs.trim();
     if trimmed.chars().count() <= max_chars {
         trimmed.to_string()
@@ -367,6 +439,12 @@ pub fn sanitize_patrol_text(raw: &str, forbidden_hosts: &[&str], max_chars: usiz
         let prefix: String = trimmed.chars().take(max_chars).collect();
         format!("{prefix}…")
     }
+}
+
+/// Sanitizes patrol summaries, anomaly descriptions, and alert details so credentials,
+/// URLs, server/SSH host addresses, IP literals, and remote filesystem paths never leak.
+pub fn sanitize_patrol_text(raw: &str, forbidden_hosts: &[&str], max_chars: usize) -> String {
+    redact_sensitive_text(raw, forbidden_hosts, true, max_chars)
 }
 
 fn stable_finding_key(raw_id: &str) -> String {
@@ -651,7 +729,14 @@ pub fn extract_patrol_anomalies_from_audit(
 }
 
 pub fn extract_offline_anomaly(err_msg: &str) -> (PatrolHealthStatus, Vec<PatrolAnomalySummary>) {
-    let safe = sanitize_patrol_text(err_msg, &[], 180);
+    extract_offline_anomaly_for(err_msg, &[])
+}
+
+pub fn extract_offline_anomaly_for(
+    err_msg: &str,
+    forbidden_hosts: &[&str],
+) -> (PatrolHealthStatus, Vec<PatrolAnomalySummary>) {
+    let safe = sanitize_patrol_text(err_msg, forbidden_hosts, 180);
     (
         PatrolHealthStatus::Offline,
         vec![PatrolAnomalySummary {
@@ -748,8 +833,12 @@ pub fn evaluate_alert_transition(
         .zip(prev.active_max_severity)
         .is_some_and(|(n, p)| severity_rank(n) > severity_rank(p))
         || (max_sev == Some(AuditSeverity::Critical) && prev.active_max_severity.is_none());
+    // De-escalating from a Critical/Offline state (e.g. `ssh_unreachable`) back to lower-severity
+    // warnings must NOT fire a false "新风险" (`AnomalyChanged`) alert on recovery.
+    let de_escalated_from_critical = prev.active_max_severity == Some(AuditSeverity::Critical)
+        && max_sev.is_some_and(|s| severity_rank(s) < severity_rank(AuditSeverity::Critical));
 
-    if has_new_key || escalated {
+    if escalated || (has_new_key && !de_escalated_from_critical) {
         let next = PatrolAlertState {
             in_alert_state: true,
             active_signature: Some(sig.clone()),
@@ -760,7 +849,7 @@ pub fn evaluate_alert_transition(
         };
         (next, Some(SelfHostedPatrolAlertKind::AnomalyChanged))
     } else {
-        // Subset of prior anomalies (partial resolution, no new risk): update quietly without spamming.
+        // Subset of prior anomalies or de-escalation from critical to warning: update quietly.
         let next = PatrolAlertState {
             in_alert_state: true,
             active_signature: Some(sig),

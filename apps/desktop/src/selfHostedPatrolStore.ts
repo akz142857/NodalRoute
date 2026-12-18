@@ -4,13 +4,17 @@ import {
   acceptPatrolAlertEventId,
   formatPatrolAlertToastDetail,
   PROJECT_LOCKED_SINGBOX_VERSION,
+  summarizeFleetOverview,
+  type FleetOverviewSummary,
 } from "./selfHosted";
 import { pushToast, type ToastTone } from "./toastStore";
 import type { SelfHostedFleetOverview, SelfHostedPatrolAlertEvent } from "./types";
 
 export interface SelfHostedFleetStoreState {
   overview: SelfHostedFleetOverview;
+  summary: FleetOverviewSummary;
   loading: boolean;
+  refreshing: boolean;
   hydrated: boolean;
   error: string | null;
 }
@@ -22,9 +26,13 @@ const EMPTY_OVERVIEW: SelfHostedFleetOverview = {
   items: [],
 };
 
+const EMPTY_SUMMARY = summarizeFleetOverview([]);
+
 let state: SelfHostedFleetStoreState = {
   overview: EMPTY_OVERVIEW,
+  summary: EMPTY_SUMMARY,
   loading: false,
+  refreshing: false,
   hydrated: false,
   error: null,
 };
@@ -35,8 +43,10 @@ let initialized = false;
 let generation = 0;
 let refreshSeq = 0;
 let refreshDebounceTimer: number | undefined;
+let dirtyWhileHidden = false;
 let unlistenAlert: (() => void) | null = null;
 let unlistenUpdated: (() => void) | null = null;
+let visibilityHandler: (() => void) | null = null;
 
 function emit() {
   for (const fn of listeners) fn();
@@ -59,7 +69,7 @@ function deliverPatrolAlert(evt: SelfHostedPatrolAlertEvent) {
   });
 
   // Best-effort reuse of native Web Notification ONLY when already granted and window is hidden.
-  // Never prompts intrusively or fails when unavailable; avoids exposing raw SSH addresses.
+  // Never prompts intrusively or fails when unavailable; omits raw SSH addresses.
   if (
     typeof window !== "undefined" &&
     typeof document !== "undefined" &&
@@ -68,7 +78,7 @@ function deliverPatrolAlert(evt: SelfHostedPatrolAlertEvent) {
     window.Notification.permission === "granted"
   ) {
     try {
-      new window.Notification(evt.title, { body: evt.detail || evt.profile_name });
+      new window.Notification(evt.title, { body: detail });
     } catch {
       // ignore unsupported WebView notification errors
     }
@@ -78,16 +88,21 @@ function deliverPatrolAlert(evt: SelfHostedPatrolAlertEvent) {
 export async function refreshSelfHostedFleet(): Promise<SelfHostedFleetOverview | null> {
   const myGen = generation;
   const mySeq = ++refreshSeq;
-  if (!state.hydrated) {
-    state = { ...state, loading: true };
-    emit();
-  }
+  dirtyWhileHidden = false;
+  state = {
+    ...state,
+    loading: !state.hydrated,
+    refreshing: true,
+  };
+  emit();
   try {
     const overview = await api.getSelfHostedFleetOverview();
     if (myGen !== generation || mySeq !== refreshSeq) return null;
     state = {
       overview,
+      summary: summarizeFleetOverview(overview.items),
       loading: false,
+      refreshing: false,
       hydrated: true,
       error: null,
     };
@@ -98,6 +113,7 @@ export async function refreshSelfHostedFleet(): Promise<SelfHostedFleetOverview 
     state = {
       ...state,
       loading: false,
+      refreshing: false,
       hydrated: true,
       error: e instanceof Error ? e.message : String(e),
     };
@@ -107,13 +123,19 @@ export async function refreshSelfHostedFleet(): Promise<SelfHostedFleetOverview 
 }
 
 function scheduleRefresh() {
+  // Defer IPC refreshes while the main window is hidden to avoid background IPC chatter;
+  // flush once immediately when the window becomes visible again.
+  if (typeof document !== "undefined" && document.hidden) {
+    dirtyWhileHidden = true;
+    return;
+  }
   if (refreshDebounceTimer !== undefined) {
     window.clearTimeout(refreshDebounceTimer);
   }
   refreshDebounceTimer = window.setTimeout(() => {
     refreshDebounceTimer = undefined;
     void refreshSelfHostedFleet();
-  }, 120);
+  }, 220);
 }
 
 /**
@@ -125,9 +147,21 @@ export function initSelfHostedPatrolStore() {
   initialized = true;
   const current = ++generation;
 
+  if (typeof document !== "undefined") {
+    visibilityHandler = () => {
+      if (!document.hidden && dirtyWhileHidden && generation === current) {
+        dirtyWhileHidden = false;
+        void refreshSelfHostedFleet();
+      }
+    };
+    document.addEventListener("visibilitychange", visibilityHandler);
+  }
+
   const setup = async () => {
+    let stopAlert: (() => void) | null = null;
+    let stopUpdated: (() => void) | null = null;
     try {
-      const stopAlert = await api.onSelfHostedPatrolAlert((evt) => {
+      stopAlert = await api.onSelfHostedPatrolAlert((evt) => {
         if (generation === current) {
           deliverPatrolAlert(evt);
           scheduleRefresh();
@@ -137,20 +171,23 @@ export function initSelfHostedPatrolStore() {
         stopAlert();
         return;
       }
-      unlistenAlert = stopAlert;
 
-      const stopUpdated = await api.onSelfHostedPatrolUpdated(() => {
+      stopUpdated = await api.onSelfHostedPatrolUpdated(() => {
         if (generation === current) {
           scheduleRefresh();
         }
       });
       if (generation !== current) {
+        stopAlert();
         stopUpdated();
         return;
       }
+      unlistenAlert = stopAlert;
       unlistenUpdated = stopUpdated;
     } catch {
-      // Offline/non-Tauri test environments gracefully skip event registration
+      // Clean up partial subscription if the second listener fails in offline/test environments.
+      stopAlert?.();
+      stopUpdated?.();
     }
     if (generation === current) {
       void refreshSelfHostedFleet();
@@ -163,9 +200,14 @@ export function initSelfHostedPatrolStore() {
 export function disposeSelfHostedPatrolStore() {
   generation++;
   initialized = false;
+  dirtyWhileHidden = false;
   if (refreshDebounceTimer !== undefined) {
     window.clearTimeout(refreshDebounceTimer);
     refreshDebounceTimer = undefined;
+  }
+  if (visibilityHandler && typeof document !== "undefined") {
+    document.removeEventListener("visibilitychange", visibilityHandler);
+    visibilityHandler = null;
   }
   unlistenAlert?.();
   unlistenAlert = null;
@@ -174,7 +216,9 @@ export function disposeSelfHostedPatrolStore() {
   seenEventIds.clear();
   state = {
     overview: EMPTY_OVERVIEW,
+    summary: EMPTY_SUMMARY,
     loading: false,
+    refreshing: false,
     hydrated: false,
     error: null,
   };

@@ -55,7 +55,6 @@ import {
   initSelfHostedPatrolStore,
   useSelfHostedFleet,
 } from "./selfHostedPatrolStore";
-import { summarizeFleetOverview } from "./selfHosted";
 import {
   pushMemorySample,
   pushTrafficSample,
@@ -165,11 +164,8 @@ export default function App() {
   const [dismissedPort, dismissPort] = useState<string | null>(null);
   const [retryWithProxy, setRetryWithProxy] = useState<string | null>(null);
   const protection = useExitProtection(snapshot, nav === "exit");
-  const { overview: selfHostedFleet } = useSelfHostedFleet();
-  const selfHostedAttention = useMemo(
-    () => summarizeFleetOverview(selfHostedFleet.items).attention,
-    [selfHostedFleet.items],
-  );
+  const { summary: selfHostedSummary } = useSelfHostedFleet();
+  const selfHostedAttention = selfHostedSummary.attention;
   const [profiles, setProfiles] = useState<ProfileMeta[]>([]);
   const [overrides, setOverrides] = useState<OverrideLayer[]>([]);
   const [kernels, setKernels] = useState<KernelVersionRecord[]>([]);
@@ -852,7 +848,7 @@ export default function App() {
                     {item.icon}
                     {tr(item.label)}
                     {item.key === "proxies" && selfHostedAttention && (
-                      <span aria-label={tr("自建服务器存在异常")} className="size-1.5 rounded-full bg-[var(--ds-red)]" />
+                      <span role="img" aria-label={tr("自建服务器存在异常")} className="size-1.5 rounded-full bg-[var(--ds-red)]" />
                     )}
                     {item.key === "exit" && protection.attention && (
                       <span aria-label={tr("出口需要关注")} className="size-1.5 rounded-full bg-[var(--ds-amber)]" />

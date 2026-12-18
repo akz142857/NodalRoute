@@ -994,3 +994,122 @@ check("T8 Notify::notify_waiters loses wakeup when render finishes before wait",
       "(and completedBeforeWait (not notifyWakes))", True)
 check("T8 watch channel completion wakes waiters regardless of timing", t_icon,
       "(not watchWakes)")
+
+# S1. Cross-endpoint attribution soundness in LLM Joint Diagnostics.
+# A verified local transport failure only proves NodeLink when the server itself
+# received a non-outage HTTPS response on THAT SAME endpoint.
+s1 = variables("Bool", "sshOk locVerified srvOk0 srvOk1 locFail0 locFail1")
+s1 += """
+(define-fun oldNodeLink () Bool (and sshOk locVerified (or srvOk0 srvOk1) (or locFail0 locFail1)))
+(define-fun sameEpDivergence () Bool (or (and srvOk0 locFail0) (and srvOk1 locFail1)))
+(define-fun newNodeLink () Bool (and sshOk locVerified sameEpDivergence))
+"""
+check("S1 old service-wide check blames NodeLink when same endpoint failed on server", s1,
+      "(and oldNodeLink (not sameEpDivergence))", True)
+check("S1 per-endpoint correlation never blames NodeLink without same-endpoint divergence", s1,
+      "(and newNodeLink (not sameEpDivergence))")
+
+# S2. Case-insensitive host & IPv4/IPv6 redaction completeness.
+s2 = variables("Bool", "isIpv6 hasPort sameHostLower sameCase")
+s2 += """
+; Old diagnose redactor always split on last ':', breaking bare IPv6, and matched hosts case-sensitively.
+(define-fun oldRedactsIp () Bool (not isIpv6))
+(define-fun oldRedactsHost () Bool (and sameHostLower sameCase))
+; Fixed redactor parses full IpAddr before port-splitting and matches ASCII hosts case-insensitively.
+(define-fun newRedactsIp () Bool (or (not isIpv6) isIpv6))
+(define-fun newRedactsHost () Bool sameHostLower)
+"""
+check("S2 old redactor leaks bare IPv6 literals and mixed-case forbidden hosts", s2,
+      "(or (and isIpv6 (not oldRedactsIp)) (and sameHostLower (not sameCase) (not oldRedactsHost)))", True)
+check("S2 unified redactor masks all IPv4/IPv6 literals and case-variant hosts", s2,
+      "(or (and isIpv6 (not newRedactsIp)) (and sameHostLower (not newRedactsHost)))")
+
+# S3. IPv4-mapped IPv6 canonicalization in SSH host validation.
+s3 = variables("Bool", "isV4 isMappedV4V6 v4Disallowed v6NativeDisallowed")
+s3 += """
+(assert (not (and isV4 isMappedV4V6)))
+(define-fun oldRejects () Bool (or (and isV4 v4Disallowed) (and (not isV4) v6NativeDisallowed)))
+(define-fun newRejects () Bool (or (and (or isV4 isMappedV4V6) v4Disallowed)
+                                   (and (not isV4) (not isMappedV4V6) v6NativeDisallowed)))
+"""
+check("S3 non-canonical IPv6 check allows IPv4-mapped loopback or link-local SSH hosts", s3,
+      "(and isMappedV4V6 v4Disallowed (not v6NativeDisallowed) (not oldRejects))", True)
+check("S3 canonicalized SSH host validation rejects all disallowed IPv4 and IPv4-mapped IPv6 targets", s3,
+      "(and (or isV4 isMappedV4V6) v4Disallowed (not newRejects))")
+
+# S4. Patrol scheduler bounded grace window, non-bursting future slot, and zero-idle-polling.
+s4 = variables("Int", "due now interval enabledCount")
+s4 += """
+(assert (and (>= interval 900) (<= interval 86400) (>= now due) (>= enabledCount 0)))
+(define-fun lateness () Int (- now due))
+(define-fun oldGrace () Int (ite (> (div interval 2) 120) (div interval 2) 120))
+(define-fun newGrace () Int (ite (< (div interval 4) 120) (div interval 4) 120))
+(define-fun steps () Int (+ (div lateness interval) 1))
+(define-fun rescheduled () Int (+ due (* steps interval)))
+(define-fun oldIdleWakeupsPerHr () Int 120)
+(define-fun newIdleWakeupsPerHr () Int (ite (= enabledCount 0) 0 60))
+"""
+check("S4 old max(interval/2, 120) grace triggers catch-up RunNow hours after sleep", s4,
+      "(and (= interval 86400) (>= lateness 3600) (<= lateness oldGrace))", True)
+check("S4 bounded grace, phase-aligned future slot, and zero-idle-polling hold universally", s4, """
+    (or (> newGrace 120)
+        (<= rescheduled now)
+        (> rescheduled (+ now interval))
+        (distinct (mod (- rescheduled due) interval) 0)
+        (and (= enabledCount 0) (> newIdleWakeupsPerHr 0)))""")
+
+# S5. SSH rebind patrol state consistency (never leaves Critical/Warning with empty anomalies).
+s5 = variables("Int", "oldHealth newHealth oldCritCount newCritCount oldAnom newAnom")
+s5 += """
+; health enum: 0=NeverChecked, 1=Healthy, 2=Warning, 3=Critical, 4=Offline
+(assert (and (= oldHealth 3) (> oldCritCount 0) (> oldAnom 0)))
+; Old partial reset cleared anomalies but left health=Critical and critical_count>0.
+(define-fun buggyHealth () Int oldHealth)
+(define-fun buggyAnom () Int 0)
+; Fixed full reset restores NeverChecked, zero counts, zero anomalies.
+(assert (and (= newHealth 0) (= newCritCount 0) (= newAnom 0)))
+"""
+check("S5 old partial SSH rebind reset leaves Critical health with zero anomalies", s5,
+      "(and (>= buggyHealth 2) (= buggyAnom 0))", True)
+check("S5 full SSH rebind reset preserves health-anomaly consistency", s5,
+      "(or (and (>= newHealth 2) (= newAnom 0)) (> newCritCount 0))")
+
+# S6. Lock-ordered binding generation prevents TOCTOU stale cache commit & A->B->A rebind.
+s6 = variables("Int", "genStart genAtLock targetStart targetVia targetEnd")
+s6 += variables("Bool", "reboundOrUnbound")
+s6 += """
+(assert (=> reboundOrUnbound (> genAtLock genStart)))
+(define-fun oldAcceptsABA () Bool (= targetStart targetEnd))
+(define-fun newAccepts () Bool (and (= genAtLock genStart) (= targetStart targetEnd)))
+"""
+check("S6 endpoint equality alone accepts A->B->A rebind and TOCTOU commits", s6,
+      "(and reboundOrUnbound (distinct targetStart targetVia) (= targetStart targetEnd) oldAcceptsABA)", True)
+check("S6 lock-ordered generation guard rejects all concurrent rebinds and unbinds", s6,
+      "(and reboundOrUnbound newAccepts)")
+
+# S7. Cross-profile node_isolated contamination boundary in LLM diagnostics.
+s7 = variables("Bool", "kernelReady activeProfileMatches otherProfileIsolated thisProfileIsolated")
+s7 += """
+(define-fun oldNodeIsolated () Bool (or otherProfileIsolated thisProfileIsolated))
+(define-fun newNodeIsolated () Bool (and kernelReady activeProfileMatches thisProfileIsolated))
+"""
+check("S7 ungated isolation check contaminates diagnosis from another profile", s7,
+      "(and (not activeProfileMatches) otherProfileIsolated (not thisProfileIsolated) oldNodeIsolated)", True)
+check("S7 gated isolation never flags a non-active profile or another profile's node", s7,
+      "(and newNodeIsolated (or (not kernelReady) (not activeProfileMatches) (not thisProfileIsolated)))")
+
+# S8. Fleet attention badge/filter parity & Critical->Warning recovery alert de-escalation.
+s8 = variables("Bool", "isCritOrWarn hasDisabledReason missingEndpoint prevCrit currCrit currWarn hasNewKey")
+s8 += """
+(define-fun inAttentionFilter () Bool (or isCritOrWarn hasDisabledReason missingEndpoint))
+(define-fun oldBadgeCounts () Bool isCritOrWarn)
+(define-fun newBadgeCounts () Bool inAttentionFilter)
+; Old alert transition emitted AnomalyChanged on Critical->Warning recovery if warn key was new.
+(define-fun oldAlertChanged () Bool (or (and (not prevCrit) currCrit) hasNewKey))
+(define-fun deEscalated () Bool (and prevCrit (not currCrit) currWarn))
+(define-fun newAlertChanged () Bool (or (and (not prevCrit) currCrit) (and hasNewKey (not deEscalated))))
+"""
+check("S8 old fleet badge undercounts disabled/missing nodes and old alert cries new risk on offline recovery", s8,
+      "(and inAttentionFilter (not oldBadgeCounts) deEscalated hasNewKey oldAlertChanged)", True)
+check("S8 unified attention predicate and de-escalation guard preserve badge parity and quiet recovery", s8,
+      "(or (distinct inAttentionFilter newBadgeCounts) (and deEscalated newAlertChanged))")

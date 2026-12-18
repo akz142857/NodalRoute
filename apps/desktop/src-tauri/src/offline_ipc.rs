@@ -199,6 +199,9 @@ fn self_hosted_ipc_enforces_main_window_and_validates_ssh_parameters() {
             self_hosted::get_self_hosted_node_status,
             self_hosted::mark_self_hosted_node,
             self_hosted::unbind_self_hosted_node,
+            self_hosted::audit_self_hosted_node,
+            self_hosted::apply_self_hosted_hardening,
+            self_hosted::rollback_self_hosted_hardening,
             self_hosted::monitor_self_hosted_node,
             self_hosted::diagnose_self_hosted_llm,
             self_hosted::get_self_hosted_fleet_overview,
@@ -267,9 +270,30 @@ fn self_hosted_ipc_enforces_main_window_and_validates_ssh_parameters() {
     .unwrap();
     let pid = profile["id"].as_str().unwrap();
 
-    // Non-main window MUST be rejected on every self-hosted command (P0 + P1).
+    // Non-main window MUST be rejected on every self-hosted command (P0 + P1 + P2).
     let tray_err = call(&tray_win, "list_self_hosted_nodes", json!({"profileId": pid})).unwrap_err();
     assert_eq!(tray_err["stage"], "SchemaGuard");
+    let tray_audit = call(
+        &tray_win,
+        "audit_self_hosted_node",
+        json!({"profileId": pid, "nodeTag": "My-HY2"}),
+    )
+    .unwrap_err();
+    assert_eq!(tray_audit["stage"], "SchemaGuard");
+    let tray_apply = call(
+        &tray_win,
+        "apply_self_hosted_hardening",
+        json!({"planId": "plan-x", "confirm": true}),
+    )
+    .unwrap_err();
+    assert_eq!(tray_apply["stage"], "SchemaGuard");
+    let tray_rb = call(
+        &tray_win,
+        "rollback_self_hosted_hardening",
+        json!({"profileId": pid, "nodeTag": "My-HY2"}),
+    )
+    .unwrap_err();
+    assert_eq!(tray_rb["stage"], "SchemaGuard");
     let tray_mon = call(
         &tray_win,
         "monitor_self_hosted_node",

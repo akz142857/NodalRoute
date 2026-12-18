@@ -23,17 +23,19 @@ use core_model::{
     DiagnosisServerSummary, FailureStage, HardeningApplyResult, HardeningOutcomeStatus,
     HardeningPreview, HardeningRollbackResult, IsolationSummary, LlmServiceId,
     LocalProbeAttribution, LocalServiceProbeSnapshot, LocalTrustedCertPin,
-    PROJECT_LOCKED_SINGBOX_VERSION, PatrolAlertState, PatrolBatchItemOutcome, PatrolHealthStatus,
+    PROJECT_LOCKED_SINGBOX_VERSION, PatrolBatchItemOutcome, PatrolHealthStatus,
     PatrolHistoryEntry, PatrolTriggerKind, RemoteUpgradeAssessment, RouteError, RouteResult,
     RoutingMode, SelfHostedAuditReport, SelfHostedEndpoint, SelfHostedFleetNodeItem,
     SelfHostedFleetOverview, SelfHostedLlmDiagnosisReport, SelfHostedMonitorSample,
     SelfHostedNodeRecord, SelfHostedNodeStatus, SelfHostedPatrolAlertEvent,
     SelfHostedPatrolAlertKind, SelfHostedPatrolAllItemResult, SelfHostedPatrolAllReport,
-    SelfHostedPatrolPolicy, SelfHostedProtocol, ServerServiceProbeSnapshot, SshTargetConfig,
-    TrustedCertPin, TunState, normalize_sha256_hex, validate_backup_id,
+    SelfHostedPatrolNodeState, SelfHostedPatrolPolicy, SelfHostedProtocol,
+    ServerServiceProbeSnapshot, SshTargetConfig, TrustedCertPin, TunState, normalize_sha256_hex,
+    validate_backup_id,
 };
 #[cfg(test)]
 use core_model::ServiceStatusBoardReport;
+use futures_util::future::join_all;
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::{Mutex, Notify, Semaphore, broadcast};
@@ -52,7 +54,7 @@ use self::diagnose::{
 use self::monitor::{MonitorBaseline, evaluate_monitor_sample};
 use self::patrol::{
     ScheduleDecision, StoredPatrolRecord, compute_next_check_at, evaluate_alert_transition,
-    evaluate_schedule_slot, extract_offline_anomaly, extract_patrol_anomalies_from_audit,
+    evaluate_schedule_slot, extract_offline_anomaly_for, extract_patrol_anomalies_from_audit,
     push_bounded_history, sanitize_patrol_text, validate_patrol_interval_mins,
 };
 use self::scripts::{
@@ -352,6 +354,35 @@ fn validate_node_tag(node_tag: &str) -> RouteResult<&str> {
     Ok(trimmed)
 }
 
+fn parse_outbound_value(ob: &Value) -> Option<ResolvedOutbound> {
+    let ty = ob["type"].as_str()?;
+    if matches!(ty, "direct" | "block" | "dns" | "selector" | "urltest") {
+        return None;
+    }
+    let server = ob["server"].as_str().map(str::trim).filter(|s| !s.is_empty())?;
+    let port = ob["server_port"]
+        .as_u64()
+        .and_then(|v| u16::try_from(v).ok())
+        .filter(|&p| p > 0)?;
+    let sni = ob["tls"]["server_name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let protocol = SelfHostedProtocol::from_outbound_type(ty);
+    let has_salamander = ob
+        .pointer("/obfs/type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case("salamander"));
+    let outbound_insecure = ob["tls"]["insecure"] == true;
+    Some(ResolvedOutbound {
+        endpoint: SelfHostedEndpoint::new(protocol, server, port, sni),
+        raw_outbound: ob.clone(),
+        has_salamander,
+        outbound_insecure,
+    })
+}
+
 fn extract_outbound(compiled: &Value, node_tag: &str) -> RouteResult<ResolvedOutbound> {
     let obs = compiled["outbounds"]
         .as_array()
@@ -366,33 +397,11 @@ fn extract_outbound(compiled: &Value, node_tag: &str) -> RouteResult<ResolvedOut
     if matches!(ty, "direct" | "block" | "dns" | "selector" | "urltest") {
         return Err(schema_err("策略组或内置出站不能标记为自建节点。"));
     }
-    let server = ob["server"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| schema_err("该节点缺少服务器地址，无法绑定真实端点。"))?;
-    let port = ob["server_port"]
-        .as_u64()
-        .and_then(|v| u16::try_from(v).ok())
-        .filter(|&p| p > 0)
-        .ok_or_else(|| schema_err("该节点缺少有效的服务器端口，无法绑定真实端点。"))?;
-    let sni = ob["tls"]["server_name"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let protocol = SelfHostedProtocol::from_outbound_type(ty);
-    let has_salamander = ob
-        .pointer("/obfs/type")
-        .and_then(Value::as_str)
-        .is_some_and(|t| t.eq_ignore_ascii_case("salamander"));
-    let outbound_insecure = ob["tls"]["insecure"] == true;
-    Ok(ResolvedOutbound {
-        endpoint: SelfHostedEndpoint::new(protocol, server, port, sni),
-        raw_outbound: ob.clone(),
-        has_salamander,
-        outbound_insecure,
-    })
+    if ob["server"].as_str().map(str::trim).filter(|s| !s.is_empty()).is_none() {
+        return Err(schema_err("该节点缺少服务器地址，无法绑定真实端点。"));
+    }
+    parse_outbound_value(ob)
+        .ok_or_else(|| schema_err("该节点缺少有效的服务器端口，无法绑定真实端点。"))
 }
 
 fn find_outbound_by_endpoint(
@@ -404,48 +413,11 @@ fn find_outbound_by_endpoint(
         let Some(tag) = ob["tag"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
             continue;
         };
-        let Some(ty) = ob["type"].as_str() else {
+        let Some(resolved) = parse_outbound_value(ob) else {
             continue;
         };
-        if matches!(ty, "direct" | "block" | "dns" | "selector" | "urltest") {
-            continue;
-        }
-        let Some(server) = ob["server"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        let Some(port) = ob["server_port"]
-            .as_u64()
-            .and_then(|v| u16::try_from(v).ok())
-            .filter(|&p| p > 0)
-        else {
-            continue;
-        };
-        let protocol = SelfHostedProtocol::from_outbound_type(ty);
-        let sni = ob["tls"]["server_name"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let endpoint = SelfHostedEndpoint::new(protocol, server, port, sni);
-        if endpoint.matches_endpoint(target) {
-            let has_salamander = ob
-                .pointer("/obfs/type")
-                .and_then(Value::as_str)
-                .is_some_and(|t| t.eq_ignore_ascii_case("salamander"));
-            let outbound_insecure = ob["tls"]["insecure"] == true;
-            return Some((
-                tag.to_string(),
-                ResolvedOutbound {
-                    endpoint,
-                    raw_outbound: ob.clone(),
-                    has_salamander,
-                    outbound_insecure,
-                },
-            ));
+        if resolved.endpoint.matches_endpoint(target) {
+            return Some((tag.to_string(), resolved));
         }
     }
     None
@@ -509,7 +481,10 @@ pub(crate) fn cleanup_profile_records_locked(
             }
         }
         if patrol_changed {
-            vault::save_json_atomic(&guard.paths.self_hosted_patrol, &guard.self_hosted_patrol)?;
+            vault::save_json_compact_atomic(
+                &guard.paths.self_hosted_patrol,
+                &guard.self_hosted_patrol,
+            )?;
         }
     }
     Ok(removed_ids)
@@ -538,8 +513,8 @@ impl Orchestrator {
         node_tag: &str,
     ) -> RouteResult<ResolvedOutbound> {
         let tag = validate_node_tag(node_tag)?;
-        let compiled = self.preview_compile(profile_id).await?;
-        extract_outbound(&compiled.compiled_json, tag)
+        let compiled = self.preview_compile_cached(profile_id).await?;
+        extract_outbound(&compiled.output().compiled_json, tag)
     }
 
     /// Lists all locally persisted self-hosted node bindings for a specific profile.
@@ -601,8 +576,8 @@ impl Orchestrator {
         };
         let resolved = self.resolve_profile_outbound(profile_id, &tag).await?;
 
-        let _op = self.op_lock.lock().await;
         let (record, ssh_changed) = {
+            let _op = self.op_lock.lock().await;
             let mut guard = self.data.write().await;
             guard.profile(profile_id)?;
             let now = Utc::now();
@@ -640,32 +615,22 @@ impl Orchestrator {
             vault::save_json_atomic(&guard.paths.self_hosted_nodes, &records)?;
             guard.self_hosted_records = records;
 
-            // Safely auto-disable periodic patrol and clear old SSH host state on SSH rebind.
+            // Safely auto-disable periodic patrol and completely reset prior-host patrol state on SSH rebind
+            // so stale `health`, anomaly counts, or old-host history never bleed onto the new SSH server.
             if ssh_changed
                 && let Some(entry) = guard.self_hosted_patrol.entries.get_mut(&saved.id)
             {
-                if entry.policy.enabled {
-                    entry.policy.enabled = false;
-                    entry.policy.disabled_reason = Some("ssh_rebound".into());
-                    entry.policy.updated_at = Some(now);
-                    entry.policy.revision = entry.policy.revision.saturating_add(1);
-                }
-                entry.state.next_check_at = None;
-                entry.state.alert_state = PatrolAlertState::default();
-                entry.state.active_anomalies.clear();
-                entry.state.last_error = None;
-                entry.state.sing_box_version = None;
-                entry.state.binary_path = None;
-                entry.state.unit_active_state = None;
-                entry.state.inbound_port_listening = None;
-                entry.state.cert_days_until_expiry = None;
-                entry.state.cert_fingerprint_drifted = false;
-                vault::save_json_atomic(&guard.paths.self_hosted_patrol, &guard.self_hosted_patrol)?;
+                entry.disable_for_reason("ssh_rebound", now);
+                entry.state = SelfHostedPatrolNodeState::default();
+                vault::save_json_compact_atomic(
+                    &guard.paths.self_hosted_patrol,
+                    &guard.self_hosted_patrol,
+                )?;
             }
             (saved, ssh_changed)
         };
 
-        // Invalidate cached audit/plan/monitor baseline and bump binding generation whenever mark or SSH changes.
+        // Invalidate cached audit/plan/pin/monitor baseline and bump binding generation on SSH change.
         if ssh_changed {
             self.self_hosted.bump_binding_generation(&record.id);
         }
@@ -675,6 +640,11 @@ impl Orchestrator {
             .lock()
             .await
             .remove(&record.id);
+        self.self_hosted
+            .pending_pins
+            .lock()
+            .await
+            .retain(|_, p| p.binding_id != record.id);
         self.self_hosted
             .pending_plans
             .lock()
@@ -728,7 +698,7 @@ impl Orchestrator {
                 }
             }
             if patrol_changed {
-                vault::save_json_atomic(
+                vault::save_json_compact_atomic(
                     &guard.paths.self_hosted_patrol,
                     &guard.self_hosted_patrol,
                 )?;
@@ -819,13 +789,23 @@ impl Orchestrator {
             ));
         }
 
-        self.self_hosted.audits.lock().await.insert(
-            binding.id.clone(),
-            CachedAudit {
-                report: report.clone(),
-                ssh_target,
-            },
-        );
+        // Re-verify generation INSIDE the audits lock so concurrent unbind/rebind
+        // (which bumps generation BEFORE removing from `audits`) cannot suffer TOCTOU.
+        {
+            let mut audits = self.self_hosted.audits.lock().await;
+            if self.self_hosted.binding_generation(&binding.id) != gen_before {
+                return Err(schema_err(
+                    "体检期间该自建节点的绑定、真实端点或 SSH 目标已变更，已丢弃过期结果。",
+                ));
+            }
+            audits.insert(
+                binding.id.clone(),
+                CachedAudit {
+                    report: report.clone(),
+                    ssh_target,
+                },
+            );
+        }
         let _ = self.self_hosted.patrol_updates_tx.send(());
         Ok(report)
     }
@@ -1114,9 +1094,9 @@ impl Orchestrator {
                 .is_some_and(|k| k.profile_id == profile_id)
         };
 
-        // Recompute requires_certificate_probe cleanly via offline preview compile.
-        if let Ok(compiled) = self.preview_compile(profile_id).await {
-            let requires_probe = pinning::required(&compiled.compiled_json);
+        // Recompute requires_certificate_probe cleanly via zero-copy cached compile.
+        if let Ok(compiled) = self.preview_compile_cached(profile_id).await {
+            let requires_probe = pinning::required(&compiled.output().compiled_json);
             let _op = self.op_lock.lock().await;
             let mut guard = self.data.write().await;
             let _ = guard.edit_profile(profile_id, |p| {
@@ -1715,6 +1695,7 @@ impl Orchestrator {
         // Serialize per-binding monitor calls so overlapping requests never corrupt counter baselines.
         let binding_lock = self.monitor_lock_for(&binding.id).await;
         let _guard = binding_lock.lock().await;
+        let gen_before = self.self_hosted.binding_generation(&binding.id);
 
         // Re-verify binding, real endpoint, and SSH target AFTER acquiring the lock so a queued
         // request never executes an outdated SSH target or unbound node.
@@ -1749,15 +1730,16 @@ impl Orchestrator {
             })
             .await?;
 
-        // Re-verify binding, real endpoint, and SSH target AFTER SSH completes so a stale sample
-        // never overwrites baselines or returns data from an outdated SSH host/endpoint.
+        // Re-verify binding generation, real endpoint, and SSH target AFTER SSH completes so a
+        // stale sample (including A->B->A rebinds) never overwrites baselines or returns stale data.
         let (post_resolved, post_binding, post_ssh) = self
             .require_bound_ssh(profile_id, &tag)
             .await
             .map_err(|_| {
                 schema_err("监控采样期间该自建节点已解绑或 SSH 绑定已移除，已丢弃过期样本。")
             })?;
-        if post_binding.id != binding.id
+        if self.self_hosted.binding_generation(&binding.id) != gen_before
+            || post_binding.id != binding.id
             || post_ssh != ssh_target
             || !post_resolved.endpoint.matches_endpoint(&resolved.endpoint)
         {
@@ -1788,11 +1770,18 @@ impl Orchestrator {
             Utc::now(),
         )?;
 
-        let mut baselines = self.self_hosted.monitor_baselines.lock().await;
-        if let Some(base) = next_baseline {
-            baselines.insert(binding.id, base);
-        } else {
-            baselines.remove(&binding.id);
+        {
+            let mut baselines = self.self_hosted.monitor_baselines.lock().await;
+            if self.self_hosted.binding_generation(&binding.id) != gen_before {
+                return Err(schema_err(
+                    "监控采样期间该自建节点的绑定、真实端点或 SSH 目标已变更，已丢弃过期样本。",
+                ));
+            }
+            if let Some(base) = next_baseline {
+                baselines.insert(binding.id, base);
+            } else {
+                baselines.remove(&binding.id);
+            }
         }
 
         Ok(sample)
@@ -1822,6 +1811,7 @@ impl Orchestrator {
         }
 
         let checked_at = Utc::now();
+        let gen_before = self.self_hosted.binding_generation(&binding.id);
         let eval_route_before = self.data.read().await.eval_route;
         let expected_family = match resolved.endpoint.protocol {
             SelfHostedProtocol::Hysteria2 => "udp",
@@ -1864,7 +1854,8 @@ impl Orchestrator {
             .map_err(|_| {
                 schema_err("联合诊断期间该自建节点已解绑或 SSH 绑定已移除，已丢弃过期结果。")
             })?;
-        if post_binding.id != binding.id
+        if self.self_hosted.binding_generation(&binding.id) != gen_before
+            || post_binding.id != binding.id
             || post_ssh != ssh_target
             || !post_resolved.endpoint.matches_endpoint(&resolved.endpoint)
         {
@@ -2004,8 +1995,17 @@ impl Orchestrator {
             } else {
                 data.snapshot.kernel_ready
             };
-            let node_isolated = data.snapshot.isolated_nodes.iter().any(|n| n == node_tag)
-                || data.snapshot.tun_isolated_nodes.iter().any(|n| n == node_tag);
+            // Only read isolation state for THIS running profile & active transport path so an
+            // identically-named node isolated in a different profile never triggers a false NodeLink verdict.
+            let node_isolated = if kernel_ready && active_profile_matches {
+                if via_tun {
+                    data.snapshot.tun_isolated_nodes.iter().any(|n| n == node_tag)
+                } else {
+                    data.snapshot.isolated_nodes.iter().any(|n| n == node_tag)
+                }
+            } else {
+                false
+            };
             let proxy_port = if kernel_ready {
                 data.proxy_port()
             } else {
@@ -2203,12 +2203,16 @@ impl Orchestrator {
             return (local_context, map);
         }
 
-        // Verify the RUNNING sing-box config JSON directly and ensure `node_tag` in the running
-        // kernel resolves to the EXACT currently bound real endpoint (protocol, server, port),
-        // not merely the same tag name.
-        let running_doc = std::fs::read_to_string(&running_config_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+        // Verify the RUNNING sing-box config JSON off the Tokio worker thread (rejecting symlinks)
+        // and ensure `node_tag` resolves to the EXACT currently bound real endpoint.
+        let running_doc = tokio::task::spawn_blocking(move || {
+            vault::reject_symlink(&running_config_path).ok()?;
+            let raw = std::fs::read_to_string(&running_config_path).ok()?;
+            serde_json::from_str::<Value>(&raw).ok()
+        })
+        .await
+        .ok()
+        .flatten();
         let Some(running_doc) = running_doc else {
             let map = LlmServiceId::ALL
                 .into_iter()
@@ -2362,39 +2366,27 @@ impl Orchestrator {
                 let identity_changed = match found {
                     None => true,
                     Some((ref tag, ref resolved)) => {
-                        if let Some(entry) = guard.self_hosted_patrol.entries.get(&rec.id) {
-                            let tag_changed = entry
-                                .policy
-                                .bound_node_tag
-                                .as_deref()
-                                .is_some_and(|t| t != tag);
-                            let sni_changed = entry
-                                .policy
-                                .bound_endpoint
-                                .as_ref()
-                                .is_some_and(|ep| ep.sni != resolved.endpoint.sni);
-                            tag_changed || sni_changed
-                        } else {
-                            false
-                        }
+                        let entry = guard.self_hosted_patrol.entries.get(&rec.id);
+                        let expected_tag = entry
+                            .and_then(|e| e.policy.bound_node_tag.as_deref())
+                            .unwrap_or(rec.last_node_tag.as_str());
+                        let expected_sni = entry
+                            .and_then(|e| e.policy.bound_endpoint.as_ref())
+                            .map_or(&rec.endpoint.sni, |ep| &ep.sni);
+                        expected_tag != tag || expected_sni != &resolved.endpoint.sni
                     }
                 };
                 if identity_changed {
                     bumped_ids.push(rec.id.clone());
                     if let Some(entry) = guard.self_hosted_patrol.entries.get_mut(&rec.id)
-                        && (entry.policy.enabled || entry.state.next_check_at.is_some())
+                        && entry.disable_for_reason("subscription_node_changed", now)
                     {
-                        entry.policy.enabled = false;
-                        entry.policy.disabled_reason = Some("subscription_node_changed".into());
-                        entry.policy.updated_at = Some(now);
-                        entry.policy.revision = entry.policy.revision.saturating_add(1);
-                        entry.state.next_check_at = None;
                         changed = true;
                     }
                 }
             }
             if changed {
-                let _ = vault::save_json_atomic(
+                let _ = vault::save_json_compact_atomic(
                     &guard.paths.self_hosted_patrol,
                     &guard.self_hosted_patrol,
                 );
@@ -2403,6 +2395,17 @@ impl Orchestrator {
         for id in &bumped_ids {
             self.self_hosted.bump_binding_generation(id);
             self.self_hosted.audits.lock().await.remove(id);
+            self.self_hosted.monitor_baselines.lock().await.remove(id);
+            self.self_hosted
+                .pending_pins
+                .lock()
+                .await
+                .retain(|_, p| p.binding_id != *id);
+            self.self_hosted
+                .pending_plans
+                .lock()
+                .await
+                .retain(|_, p| p.binding_id != *id);
         }
         if !bumped_ids.is_empty() {
             let _ = self.self_hosted.patrol_updates_tx.send(());
@@ -2432,19 +2435,14 @@ impl Orchestrator {
             let mut changed = false;
             for id in binding_ids {
                 if let Some(entry) = guard.self_hosted_patrol.entries.get_mut(&id)
-                    && (entry.policy.enabled || entry.state.next_check_at.is_some())
+                    && entry.disable_for_reason(reason, now)
                 {
-                    entry.policy.enabled = false;
-                    entry.policy.disabled_reason = Some(reason.to_string());
-                    entry.policy.updated_at = Some(now);
-                    entry.policy.revision = entry.policy.revision.saturating_add(1);
-                    entry.state.next_check_at = None;
                     bumped_ids.push(id);
                     changed = true;
                 }
             }
             if changed {
-                let _ = vault::save_json_atomic(
+                let _ = vault::save_json_compact_atomic(
                     &guard.paths.self_hosted_patrol,
                     &guard.self_hosted_patrol,
                 );
@@ -2521,26 +2519,46 @@ impl Orchestrator {
             )
         };
 
-        let mut compiled_by_profile: HashMap<String, Value> = HashMap::new();
-        for rec in &records {
-            if !compiled_by_profile.contains_key(&rec.profile_id)
-                && profile_names.contains_key(&rec.profile_id)
-                && let Ok(out) = self.preview_compile(&rec.profile_id).await
-            {
-                compiled_by_profile.insert(rec.profile_id.clone(), out.compiled_json);
-            }
-        }
+        // Resolve distinct profiles concurrently via zero-copy `preview_compile_cached`.
+        let distinct_profiles: Vec<String> = {
+            let mut seen = HashSet::new();
+            records
+                .iter()
+                .filter(|r| profile_names.contains_key(&r.profile_id))
+                .filter(|r| seen.insert(r.profile_id.clone()))
+                .map(|r| r.profile_id.clone())
+                .collect()
+        };
+        let compiled_by_profile: HashMap<String, Arc<_>> = join_all(
+            distinct_profiles
+                .into_iter()
+                .map(|pid| async move {
+                    let out = self.preview_compile_cached(&pid).await.ok();
+                    (pid, out)
+                }),
+        )
+        .await
+        .into_iter()
+        .filter_map(|(pid, out)| out.map(|arc| (pid, arc)))
+        .collect();
 
+        // Only surface cached audit versions whose SSH target still matches the binding's current SSH.
         let cached_versions: HashMap<String, String> = {
             let audits = self.self_hosted.audits.lock().await;
-            audits
+            records
                 .iter()
-                .filter_map(|(id, c)| {
+                .filter_map(|rec| {
+                    let c = audits.get(&rec.id)?;
+                    if rec.ssh.as_ref() != Some(&c.ssh_target)
+                        || !c.report.endpoint.matches_endpoint(&rec.endpoint)
+                    {
+                        return None;
+                    }
                     c.report
                         .version
                         .sing_box_version
                         .as_ref()
-                        .map(|v| (id.clone(), v.clone()))
+                        .map(|v| (rec.id.clone(), v.clone()))
                 })
                 .collect()
         };
@@ -2553,7 +2571,9 @@ impl Orchestrator {
                     .get(&rec.profile_id)
                     .cloned()
                     .unwrap_or_else(|| rec.profile_id.clone());
-                let compiled = compiled_by_profile.get(&rec.profile_id);
+                let compiled = compiled_by_profile
+                    .get(&rec.profile_id)
+                    .map(|a| &a.output().compiled_json);
                 let stored = patrol_entries.get(&rec.id);
                 let cached_ver = cached_versions.get(&rec.id).map(String::as_str);
                 self.build_fleet_item(
@@ -2601,10 +2621,7 @@ impl Orchestrator {
         };
 
         let compiled = if profile_exists {
-            self.preview_compile(&binding.profile_id)
-                .await
-                .ok()
-                .map(|o| o.compiled_json)
+            self.preview_compile_cached(&binding.profile_id).await.ok()
         } else {
             None
         };
@@ -2614,6 +2631,10 @@ impl Orchestrator {
             .lock()
             .await
             .get(binding_id)
+            .filter(|c| {
+                binding.ssh.as_ref() == Some(&c.ssh_target)
+                    && c.report.endpoint.matches_endpoint(&binding.endpoint)
+            })
             .and_then(|c| c.report.version.sing_box_version.clone());
 
         Ok(self.build_fleet_item(
@@ -2621,7 +2642,7 @@ impl Orchestrator {
             profile_name,
             profile_exists,
             active_profile_id.as_deref(),
-            compiled.as_ref(),
+            compiled.as_ref().map(|a| &a.output().compiled_json),
             stored.as_ref(),
             cached_ver.as_deref(),
         ))
@@ -2665,11 +2686,12 @@ impl Orchestrator {
                     "定期巡检仅支持 Shadowsocks 2022（TCP）与 Hysteria2（UDP）自建节点。",
                 ));
             }
-            let compiled = self.preview_compile(&binding.profile_id).await?;
-            let (tag, resolved) = find_outbound_by_endpoint(&compiled.compiled_json, &binding.endpoint)
-                .ok_or_else(|| {
-                    schema_err("当前订阅配置中已不存在该自建节点端点，无法启用定期巡检。")
-                })?;
+            let compiled = self.preview_compile_cached(&binding.profile_id).await?;
+            let (tag, resolved) =
+                find_outbound_by_endpoint(&compiled.output().compiled_json, &binding.endpoint)
+                    .ok_or_else(|| {
+                        schema_err("当前订阅配置中已不存在该自建节点端点，无法启用定期巡检。")
+                    })?;
             Some((tag, resolved.endpoint, ssh))
         } else {
             None
@@ -2712,15 +2734,23 @@ impl Orchestrator {
                     .entries
                     .entry(bid.to_string())
                     .or_default();
+                let was_enabled = entry.policy.enabled;
                 entry.policy.enabled = false;
                 entry.policy.interval_mins = interval_mins;
-                entry.policy.disabled_reason = None;
+                // Only clear `disabled_reason` when transitioning from enabled -> disabled by user;
+                // changing the interval dropdown while already auto-disabled preserves the warning.
+                if was_enabled {
+                    entry.policy.disabled_reason = None;
+                }
                 entry.policy.updated_at = Some(now);
                 entry.policy.revision = entry.policy.revision.saturating_add(1);
                 entry.state.next_check_at = None;
             }
 
-            vault::save_json_atomic(&guard.paths.self_hosted_patrol, &guard.self_hosted_patrol)?;
+            vault::save_json_compact_atomic(
+                &guard.paths.self_hosted_patrol,
+                &guard.self_hosted_patrol,
+            )?;
         }
 
         self.self_hosted.patrol_trigger.notify_one();
@@ -2994,10 +3024,10 @@ impl Orchestrator {
         }
 
         // Verify the real endpoint is still present in the local profile before touching SSH.
-        let compiled_before = self.preview_compile(&binding.profile_id).await.ok();
+        let compiled_before = self.preview_compile_cached(&binding.profile_id).await.ok();
         let matched_before = compiled_before
             .as_ref()
-            .and_then(|c| find_outbound_by_endpoint(&c.compiled_json, &binding.endpoint));
+            .and_then(|c| find_outbound_by_endpoint(&c.output().compiled_json, &binding.endpoint));
         let Some((node_tag, resolved_before)) = matched_before else {
             if trigger == PatrolTriggerKind::Scheduled {
                 self.auto_disable_binding_patrol(
@@ -3178,7 +3208,20 @@ impl Orchestrator {
                         entry.state.inbound_port_listening = monitor_sample
                             .as_ref()
                             .and_then(|m| m.process.inbound_port_listening)
-                            .or(Some(report.listeners.matched_inbound.is_some()));
+                            .or_else(|| {
+                                let family = match current_binding.endpoint.protocol {
+                                    SelfHostedProtocol::Hysteria2 => "udp",
+                                    SelfHostedProtocol::Shadowsocks => "tcp",
+                                    SelfHostedProtocol::Other => "",
+                                };
+                                (!family.is_empty() && !report.listeners.listening_ports.is_empty())
+                                    .then(|| {
+                                        report.listeners.listening_ports.iter().any(|lp| {
+                                            lp.port == current_binding.endpoint.server_port
+                                                && lp.proto.eq_ignore_ascii_case(family)
+                                        })
+                                    })
+                            });
                         entry.state.cert_days_until_expiry = if report.tls.applicable {
                             report.tls.days_until_expiry
                         } else {
@@ -3200,7 +3243,7 @@ impl Orchestrator {
                     }
                     Err(err) => {
                         let safe_err = sanitize_patrol_text(&err.message, &forbidden_hosts, 200);
-                        let (h, anoms) = extract_offline_anomaly(&safe_err);
+                        let (h, anoms) = extract_offline_anomaly_for(&safe_err, &forbidden_hosts);
                         entry.state.unit_active_state = None;
                         entry.state.inbound_port_listening = None;
                         entry.state.cert_fingerprint_drifted = false;
@@ -3250,16 +3293,12 @@ impl Orchestrator {
                 };
                 push_bounded_history(&mut entry.state, history_entry);
 
-                vault::save_json_atomic(
+                vault::save_json_compact_atomic(
                     &guard.paths.self_hosted_patrol,
                     &guard.self_hosted_patrol,
                 )?;
 
                 let event = alert_kind.map(|kind| {
-                    let ssh_label = format!(
-                        "{}@{}:{}",
-                        ssh_target.user, ssh_target.host, ssh_target.port
-                    );
                     let (title, detail) = match kind {
                         SelfHostedPatrolAlertKind::AnomalyDetected => (
                             if health == PatrolHealthStatus::Warning {
@@ -3295,7 +3334,8 @@ impl Orchestrator {
                         profile_id: binding.profile_id.clone(),
                         profile_name: profile_name.clone(),
                         node_tag: node_tag.clone(),
-                        ssh_label,
+                        // Never broadcast raw `user@host:port` over the event bus; keep wire field empty.
+                        ssh_label: String::new(),
                         health,
                         title,
                         detail: sanitize_patrol_text(&detail, &forbidden_hosts, 240),
@@ -3307,16 +3347,17 @@ impl Orchestrator {
                 (event, cache_audit)
             };
 
-            if let Some(report) = cache_audit
-                && self.self_hosted.binding_generation(&ctx.binding_id) == ctx.generation
-            {
-                self.self_hosted.audits.lock().await.insert(
-                    binding.id.clone(),
-                    CachedAudit {
-                        report,
-                        ssh_target,
-                    },
-                );
+            if let Some(report) = cache_audit {
+                let mut audits = self.self_hosted.audits.lock().await;
+                if self.self_hosted.binding_generation(&ctx.binding_id) == ctx.generation {
+                    audits.insert(
+                        binding.id.clone(),
+                        CachedAudit {
+                            report,
+                            ssh_target,
+                        },
+                    );
+                }
             }
 
             event
@@ -3383,10 +3424,12 @@ impl Orchestrator {
         if !self.check_patrol_state(ctx).await {
             return false;
         }
-        let compiled = self.preview_compile(&ctx.profile_id).await.ok();
+        let compiled = self.preview_compile_cached(&ctx.profile_id).await.ok();
         let subscription_ok = compiled
             .as_ref()
-            .and_then(|c| find_outbound_by_endpoint(&c.compiled_json, &ctx.binding_endpoint))
+            .and_then(|c| {
+                find_outbound_by_endpoint(&c.output().compiled_json, &ctx.binding_endpoint)
+            })
             .is_some_and(|(tag, resolved)| {
                 tag == ctx.node_tag && resolved.endpoint.sni == ctx.resolved_endpoint.sni
             });
@@ -3415,21 +3458,57 @@ impl Orchestrator {
             && entry.policy.enabled
             && entry.policy.revision == expected_revision
         {
-            entry.policy.enabled = false;
-            entry.policy.disabled_reason = Some(reason.to_string());
-            entry.policy.updated_at = Some(Utc::now());
-            entry.policy.revision = entry.policy.revision.saturating_add(1);
-            entry.state.next_check_at = None;
-            let _ =
-                vault::save_json_atomic(&guard.paths.self_hosted_patrol, &guard.self_hosted_patrol);
+            entry.disable_for_reason(reason, Utc::now());
+            let _ = vault::save_json_compact_atomic(
+                &guard.paths.self_hosted_patrol,
+                &guard.self_hosted_patrol,
+            );
             let _ = self.self_hosted.patrol_updates_tx.send(());
         }
     }
 
     /// Executes one scheduler evaluation pass at timestamp `now`:
+    /// - Fast-exits under a read lock (zero `op_lock` contention, zero disk writes) when nothing is due.
     /// - Skips any missed intervals cleanly without firing catch-up bursts.
     /// - Runs due enabled nodes without overlapping concurrent patrols or hammering the same SSH server.
     pub(crate) async fn run_scheduled_patrol_tick(&self, now: DateTime<Utc>) -> usize {
+        // Lock-free fast check: avoid acquiring global `op_lock` + `data.write()` unless at least
+        // one enabled binding is due, missed, or has drifted from its record.
+        let needs_write = {
+            let guard = self.data.read().await;
+            guard.self_hosted_patrol.entries.iter().any(|(bid, entry)| {
+                if !entry.policy.enabled {
+                    return false;
+                }
+                let Some(rec) = guard.self_hosted_records.iter().find(|r| &r.id == bid) else {
+                    return true;
+                };
+                let Some(ref ssh) = rec.ssh else {
+                    return true;
+                };
+                if entry.policy.bound_ssh.as_ref() != Some(ssh)
+                    || entry
+                        .policy
+                        .bound_endpoint
+                        .as_ref()
+                        .is_none_or(|ep| !ep.matches_endpoint(&rec.endpoint))
+                {
+                    return true;
+                }
+                !matches!(
+                    evaluate_schedule_slot(
+                        entry.state.next_check_at,
+                        entry.policy.interval_mins,
+                        now
+                    ),
+                    ScheduleDecision::NotDue
+                )
+            })
+        };
+        if !needs_write {
+            return 0;
+        }
+
         let mut due_by_server: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut skipped_any = false;
         let mut reserved_any = false;
@@ -3448,20 +3527,12 @@ impl Orchestrator {
                     continue;
                 }
                 let Some(rec) = records_by_id.get(binding_id) else {
-                    entry.policy.enabled = false;
-                    entry.policy.disabled_reason = Some("binding_removed".into());
-                    entry.policy.updated_at = Some(now);
-                    entry.policy.revision = entry.policy.revision.saturating_add(1);
-                    entry.state.next_check_at = None;
+                    entry.disable_for_reason("binding_removed", now);
                     skipped_any = true;
                     continue;
                 };
                 let Some(ref ssh) = rec.ssh else {
-                    entry.policy.enabled = false;
-                    entry.policy.disabled_reason = Some("ssh_unbound".into());
-                    entry.policy.updated_at = Some(now);
-                    entry.policy.revision = entry.policy.revision.saturating_add(1);
-                    entry.state.next_check_at = None;
+                    entry.disable_for_reason("ssh_unbound", now);
                     skipped_any = true;
                     continue;
                 };
@@ -3472,11 +3543,7 @@ impl Orchestrator {
                         .as_ref()
                         .is_none_or(|ep| !ep.matches_endpoint(&rec.endpoint))
                 {
-                    entry.policy.enabled = false;
-                    entry.policy.disabled_reason = Some("binding_changed".into());
-                    entry.policy.updated_at = Some(now);
-                    entry.policy.revision = entry.policy.revision.saturating_add(1);
-                    entry.state.next_check_at = None;
+                    entry.disable_for_reason("binding_changed", now);
                     skipped_any = true;
                     continue;
                 }
@@ -3507,7 +3574,7 @@ impl Orchestrator {
             }
 
             if skipped_any || reserved_any {
-                let _ = vault::save_json_atomic(
+                let _ = vault::save_json_compact_atomic(
                     &guard.paths.self_hosted_patrol,
                     &guard.self_hosted_patrol,
                 );
@@ -3545,30 +3612,53 @@ impl Orchestrator {
         scheduled_count
     }
 
+    /// Computes how long the periodic patrol scheduler should sleep before its next check.
+    /// Returns `None` when zero bindings have periodic patrol enabled (zero-idle-polling:
+    /// parks completely on `patrol_trigger` with 0 wakeups/hour and 0 lock acquisitions).
+    async fn next_patrol_sleep_duration(&self) -> Option<Duration> {
+        let now = Utc::now();
+        let guard = self.data.read().await;
+        let mut earliest: Option<DateTime<Utc>> = None;
+        let mut any_enabled = false;
+        for entry in guard.self_hosted_patrol.entries.values() {
+            if !entry.policy.enabled {
+                continue;
+            }
+            any_enabled = true;
+            match entry.state.next_check_at {
+                Some(due) => {
+                    earliest = Some(earliest.map_or(due, |cur| cur.min(due)));
+                }
+                None => return Some(Duration::from_secs(1)),
+            }
+        }
+        if !any_enabled {
+            return None;
+        }
+        let secs = earliest
+            .map(|due| (due - now).num_seconds().clamp(1, 60))
+            .unwrap_or(30);
+        Some(Duration::from_secs(secs as u64))
+    }
+
     /// Spawns the app-lifetime periodic read-only self-hosted security patrol loop.
-    /// Does ZERO SSH work when no bindings have patrol enabled.
+    /// Strictly zero-idle-polling: parks completely when no bindings have patrol enabled,
+    /// and otherwise sleeps until the next due slot (capped at 60s to detect system sleep/wake).
     pub fn spawn_self_hosted_patrol_scheduler(&self) -> tokio::task::JoinHandle<()> {
         let orch = self.clone();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(30));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            // Consume immediate tick at t=0 so app startup never fires SSH automatically.
-            interval.tick().await;
             loop {
-                tokio::select! {
-                    _ = interval.tick() => {}
-                    _ = orch.self_hosted.patrol_trigger.notified() => {}
-                }
-                let has_enabled = {
-                    let guard = orch.data.read().await;
-                    guard
-                        .self_hosted_patrol
-                        .entries
-                        .values()
-                        .any(|e| e.policy.enabled)
-                };
-                if !has_enabled {
-                    continue;
+                match orch.next_patrol_sleep_duration().await {
+                    None => {
+                        orch.self_hosted.patrol_trigger.notified().await;
+                        continue;
+                    }
+                    Some(wait) => {
+                        tokio::select! {
+                            _ = tokio::time::sleep(wait) => {}
+                            _ = orch.self_hosted.patrol_trigger.notified() => {}
+                        }
+                    }
                 }
                 let _ = orch.run_scheduled_patrol_tick(Utc::now()).await;
             }
@@ -3585,6 +3675,14 @@ impl Orchestrator {
         refresh_audit: bool,
     ) -> RouteResult<RemoteUpgradeAssessment> {
         let tag = validate_node_tag(node_tag)?.to_string();
+        let audit_report = if refresh_audit {
+            Some(self.audit_self_hosted_node(profile_id, &tag).await?)
+        } else {
+            None
+        };
+
+        // Read binding & co-hosted counts AFTER any optional refresh_audit so assessment reflects
+        // the latest binding state and freshly cached audit snapshot.
         let resolved = self.resolve_profile_outbound(profile_id, &tag).await?;
         let (binding, co_hosted_bindings_count, persisted_ver, persisted_bin) = {
             let guard = self.data.read().await;
@@ -3613,17 +3711,18 @@ impl Orchestrator {
             )
         };
 
-        let audit_report = if refresh_audit {
-            Some(self.audit_self_hosted_node(profile_id, &tag).await?)
-        } else {
-            let audits = self.self_hosted.audits.lock().await;
-            audits
-                .get(&binding.id)
-                .filter(|c| {
-                    binding.ssh.as_ref() == Some(&c.ssh_target)
-                        && c.report.endpoint.matches_endpoint(&resolved.endpoint)
-                })
-                .map(|c| c.report.clone())
+        let audit_report = match audit_report {
+            Some(fresh) => Some(fresh),
+            None => {
+                let audits = self.self_hosted.audits.lock().await;
+                audits
+                    .get(&binding.id)
+                    .filter(|c| {
+                        binding.ssh.as_ref() == Some(&c.ssh_target)
+                            && c.report.endpoint.matches_endpoint(&resolved.endpoint)
+                    })
+                    .map(|c| c.report.clone())
+            }
         };
 
         Ok(build_remote_upgrade_assessment(

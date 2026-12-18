@@ -885,9 +885,9 @@ fn p1_readonly_ssh_commands_and_embedded_scripts_enforce_strict_safety_boundarie
     assert!(DIAGNOSE_SCRIPT.contains("ssl.create_default_context()"));
     assert!(!MONITOR_SCRIPT.contains("sysctl"));
     assert!(!DIAGNOSE_SCRIPT.contains("sysctl"));
-    // Monitor script must query ALL UDP sockets (`ss -H -a -unp`) and verify PID visibility
-    // empirically (`users:((`) so non-root never reports false 0 process socket counts.
-    assert!(MONITOR_SCRIPT.contains("\"ss\", \"-H\", \"-a\", \"-unp\""));
+    // Monitor script must query ALL TCP+UDP sockets in one `ss -H -a -tunp` call and verify
+    // PID visibility empirically (`users:((`) so non-root never reports false 0 process socket counts.
+    assert!(MONITOR_SCRIPT.contains("\"ss\", \"-H\", \"-a\", \"-tunp\""));
     assert!(MONITOR_SCRIPT.contains("\"users:((\""));
 }
 
@@ -3512,4 +3512,273 @@ async fn p2_patrol_surfaces_isolation_partial_and_other_warnings_with_dedup_reco
     assert!(!cleaned.contains("/etc/sing-box"));
     assert!(!cleaned.contains("/root/key.pem"));
     assert!(!cleaned.contains("198.51.100.20"));
+}
+
+#[test]
+fn s1_cross_endpoint_diagnosis_prevents_false_node_link_and_waf_shadowing() {
+    use super::diagnose::evaluate_service_diagnosis;
+    use chrono::Utc;
+    use core_model::{
+        DiagnosisConfidence, DiagnosisLocalContext, DiagnosisServerSummary, DiagnosisVerdict,
+        EndpointProbeObservation, LlmServiceId, LocalProbeAttribution, LocalServiceProbeSnapshot,
+        OfficialServiceSnapshot, ProbeEndpointOutcome, ServerServiceProbeSnapshot,
+    };
+
+    let now = Utc::now();
+    let mk_ep = |id: &str, host: &str, is_api: bool, status: Option<u16>, out: ProbeEndpointOutcome| {
+        EndpointProbeObservation {
+            endpoint_id: id.into(),
+            label: id.into(),
+            host: host.into(),
+            is_api,
+            reachable: status.is_some(),
+            http_status: status,
+            latency_ms: status.map(|_| 40),
+            outcome: out,
+            error_kind: status.is_none().then(|| "timeout".into()),
+            checked_at: now,
+        }
+    };
+    let server = DiagnosisServerSummary {
+        ssh_reachable: true,
+        unit_active_state: Some("active".into()),
+        inbound_port_listening: Some(true),
+        inbound_protocol_family: "tcp".into(),
+        ..Default::default()
+    };
+    let official_ok = OfficialServiceSnapshot {
+        source_ids: vec!["openai".into()],
+        indicator: "none".into(),
+        description: "All Systems Operational".into(),
+        active_incidents: vec![],
+        affected_components: vec![],
+        coverage_note: None,
+        checked_at: now,
+    };
+    let local_ctx = DiagnosisLocalContext {
+        kernel_ready: true,
+        active_profile_matches: true,
+        routing_mode: "rule".into(),
+        exit_protection_mode: "notify".into(),
+        ..Default::default()
+    };
+
+    // S1 counterexample: Web=200 on both server & local; API=Timeout on BOTH server & local.
+    // Must NOT blame NodeLink!
+    let srv_partial = ServerServiceProbeSnapshot {
+        ssh_reachable: true,
+        endpoints: vec![
+            mk_ep("openai_web", "chatgpt.com", false, Some(200), ProbeEndpointOutcome::Ok),
+            mk_ep("openai_api", "api.openai.com", true, None, ProbeEndpointOutcome::Timeout),
+        ],
+        note: None,
+        checked_at: now,
+    };
+    let loc_same_partial = LocalServiceProbeSnapshot {
+        attribution: LocalProbeAttribution::SelectedNodeVerified,
+        expected_node_tag: "Self-SS".into(),
+        observed_chain: vec!["Proxy".into(), "Self-SS".into()],
+        routing_mode: "rule".into(),
+        via_tun: false,
+        exit_protection_mode: "notify".into(),
+        exit_protection_path: Some("proxy".into()),
+        endpoints: vec![
+            mk_ep("openai_web", "chatgpt.com", false, Some(200), ProbeEndpointOutcome::Ok),
+            mk_ep("openai_api", "api.openai.com", true, None, ProbeEndpointOutcome::Timeout),
+        ],
+        note: None,
+        checked_at: now,
+    };
+    let res_same = evaluate_service_diagnosis(
+        LlmServiceId::Openai,
+        &server,
+        &official_ok,
+        &srv_partial,
+        &loc_same_partial,
+        &local_ctx,
+        now,
+    );
+    assert_ne!(
+        res_same.verdict,
+        DiagnosisVerdict::NodeLink,
+        "same endpoint failing on server must not blame NodeLink"
+    );
+
+    // True divergence: server reached BOTH Web=WAF and API=401, while ALL local probes timed out.
+    // Dead tunnel must NOT be shadowed by partial WAF on Web.
+    let srv_waf = ServerServiceProbeSnapshot {
+        ssh_reachable: true,
+        endpoints: vec![
+            mk_ep("openai_web", "chatgpt.com", false, Some(403), ProbeEndpointOutcome::WafChallenge),
+            mk_ep("openai_api", "api.openai.com", true, Some(401), ProbeEndpointOutcome::AuthRequired),
+        ],
+        note: None,
+        checked_at: now,
+    };
+    let loc_all_dead = LocalServiceProbeSnapshot {
+        endpoints: vec![
+            mk_ep("openai_web", "chatgpt.com", false, None, ProbeEndpointOutcome::Timeout),
+            mk_ep("openai_api", "api.openai.com", true, None, ProbeEndpointOutcome::Timeout),
+        ],
+        ..loc_same_partial
+    };
+    let res_dead = evaluate_service_diagnosis(
+        LlmServiceId::Openai,
+        &server,
+        &official_ok,
+        &srv_waf,
+        &loc_all_dead,
+        &local_ctx,
+        now,
+    );
+    assert_eq!(res_dead.verdict, DiagnosisVerdict::NodeLink);
+    assert_eq!(res_dead.confidence, DiagnosisConfidence::High);
+}
+
+#[test]
+fn s2_s3_s4_s8_canonical_ssh_validation_ipv6_redaction_grace_cap_and_alert_deescalation() {
+    use super::diagnose::redact_diagnosis_text;
+    use super::patrol::{
+        ScheduleDecision, evaluate_alert_transition, evaluate_schedule_slot, sanitize_patrol_text,
+    };
+    use chrono::{TimeZone, Utc};
+    use core_model::{
+        AuditSeverity, PatrolAlertState, PatrolAnomalyKind, PatrolAnomalySummary,
+        SelfHostedPatrolAlertKind, validate_ssh_host,
+    };
+
+    // S3: IPv4-mapped IPv6 and 0.0.0.0/8 must be rejected.
+    assert!(validate_ssh_host("::ffff:127.0.0.1").is_err());
+    assert!(validate_ssh_host("::ffff:169.254.169.254").is_err());
+    assert!(validate_ssh_host("::ffff:0.0.0.0").is_err());
+    assert!(validate_ssh_host("0.1.2.3").is_err());
+    assert!(validate_ssh_host("2001:db8::42").is_ok());
+
+    // S2: Bare IPv6, bracketed IPv6:port, comma-delimited IP, and mixed-case forbidden host are redacted.
+    let raw = "connect MyVPS.Example.COM failed via 2001:db8::1 and [2001:db8::2]:443 host=203.0.113.10,port=22";
+    let diag_redacted = redact_diagnosis_text(raw, &["myvps.example.com"], 240);
+    let patrol_redacted = sanitize_patrol_text(raw, &["myvps.example.com"], 240);
+    for out in [&diag_redacted, &patrol_redacted] {
+        assert!(!out.to_ascii_lowercase().contains("myvps.example.com"), "host leaked: {out}");
+        assert!(!out.contains("2001:db8::1"), "bare IPv6 leaked: {out}");
+        assert!(!out.contains("2001:db8::2"), "bracketed IPv6 leaked: {out}");
+        assert!(!out.contains("203.0.113.10"), "comma-glued IPv4 leaked: {out}");
+    }
+
+    // S4: 24h interval late by 3 hours must SkipMissed (never 12h catch-up RunNow!).
+    let due = Utc.with_ymd_and_hms(2026, 12, 18, 2, 0, 0).unwrap();
+    let woke = due + chrono::Duration::hours(3);
+    match evaluate_schedule_slot(Some(due), 1440, woke) {
+        ScheduleDecision::SkipMissed { rescheduled_to } => {
+            assert!(rescheduled_to > woke);
+            assert!(rescheduled_to <= woke + chrono::Duration::minutes(1440));
+        }
+        other => panic!("expected SkipMissed for 24h slot 3h late, got {other:?}"),
+    }
+
+    // S8: Recovering from Critical offline (`ssh_unreachable`) down to a Warning must NOT emit AnomalyChanged.
+    let t0 = Utc::now();
+    let offline = PatrolAnomalySummary {
+        key: "ssh_unreachable".into(),
+        kind: PatrolAnomalyKind::SshUnreachable,
+        severity: AuditSeverity::Critical,
+        title: "offline".into(),
+        detail: "timeout".into(),
+    };
+    let warn = PatrolAnomalySummary {
+        key: "security_warning:isolation_partial".into(),
+        kind: PatrolAnomalyKind::SecurityWarning,
+        severity: AuditSeverity::Warn,
+        title: "warn".into(),
+        detail: "partial".into(),
+    };
+    let (st_crit, ev_crit) = evaluate_alert_transition(&PatrolAlertState::default(), &[offline], t0);
+    assert_eq!(ev_crit, Some(SelfHostedPatrolAlertKind::AnomalyDetected));
+    let (st_warn, ev_warn) =
+        evaluate_alert_transition(&st_crit, &[warn], t0 + chrono::Duration::minutes(5));
+    assert!(
+        ev_warn.is_none(),
+        "de-escalating from offline Critical to Warn must not fire AnomalyChanged"
+    );
+    assert_eq!(st_warn.active_max_severity, Some(AuditSeverity::Warn));
+}
+
+#[tokio::test]
+async fn s5_ssh_rebind_resets_patrol_health_and_preserves_disabled_reason_on_interval_edit() {
+    use core_model::{PatrolHealthStatus, SshTargetConfig};
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = VaultPaths::from_root(dir.path().to_path_buf()).unwrap();
+    let ssh = Arc::new(MockSshExecutor::new(vec![Err(RouteError::new(
+        FailureStage::NetProbe,
+        "connect timed out to MyHost.Example.COM",
+    ))]));
+    let orch = Orchestrator::open_with_paths(paths)
+        .unwrap()
+        .with_self_hosted_runtime(SelfHostedRuntime::with_mocks(ssh, None, None));
+    let mut alert_rx = orch.subscribe_self_hosted_patrol_alerts();
+
+    let profile = orch
+        .import_profile_text("s5-rebind".into(), sample_profile_json(), None)
+        .await
+        .unwrap();
+    let ssh1 = SshTargetConfig {
+        user: "admin".into(),
+        host: "myhost.example.com".into(),
+        port: 2222,
+    };
+    let status = orch
+        .mark_self_hosted_node(&profile.id, "Self-HY2", Some(ssh1))
+        .await
+        .unwrap();
+    let bid = status.binding.expect("binding").id;
+    orch.set_self_hosted_patrol_policy(&bid, true, 60)
+        .await
+        .unwrap();
+
+    // First patrol fails offline -> sets health=Offline, critical_count=1, broadcasts sanitized alert.
+    let failed = orch.patrol_self_hosted_node(&bid).await.unwrap();
+    assert_eq!(failed.patrol_state.health, PatrolHealthStatus::Offline);
+    assert_eq!(failed.patrol_state.critical_count, 1);
+    let evt = alert_rx.try_recv().expect("offline alert emitted");
+    assert!(evt.ssh_label.is_empty(), "event bus must not broadcast raw ssh_label");
+    assert!(
+        !evt.detail.to_ascii_lowercase().contains("myhost.example.com"),
+        "alert detail leaked mixed-case host: {}",
+        evt.detail
+    );
+
+    // Rebind SSH to a new host -> MUST reset health=NeverChecked, counts=0, history=[], disabled_reason=ssh_rebound.
+    let ssh2 = SshTargetConfig {
+        user: "admin".into(),
+        host: "203.0.113.88".into(),
+        port: 2222,
+    };
+    orch.mark_self_hosted_node(&profile.id, "Self-HY2", Some(ssh2))
+        .await
+        .unwrap();
+    let overview = orch.get_self_hosted_fleet_overview().await.unwrap();
+    let item = overview.items.iter().find(|i| i.binding.id == bid).unwrap();
+    assert_eq!(item.patrol_state.health, PatrolHealthStatus::NeverChecked);
+    assert_eq!(item.patrol_state.critical_count, 0);
+    assert_eq!(item.patrol_state.warn_count, 0);
+    assert!(item.patrol_state.active_anomalies.is_empty());
+    assert!(item.patrol_state.history.is_empty());
+    assert!(item.patrol_state.last_checked_at.is_none());
+    assert!(!item.patrol_policy.enabled);
+    assert_eq!(
+        item.patrol_policy.disabled_reason.as_deref(),
+        Some("ssh_rebound")
+    );
+
+    // Changing interval while already auto-disabled MUST preserve disabled_reason.
+    let updated = orch
+        .set_self_hosted_patrol_policy(&bid, false, 180)
+        .await
+        .unwrap();
+    assert_eq!(updated.patrol_policy.interval_mins, 180);
+    assert_eq!(
+        updated.patrol_policy.disabled_reason.as_deref(),
+        Some("ssh_rebound")
+    );
 }

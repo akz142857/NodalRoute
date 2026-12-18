@@ -13,7 +13,6 @@ import {
   Play,
   RefreshCw,
   Server,
-  ShieldAlert,
   Square,
   Stethoscope,
 } from "lucide-react";
@@ -41,6 +40,7 @@ import type {
   SelfHostedMonitorSample,
   SelfHostedNodeStatus,
 } from "../types";
+import { InlineBanner, SshPrereqNotice, StatusPill, type BadgeTone } from "./SelfHostedUi";
 
 export interface MonitorPanelProps {
   profileId: string;
@@ -81,51 +81,55 @@ export const SelfHostedMonitorPanel: React.FC<MonitorPanelProps> = ({
     typeof document === "undefined" ? true : document.visibilityState === "visible",
   );
 
-  // Strict sequence + in-flight + queued-restart + live-state refs prevent overlapping SSH calls,
-  // prevent Stop->immediate Start deadlocks, discard stale/late samples, and block timers when hidden/collapsed.
+  // Control refs + a single live-snapshot ref prevent overlapping SSH calls,
+  // Stop->Start deadlocks, stale/late overwrites, and hidden/collapsed polling.
   const seqRef = useRef(0);
   const inFlightRef = useRef(false);
   const pendingRunRef = useRef<PendingMonitorRequest | null>(null);
   const timerRef = useRef<number | null>(null);
   const monitoringRef = useRef(false);
   const mountedRef = useRef(true);
-  const intervalRef = useRef(intervalMs);
-  intervalRef.current = intervalMs;
 
-  const profileIdRef = useRef(profileId);
-  profileIdRef.current = profileId;
-  const nodeTagRef = useRef(nodeTag);
-  nodeTagRef.current = nodeTag;
   const targetKey = `${profileId}\0${nodeTag}\0${bindingId ?? ""}\0${sshKey}`;
-  const targetKeyRef = useRef(targetKey);
-  targetKeyRef.current = targetKey;
-
-  const activeTabRef = useRef(activeTab);
-  activeTabRef.current = activeTab;
-  const expandedRef = useRef(expanded);
-  expandedRef.current = expanded;
-  const pageVisibleRef = useRef(pageVisible);
-  pageVisibleRef.current = pageVisible;
-  const docVisibleRef = useRef(docVisible);
-  docVisibleRef.current = docVisible;
-  const hasSshRef = useRef(hasSsh);
-  hasSshRef.current = hasSsh;
-  const protocolSupportedRef = useRef(protocolSupported);
-  protocolSupportedRef.current = protocolSupported;
+  const liveRef = useRef({
+    intervalMs,
+    profileId,
+    nodeTag,
+    targetKey,
+    activeTab,
+    expanded,
+    pageVisible,
+    docVisible,
+    hasSsh,
+    protocolSupported,
+  });
+  liveRef.current = {
+    intervalMs,
+    profileId,
+    nodeTag,
+    targetKey,
+    activeTab,
+    expanded,
+    pageVisible,
+    docVisible,
+    hasSsh,
+    protocolSupported,
+  };
 
   const canRunOnceNow = useCallback(() => {
     const docVisNow =
       typeof document === "undefined" ? true : document.visibilityState === "visible";
+    const s = liveRef.current;
     return (
       mountedRef.current &&
       shouldKeepMonitoring({
         active: true,
-        tabIsMonitor: activeTabRef.current,
-        sectionExpanded: expandedRef.current,
-        pageVisible: pageVisibleRef.current,
-        documentVisible: docVisibleRef.current && docVisNow,
-        hasSsh: hasSshRef.current,
-        protocolSupported: protocolSupportedRef.current,
+        tabIsMonitor: s.activeTab,
+        sectionExpanded: s.expanded,
+        pageVisible: s.pageVisible,
+        documentVisible: s.docVisible && docVisNow,
+        hasSsh: s.hasSsh,
+        protocolSupported: s.protocolSupported,
       })
     );
   }, []);
@@ -166,7 +170,7 @@ export const SelfHostedMonitorPanel: React.FC<MonitorPanelProps> = ({
   useEffect(() => {
     const onVisibility = () => {
       const visibleNow = document.visibilityState === "visible";
-      docVisibleRef.current = visibleNow;
+      liveRef.current.docVisible = visibleNow;
       setDocVisible(visibleNow);
       if (!visibleNow) {
         stopMonitoring(false);
@@ -239,9 +243,9 @@ export const SelfHostedMonitorPanel: React.FC<MonitorPanelProps> = ({
       clearTimer();
       seqRef.current = trigger.seq;
       const mySeq = trigger.seq;
-      const myTargetKey = targetKeyRef.current;
-      const myProfileId = profileIdRef.current;
-      const myNodeTag = nodeTagRef.current;
+      const myTargetKey = liveRef.current.targetKey;
+      const myProfileId = liveRef.current.profileId;
+      const myNodeTag = liveRef.current.nodeTag;
       setFetching(true);
       setError("");
       try {
@@ -250,12 +254,20 @@ export const SelfHostedMonitorPanel: React.FC<MonitorPanelProps> = ({
           myNodeTag,
           trigger.resetBaseline,
         );
-        if (!mountedRef.current || seqRef.current !== mySeq || targetKeyRef.current !== myTargetKey) {
+        if (
+          !mountedRef.current ||
+          seqRef.current !== mySeq ||
+          liveRef.current.targetKey !== myTargetKey
+        ) {
           return;
         }
         setSample(res);
       } catch (e) {
-        if (!mountedRef.current || seqRef.current !== mySeq || targetKeyRef.current !== myTargetKey) {
+        if (
+          !mountedRef.current ||
+          seqRef.current !== mySeq ||
+          liveRef.current.targetKey !== myTargetKey
+        ) {
           return;
         }
         setError(formatError(e));
@@ -267,7 +279,7 @@ export const SelfHostedMonitorPanel: React.FC<MonitorPanelProps> = ({
           const next = planMonitorFinish({
             mySeq,
             currentSeq: seqRef.current,
-            sameTarget: targetKeyRef.current === myTargetKey,
+            sameTarget: liveRef.current.targetKey === myTargetKey,
             canKeepPolling: canPollNow(),
             canRunOnce: canRunOnceNow(),
             continueLoop: trigger.continueLoop,
@@ -282,12 +294,12 @@ export const SelfHostedMonitorPanel: React.FC<MonitorPanelProps> = ({
               if (
                 mountedRef.current &&
                 seqRef.current === mySeq &&
-                targetKeyRef.current === myTargetKey &&
+                liveRef.current.targetKey === myTargetKey &&
                 canPollNow()
               ) {
                 void runOnce(false, true);
               }
-            }, intervalRef.current);
+            }, liveRef.current.intervalMs);
           } else {
             setFetching(false);
           }
@@ -299,12 +311,13 @@ export const SelfHostedMonitorPanel: React.FC<MonitorPanelProps> = ({
 
   const handleStart = () => {
     if (!hasSsh || !protocolSupported || disabled) return;
-    expandedRef.current = true;
+    liveRef.current.expanded = true;
     setExpanded(true);
     monitoringRef.current = true;
     setMonitoring(true);
     onNotify(tr("已启动服务器只读周期监控。"));
-    void runOnce(sample === null, true);
+    // If a manual sample is already in flight, queue continuation without discarding its baseline.
+    void runOnce(sample === null && !inFlightRef.current, true);
   };
 
   const handleStop = () => {
@@ -314,14 +327,14 @@ export const SelfHostedMonitorPanel: React.FC<MonitorPanelProps> = ({
 
   const handleManualRefresh = () => {
     if (!hasSsh || !protocolSupported || disabled || fetching) return;
-    expandedRef.current = true;
+    liveRef.current.expanded = true;
     setExpanded(true);
     void runOnce(false, monitoringRef.current);
   };
 
   const handleToggleExpand = () => {
-    const next = !expandedRef.current;
-    expandedRef.current = next;
+    const next = !liveRef.current.expanded;
+    liveRef.current.expanded = next;
     setExpanded(next);
     if (!next) {
       stopMonitoring(false);
@@ -374,7 +387,7 @@ export const SelfHostedMonitorPanel: React.FC<MonitorPanelProps> = ({
             <button
               type="button"
               onClick={handleStop}
-              className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-[var(--ds-red)] px-3 text-[11.5px] font-medium text-white transition hover:opacity-90"
+              className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-[var(--ds-red)] px-3 text-[11.5px] font-medium text-[var(--ds-on-accent)] transition hover:opacity-90"
             >
               <Square className="h-3 w-3 fill-current" />
               {tr("停止监控")}
@@ -395,6 +408,7 @@ export const SelfHostedMonitorPanel: React.FC<MonitorPanelProps> = ({
             type="button"
             onClick={handleToggleExpand}
             aria-expanded={expanded}
+            aria-label={expanded ? tr("收起并停止监控") : tr("展开监控面板")}
             className="hig-bezel inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[11px] text-[var(--ds-text-secondary)]"
             title={expanded ? tr("收起并停止监控") : tr("展开监控面板")}
           >
@@ -407,27 +421,15 @@ export const SelfHostedMonitorPanel: React.FC<MonitorPanelProps> = ({
         {tr("纯只读 OpenSSH 采样，绝不安装代理程序、不写服务器文件、不读取密码或私钥。进入页面不会自动连 SSH；收起面板、切换标签、隐藏窗口、离开节点页或解绑时将自动停止采集。")}
       </p>
 
-      {!hasSsh && (
-        <div className="rounded-lg border border-[var(--ds-amber)]/35 bg-[var(--ds-amber)]/10 px-3 py-2 text-[11.5px] text-[var(--ds-amber)]">
-          {tr("请先在「安全与加固」页签中绑定该自建节点的 SSH 用户名、主机和端口。")}
-        </div>
-      )}
+      <SshPrereqNotice
+        hasSsh={hasSsh}
+        protocolSupported={protocolSupported}
+        unsupportedMessage={tr(
+          "当前监控仅支持 Debian 13 systemd sing-box 的 Shadowsocks 2022（TCP）与 Hysteria2（UDP）自建节点。",
+        )}
+      />
 
-      {hasSsh && !protocolSupported && (
-        <div className="rounded-lg border border-[var(--ds-amber)]/35 bg-[var(--ds-amber)]/10 px-3 py-2 text-[11.5px] text-[var(--ds-amber)]">
-          {tr("当前监控仅支持 Debian 13 systemd sing-box 的 Shadowsocks 2022（TCP）与 Hysteria2（UDP）自建节点。")}
-        </div>
-      )}
-
-      {error && (
-        <div
-          role="alert"
-          className="flex items-start gap-2 rounded-lg border border-[var(--ds-red)]/35 bg-[var(--ds-red)]/10 px-3 py-2 text-[11.5px] text-[var(--ds-red)]"
-        >
-          <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-          <span className="whitespace-pre-wrap break-words">{error}</span>
-        </div>
-      )}
+      {error && <InlineBanner tone="error">{error}</InlineBanner>}
 
       {expanded && sample && proc && res && net && conn && (
         <div className="space-y-3">
@@ -459,7 +461,7 @@ export const SelfHostedMonitorPanel: React.FC<MonitorPanelProps> = ({
                     proc.active_state === "active"
                       ? "bg-[var(--ds-green)]/15 text-[var(--ds-green)]"
                       : proc.active_state === "unknown"
-                        ? "bg-black/8 text-[var(--ds-text-secondary)] dark:bg-white/10"
+                        ? "bg-[var(--ds-surface)] text-[var(--ds-text-secondary)]"
                         : "bg-[var(--ds-red)]/15 text-[var(--ds-red)]"
                   }`}
                 >
@@ -657,39 +659,20 @@ export interface DiagnosisPanelProps {
   onNotify: (msg: string) => void;
 }
 
-function verdictMeta(verdict: DiagnosisVerdict): { label: string; badgeClass: string } {
+function verdictMeta(verdict: DiagnosisVerdict): { label: string; tone: BadgeTone } {
   switch (verdict) {
     case "healthy":
-      return {
-        label: tr("正常可达"),
-        badgeClass: "border-[var(--ds-green)]/35 bg-[var(--ds-green)]/12 text-[var(--ds-green)]",
-      };
+      return { label: tr("正常可达"), tone: "ok" };
     case "official_incident":
-      return {
-        label: tr("官方事件"),
-        badgeClass: "border-[var(--ds-red)]/35 bg-[var(--ds-red)]/12 text-[var(--ds-red)]",
-      };
+      return { label: tr("官方事件"), tone: "danger" };
     case "server_egress":
-      return {
-        label: tr("服务器出口"),
-        badgeClass: "border-[var(--ds-amber)]/40 bg-[var(--ds-amber)]/14 text-[var(--ds-amber)]",
-      };
+      return { label: tr("服务器出口"), tone: "warn" };
     case "node_link":
-      return {
-        label: tr("节点链路"),
-        badgeClass: "border-[var(--ds-red)]/35 bg-[var(--ds-red)]/12 text-[var(--ds-red)]",
-      };
+      return { label: tr("节点链路"), tone: "danger" };
     case "local_issue":
-      return {
-        label: tr("本地代理/路由"),
-        badgeClass: "border-[var(--ds-indigo)]/40 bg-[var(--ds-indigo)]/12 text-[var(--ds-indigo)]",
-      };
+      return { label: tr("本地代理/路由"), tone: "indigo" };
     default:
-      return {
-        label: tr("不确定"),
-        badgeClass:
-          "border-[var(--ds-separator)] bg-[var(--ds-control-bg)] text-[var(--ds-text-secondary)]",
-      };
+      return { label: tr("不确定"), tone: "neutral" };
   }
 }
 
@@ -737,10 +720,11 @@ function renderEndpointLine(ep: EndpointProbeObservation): React.ReactNode {
 const ServiceDiagnosisCard: React.FC<{
   svc: LlmJointServiceDiagnosis;
   language: string;
-}> = ({ svc, language }) => {
+  onNotify: (msg: string) => void;
+}> = ({ svc, language, onNotify }) => {
   const meta = verdictMeta(svc.verdict);
   const openOfficial = (id: string) => {
-    void api.openServiceStatus(id);
+    void api.openServiceStatus(id).catch((e) => onNotify(formatError(e)));
   };
 
   return (
@@ -755,9 +739,9 @@ const ServiceDiagnosisCard: React.FC<{
             <AlertTriangle className="h-4 w-4 text-[var(--ds-amber)]" />
           )}
           <span>{svc.service_name}</span>
-          <span className={`rounded-full border px-2 py-0.5 text-[10.5px] font-medium ${meta.badgeClass}`}>
+          <StatusPill tone={meta.tone} className="text-[10.5px]">
             {meta.label}
-          </span>
+          </StatusPill>
         </div>
         <span className="text-[10.5px] text-[var(--ds-text-secondary)] tabular-nums">
           {new Date(svc.checked_at).toLocaleTimeString(language)}
@@ -911,7 +895,13 @@ export const SelfHostedLlmDiagnosisPanel: React.FC<DiagnosisPanelProps> = ({
   const [error, setError] = useState<string>("");
   const seqRef = useRef(0);
 
-  // Clear stale results when target node/profile/SSH binding changes.
+  // Invalidate any in-flight diagnosis on unmount or target change to prevent ghost notifications.
+  useEffect(() => {
+    return () => {
+      seqRef.current += 1;
+    };
+  }, []);
+
   useEffect(() => {
     seqRef.current += 1;
     setRunning(false);
@@ -970,27 +960,15 @@ export const SelfHostedLlmDiagnosisPanel: React.FC<DiagnosisPanelProps> = ({
         {tr("手动触发三层只读比对（官方状态源 + 服务器固定官方 HTTPS 端点探测 + 本机经此自建节点实测与路由证据）。绝不切换节点、绝不绕过出口保护、不使用任意 URL、不凭延迟推断出口、不把其他节点结果归给本节点，401/403/400/404/405/429 及本机未测试不会误报宕机或本地故障。")}
       </p>
 
-      {!hasSsh && (
-        <div className="rounded-lg border border-[var(--ds-amber)]/35 bg-[var(--ds-amber)]/10 px-3 py-2 text-[11.5px] text-[var(--ds-amber)]">
-          {tr("请先在「安全与加固」页签中绑定该自建节点的 SSH 用户名、主机和端口。")}
-        </div>
-      )}
+      <SshPrereqNotice
+        hasSsh={hasSsh}
+        protocolSupported={protocolSupported}
+        unsupportedMessage={tr(
+          "当前联合诊断仅支持 Shadowsocks 2022（TCP）与 Hysteria2（UDP）自建节点。",
+        )}
+      />
 
-      {hasSsh && !protocolSupported && (
-        <div className="rounded-lg border border-[var(--ds-amber)]/35 bg-[var(--ds-amber)]/10 px-3 py-2 text-[11.5px] text-[var(--ds-amber)]">
-          {tr("当前联合诊断仅支持 Shadowsocks 2022（TCP）与 Hysteria2（UDP）自建节点。")}
-        </div>
-      )}
-
-      {error && (
-        <div
-          role="alert"
-          className="flex items-start gap-2 rounded-lg border border-[var(--ds-red)]/35 bg-[var(--ds-red)]/10 px-3 py-2 text-[11.5px] text-[var(--ds-red)]"
-        >
-          <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-          <span className="whitespace-pre-wrap break-words">{error}</span>
-        </div>
-      )}
+      {error && <InlineBanner tone="error">{error}</InlineBanner>}
 
       {report && (
         <div className="space-y-3">
@@ -1060,7 +1038,12 @@ export const SelfHostedLlmDiagnosisPanel: React.FC<DiagnosisPanelProps> = ({
           {/* Per-service cards */}
           <div className="space-y-2.5">
             {report.services.map((svc) => (
-              <ServiceDiagnosisCard key={svc.service_id} svc={svc} language={language} />
+              <ServiceDiagnosisCard
+                key={svc.service_id}
+                svc={svc}
+                language={language}
+                onNotify={onNotify}
+              />
             ))}
           </div>
         </div>

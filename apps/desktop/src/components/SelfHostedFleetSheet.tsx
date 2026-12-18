@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowUpCircle,
@@ -20,8 +20,8 @@ import { tr, useLanguage } from "../interface";
 import {
   formatNextCheckCountdown,
   groupFleetNodesByServer,
+  needsFleetAttention,
   PATROL_INTERVAL_OPTIONS_MINS,
-  summarizeFleetOverview,
 } from "../selfHosted";
 import {
   refreshSelfHostedFleet,
@@ -35,6 +35,7 @@ import type {
 } from "../types";
 import { AppleSheet } from "./AppleSheet";
 import type { SelfHostedSheetTab } from "./SelfHostedNodeSheet";
+import { InlineBanner, StatusPill, type BadgeTone } from "./SelfHostedUi";
 
 interface Props {
   open: boolean;
@@ -50,37 +51,18 @@ interface Props {
 
 type FleetFilter = "all" | "attention" | "patrol_enabled";
 
-function healthMeta(health: PatrolHealthStatus): {
-  label: string;
-  badgeClass: string;
-} {
+function healthMeta(health: PatrolHealthStatus): { label: string; tone: BadgeTone } {
   switch (health) {
     case "healthy":
-      return {
-        label: tr("正常"),
-        badgeClass: "border-[var(--ds-green)]/35 bg-[var(--ds-green)]/12 text-[var(--ds-green)]",
-      };
+      return { label: tr("正常"), tone: "ok" };
     case "warning":
-      return {
-        label: tr("需留意"),
-        badgeClass: "border-[var(--ds-amber)]/40 bg-[var(--ds-amber)]/14 text-[var(--ds-amber)]",
-      };
+      return { label: tr("需留意"), tone: "warn" };
     case "critical":
-      return {
-        label: tr("高风险"),
-        badgeClass: "border-[var(--ds-red)]/35 bg-[var(--ds-red)]/12 text-[var(--ds-red)]",
-      };
+      return { label: tr("高风险"), tone: "danger" };
     case "offline":
-      return {
-        label: tr("离线/失败"),
-        badgeClass: "border-[var(--ds-red)]/35 bg-[var(--ds-red)]/12 text-[var(--ds-red)]",
-      };
+      return { label: tr("离线/失败"), tone: "danger" };
     default:
-      return {
-        label: tr("未巡检"),
-        badgeClass:
-          "border-[var(--ds-separator)] bg-[var(--ds-control-bg)] text-[var(--ds-text-secondary)]",
-      };
+      return { label: tr("未巡检"), tone: "neutral" };
   }
 }
 
@@ -133,7 +115,7 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
   onNotify,
 }) => {
   const language = useLanguage();
-  const { overview, loading, error: storeError } = useSelfHostedFleet();
+  const { overview, summary, loading, refreshing, error: storeError } = useSelfHostedFleet();
 
   const [filter, setFilter] = useState<FleetFilter>("all");
   const [patrollingAll, setPatrollingAll] = useState(false);
@@ -143,31 +125,41 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
   const [expandedHistory, setExpandedHistory] = useState<Record<string, boolean>>({});
   const [actionError, setActionError] = useState("");
   const [nowTick, setNowTick] = useState(() => Date.now());
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!open) return;
     setActionError("");
     void refreshSelfHostedFleet();
-    const timer = window.setInterval(() => setNowTick(Date.now()), 30_000);
-    return () => window.clearInterval(timer);
+    let timer: number | undefined;
+    const syncTimer = () => {
+      if (timer !== undefined) {
+        window.clearInterval(timer);
+        timer = undefined;
+      }
+      if (document.visibilityState === "visible") {
+        setNowTick(Date.now());
+        timer = window.setInterval(() => setNowTick(Date.now()), 30_000);
+      }
+    };
+    syncTimer();
+    document.addEventListener("visibilitychange", syncTimer);
+    return () => {
+      if (timer !== undefined) window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", syncTimer);
+    };
   }, [open]);
-
-  const summary = useMemo(
-    () => summarizeFleetOverview(overview.items),
-    [overview.items],
-  );
 
   const filteredItems = useMemo(() => {
     if (filter === "attention") {
-      return overview.items.filter(
-        (i) =>
-          i.patrol_state.active_anomalies.length > 0 ||
-          i.patrol_state.health === "critical" ||
-          i.patrol_state.health === "offline" ||
-          i.patrol_state.health === "warning" ||
-          Boolean(i.patrol_policy.disabled_reason) ||
-          !i.endpoint_present_in_profile,
-      );
+      return overview.items.filter(needsFleetAttention);
     }
     if (filter === "patrol_enabled") {
       return overview.items.filter((i) => i.patrol_policy.enabled);
@@ -180,12 +172,32 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
     [filteredItems],
   );
 
+  const runWithKey = async (
+    setter: React.Dispatch<React.SetStateAction<Record<string, boolean>>>,
+    key: string,
+    task: () => Promise<void>,
+  ) => {
+    setActionError("");
+    setter((prev) => ({ ...prev, [key]: true }));
+    try {
+      await task();
+    } catch (e) {
+      if (mountedRef.current) setActionError(formatError(e));
+    } finally {
+      if (mountedRef.current) {
+        setter((prev) => {
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+      }
+    }
+  };
+
   const handlePatrolOne = async (item: SelfHostedFleetNodeItem) => {
     const bid = item.binding.id;
     if (busyBindings[bid] || item.patrol_state.in_progress) return;
-    setActionError("");
-    setBusyBindings((prev) => ({ ...prev, [bid]: true }));
-    try {
+    await runWithKey(setBusyBindings, bid, async () => {
       const updated = await api.patrolSelfHostedNode(bid);
       await refreshSelfHostedFleet();
       const tag = updated.current_node_tag ?? updated.binding.last_node_tag;
@@ -200,15 +212,7 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
       } else {
         onNotify(tr("已完成 {0} 的只读安全巡检。", tag));
       }
-    } catch (e) {
-      setActionError(formatError(e));
-    } finally {
-      setBusyBindings((prev) => {
-        const next = { ...prev };
-        delete next[bid];
-        return next;
-      });
-    }
+    });
   };
 
   const handlePatrolAll = async () => {
@@ -218,7 +222,7 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
     setBatchReport(null);
     try {
       const report = await api.patrolAllSelfHostedNodes();
-      setBatchReport(report);
+      if (mountedRef.current) setBatchReport(report);
       await refreshSelfHostedFleet();
       if (report.failed > 0) {
         onNotify(
@@ -239,9 +243,9 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
         );
       }
     } catch (e) {
-      setActionError(formatError(e));
+      if (mountedRef.current) setActionError(formatError(e));
     } finally {
-      setPatrollingAll(false);
+      if (mountedRef.current) setPatrollingAll(false);
     }
   };
 
@@ -252,26 +256,19 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
   ) => {
     const bid = item.binding.id;
     if (savingPolicy[bid]) return;
-    setActionError("");
-    setSavingPolicy((prev) => ({ ...prev, [bid]: true }));
-    try {
+    const wasEnabled = item.patrol_policy.enabled;
+    await runWithKey(setSavingPolicy, bid, async () => {
       await api.setSelfHostedPatrolPolicy(bid, nextEnabled, nextIntervalMins);
       await refreshSelfHostedFleet();
       const tag = item.current_node_tag ?? item.binding.last_node_tag;
-      onNotify(
-        nextEnabled
-          ? tr("已为 {0} 开启定期只读巡检（{1}）。", tag, intervalLabel(nextIntervalMins))
-          : tr("已关闭 {0} 的定期只读巡检。", tag),
-      );
-    } catch (e) {
-      setActionError(formatError(e));
-    } finally {
-      setSavingPolicy((prev) => {
-        const next = { ...prev };
-        delete next[bid];
-        return next;
-      });
-    }
+      if (nextEnabled) {
+        onNotify(tr("已为 {0} 开启定期只读巡检（{1}）。", tag, intervalLabel(nextIntervalMins)));
+      } else if (wasEnabled) {
+        onNotify(tr("已关闭 {0} 的定期只读巡检。", tag));
+      } else {
+        onNotify(tr("已更新 {0} 的巡检周期为 {1}（当前未开启）。", tag, intervalLabel(nextIntervalMins)));
+      }
+    });
   };
 
   const isAllBusy = patrollingAll || overview.patrol_all_in_progress;
@@ -340,11 +337,12 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
           <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
-              disabled={loading}
+              data-initial-focus=""
+              disabled={refreshing}
               onClick={() => void refreshSelfHostedFleet()}
               className="hig-bezel inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-[11.5px] font-medium disabled:opacity-40"
             >
-              <RefreshCw className={`h-3 w-3 text-[var(--ds-accent)] ${loading ? "animate-spin" : ""}`} />
+              <RefreshCw className={`h-3 w-3 text-[var(--ds-accent)] ${refreshing ? "animate-spin" : ""}`} />
               {tr("刷新")}
             </button>
 
@@ -368,10 +366,7 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
                 { id: "all", label: tr("全部节点 ({0})", overview.items.length) },
                 {
                   id: "attention",
-                  label: tr(
-                    "异常与提示 ({0})",
-                    summary.criticalOrOfflineCount + summary.warningCount,
-                  ),
+                  label: tr("异常与提示 ({0})", summary.attentionCount),
                 },
                 {
                   id: "patrol_enabled",
@@ -382,6 +377,7 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
               <button
                 key={tab.id}
                 type="button"
+                aria-pressed={filter === tab.id}
                 onClick={() => setFilter(tab.id)}
                 className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
                   filter === tab.id
@@ -398,6 +394,7 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
         {/* Partial Failure / Batch Patrol Result Banner */}
         {batchReport && (
           <div
+            role="status"
             className={`rounded-xl border px-3.5 py-2.5 text-[11.5px] space-y-1.5 ${
               batchReport.failed > 0
                 ? "border-[var(--ds-amber)]/40 bg-[var(--ds-amber)]/10"
@@ -442,13 +439,7 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
         )}
 
         {(actionError || storeError) && (
-          <div
-            role="alert"
-            className="flex items-start gap-2 rounded-xl border border-[var(--ds-red)]/35 bg-[var(--ds-red)]/10 px-3.5 py-2.5 text-xs text-[var(--ds-red)]"
-          >
-            <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
-            <span className="whitespace-pre-wrap break-words">{actionError || storeError}</span>
-          </div>
+          <InlineBanner tone="error">{actionError || storeError}</InlineBanner>
         )}
 
         {/* Empty State */}
@@ -459,6 +450,13 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
             <p className="mx-auto max-w-md text-[11.5px] text-[var(--ds-text-secondary)]">
               {tr("在「代理节点」页面右键任意自建节点，选择「标记为自建节点」并配置 SSH 后，即可在此统一管理多台服务器与定期只读安全巡检。")}
             </p>
+          </div>
+        )}
+
+        {/* Empty Filter State */}
+        {overview.items.length > 0 && groups.length === 0 && (
+          <div className="rounded-xl border border-dashed border-[var(--ds-separator)] py-8 text-center text-[12px] text-[var(--ds-text-secondary)]">
+            {tr("当前筛选条件下暂无匹配的自建节点。")}
           </div>
         )}
 
@@ -480,9 +478,7 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
                         ? `SSH ${group.sshLabel}`
                         : tr("未绑定 SSH · {0}", group.items[0]?.binding.endpoint.server ?? "")}
                     </span>
-                    <span className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${gHealth.badgeClass}`}>
-                      {gHealth.label}
-                    </span>
+                    <StatusPill tone={gHealth.tone}>{gHealth.label}</StatusPill>
                     {group.versions.map((ver) => (
                       <span
                         key={ver}
@@ -532,20 +528,20 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
                               <span className="truncate text-[13px] font-semibold">
                                 {displayTag}
                               </span>
-                              <span
-                                className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${hMeta.badgeClass}`}
-                              >
+                              <StatusPill tone={hMeta.tone}>
                                 {rowBusy ? tr("巡检中…") : hMeta.label}
-                              </span>
+                              </StatusPill>
                               <span
                                 className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
                                   item.is_active_profile
                                     ? "bg-[var(--ds-accent)]/14 text-[var(--ds-accent)]"
-                                    : "bg-black/6 text-[var(--ds-text-secondary)] dark:bg-white/10"
+                                    : "bg-[var(--ds-control-bg)] text-[var(--ds-text-secondary)]"
                                 }`}
                                 title={tr("所属本地订阅配置")}
                               >
-                                {tr("配置")}：{item.profile_name}
+                                {tr("配置")}
+                                {": "}
+                                {item.profile_name}
                                 {item.is_active_profile ? ` (${tr("当前")})` : ""}
                               </span>
                               <span className="mono rounded-md bg-[var(--ds-control-bg)] px-1.5 py-0.5 text-[10px] text-[var(--ds-text-secondary)]">
@@ -574,14 +570,16 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
                             <div className="flex flex-wrap items-center gap-2.5 text-[11px] text-[var(--ds-text-secondary)] tabular-nums">
                               <span className="inline-flex items-center gap-1">
                                 <Clock className="h-3 w-3" />
-                                {tr("上次")}：
+                                {tr("上次")}
+                                {": "}
                                 {item.patrol_state.last_checked_at
                                   ? formatRelativeTime(item.patrol_state.last_checked_at, nowTick)
                                   : tr("从未")}
                               </span>
                               <span>·</span>
                               <span>
-                                {tr("下次")}：
+                                {tr("下次")}
+                                {": "}
                                 {item.patrol_policy.enabled
                                   ? nextCheck.kind === "due"
                                     ? tr("即将执行")
@@ -768,11 +766,7 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
                               disabled={policyBusy || !canPatrol}
                               onChange={(e) => {
                                 const mins = Number(e.target.value);
-                                if (item.patrol_policy.enabled) {
-                                  void handleTogglePatrol(item, true, mins);
-                                } else {
-                                  void handleTogglePatrol(item, false, mins);
-                                }
+                                void handleTogglePatrol(item, item.patrol_policy.enabled, mins);
                               }}
                               className="hig-bezel h-6 rounded-md px-1.5 text-[11px] tabular-nums disabled:opacity-40"
                             >
@@ -797,6 +791,7 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
                           {item.patrol_state.history.length > 0 && (
                             <button
                               type="button"
+                              aria-expanded={histOpen}
                               onClick={() =>
                                 setExpandedHistory((p) => ({ ...p, [bid]: !histOpen }))
                               }

@@ -2585,7 +2585,6 @@ export const english = {
   "节点链路": "Node Link",
   "本地代理/路由": "Local Proxy / Routing",
   "不确定": "Uncertain",
-  "需认证（服务正常）": "Auth required (alive)",
   "未经授权（需认证，非宕机）": "Unauthorized (auth required, not down)",
   "请求错误（非宕机，未证实可用）": "Bad request (not down, usability unverified)",
   "路径不存在（非宕机，未证实可用）": "Not found (not down, usability unverified)",
@@ -2593,7 +2592,6 @@ export const english = {
   "限流 429（非宕机）": "Rate limited 429 (not down)",
   "WAF 挑战（非宕机）": "WAF challenge (not down)",
   "地区限制": "Geo-restricted",
-  "访问受限 403（非宕机）": "Restricted 403 (not down)",
   "禁止访问（凭据/权限或策略不确定，非宕机）": "Forbidden (auth/policy cause uncertain, not down)",
   "上游 5xx": "Upstream 5xx",
   "连接失败": "Connect failed",
@@ -2618,7 +2616,6 @@ export const english = {
   "联合诊断中…": "Diagnosing…",
   "重新联合诊断": "Re-run Diagnostics",
   "执行联合诊断": "Run Joint Diagnostics",
-  "手动触发三层只读比对（官方状态源 + 服务器固定官方 HTTPS 端点探测 + 本机经此自建节点实测与路由证据）。绝不切换节点、绝不绕过出口保护、不使用任意 URL、不凭延迟推断出口、不把其他节点结果归给本节点，403/429/认证要求不会误报宕机。": "Manually compares 3 read-only layers: official status feeds, fixed official HTTPS probes from the server, and live local probes verified through this node. Never switches nodes, never bypasses Exit Guard, never uses arbitrary URLs, never infers exit from latency, never attributes other nodes’ results, and never misreports 403/429/auth responses as outages.",
   "手动触发三层只读比对（官方状态源 + 服务器固定官方 HTTPS 端点探测 + 本机经此自建节点实测与路由证据）。绝不切换节点、绝不绕过出口保护、不使用任意 URL、不凭延迟推断出口、不把其他节点结果归给本节点，401/403/400/404/405/429 及本机未测试不会误报宕机或本地故障。": "Manually compares 3 read-only layers: official status feeds, fixed official HTTPS probes from the server, and live local probes verified through this node. Never switches nodes, never bypasses Exit Guard, never uses arbitrary URLs, never infers exit from latency, never attributes other nodes’ results, and never misreports 401/403/400/404/405/429 or untested local states as outages or local faults.",
   "当前联合诊断仅支持 Shadowsocks 2022（TCP）与 Hysteria2（UDP）自建节点。": "Joint diagnostics supports Shadowsocks 2022 (TCP) and Hysteria2 (UDP) self-hosted nodes.",
   "服务器状态摘要": "Server Status Summary",
@@ -2713,7 +2710,6 @@ export const english = {
   "巡检中": "Patrolling",
   "巡检中…": "Patrolling…",
   "当前": "active",
-  "项目锁定基线 v{0}": "Project locked baseline v{0}",
   "远端版本对比项目锁定基线 v{0}（独立于安全巡检状态）": "Remote version vs project baseline v{0} (independent of security patrol status)",
   "检测到 {0} 项历史安全体检提示（请重新执行只读巡检以加载具体原因；版本号低于基线为独立指标）。": "Detected {0} legacy security audit notice(s). Re-run a read-only patrol to load details; version vs baseline is tracked separately.",
   "上次": "Last",
@@ -2750,5 +2746,8 @@ export const english = {
   "自建服务器": "Self-Hosted",
   "自建服务器存在异常": "Self-hosted server alerts",
   "升级与回滚评估（只读）": "Upgrade & Rollback Plan (Read-Only)",
-  "所属本地订阅配置": "Local subscription profile"
+  "所属本地订阅配置": "Local subscription profile",
+  "已更新 {0} 的巡检周期为 {1}（当前未开启）。": "Updated patrol interval for {0} to {1} (currently off).",
+  "当前筛选条件下暂无匹配的自建节点。": "No self-hosted nodes match the current filter.",
+  "确定解除节点「{0}」的自建绑定吗？将同时清除 SSH 配置、本地可信证书指纹与定期巡检策略（不会修改远端服务器）。": "Unbind self-hosted node “{0}”? This clears its local SSH binding, trusted certificate pin, and periodic patrol policy without touching the remote server."
 } as const;

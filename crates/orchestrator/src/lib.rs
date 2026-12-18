@@ -323,14 +323,24 @@ impl Orchestrator {
             .get_or_insert(settings.auto_eval_interval_mins > 0);
         let self_hosted_records: Vec<core_model::SelfHostedNodeRecord> =
             vault::load_json_or_default(&paths.self_hosted_nodes)?;
+        vault::reject_symlink(&paths.self_hosted_patrol)?;
         let mut self_hosted_patrol: self_hosted::patrol::SelfHostedPatrolStore =
-            vault::load_json_or_default(&paths.self_hosted_patrol).unwrap_or_default();
+            match vault::load_json_or_default(&paths.self_hosted_patrol) {
+                Ok(store) => store,
+                Err(err) => {
+                    tracing::warn!(
+                        "Failed loading self-hosted patrol store (resetting to defaults): {}",
+                        err
+                    );
+                    self_hosted::patrol::SelfHostedPatrolStore::default()
+                }
+            };
         if self_hosted::patrol::normalize_store_on_load(
             &mut self_hosted_patrol,
             &self_hosted_records,
             Utc::now(),
         ) {
-            let _ = vault::save_json_atomic(&paths.self_hosted_patrol, &self_hosted_patrol);
+            let _ = vault::save_json_compact_atomic(&paths.self_hosted_patrol, &self_hosted_patrol);
         }
         settings.local_trusted_cert_pins =
             self_hosted::build_local_trusted_pin_map(&self_hosted_records);
@@ -1417,7 +1427,10 @@ impl Orchestrator {
         Ok(arc.output().clone())
     }
 
-    async fn preview_compile_cached(&self, profile_id: &str) -> RouteResult<Arc<RuleLabPreview>> {
+    pub(crate) async fn preview_compile_cached(
+        &self,
+        profile_id: &str,
+    ) -> RouteResult<Arc<RuleLabPreview>> {
         let (source_kind, raw, prev_path, overrides, settings) = {
             let guard = self.data.read().await;
             let profile = guard.profile(profile_id)?;
@@ -1623,12 +1636,21 @@ impl Orchestrator {
         if name.contains("://") && name != profile.name {
             return Err(imports::invalid("Use a name without links"));
         }
+        let had_remote_url = guard
+            .profile(profile_id)
+            .map(|p| p.has_remote_url)
+            .unwrap_or(false);
         let previous = if let Some(url) = changed.filter(|url| !url.is_empty()) {
             let old = sync_backup::load_secret(&root, &account)?;
             sync_backup::store_secret(&root, &account, url)?;
             Some(old)
         } else {
             None
+        };
+        let url_actually_changed = match changed {
+            None => false,
+            Some("") => had_remote_url,
+            Some(new_url) => previous.as_ref().and_then(|o| o.as_deref()) != Some(new_url),
         };
         let saved = guard.edit_profile(profile_id, |p| {
             if !name.trim().is_empty() {
@@ -1672,9 +1694,8 @@ impl Orchestrator {
         }
         if saved.is_ok() {
             self.publish_locked(&mut guard);
-            let source_changed = changed.is_some();
             drop(guard);
-            if source_changed {
+            if url_actually_changed {
                 self.disable_self_hosted_patrol_for_profile(
                     profile_id,
                     "subscription_source_changed",

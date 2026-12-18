@@ -145,7 +145,7 @@ def stat_file(role, path):
     if not path:
         return entry
     try:
-        st = os.lstat(path)
+        st = os.stat(path)
         mode = stat.S_IMODE(st.st_mode)
         entry["exists"] = True
         entry["mode_octal"] = f"{mode:04o}"
@@ -162,7 +162,7 @@ def stat_file(role, path):
         entry["group_writable"] = bool(mode & 0o020)
     except Exception:
         if CAN_PRIV:
-            rc, out, _ = run(["stat", "-c", "%a %U %G", path], use_sudo=True)
+            rc, out, _ = run(["stat", "-L", "-c", "%a %U %G", path], use_sudo=True)
             if rc == 0 and out.strip():
                 parts = out.strip().split()
                 if len(parts) >= 3:
@@ -495,13 +495,21 @@ clash_api_listen = None
 clash_api_has_secret = None
 clash_api_exposed = False
 
+TRUSTED_CERT_PREFIXES = ("/etc/sing-box/", "/etc/letsencrypt/", "/etc/ssl/")
+
 def is_trusted_cert_path(p):
     if not isinstance(p, str):
         return False
     p = p.strip()
     if not p.startswith("/") or ".." in p.split("/") or len(p) > 200:
         return False
-    return p.startswith("/etc/sing-box/") or p.startswith("/etc/letsencrypt/") or p.startswith("/etc/ssl/")
+    if not p.startswith(TRUSTED_CERT_PREFIXES):
+        return False
+    try:
+        real = os.path.realpath(p)
+    except Exception:
+        return False
+    return real.startswith(TRUSTED_CERT_PREFIXES)
 
 if isinstance(cfg_obj, dict):
     exp = cfg_obj.get("experimental") or {}
@@ -538,10 +546,6 @@ if isinstance(cfg_obj, dict):
             iport = ib.get("listen_port")
             if itype == PROTO and isinstance(iport, int) and (PORT == 0 or iport == PORT):
                 candidates.append(ib)
-        if not candidates and PORT > 0:
-            for ib in inbounds:
-                if isinstance(ib, dict) and str(ib.get("type", "")).lower() == PROTO:
-                    candidates.append(ib)
         if candidates:
             ib = candidates[0]
             itype = str(ib.get("type", "")).lower()
@@ -836,13 +840,21 @@ def run(cmd, use_sudo=False):
     p = subprocess.run(full, capture_output=True, text=True, timeout=6)
     return p.returncode, p.stdout, p.stderr
 
+TRUSTED_CERT_PREFIXES = ("/etc/sing-box/", "/etc/letsencrypt/", "/etc/ssl/")
+
 def is_trusted_cert_path(p):
     if not isinstance(p, str):
         return False
     p = p.strip()
     if not p.startswith("/") or ".." in p.split("/") or len(p) > 200:
         return False
-    return p.startswith("/etc/sing-box/") or p.startswith("/etc/letsencrypt/") or p.startswith("/etc/ssl/")
+    if not p.startswith(TRUSTED_CERT_PREFIXES):
+        return False
+    try:
+        real = os.path.realpath(p)
+    except Exception:
+        return False
+    return real.startswith(TRUSTED_CERT_PREFIXES)
 
 raw = None
 try:
@@ -955,14 +967,8 @@ pub fn build_hardening_apply_script(dropin_content: &str) -> String {
         validate_generated_dropin(dropin_content).is_ok(),
         "dropin_content must pass strict static allowlist"
     );
-    format!(
+    let body = format!(
         r#"set -u
-export LC_ALL=C
-
-if [ "$(id -u)" -ne 0 ]; then
-  if command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
-    exec sudo -n /bin/sh -s -- "$@" <<'NRSUDOEOF'
-set -u
 export LC_ALL=C
 MODE="${{1:-}}"
 BACKUP_ID="${{2:-}}"
@@ -1211,254 +1217,10 @@ sleep 1
 systemctl is-active --quiet sing-box.service || fail_and_recover "service_not_active_after_restart"
 
 printf '{{"ok":true,"rolled_back":false,"backup_id":"%s","timer_unit":"%s.timer"}}\n' "$BACKUP_ID" "$ROLLBACK_UNIT"
-NRSUDOEOF
-  else
-    echo "privilege_required" >&2
-    exit 4
-  fi
-fi
-
-# Direct root execution path (identical locked step-checked logic)
-MODE="${{1:-}}"
-BACKUP_ID="${{2:-}}"
-ROLLBACK_SECS="${{3:-90}}"
-CHECK_MODE="${{4:-}}"
-EXPECTED_DIGEST="${{5:-}}"
-
-[ "$MODE" = "apply" ] || {{ echo "invalid_mode" >&2; exit 2; }}
-case "$BACKUP_ID" in
-  ""|*[!A-Za-z0-9_-]*) echo "invalid_backup_id" >&2; exit 2 ;;
-esac
-case "$ROLLBACK_SECS" in
-  ""|*[!0-9]*) echo "invalid_rollback_secs" >&2; exit 2 ;;
-esac
-case "$CHECK_MODE" in
-  file|file_d|dir|dir_d) ;;
-  *) echo "invalid_check_mode" >&2; exit 2 ;;
-esac
-case "$EXPECTED_DIGEST" in
-  ""|*[!a-f0-9]*) echo "invalid_digest" >&2; exit 2 ;;
-esac
-[ "${{#EXPECTED_DIGEST}}" -eq 64 ] || {{ echo "invalid_digest_len" >&2; exit 2; }}
-
-LOCK_FILE="/run/nodalroute-sing-box.lock"
-exec 9>"$LOCK_FILE" || {{ echo "lock_open_failed" >&2; exit 4; }}
-flock -n 9 || {{ printf '{{"ok":false,"rolled_back":false,"error":"operation_in_progress"}}\n'; exit 0; }}
-
-CFG_DIR="/etc/sing-box"
-CFG_PATH="/etc/sing-box/config.json"
-STATE_DIR="/var/lib/sing-box"
-DROPIN_DIR="/etc/systemd/system/sing-box.service.d"
-DROPIN_PATH="$DROPIN_DIR/90-nodalroute-hardening.conf"
-BACKUP_ROOT="/var/backups/nodalroute-sing-box"
-BACKUP_DIR="$BACKUP_ROOT/$BACKUP_ID"
-ROLLBACK_UNIT="nodalroute-rollback-$BACKUP_ID"
-
-PENDING_RB="$(systemctl list-units --all --no-legend --no-pager 'nodalroute-rollback-*' 2>/dev/null | sed 's/^[[:space:]]*[●*][[:space:]]*//' | awk '$3=="active"||$3=="activating"{{print $1}}' || true)"
-if [ -n "$PENDING_RB" ]; then
-  printf '{{"ok":false,"rolled_back":false,"error":"rollback_already_pending"}}\n'
-  exit 0
-fi
-if [ -e "$BACKUP_DIR" ]; then
-  printf '{{"ok":false,"rolled_back":false,"error":"duplicate_backup_id"}}\n'
-  exit 0
-fi
-if [ ! -f "$CFG_PATH" ]; then
-  printf '{{"ok":false,"rolled_back":false,"error":"config_missing"}}\n'
-  exit 0
-fi
-if ! systemctl is-active --quiet sing-box.service; then
-  printf '{{"ok":false,"rolled_back":false,"error":"service_not_active"}}\n'
-  exit 0
-fi
-OTHER_UNITS="$(systemctl list-units --type=service --all --no-legend --no-pager 'sing-box*' 2>/dev/null | sed 's/^[[:space:]]*[●*][[:space:]]*//' | awk '{{print $1}}' | grep -v '^sing-box\.service$' || true)"
-if [ -n "$OTHER_UNITS" ]; then
-  printf '{{"ok":false,"rolled_back":false,"error":"multiple_singbox_units"}}\n'
-  exit 0
-fi
-if [ "$CHECK_MODE" = "dir" ] || [ "$CHECK_MODE" = "dir_d" ]; then
-  EXTRA_JSON="$(find "$CFG_DIR" -type f -iname '*.json' ! -path "$CFG_PATH" 2>/dev/null || true)"
-  if [ -n "$EXTRA_JSON" ]; then
-    printf '{{"ok":false,"rolled_back":false,"error":"extra_json_in_config_dir"}}\n'
-    exit 0
-  fi
-fi
-
-ACTUAL_DIGEST="$(python3 - <<'DIGESTPY'
-import hashlib, os, subprocess
-CFG_DIR = "/etc/sing-box"
-CFG_PATH = "/etc/sing-box/config.json"
-def rd(p, n=2*1024*1024):
-    try:
-        with open(p, "rb") as f:
-            return f.read(n)
-    except Exception:
-        return b""
-p = subprocess.run(["systemctl", "show", "sing-box.service", "--no-pager", "-pExecStart", "-pFragmentPath", "-pDropInPaths"], capture_output=True, text=True, timeout=6)
-props = {{}}
-for line in p.stdout.splitlines():
-    if "=" in line:
-        k, v = line.split("=", 1)
-        props[k] = v.strip()
-jsons = []
-for root, _, files in os.walk(CFG_DIR, followlinks=False):
-    for name in files:
-        if name.lower().endswith(".json"):
-            jsons.append(os.path.join(root, name))
-jsons = sorted(set(jsons))
-dropins = sorted([x for x in props.get("DropInPaths", "").split() if x])
-h = hashlib.sha256()
-h.update(b"exec:")
-h.update(props.get("ExecStart", "").encode("utf-8", errors="replace"))
-h.update(b"\0cfg:")
-h.update(rd(CFG_PATH))
-h.update(b"\0jsons:")
-h.update("\n".join(jsons).encode("utf-8", errors="replace"))
-frag = props.get("FragmentPath", "")
-if frag:
-    h.update(b"\0frag:")
-    h.update(frag.encode("utf-8", errors="replace"))
-    h.update(b"\0")
-    h.update(rd(frag, 65536))
-for dp in dropins:
-    h.update(b"\0dropin:")
-    h.update(dp.encode("utf-8", errors="replace"))
-    h.update(b"\0")
-    h.update(rd(dp, 65536))
-print(h.hexdigest())
-DIGESTPY
-)"
-if [ "$ACTUAL_DIGEST" != "$EXPECTED_DIGEST" ]; then
-  printf '{{"ok":false,"rolled_back":false,"error":"remote_state_changed"}}\n'
-  exit 0
-fi
-
-if [ -x /usr/bin/sing-box ]; then
-  SB_BIN="/usr/bin/sing-box"
-elif [ -x /usr/local/bin/sing-box ]; then
-  SB_BIN="/usr/local/bin/sing-box"
-else
-  printf '{{"ok":false,"rolled_back":false,"error":"singbox_bin_missing"}}\n'
-  exit 0
-fi
-
-run_sb_check() {{
-  case "$CHECK_MODE" in
-    file)   "$SB_BIN" -c "$CFG_PATH" check >/dev/null 2>&1 ;;
-    file_d) "$SB_BIN" -D "$STATE_DIR" -c "$CFG_PATH" check >/dev/null 2>&1 ;;
-    dir)    "$SB_BIN" -C "$CFG_DIR" check >/dev/null 2>&1 ;;
-    dir_d)  "$SB_BIN" -D "$STATE_DIR" -C "$CFG_DIR" check >/dev/null 2>&1 ;;
-    *)      return 1 ;;
-  esac
-}}
-
-if ! run_sb_check; then
-  printf '{{"ok":false,"rolled_back":false,"error":"precheck_failed"}}\n'
-  exit 0
-fi
-
-mkdir -p -m 0700 "$BACKUP_ROOT" "$BACKUP_DIR" || {{ printf '{{"ok":false,"rolled_back":false,"error":"backup_dir_failed"}}\n'; exit 0; }}
-HAD_DROPIN=0
-if [ -f "$DROPIN_PATH" ]; then
-  HAD_DROPIN=1
-  cp -p "$DROPIN_PATH" "$BACKUP_DIR/prev-dropin.conf" || {{ rm -rf "$BACKUP_DIR"; printf '{{"ok":false,"rolled_back":false,"error":"backup_copy_failed"}}\n'; exit 0; }}
-fi
-NOW_EPOCH="$(date +%s)"
-DEADLINE_EPOCH="$((NOW_EPOCH + ROLLBACK_SECS))"
-
-if ! cat > "$BACKUP_DIR/manifest.env" <<EOF
-BACKUP_ID=$BACKUP_ID
-HAD_DROPIN=$HAD_DROPIN
-DEADLINE_EPOCH=$DEADLINE_EPOCH
-ROLLBACK_UNIT=$ROLLBACK_UNIT
-EOF
-then
-  rm -rf "$BACKUP_DIR"
-  printf '{{"ok":false,"rolled_back":false,"error":"manifest_write_failed"}}\n'
-  exit 0
-fi
-chmod 0600 "$BACKUP_DIR/manifest.env" || {{ rm -rf "$BACKUP_DIR"; printf '{{"ok":false,"rolled_back":false,"error":"manifest_failed"}}\n'; exit 0; }}
-
-if ! cat > "$BACKUP_DIR/rollback.sh" <<'RBEOF'
-#!/bin/sh
-set -u
-export LC_ALL=C
-FORCE=0
-if [ "${{1:-}}" = "--force" ]; then
-  FORCE=1
-fi
-BACKUP_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-if [ "${{NR_LOCK_HELD:-0}}" != "1" ]; then
-  exec 9>"/run/nodalroute-sing-box.lock" || exit 1
-  flock -w 30 9 || exit 1
-fi
-if [ "$FORCE" -eq 0 ] && [ -f "$BACKUP_DIR/committed" ]; then
-  exit 0
-fi
-if [ "$FORCE" -eq 0 ] && [ -f "$BACKUP_DIR/rolled_back" ]; then
-  exit 0
-fi
-. "$BACKUP_DIR/manifest.env" || exit 1
-DROPIN_PATH="/etc/systemd/system/sing-box.service.d/90-nodalroute-hardening.conf"
-if [ "$HAD_DROPIN" = "1" ] && [ -f "$BACKUP_DIR/prev-dropin.conf" ]; then
-  cp -p "$BACKUP_DIR/prev-dropin.conf" "$DROPIN_PATH" || exit 1
-else
-  rm -f "$DROPIN_PATH" || exit 1
-fi
-systemctl daemon-reload || exit 1
-systemctl restart sing-box.service || exit 1
-sleep 1
-systemctl is-active --quiet sing-box.service || exit 1
-date -u +"%Y-%m-%dT%H:%M:%SZ" > "$BACKUP_DIR/rolled_back" || exit 1
-RBEOF
-then
-  rm -rf "$BACKUP_DIR"
-  printf '{{"ok":false,"rolled_back":false,"error":"rollback_script_write_failed"}}\n'
-  exit 0
-fi
-chmod 0700 "$BACKUP_DIR/rollback.sh" || {{ rm -rf "$BACKUP_DIR"; printf '{{"ok":false,"rolled_back":false,"error":"rollback_script_failed"}}\n'; exit 0; }}
-
-if ! systemd-run --unit="$ROLLBACK_UNIT" --on-active="${{ROLLBACK_SECS}}s" --collect --description="NodalRoute auto-rollback guard ($BACKUP_ID)" /bin/sh "$BACKUP_DIR/rollback.sh" >/dev/null 2>&1; then
-  rm -rf "$BACKUP_DIR"
-  printf '{{"ok":false,"rolled_back":false,"error":"rollback_timer_arm_failed"}}\n'
-  exit 0
-fi
-if ! systemctl is-active --quiet "${{ROLLBACK_UNIT}}.timer"; then
-  systemctl stop "${{ROLLBACK_UNIT}}.timer" >/dev/null 2>&1 || true
-  rm -rf "$BACKUP_DIR"
-  printf '{{"ok":false,"rolled_back":false,"error":"rollback_timer_not_ready"}}\n'
-  exit 0
-fi
-
-fail_and_recover() {{
-  REASON="$1"
-  systemctl stop "${{ROLLBACK_UNIT}}.timer" >/dev/null 2>&1 || true
-  if NR_LOCK_HELD=1 /bin/sh "$BACKUP_DIR/rollback.sh" --force >/dev/null 2>&1; then
-    printf '{{"ok":false,"rolled_back":true,"backup_id":"%s","error":"%s"}}\n' "$BACKUP_ID" "$REASON"
-  else
-    printf '{{"ok":false,"rolled_back":false,"backup_id":"%s","error":"%s_and_rollback_failed"}}\n' "$BACKUP_ID" "$REASON"
-  fi
-  exit 0
-}}
-
-mkdir -p -m 0755 "$DROPIN_DIR" || fail_and_recover "dropin_dir_failed"
-TMP_DROPIN="$DROPIN_DIR/.90-nodalroute-hardening.tmp.$$"
-if ! cat > "$TMP_DROPIN" <<'DROPINEOF'
-{dropin_content}DROPINEOF
-then
-  rm -f "$TMP_DROPIN"
-  fail_and_recover "dropin_write_failed"
-fi
-chmod 0644 "$TMP_DROPIN" || {{ rm -f "$TMP_DROPIN"; fail_and_recover "dropin_chmod_failed"; }}
-mv -f "$TMP_DROPIN" "$DROPIN_PATH" || {{ rm -f "$TMP_DROPIN"; fail_and_recover "dropin_install_failed"; }}
-systemctl daemon-reload || fail_and_recover "daemon_reload_failed"
-run_sb_check || fail_and_recover "post_check_failed"
-systemctl restart sing-box.service || fail_and_recover "service_restart_failed"
-sleep 1
-systemctl is-active --quiet sing-box.service || fail_and_recover "service_not_active_after_restart"
-
-printf '{{"ok":true,"rolled_back":false,"backup_id":"%s","timer_unit":"%s.timer"}}\n' "$BACKUP_ID" "$ROLLBACK_UNIT"
 "#
+    );
+    format!(
+        "set -u\nexport LC_ALL=C\nif [ \"$(id -u)\" -ne 0 ]; then\n  if command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then\n    exec sudo -n /bin/sh -s -- \"$@\" <<'NRSUDOEOF'\n{body}NRSUDOEOF\n  else\n    echo \"privilege_required\" >&2\n    exit 4\n  fi\nfi\n{body}"
     )
 }
 
@@ -1919,8 +1681,39 @@ try:
 except Exception:
     pass
 
-# Host & inbound TCP/UDP counts from /proc/net/* (always readable, no secrets)
-def scan_proc_net(paths, match_port, target_states=None):
+# Host & inbound TCP/UDP counts from /proc/net/* (single pass per file, no secrets)
+def scan_proc_tcp(paths, match_port):
+    est_total = 0
+    est_port = 0
+    listen_port = 0
+    readable = False
+    port_hex = f"{match_port:04X}"
+    for p in paths:
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                next(f, None)
+                readable = True
+                for line in f:
+                    cols = line.split()
+                    if len(cols) < 4:
+                        continue
+                    st = cols[3].upper()
+                    if st == "01":
+                        est_total += 1
+                        local = cols[1]
+                        if ":" in local and local.rsplit(":", 1)[1].upper() == port_hex:
+                            est_port += 1
+                    elif st == "0A":
+                        local = cols[1]
+                        if ":" in local and local.rsplit(":", 1)[1].upper() == port_hex:
+                            listen_port += 1
+        except Exception:
+            pass
+    if not readable:
+        return None, None, None
+    return est_total, est_port, listen_port
+
+def scan_proc_udp(paths, match_port):
     total = 0
     matched = 0
     readable = False
@@ -1928,17 +1721,14 @@ def scan_proc_net(paths, match_port, target_states=None):
     for p in paths:
         try:
             with open(p, "r", encoding="utf-8") as f:
-                lines = f.readlines()[1:]
+                next(f, None)
                 readable = True
-                for line in lines:
+                for line in f:
                     cols = line.split()
                     if len(cols) < 4:
                         continue
-                    local = cols[1]
-                    st = cols[3].upper()
-                    if target_states is not None and st not in target_states:
-                        continue
                     total += 1
+                    local = cols[1]
                     if ":" in local and local.rsplit(":", 1)[1].upper() == port_hex:
                         matched += 1
         except Exception:
@@ -1947,14 +1737,11 @@ def scan_proc_net(paths, match_port, target_states=None):
         return None, None
     return total, matched
 
-host_tcp_established, inbound_tcp_est_raw = scan_proc_net(
-    ["/proc/net/tcp", "/proc/net/tcp6"], PORT, {"01"}
+host_tcp_established, inbound_tcp_est_raw, inbound_tcp_listen_count = scan_proc_tcp(
+    ["/proc/net/tcp", "/proc/net/tcp6"], PORT
 )
-_, inbound_tcp_listen_count = scan_proc_net(
-    ["/proc/net/tcp", "/proc/net/tcp6"], PORT, {"0A"}
-)
-host_udp_sockets, inbound_udp_raw = scan_proc_net(
-    ["/proc/net/udp", "/proc/net/udp6"], PORT, None
+host_udp_sockets, inbound_udp_raw = scan_proc_udp(
+    ["/proc/net/udp", "/proc/net/udp6"], PORT
 )
 
 inbound_protocol_family = "udp" if PROTO == "hysteria2" else "tcp"
@@ -1967,7 +1754,8 @@ else:
     inbound_tcp_established = inbound_tcp_est_raw
     inbound_udp_sockets = None
 
-# sing-box process socket counts via ss -p (only when PID visibility is verified)
+# sing-box process socket counts via a single `ss -H -a -tunp` invocation
+# (only populated when empirical PID visibility `users:((` is confirmed)
 process_tcp_connections = None
 process_udp_sockets = None
 if main_pid is not None and shutil.which("ss"):
@@ -1979,28 +1767,28 @@ if main_pid is not None and shutil.which("ss"):
     except Exception:
         same_uid = False
     use_priv = CAN_PRIV
-    pid_visible = False
-    if use_priv:
-        rc_vis, out_vis = run(["ss", "-H", "-tulnp"], use_sudo=True)
-        pid_visible = (rc_vis == 0 and "users:((" in out_vis)
-    elif same_uid:
-        rc_vis, out_vis = run(["ss", "-H", "-atunp"], use_sudo=False)
-        pid_visible = (rc_vis == 0 and (pid_token_a in out_vis or pid_token_b in out_vis))
-    if pid_visible:
-        rc_t, out_t = run(["ss", "-H", "-tnp"], use_sudo=use_priv)
-        if rc_t == 0:
-            cnt = 0
-            for line in out_t.splitlines():
-                if pid_token_a in line or pid_token_b in line:
-                    cnt += 1
-            process_tcp_connections = cnt
-        rc_u, out_u = run(["ss", "-H", "-a", "-unp"], use_sudo=use_priv)
-        if rc_u == 0:
-            cnt = 0
-            for line in out_u.splitlines():
-                if pid_token_a in line or pid_token_b in line:
-                    cnt += 1
-            process_udp_sockets = cnt
+    if use_priv or same_uid:
+        rc_ss, out_ss = run(["ss", "-H", "-a", "-tunp"], use_sudo=use_priv)
+        pid_visible = rc_ss == 0 and (
+            ("users:((" in out_ss) if use_priv else (pid_token_a in out_ss or pid_token_b in out_ss)
+        )
+        if pid_visible:
+            tcp_cnt = 0
+            udp_cnt = 0
+            for line in out_ss.splitlines():
+                if pid_token_a not in line and pid_token_b not in line:
+                    continue
+                parts = line.split(None, 2)
+                if len(parts) < 2:
+                    continue
+                netid, state = parts[0].lower(), parts[1].upper()
+                if netid.startswith("tcp"):
+                    if state != "LISTEN":
+                        tcp_cnt += 1
+                elif netid.startswith("udp"):
+                    udp_cnt += 1
+            process_tcp_connections = tcp_cnt
+            process_udp_sockets = udp_cnt
 
 result = {
     "mono_ns": mono_ns,
@@ -2187,7 +1975,20 @@ def probe_one(item):
         geo = False
         if status in (400, 403) and not cf_mit:
             try:
-                snippet = he.read(2048).decode("utf-8", errors="ignore").lower()
+                if is_api:
+                    snippet = he.read(2048).decode("utf-8", errors="ignore").lower()
+                else:
+                    # HTTP HEAD has no response body; run one bounded GET (2 KiB max) to check geo markers.
+                    get_req = urllib.request.Request(
+                        url,
+                        method="GET",
+                        headers={"User-Agent": "NodalRoute-Diag/1.0", "Accept": "*/*"},
+                    )
+                    try:
+                        with opener.open(get_req, timeout=4) as gresp:
+                            snippet = gresp.read(2048).decode("utf-8", errors="ignore").lower()
+                    except urllib.error.HTTPError as ghe:
+                        snippet = ghe.read(2048).decode("utf-8", errors="ignore").lower()
                 geo = any(m in snippet for m in GEO_MARKERS)
             except Exception:
                 geo = False
@@ -2209,8 +2010,28 @@ def probe_one(item):
             "error_kind": classify_err(exc),
         }
 
-with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-    probes = list(pool.map(probe_one, FIXED_ENDPOINTS))
+# Run all 8 fixed endpoints in 1 parallel wave with a hard wall-clock deadline so broken VPS DNS
+# (`getaddrinfo` blocking) never hangs past the SSH timeout and hides server telemetry.
+pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(FIXED_ENDPOINTS))
+fut_map = [(item[0], pool.submit(probe_one, item)) for item in FIXED_ENDPOINTS]
+done, _ = concurrent.futures.wait([f for _, f in fut_map], timeout=10.0)
+probes = []
+for ep_id, fut in fut_map:
+    if fut in done:
+        try:
+            probes.append(fut.result(timeout=0))
+            continue
+        except Exception:
+            pass
+    probes.append({
+        "endpoint_id": ep_id,
+        "http_status": None,
+        "latency_ms": None,
+        "cf_mitigated": None,
+        "geo_blocked": False,
+        "error_kind": "timeout",
+    })
+pool.shutdown(wait=False, cancel_futures=True)
 
 cpu_t2, cpu_i2 = read_cpu_sample()
 host_cpu_percent = None

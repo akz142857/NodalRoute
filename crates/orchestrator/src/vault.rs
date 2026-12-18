@@ -106,6 +106,8 @@ impl VaultPaths {
 
     // User-mode and launchd lifetimes are independent.
     pub(crate) fn purge_kernel_configs(&self) {
+        #[cfg(target_os = "macos")]
+        super::kernel_handoff::forget(self);
         self.purge_configs(".runtime.json", None);
     }
 

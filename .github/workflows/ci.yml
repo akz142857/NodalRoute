@@ -11,7 +11,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTUP_TOOLCHAIN: 1.95.0
+  RUSTUP_TOOLCHAIN: 1.100.1
 
 jobs:
   verify-macos:
@@ -49,6 +49,7 @@ jobs:
         run: |
           pnpm --dir apps/desktop install --frozen-lockfile
           pnpm --dir apps/desktop build
+          pnpm --dir apps/desktop test
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Run workspace tests including loopback integration

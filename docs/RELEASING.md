@@ -4,7 +4,7 @@
 
 ## 准备
 
-- 使用 macOS、Xcode 26 或更新版本、Rust 1.95.0、Node 24、pnpm 10.32.1 和已登录的 GitHub CLI。安装两个 Rust 目标，运行 `rustup target add aarch64-apple-darwin x86_64-apple-darwin`。
+- 使用 macOS、Xcode 26 或更新版本、Rust 1.100.1、Node 24、pnpm 10.32.1 和已登录的 GitHub CLI。安装两个 Rust 目标，运行 `rustup target add aarch64-apple-darwin x86_64-apple-darwin`。
 - 在钥匙串安装团队 `V49J3X8K3S` 的 Developer ID Application 证书及配对私钥。用 `security find-identity -v -p codesigning` 选择证书，把 40 位大写指纹设为 `APPLE_SIGNING_IDENTITY`。
 - 公证优先使用 `APPLE_NOTARY_PROFILE` 指定已配置的 notarytool 钥匙串配置。也支持在签名步骤设置 `APPLE_API_KEY_PATH`、`APPLE_API_KEY`（Key ID）和 `APPLE_API_ISSUER`。先用 `xcrun notarytool history --keychain-profile "$APPLE_NOTARY_PROFILE"` 核对访问权限。凭据保留在本机。不要把私钥、密码或环境文件提交到仓库或 Release。
 - 同步根 Cargo.toml、Cargo.lock、桌面 package.json 和 tauri.conf.json 的版本，准备 `docs/releases/<版本>.md` 和 `docs/releases/<版本>-windows.md`。在 main 推送全部发布改动。对应提交的 CI 和 Windows installer 均成功后才允许发布。

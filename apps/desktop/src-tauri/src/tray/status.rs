@@ -69,7 +69,7 @@ impl Indicator {
         // Coordinates in the 44 px template. Keep the stroke and padding untouched.
         let width = base.width() as usize;
         let mut node = |cx: f32, cy: f32, radius: f32, alpha: f32| {
-            for (i, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+            for (i, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let dx = (i % width) as f32 + 0.5 - cx;
                 let dy = (i / width) as f32 + 0.5 - cy;
                 let distance = (dx * dx + dy * dy).sqrt();

@@ -92,7 +92,7 @@ Windows 将 `⌘` 换成 `Ctrl`，例如 `Ctrl+K` 打开命令面板。
 
 ## 本地开发
 
-桌面端使用 Tauri 2、React、TypeScript 和 Rust。CI 使用 Rust 1.95.0、Node.js 24 和 pnpm 10.32.1。macOS 需安装 Xcode 命令行工具，Windows 需准备 MSVC C++ 构建工具、Windows SDK 和 WebView2。
+桌面端使用 Tauri 2、React、TypeScript 和 Rust。CI 使用 Rust 1.100.1、Node.js 24 和 pnpm 10.32.1。macOS 需安装 Xcode 命令行工具，Windows 需准备 MSVC C++ 构建工具、Windows SDK 和 WebView2。
 
 在仓库根目录安装依赖，再按平台启动。`NODAL_ROUTE_HOME` 可将开发数据与正式版分开。
 

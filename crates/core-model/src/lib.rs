@@ -5,6 +5,7 @@ pub mod observability;
 pub mod probe;
 pub mod profile;
 pub mod redaction;
+pub mod self_hosted;
 pub mod state;
 
 pub use error::{FailureStage, RouteError, RouteResult};
@@ -44,5 +45,16 @@ pub use profile::{
     OverrideLayer, OverrideScope, ProfileMeta, ProvenanceOrigin, RuleProvenance, SniffSettings,
     SourceKind, SubscriptionUserInfo, TailscaleCoexistenceSettings, TunSettings,
     default_system_proxy_bypass, default_tun_exclude_cidrs,
+};
+pub use self_hosted::{
+    AuditFinding, AuditSeverity, AuthAuditSummary, CertPinApplyResult, CertPinVerification,
+    CoHostedInboundSummary, DEFAULT_ROLLBACK_WINDOW_SECS, DEFAULT_SSH_PORT, DeploymentSummary,
+    DropInAuditSummary, FilePermissionSummary, FirewallSummary, HardeningActionPreview,
+    HardeningApplyResult, HardeningOutcomeStatus, HardeningPreview, HardeningRollbackResult,
+    IsolationSummary, ListenersSummary, ListeningPortSummary, LocalTrustedCertPin,
+    MAX_ROLLBACK_WINDOW_SECS, MIN_ROLLBACK_WINDOW_SECS, MatchedInboundSummary,
+    SelfHostedAuditReport, SelfHostedEndpoint, SelfHostedNodeRecord, SelfHostedNodeStatus,
+    SelfHostedProtocol, SshTargetConfig, TlsAuditSummary, TrustedCertPin, VersionSummary,
+    normalize_sha256_hex, validate_backup_id, validate_ssh_host, validate_ssh_user,
 };
 pub use state::{KernelState, RoutingMode, RuntimeSnapshot, SystemProxyState, TunIssue, TunState};

@@ -27,7 +27,11 @@ fn desktop(dir: &tempfile::TempDir) -> impl Fn(&str, Value) -> Result<Value, Val
             get_app_icons,
             chain_preview,
             change_chain,
-            apply_network_hardening
+            apply_network_hardening,
+            self_hosted::list_self_hosted_nodes,
+            self_hosted::get_self_hosted_node_status,
+            self_hosted::mark_self_hosted_node,
+            self_hosted::unbind_self_hosted_node
         ])
         .build(test::mock_context(test::noop_assets()))
         .unwrap();
@@ -177,4 +181,119 @@ fn traffic_stats_and_app_icons_ipc_work_offline() {
     assert_eq!(cleared["range"], "all");
     let icons = invoke("get_app_icons", json!({"apps":["../etc/passwd"]})).unwrap();
     assert_eq!(icons, json!({}));
+}
+
+#[test]
+fn self_hosted_ipc_enforces_main_window_and_validates_ssh_parameters() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = orchestrator::vault::VaultPaths::from_root(dir.path().into()).unwrap();
+    let app = test::mock_builder()
+        .manage(AppState {
+            orch: Orchestrator::open_with_paths(paths).unwrap(),
+            tray_reg: Arc::default(),
+            app_icons: Arc::default(),
+        })
+        .invoke_handler(tauri::generate_handler![
+            import_profile_text,
+            self_hosted::list_self_hosted_nodes,
+            self_hosted::get_self_hosted_node_status,
+            self_hosted::mark_self_hosted_node,
+            self_hosted::unbind_self_hosted_node,
+        ])
+        .build(test::mock_context(test::noop_assets()))
+        .unwrap();
+    let main_win = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let tray_win = tauri::WebviewWindowBuilder::new(&app, "tray-popover", Default::default())
+        .build()
+        .unwrap();
+
+    let call = |win: &tauri::WebviewWindow<tauri::test::MockRuntime>, cmd: &str, body: Value| -> Result<Value, Value> {
+        test::get_ipc_response(
+            win,
+            InvokeRequest {
+                cmd: cmd.into(),
+                callback: CallbackFn(0),
+                error: CallbackFn(1),
+                url: if cfg!(windows) {
+                    "http://tauri.localhost"
+                } else {
+                    "tauri://localhost"
+                }
+                .parse()
+                .unwrap(),
+                body: InvokeBody::Json(body),
+                headers: Default::default(),
+                invoke_key: test::INVOKE_KEY.into(),
+            },
+        )
+        .map(|response| response.deserialize().unwrap())
+    };
+
+    let raw = json!({
+        "outbounds": [
+            {"type": "selector", "tag": "Proxy", "outbounds": ["My-HY2"]},
+            {
+                "type": "hysteria2",
+                "tag": "My-HY2",
+                "server": "198.51.100.30",
+                "server_port": 443,
+                "password": "fixture-only-password",
+                "tls": {"enabled": true, "server_name": "cdn.example.com", "insecure": true}
+            },
+            {"type": "direct", "tag": "direct"}
+        ],
+        "route": {"final": "Proxy"}
+    });
+    let profile = call(
+        &main_win,
+        "import_profile_text",
+        json!({"name": "sh-ipc", "rawContent": raw.to_string()}),
+    )
+    .unwrap();
+    let pid = profile["id"].as_str().unwrap();
+
+    // Non-main window MUST be rejected on every self-hosted command.
+    let tray_err = call(&tray_win, "list_self_hosted_nodes", json!({"profileId": pid})).unwrap_err();
+    assert_eq!(tray_err["stage"], "SchemaGuard");
+
+    // Option-injection SSH host MUST be rejected.
+    let bad_ssh = call(
+        &main_win,
+        "mark_self_hosted_node",
+        json!({
+            "profileId": pid,
+            "nodeTag": "My-HY2",
+            "ssh": {"user": "root", "host": "-oProxyCommand=id", "port": 22}
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(bad_ssh["stage"], "SchemaGuard");
+
+    // Valid main-window bind & unbind succeed offline without running SSH.
+    let marked = call(
+        &main_win,
+        "mark_self_hosted_node",
+        json!({
+            "profileId": pid,
+            "nodeTag": "My-HY2",
+            "ssh": {"user": "admin", "host": "198.51.100.30", "port": 2222}
+        }),
+    )
+    .unwrap();
+    assert_eq!(marked["binding"]["ssh"]["port"], 2222);
+    assert_eq!(marked["tls_pin_supported"], true);
+
+    let list = call(&main_win, "list_self_hosted_nodes", json!({"profileId": pid})).unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+
+    call(
+        &main_win,
+        "unbind_self_hosted_node",
+        json!({"profileId": pid, "nodeTag": "My-HY2"}),
+    )
+    .unwrap();
+    let after = call(&main_win, "list_self_hosted_nodes", json!({"profileId": pid})).unwrap();
+    assert_eq!(after.as_array().unwrap().len(), 0);
 }

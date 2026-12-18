@@ -58,6 +58,7 @@ import {
 } from "./telemetryStore";
 
 import { AppleSheet } from "./components/AppleSheet";
+import { PortConflictSheet } from "./components/PortConflictSheet";
 import { ProxyOptionsSheet } from "./components/ProxyOptionsSheet";
 
 const pageScrollClass = "h-full min-w-0 overflow-x-hidden overflow-y-auto overscroll-x-none workspace-scroll pb-6 pt-2";
@@ -154,6 +155,9 @@ export default function App() {
     setVisitedTabs((prev) => (prev[next] ? prev : { ...prev, [next]: true }));
   }, []);
   const [snapshot, setSnapshot] = useRuntimeSnapshot();
+  const portConflict = snapshot.last_error?.port_conflict;
+  const [dismissedPort, dismissPort] = useState<string | null>(null);
+  const [retryWithProxy, setRetryWithProxy] = useState<string | null>(null);
   const protection = useExitProtection(snapshot, nav === "exit");
   const [profiles, setProfiles] = useState<ProfileMeta[]>([]);
   const [overrides, setOverrides] = useState<OverrideLayer[]>([]);
@@ -228,6 +232,7 @@ export default function App() {
 
   const handleTunError = useCallback((error: unknown) => {
     const e = error as { stage?: string; message?: string };
+    if (e?.stage === "MixedPortInUse") return;
     if (e?.stage === "TunStart" && e.message === "重试后仍无法确认 Tailscale 出口状态，TUN 未启动。") {
       setTunConfirmation(formatError(error));
     } else {
@@ -635,7 +640,14 @@ export default function App() {
           ? tr("内核已启动。要切换系统代理，请在「流量接管」中打开「代理选项」。")
           : tr("内核已启动，请检查系统代理状态"));
       } catch (e) {
-        notify(formatError(e));
+        if ((e as { stage?: string })?.stage === "MixedPortInUse") {
+          const failed = await api.getSnapshot();
+          const conflict = failed.last_error?.port_conflict;
+          if (enableProxy && conflict?.profile_id === id) setRetryWithProxy(conflict.id);
+          setSnapshot(failed);
+        } else {
+          notify(formatError(e));
+        }
         await refreshData();
       } finally {
         busyRef.current = false;
@@ -670,7 +682,7 @@ export default function App() {
       await refreshData();
       notify(tr("sing-box 内核已重启并重新编译最新设置"));
     } catch (e) {
-      notify(formatError(e));
+      if ((e as { stage?: string })?.stage !== "MixedPortInUse") notify(formatError(e));
       await refreshData();
     } finally {
       busyRef.current = false;
@@ -1012,6 +1024,7 @@ export default function App() {
               onToggleTun={handleToggleTun}
               onModeChange={handleMode}
               onPanicReset={confirmPanicReset}
+              onPortConflict={() => dismissPort(null)}
               onDownloadKernel={handleDownloadKernel}
               onGoProfiles={goSubscriptions}
               onGoDiagnostics={openDiagnostics}
@@ -1108,7 +1121,7 @@ export default function App() {
 
             {nav === "exit" && (
               <div className={pageScrollClass}>
-                <ExitProtectionPage protection={protection} snapshot={snapshot}
+                <ExitProtectionPage visible={windowVisible && !settingsOpen} protection={protection} snapshot={snapshot}
                   onRules={() => handleMode("rule")} onProxies={() => goTab("proxies")}
                   onOverview={() => goTab("overview")} />
               </div>
@@ -1367,6 +1380,18 @@ export default function App() {
           ],
         )}
       />
+
+      {portConflict?.profile_id && portConflict.id !== dismissedPort && !busy && !tunConfirmation && (
+        <PortConflictSheet key={portConflict.id} conflict={portConflict}
+          onClose={() => dismissPort(portConflict.id)}
+          onEdit={() => { dismissPort(portConflict.id); showSettings("connection"); }}
+          onRetry={() => {
+            dismissPort(portConflict.id);
+            if (portConflict.tun) void handleToggleTun();
+            else if (portConflict.profile_id) void handleStartProfile(portConflict.profile_id, retryWithProxy === portConflict.id);
+          }}
+        />
+      )}
 
       {tunConfirmation && (
         <ConfirmSheet

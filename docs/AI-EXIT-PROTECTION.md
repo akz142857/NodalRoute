@@ -14,6 +14,25 @@
 
 网络评分、IP 信誉、访问挑战或延迟不能说明账号会被限制。当前会话内检测到出口 IP 变化时只提醒。此功能无法预测服务商风控，也不检测代理节点之后的实际转发行为。
 
+## 服务健康
+
+在保护摘要下展开「服务健康」。出口保护只查询大模型相关的公开状态源，按下表分开统计 5 项。每项最多展示 3 条未结束事件和 6 个受影响或维护中的组件。点击服务名会用系统浏览器打开官方页面。
+
+| 服务 | 数据范围 |
+| --- | --- |
+| [OpenAI / ChatGPT](https://status.openai.com/) | OpenAI 官方整体状态、异常组件及事件 |
+| [Anthropic / Claude](https://status.claude.com/) | Claude 官方整体状态、异常组件及事件 |
+| [Gemini · Workspace](https://www.google.com/appsstatus/dashboard/products/npdyhgECDJ6tB66MxXyo/history) | Workspace 状态看板中标为 Gemini 的事件 |
+| [Gemini API · Vertex AI](https://status.cloud.google.com/products/Z0FZJAMvEB4j3NbCJs6B/history) | Google Cloud 的 Gemini on Agent Platform，原名 Vertex Gemini API |
+| [Antigravity · Enterprise](https://status.cloud.google.com/products/hZpxrZf6wIdajCN6y30V/history) | 仅覆盖 Google Antigravity 企业版。个人版可在网络检测中检查本机连通性 |
+
+[Google AI Studio / Gemini Developer API](https://aistudio.google.com/status) 提供官方页面入口，需手动查看，不计入统计。Google 的自动监控按[云产品目录](https://status.cloud.google.com/products.json)和 [Workspace 产品目录](https://www.google.com/appsstatus/dashboard/products.json)中的产品 ID 匹配未结束事件。没有活动事件仅表示未见相关官方通报。网络检测的完整看板另外保留原有的开发和网络服务。
+
+- 保护页默认收起。展开后按需查询，默认每 5 分钟更新，可改成每 15 分钟或仅手动。收起、离开或隐藏窗口后，该页暂停轮询。网络检测的 AI 评估页共用同一路由的状态结果和本次会话的刷新周期。切换线路后清空旧结果，仅手动模式下请点击「立即刷新」。耗时为状态页请求时间。
+- 查询使用当前代理端口，实际出口取决于分流规则。没有代理端口时，策略允许才会直接请求。系统浏览器打开的页面走浏览器自己的网络设置。
+- “正常”表示厂商报告整体正常或未通报进行中的中断，仍可能有持续观察中的事件。“未知”表示无法确认，如超时、请求被拦截或响应格式有误。若整次刷新失败，保留上次结果并标明失败。看板不会更改保护策略或节点选择。
+- 例如 ChatGPT 无法打开时，先查看 OpenAI 是否通报相关组件异常，再到「网络检测」检查本机端点和出口。官方通报不能证明本机访问成功，单个状态页打不开也无法证明服务中断。
+
 ## 如何看出口检测结果
 
 「预计路径」用代表域名推演配置。「出口实测」列出实际采样的主机、时间和地址族。例如 Claude 网页的 `claude.ai` 与 API 的 `api.anthropic.com` 可以走不同线路。网页出口只代表当次网页采样，API 请求仍需在「网络活动」中核对连接。

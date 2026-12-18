@@ -49,9 +49,11 @@ impl Orchestrator {
                 return Err(invalid());
             }
         }
-        // An imported policy cannot consent to changing a local selector.
+        // An imported policy cannot consent to changing a local selector
+        // or injecting local self-hosted trusted certificate pins.
         settings.ai_guard.auto_switch = false;
         settings.ai_guard.approve_advice = None;
+        settings.local_trusted_cert_pins.clear();
         // Older bundles have no profile IDs. Never bind by name or position.
         for rule in &mut settings.context_rules {
             if let ContextAction::SwitchProfile { profile_id } = &mut rule.action {
@@ -96,6 +98,7 @@ impl Orchestrator {
             settings
                 .profile_chains
                 .extend(g.state.settings.profile_chains.clone());
+            settings.local_trusted_cert_pins = g.state.settings.local_trusted_cert_pins.clone();
             (
                 g.paths.clone(),
                 g.state.profiles.clone(),

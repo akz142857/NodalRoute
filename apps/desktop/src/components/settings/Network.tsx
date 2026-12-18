@@ -53,8 +53,8 @@ const DEFAULT_SNIFF_EXCLUDE_CIDRS = [
 export function ConnectionSettings({ settings: s, change }: SettingsEditor) {
   return <>
     <Group title={tr("本地代理")}>
-      <Row title={tr("混合端口")} hint={tr("HTTP 和 SOCKS 共用此端口。设为 0 时自动分配。")}>
-        <input className="pref-field w-28 text-right" type="number" aria-label={tr("混合端口")} min={0} max={65535}
+      <Row title={tr("混合端口")} hint={tr("HTTP 和 SOCKS 共用此端口，默认 7890。端口被占用时会提示，不会自动切换。")}>
+        <input className="pref-field w-28 text-right" type="number" aria-label={tr("混合端口")} min={1} max={65535}
           value={Number.isNaN(s.mixed_port) ? "" : s.mixed_port} onChange={e => change({ mixed_port: e.target.valueAsNumber })} />
       </Row>
       <Toggle title={tr("允许局域网连接")} hint={tr("允许同一网络的设备使用此代理。仅在可信网络中开启。")}

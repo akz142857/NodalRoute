@@ -1,3 +1,4 @@
+import { ServiceHealth } from "../components/ServiceHealth";
 import { Bell, Bot, CircleHelp, Hand, LockKeyhole, Orbit, ShieldCheck, ShieldAlert, ShieldHalf, Sparkles, TimerReset, TriangleAlert, Waypoints } from "lucide-react";
 import { measuredExit, missingExitReason } from "../serviceExit";
 import { useState } from "react";
@@ -19,6 +20,7 @@ const labels = {
   direct: "预计直连", mixed: "可能直连", proxy: "代理路径", unknown: "需实际匹配", rejected: "已有拒绝规则",
 } as const;
 type Props = {
+  visible: boolean;
   protection: ReturnType<typeof useExitProtection>;
   snapshot: RuntimeSnapshot;
   onRules: () => Promise<void>;
@@ -31,7 +33,7 @@ const bezel = "hig-bezel shrink-0 rounded-lg px-3 py-1.5 text-xs font-medium";
 const detail = "text-[12px] leading-5 text-[var(--ds-text-secondary)]";
 const heading = "hig-section-header mb-2 px-1";
 
-export default function ExitProtectionPage({ protection, snapshot, onRules, onOverview, onProxies }: Props) {
+export default function ExitProtectionPage({ visible, protection, snapshot, onRules, onOverview, onProxies }: Props) {
   const language = useLanguage();
   const { status, risks, report, changes, history, failed, refresh, accept } = protection;
   const [dialog, setDialog] = useState<Dialog>();
@@ -132,6 +134,7 @@ export default function ExitProtectionPage({ protection, snapshot, onRules, onOv
         </div>}
         {error && <p role="alert" className="mt-2 break-words text-xs text-[var(--ds-red)]">{error}</p>}
       </section>
+      <ServiceHealth visible={visible} modelsOnly />
       <section>
         <h2 className={heading}>{tr("遇到直连或无法保证只走代理时")}</h2>
         <div className="grid grid-cols-3 gap-2" role="group" aria-label={tr("保护方式")}>

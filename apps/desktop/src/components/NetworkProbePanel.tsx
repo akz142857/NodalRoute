@@ -1,3 +1,4 @@
+import { ServiceHealth, useServiceHealth } from "./ServiceHealth";
 import { dimensions } from "../privacyAssessment";
 import { PrivacyCheck } from "./PrivacyCheck";
 import { measuredExit, missingExitReason } from "../serviceExit";
@@ -46,7 +47,6 @@ import type {
   LeakDiagnosticsReport,
   RdapLookupReport,
   RuntimeSnapshot,
-  ServiceStatusBoardReport,
   SpeedTestResult,
 } from "../types";
 
@@ -115,7 +115,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
   // Cached probe results (stay alive across section switches)
   const [exitReport, setExitReport] = useState<ExitSummaryReport | null>(null);
   const [matrixReport, setMatrixReport] = useState<ConnectivityMatrixReport | null>(null);
-  const [statusBoard, setStatusBoard] = useState<ServiceStatusBoardReport | null>(null);
+  const health = useServiceHealth();
   const [cfReport, setCfReport] = useState<CloudflareDiagnosticsReport | null>(null);
   const [speedResult, setSpeedResult] = useState<SpeedTestResult | null>(null);
   const [speedPresetMb, setSpeedPresetMb] = useState<number>(10);
@@ -179,8 +179,6 @@ export const NetworkProbePanel: React.FC<Props> = ({
 
   const runExit = () => runTask("exit", () => api.probeExitSummary(), setExitReport);
   const runMatrix = () => runTask("matrix", () => api.probeConnectivityMatrix(), setMatrixReport);
-  const runStatusBoard = () =>
-    runTask("status", () => api.probeServiceStatuses(), setStatusBoard);
   const runCf = () => runTask("cf", () => api.probeCloudflareDiagnostics(), setCfReport);
   const runSpeed = () =>
     runTask(
@@ -243,21 +241,12 @@ export const NetworkProbePanel: React.FC<Props> = ({
     setLoading({});
     setExitReport(null);
     setMatrixReport(null);
-    setStatusBoard(null);
     setCfReport(null);
     setSpeedResult(null);
     setLeakReport(null);
     setIntelReport(null);
     setRdapReport(null);
   }, [routeKey]);
-
-  // Auto-load Statuspage board once AI report is populated
-  useEffect(() => {
-    if (visible && section === "ai" && !selectedAiService && currentReport && !statusBoard && !autoProbedRef.current.has("status")) {
-      autoProbedRef.current.add("status");
-      runTask("status", () => api.probeServiceStatuses(), setStatusBoard);
-    }
-  }, [currentReport, statusBoard, visible, section, selectedAiService]);
 
   // Auto-probe lightweight diagnostic tabs on first visit instead of showing empty boxes
   useEffect(() => {
@@ -706,8 +695,8 @@ export const NetworkProbePanel: React.FC<Props> = ({
         <div className="space-y-6">
           <EvalControlBar
             variant="full"
-            extraBusy={loading.status}
-            onRefreshExtra={runStatusBoard}
+            extraBusy={health.busy}
+            onRefreshExtra={health.refresh}
           />
 
           {!aiReport && (
@@ -1047,7 +1036,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
                                   : "text-[var(--ds-amber)]"
                               }
                             >
-                              {svc.official_status}
+                              {svc.official_indicator === "unknown" ? tr("状态未知") : statusLabel(svc.official_status)}
                             </span>
                           </div>
                         )}
@@ -1235,62 +1224,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
               onApplied={onSnapshotUpdate} />}
           </div>
 
-          {statusBoard && (
-            <section>
-              <div className="mb-2 flex items-center justify-between px-1">
-                <h2 className="hig-section-header">{tr("主流 AI 与开发服务官方状态 (Statuspage)")}</h2>
-                <span className="text-[11px] text-[var(--ds-text-secondary)]">
-                  {statusBoard.degraded_count === 0
-                    ? tr("全部监测服务运行正常")
-                    : tr("{0} 项服务存在异常或降级", statusBoard.degraded_count)}
-                </span>
-              </div>
-              <div className="hig-card overflow-hidden rounded-2xl">
-                <div className="hig-ai-grid gap-px bg-[var(--ds-separator)]">
-                  {statusBoard.services.map((svc) => {
-                    const ok = svc.indicator === "none";
-                    const warn = svc.indicator === "minor" || svc.indicator === "unknown";
-                    return (
-                      <div key={svc.id} className="hig-grid-cell p-3.5 text-[12px]">
-                        <div className="flex items-center justify-between">
-                          <div className="flex items-center gap-2">
-                            <span
-                              className={`h-2 w-2 rounded-full ${
-                                ok
-                                  ? "bg-[var(--ds-green)]"
-                                  : warn
-                                    ? "bg-[var(--ds-amber)]"
-                                    : "bg-[var(--ds-red)]"
-                              }`}
-                            />
-                            <span className="font-semibold">{svc.name}</span>
-                            <span className="rounded-full bg-black/6 px-1.5 py-0.5 text-[10px] text-[var(--ds-text-secondary)] dark:bg-white/10">
-                              {statusLabel(svc.category)}
-                            </span>
-                          </div>
-                          <span className="mono text-[11px] text-[var(--ds-text-secondary)]">
-                            {svc.latency_ms !== null ? `${svc.latency_ms} ms` : "-"}
-                          </span>
-                        </div>
-                        <div className="mt-1 text-[11.5px] text-[var(--ds-text-secondary)]">
-                          {svc.description}
-                        </div>
-                        {svc.active_incidents.length > 0 && (
-                          <div className="mt-2 space-y-1 border-t border-[var(--ds-separator)] pt-2 text-[11px] text-[var(--ds-amber)]">
-                            {svc.active_incidents.map((inc, idx) => (
-                              <div key={idx}>
-                                [{inc.status}] {inc.name}
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            </section>
-          )}
+          <ServiceHealth visible={visible && !!currentReport} />
         </div>
       )}
 

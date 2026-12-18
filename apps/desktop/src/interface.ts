@@ -77,6 +77,8 @@ export function statusLabel(value: string): string {
   if (englishDict && Object.hasOwn(englishDict, value)) return englishDict[value as keyof EnglishDict];
   const parts = value.match(/^(机房|住宅|代理) \/ (.+)$/);
   if (parts) return tr(parts[1] as "机房" | "住宅" | "代理") + " / " + parts[2];
+  const port = value.match(/^混合代理端口 (\d+)（(TCP|UDP)）已被占用。/);
+  if (port) return `Mixed proxy port ${port[1]} (${port[2]}) is in use. Quit the app using it and retry, or change the port in Connection settings.`;
   const conflict = value.match(/^检测到 (\d+) 项外部修改冲突$/);
   if (conflict) return conflict[1] + " external proxy changes";
   const active = value.match(/^虚拟网卡 (.+) 活跃$/);

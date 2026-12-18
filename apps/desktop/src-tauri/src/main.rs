@@ -4,6 +4,7 @@ mod app_icons;
 mod managed_rules;
 #[cfg(test)]
 mod offline_ipc;
+mod self_hosted;
 #[cfg(target_os = "macos")]
 mod titlebar;
 mod tray;
@@ -1017,13 +1018,38 @@ async fn apply_ai_apps_proxy_preset(state: State<'_, AppState>) -> CmdResult<Run
         .map_err(Into::into)
 }
 
+async fn open_public_page(url: &'static str) -> Result<(), &'static str> {
+    #[cfg(windows)]
+    let opener =
+        std::path::PathBuf::from(std::env::var_os("SystemRoot").ok_or("missing Windows folder")?)
+            .join("explorer.exe");
+    #[cfg(not(windows))]
+    let opener = "/usr/bin/open";
+    let status = tokio::process::Command::new(opener)
+        .arg(url)
+        .status()
+        .await
+        .map_err(|_| "open failed")?;
+    status.success().then_some(()).ok_or("open failed")
+}
+
+#[tauri::command]
+async fn open_service_status(window: tauri::WebviewWindow, id: String) -> Result<(), &'static str> {
+    if window.label() != "main" {
+        return Err("main window required");
+    }
+    let url = orchestrator::service_status_url(&id).ok_or("unknown service")?;
+    open_public_page(url).await
+}
+
 #[tauri::command]
 async fn probe_service_statuses(
     state: State<'_, AppState>,
+    models_only: Option<bool>,
 ) -> CmdResult<ServiceStatusBoardReport> {
     state
         .orch
-        .probe_service_statuses()
+        .probe_service_statuses(models_only.unwrap_or(false))
         .await
         .map_err(Into::into)
 }
@@ -1102,6 +1128,32 @@ async fn inspect_local_sockets(
         .inspect_local_sockets(force.unwrap_or(false))
         .await
         .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn inspect_port_conflict(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    request: String,
+) -> CmdResult<orchestrator::port_conflict::Inspection> {
+    if window.label() != "main" {
+        return Err(core_model::RouteError::new(core_model::FailureStage::NetProbe, "Main window required").into());
+    }
+    state.orch.inspect_port_conflict(request).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn release_port_conflict(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    request: String,
+    ticket: String,
+    force: bool,
+) -> CmdResult<orchestrator::port_conflict::Inspection> {
+    if window.label() != "main" {
+        return Err(core_model::RouteError::new(core_model::FailureStage::NetProbe, "Main window required").into());
+    }
+    state.orch.release_port_conflict(request, ticket, force).await.map_err(Into::into)
 }
 
 #[tauri::command]
@@ -1498,6 +1550,17 @@ fn main() {
             managed_rules::stage_managed_rule,
             managed_rules::apply_managed_rule,
             managed_rules::remove_managed_rule,
+            self_hosted::list_self_hosted_nodes,
+            self_hosted::get_self_hosted_node_status,
+            self_hosted::mark_self_hosted_node,
+            self_hosted::unbind_self_hosted_node,
+            self_hosted::audit_self_hosted_node,
+            self_hosted::verify_self_hosted_cert_pin,
+            self_hosted::apply_self_hosted_cert_pin,
+            self_hosted::revoke_self_hosted_cert_pin,
+            self_hosted::preview_self_hosted_hardening,
+            self_hosted::apply_self_hosted_hardening,
+            self_hosted::rollback_self_hosted_hardening,
             simulate_rule_lab,
             run_doctor,
             apply_doctor_repair,
@@ -1538,6 +1601,7 @@ fn main() {
             change_chain,
             apply_network_hardening,
             probe_service_statuses,
+            open_service_status,
             check_browser,
             cancel_browser_check,
             privacy_zone,
@@ -1548,6 +1612,8 @@ fn main() {
             get_local_overview_bundle,
             inspect_local_network,
             inspect_local_sockets,
+            inspect_port_conflict,
+            release_port_conflict,
             kill_local_process,
             scan_lan_devices,
             inspect_tailscale,
@@ -1601,8 +1667,15 @@ fn main() {
             let emit_handle = app_handle.clone();
             let reg_tray_sync = tray_reg_setup.clone();
             tauri::async_runtime::spawn(async move {
+                let mut last_conflict = None;
                 while rx.changed().await.is_ok() {
                     let snap = rx.borrow_and_update().clone();
+                    let conflict = snap.last_error.as_ref().and_then(|e| e.port_conflict.as_ref())
+                        .filter(|c| c.profile_id.is_some()).map(|c| c.id.clone());
+                    if conflict.is_some() && conflict != last_conflict {
+                        tray::show_main_window(&emit_handle, None);
+                    }
+                    last_conflict = conflict;
                     let _ = emit_handle.emit("nodalroute://snapshot", snap);
                     reg_tray_sync.request_rebuild();
                 }

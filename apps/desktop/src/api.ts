@@ -41,6 +41,7 @@ import type {
   NetworkToolchainReport,
   OverrideLayer,
   ProfileMeta,
+  PortInspection,
   ProxiesSnapshot,
   ProvenanceOrigin,
   RdapLookupReport,
@@ -58,6 +59,15 @@ import type {
   StealthAuditReport,
   TailscalePingResult,
   TailscaleStatusReport,
+  CertPinApplyResult,
+  CertPinVerification,
+  HardeningApplyResult,
+  HardeningPreview,
+  HardeningRollbackResult,
+  SelfHostedAuditReport,
+  SelfHostedNodeRecord,
+  SelfHostedNodeStatus,
+  SshTargetConfig,
   TlsInspectReport,
   TracerouteReport,
   TrafficRange,
@@ -274,8 +284,9 @@ export const api = {
   setAdsTelemetryShield: (enabled: boolean) =>
     invoke<RuntimeSnapshot>("set_ads_telemetry_shield", { enabled }),
   applyAiAppsProxyPreset: () => invoke<RuntimeSnapshot>("apply_ai_apps_proxy_preset"),
-  probeServiceStatuses: () =>
-    invoke<ServiceStatusBoardReport>("probe_service_statuses"),
+  openServiceStatus: (id: string) => invoke<void>("open_service_status", { id }),
+  probeServiceStatuses: (modelsOnly: boolean) =>
+    invoke<ServiceStatusBoardReport>("probe_service_statuses", { modelsOnly }),
   privacyZone: () => invoke<string>("privacy_zone"),
   checkBrowser: (id: string, onLink: (url: string) => void) => {
     const link = new Channel<string>();
@@ -298,6 +309,10 @@ export const api = {
     }>("get_local_overview_bundle"),
   inspectLocalNetwork: (force = false) =>
     invoke<LocalNetworkSnapshot>("inspect_local_network", { force }),
+  inspectPortConflict: (request: string) =>
+    invoke<PortInspection>("inspect_port_conflict", { request }),
+  releasePortConflict: (request: string, ticket: string, force: boolean) =>
+    invoke<PortInspection>("release_port_conflict", { request, ticket, force }),
   inspectLocalSockets: (force = false) =>
     invoke<SocketsSnapshot>("inspect_local_sockets", { force }),
   killLocalProcess: (pid: number) => invoke<void>("kill_local_process", { pid }),
@@ -336,6 +351,58 @@ export const api = {
     invoke<NetworkCommandResult>("flush_system_dns_cache"),
   applyNetworkInitPreset: (preset: NetworkInitPreset) =>
     invoke<RuntimeSnapshot>("apply_network_init_preset", { preset }),
+  // Self-hosted sing-box node audit, cert pinning & reversible hardening (main window only)
+  listSelfHostedNodes: (profileId: string) =>
+    invoke<SelfHostedNodeRecord[]>("list_self_hosted_nodes", { profileId }),
+  getSelfHostedNodeStatus: (profileId: string, nodeTag: string) =>
+    invoke<SelfHostedNodeStatus>("get_self_hosted_node_status", { profileId, nodeTag }),
+  markSelfHostedNode: (profileId: string, nodeTag: string, ssh: SshTargetConfig | null) =>
+    invoke<SelfHostedNodeStatus>("mark_self_hosted_node", { profileId, nodeTag, ssh }),
+  unbindSelfHostedNode: (profileId: string, nodeTag: string) =>
+    invoke<void>("unbind_self_hosted_node", { profileId, nodeTag }),
+  auditSelfHostedNode: (profileId: string, nodeTag: string) =>
+    invoke<SelfHostedAuditReport>("audit_self_hosted_node", { profileId, nodeTag }),
+  verifySelfHostedCertPin: (profileId: string, nodeTag: string) =>
+    invoke<CertPinVerification>("verify_self_hosted_cert_pin", { profileId, nodeTag }),
+  applySelfHostedCertPin: (
+    verificationToken: string,
+    confirm: boolean,
+    reloadIfActive = true,
+  ) =>
+    invoke<CertPinApplyResult>("apply_self_hosted_cert_pin", {
+      verificationToken,
+      confirm,
+      reloadIfActive,
+    }),
+  revokeSelfHostedCertPin: (profileId: string, nodeTag: string, reloadIfActive = true) =>
+    invoke<SelfHostedNodeStatus>("revoke_self_hosted_cert_pin", {
+      profileId,
+      nodeTag,
+      reloadIfActive,
+    }),
+  previewSelfHostedHardening: (
+    profileId: string,
+    nodeTag: string,
+    rollbackWindowSecs?: number | null,
+  ) =>
+    invoke<HardeningPreview>("preview_self_hosted_hardening", {
+      profileId,
+      nodeTag,
+      rollbackWindowSecs: rollbackWindowSecs ?? null,
+    }),
+  applySelfHostedHardening: (planId: string, confirm: boolean) =>
+    invoke<HardeningApplyResult>("apply_self_hosted_hardening", { planId, confirm }),
+  rollbackSelfHostedHardening: (
+    profileId: string,
+    nodeTag: string,
+    backupId?: string | null,
+  ) =>
+    invoke<HardeningRollbackResult>("rollback_self_hosted_hardening", {
+      profileId,
+      nodeTag,
+      backupId: backupId ?? null,
+    }),
+
   showMainWindow: (tab?: string | null) =>
     invoke<void>("show_main_window", { tab: tab ?? null }),
   hideTrayPopover: () => invoke<void>("hide_tray_popover"),

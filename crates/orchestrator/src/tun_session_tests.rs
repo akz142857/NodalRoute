@@ -460,7 +460,7 @@ async fn real_tun_proxy_modes_dns_and_handoff() {
         let (snap, daemon, dns_port) = start(&app, true).await;
         let port = app.effective_mixed_port().await;
         assert_eq!(snap.routing_mode, RoutingMode::Direct);
-        assert_ne!(port, prior);
+        assert_eq!(port, prior);
         assert_eq!(
             [live().http_port, live().https_port, live().socks_port],
             [Some(port); 3]

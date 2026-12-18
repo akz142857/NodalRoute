@@ -10,6 +10,7 @@ pub enum FailureStage {
     CompileOverride,
     SchemaGuard,
     KernelPreflight,
+    MixedPortInUse,
     KernelSpawn,
     ApiProbe,
     SelectorRejected,
@@ -29,6 +30,16 @@ pub enum FailureStage {
     NetProbe,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortConflict {
+    pub id: String,
+    pub port: u16,
+    pub tcp: bool,
+    pub allow_lan: bool,
+    pub profile_id: Option<String>,
+    pub tun: bool,
+}
+
 #[derive(Debug, Error, Clone, Serialize, Deserialize)]
 #[error("[{stage:?}] {message}")]
 pub struct RouteError {
@@ -37,6 +48,8 @@ pub struct RouteError {
     pub detail: Option<String>,
     pub recoverable: bool,
     pub rolled_back: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_conflict: Option<Box<PortConflict>>,
 }
 
 impl RouteError {
@@ -47,6 +60,7 @@ impl RouteError {
             detail: None,
             recoverable: true,
             rolled_back: false,
+            port_conflict: None,
         }
     }
 

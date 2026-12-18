@@ -1,6 +1,7 @@
 pub mod interfaces;
 pub mod lan_radar;
 pub mod platform;
+pub mod port_owner;
 pub mod sockets;
 pub mod stealth;
 pub mod tailscale;

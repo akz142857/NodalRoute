@@ -49,8 +49,11 @@ impl Orchestrator {
         profile_id: &str,
         proposed: Option<&managed_rules::Record>,
     ) -> RouteResult<RuntimeSnapshot> {
-        let result = self.switch_profile_locked(profile_id, proposed, None).await;
-        if let Err(err) = &result {
+        let mut result = self.switch_profile_locked(profile_id, proposed, None).await;
+        if let Err(err) = &mut result {
+            if let Some(conflict) = &mut err.port_conflict {
+                conflict.profile_id = Some(profile_id.to_owned());
+            }
             let mut guard = self.data.write().await;
             if guard.active_kernel.is_none() {
                 guard.snapshot.kernel = KernelState::Error {
@@ -147,11 +150,10 @@ impl Orchestrator {
 
         // Invariant I24: If our own outgoing kernel holds `settings.mixed_port`, retain it
         // (freed before spawning the new kernel) instead of ping-ponging 7890 <-> 7891.
-        let active_mixed_port = if own_mixed_port == Some(settings.mixed_port) {
-            settings.mixed_port
-        } else {
-            resolve_adaptive_mixed_port(settings.mixed_port, settings.allow_lan)?
-        };
+        let active_mixed_port = settings.mixed_port;
+        if own_mixed_port != Some(active_mixed_port) {
+            check_mixed_port(active_mixed_port, settings.allow_lan)?;
+        }
         let api_port = separate_api_port(active_mixed_port)?;
         let api_addr = format!("127.0.0.1:{api_port}");
         let secret = generate_session_secret();
@@ -257,7 +259,7 @@ impl Orchestrator {
             }
             Err(mut err) => {
                 let _ = std::fs::remove_file(runtime_path);
-                if let Some((prev_id, bin, port)) = rollback {
+                if let Some(previous) = rollback {
                     {
                         let mut guard = self.data.write().await;
                         guard.snapshot.kernel = KernelState::RollingBack {
@@ -266,27 +268,15 @@ impl Orchestrator {
                         };
                         self.publish_locked(&mut guard);
                     }
-                    match self
-                        .rollback_process(&paths, &prev_id, bin, port, current_mode)
-                        .await
-                    {
-                        Ok((handle, previous_plan)) => {
-                            err.rolled_back = true;
-                            if let Err(proxy_error) = self
-                                .adopt_kernel(
-                                    handle,
-                                    previous_plan,
-                                    Some(err.clone()),
-                                    previous_warnings,
-                                )
-                                .await
-                            {
-                                err = append_failure(err, proxy_error);
-                            }
-                            return Err(err);
-                        }
-                        Err(rollback_error) => err = append_failure(err, rollback_error),
-                    }
+                    return Err(self
+                        .restore_previous_kernel(
+                            &paths,
+                            previous,
+                            current_mode,
+                            previous_warnings,
+                            err,
+                        )
+                        .await);
                 }
                 if let Err(restore_error) = self.restore_proxy_locked().await {
                     err = append_failure(err, restore_error);
@@ -294,6 +284,37 @@ impl Orchestrator {
                 Err(err)
             }
         }
+    }
+
+    pub(super) async fn restore_previous_kernel(
+        &self,
+        paths: &VaultPaths,
+        (prev_id, bin, port): (String, PathBuf, u16),
+        mode: RoutingMode,
+        warnings: Vec<String>,
+        mut err: RouteError,
+    ) -> RouteError {
+        match self
+            .rollback_process(paths, &prev_id, bin, port, mode)
+            .await
+        {
+            Ok((handle, plan)) => {
+                err.rolled_back = true;
+                if let Err(proxy_error) = self
+                    .adopt_kernel(handle, plan, Some(err.clone()), warnings)
+                    .await
+                {
+                    err = append_failure(err, proxy_error);
+                }
+            }
+            Err(rollback_error) => {
+                err = append_failure(err, rollback_error);
+                if let Err(restore_error) = self.restore_proxy_locked().await {
+                    err = append_failure(err, restore_error);
+                }
+            }
+        }
+        err
     }
 
     async fn save_last_good(
@@ -381,7 +402,7 @@ impl Orchestrator {
             .as_array()
             .and_then(|items| items.iter().find(|item| item["type"] == "mixed"))
             .is_some_and(|item| item["listen"] == "0.0.0.0");
-        let port = resolve_adaptive_mixed_port(port, allow_lan)?;
+        check_mixed_port(port, allow_lan)?;
         let api_addr = format!("127.0.0.1:{}", separate_api_port(port)?);
         let secret = generate_session_secret();
         let api = doc
@@ -592,7 +613,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires NODAL_ROUTE_TEST_SING_BOX and loopback sockets"]
-    async fn cancelled_tun_handoff_keeps_the_old_listener_and_uses_a_free_port() {
+    async fn cancelled_tun_handoff_restores_the_same_port() {
         let dir = tempfile::tempdir().unwrap();
         let paths = VaultPaths::from_root(dir.path().to_owned()).unwrap();
         let app = Orchestrator::open_with_paths(paths.clone()).unwrap();
@@ -610,15 +631,31 @@ mod tests {
             .unwrap();
         app.start_or_reload_profile(&profile.id).await.unwrap();
         let port = app.effective_mixed_port().await;
+        assert_eq!(port, settings.mixed_port);
+
+        // An external listener must block both paths before the old kernel
+        // is detached and before TUN asks for administrator authorization.
+        let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        settings.mixed_port = busy.local_addr().unwrap().port();
+        app.update_settings(settings.clone()).await.unwrap();
+        let err = app
+            .enable_tun_with(|_, _, _| panic!("unexpected launch"))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains(&settings.mixed_port.to_string()));
+        assert!(app.get_snapshot().await.kernel_ready);
+        assert_eq!(app.effective_mixed_port().await, port);
+        let reload = app.start_or_reload_profile(&profile.id).await.unwrap_err();
+        assert_eq!(reload.message, err.message);
+        assert_eq!(app.effective_mixed_port().await, port);
+        drop(busy);
+
         settings.mixed_port = port;
         app.update_settings(settings).await.unwrap();
-        let mut connection = tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .unwrap();
         let err = app
-            .enable_tun_with(|_, path, _| {
+            .enable_tun_with(move |_, path, _| {
                 let compiled: Value = vault::load_json_or_default(path)?;
-                let port = compiled["inbounds"][0]["listen_port"].as_u64().unwrap() as u16;
+                assert_eq!(compiled["inbounds"][0]["listen_port"], port);
                 let _free = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
                 Err(RouteError::new(
                     FailureStage::TunStart,
@@ -636,7 +673,10 @@ mod tests {
                 .join(format!("{}.tun.json", profile.id))
                 .exists()
         );
-        // Complete a SOCKS5 greeting over the same pre-existing connection.
+        assert!(err.rolled_back);
+        let mut connection = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         connection.write_all(&[5, 1, 0]).await.unwrap();
         let mut greeting = [0; 2];

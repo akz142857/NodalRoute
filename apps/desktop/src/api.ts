@@ -1,6 +1,6 @@
 import type { ChainChange, ChainOutcome, ChainPreview } from "./chain";
 import { statusLabel, tr } from "./interface";
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AiReadinessReport,
@@ -31,6 +31,8 @@ import type {
   PathTarget,
   TargetPath,
   LeakDiagnosticsReport,
+  PrivacyRoutes,
+  BrowserReport,
   LocalNetworkSnapshot,
   LogEntry,
   NetworkCommandResult,
@@ -165,6 +167,8 @@ export const api = {
   panicReset: () => invoke<RuntimeSnapshot>("panic_reset"),
   listNetworkServices: () => invoke<NetworkServiceProxy[]>("list_network_services"),
 
+  killSwitchSession: () => invoke<boolean>("kill_switch_session"),
+  killSwitch: (action: "arm" | "verify" | "release") => invoke<void>("kill_switch", { action }),
   tunStatus: () => invoke<TunComponentStatus>("tun_status"),
   enableTun: (allowUnverified = false) => invoke<RuntimeSnapshot>("enable_tun", { allowUnverified }),
   disableTun: () => invoke<RuntimeSnapshot>("disable_tun"),
@@ -264,6 +268,14 @@ export const api = {
   applyAiAppsProxyPreset: () => invoke<RuntimeSnapshot>("apply_ai_apps_proxy_preset"),
   probeServiceStatuses: () =>
     invoke<ServiceStatusBoardReport>("probe_service_statuses"),
+  privacyZone: () => invoke<string>("privacy_zone"),
+  checkBrowser: (id: string, onLink: (url: string) => void) => {
+    const link = new Channel<string>();
+    link.onmessage = onLink;
+    return invoke<BrowserReport>("check_browser", { id, link });
+  },
+  cancelBrowserCheck: (id: string) => invoke<void>("cancel_browser_check", { id }),
+  privacyRoutes: () => invoke<PrivacyRoutes>("privacy_routes"),
   probeLeaks: () => invoke<LeakDiagnosticsReport>("probe_leaks"),
   probeIpIntel: (query: string | null) =>
     invoke<IpIntelReport>("probe_ip_intel", { query }),
@@ -363,10 +375,19 @@ function translatePreflightMessage(message: string): string {
 export function formatError(err: unknown): string {
   if (typeof err === "object" && err !== null && "message" in err) {
     const e = err as { stage?: string; message: string; detail?: string; rolled_back?: boolean };
+    if (e.message?.startsWith("全机断线保护需要全局模式")) return statusLabel(e.message);
     if (e.stage === "SelectorRejected" || e.stage === "selector_rejected") {
       return e.message === "此策略组不支持手动切换，请在手动选择组中切换节点。"
         ? tr("此策略组不支持手动切换，请在手动选择组中切换节点。")
         : tr("节点切换被拒绝，请刷新策略组后重新选择。");
+    }
+    if (e.message?.startsWith("请先在虚拟网卡 TUN 设置中解除") || e.message?.startsWith("请先开启 TUN 和全局模式") || e.message?.startsWith("无法确认隧道或节点地址")) {
+      return statusLabel(e.message);
+    }
+    if (e.detail?.includes("NodalRoute PF:")) {
+      if (e.detail.includes("existing PF states") || e.detail.includes("unsupported PF root"))
+        return tr("现有防火墙规则或连接状态与保护冲突。未清除其他规则，请检查 VPN 或防火墙。");
+      return tr("无法验证防火墙状态。请检查 TUN 和系统规则，必要时在此解除本次保护。");
     }
     if ((e.stage === "TunStart" || e.stage === "tun_start") &&
         typeof e.message === "string" && e.message.includes("Tailscale")) {

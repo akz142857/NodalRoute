@@ -1091,7 +1091,7 @@ fn evaluate_network_score(
         proxycheck_risk: bundle
             .proxycheck
             .as_ref()
-            .map(|p| p.risk_score.unwrap_or(0)),
+            .and_then(|p| p.risk_score),
         proxycheck_type: bundle.proxycheck.as_ref().and_then(|p| p.ip_type.as_deref()),
         proxycheck_subnet_devices: bundle
             .proxycheck

@@ -1233,7 +1233,10 @@ fn inject_runtime_settings(
                 tls.remove("acme");
             }
             // Invariant I21: When allow_lan == false, clamp ALL listening inbounds to loopback.
-            if !rt.allow_lan && inbound.contains_key("listen") {
+            if !rt.allow_lan
+                && (inbound.contains_key("listen")
+                    || matches!(inbound.get("type").and_then(Value::as_str), Some("http" | "socks" | "mixed")))
+            {
                 let loopback = inbound
                     .get("listen")
                     .and_then(Value::as_str)
@@ -2002,6 +2005,7 @@ rules:
             json!({"inbounds":[
                 {"type":"mixed","listen":"::","set_system_proxy":true},
                 {"type":"http","listen":"0.0.0.0","set_system_proxy":true},
+                {"type":"socks"},
                 {"type":"socks","listen":"192.168.0.1"},
                 {"type":"mixed","listen":"::"}
             ]}),
@@ -2009,7 +2013,7 @@ rules:
         )
         .unwrap();
         let listeners = result.compiled_json["inbounds"].as_array().unwrap();
-        assert_eq!(listeners.len(), 4);
+        assert_eq!(listeners.len(), 5);
         for item in listeners {
             assert_eq!(item["listen"], "127.0.0.1");
             assert!(item.get("set_system_proxy").is_none());
@@ -2488,6 +2492,18 @@ rules:
         let excludes = tun_inbound["route_exclude_address"].as_array().unwrap();
         assert!(excludes.iter().any(|v| v == "100.64.0.0/10"));
 
+        settings.enable_ipv6 = true;
+        let dual = compile_profile("p-dual", &yaml_for_check, SourceKind::ClashYaml, &[], &settings,
+            Some(&rt), None).expect("dual stack TUN");
+        let tun = dual.compiled_json["inbounds"].as_array().unwrap().iter()
+            .find(|i| i["type"] == "tun").unwrap();
+        assert_eq!(tun["address"], json!([TUN_IPV4, TUN_IPV6]));
+        assert_eq!(tun["auto_route"], true);
+        assert!(tun["route_exclude_address"].as_array().unwrap().iter()
+            .any(|v| v == "fd7a:115c:a1e0::/48"));
+        assert_eq!(dual.compiled_json["dns"]["strategy"], "prefer_ipv4");
+        assert_eq!(tun_inbound["address"], json!([TUN_IPV4]));
+
         // If the real bundled sing-box binary is present, validate the compiled JSON with `sing-box check -c`!
         let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let singbox_bin = std::env::var_os("NODAL_ROUTE_TEST_SING_BOX")
@@ -2497,30 +2513,32 @@ rules:
             });
         if singbox_bin.exists() || std::env::var_os("NODAL_ROUTE_TEST_SING_BOX").is_some() {
             let dir = tempfile::tempdir().unwrap();
-            let tmp_cfg = dir.path().join("check.json");
-            std::fs::write(
-                &tmp_cfg,
-                serde_json::to_string_pretty(&out.compiled_json).unwrap(),
-            )
-            .unwrap();
-            let check = std::process::Command::new(&singbox_bin)
-                .args(["check", "-c"])
-                .arg(&tmp_cfg)
-                .output()
-                .expect("failed to execute sing-box check");
+            for out in [&out, &dual] {
+                let tmp_cfg = dir.path().join("check.json");
+                std::fs::write(
+                    &tmp_cfg,
+                    serde_json::to_string_pretty(&out.compiled_json).unwrap(),
+                )
+                .unwrap();
+                let check = std::process::Command::new(&singbox_bin)
+                    .args(["check", "-c"])
+                    .arg(&tmp_cfg)
+                    .output()
+                    .expect("failed to execute sing-box check");
 
-            assert!(
-                check.status.success(),
-                "real sing-box check -c failed!\nstdout: {}\nstderr: {}\nconfig:\n{}",
-                String::from_utf8_lossy(&check.stdout),
-                String::from_utf8_lossy(&check.stderr),
-                serde_json::to_string_pretty(&out.compiled_json).unwrap()
-            );
-            assert!(
-                !String::from_utf8_lossy(&check.stderr).contains("deprecated"),
-                "sing-box check emitted deprecation warnings: {}",
-                String::from_utf8_lossy(&check.stderr)
-            );
+                assert!(
+                    check.status.success(),
+                    "real sing-box check -c failed!\nstdout: {}\nstderr: {}\nconfig:\n{}",
+                    String::from_utf8_lossy(&check.stdout),
+                    String::from_utf8_lossy(&check.stderr),
+                    serde_json::to_string_pretty(&out.compiled_json).unwrap()
+                );
+                assert!(
+                    !String::from_utf8_lossy(&check.stderr).contains("deprecated"),
+                    "sing-box check emitted deprecation warnings: {}",
+                    String::from_utf8_lossy(&check.stderr)
+                );
+            }
         }
     }
 

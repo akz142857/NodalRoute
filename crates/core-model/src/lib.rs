@@ -30,7 +30,7 @@ pub use probe::{
     CloudflareTierTrace, ConnectivityGroupSummary, ConnectivityMatrixReport,
     DnsResolverObservation, DnsblEntry, EnvConsistencyCheck, EvalHistoryPoint, EvalHistorySnapshot,
     EvalStateSnapshot, EvidenceItem, ExitSummaryReport, ExternalServiceStatus, GeoSourcePoint,
-    IpGeoSummary, IpIntelReport, LatencyTier, LeakDiagnosticsReport, NodeEvalStats,
+    IpGeoSummary, IpIntelReport, LatencyTier, LeakCoverage, LeakDiagnosticsReport, NodeEvalStats,
     PolicyEndpointDef, RdapLookupReport, RuleLabLiveProbe, ScoreBreakdown, ScoringPolicy,
     ScoringPolicyDocument, ScoringProfileMode, ServiceExitTrace, ServiceIncidentItem,
     ServicePolicyDef, ServiceStatusBoardReport, SiteProbeResult, SpeedTestResult, SplitExitEntry,

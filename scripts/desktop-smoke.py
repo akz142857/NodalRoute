@@ -559,11 +559,18 @@ def check_overview_signal(page, capture):
     page.emulate_media(color_scheme="light", reduced_motion="no-preference")
     page.evaluate("quality(244,6)")
     page.wait_for_function("""() => document.querySelector(".signal-icon")
-      .getAnimations({subtree:true}).some(a=>a.animationName==='signal-reveal')""")
-    # The glass settles even if traffic continues. Repeated samples still displace old peaks.
+      .getAnimations({subtree:true}).some(a=>a.animationName==='signal-tide-front')""")
+    # Two finite waves. All five lamps share one opacity animation, even after fresh samples.
     crystal = signal.locator(".signal-icon")
-    assert crystal.evaluate("""el => el.getAnimations({subtree:true})
-        .every(a=>a.effect.getComputedTiming().endTime <= 2800)""")
+    assert crystal.evaluate("""el => {
+        const animations = el.getAnimations({subtree:true});
+        const loops = animations.filter(a=>a.effect.getTiming().iterations === Infinity);
+        const tides = animations.filter(a=>a.animationName?.startsWith('signal-tide-'));
+        return loops.length === 1 && loops[0].animationName === 'signal-breathe'
+          && loops[0].effect.target === el.querySelector('.signal-lamps')
+          && loops[0].effect.getKeyframes().every(f=>f.opacity != null && !f.transform)
+          && tides.length === 2 && tides.every(a=>a.effect.getComputedTiming().endTime <= 2800);
+    }""")
     page.evaluate("""() => {
       window.sameRate = () => publish('telemetry',{kind:'traffic',down:51200,up:10240});
       for(let i=0;i<47;i++) sameRate();
@@ -572,7 +579,10 @@ def check_overview_signal(page, capture):
     old_line = path.get_attribute("d")
     page.evaluate("sameRate()")
     expect(path).not_to_have_attribute("d", old_line)
-    page.wait_for_function("""() => !document.querySelector(".overview-hero").getAnimations({subtree:true}).length""")
+    page.wait_for_function("""() => {
+      const active = document.querySelector(".overview-hero").getAnimations({subtree:true});
+      return active.length === 1 && active[0].animationName === "signal-breathe";
+    }""")
     page.evaluate("""async () => {
       for(let i=0;i<60;i++) { sameRate(); await Promise.resolve(); }
       publish('telemetry',{kind:'memory',inuse:7684321});
@@ -582,7 +592,7 @@ def check_overview_signal(page, capture):
     expect(page.locator(".traffic-values")).to_contain_text("64.0 KB/s")
     page.evaluate("quality(460,15)")
     page.wait_for_function("""() => document.querySelector(".signal-icon")
-      .getAnimations({subtree:true}).some(a=>a.animationName==='signal-reveal')""")
+      .getAnimations({subtree:true}).some(a=>a.animationName==='signal-tide-front')""")
     page.keyboard.press("Meta+2")
     expect(page.locator(".traffic-wave")).to_have_count(0)
     expect(signal).not_to_have_attribute("data-visible", "true")

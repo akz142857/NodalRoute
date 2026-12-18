@@ -14,6 +14,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Experimental macOS child-process guard. Only allow outbound TCP to a trusted local proxy.
+    #[cfg(target_os = "macos")]
+    GuardRun {
+        #[arg(long)]
+        proxy_port: std::num::NonZeroU16,
+        #[arg(required = true, last = true)]
+        command: Vec<std::ffi::OsString>,
+    },
     /// Show vault profiles, registered kernels, and live TUN status
     Status,
     /// Show active vault profiles and live macOS network doctor report
@@ -55,7 +63,7 @@ enum Commands {
     },
     /// Run live network diagnostics (exit IPs, connectivity matrix, Cloudflare, AI readiness, leaks, IP/RDAP)
     Probe {
-        /// Optional local HTTP/SOCKS proxy port (e.g. 7890); omit to probe direct network
+        /// Optional local HTTP/SOCKS proxy port (e.g. 7890); omit for the system default path
         #[arg(short, long)]
         proxy_port: Option<u16>,
         #[command(subcommand)]
@@ -146,6 +154,8 @@ async fn main() {
     let cli = Cli::parse();
 
     match cli.command {
+        #[cfg(target_os = "macos")]
+        Commands::GuardRun { proxy_port, command } => guard_run(proxy_port, command),
         Commands::Compile {
             file,
             out,
@@ -525,7 +535,38 @@ async fn main() {
                 Commands::Compile { .. }
                 | Commands::Test { file: Some(_), .. }
                 | Commands::Probe { .. } => unreachable!(),
+                #[cfg(target_os = "macos")]
+                Commands::GuardRun { .. } => unreachable!(),
             }
         }
     }
+}
+
+// Experimental, deliberately separate from the desktop and system firewall.
+// The kernel applies this policy before exec, including to inherited children.
+// Never retry unsandboxed if the platform no longer supports this tool.
+#[cfg(target_os = "macos")]
+fn guard_run(port: std::num::NonZeroU16, command: Vec<std::ffi::OsString>) -> ! {
+    use std::os::unix::process::CommandExt;
+    let profile = format!(r#"(version 1)
+        (allow default)
+        (deny network-outbound)
+        (allow network-outbound (remote tcp "localhost:{port}"))
+        (deny mach-lookup (global-name "com.apple.dnssd.service")
+                          (global-name "com.apple.mDNSResponder"))"#);
+    let mut exec = std::process::Command::new("/usr/bin/sandbox-exec");
+    exec.args(["-p", &profile, "--"]).args(command);
+    for key in ["NO_PROXY", "no_proxy"] {
+        exec.env_remove(key);
+    }
+    for key in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"] {
+        exec.env(key, format!("http://127.0.0.1:{port}"));
+    }
+    for key in ["all_proxy", "ALL_PROXY"] {
+        exec.env(key, format!("socks5h://127.0.0.1:{port}"));
+    }
+    eprintln!("Experimental: only new outbound sockets in this process tree are restricted. Trust the local mixed port and its routes. System services and existing applications are outside this guard.");
+    let err = exec.exec();
+    eprintln!("Cannot start guarded command: {err}");
+    std::process::exit(1)
 }

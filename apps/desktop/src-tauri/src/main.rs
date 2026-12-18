@@ -7,6 +7,10 @@ mod offline_ipc;
 mod titlebar;
 mod tray;
 mod updates;
+#[cfg(target_os = "macos")]
+mod wake;
+#[cfg(target_os = "macos")]
+mod recovery;
 
 use std::sync::Arc;
 
@@ -369,6 +373,27 @@ async fn panic_reset(state: State<'_, AppState>) -> CmdResult<RuntimeSnapshot> {
 #[tauri::command]
 async fn list_network_services(state: State<'_, AppState>) -> CmdResult<Vec<NetworkServiceProxy>> {
     state.orch.list_network_services().await.map_err(Into::into)
+}
+
+#[tauri::command]
+fn kill_switch_session() -> bool {
+    #[cfg(target_os = "macos")]
+    { tun_provider::kill_switch::installed() }
+    #[cfg(not(target_os = "macos"))]
+    { false }
+}
+
+#[tauri::command]
+async fn kill_switch(window: tauri::WebviewWindow, state: State<'_, AppState>, action: String) -> CmdResult<()> {
+    #[cfg(target_os = "macos")]
+    if window.label() == "main" {
+        let result = state.orch.kill_switch(action).await.map_err(Into::into);
+        recovery::sync();
+        return result;
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (window, state, action);
+    Err(core_model::RouteError::new(core_model::FailureStage::TunStart, "Kill Switch requires the macOS main window").into())
 }
 
 #[tauri::command]
@@ -970,6 +995,31 @@ async fn probe_service_statuses(
 }
 
 #[tauri::command]
+async fn check_browser(
+    state: State<'_, AppState>,
+    id: String,
+    link: tauri::ipc::Channel<String>,
+) -> CmdResult<orchestrator::BrowserReport> {
+    state.orch.check_browser(id, move |url| link.send(url).is_ok()).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn cancel_browser_check(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    state.orch.cancel_browser_check(&id).await;
+    Ok(())
+}
+
+#[tauri::command]
+fn privacy_zone() -> &'static str {
+    orchestrator::privacy_zone()
+}
+
+#[tauri::command]
+async fn privacy_routes(state: State<'_, AppState>) -> CmdResult<orchestrator::PrivacyRoutes> {
+    Ok(state.orch.privacy_routes().await)
+}
+
+#[tauri::command]
 async fn probe_leaks(state: State<'_, AppState>) -> CmdResult<LeakDiagnosticsReport> {
     state.orch.probe_leaks().await.map_err(Into::into)
 }
@@ -1318,6 +1368,8 @@ fn update_dock_icon(app: &AppHandle, event: &tauri::RunEvent) {
 }
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    if recovery::helper() { return; }
     // A second Windows launch must not reconcile the first instance's live proxy ledger.
     #[cfg(windows)]
     let (_instance_lock, orch) = {
@@ -1382,6 +1434,8 @@ fn main() {
             abandon_system_proxy_conflict,
             panic_reset,
             list_network_services,
+            kill_switch_session,
+            kill_switch,
             tun_status,
             enable_tun,
             disable_tun,
@@ -1443,6 +1497,10 @@ fn main() {
             change_chain,
             apply_network_hardening,
             probe_service_statuses,
+            check_browser,
+            cancel_browser_check,
+            privacy_zone,
+            privacy_routes,
             probe_leaks,
             probe_ip_intel,
             probe_rdap,
@@ -1574,6 +1632,8 @@ fn main() {
             let update_app = app_handle.clone();
             tauri::async_runtime::spawn(async move {
                 let _ = o_init.initialize_and_reconcile().await;
+                #[cfg(target_os = "macos")]
+                recovery::sync();
                 reg_init.request_rebuild();
                 // These helpers call tokio::spawn. Tauri's synchronous setup
                 // callback runs on the AppKit thread, outside the Tokio runtime.
@@ -1643,15 +1703,21 @@ fn main() {
     let shutdown_once = std::sync::atomic::AtomicBool::new(false);
     #[cfg(target_os = "macos")]
     let mut titlebar = None;
+    #[cfg(target_os = "macos")]
+    let mut wake = None;
     app.run(move |app_handle, event| {
         #[cfg(target_os = "macos")]
         match &event {
             tauri::RunEvent::Ready => {
+                wake = Some(wake::Observer::install(app_handle.state::<AppState>().orch.clone()));
                 titlebar = app_handle
                     .get_webview_window("main")
                     .and_then(|w| titlebar::Observers::install(&w));
             }
-            tauri::RunEvent::Exit => drop(titlebar.take()),
+            tauri::RunEvent::Exit => {
+                drop(wake.take());
+                drop(titlebar.take());
+            }
             _ => {}
         }
 
@@ -1668,6 +1734,8 @@ fn main() {
                 return;
             }
             if !shutdown_once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                #[cfg(target_os = "macos")]
+                recovery::stop();
                 let o = orch_exit.clone();
                 tauri::async_runtime::block_on(async move {
                     let _ = tokio::time::timeout(

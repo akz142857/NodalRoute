@@ -297,12 +297,13 @@ check("I25 pre-commit validation prevents partial restore", backup_tx,
       "(and (not settingsValid) (or newProfiles newOverrides))")
 
 # I26. Firewall parser & UDP leak verdict soundness.
-net_verdict = variables("Bool", "wordHasOn explicitEnabled udpIsDirect udpIsHttp") + """
+net_verdict = variables("Bool", "wordHasOn explicitEnabled udpIsDirect udpIsHttp matchesSystem") + """
 (define-fun oldFwOn () Bool (or wordHasOn explicitEnabled))
 (define-fun newFwOn () Bool explicitEnabled)
-; 0 = ok, 1 = leak
+; udpIsDirect means a match to a known local public address.
+; 0 = ok, 1 = leak, 2 = needs browser evidence
 (define-fun oldUdpVerdict () Int (ite udpIsHttp 0 (ite udpIsDirect 1 0)))
-(define-fun newUdpVerdict () Int (ite udpIsDirect 1 0))
+(define-fun newUdpVerdict () Int (ite udpIsDirect 1 2))
 """
 check("I26 substring on falsely enables firewall", net_verdict,
       "(and oldFwOn (not explicitEnabled))", True)
@@ -310,6 +311,9 @@ check("I26 dual tcp+udp direct leak misreported as ok", net_verdict,
       "(and udpIsDirect udpIsHttp (= oldUdpVerdict 0))", True)
 check("I26 sound firewall and direct-first udp verdict", net_verdict,
       "(or (and newFwOn (not explicitEnabled)) (and udpIsDirect (distinct newUdpVerdict 1)))")
+
+check("I26 TUN intercepting ordinary sockets cannot imply leak or safety", net_verdict,
+      "(and matchesSystem udpIsHttp (not udpIsDirect) (distinct newUdpVerdict 2))")
 
 # I27. AI Guard health probe & same-IP stabilizer consistency.
 ai_guard_m = variables("Bool", "cfChallenged geoBlocked securityChanged") + variables("Int", "status") + """

@@ -1,10 +1,12 @@
 pub mod ai;
+pub mod browser;
 pub mod cloudflare;
 pub mod colo;
 pub mod connectivity;
 pub mod exit;
 pub mod intel;
 pub mod leaks;
+pub mod privacy;
 pub mod scoring;
 
 use std::net::IpAddr;

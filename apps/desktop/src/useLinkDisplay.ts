@@ -105,5 +105,5 @@ export function useLinkDisplay(snapshot: RuntimeSnapshot, visible = true) {
   const comparison = expires && state !== "unknown" && !tun && !direct ? linkCheck : null;
   return { grade, tone: policy.tones[grade], label, summary, details, comparison, state,
     fault: !!fault, showQuality: state !== "standby" && !noMeasurement,
-    sample: policy.detailed && sample ? health?.checked_at : undefined };
+    sample: sample ? health?.checked_at : undefined };
 }

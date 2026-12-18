@@ -560,28 +560,13 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
         });
       }
 
-      if (detail?.leaks && detail.leaks.dns_verdict !== "ok") {
+      if (detail?.leaks?.coverage && detail.leaks.udp_verdict === "error") {
         items.push({
-          id: "dns-leak",
-          severity: "warning",
-          title: tr("检测到 DNS 解析泄露风险"),
-          reason: detail.leaks.dns_summary,
-          actions: [
-            {
-              label: tr("一键开启托管 DoH + 关闭 IPv6"),
-              primary: true,
-              onClick: () =>
-                void runRepair("fix-dns", async () => {
-                  const snap = await api.applyNetworkHardening({
-                    enableDnsOverride: true,
-                    disableIpv6: true,
-                  });
-                  onSnapshotUpdate?.(snap);
-                  onNotify(tr("已启用托管 DoH 防泄漏并关闭 IPv6，正在复测"));
-                  void loadDetail(true);
-                }),
-            },
-          ],
+          id: "udp-exposure",
+          severity: "error",
+          title: tr("请暂停登录并检查路由"),
+          reason: statusLabel(detail.leaks.udp_summary),
+          actions: [{ label: tr("详细排查"), onClick: onJumpToLeaksTab }],
         });
       }
 
@@ -630,7 +615,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
       }
 
       return items;
-    }, [language, aiReport, svc, detail, exitIp, sameExitAsDefault, meta.short, onJumpToChainHardening, onSnapshotUpdate, onNotify, loadDetail]);
+    }, [language, aiReport, svc, detail, exitIp, sameExitAsDefault, meta.short, onJumpToChainHardening, onSnapshotUpdate, onNotify, onJumpToLeaksTab]);
 
     const dnsblCategories = useMemo(() => {
       const counts: Record<string, number> = {};
@@ -680,10 +665,11 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
     const tier = scoreTierShort(score);
     const exitCountryCode = exitIp ? svc?.exit_country_code : null;
     const supported = exitIp ? svc?.region_supported : null;
-    const dnsObs = detail?.leaks?.dns_observations.find((d) => d.path === "proxy") ??
-      detail?.leaks?.dns_observations[0];
-    const stunObs = detail?.leaks?.stun_observations.find((s) => s.path === "proxy_socks5_udp") ??
-      detail?.leaks?.stun_observations[0];
+    const leaks = detail?.leaks?.coverage ? detail.leaks : null;
+    const dnsObs = leaks?.dns_observations.find((d) => d.path === "proxy") ??
+      leaks?.dns_observations[0];
+    const stunObs = leaks?.stun_observations.find((s) => s.path === "proxy_socks5_udp") ??
+      leaks?.stun_observations[0];
 
     return (
       <div className="space-y-5">
@@ -1248,17 +1234,17 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                 <span className="text-[var(--ds-text-secondary)]">{tr("状态")}</span>
                 <span
                   className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
-                    detail?.leaks?.dns_verdict === "ok"
+                    leaks?.dns_verdict === "ok"
                       ? "bg-[var(--ds-green)]/14 text-[var(--ds-green)]"
-                      : detail?.leaks?.dns_verdict === "error"
+                      : leaks?.dns_verdict === "error"
                         ? "bg-[var(--ds-red)]/14 text-[var(--ds-red)]"
                         : "bg-[var(--ds-amber)]/15 text-[var(--ds-amber)]"
                   }`}
                 >
-                  {detail?.leaks
-                    ? detail.leaks.dns_verdict === "ok"
-                      ? tr("未检测到泄露")
-                      : tr("存在泄露隐患")
+                  {leaks
+                    ? leaks.dns_verdict === "ok"
+                      ? tr("已有样本")
+                      : tr("需浏览器复核")
                     : detailLoading
                       ? tr("探测中...")
                       : tr("待测")}
@@ -1273,7 +1259,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
               <div className="flex items-center justify-between gap-2 py-1.5">
                 <span className="shrink-0 text-[var(--ds-text-secondary)]">{tr("解析商")}</span>
                 <span className="truncate text-[var(--ds-text-secondary)]">
-                  {dnsObs?.geo ?? detail?.leaks?.system_dns_servers[0] ?? "-"}
+                  {dnsObs?.geo ?? maskIp(leaks?.system_dns_servers[0], hideIp)}
                 </span>
               </div>
             </div>
@@ -1298,17 +1284,17 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                 <span className="text-[var(--ds-text-secondary)]">{tr("状态")}</span>
                 <span
                   className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
-                    detail?.leaks?.udp_verdict === "ok"
+                    leaks?.udp_verdict === "ok"
                       ? "bg-[var(--ds-green)]/14 text-[var(--ds-green)]"
-                      : detail?.leaks?.udp_verdict === "error"
+                      : leaks?.udp_verdict === "error"
                         ? "bg-[var(--ds-red)]/14 text-[var(--ds-red)]"
                         : "bg-[var(--ds-amber)]/15 text-[var(--ds-amber)]"
                   }`}
                 >
-                  {detail?.leaks
-                    ? detail.leaks.udp_verdict === "ok"
-                      ? tr("未检测到泄露")
-                      : tr("需注意 UDP")
+                  {leaks
+                    ? leaks.udp_verdict === "ok"
+                      ? tr("已有样本")
+                      : leaks.udp_verdict === "error" ? tr("本机地址已暴露") : tr("需浏览器复核")
                     : detailLoading
                       ? tr("探测中...")
                       : tr("待测")}

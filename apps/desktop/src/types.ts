@@ -1734,3 +1734,400 @@ export interface HardeningRollbackResult {
   summary: string;
   post_audit: SelfHostedAuditReport | null;
 }
+
+export type MonitorSamplingState = "baseline_only" | "computed";
+
+export interface ServerProcessStatus {
+  unit_name: string;
+  active_state: string;
+  sub_state: string;
+  main_pid: number | null;
+  process_uptime_secs: number | null;
+  host_uptime_secs: number | null;
+  restart_count: number | null;
+  inbound_port_listening: boolean | null;
+  inbound_protocol_family: string;
+}
+
+export interface ServerResourceMetrics {
+  host_cpu_percent: number | null;
+  host_cpu_cores: number | null;
+  load_avg_1m: number | null;
+  load_avg_5m: number | null;
+  load_avg_15m: number | null;
+  process_cpu_percent: number | null;
+  host_mem_total_bytes: number | null;
+  host_mem_used_bytes: number | null;
+  host_mem_available_bytes: number | null;
+  host_mem_used_percent: number | null;
+  process_rss_bytes: number | null;
+  process_memory_current_bytes: number | null;
+}
+
+export interface ServerNetworkMetrics {
+  scope: string;
+  interface_name: string | null;
+  rx_bytes_per_sec: number | null;
+  tx_bytes_per_sec: number | null;
+  rx_bytes_total: number | null;
+  tx_bytes_total: number | null;
+  delta_window_secs: number | null;
+}
+
+export interface ServerConnectionMetrics {
+  inbound_port: number;
+  inbound_protocol_family: string;
+  inbound_tcp_established: number | null;
+  inbound_udp_sockets: number | null;
+  process_tcp_connections: number | null;
+  process_udp_sockets: number | null;
+  host_tcp_established: number | null;
+  host_udp_sockets: number | null;
+  udp_metric_note: string | null;
+}
+
+export interface SelfHostedMonitorSample {
+  binding_id: string;
+  profile_id: string;
+  node_tag: string;
+  endpoint: SelfHostedEndpoint;
+  sampled_at: string;
+  sampling_state: MonitorSamplingState;
+  delta_window_secs: number | null;
+  process: ServerProcessStatus;
+  resources: ServerResourceMetrics;
+  network: ServerNetworkMetrics;
+  connections: ServerConnectionMetrics;
+  notes: string[];
+}
+
+export type LlmServiceId = "openai" | "claude" | "gemini" | "antigravity";
+
+export type ProbeEndpointOutcome =
+  | "ok"
+  | "auth_required"
+  | "bad_request"
+  | "not_found"
+  | "method_not_allowed"
+  | "rate_limited"
+  | "waf_challenge"
+  | "geo_blocked"
+  | "access_restricted"
+  | "server_error_5xx"
+  | "dns_error"
+  | "tls_error"
+  | "connect_error"
+  | "timeout"
+  | "untested";
+
+export interface EndpointProbeObservation {
+  endpoint_id: string;
+  label: string;
+  host: string;
+  is_api: boolean;
+  reachable: boolean;
+  http_status: number | null;
+  latency_ms: number | null;
+  outcome: ProbeEndpointOutcome;
+  error_kind: string | null;
+  checked_at: string;
+}
+
+export interface OfficialServiceSnapshot {
+  source_ids: string[];
+  indicator: string;
+  description: string;
+  active_incidents: string[];
+  affected_components: string[];
+  coverage_note: string | null;
+  checked_at: string;
+}
+
+export type LocalProbeAttribution =
+  | "selected_node_verified"
+  | "routed_to_other_outbound"
+  | "routing_mode_direct"
+  | "kernel_not_running"
+  | "different_profile_active"
+  | "node_isolated"
+  | "exit_protection_blocked"
+  | "unverified";
+
+export interface LocalServiceProbeSnapshot {
+  attribution: LocalProbeAttribution;
+  expected_node_tag: string;
+  observed_chain: string[];
+  routing_mode: string;
+  via_tun: boolean;
+  exit_protection_mode: string;
+  exit_protection_path: string | null;
+  endpoints: EndpointProbeObservation[];
+  note: string | null;
+  checked_at: string;
+}
+
+export interface ServerServiceProbeSnapshot {
+  ssh_reachable: boolean;
+  endpoints: EndpointProbeObservation[];
+  note: string | null;
+  checked_at: string;
+}
+
+export type DiagnosisVerdict =
+  | "healthy"
+  | "official_incident"
+  | "server_egress"
+  | "node_link"
+  | "local_issue"
+  | "uncertain";
+
+export type DiagnosisConfidence = "high" | "medium" | "low";
+
+export interface LlmJointServiceDiagnosis {
+  service_id: LlmServiceId;
+  service_name: string;
+  verdict: DiagnosisVerdict;
+  confidence: DiagnosisConfidence;
+  summary: string;
+  possible_causes: string[];
+  suggestions: string[];
+  official: OfficialServiceSnapshot;
+  server_probe: ServerServiceProbeSnapshot;
+  local_probe: LocalServiceProbeSnapshot;
+  checked_at: string;
+}
+
+export interface DiagnosisServerSummary {
+  ssh_reachable: boolean;
+  ssh_error: string | null;
+  unit_active_state: string | null;
+  unit_sub_state: string | null;
+  inbound_port_listening: boolean | null;
+  inbound_protocol_family: string;
+  host_cpu_percent: number | null;
+  host_cpu_cores: number | null;
+  load_avg_1m: number | null;
+  host_mem_used_percent: number | null;
+  process_rss_bytes: number | null;
+  process_uptime_secs: number | null;
+  resource_pressure: boolean;
+}
+
+export interface DiagnosisLocalContext {
+  kernel_ready: boolean;
+  active_profile_matches: boolean;
+  routing_mode: string;
+  via_tun: boolean;
+  node_isolated: boolean;
+  exit_protection_mode: string;
+  exit_protection_uncertain: boolean;
+  selected_in_groups: string[];
+}
+
+export interface SelfHostedLlmDiagnosisReport {
+  diagnosis_id: string;
+  binding_id: string;
+  profile_id: string;
+  node_tag: string;
+  endpoint: SelfHostedEndpoint;
+  generated_at: string;
+  server: DiagnosisServerSummary;
+  local_context: DiagnosisLocalContext;
+  services: LlmJointServiceDiagnosis[];
+}
+
+export type PatrolHealthStatus =
+  | "never_checked"
+  | "healthy"
+  | "warning"
+  | "critical"
+  | "offline";
+
+export type PatrolTriggerKind = "manual" | "manual_all" | "scheduled";
+
+export type PatrolAnomalyKind =
+  | "ssh_unreachable"
+  | "service_inactive"
+  | "inbound_not_listening"
+  | "critical_security_risk"
+  | "security_warning"
+  | "cert_expired"
+  | "cert_expiring_soon"
+  | "cert_fingerprint_drift"
+  | "cert_missing"
+  | "resource_pressure";
+
+export interface PatrolAnomalySummary {
+  key: string;
+  kind: PatrolAnomalyKind;
+  severity: AuditSeverity;
+  title: string;
+  detail: string;
+}
+
+export interface SelfHostedPatrolPolicy {
+  enabled: boolean;
+  interval_mins: number;
+  disabled_reason: string | null;
+  bound_node_tag: string | null;
+  bound_endpoint: SelfHostedEndpoint | null;
+  bound_ssh: SshTargetConfig | null;
+  updated_at: string | null;
+  revision: number;
+}
+
+export interface PatrolAlertState {
+  in_alert_state: boolean;
+  active_signature: string | null;
+  active_keys: string[];
+  active_max_severity: AuditSeverity | null;
+  last_notified_signature: string | null;
+  last_notified_at: string | null;
+}
+
+export interface PatrolHistoryEntry {
+  checked_at: string;
+  trigger: PatrolTriggerKind;
+  health: PatrolHealthStatus;
+  sing_box_version: string | null;
+  unit_active_state: string | null;
+  inbound_port_listening: boolean | null;
+  critical_count: number;
+  warn_count: number;
+  anomaly_keys: string[];
+  summary: string;
+  error: string | null;
+}
+
+export interface SelfHostedPatrolNodeState {
+  in_progress: boolean;
+  health: PatrolHealthStatus;
+  last_checked_at: string | null;
+  next_check_at: string | null;
+  sing_box_version: string | null;
+  binary_path: string | null;
+  unit_active_state: string | null;
+  inbound_port_listening: boolean | null;
+  cert_days_until_expiry: number | null;
+  cert_fingerprint_drifted: boolean;
+  critical_count: number;
+  warn_count: number;
+  active_anomalies: PatrolAnomalySummary[];
+  last_error: string | null;
+  last_trigger: PatrolTriggerKind | null;
+  alert_state: PatrolAlertState;
+  history: PatrolHistoryEntry[];
+}
+
+export type SelfHostedPatrolAlertKind =
+  | "anomaly_detected"
+  | "anomaly_changed"
+  | "recovered";
+
+export interface SelfHostedPatrolAlertEvent {
+  event_id: string;
+  kind: SelfHostedPatrolAlertKind;
+  binding_id: string;
+  profile_id: string;
+  profile_name: string;
+  node_tag: string;
+  ssh_label: string;
+  health: PatrolHealthStatus;
+  title: string;
+  detail: string;
+  anomaly_keys: string[];
+  occurred_at: string;
+}
+
+export type RemoteVersionComparison =
+  | "behind_baseline"
+  | "matches_baseline"
+  | "ahead_of_baseline"
+  | "prerelease_or_custom"
+  | "unknown";
+
+export interface SelfHostedFleetNodeItem {
+  binding: SelfHostedNodeRecord;
+  profile_name: string;
+  profile_exists: boolean;
+  is_active_profile: boolean;
+  current_node_tag: string | null;
+  endpoint_present_in_profile: boolean;
+  protocol_supported_for_audit: boolean;
+  patrol_policy: SelfHostedPatrolPolicy;
+  patrol_state: SelfHostedPatrolNodeState;
+  installed_version: string | null;
+  version_comparison: RemoteVersionComparison;
+}
+
+export interface SelfHostedFleetOverview {
+  generated_at: string;
+  project_locked_singbox_version: string;
+  patrol_all_in_progress: boolean;
+  items: SelfHostedFleetNodeItem[];
+}
+
+export type PatrolBatchItemOutcome = "succeeded" | "failed" | "skipped";
+
+export interface SelfHostedPatrolAllItemResult {
+  binding_id: string;
+  profile_id: string;
+  node_tag: string;
+  outcome: PatrolBatchItemOutcome;
+  health: PatrolHealthStatus;
+  error: string | null;
+}
+
+export interface SelfHostedPatrolAllReport {
+  started_at: string;
+  finished_at: string;
+  total: number;
+  succeeded: number;
+  failed: number;
+  skipped: number;
+  results: SelfHostedPatrolAllItemResult[];
+}
+
+export type UpgradePlanReadiness =
+  | "ready_for_manual_plan"
+  | "blocked"
+  | "no_upgrade_needed"
+  | "downgrade_warning"
+  | "audit_required";
+
+export interface UpgradeImpactScope {
+  unit_name: string;
+  config_mode: string;
+  config_path: string;
+  co_hosted_inbounds: CoHostedInboundSummary[];
+  co_hosted_bindings_count: number;
+  restart_required: boolean;
+  summary: string;
+}
+
+export interface RemoteUpgradeAssessment {
+  binding_id: string;
+  profile_id: string;
+  node_tag: string;
+  endpoint: SelfHostedEndpoint;
+  assessed_at: string;
+  source_audit_id: string | null;
+  source_audited_at: string | null;
+  audit_stale: boolean;
+  execution_supported: boolean;
+  execution_disabled_reason: string;
+  installed_version_raw: string | null;
+  installed_version_parsed: string | null;
+  binary_path: string | null;
+  project_locked_version: string;
+  baseline_is_not_latest_note: string;
+  version_comparison: RemoteVersionComparison;
+  readiness: UpgradePlanReadiness;
+  blockers: string[];
+  risks: string[];
+  impact_scope: UpgradeImpactScope;
+  backup_preparation: string[];
+  rollback_preparation: string[];
+  verification_steps: string[];
+  unverified_items: string[];
+}

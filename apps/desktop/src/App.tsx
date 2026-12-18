@@ -51,6 +51,11 @@ import { recentLogs } from "./logRetention";
 import { pushToast } from "./toastStore";
 import { disposeEvalStore, initEvalStore, refreshEvalStateFromBackend } from "./evalStore";
 import {
+  disposeSelfHostedPatrolStore,
+  initSelfHostedPatrolStore,
+  useSelfHostedFleet,
+} from "./selfHostedPatrolStore";
+import {
   pushMemorySample,
   pushTrafficSample,
   resetTelemetryStore,
@@ -159,6 +164,8 @@ export default function App() {
   const [dismissedPort, dismissPort] = useState<string | null>(null);
   const [retryWithProxy, setRetryWithProxy] = useState<string | null>(null);
   const protection = useExitProtection(snapshot, nav === "exit");
+  const { summary: selfHostedSummary } = useSelfHostedFleet();
+  const selfHostedAttention = selfHostedSummary.attention;
   const [profiles, setProfiles] = useState<ProfileMeta[]>([]);
   const [overrides, setOverrides] = useState<OverrideLayer[]>([]);
   const [kernels, setKernels] = useState<KernelVersionRecord[]>([]);
@@ -334,6 +341,7 @@ export default function App() {
 
   useEffect(() => {
     initEvalStore({ enableGuardToasts: true });
+    initSelfHostedPatrolStore();
     let disposed = false;
     let unSnap: (() => void) | undefined;
     let unTel: (() => void) | undefined;
@@ -521,6 +529,7 @@ export default function App() {
       unNav?.();
       unTunStartError?.();
       disposeEvalStore();
+      disposeSelfHostedPatrolStore();
       clearKeycaps();
       document.removeEventListener("visibilitychange", onVisChange);
       window.removeEventListener("keydown", onKeyDown);
@@ -838,6 +847,9 @@ export default function App() {
                   <span className="flex items-center gap-2.5">
                     {item.icon}
                     {tr(item.label)}
+                    {item.key === "proxies" && selfHostedAttention && (
+                      <span role="img" aria-label={tr("自建服务器存在异常")} className="size-1.5 rounded-full bg-[var(--ds-red)]" />
+                    )}
                     {item.key === "exit" && protection.attention && (
                       <span aria-label={tr("出口需要关注")} className="size-1.5 rounded-full bg-[var(--ds-amber)]" />
                     )}

@@ -64,9 +64,16 @@ import type {
   HardeningApplyResult,
   HardeningPreview,
   HardeningRollbackResult,
+  RemoteUpgradeAssessment,
   SelfHostedAuditReport,
+  SelfHostedFleetNodeItem,
+  SelfHostedFleetOverview,
+  SelfHostedLlmDiagnosisReport,
+  SelfHostedMonitorSample,
   SelfHostedNodeRecord,
   SelfHostedNodeStatus,
+  SelfHostedPatrolAlertEvent,
+  SelfHostedPatrolAllReport,
   SshTargetConfig,
   TlsInspectReport,
   TracerouteReport,
@@ -401,6 +408,57 @@ export const api = {
       profileId,
       nodeTag,
       backupId: backupId ?? null,
+    }),
+  monitorSelfHostedNode: (
+    profileId: string,
+    nodeTag: string,
+    resetBaseline = false,
+  ) =>
+    invoke<SelfHostedMonitorSample>("monitor_self_hosted_node", {
+      profileId,
+      nodeTag,
+      resetBaseline,
+    }),
+  diagnoseSelfHostedLlm: (profileId: string, nodeTag: string) =>
+    invoke<SelfHostedLlmDiagnosisReport>("diagnose_self_hosted_llm", {
+      profileId,
+      nodeTag,
+    }),
+  getSelfHostedFleetOverview: () =>
+    invoke<SelfHostedFleetOverview>("get_self_hosted_fleet_overview"),
+  setSelfHostedPatrolPolicy: (
+    bindingId: string,
+    enabled: boolean,
+    intervalMins: number,
+  ) =>
+    invoke<SelfHostedFleetNodeItem>("set_self_hosted_patrol_policy", {
+      bindingId,
+      enabled,
+      intervalMins,
+    }),
+  patrolSelfHostedNode: (bindingId: string) =>
+    invoke<SelfHostedFleetNodeItem>("patrol_self_hosted_node", { bindingId }),
+  patrolAllSelfHostedNodes: () =>
+    invoke<SelfHostedPatrolAllReport>("patrol_all_self_hosted_nodes"),
+  assessSelfHostedUpgrade: (
+    profileId: string,
+    nodeTag: string,
+    refreshAudit = false,
+  ) =>
+    invoke<RemoteUpgradeAssessment>("assess_self_hosted_upgrade", {
+      profileId,
+      nodeTag,
+      refreshAudit,
+    }),
+  onSelfHostedPatrolAlert: (cb: (event: SelfHostedPatrolAlertEvent) => void) =>
+    listen<SelfHostedPatrolAlertEvent>(
+      "nodalroute://self-hosted-patrol-alert",
+      (e) => cb(e.payload),
+      { target: "main" },
+    ),
+  onSelfHostedPatrolUpdated: (cb: () => void) =>
+    listen<void>("nodalroute://self-hosted-patrol-updated", () => cb(), {
+      target: "main",
     }),
 
   showMainWindow: (tab?: string | null) =>

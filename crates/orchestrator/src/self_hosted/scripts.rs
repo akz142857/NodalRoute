@@ -93,6 +93,7 @@ PURE_HARDENING_VALUES = {
     "SystemCallArchitectures": {"native"},
     "UMask": {"0077", "0027", "077", "027"},
     "CapabilityBoundingSet": {"", "CAP_NET_BIND_SERVICE"},
+    "AmbientCapabilities": {""},
 }
 
 def run(cmd, timeout=6, use_sudo=False):
@@ -144,7 +145,7 @@ def stat_file(role, path):
     if not path:
         return entry
     try:
-        st = os.lstat(path)
+        st = os.stat(path)
         mode = stat.S_IMODE(st.st_mode)
         entry["exists"] = True
         entry["mode_octal"] = f"{mode:04o}"
@@ -161,7 +162,7 @@ def stat_file(role, path):
         entry["group_writable"] = bool(mode & 0o020)
     except Exception:
         if CAN_PRIV:
-            rc, out, _ = run(["stat", "-c", "%a %U %G", path], use_sudo=True)
+            rc, out, _ = run(["stat", "-L", "-c", "%a %U %G", path], use_sudo=True)
             if rc == 0 and out.strip():
                 parts = out.strip().split()
                 if len(parts) >= 3:
@@ -251,7 +252,8 @@ def list_cfg_dir_json():
     return sorted(set(found))
 
 def inspect_dropin(path):
-    raw = read_file_bytes(path, 65536)
+    max_bytes = 65536
+    raw = read_file_bytes(path, max_bytes + 1)
     if raw is None:
         return {
             "path": path,
@@ -259,7 +261,29 @@ def inspect_dropin(path):
             "directives": [],
             "rejected_reason": "unreadable_dropin",
         }
-    text = raw.decode("utf-8", errors="replace")
+    if len(raw) > max_bytes:
+        return {
+            "path": path,
+            "compatible_pure_hardening": False,
+            "directives": [],
+            "rejected_reason": "oversized_dropin",
+        }
+    if b"\x00" in raw:
+        return {
+            "path": path,
+            "compatible_pure_hardening": False,
+            "directives": [],
+            "rejected_reason": "invalid_dropin_encoding",
+        }
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return {
+            "path": path,
+            "compatible_pure_hardening": False,
+            "directives": [],
+            "rejected_reason": "invalid_dropin_encoding",
+        }
     section = None
     directives = []
     for raw_line in text.splitlines():
@@ -294,7 +318,9 @@ def inspect_dropin(path):
                 "directives": directives[:32],
                 "rejected_reason": f"non_hardening_directive:{key[:40]}",
             }
-        norm_val = val.lower() if key != "CapabilityBoundingSet" else val
+        norm_val = (
+            val if key in ("CapabilityBoundingSet", "AmbientCapabilities") else val.lower()
+        )
         if norm_val not in allowed:
             return {
                 "path": path,
@@ -469,13 +495,21 @@ clash_api_listen = None
 clash_api_has_secret = None
 clash_api_exposed = False
 
+TRUSTED_CERT_PREFIXES = ("/etc/sing-box/", "/etc/letsencrypt/", "/etc/ssl/")
+
 def is_trusted_cert_path(p):
     if not isinstance(p, str):
         return False
     p = p.strip()
     if not p.startswith("/") or ".." in p.split("/") or len(p) > 200:
         return False
-    return p.startswith("/etc/sing-box/") or p.startswith("/etc/letsencrypt/") or p.startswith("/etc/ssl/")
+    if not p.startswith(TRUSTED_CERT_PREFIXES):
+        return False
+    try:
+        real = os.path.realpath(p)
+    except Exception:
+        return False
+    return real.startswith(TRUSTED_CERT_PREFIXES)
 
 if isinstance(cfg_obj, dict):
     exp = cfg_obj.get("experimental") or {}
@@ -512,10 +546,6 @@ if isinstance(cfg_obj, dict):
             iport = ib.get("listen_port")
             if itype == PROTO and isinstance(iport, int) and (PORT == 0 or iport == PORT):
                 candidates.append(ib)
-        if not candidates and PORT > 0:
-            for ib in inbounds:
-                if isinstance(ib, dict) and str(ib.get("type", "")).lower() == PROTO:
-                    candidates.append(ib)
         if candidates:
             ib = candidates[0]
             itype = str(ib.get("type", "")).lower()
@@ -810,13 +840,21 @@ def run(cmd, use_sudo=False):
     p = subprocess.run(full, capture_output=True, text=True, timeout=6)
     return p.returncode, p.stdout, p.stderr
 
+TRUSTED_CERT_PREFIXES = ("/etc/sing-box/", "/etc/letsencrypt/", "/etc/ssl/")
+
 def is_trusted_cert_path(p):
     if not isinstance(p, str):
         return False
     p = p.strip()
     if not p.startswith("/") or ".." in p.split("/") or len(p) > 200:
         return False
-    return p.startswith("/etc/sing-box/") or p.startswith("/etc/letsencrypt/") or p.startswith("/etc/ssl/")
+    if not p.startswith(TRUSTED_CERT_PREFIXES):
+        return False
+    try:
+        real = os.path.realpath(p)
+    except Exception:
+        return False
+    return real.startswith(TRUSTED_CERT_PREFIXES)
 
 raw = None
 try:
@@ -929,14 +967,8 @@ pub fn build_hardening_apply_script(dropin_content: &str) -> String {
         validate_generated_dropin(dropin_content).is_ok(),
         "dropin_content must pass strict static allowlist"
     );
-    format!(
+    let body = format!(
         r#"set -u
-export LC_ALL=C
-
-if [ "$(id -u)" -ne 0 ]; then
-  if command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
-    exec sudo -n /bin/sh -s -- "$@" <<'NRSUDOEOF'
-set -u
 export LC_ALL=C
 MODE="${{1:-}}"
 BACKUP_ID="${{2:-}}"
@@ -1185,254 +1217,10 @@ sleep 1
 systemctl is-active --quiet sing-box.service || fail_and_recover "service_not_active_after_restart"
 
 printf '{{"ok":true,"rolled_back":false,"backup_id":"%s","timer_unit":"%s.timer"}}\n' "$BACKUP_ID" "$ROLLBACK_UNIT"
-NRSUDOEOF
-  else
-    echo "privilege_required" >&2
-    exit 4
-  fi
-fi
-
-# Direct root execution path (identical locked step-checked logic)
-MODE="${{1:-}}"
-BACKUP_ID="${{2:-}}"
-ROLLBACK_SECS="${{3:-90}}"
-CHECK_MODE="${{4:-}}"
-EXPECTED_DIGEST="${{5:-}}"
-
-[ "$MODE" = "apply" ] || {{ echo "invalid_mode" >&2; exit 2; }}
-case "$BACKUP_ID" in
-  ""|*[!A-Za-z0-9_-]*) echo "invalid_backup_id" >&2; exit 2 ;;
-esac
-case "$ROLLBACK_SECS" in
-  ""|*[!0-9]*) echo "invalid_rollback_secs" >&2; exit 2 ;;
-esac
-case "$CHECK_MODE" in
-  file|file_d|dir|dir_d) ;;
-  *) echo "invalid_check_mode" >&2; exit 2 ;;
-esac
-case "$EXPECTED_DIGEST" in
-  ""|*[!a-f0-9]*) echo "invalid_digest" >&2; exit 2 ;;
-esac
-[ "${{#EXPECTED_DIGEST}}" -eq 64 ] || {{ echo "invalid_digest_len" >&2; exit 2; }}
-
-LOCK_FILE="/run/nodalroute-sing-box.lock"
-exec 9>"$LOCK_FILE" || {{ echo "lock_open_failed" >&2; exit 4; }}
-flock -n 9 || {{ printf '{{"ok":false,"rolled_back":false,"error":"operation_in_progress"}}\n'; exit 0; }}
-
-CFG_DIR="/etc/sing-box"
-CFG_PATH="/etc/sing-box/config.json"
-STATE_DIR="/var/lib/sing-box"
-DROPIN_DIR="/etc/systemd/system/sing-box.service.d"
-DROPIN_PATH="$DROPIN_DIR/90-nodalroute-hardening.conf"
-BACKUP_ROOT="/var/backups/nodalroute-sing-box"
-BACKUP_DIR="$BACKUP_ROOT/$BACKUP_ID"
-ROLLBACK_UNIT="nodalroute-rollback-$BACKUP_ID"
-
-PENDING_RB="$(systemctl list-units --all --no-legend --no-pager 'nodalroute-rollback-*' 2>/dev/null | sed 's/^[[:space:]]*[●*][[:space:]]*//' | awk '$3=="active"||$3=="activating"{{print $1}}' || true)"
-if [ -n "$PENDING_RB" ]; then
-  printf '{{"ok":false,"rolled_back":false,"error":"rollback_already_pending"}}\n'
-  exit 0
-fi
-if [ -e "$BACKUP_DIR" ]; then
-  printf '{{"ok":false,"rolled_back":false,"error":"duplicate_backup_id"}}\n'
-  exit 0
-fi
-if [ ! -f "$CFG_PATH" ]; then
-  printf '{{"ok":false,"rolled_back":false,"error":"config_missing"}}\n'
-  exit 0
-fi
-if ! systemctl is-active --quiet sing-box.service; then
-  printf '{{"ok":false,"rolled_back":false,"error":"service_not_active"}}\n'
-  exit 0
-fi
-OTHER_UNITS="$(systemctl list-units --type=service --all --no-legend --no-pager 'sing-box*' 2>/dev/null | sed 's/^[[:space:]]*[●*][[:space:]]*//' | awk '{{print $1}}' | grep -v '^sing-box\.service$' || true)"
-if [ -n "$OTHER_UNITS" ]; then
-  printf '{{"ok":false,"rolled_back":false,"error":"multiple_singbox_units"}}\n'
-  exit 0
-fi
-if [ "$CHECK_MODE" = "dir" ] || [ "$CHECK_MODE" = "dir_d" ]; then
-  EXTRA_JSON="$(find "$CFG_DIR" -type f -iname '*.json' ! -path "$CFG_PATH" 2>/dev/null || true)"
-  if [ -n "$EXTRA_JSON" ]; then
-    printf '{{"ok":false,"rolled_back":false,"error":"extra_json_in_config_dir"}}\n'
-    exit 0
-  fi
-fi
-
-ACTUAL_DIGEST="$(python3 - <<'DIGESTPY'
-import hashlib, os, subprocess
-CFG_DIR = "/etc/sing-box"
-CFG_PATH = "/etc/sing-box/config.json"
-def rd(p, n=2*1024*1024):
-    try:
-        with open(p, "rb") as f:
-            return f.read(n)
-    except Exception:
-        return b""
-p = subprocess.run(["systemctl", "show", "sing-box.service", "--no-pager", "-pExecStart", "-pFragmentPath", "-pDropInPaths"], capture_output=True, text=True, timeout=6)
-props = {{}}
-for line in p.stdout.splitlines():
-    if "=" in line:
-        k, v = line.split("=", 1)
-        props[k] = v.strip()
-jsons = []
-for root, _, files in os.walk(CFG_DIR, followlinks=False):
-    for name in files:
-        if name.lower().endswith(".json"):
-            jsons.append(os.path.join(root, name))
-jsons = sorted(set(jsons))
-dropins = sorted([x for x in props.get("DropInPaths", "").split() if x])
-h = hashlib.sha256()
-h.update(b"exec:")
-h.update(props.get("ExecStart", "").encode("utf-8", errors="replace"))
-h.update(b"\0cfg:")
-h.update(rd(CFG_PATH))
-h.update(b"\0jsons:")
-h.update("\n".join(jsons).encode("utf-8", errors="replace"))
-frag = props.get("FragmentPath", "")
-if frag:
-    h.update(b"\0frag:")
-    h.update(frag.encode("utf-8", errors="replace"))
-    h.update(b"\0")
-    h.update(rd(frag, 65536))
-for dp in dropins:
-    h.update(b"\0dropin:")
-    h.update(dp.encode("utf-8", errors="replace"))
-    h.update(b"\0")
-    h.update(rd(dp, 65536))
-print(h.hexdigest())
-DIGESTPY
-)"
-if [ "$ACTUAL_DIGEST" != "$EXPECTED_DIGEST" ]; then
-  printf '{{"ok":false,"rolled_back":false,"error":"remote_state_changed"}}\n'
-  exit 0
-fi
-
-if [ -x /usr/bin/sing-box ]; then
-  SB_BIN="/usr/bin/sing-box"
-elif [ -x /usr/local/bin/sing-box ]; then
-  SB_BIN="/usr/local/bin/sing-box"
-else
-  printf '{{"ok":false,"rolled_back":false,"error":"singbox_bin_missing"}}\n'
-  exit 0
-fi
-
-run_sb_check() {{
-  case "$CHECK_MODE" in
-    file)   "$SB_BIN" -c "$CFG_PATH" check >/dev/null 2>&1 ;;
-    file_d) "$SB_BIN" -D "$STATE_DIR" -c "$CFG_PATH" check >/dev/null 2>&1 ;;
-    dir)    "$SB_BIN" -C "$CFG_DIR" check >/dev/null 2>&1 ;;
-    dir_d)  "$SB_BIN" -D "$STATE_DIR" -C "$CFG_DIR" check >/dev/null 2>&1 ;;
-    *)      return 1 ;;
-  esac
-}}
-
-if ! run_sb_check; then
-  printf '{{"ok":false,"rolled_back":false,"error":"precheck_failed"}}\n'
-  exit 0
-fi
-
-mkdir -p -m 0700 "$BACKUP_ROOT" "$BACKUP_DIR" || {{ printf '{{"ok":false,"rolled_back":false,"error":"backup_dir_failed"}}\n'; exit 0; }}
-HAD_DROPIN=0
-if [ -f "$DROPIN_PATH" ]; then
-  HAD_DROPIN=1
-  cp -p "$DROPIN_PATH" "$BACKUP_DIR/prev-dropin.conf" || {{ rm -rf "$BACKUP_DIR"; printf '{{"ok":false,"rolled_back":false,"error":"backup_copy_failed"}}\n'; exit 0; }}
-fi
-NOW_EPOCH="$(date +%s)"
-DEADLINE_EPOCH="$((NOW_EPOCH + ROLLBACK_SECS))"
-
-if ! cat > "$BACKUP_DIR/manifest.env" <<EOF
-BACKUP_ID=$BACKUP_ID
-HAD_DROPIN=$HAD_DROPIN
-DEADLINE_EPOCH=$DEADLINE_EPOCH
-ROLLBACK_UNIT=$ROLLBACK_UNIT
-EOF
-then
-  rm -rf "$BACKUP_DIR"
-  printf '{{"ok":false,"rolled_back":false,"error":"manifest_write_failed"}}\n'
-  exit 0
-fi
-chmod 0600 "$BACKUP_DIR/manifest.env" || {{ rm -rf "$BACKUP_DIR"; printf '{{"ok":false,"rolled_back":false,"error":"manifest_failed"}}\n'; exit 0; }}
-
-if ! cat > "$BACKUP_DIR/rollback.sh" <<'RBEOF'
-#!/bin/sh
-set -u
-export LC_ALL=C
-FORCE=0
-if [ "${{1:-}}" = "--force" ]; then
-  FORCE=1
-fi
-BACKUP_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-if [ "${{NR_LOCK_HELD:-0}}" != "1" ]; then
-  exec 9>"/run/nodalroute-sing-box.lock" || exit 1
-  flock -w 30 9 || exit 1
-fi
-if [ "$FORCE" -eq 0 ] && [ -f "$BACKUP_DIR/committed" ]; then
-  exit 0
-fi
-if [ "$FORCE" -eq 0 ] && [ -f "$BACKUP_DIR/rolled_back" ]; then
-  exit 0
-fi
-. "$BACKUP_DIR/manifest.env" || exit 1
-DROPIN_PATH="/etc/systemd/system/sing-box.service.d/90-nodalroute-hardening.conf"
-if [ "$HAD_DROPIN" = "1" ] && [ -f "$BACKUP_DIR/prev-dropin.conf" ]; then
-  cp -p "$BACKUP_DIR/prev-dropin.conf" "$DROPIN_PATH" || exit 1
-else
-  rm -f "$DROPIN_PATH" || exit 1
-fi
-systemctl daemon-reload || exit 1
-systemctl restart sing-box.service || exit 1
-sleep 1
-systemctl is-active --quiet sing-box.service || exit 1
-date -u +"%Y-%m-%dT%H:%M:%SZ" > "$BACKUP_DIR/rolled_back" || exit 1
-RBEOF
-then
-  rm -rf "$BACKUP_DIR"
-  printf '{{"ok":false,"rolled_back":false,"error":"rollback_script_write_failed"}}\n'
-  exit 0
-fi
-chmod 0700 "$BACKUP_DIR/rollback.sh" || {{ rm -rf "$BACKUP_DIR"; printf '{{"ok":false,"rolled_back":false,"error":"rollback_script_failed"}}\n'; exit 0; }}
-
-if ! systemd-run --unit="$ROLLBACK_UNIT" --on-active="${{ROLLBACK_SECS}}s" --collect --description="NodalRoute auto-rollback guard ($BACKUP_ID)" /bin/sh "$BACKUP_DIR/rollback.sh" >/dev/null 2>&1; then
-  rm -rf "$BACKUP_DIR"
-  printf '{{"ok":false,"rolled_back":false,"error":"rollback_timer_arm_failed"}}\n'
-  exit 0
-fi
-if ! systemctl is-active --quiet "${{ROLLBACK_UNIT}}.timer"; then
-  systemctl stop "${{ROLLBACK_UNIT}}.timer" >/dev/null 2>&1 || true
-  rm -rf "$BACKUP_DIR"
-  printf '{{"ok":false,"rolled_back":false,"error":"rollback_timer_not_ready"}}\n'
-  exit 0
-fi
-
-fail_and_recover() {{
-  REASON="$1"
-  systemctl stop "${{ROLLBACK_UNIT}}.timer" >/dev/null 2>&1 || true
-  if NR_LOCK_HELD=1 /bin/sh "$BACKUP_DIR/rollback.sh" --force >/dev/null 2>&1; then
-    printf '{{"ok":false,"rolled_back":true,"backup_id":"%s","error":"%s"}}\n' "$BACKUP_ID" "$REASON"
-  else
-    printf '{{"ok":false,"rolled_back":false,"backup_id":"%s","error":"%s_and_rollback_failed"}}\n' "$BACKUP_ID" "$REASON"
-  fi
-  exit 0
-}}
-
-mkdir -p -m 0755 "$DROPIN_DIR" || fail_and_recover "dropin_dir_failed"
-TMP_DROPIN="$DROPIN_DIR/.90-nodalroute-hardening.tmp.$$"
-if ! cat > "$TMP_DROPIN" <<'DROPINEOF'
-{dropin_content}DROPINEOF
-then
-  rm -f "$TMP_DROPIN"
-  fail_and_recover "dropin_write_failed"
-fi
-chmod 0644 "$TMP_DROPIN" || {{ rm -f "$TMP_DROPIN"; fail_and_recover "dropin_chmod_failed"; }}
-mv -f "$TMP_DROPIN" "$DROPIN_PATH" || {{ rm -f "$TMP_DROPIN"; fail_and_recover "dropin_install_failed"; }}
-systemctl daemon-reload || fail_and_recover "daemon_reload_failed"
-run_sb_check || fail_and_recover "post_check_failed"
-systemctl restart sing-box.service || fail_and_recover "service_restart_failed"
-sleep 1
-systemctl is-active --quiet sing-box.service || fail_and_recover "service_not_active_after_restart"
-
-printf '{{"ok":true,"rolled_back":false,"backup_id":"%s","timer_unit":"%s.timer"}}\n' "$BACKUP_ID" "$ROLLBACK_UNIT"
 "#
+    );
+    format!(
+        "set -u\nexport LC_ALL=C\nif [ \"$(id -u)\" -ne 0 ]; then\n  if command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then\n    exec sudo -n /bin/sh -s -- \"$@\" <<'NRSUDOEOF'\n{body}NRSUDOEOF\n  else\n    echo \"privilege_required\" >&2\n    exit 4\n  fi\nfi\n{body}"
     )
 }
 
@@ -1661,3 +1449,699 @@ fi
 
 run_rollback "$@"
 "#;
+
+/// Strictly read-only server telemetry snapshot script for Debian 13 systemd sing-box.
+/// Invocation: `sh -s -- monitor <protocol> <port>`
+/// - Never writes files, never installs agents, never reads config.json, passwords, or private keys.
+/// - Emits a single bounded whitelisted JSON object with raw monotonic counters for delta calculation.
+pub const MONITOR_SCRIPT: &str = r###"set -eu
+export LC_ALL=C
+MODE="${1:-}"
+PROTO="${2:-}"
+PORT="${3:-0}"
+[ "$MODE" = "monitor" ] || { echo "invalid mode" >&2; exit 2; }
+case "$PROTO" in
+  shadowsocks|hysteria2) ;;
+  *) echo "unsupported protocol" >&2; exit 2 ;;
+esac
+case "$PORT" in
+  ""|*[!0-9]*) echo "invalid port" >&2; exit 2 ;;
+esac
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "python3_required" >&2
+  exit 3
+fi
+
+SUDO_PREFIX=""
+CAN_PRIV=0
+if [ "$(id -u)" -eq 0 ]; then
+  CAN_PRIV=1
+elif command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
+  SUDO_PREFIX="sudo -n"
+  CAN_PRIV=1
+fi
+
+export NR_PROTO="$PROTO"
+export NR_PORT="$PORT"
+export NR_CAN_PRIV="$CAN_PRIV"
+export NR_SUDO="$SUDO_PREFIX"
+
+python3 - <<'PY'
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+
+PROTO = os.environ.get("NR_PROTO", "")
+PORT = int(os.environ.get("NR_PORT", "0") or "0")
+CAN_PRIV = os.environ.get("NR_CAN_PRIV", "0") == "1"
+SUDO = os.environ.get("NR_SUDO", "").split() if os.environ.get("NR_SUDO") else []
+
+def run(cmd, timeout=4, use_sudo=False):
+    full = (SUDO + cmd) if (use_sudo and SUDO) else cmd
+    try:
+        p = subprocess.run(full, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout
+    except Exception:
+        return -1, ""
+
+def parse_int(val):
+    try:
+        v = int(str(val).strip())
+        if v < 0 or v >= 18446744073709551615:
+            return None
+        return v
+    except Exception:
+        return None
+
+mono_ns = time.monotonic_ns()
+host_uptime_secs = None
+try:
+    with open("/proc/uptime", "r", encoding="utf-8") as f:
+        part = f.read().split()[0]
+        host_uptime_secs = int(float(part))
+except Exception:
+    pass
+
+# Host CPU raw counters from /proc/stat
+host_cpu_total_jiffies = None
+host_cpu_idle_jiffies = None
+host_cpu_cores = os.cpu_count()
+try:
+    with open("/proc/stat", "r", encoding="utf-8") as f:
+        first = f.readline().strip().split()
+        if len(first) >= 5 and first[0] == "cpu":
+            vals = [int(x) for x in first[1:11]]
+            host_cpu_total_jiffies = sum(vals)
+            host_cpu_idle_jiffies = vals[3] + (vals[4] if len(vals) > 4 else 0)
+except Exception:
+    pass
+
+load_avg = [None, None, None]
+try:
+    with open("/proc/loadavg", "r", encoding="utf-8") as f:
+        parts = f.read().split()
+        for idx in range(3):
+            if idx < len(parts):
+                load_avg[idx] = round(float(parts[idx]), 2)
+except Exception:
+    pass
+
+# Host memory from /proc/meminfo
+host_mem_total_bytes = None
+host_mem_available_bytes = None
+try:
+    mem_free = None
+    buffers = None
+    cached = None
+    with open("/proc/meminfo", "r", encoding="utf-8") as f:
+        for line in f:
+            if line.startswith("MemTotal:"):
+                host_mem_total_bytes = int(line.split()[1]) * 1024
+            elif line.startswith("MemAvailable:"):
+                host_mem_available_bytes = int(line.split()[1]) * 1024
+            elif line.startswith("MemFree:"):
+                mem_free = int(line.split()[1]) * 1024
+            elif line.startswith("Buffers:"):
+                buffers = int(line.split()[1]) * 1024
+            elif line.startswith("Cached:"):
+                cached = int(line.split()[1]) * 1024
+    if host_mem_available_bytes is None and mem_free is not None:
+        host_mem_available_bytes = mem_free + (buffers or 0) + (cached or 0)
+except Exception:
+    pass
+
+# systemd sing-box.service status (read-only)
+unit_props = {}
+if shutil.which("systemctl") and os.path.isdir("/run/systemd/system"):
+    props = [
+        "ActiveState", "SubState", "MainPID",
+        "ActiveEnterTimestampMonotonic", "NRestarts",
+        "CPUUsageNSec", "MemoryCurrent",
+    ]
+    rc, out = run(["systemctl", "show", "sing-box.service", "--no-pager"] + [f"-p{p}" for p in props])
+    if rc == 0:
+        for line in out.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                unit_props[k] = v.strip()
+
+active_state = unit_props.get("ActiveState") or "unknown"
+sub_state = unit_props.get("SubState") or "unknown"
+main_pid_raw = parse_int(unit_props.get("MainPID"))
+main_pid = main_pid_raw if (main_pid_raw is not None and main_pid_raw > 0) else None
+restart_count = parse_int(unit_props.get("NRestarts"))
+process_memory_current_bytes = parse_int(unit_props.get("MemoryCurrent"))
+process_cpu_ns = parse_int(unit_props.get("CPUUsageNSec"))
+
+process_uptime_secs = None
+enter_mono_us = parse_int(unit_props.get("ActiveEnterTimestampMonotonic"))
+if active_state == "active" and enter_mono_us is not None and enter_mono_us > 0:
+    now_mono_us = mono_ns // 1000
+    if now_mono_us >= enter_mono_us:
+        process_uptime_secs = (now_mono_us - enter_mono_us) // 1_000_000
+
+process_rss_bytes = None
+if main_pid is not None:
+    try:
+        with open(f"/proc/{main_pid}/status", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    process_rss_bytes = int(line.split()[1]) * 1024
+                    break
+    except Exception:
+        pass
+    if process_cpu_ns is None:
+        try:
+            clk = os.sysconf("SC_CLK_TCK")
+            with open(f"/proc/{main_pid}/stat", "r", encoding="utf-8") as f:
+                raw_stat = f.read()
+            rparen = raw_stat.rfind(")")
+            if rparen != -1 and clk > 0:
+                rest = raw_stat[rparen + 2:].split()
+                if len(rest) > 12:
+                    ticks = int(rest[11]) + int(rest[12])
+                    process_cpu_ns = (ticks * 1_000_000_000) // clk
+        except Exception:
+            pass
+
+# Host NIC RX/TX raw counters (explicit host_nic scope)
+def pick_default_iface():
+    try:
+        with open("/proc/net/route", "r", encoding="utf-8") as f:
+            next(f, None)
+            for line in f:
+                cols = line.split()
+                if len(cols) >= 4 and cols[1] == "00000000":
+                    return cols[0]
+    except Exception:
+        pass
+    if shutil.which("ip"):
+        rc, out = run(["ip", "-o", "-6", "route", "show", "default"])
+        if rc == 0:
+            m = re.search(r"\bdev\s+([^\s]+)", out)
+            if m:
+                return m.group(1)
+    return None
+
+VIRTUAL_PREFIXES = ("lo", "docker", "veth", "br-", "virbr", "tailscale", "wg", "tun", "tap")
+default_iface = pick_default_iface()
+net_interface = None
+net_rx_bytes = None
+net_tx_bytes = None
+try:
+    dev_map = {}
+    with open("/proc/net/dev", "r", encoding="utf-8") as f:
+        for line in f.readlines()[2:]:
+            if ":" not in line:
+                continue
+            name, rest = line.split(":", 1)
+            name = name.strip()
+            cols = rest.split()
+            if len(cols) >= 9:
+                dev_map[name] = (int(cols[0]), int(cols[8]))
+    if default_iface and default_iface in dev_map:
+        net_interface = default_iface
+        net_rx_bytes, net_tx_bytes = dev_map[default_iface]
+    else:
+        phys = [
+            (k, v) for k, v in dev_map.items()
+            if k != "lo" and not k.startswith(VIRTUAL_PREFIXES)
+        ]
+        if len(phys) == 1:
+            net_interface = phys[0][0]
+            net_rx_bytes, net_tx_bytes = phys[0][1]
+        elif len(phys) > 1:
+            net_interface = "non_loopback_sum"
+            net_rx_bytes = sum(v[0] for _, v in phys)
+            net_tx_bytes = sum(v[1] for _, v in phys)
+except Exception:
+    pass
+
+# Host & inbound TCP/UDP counts from /proc/net/* (single pass per file, no secrets)
+def scan_proc_tcp(paths, match_port):
+    est_total = 0
+    est_port = 0
+    listen_port = 0
+    readable = False
+    port_hex = f"{match_port:04X}"
+    for p in paths:
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                next(f, None)
+                readable = True
+                for line in f:
+                    cols = line.split()
+                    if len(cols) < 4:
+                        continue
+                    st = cols[3].upper()
+                    if st == "01":
+                        est_total += 1
+                        local = cols[1]
+                        if ":" in local and local.rsplit(":", 1)[1].upper() == port_hex:
+                            est_port += 1
+                    elif st == "0A":
+                        local = cols[1]
+                        if ":" in local and local.rsplit(":", 1)[1].upper() == port_hex:
+                            listen_port += 1
+        except Exception:
+            pass
+    if not readable:
+        return None, None, None
+    return est_total, est_port, listen_port
+
+def scan_proc_udp(paths, match_port):
+    total = 0
+    matched = 0
+    readable = False
+    port_hex = f"{match_port:04X}"
+    for p in paths:
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                next(f, None)
+                readable = True
+                for line in f:
+                    cols = line.split()
+                    if len(cols) < 4:
+                        continue
+                    total += 1
+                    local = cols[1]
+                    if ":" in local and local.rsplit(":", 1)[1].upper() == port_hex:
+                        matched += 1
+        except Exception:
+            pass
+    if not readable:
+        return None, None
+    return total, matched
+
+host_tcp_established, inbound_tcp_est_raw, inbound_tcp_listen_count = scan_proc_tcp(
+    ["/proc/net/tcp", "/proc/net/tcp6"], PORT
+)
+host_udp_sockets, inbound_udp_raw = scan_proc_udp(
+    ["/proc/net/udp", "/proc/net/udp6"], PORT
+)
+
+inbound_protocol_family = "udp" if PROTO == "hysteria2" else "tcp"
+if PROTO == "hysteria2":
+    inbound_port_listening = (inbound_udp_raw > 0) if inbound_udp_raw is not None else None
+    inbound_tcp_established = None
+    inbound_udp_sockets = inbound_udp_raw
+else:
+    inbound_port_listening = (inbound_tcp_listen_count > 0) if inbound_tcp_listen_count is not None else None
+    inbound_tcp_established = inbound_tcp_est_raw
+    inbound_udp_sockets = None
+
+# sing-box process socket counts via a single `ss -H -a -tunp` invocation
+# (only populated when empirical PID visibility `users:((` is confirmed)
+process_tcp_connections = None
+process_udp_sockets = None
+if main_pid is not None and shutil.which("ss"):
+    pid_token_a = f"pid={main_pid},"
+    pid_token_b = f"pid={main_pid})"
+    same_uid = False
+    try:
+        same_uid = os.stat(f"/proc/{main_pid}").st_uid == os.geteuid()
+    except Exception:
+        same_uid = False
+    use_priv = CAN_PRIV
+    if use_priv or same_uid:
+        rc_ss, out_ss = run(["ss", "-H", "-a", "-tunp"], use_sudo=use_priv)
+        pid_visible = rc_ss == 0 and (
+            ("users:((" in out_ss) if use_priv else (pid_token_a in out_ss or pid_token_b in out_ss)
+        )
+        if pid_visible:
+            tcp_cnt = 0
+            udp_cnt = 0
+            for line in out_ss.splitlines():
+                if pid_token_a not in line and pid_token_b not in line:
+                    continue
+                parts = line.split(None, 2)
+                if len(parts) < 2:
+                    continue
+                netid, state = parts[0].lower(), parts[1].upper()
+                if netid.startswith("tcp"):
+                    if state != "LISTEN":
+                        tcp_cnt += 1
+                elif netid.startswith("udp"):
+                    udp_cnt += 1
+            process_tcp_connections = tcp_cnt
+            process_udp_sockets = udp_cnt
+
+result = {
+    "mono_ns": mono_ns,
+    "host_uptime_secs": host_uptime_secs,
+    "unit_name": "sing-box.service",
+    "active_state": active_state[:32],
+    "sub_state": sub_state[:32],
+    "main_pid": main_pid,
+    "process_uptime_secs": process_uptime_secs,
+    "restart_count": restart_count,
+    "inbound_port_listening": inbound_port_listening,
+    "inbound_protocol_family": inbound_protocol_family,
+    "host_cpu_total_jiffies": host_cpu_total_jiffies,
+    "host_cpu_idle_jiffies": host_cpu_idle_jiffies,
+    "host_cpu_cores": host_cpu_cores,
+    "load_avg_1m": load_avg[0],
+    "load_avg_5m": load_avg[1],
+    "load_avg_15m": load_avg[2],
+    "process_cpu_ns": process_cpu_ns,
+    "host_mem_total_bytes": host_mem_total_bytes,
+    "host_mem_available_bytes": host_mem_available_bytes,
+    "process_rss_bytes": process_rss_bytes,
+    "process_memory_current_bytes": process_memory_current_bytes,
+    "net_interface": net_interface[:64] if isinstance(net_interface, str) else None,
+    "net_rx_bytes": net_rx_bytes,
+    "net_tx_bytes": net_tx_bytes,
+    "inbound_tcp_established": inbound_tcp_established,
+    "inbound_udp_sockets": inbound_udp_sockets,
+    "process_tcp_connections": process_tcp_connections,
+    "process_udp_sockets": process_udp_sockets,
+    "host_tcp_established": host_tcp_established,
+    "host_udp_sockets": host_udp_sockets,
+}
+print(json.dumps(result, ensure_ascii=False))
+PY
+"###;
+
+/// Strictly read-only server availability + fixed official HTTPS LLM endpoint probe script.
+/// Invocation: `sh -s -- diagnose <protocol> <port>`
+/// - Never accepts arbitrary URLs; probes ONLY the 8 hardcoded official HTTPS endpoints.
+/// - Never writes files, never modifies server state, never sends credentials/tokens,
+///   never returns response bodies, headers, server IPs, or secrets.
+pub const DIAGNOSE_SCRIPT: &str = r###"set -eu
+export LC_ALL=C
+MODE="${1:-}"
+PROTO="${2:-}"
+PORT="${3:-0}"
+[ "$MODE" = "diagnose" ] || { echo "invalid mode" >&2; exit 2; }
+case "$PROTO" in
+  shadowsocks|hysteria2) ;;
+  *) echo "unsupported protocol" >&2; exit 2 ;;
+esac
+case "$PORT" in
+  ""|*[!0-9]*) echo "invalid port" >&2; exit 2 ;;
+esac
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "python3_required" >&2
+  exit 3
+fi
+
+export NR_PROTO="$PROTO"
+export NR_PORT="$PORT"
+
+python3 - <<'PY'
+import concurrent.futures
+import json
+import os
+import shutil
+import socket
+import ssl
+import subprocess
+import time
+import urllib.error
+import urllib.request
+
+PROTO = os.environ.get("NR_PROTO", "")
+PORT = int(os.environ.get("NR_PORT", "0") or "0")
+
+FIXED_ENDPOINTS = [
+    ("openai_web", "https://chatgpt.com/", False),
+    ("openai_api", "https://api.openai.com/v1/models", True),
+    ("claude_web", "https://claude.ai/", False),
+    ("claude_api", "https://api.anthropic.com/v1/messages", True),
+    ("gemini_web", "https://gemini.google.com/", False),
+    ("gemini_api", "https://generativelanguage.googleapis.com/v1beta/models", True),
+    ("antigravity_web", "https://antigravity.google/", False),
+    ("antigravity_api", "https://cloudcode-pa.googleapis.com/", True),
+]
+
+GEO_MARKERS = (
+    "unsupported_country_region_territory",
+    "country, region, or territory not supported",
+    "not available in your country",
+    "region is not supported",
+    "user location is not supported",
+)
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+def read_cpu_sample():
+    try:
+        with open("/proc/stat", "r", encoding="utf-8") as f:
+            first = f.readline().strip().split()
+            if len(first) >= 5 and first[0] == "cpu":
+                vals = [int(x) for x in first[1:11]]
+                return sum(vals), vals[3] + (vals[4] if len(vals) > 4 else 0)
+    except Exception:
+        pass
+    return None, None
+
+def parse_int(val):
+    try:
+        v = int(str(val).strip())
+        if v < 0 or v >= 18446744073709551615:
+            return None
+        return v
+    except Exception:
+        return None
+
+cpu_t1, cpu_i1 = read_cpu_sample()
+
+def classify_err(exc):
+    if isinstance(exc, socket.timeout) or isinstance(exc, TimeoutError):
+        return "timeout"
+    if isinstance(exc, ssl.SSLError):
+        return "tls_error"
+    if isinstance(exc, socket.gaierror):
+        return "dns_error"
+    if isinstance(exc, urllib.error.URLError):
+        reason = exc.reason
+        if isinstance(reason, socket.timeout) or isinstance(reason, TimeoutError):
+            return "timeout"
+        if isinstance(reason, ssl.SSLError):
+            return "tls_error"
+        if isinstance(reason, socket.gaierror):
+            return "dns_error"
+        msg = str(reason).lower()
+        if "timed out" in msg or "timeout" in msg:
+            return "timeout"
+        if "ssl" in msg or "tls" in msg or "certificate" in msg:
+            return "tls_error"
+        if "name or service not known" in msg or "temporary failure in name resolution" in msg or "getaddrinfo" in msg:
+            return "dns_error"
+        return "connect_error"
+    msg = str(exc).lower()
+    if "timed out" in msg or "timeout" in msg:
+        return "timeout"
+    if "ssl" in msg or "tls" in msg or "certificate" in msg:
+        return "tls_error"
+    return "connect_error"
+
+def probe_one(item):
+    ep_id, url, is_api = item
+    ctx = ssl.create_default_context()
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        NoRedirect(),
+        urllib.request.HTTPSHandler(context=ctx),
+    )
+    req = urllib.request.Request(
+        url,
+        method=("GET" if is_api else "HEAD"),
+        headers={"User-Agent": "NodalRoute-Diag/1.0", "Accept": "*/*"},
+    )
+    t0 = time.monotonic()
+    try:
+        with opener.open(req, timeout=5) as resp:
+            status = int(resp.status)
+            cf_mit = resp.headers.get("cf-mitigated")
+            return {
+                "endpoint_id": ep_id,
+                "http_status": status,
+                "latency_ms": int((time.monotonic() - t0) * 1000),
+                "cf_mitigated": (str(cf_mit)[:32] if cf_mit else None),
+                "geo_blocked": False,
+                "error_kind": None,
+            }
+    except urllib.error.HTTPError as he:
+        status = int(he.code)
+        cf_mit = he.headers.get("cf-mitigated") if he.headers else None
+        geo = False
+        if status in (400, 403) and not cf_mit:
+            try:
+                if is_api:
+                    snippet = he.read(2048).decode("utf-8", errors="ignore").lower()
+                else:
+                    # HTTP HEAD has no response body; run one bounded GET (2 KiB max) to check geo markers.
+                    get_req = urllib.request.Request(
+                        url,
+                        method="GET",
+                        headers={"User-Agent": "NodalRoute-Diag/1.0", "Accept": "*/*"},
+                    )
+                    try:
+                        with opener.open(get_req, timeout=4) as gresp:
+                            snippet = gresp.read(2048).decode("utf-8", errors="ignore").lower()
+                    except urllib.error.HTTPError as ghe:
+                        snippet = ghe.read(2048).decode("utf-8", errors="ignore").lower()
+                geo = any(m in snippet for m in GEO_MARKERS)
+            except Exception:
+                geo = False
+        return {
+            "endpoint_id": ep_id,
+            "http_status": status,
+            "latency_ms": int((time.monotonic() - t0) * 1000),
+            "cf_mitigated": (str(cf_mit)[:32] if cf_mit else None),
+            "geo_blocked": geo,
+            "error_kind": None,
+        }
+    except Exception as exc:
+        return {
+            "endpoint_id": ep_id,
+            "http_status": None,
+            "latency_ms": None,
+            "cf_mitigated": None,
+            "geo_blocked": False,
+            "error_kind": classify_err(exc),
+        }
+
+# Run all 8 fixed endpoints in 1 parallel wave with a hard wall-clock deadline so broken VPS DNS
+# (`getaddrinfo` blocking) never hangs past the SSH timeout and hides server telemetry.
+pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(FIXED_ENDPOINTS))
+fut_map = [(item[0], pool.submit(probe_one, item)) for item in FIXED_ENDPOINTS]
+done, _ = concurrent.futures.wait([f for _, f in fut_map], timeout=10.0)
+probes = []
+for ep_id, fut in fut_map:
+    if fut in done:
+        try:
+            probes.append(fut.result(timeout=0))
+            continue
+        except Exception:
+            pass
+    probes.append({
+        "endpoint_id": ep_id,
+        "http_status": None,
+        "latency_ms": None,
+        "cf_mitigated": None,
+        "geo_blocked": False,
+        "error_kind": "timeout",
+    })
+pool.shutdown(wait=False, cancel_futures=True)
+
+cpu_t2, cpu_i2 = read_cpu_sample()
+host_cpu_percent = None
+if cpu_t1 is not None and cpu_t2 is not None and cpu_i1 is not None and cpu_i2 is not None:
+    dt = cpu_t2 - cpu_t1
+    di = cpu_i2 - cpu_i1
+    if dt > 0 and 0 <= di <= dt:
+        host_cpu_percent = round(((dt - di) / dt) * 100.0, 1)
+
+unit_props = {}
+if shutil.which("systemctl") and os.path.isdir("/run/systemd/system"):
+    try:
+        p = subprocess.run(
+            [
+                "systemctl", "show", "sing-box.service", "--no-pager",
+                "-pActiveState", "-pSubState", "-pMainPID", "-pActiveEnterTimestampMonotonic",
+            ],
+            capture_output=True, text=True, timeout=4,
+        )
+        if p.returncode == 0:
+            for line in p.stdout.splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    unit_props[k] = v.strip()
+    except Exception:
+        pass
+
+active_state = unit_props.get("ActiveState") or "unknown"
+sub_state = unit_props.get("SubState") or "unknown"
+main_pid_raw = parse_int(unit_props.get("MainPID"))
+main_pid = main_pid_raw if (main_pid_raw is not None and main_pid_raw > 0) else None
+process_uptime_secs = None
+enter_mono_us = parse_int(unit_props.get("ActiveEnterTimestampMonotonic"))
+if active_state == "active" and enter_mono_us is not None and enter_mono_us > 0:
+    now_mono_us = time.monotonic_ns() // 1000
+    if now_mono_us >= enter_mono_us:
+        process_uptime_secs = (now_mono_us - enter_mono_us) // 1_000_000
+
+process_rss_bytes = None
+if main_pid is not None:
+    try:
+        with open(f"/proc/{main_pid}/status", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    process_rss_bytes = int(line.split()[1]) * 1024
+                    break
+    except Exception:
+        pass
+
+load_avg_1m = None
+try:
+    with open("/proc/loadavg", "r", encoding="utf-8") as f:
+        load_avg_1m = round(float(f.read().split()[0]), 2)
+except Exception:
+    pass
+
+host_mem_total = None
+host_mem_avail = None
+try:
+    with open("/proc/meminfo", "r", encoding="utf-8") as f:
+        for line in f:
+            if line.startswith("MemTotal:"):
+                host_mem_total = int(line.split()[1]) * 1024
+            elif line.startswith("MemAvailable:"):
+                host_mem_avail = int(line.split()[1]) * 1024
+except Exception:
+    pass
+
+host_mem_used_percent = None
+if host_mem_total and host_mem_total > 0 and host_mem_avail is not None and host_mem_avail <= host_mem_total:
+    host_mem_used_percent = round(((host_mem_total - host_mem_avail) / host_mem_total) * 100.0, 1)
+
+def port_listening(proto, port):
+    paths = ["/proc/net/udp", "/proc/net/udp6"] if proto == "hysteria2" else ["/proc/net/tcp", "/proc/net/tcp6"]
+    port_hex = f"{port:04X}"
+    readable = False
+    for path in paths:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                lines = f.readlines()[1:]
+                readable = True
+                for line in lines:
+                    cols = line.split()
+                    if len(cols) < 4:
+                        continue
+                    local = cols[1]
+                    st = cols[3].upper()
+                    if proto != "hysteria2" and st != "0A":
+                        continue
+                    if ":" in local and local.rsplit(":", 1)[1].upper() == port_hex:
+                        return True
+        except Exception:
+            pass
+    return False if readable else None
+
+result = {
+    "server": {
+        "unit_active_state": active_state[:32],
+        "unit_sub_state": sub_state[:32],
+        "inbound_port_listening": port_listening(PROTO, PORT),
+        "inbound_protocol_family": "udp" if PROTO == "hysteria2" else "tcp",
+        "host_cpu_percent": host_cpu_percent,
+        "host_cpu_cores": os.cpu_count(),
+        "load_avg_1m": load_avg_1m,
+        "host_mem_used_percent": host_mem_used_percent,
+        "process_rss_bytes": process_rss_bytes,
+        "process_uptime_secs": process_uptime_secs,
+    },
+    "probes": probes,
+}
+print(json.dumps(result, ensure_ascii=False))
+PY
+"###;

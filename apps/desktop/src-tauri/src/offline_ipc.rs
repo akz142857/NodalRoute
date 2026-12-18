@@ -199,6 +199,16 @@ fn self_hosted_ipc_enforces_main_window_and_validates_ssh_parameters() {
             self_hosted::get_self_hosted_node_status,
             self_hosted::mark_self_hosted_node,
             self_hosted::unbind_self_hosted_node,
+            self_hosted::audit_self_hosted_node,
+            self_hosted::apply_self_hosted_hardening,
+            self_hosted::rollback_self_hosted_hardening,
+            self_hosted::monitor_self_hosted_node,
+            self_hosted::diagnose_self_hosted_llm,
+            self_hosted::get_self_hosted_fleet_overview,
+            self_hosted::set_self_hosted_patrol_policy,
+            self_hosted::patrol_self_hosted_node,
+            self_hosted::patrol_all_self_hosted_nodes,
+            self_hosted::assess_self_hosted_upgrade,
         ])
         .build(test::mock_context(test::noop_assets()))
         .unwrap();
@@ -233,7 +243,7 @@ fn self_hosted_ipc_enforces_main_window_and_validates_ssh_parameters() {
 
     let raw = json!({
         "outbounds": [
-            {"type": "selector", "tag": "Proxy", "outbounds": ["My-HY2"]},
+            {"type": "selector", "tag": "Proxy", "outbounds": ["My-HY2", "Other-HTTP"]},
             {
                 "type": "hysteria2",
                 "tag": "My-HY2",
@@ -241,6 +251,12 @@ fn self_hosted_ipc_enforces_main_window_and_validates_ssh_parameters() {
                 "server_port": 443,
                 "password": "fixture-only-password",
                 "tls": {"enabled": true, "server_name": "cdn.example.com", "insecure": true}
+            },
+            {
+                "type": "http",
+                "tag": "Other-HTTP",
+                "server": "198.51.100.31",
+                "server_port": 8080
             },
             {"type": "direct", "tag": "direct"}
         ],
@@ -254,9 +270,87 @@ fn self_hosted_ipc_enforces_main_window_and_validates_ssh_parameters() {
     .unwrap();
     let pid = profile["id"].as_str().unwrap();
 
-    // Non-main window MUST be rejected on every self-hosted command.
+    // Non-main window MUST be rejected on every self-hosted command (P0 + P1 + P2).
     let tray_err = call(&tray_win, "list_self_hosted_nodes", json!({"profileId": pid})).unwrap_err();
     assert_eq!(tray_err["stage"], "SchemaGuard");
+    let tray_audit = call(
+        &tray_win,
+        "audit_self_hosted_node",
+        json!({"profileId": pid, "nodeTag": "My-HY2"}),
+    )
+    .unwrap_err();
+    assert_eq!(tray_audit["stage"], "SchemaGuard");
+    let tray_apply = call(
+        &tray_win,
+        "apply_self_hosted_hardening",
+        json!({"planId": "plan-x", "confirm": true}),
+    )
+    .unwrap_err();
+    assert_eq!(tray_apply["stage"], "SchemaGuard");
+    let tray_rb = call(
+        &tray_win,
+        "rollback_self_hosted_hardening",
+        json!({"profileId": pid, "nodeTag": "My-HY2"}),
+    )
+    .unwrap_err();
+    assert_eq!(tray_rb["stage"], "SchemaGuard");
+    let tray_mon = call(
+        &tray_win,
+        "monitor_self_hosted_node",
+        json!({"profileId": pid, "nodeTag": "My-HY2"}),
+    )
+    .unwrap_err();
+    assert_eq!(tray_mon["stage"], "SchemaGuard");
+    let tray_diag = call(
+        &tray_win,
+        "diagnose_self_hosted_llm",
+        json!({"profileId": pid, "nodeTag": "My-HY2"}),
+    )
+    .unwrap_err();
+    assert_eq!(tray_diag["stage"], "SchemaGuard");
+
+    // Non-main window MUST be rejected on all P2 self-hosted commands as well.
+    let tray_fleet = call(&tray_win, "get_self_hosted_fleet_overview", json!({})).unwrap_err();
+    assert_eq!(tray_fleet["stage"], "SchemaGuard");
+    let tray_pol = call(
+        &tray_win,
+        "set_self_hosted_patrol_policy",
+        json!({"bindingId": "sh-x", "enabled": true, "intervalMins": 60}),
+    )
+    .unwrap_err();
+    assert_eq!(tray_pol["stage"], "SchemaGuard");
+    let tray_patrol = call(
+        &tray_win,
+        "patrol_self_hosted_node",
+        json!({"bindingId": "sh-x"}),
+    )
+    .unwrap_err();
+    assert_eq!(tray_patrol["stage"], "SchemaGuard");
+    let tray_all = call(&tray_win, "patrol_all_self_hosted_nodes", json!({})).unwrap_err();
+    assert_eq!(tray_all["stage"], "SchemaGuard");
+    let tray_upg = call(
+        &tray_win,
+        "assess_self_hosted_upgrade",
+        json!({"profileId": pid, "nodeTag": "My-HY2", "refreshAudit": false}),
+    )
+    .unwrap_err();
+    assert_eq!(tray_upg["stage"], "SchemaGuard");
+
+    // Unbound node MUST be rejected offline on monitor & diagnose without spawning SSH.
+    let unbound_mon = call(
+        &main_win,
+        "monitor_self_hosted_node",
+        json!({"profileId": pid, "nodeTag": "My-HY2"}),
+    )
+    .unwrap_err();
+    assert_eq!(unbound_mon["stage"], "SchemaGuard");
+    let unbound_diag = call(
+        &main_win,
+        "diagnose_self_hosted_llm",
+        json!({"profileId": pid, "nodeTag": "My-HY2"}),
+    )
+    .unwrap_err();
+    assert_eq!(unbound_diag["stage"], "SchemaGuard");
 
     // Option-injection SSH host MUST be rejected.
     let bad_ssh = call(
@@ -287,6 +381,73 @@ fn self_hosted_ipc_enforces_main_window_and_validates_ssh_parameters() {
 
     let list = call(&main_win, "list_self_hosted_nodes", json!({"profileId": pid})).unwrap();
     assert_eq!(list.as_array().unwrap().len(), 1);
+    let hy2_bid = marked["binding"]["id"].as_str().unwrap().to_string();
+
+    // P2 fleet overview, patrol opt-in / invalid interval rejection, & read-only upgrade assessment work offline.
+    let fleet = call(&main_win, "get_self_hosted_fleet_overview", json!({})).unwrap();
+    assert_eq!(fleet["project_locked_singbox_version"], "1.14.9");
+    assert_eq!(fleet["items"].as_array().unwrap().len(), 1);
+    assert_eq!(fleet["items"][0]["patrol_policy"]["enabled"], false);
+
+    let bad_interval = call(
+        &main_win,
+        "set_self_hosted_patrol_policy",
+        json!({"bindingId": hy2_bid, "enabled": true, "intervalMins": 7}),
+    )
+    .unwrap_err();
+    assert_eq!(bad_interval["stage"], "SchemaGuard");
+
+    let enabled_patrol = call(
+        &main_win,
+        "set_self_hosted_patrol_policy",
+        json!({"bindingId": hy2_bid, "enabled": true, "intervalMins": 60}),
+    )
+    .unwrap();
+    assert_eq!(enabled_patrol["patrol_policy"]["enabled"], true);
+    assert!(enabled_patrol["patrol_state"]["next_check_at"].is_string());
+
+    let upgrade_plan = call(
+        &main_win,
+        "assess_self_hosted_upgrade",
+        json!({"profileId": pid, "nodeTag": "My-HY2", "refreshAudit": false}),
+    )
+    .unwrap();
+    assert_eq!(upgrade_plan["execution_supported"], false);
+    assert_eq!(upgrade_plan["project_locked_version"], "1.14.9");
+    assert_eq!(upgrade_plan["readiness"], "audit_required");
+    assert!(!upgrade_plan["unverified_items"].as_array().unwrap().is_empty());
+
+    // Unsupported protocol even when bound with SSH MUST be rejected offline on monitor & diagnose.
+    call(
+        &main_win,
+        "mark_self_hosted_node",
+        json!({
+            "profileId": pid,
+            "nodeTag": "Other-HTTP",
+            "ssh": {"user": "admin", "host": "198.51.100.31", "port": 22}
+        }),
+    )
+    .unwrap();
+    let unsup_mon = call(
+        &main_win,
+        "monitor_self_hosted_node",
+        json!({"profileId": pid, "nodeTag": "Other-HTTP"}),
+    )
+    .unwrap_err();
+    assert_eq!(unsup_mon["stage"], "SchemaGuard");
+    let unsup_diag = call(
+        &main_win,
+        "diagnose_self_hosted_llm",
+        json!({"profileId": pid, "nodeTag": "Other-HTTP"}),
+    )
+    .unwrap_err();
+    assert_eq!(unsup_diag["stage"], "SchemaGuard");
+    call(
+        &main_win,
+        "unbind_self_hosted_node",
+        json!({"profileId": pid, "nodeTag": "Other-HTTP"}),
+    )
+    .unwrap();
 
     call(
         &main_win,

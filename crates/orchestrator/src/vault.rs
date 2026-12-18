@@ -19,6 +19,7 @@ pub struct VaultPaths {
     pub kernels_index: PathBuf,
     pub settings_file: PathBuf,
     pub self_hosted_nodes: PathBuf,
+    pub self_hosted_patrol: PathBuf,
     pub recovery_ledger: PathBuf,
     pub scoring_policy_file: PathBuf,
     pub eval_history_file: PathBuf,
@@ -62,6 +63,7 @@ impl VaultPaths {
             kernels_index: root.join("kernels.json"),
             settings_file: root.join("settings.json"),
             self_hosted_nodes: root.join("self-hosted-nodes.json"),
+            self_hosted_patrol: root.join("self-hosted-patrol.json"),
             recovery_ledger: root.join("recovery_ledger.json"),
             scoring_policy_file: root.join("scoring-policy.json"),
             eval_history_file: root.join("eval-history.json"),
@@ -167,7 +169,7 @@ pub(crate) fn unsafe_link(meta: &fs::Metadata) -> bool {
     meta.is_symlink()
 }
 
-fn reject_symlink(path: &Path) -> RouteResult<()> {
+pub(crate) fn reject_symlink(path: &Path) -> RouteResult<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if unsafe_link(&meta) => Err(RouteError::new(
             FailureStage::StorageIo,
@@ -251,6 +253,14 @@ pub fn load_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> Route
 
 pub fn save_json_atomic<T: Serialize>(path: &Path, val: &T) -> RouteResult<()> {
     let data = serde_json::to_vec_pretty(val).map_err(|e| {
+        RouteError::new(FailureStage::StorageIo, "Failed serializing vault JSON")
+            .with_detail(e.to_string())
+    })?;
+    write_bytes_atomic(path, &data)
+}
+
+pub fn save_json_compact_atomic<T: Serialize>(path: &Path, val: &T) -> RouteResult<()> {
+    let data = serde_json::to_vec(val).map_err(|e| {
         RouteError::new(FailureStage::StorageIo, "Failed serializing vault JSON")
             .with_detail(e.to_string())
     })?;

@@ -135,6 +135,7 @@ struct OrchestratorData {
     port_ticket: Option<port_conflict::Ticket>,
     last_applied_ssid: Option<String>,
     self_hosted_records: Vec<core_model::SelfHostedNodeRecord>,
+    self_hosted_patrol: self_hosted::patrol::SelfHostedPatrolStore,
 }
 
 impl OrchestratorData {
@@ -322,6 +323,25 @@ impl Orchestrator {
             .get_or_insert(settings.auto_eval_interval_mins > 0);
         let self_hosted_records: Vec<core_model::SelfHostedNodeRecord> =
             vault::load_json_or_default(&paths.self_hosted_nodes)?;
+        vault::reject_symlink(&paths.self_hosted_patrol)?;
+        let mut self_hosted_patrol: self_hosted::patrol::SelfHostedPatrolStore =
+            match vault::load_json_or_default(&paths.self_hosted_patrol) {
+                Ok(store) => store,
+                Err(err) => {
+                    tracing::warn!(
+                        "Failed loading self-hosted patrol store (resetting to defaults): {}",
+                        err
+                    );
+                    self_hosted::patrol::SelfHostedPatrolStore::default()
+                }
+            };
+        if self_hosted::patrol::normalize_store_on_load(
+            &mut self_hosted_patrol,
+            &self_hosted_records,
+            Utc::now(),
+        ) {
+            let _ = vault::save_json_compact_atomic(&paths.self_hosted_patrol, &self_hosted_patrol);
+        }
         settings.local_trusted_cert_pins =
             self_hosted::build_local_trusted_pin_map(&self_hosted_records);
         let scoring_policy = eval_engine::load_policy_document(&paths.scoring_policy_file);
@@ -386,6 +406,7 @@ impl Orchestrator {
             port_ticket: None,
             last_applied_ssid: None,
             self_hosted_records,
+            self_hosted_patrol,
         };
         let (latest_eval, _) = watch::channel(Arc::new(Self::build_eval_state_locked(&data, 0)));
 
@@ -1406,7 +1427,10 @@ impl Orchestrator {
         Ok(arc.output().clone())
     }
 
-    async fn preview_compile_cached(&self, profile_id: &str) -> RouteResult<Arc<RuleLabPreview>> {
+    pub(crate) async fn preview_compile_cached(
+        &self,
+        profile_id: &str,
+    ) -> RouteResult<Arc<RuleLabPreview>> {
         let (source_kind, raw, prev_path, overrides, settings) = {
             let guard = self.data.read().await;
             let profile = guard.profile(profile_id)?;
@@ -1554,6 +1578,9 @@ impl Orchestrator {
             p.rule_count = compiled.provenance.len();
         })?;
         self.publish_locked(&mut guard);
+        drop(guard);
+        self.reconcile_self_hosted_profile_change(profile_id, &compiled.compiled_json)
+            .await;
         Ok(saved)
     }
 
@@ -1609,12 +1636,21 @@ impl Orchestrator {
         if name.contains("://") && name != profile.name {
             return Err(imports::invalid("Use a name without links"));
         }
+        let had_remote_url = guard
+            .profile(profile_id)
+            .map(|p| p.has_remote_url)
+            .unwrap_or(false);
         let previous = if let Some(url) = changed.filter(|url| !url.is_empty()) {
             let old = sync_backup::load_secret(&root, &account)?;
             sync_backup::store_secret(&root, &account, url)?;
             Some(old)
         } else {
             None
+        };
+        let url_actually_changed = match changed {
+            None => false,
+            Some("") => had_remote_url,
+            Some(new_url) => previous.as_ref().and_then(|o| o.as_deref()) != Some(new_url),
         };
         let saved = guard.edit_profile(profile_id, |p| {
             if !name.trim().is_empty() {
@@ -1658,6 +1694,14 @@ impl Orchestrator {
         }
         if saved.is_ok() {
             self.publish_locked(&mut guard);
+            drop(guard);
+            if url_actually_changed {
+                self.disable_self_hosted_patrol_for_profile(
+                    profile_id,
+                    "subscription_source_changed",
+                )
+                .await;
+            }
         }
         saved
     }
@@ -1698,6 +1742,10 @@ impl Orchestrator {
             guard.edit_settings(|s| { s.profile_chains.remove(profile_id); }).map(|_| ())
         } else { Ok(()) };
         let sh_cleanup = self_hosted::cleanup_profile_records_locked(&mut guard, profile_id);
+        let removed_sh_ids = match &sh_cleanup {
+            Ok(ids) => ids.clone(),
+            Err(_) => Vec::new(),
+        };
         if guard.state.active_profile_id.as_deref() == Some(profile_id) {
             let next_id = guard.state.profiles.first().map(|p| p.id.clone());
             guard.state.active_profile_id = next_id.clone();
@@ -1706,6 +1754,7 @@ impl Orchestrator {
         self.publish_locked(&mut guard);
         let paths = guard.paths.clone();
         drop(guard);
+        self.clear_self_hosted_runtime_for(&removed_sh_ids).await;
         sync_backup::delete_secret(&paths.root, &format!("sub-url-{profile_id}"));
         if let Err(error) = std::fs::remove_dir_all(paths.profile_dir(profile_id))
             && error.kind() != std::io::ErrorKind::NotFound
@@ -1716,7 +1765,7 @@ impl Orchestrator {
             )
             .with_detail(error.to_string()));
         }
-        cleanup.and(sh_cleanup)
+        cleanup.and(sh_cleanup.map(|_| ()))
     }
 
     /// Graceful application-exit cleanup honoring `AppSettings.auto_restore_on_exit`

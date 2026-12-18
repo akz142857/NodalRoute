@@ -1,6 +1,8 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
+  Activity,
   AlertTriangle,
+  ArrowUpCircle,
   CheckCircle2,
   Fingerprint,
   Info,
@@ -12,6 +14,7 @@ import {
   Shield,
   ShieldAlert,
   ShieldCheck,
+  Stethoscope,
   Trash2,
 } from "lucide-react";
 import { api, formatError, formatRelativeTime } from "../api";
@@ -31,11 +34,18 @@ import type {
   SelfHostedNodeStatus,
 } from "../types";
 import { AppleSheet } from "./AppleSheet";
+import { SelfHostedLlmDiagnosisPanel, SelfHostedMonitorPanel } from "./SelfHostedP1Panels";
+import { SelfHostedUpgradePanel } from "./SelfHostedUpgradePanel";
+
+export type SelfHostedSheetTab = "security" | "monitor" | "diagnose" | "upgrade";
 
 interface Props {
   profileId: string;
+  profileName?: string;
   nodeTag: string;
   kernelReady: boolean;
+  pageVisible?: boolean;
+  initialTab?: SelfHostedSheetTab;
   onClose: () => void;
   onChanged: () => void;
   onNotify: (msg: string) => void;
@@ -56,14 +66,21 @@ function severityStyle(sev: AuditSeverity): string {
 
 export const SelfHostedNodeSheet: React.FC<Props> = ({
   profileId,
+  profileName,
   nodeTag,
   kernelReady,
+  pageVisible = true,
+  initialTab = "security",
   onClose,
   onChanged,
   onNotify,
 }) => {
   useLanguage();
+  const tabBaseId = useId();
+  const statusReqRef = useRef(0);
+  const tabRefs = useRef<Partial<Record<SelfHostedSheetTab, HTMLButtonElement | null>>>({});
 
+  const [activeTab, setActiveTab] = useState<SelfHostedSheetTab>(initialTab);
   const [loading, setLoading] = useState(true);
   const [status, setStatus] = useState<SelfHostedNodeStatus | null>(null);
   const [error, setError] = useState<string>("");
@@ -102,24 +119,37 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
     applyingHardening ||
     rollingBack;
 
-  const loadStatus = async () => {
-    setLoading(true);
+  const loadStatus = async (silent = false) => {
+    const reqId = ++statusReqRef.current;
+    if (!silent) setLoading(true);
     setError("");
     try {
       const res = await api.getSelfHostedNodeStatus(profileId, nodeTag);
+      if (reqId !== statusReqRef.current) return;
       setStatus(res);
       setSshUser(res.binding?.ssh?.user ?? "root");
       setSshHost(res.binding?.ssh?.host ?? res.endpoint?.server ?? "");
       setSshPort(String(res.binding?.ssh?.port ?? 22));
     } catch (e) {
+      if (reqId !== statusReqRef.current) return;
       setError(formatError(e));
     } finally {
-      setLoading(false);
+      if (reqId === statusReqRef.current && !silent) setLoading(false);
     }
   };
 
   useEffect(() => {
-    void loadStatus();
+    return () => {
+      statusReqRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    setActiveTab(initialTab);
+  }, [initialTab, profileId, nodeTag]);
+
+  useEffect(() => {
+    void loadStatus(false);
   }, [profileId, nodeTag]);
 
   const findingCounts = useMemo(
@@ -152,7 +182,11 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
       setStatus(next);
       setAudit(null);
       setPinVerification(null);
+      setPinConfirmed(false);
       setHardeningPreview(null);
+      setHardeningConfirmed(false);
+      setHardeningResult(null);
+      setRollbackResult(null);
       setConfirmUnbind(false);
       onChanged();
       onNotify(tr("已保存自建节点标记与 SSH 绑定。"));
@@ -186,6 +220,7 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
     try {
       const report = await api.auditSelfHostedNode(profileId, nodeTag);
       setAudit(report);
+      onChanged();
       onNotify(tr("只读安全体检已完成。"));
     } catch (e) {
       setError(formatError(e));
@@ -222,7 +257,7 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
       );
       setPinVerification(null);
       setPinConfirmed(false);
-      await loadStatus();
+      await loadStatus(true);
       onChanged();
       onNotify(
         res.reload_note
@@ -288,7 +323,7 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
       setHardeningPreview(null);
       setHardeningConfirmed(false);
       if (res.post_audit) setAudit(res.post_audit);
-      await loadStatus();
+      await loadStatus(true);
       onChanged();
       onNotify(res.summary);
     } catch (e) {
@@ -306,7 +341,7 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
       const res = await api.rollbackSelfHostedHardening(profileId, nodeTag, latestBackupId);
       setRollbackResult(res);
       if (res.post_audit) setAudit(res.post_audit);
-      await loadStatus();
+      await loadStatus(true);
       onChanged();
       onNotify(res.summary);
     } catch (e) {
@@ -320,16 +355,39 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
   const binding = status?.binding;
   const hasSsh = Boolean(binding?.ssh);
 
+  const tabs: { id: SelfHostedSheetTab; label: string; icon: React.ReactNode }[] = [
+    { id: "security", label: tr("安全与加固"), icon: <Shield className="h-3.5 w-3.5" /> },
+    { id: "monitor", label: tr("服务器监控"), icon: <Activity className="h-3.5 w-3.5" /> },
+    { id: "diagnose", label: tr("大模型联合诊断"), icon: <Stethoscope className="h-3.5 w-3.5" /> },
+    { id: "upgrade", label: tr("升级评估"), icon: <ArrowUpCircle className="h-3.5 w-3.5" /> },
+  ];
+
+  const handleTabKeyDown = (e: React.KeyboardEvent, idx: number) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    let nextIdx: number | null = null;
+    if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
+    else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
+    else if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = tabs.length - 1;
+    if (nextIdx !== null) {
+      e.preventDefault();
+      const nextId = tabs[nextIdx].id;
+      setActiveTab(nextId);
+      tabRefs.current[nextId]?.focus();
+    }
+  };
+
+  const subtitleParts = [
+    profileName ? `${profileName} / ${nodeTag}` : nodeTag,
+    endpoint ? `${endpoint.protocol}://${endpoint.server}:${endpoint.server_port}` : null,
+  ].filter(Boolean);
+
   return (
     <AppleSheet
       open
       title={tr("自建节点安全管理")}
-      subtitle={
-        endpoint
-          ? `${nodeTag} · ${endpoint.protocol}://${endpoint.server}:${endpoint.server_port}`
-          : nodeTag
-      }
-      maxWidthClass="w-[min(700px,calc(100vw-2rem))]"
+      subtitle={subtitleParts.join(" · ")}
+      maxWidthClass="w-[min(780px,calc(100vw-2rem))]"
       dismissOnBackdrop={!busy}
       onClose={() => {
         if (!busy) onClose();
@@ -345,12 +403,107 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
         </button>
       }
     >
-      {loading ? (
-        <div className="py-10 text-center text-xs text-[var(--ds-text-secondary)]">
+      {loading && !status ? (
+        <div role="status" className="py-10 text-center text-xs text-[var(--ds-text-secondary)]">
           {tr("正在加载节点端点与本地绑定信息…")}
         </div>
       ) : (
         <div className="space-y-4 text-[12.5px]">
+          {/* WAI-ARIA Tabs with roving tabIndex and keyboard arrow/Home/End support */}
+          <div
+            role="tablist"
+            aria-label={tr("自建节点功能切换")}
+            className="inline-flex flex-wrap items-center gap-1 rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-control-bg)] p-1"
+          >
+            {tabs.map((tab, idx) => {
+              const selected = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  ref={(el) => {
+                    tabRefs.current[tab.id] = el;
+                  }}
+                  id={`${tabBaseId}-tab-${tab.id}`}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  aria-controls={`${tabBaseId}-panel-${tab.id}`}
+                  tabIndex={selected ? 0 : -1}
+                  data-initial-focus={selected ? "" : undefined}
+                  onKeyDown={(e) => handleTabKeyDown(e, idx)}
+                  onClick={() => setActiveTab(tab.id)}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                    selected
+                      ? "bg-[var(--ds-surface-elevated)] text-[var(--ds-accent)] shadow-2xs"
+                      : "text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
+                  }`}
+                >
+                  {tab.icon}
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <div
+            role="tabpanel"
+            id={`${tabBaseId}-panel-monitor`}
+            aria-labelledby={`${tabBaseId}-tab-monitor`}
+            hidden={activeTab !== "monitor"}
+            className={activeTab === "monitor" ? "" : "hidden"}
+          >
+            <SelfHostedMonitorPanel
+              profileId={profileId}
+              nodeTag={nodeTag}
+              status={status}
+              activeTab={activeTab === "monitor"}
+              pageVisible={pageVisible}
+              disabled={busy}
+              onNotify={onNotify}
+            />
+          </div>
+
+          <div
+            role="tabpanel"
+            id={`${tabBaseId}-panel-diagnose`}
+            aria-labelledby={`${tabBaseId}-tab-diagnose`}
+            hidden={activeTab !== "diagnose"}
+            className={activeTab === "diagnose" ? "" : "hidden"}
+          >
+            <SelfHostedLlmDiagnosisPanel
+              profileId={profileId}
+              nodeTag={nodeTag}
+              status={status}
+              disabled={busy}
+              onNotify={onNotify}
+            />
+          </div>
+
+          <div
+            role="tabpanel"
+            id={`${tabBaseId}-panel-upgrade`}
+            aria-labelledby={`${tabBaseId}-tab-upgrade`}
+            hidden={activeTab !== "upgrade"}
+            className={activeTab === "upgrade" ? "" : "hidden"}
+          >
+            <SelfHostedUpgradePanel
+              profileId={profileId}
+              nodeTag={nodeTag}
+              status={status}
+              activeTab={activeTab === "upgrade"}
+              disabled={busy}
+              onAuditRefreshed={onChanged}
+              onNotify={onNotify}
+            />
+          </div>
+
+          <div
+            role="tabpanel"
+            id={`${tabBaseId}-panel-security`}
+            aria-labelledby={`${tabBaseId}-tab-security`}
+            hidden={activeTab !== "security"}
+            className={activeTab === "security" ? "space-y-4" : "hidden"}
+          >
           {error && (
             <div
               role="alert"
@@ -374,7 +527,7 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
                   {tr("已标记自建")}
                 </span>
               ) : (
-                <span className="rounded-full bg-black/6 px-2 py-0.5 text-[11px] text-[var(--ds-text-secondary)] dark:bg-white/10">
+                <span className="rounded-full bg-[var(--ds-control-bg)] px-2 py-0.5 text-[11px] text-[var(--ds-text-secondary)]">
                   {tr("未标记")}
                 </span>
               )}
@@ -407,96 +560,113 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
               {tr("按当前本地配置与真实端点持久化，不随订阅同步，订阅刷新绝不触发 SSH。SSH 仅在主窗口显式调用，使用系统 OpenSSH（BatchMode=yes、StrictHostKeyChecking=yes）复用本机已有密钥/Agent，禁止端口转发与意外代理。")}
             </p>
 
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-12">
-              <label className="sm:col-span-3 space-y-1">
-                <span className="block text-[11px] font-medium text-[var(--ds-text-secondary)]">
-                  {tr("SSH 用户名")}
-                </span>
-                <input
-                  value={sshUser}
-                  onChange={(e) => setSshUser(e.target.value)}
-                  disabled={busy}
-                  placeholder="root"
-                  className="hig-input h-8 w-full rounded-lg px-2.5 text-xs mono"
-                />
-              </label>
-              <label className="sm:col-span-6 space-y-1">
-                <span className="block text-[11px] font-medium text-[var(--ds-text-secondary)]">
-                  {tr("SSH 主机")}
-                </span>
-                <input
-                  value={sshHost}
-                  onChange={(e) => setSshHost(e.target.value)}
-                  disabled={busy}
-                  placeholder="203.0.113.10"
-                  className="hig-input h-8 w-full rounded-lg px-2.5 text-xs mono"
-                />
-              </label>
-              <label className="sm:col-span-3 space-y-1">
-                <span className="block text-[11px] font-medium text-[var(--ds-text-secondary)]">
-                  {tr("SSH 端口")}
-                </span>
-                <input
-                  value={sshPort}
-                  onChange={(e) => setSshPort(e.target.value)}
-                  disabled={busy}
-                  inputMode="numeric"
-                  placeholder="22"
-                  className="hig-input h-8 w-full rounded-lg px-2.5 text-xs mono"
-                />
-              </label>
-            </div>
+            <form
+              className="space-y-3"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!busy) void handleSaveBinding();
+              }}
+            >
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-12">
+                <label className="sm:col-span-3 space-y-1">
+                  <span className="block text-[11px] font-medium text-[var(--ds-text-secondary)]">
+                    {tr("SSH 用户名")}
+                  </span>
+                  <input
+                    value={sshUser}
+                    onChange={(e) => setSshUser(e.target.value)}
+                    disabled={busy}
+                    autoComplete="off"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    placeholder="root"
+                    className="hig-input h-8 w-full rounded-lg px-2.5 text-xs mono"
+                  />
+                </label>
+                <label className="sm:col-span-6 space-y-1">
+                  <span className="block text-[11px] font-medium text-[var(--ds-text-secondary)]">
+                    {tr("SSH 主机")}
+                  </span>
+                  <input
+                    value={sshHost}
+                    onChange={(e) => setSshHost(e.target.value)}
+                    disabled={busy}
+                    autoComplete="off"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    placeholder="203.0.113.10"
+                    className="hig-input h-8 w-full rounded-lg px-2.5 text-xs mono"
+                  />
+                </label>
+                <label className="sm:col-span-3 space-y-1">
+                  <span className="block text-[11px] font-medium text-[var(--ds-text-secondary)]">
+                    {tr("SSH 端口")}
+                  </span>
+                  <input
+                    value={sshPort}
+                    onChange={(e) => setSshPort(e.target.value)}
+                    disabled={busy}
+                    autoComplete="off"
+                    spellCheck={false}
+                    inputMode="numeric"
+                    placeholder="22"
+                    className="hig-input h-8 w-full rounded-lg px-2.5 text-xs mono"
+                  />
+                </label>
+              </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-              <button
-                type="button"
-                disabled={busy}
-                onClick={handleSaveBinding}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--ds-accent)] px-3.5 py-1.5 text-xs font-medium text-[var(--ds-on-accent)] transition hover:opacity-90 disabled:opacity-45"
-              >
-                <KeyRound className="h-3.5 w-3.5" />
-                {savingBinding
-                  ? tr("保存中…")
-                  : binding
-                    ? tr("更新 SSH 绑定")
-                    : tr("标记为自建并保存 SSH")}
-              </button>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--ds-accent)] px-3.5 py-1.5 text-xs font-medium text-[var(--ds-on-accent)] transition hover:opacity-90 disabled:opacity-45"
+                >
+                  <KeyRound className="h-3.5 w-3.5" />
+                  {savingBinding
+                    ? tr("保存中…")
+                    : binding
+                      ? tr("更新 SSH 绑定")
+                      : tr("标记为自建并保存 SSH")}
+                </button>
 
-              {binding && (
-                <div className="flex items-center gap-2">
-                  {!confirmUnbind ? (
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => setConfirmUnbind(true)}
-                      className="hig-bezel inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs text-[var(--ds-red)] disabled:opacity-40"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                      {tr("解绑自建节点")}
-                    </button>
-                  ) : (
-                    <>
+                {binding && (
+                  <div className="flex items-center gap-2">
+                    {!confirmUnbind ? (
                       <button
                         type="button"
                         disabled={busy}
-                        onClick={() => setConfirmUnbind(false)}
-                        className="hig-bezel rounded-lg px-2.5 py-1.5 text-xs"
+                        onClick={() => setConfirmUnbind(true)}
+                        className="hig-bezel inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs text-[var(--ds-red)] disabled:opacity-40"
                       >
-                        {tr("取消")}
+                        <Trash2 className="h-3.5 w-3.5" />
+                        {tr("解绑自建节点")}
                       </button>
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={handleUnbind}
-                        className="rounded-lg bg-[var(--ds-red)] px-3 py-1.5 text-xs font-medium text-white disabled:opacity-45"
-                      >
-                        {tr("确认解绑")}
-                      </button>
-                    </>
-                  )}
-                </div>
-              )}
-            </div>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => setConfirmUnbind(false)}
+                          className="hig-bezel rounded-lg px-2.5 py-1.5 text-xs"
+                        >
+                          {tr("取消")}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={handleUnbind}
+                          className="rounded-lg bg-[var(--ds-red)] px-3 py-1.5 text-xs font-medium text-[var(--ds-on-accent)] disabled:opacity-45"
+                        >
+                          {tr("确认解绑")}
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            </form>
           </section>
 
           {/* Section 2: Read-Only Security Audit */}
@@ -928,6 +1098,7 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
               </div>
             )}
           </section>
+          </div>
         </div>
       )}
     </AppleSheet>

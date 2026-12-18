@@ -1561,6 +1561,13 @@ fn main() {
             self_hosted::preview_self_hosted_hardening,
             self_hosted::apply_self_hosted_hardening,
             self_hosted::rollback_self_hosted_hardening,
+            self_hosted::monitor_self_hosted_node,
+            self_hosted::diagnose_self_hosted_llm,
+            self_hosted::get_self_hosted_fleet_overview,
+            self_hosted::set_self_hosted_patrol_policy,
+            self_hosted::patrol_self_hosted_node,
+            self_hosted::patrol_all_self_hosted_nodes,
+            self_hosted::assess_self_hosted_upgrade,
             simulate_rule_lab,
             run_doctor,
             apply_doctor_repair,
@@ -1740,6 +1747,42 @@ fn main() {
                 }
             });
 
+            // Forward self-hosted periodic patrol alerts & state updates strictly to main window
+            let mut sh_alerts = o1.subscribe_self_hosted_patrol_alerts();
+            let sh_alert_handle = app_handle.clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    match sh_alerts.recv().await {
+                        Ok(evt) => {
+                            let _ = sh_alert_handle.emit_to(
+                                "main",
+                                "nodalroute://self-hosted-patrol-alert",
+                                evt,
+                            );
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+            let mut sh_updates = o1.subscribe_self_hosted_patrol_updates();
+            let sh_update_handle = app_handle.clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    match sh_updates.recv().await {
+                        Ok(()) => {
+                            let _ = sh_update_handle.emit_to(
+                                "main",
+                                "nodalroute://self-hosted-patrol-updated",
+                                (),
+                            );
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+
             // Startup self-healing, subscription scheduler, kernel updater, & continuous AI readiness monitor
             let o_init = o1.clone();
             let reg_init = tray_reg_setup.clone();
@@ -1757,6 +1800,7 @@ fn main() {
                 let _eval = o_init.spawn_ai_readiness_monitor();
                 let _link = o_init.spawn_link_monitor();
                 let _global_auto = o_init.spawn_global_auto();
+                let _sh_patrol = o_init.spawn_self_hosted_patrol_scheduler();
                 let _traffic = o_init.spawn_traffic_monitor();
                 if !cfg!(debug_assertions) && o_init.get_settings().await.check_app_updates_on_startup {
                     let _ = updates::check(&update_app, true).await;

@@ -2,8 +2,10 @@
 
 use core_model::{
     CertPinApplyResult, CertPinVerification, HardeningApplyResult, HardeningPreview,
-    HardeningRollbackResult, SelfHostedAuditReport, SelfHostedNodeRecord, SelfHostedNodeStatus,
-    SshTargetConfig,
+    HardeningRollbackResult, RemoteUpgradeAssessment, SelfHostedAuditReport,
+    SelfHostedFleetNodeItem, SelfHostedFleetOverview, SelfHostedLlmDiagnosisReport,
+    SelfHostedMonitorSample, SelfHostedNodeRecord, SelfHostedNodeStatus,
+    SelfHostedPatrolAllReport, SshTargetConfig,
 };
 use tauri::{Runtime, State, WebviewWindow};
 
@@ -186,6 +188,109 @@ pub(super) async fn rollback_self_hosted_hardening<R: Runtime>(
     state
         .orch
         .rollback_self_hosted_hardening(&profile_id, &node_tag, backup_id)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub(super) async fn monitor_self_hosted_node<R: Runtime>(
+    window: WebviewWindow<R>,
+    state: State<'_, AppState>,
+    profile_id: String,
+    node_tag: String,
+    reset_baseline: Option<bool>,
+) -> CmdResult<SelfHostedMonitorSample> {
+    require_main_window(&window)?;
+    state
+        .orch
+        .monitor_self_hosted_node(&profile_id, &node_tag, reset_baseline.unwrap_or(false))
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub(super) async fn diagnose_self_hosted_llm<R: Runtime>(
+    window: WebviewWindow<R>,
+    state: State<'_, AppState>,
+    profile_id: String,
+    node_tag: String,
+) -> CmdResult<SelfHostedLlmDiagnosisReport> {
+    require_main_window(&window)?;
+    state
+        .orch
+        .diagnose_self_hosted_llm(&profile_id, &node_tag)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub(super) async fn get_self_hosted_fleet_overview<R: Runtime>(
+    window: WebviewWindow<R>,
+    state: State<'_, AppState>,
+) -> CmdResult<SelfHostedFleetOverview> {
+    require_main_window(&window)?;
+    state
+        .orch
+        .get_self_hosted_fleet_overview()
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub(super) async fn set_self_hosted_patrol_policy<R: Runtime>(
+    window: WebviewWindow<R>,
+    state: State<'_, AppState>,
+    binding_id: String,
+    enabled: bool,
+    interval_mins: u32,
+) -> CmdResult<SelfHostedFleetNodeItem> {
+    require_main_window(&window)?;
+    state
+        .orch
+        .set_self_hosted_patrol_policy(&binding_id, enabled, interval_mins)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub(super) async fn patrol_self_hosted_node<R: Runtime>(
+    window: WebviewWindow<R>,
+    state: State<'_, AppState>,
+    binding_id: String,
+) -> CmdResult<SelfHostedFleetNodeItem> {
+    require_main_window(&window)?;
+    state
+        .orch
+        .patrol_self_hosted_node(&binding_id)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub(super) async fn patrol_all_self_hosted_nodes<R: Runtime>(
+    window: WebviewWindow<R>,
+    state: State<'_, AppState>,
+) -> CmdResult<SelfHostedPatrolAllReport> {
+    require_main_window(&window)?;
+    state
+        .orch
+        .patrol_all_self_hosted_nodes()
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub(super) async fn assess_self_hosted_upgrade<R: Runtime>(
+    window: WebviewWindow<R>,
+    state: State<'_, AppState>,
+    profile_id: String,
+    node_tag: String,
+    refresh_audit: Option<bool>,
+) -> CmdResult<RemoteUpgradeAssessment> {
+    require_main_window(&window)?;
+    state
+        .orch
+        .assess_self_hosted_upgrade(&profile_id, &node_tag, refresh_audit.unwrap_or(false))
         .await
         .map_err(Into::into)
 }

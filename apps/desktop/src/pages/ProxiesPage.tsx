@@ -20,6 +20,7 @@ import {
   Play,
   RefreshCw,
   Search,
+  Server,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
@@ -35,10 +36,13 @@ import type {
 import { useRouteKey } from "../evalStore";
 import { isInventory, isProxyNode, isSelector, previewGroups, proxyGroups } from "../proxyGroups";
 import { indexSelfHostedByTag } from "../selfHosted";
+import { refreshSelfHostedFleet, useSelfHostedFleet } from "../selfHostedPatrolStore";
 import { api, formatError, hasAiLabel } from "../api";
 import { copyTextToClipboard } from "../utils/clipboard";
+import { ConfirmSheet } from "../components/ConfirmSheet";
 import { ContextMenu, type ContextMenuItem } from "../components/ContextMenu";
-import { SelfHostedNodeSheet } from "../components/SelfHostedNodeSheet";
+import { SelfHostedFleetSheet } from "../components/SelfHostedFleetSheet";
+import { SelfHostedNodeSheet, type SelfHostedSheetTab } from "../components/SelfHostedNodeSheet";
 
 type ProxySortMode = "default" | "delay" | "name";
 type ProxyInfoMode = "compact" | "detailed";
@@ -203,7 +207,19 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
   const [testingGroup, setTestingGroup] = useState<string | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; items: ContextMenuItem[] } | null>(null);
   const [selfHostedNodes, setSelfHostedNodes] = useState<SelfHostedNodeRecord[]>([]);
-  const [selfHostedSheetNode, setSelfHostedSheetNode] = useState<string | null>(null);
+  const [selfHostedSheetTarget, setSelfHostedSheetTarget] = useState<{
+    profileId: string;
+    profileName?: string;
+    nodeTag: string;
+    tab: SelfHostedSheetTab;
+    returnToFleet?: boolean;
+  } | null>(null);
+  const [pendingUnbind, setPendingUnbind] = useState<{
+    profileId: string;
+    nodeTag: string;
+  } | null>(null);
+  const [fleetOpen, setFleetOpen] = useState(false);
+  const { overview: fleetOverview, summary: fleetSummary } = useSelfHostedFleet();
   const [viewPrefs, setViewPrefs] = useState<ProxyViewPrefs>(loadViewPrefs);
   const [viewMenuOpen, setViewMenuOpen] = useState(false);
 
@@ -377,15 +393,16 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
   };
 
   const loadSelfHostedNodes = async (profileId = activeProfileId) => {
+    const version = loadVersion.current;
     if (!profileId) {
       setSelfHostedNodes([]);
       return;
     }
     try {
       const list = await api.listSelfHostedNodes(profileId);
-      setSelfHostedNodes(list);
+      if (version === loadVersion.current) setSelfHostedNodes(list);
     } catch {
-      setSelfHostedNodes([]);
+      if (version === loadVersion.current) setSelfHostedNodes([]);
     }
   };
 
@@ -396,12 +413,13 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
     setPreviewData(null);
     setTimedOutNodes({});
     setMenu(null);
-    setSelfHostedSheetNode(null);
+    setSelfHostedSheetTarget(null);
     setTestingGroup(null);
     selecting.current = null;
     setSwitching(null);
     if (!session) void loadPreview();
     void loadSelfHostedNodes(activeProfileId);
+    void refreshSelfHostedFleet();
     return () => { loadVersion.current++; };
   }, [session, activeProfileId]);
 
@@ -548,6 +566,25 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
     });
   };
 
+  const locateSelfHostedNode = (profileId: string, nodeTag: string) => {
+    if (profileId !== activeProfileId) {
+      onNotify(tr("该自建节点属于其他订阅配置，切换至该配置后即可定位。"));
+      return;
+    }
+    const targetGroup =
+      visibleGroups.find((g) => g.all.includes(nodeTag)) ??
+      effectiveData?.groups.find((g) => g.all.includes(nodeTag));
+    if (!targetGroup) {
+      onNotify(tr("当前可见策略组中未找到节点「{0}」（可尝试开启显示隐藏代理组）。", nodeTag));
+      return;
+    }
+    setFleetOpen(false);
+    if (!visibleGroups.some((g) => g.name === targetGroup.name)) {
+      updateViewPrefs({ showHiddenGroups: true });
+    }
+    window.setTimeout(() => revealNode(targetGroup.name, nodeTag), 60);
+  };
+
   if (!kernelReady && !activeProfileId) {
     return (
       <div className="py-10">
@@ -590,6 +627,39 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
         </div>
 
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setFleetOpen(true)}
+            className={`hig-bezel relative inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-[11.5px] font-medium ${
+              fleetSummary.attention
+                ? "border-[var(--ds-red)]/45 text-[var(--ds-red)]"
+                : "text-[var(--ds-text-primary)]"
+            }`}
+            title={tr("打开多服务器自建节点集中管理与定期巡检")}
+          >
+            <Server
+              className={`h-3.5 w-3.5 ${
+                fleetSummary.attention ? "text-[var(--ds-red)]" : "text-[var(--ds-accent)]"
+              }`}
+            />
+            <span>{tr("自建服务器")}</span>
+            {fleetSummary.totalNodes > 0 && (
+              <span className="mono rounded-full bg-[var(--ds-control-bg)] px-1.5 py-0.5 text-[10px]">
+                {fleetSummary.totalNodes}
+              </span>
+            )}
+            {(fleetSummary.inProgressCount > 0 || fleetOverview.patrol_all_in_progress) && (
+              <RefreshCw className="h-3 w-3 animate-spin text-[var(--ds-accent)]" />
+            )}
+            {fleetSummary.attention && (
+              <span
+                role="img"
+                aria-label={tr("自建服务器存在异常")}
+                className="h-1.5 w-1.5 rounded-full bg-[var(--ds-red)]"
+              />
+            )}
+          </button>
+
           {visibleGroups.length > 1 && (
             <button
               type="button"
@@ -1153,26 +1223,60 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                                     label: tr("测试节点延迟"),
                                     onSelect: () => handleTestSingle(nodeName),
                                   }] : []),
-                                  ...(canManageSelfHosted ? [{
+                                  ...(canManageSelfHosted && activeProfileId ? [{
                                     id: "self-hosted-manage",
                                     label: shBinding
                                       ? tr("自建节点安全体检与加固")
                                       : tr("标记为自建节点（安全体检 / 加固）"),
                                     separatorBefore: true,
-                                    onSelect: () => setSelfHostedSheetNode(nodeName),
+                                    onSelect: () => {
+                                      setSelfHostedSheetTarget({
+                                        profileId: activeProfileId,
+                                        nodeTag: nodeName,
+                                        tab: "security",
+                                      });
+                                    },
+                                  }] : []),
+                                  ...(canManageSelfHosted && shBinding?.ssh && activeProfileId ? [{
+                                    id: "self-hosted-monitor",
+                                    label: tr("服务器监控（只读）"),
+                                    onSelect: () => {
+                                      setSelfHostedSheetTarget({
+                                        profileId: activeProfileId,
+                                        nodeTag: nodeName,
+                                        tab: "monitor",
+                                      });
+                                    },
+                                  }, {
+                                    id: "self-hosted-diagnose",
+                                    label: tr("大模型联合诊断（只读）"),
+                                    onSelect: () => {
+                                      setSelfHostedSheetTarget({
+                                        profileId: activeProfileId,
+                                        nodeTag: nodeName,
+                                        tab: "diagnose",
+                                      });
+                                    },
+                                  }, {
+                                    id: "self-hosted-upgrade",
+                                    label: tr("升级与回滚评估（只读）"),
+                                    onSelect: () => {
+                                      setSelfHostedSheetTarget({
+                                        profileId: activeProfileId,
+                                        nodeTag: nodeName,
+                                        tab: "upgrade",
+                                      });
+                                    },
                                   }] : []),
                                   ...(canManageSelfHosted && shBinding && activeProfileId ? [{
                                     id: "self-hosted-unbind",
                                     label: tr("解绑自建节点"),
                                     danger: true,
                                     onSelect: () => {
-                                      void api
-                                        .unbindSelfHostedNode(activeProfileId, nodeName)
-                                        .then(() => {
-                                          void loadSelfHostedNodes(activeProfileId);
-                                          onNotify(tr("已解除自建节点绑定并清理本地可信指纹。"));
-                                        })
-                                        .catch((err) => onNotify(formatError(err)));
+                                      setPendingUnbind({
+                                        profileId: activeProfileId,
+                                        nodeTag: nodeName,
+                                      });
                                     },
                                   }] : []),
                                   {
@@ -1304,18 +1408,76 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
 
       {menu && <ContextMenu x={menu.x} y={menu.y} items={menu.items} onClose={() => setMenu(null)} />}
 
-      {selfHostedSheetNode && activeProfileId && (
+      {fleetOpen && (
+        <SelfHostedFleetSheet
+          open={fleetOpen}
+          onClose={() => setFleetOpen(false)}
+          onLocateNode={locateSelfHostedNode}
+          onOpenNodeManage={(pid, tag, tab = "security") => {
+            const matchedItem = fleetOverview.items.find(
+              (i) => i.binding.profile_id === pid && (i.current_node_tag ?? i.binding.last_node_tag) === tag,
+            );
+            setFleetOpen(false);
+            setSelfHostedSheetTarget({
+              profileId: pid,
+              profileName: matchedItem && !matchedItem.is_active_profile ? matchedItem.profile_name : undefined,
+              nodeTag: tag,
+              tab,
+              returnToFleet: true,
+            });
+          }}
+          onNotify={onNotify}
+        />
+      )}
+
+      {selfHostedSheetTarget && (
         <SelfHostedNodeSheet
-          profileId={activeProfileId}
-          nodeTag={selfHostedSheetNode}
-          kernelReady={kernelReady}
-          onClose={() => setSelfHostedSheetNode(null)}
+          key={`${selfHostedSheetTarget.profileId}:${selfHostedSheetTarget.nodeTag}`}
+          profileId={selfHostedSheetTarget.profileId}
+          profileName={selfHostedSheetTarget.profileName}
+          nodeTag={selfHostedSheetTarget.nodeTag}
+          kernelReady={kernelReady && selfHostedSheetTarget.profileId === activeProfileId}
+          pageVisible={pageVisible}
+          initialTab={selfHostedSheetTarget.tab}
+          onClose={() => {
+            const shouldReturn = Boolean(selfHostedSheetTarget.returnToFleet);
+            setSelfHostedSheetTarget(null);
+            if (shouldReturn) setFleetOpen(true);
+          }}
           onChanged={() => {
             void loadSelfHostedNodes(activeProfileId);
+            void refreshSelfHostedFleet();
             if (kernelReady) void loadLive();
             else void loadPreview();
           }}
           onNotify={onNotify}
+        />
+      )}
+
+      {pendingUnbind && (
+        <ConfirmSheet
+          title={tr("解绑自建节点")}
+          message={tr(
+            "确定解除节点「{0}」的自建绑定吗？将同时清除 SSH 配置、本地可信证书指纹与定期巡检策略（不会修改远端服务器）。",
+            pendingUnbind.nodeTag,
+          )}
+          action={tr("确认解绑")}
+          onCancel={() => setPendingUnbind(null)}
+          onConfirm={async () => {
+            const target = pendingUnbind;
+            try {
+              await api.unbindSelfHostedNode(target.profileId, target.nodeTag);
+              if (target.profileId === activeProfileId) {
+                void loadSelfHostedNodes(activeProfileId);
+              }
+              void refreshSelfHostedFleet();
+              onNotify(tr("已解除自建节点绑定并清理本地可信指纹。"));
+            } catch (err) {
+              onNotify(formatError(err));
+            } finally {
+              setPendingUnbind(null);
+            }
+          }}
         />
       )}
     </div>

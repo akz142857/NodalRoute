@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod app_icons;
 mod managed_rules;
 #[cfg(test)]
 mod offline_ipc;
@@ -25,7 +26,7 @@ use core_model::{
     RdapLookupReport, RecoveryReport, RoutingMode, RuleLabInput, RuleLabLiveProbe, RuleSetStatus,
     RuntimeSnapshot, ScoringPolicyDocument, ScoringProfileMode, ServiceStatusBoardReport,
     SocketsSnapshot, SpeedTestResult, StealthAuditReport, TailscalePingResult,
-    TailscaleStatusReport, TlsInspectReport, TracerouteReport,
+    TailscaleStatusReport, TlsInspectReport, TracerouteReport, TrafficRange, TrafficStatsSnapshot,
 };
 use orchestrator::exit_protection::{Policy as ExitPolicy, Service as ExitService, Status as ExitStatus};
 use orchestrator::{DiagnosticBundle, LocalOverviewBundle, Orchestrator};
@@ -36,6 +37,7 @@ use tun_provider::TunComponentStatus;
 struct AppState {
     orch: Orchestrator,
     tray_reg: Arc<tray::TrayMenuRegistry>,
+    app_icons: Arc<app_icons::AppIconCache>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -491,6 +493,38 @@ async fn test_proxies_batch(
 #[tauri::command]
 async fn get_connection_count(state: State<'_, AppState>) -> CmdResult<usize> {
     state.orch.get_connection_count().await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn get_traffic_stats(
+    state: State<'_, AppState>,
+    range: Option<TrafficRange>,
+) -> CmdResult<TrafficStatsSnapshot> {
+    Ok(state
+        .orch
+        .get_traffic_stats(range.unwrap_or_default())
+        .await)
+}
+
+#[tauri::command]
+async fn reset_traffic_stats(
+    state: State<'_, AppState>,
+    range: Option<TrafficRange>,
+) -> CmdResult<TrafficStatsSnapshot> {
+    state
+        .orch
+        .reset_traffic_stats(range.unwrap_or_default())
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn get_app_icons(
+    state: State<'_, AppState>,
+    apps: Vec<String>,
+) -> CmdResult<std::collections::HashMap<String, String>> {
+    let trusted_bundles = state.orch.traffic_bundle_paths(&apps);
+    Ok(state.app_icons.resolve_batch(apps, trusted_bundles).await)
 }
 
 #[tauri::command]
@@ -1393,7 +1427,11 @@ fn main() {
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(AppState { orch, tray_reg })
+        .manage(AppState {
+            orch,
+            tray_reg,
+            app_icons: Arc::new(app_icons::AppIconCache::default()),
+        })
         .invoke_handler(tauri::generate_handler![
             updates::app_update_status,
             updates::check_app_update,
@@ -1448,6 +1486,9 @@ fn main() {
             test_proxies_batch,
             get_connection_count,
             get_connections,
+            get_traffic_stats,
+            reset_traffic_stats,
+            get_app_icons,
             close_connection,
             close_all_connections,
             set_routing_mode,
@@ -1643,6 +1684,7 @@ fn main() {
                 let _eval = o_init.spawn_ai_readiness_monitor();
                 let _link = o_init.spawn_link_monitor();
                 let _global_auto = o_init.spawn_global_auto();
+                let _traffic = o_init.spawn_traffic_monitor();
                 if !cfg!(debug_assertions) && o_init.get_settings().await.check_app_updates_on_startup {
                     let _ = updates::check(&update_app, true).await;
                 }

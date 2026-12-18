@@ -6,6 +6,7 @@ import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useStat
 import {
   Activity,
   ArrowDownCircle,
+  BarChart3,
   Eye,
   EyeOff,
   FileText,
@@ -79,6 +80,9 @@ const LocalNetworkPage = lazy(() =>
 const ActivityPage = lazy(() =>
   import("./pages/ActivityPage").then((m) => ({ default: m.ActivityPage })),
 );
+const TrafficPage = lazy(() =>
+  import("./pages/TrafficPage").then((m) => ({ default: m.TrafficPage })),
+);
 const SettingsPage = lazy(() => import("./pages/SettingsPage"));
 const ExitProtectionPage = lazy(() => import("./pages/ExitProtectionPage"));
 const BuddiesPage = lazy(() => import("./pages/BuddiesPage"));
@@ -109,6 +113,7 @@ const mainNavItems = ([
   { key: "diagnostics", label: "网络检测", kbd: "⌘5", icon: <ShieldCheck className="h-4 w-4" /> },
   { key: "local", label: "本地网络", kbd: "⌘6", icon: <Radar className="h-4 w-4" /> },
   { key: "activity", label: "网络活动", kbd: "⌘7", icon: <Activity className="h-4 w-4" /> },
+  { key: "traffic", label: "流量统计", kbd: "⌘0", icon: <BarChart3 className="h-4 w-4" /> },
   { key: "exit", label: "出口保护", kbd: "⌘9", icon: <ShieldHalf className="h-4 w-4" /> },
 ] as const).filter(item => !isWindows || item.key !== "local");
 
@@ -140,6 +145,7 @@ export default function App() {
     diagnostics: false,
     local: false,
     activity: false,
+    traffic: false,
     exit: false,
     buddies: false,
   });
@@ -1134,6 +1140,16 @@ export default function App() {
                   navNonce={doctorRequest}
                   onClearLogs={clearLogs}
                   onPanicReset={requestPanicReset}
+                  onNotify={notify}
+                />
+              </div>
+            )}
+
+            {visitedTabs.traffic && (
+              <div className={nav === "traffic" ? "h-full min-w-0 px-6 pt-2 pb-4" : "hidden"}>
+                <TrafficPage
+                  visible={nav === "traffic" && windowVisible && !settingsOpen}
+                  running={!!connectionSession}
                   onNotify={notify}
                 />
               </div>

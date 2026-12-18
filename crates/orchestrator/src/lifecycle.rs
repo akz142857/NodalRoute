@@ -209,6 +209,7 @@ impl Orchestrator {
         let runtime_path = paths.profile_runtime_path(profile_id);
         // Commit exactly the bytes checked, before taking down the previous instance.
         vault::commit_file(candidate, &runtime_path)?;
+        self.capture_final_traffic_fast().await;
 
         let (previous, previous_warnings) = {
             let mut guard = self.data.write().await;
@@ -498,6 +499,7 @@ impl Orchestrator {
         &self,
         restore: RouteResult<()>,
     ) -> RouteResult<RuntimeSnapshot> {
+        self.capture_final_traffic_fast().await;
         let handle = self.data.write().await.detach_kernel();
         if let Some(mut handle) = handle {
             handle.shutdown().await?;

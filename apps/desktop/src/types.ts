@@ -228,6 +228,49 @@ export interface ConnectionsSnapshot {
   connections: ConnectionRecord[];
 }
 
+export type TrafficRange = "today" | "last_7d" | "last_30d" | "all";
+
+export type TrafficAppKind =
+  | { kind: "app"; name: string }
+  | { kind: "unknown" }
+  | { kind: "other" }
+  | { kind: "unattributed" };
+
+export interface TrafficTotals {
+  upload: number;
+  download: number;
+}
+
+export interface AppTrafficBucket {
+  kind: TrafficAppKind;
+  upload: number;
+  download: number;
+  proxy_bytes: number;
+  direct_bytes: number;
+  connections: number;
+}
+
+export interface TrafficChartPoint {
+  key: string;
+  upload: number;
+  download: number;
+}
+
+export interface TrafficStatsSnapshot {
+  range: TrafficRange;
+  lifetime: TrafficTotals;
+  session: TrafficTotals;
+  today_date: string;
+  today: TrafficTotals;
+  last_7d: TrafficTotals;
+  last_30d: TrafficTotals;
+  first_recorded_at: string | null;
+  updated_at: string | null;
+  daily_30d: TrafficChartPoint[];
+  monthly: TrafficChartPoint[];
+  apps: AppTrafficBucket[];
+}
+
 export interface LogEntry {
   timestamp: string;
   level: string;

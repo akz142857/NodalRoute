@@ -672,6 +672,8 @@ mod tests {
         };
         let mut c = ConnectionRecord {
             host: "example.org".into(),
+            source_ip: "".into(),
+            source_port: "".into(),
             network: "tcp".into(),
             destination_port: "443".into(),
             start: now.to_rfc3339(),

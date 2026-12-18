@@ -13,6 +13,7 @@ fn desktop(dir: &tempfile::TempDir) -> impl Fn(&str, Value) -> Result<Value, Val
         .manage(AppState {
             orch: Orchestrator::open_with_paths(paths).unwrap(),
             tray_reg: Arc::default(),
+            app_icons: Arc::default(),
         })
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
@@ -21,6 +22,9 @@ fn desktop(dir: &tempfile::TempDir) -> impl Fn(&str, Value) -> Result<Value, Val
             exit_protection,
             set_exit_protection,
             get_eval_state,
+            get_traffic_stats,
+            reset_traffic_stats,
+            get_app_icons,
             chain_preview,
             change_chain,
             apply_network_hardening
@@ -159,4 +163,18 @@ fn chain_preview_and_save_survive_desktop_restart_without_starting_a_core() {
     change["change"]["group"] = json!("");
     assert_eq!(invoke("change_chain", change).unwrap()["status"], "removed");
     assert_eq!(invoke("chain_preview", args).unwrap()["rules"], json!([]));
+}
+
+#[test]
+fn traffic_stats_and_app_icons_ipc_work_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let invoke = desktop(&dir);
+    let snap = invoke("get_traffic_stats", json!({"range":"today"})).unwrap();
+    assert_eq!(snap["range"], "today");
+    assert_eq!(snap["lifetime"]["upload"], 0);
+    assert_eq!(snap["daily_30d"].as_array().unwrap().len(), 30);
+    let cleared = invoke("reset_traffic_stats", json!({"range":"all"})).unwrap();
+    assert_eq!(cleared["range"], "all");
+    let icons = invoke("get_app_icons", json!({"apps":["../etc/passwd"]})).unwrap();
+    assert_eq!(icons, json!({}));
 }

@@ -60,6 +60,8 @@ import type {
   TailscaleStatusReport,
   TlsInspectReport,
   TracerouteReport,
+  TrafficRange,
+  TrafficStatsSnapshot,
   TunComponentStatus,
 } from "./types";
 
@@ -185,6 +187,12 @@ export const api = {
 
   getConnectionCount: () => invoke<number>("get_connection_count"),
   getConnections: () => invoke<ConnectionsSnapshot>("get_connections"),
+  getTrafficStats: (range: TrafficRange = "today") =>
+    invoke<TrafficStatsSnapshot>("get_traffic_stats", { range }),
+  resetTrafficStats: (range: TrafficRange = "today") =>
+    invoke<TrafficStatsSnapshot>("reset_traffic_stats", { range }),
+  getAppIcons: (apps: string[]) =>
+    invoke<Record<string, string>>("get_app_icons", { apps }),
   closeConnection: (id: string) => invoke<void>("close_connection", { id }),
   closeAllConnections: () => invoke<void>("close_all_connections"),
   setRoutingMode: (mode: RoutingMode) =>

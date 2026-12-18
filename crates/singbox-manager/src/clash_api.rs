@@ -494,6 +494,10 @@ fn read_connections<'de, D: serde::Deserializer<'de>>(
     struct RawMeta<'a> {
         #[serde(borrow, deserialize_with = "read_opt_string")]
         host: Option<Cow<'a, str>>,
+        #[serde(borrow, rename = "sourceIP", deserialize_with = "read_opt_string")]
+        source_ip: Option<Cow<'a, str>>,
+        #[serde(rename = "sourcePort", deserialize_with = "read_port")]
+        source_port: u16,
         #[serde(borrow, rename = "destinationIP", deserialize_with = "read_opt_string")]
         destination_ip: Option<Cow<'a, str>>,
         #[serde(rename = "destinationPort", deserialize_with = "read_port")]
@@ -577,6 +581,12 @@ fn read_connections<'de, D: serde::Deserializer<'de>>(
                     .or(meta.destination_ip.as_deref())
                     .unwrap_or("-")
                     .to_owned();
+                let source_ip = meta.source_ip.map(Cow::into_owned).unwrap_or_default();
+                let source_port = if meta.source_port > 0 {
+                    meta.source_port.to_string()
+                } else {
+                    String::new()
+                };
                 let destination_ip = meta.destination_ip.map(Cow::into_owned).unwrap_or_default();
                 let destination_port = if meta.destination_port > 0 {
                     meta.destination_port.to_string()
@@ -596,6 +606,8 @@ fn read_connections<'de, D: serde::Deserializer<'de>>(
                 rows.push(ConnectionRecord {
                     id: id.into_owned(),
                     host,
+                    source_ip,
+                    source_port,
                     destination_ip,
                     destination_port,
                     network,
@@ -625,6 +637,14 @@ fn connection_record(c: &Value) -> Option<ConnectionRecord> {
         .or_else(|| meta.get("destinationIP").and_then(|v| v.as_str()))
         .unwrap_or("-")
         .to_string();
+    let source_ip = meta
+        .get("sourceIP")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let source_port = port_number(&meta["sourcePort"])
+        .map(|p| p.to_string())
+        .unwrap_or_default();
     let destination_ip = meta
         .get("destinationIP")
         .and_then(|v| v.as_str())
@@ -652,6 +672,8 @@ fn connection_record(c: &Value) -> Option<ConnectionRecord> {
     Some(ConnectionRecord {
         id,
         host,
+        source_ip,
+        source_port,
         destination_ip,
         destination_port,
         network,

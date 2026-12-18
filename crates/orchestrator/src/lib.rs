@@ -26,6 +26,7 @@ mod privacy;
 pub mod subscription;
 #[cfg(test)]
 mod test_https;
+mod traffic_stats;
 mod tun_session;
 pub mod vault;
 
@@ -278,6 +279,7 @@ pub struct Orchestrator {
     eval_inflight: Arc<Mutex<()>>,
     eval_trigger: Arc<Notify>,
     browser_check: privacy::PendingCheck,
+    traffic: Arc<traffic_stats::TrafficTracker>,
 }
 
 impl Orchestrator {
@@ -314,6 +316,7 @@ impl Orchestrator {
             .get_or_insert(settings.auto_eval_interval_mins > 0);
         let scoring_policy = eval_engine::load_policy_document(&paths.scoring_policy_file);
         let eval_history = eval_engine::load_eval_history(&paths.eval_history_file);
+        let traffic = traffic_stats::TrafficTracker::open(paths.traffic_stats_file.clone());
         let last_guard_event = eval_history.guard_events.last().cloned();
 
         let active_profile_id = profiles.first().map(|p| p.id.clone());
@@ -399,6 +402,7 @@ impl Orchestrator {
             eval_inflight: Arc::new(Mutex::new(())),
             eval_trigger: Arc::new(Notify::new()),
             browser_check: Default::default(),
+            traffic,
         })
     }
 
@@ -1693,6 +1697,7 @@ impl Orchestrator {
     /// Graceful application-exit cleanup honoring `AppSettings.auto_restore_on_exit`
     /// and stopping active TUN / user-mode kernel instances.
     pub async fn shutdown_on_exit(&self) {
+        self.flush_traffic_on_exit().await;
         let auto_restore = {
             let _op = self.op_lock.lock().await;
             let data = self.data.read().await;
@@ -2335,7 +2340,9 @@ impl Orchestrator {
 
     pub async fn get_connections(&self) -> RouteResult<ConnectionsSnapshot> {
         let client = self.active_api_client().await?;
-        client.get_connections().await
+        let mut snap = client.get_connections().await?;
+        self.enrich_connections_processes(&mut snap, true).await;
+        Ok(snap)
     }
 
     pub async fn close_connection(&self, id: &str) -> RouteResult<()> {

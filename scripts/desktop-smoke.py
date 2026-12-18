@@ -199,6 +199,52 @@ window.__TAURI_INTERNALS__ = {
       }
       case "get_connection_count": return snap.tun_proxy_ready ? 12 : 0;
       case "get_connections": return {connections:[], upload_total:0, download_total:0};
+      case "get_traffic_stats": {
+        const range = arg?.range || "today";
+        if (window.trafficCleared) {
+          return {
+            range, lifetime:{upload:0,download:0}, session:{upload:0,download:0},
+            today_date:"2026-12-18", today:{upload:0,download:0},
+            last_7d:{upload:0,download:0}, last_30d:{upload:0,download:0},
+            first_recorded_at:null, updated_at:null,
+            daily_30d:Array.from({length:30}, (_,i)=>({key:`2026-11-${String(i+1).padStart(2,"0")}`,upload:0,download:0})),
+            monthly:[], apps:[]
+          };
+        }
+        return {
+          range,
+          lifetime:{upload:5_000_000, download:20_000_000},
+          session:{upload:500_000, download:2_000_000},
+          today_date:"2026-12-18",
+          today:{upload:1_000_000, download:4_000_000},
+          last_7d:{upload:2_500_000, download:10_000_000},
+          last_30d:{upload:4_000_000, download:16_000_000},
+          first_recorded_at:"2026-12-01T00:00:00Z",
+          updated_at:"2026-12-18T00:00:00Z",
+          daily_30d:Array.from({length:30}, (_,i)=>({
+            key:`2026-12-${String(i+1).padStart(2,"0")}`,
+            upload:i===29?1_000_000:100_000, download:i===29?4_000_000:400_000
+          })),
+          monthly:[{key:"2026-12", upload:5_000_000, download:20_000_000}],
+          apps:[
+            {kind:{kind:"app",name:"Safari"}, upload:700_000, download:3_000_000, proxy_bytes:3_200_000, direct_bytes:500_000, connections:12},
+            {kind:{kind:"app",name:"curl"}, upload:200_000, download:800_000, proxy_bytes:1_000_000, direct_bytes:0, connections:3},
+            {kind:{kind:"unknown"}, upload:100_000, download:200_000, proxy_bytes:300_000, direct_bytes:0, connections:1}
+          ]
+        };
+      }
+      case "reset_traffic_stats":
+        window.trafficCleared = true;
+        return {
+          range:arg?.range || "today",
+          lifetime:{upload:0,download:0}, session:{upload:0,download:0},
+          today_date:"2026-12-18", today:{upload:0,download:0},
+          last_7d:{upload:0,download:0}, last_30d:{upload:0,download:0},
+          first_recorded_at:null, updated_at:null,
+          daily_30d:Array.from({length:30}, (_,i)=>({key:`2026-11-${String(i+1).padStart(2,"0")}`,upload:0,download:0})),
+          monthly:[], apps:[]
+        };
+      case "get_app_icons": return {};
       case "get_proxies":
         if (window.planLost) throw {stage:"ApiProbe",message:"出口保护状态未确认，请重新启动 TUN 后再切换节点。"};
         return structuredClone(window.proxyData ?? {groups:[], nodes:{}});
@@ -2168,6 +2214,35 @@ def smoke(page):
     expect(footer).to_be_in_viewport(ratio=1)
 
 
+def check_traffic_page(page):
+    page.set_viewport_size({"width": 880, "height": 600})
+    page.goto("https://app.test/index.html")
+    page.get_by_role("button", name="流量统计").click()
+    kpis = page.locator(".traffic-kpi")
+    expect(kpis).to_have_count(4)
+    assert kpis.first.evaluate("el => el.tagName") == "DIV"
+    expect(page.locator(".traffic-app-table")).to_contain_text("Safari")
+    # Roving tabindex: exactly one bar button is in the default Tab order.
+    expect(page.locator('.traffic-bar-col[tabindex="0"]')).to_have_count(1)
+    page.locator('.traffic-bar-col[tabindex="0"]').focus()
+    page.keyboard.press("ArrowLeft")
+    expect(page.locator('.traffic-bar-col[tabindex="0"]')).to_have_count(1)
+    # Cmd+F focuses search field and filters apps.
+    page.keyboard.press("Meta+f")
+    search = page.get_by_role("textbox", name="搜索应用或进程")
+    expect(search).to_be_focused()
+    search.fill("Safari")
+    expect(page.locator(".traffic-app-table tbody tr")).to_have_count(1)
+    search.press("Escape")
+    # Range switch queries backend and reset clears stats after confirmation.
+    page.get_by_role("button", name="全部永久", exact=True).click()
+    page.get_by_role("button", name="清零统计…").click()
+    dialog = page.get_by_role("dialog", name="清零全部流量统计？")
+    expect(dialog).to_be_visible()
+    dialog.get_by_role("button", name="清零统计", exact=True).click()
+    expect(page.get_by_text("暂无流量统计记录")).to_be_visible()
+
+
 if __name__ == "__main__":
     assert (DIST / "index.html").is_file()
     if len(sys.argv) > 1:
@@ -2183,6 +2258,7 @@ if __name__ == "__main__":
         page.add_init_script(MOCK + ACTIVITY)
         try:
             smoke(page)
+            check_traffic_page(page)
             check_tailscale_guard(page)
             check_tun_controls(page)
             check_smooth_traffic(page)

@@ -81,6 +81,13 @@ interface AppleSheetProps {
   title: string;
   subtitle?: string;
   maxWidthClass?: string;
+  /** Fixed sheet height. Content that changes size (e.g. tabs) then scrolls
+   * inside the sheet instead of resizing and re-centering the dialog. */
+  heightClass?: string;
+  /** Pinned below the title, outside the scroll area (segmented control, etc.). */
+  toolbar?: React.ReactNode;
+  /** Changing this value scrolls the body back to the top. */
+  scrollKey?: string;
   onClose: () => void;
   dismissOnBackdrop?: boolean;
   children: React.ReactNode;
@@ -92,13 +99,20 @@ export const AppleSheet: React.FC<AppleSheetProps> = ({
   title,
   subtitle,
   maxWidthClass = "w-[min(520px,calc(100vw-2rem))]",
+  heightClass,
+  toolbar,
+  scrollKey,
   onClose,
   dismissOnBackdrop,
   children,
   footer,
 }) => {
   const titleId = useId();
+  const body = useRef<HTMLDivElement>(null);
   useLanguage();
+  useLayoutEffect(() => {
+    if (body.current) body.current.scrollTop = 0;
+  }, [scrollKey]);
   return (
     <ModalDialog
       open={open}
@@ -107,7 +121,7 @@ export const AppleSheet: React.FC<AppleSheetProps> = ({
       dismissOnBackdrop={dismissOnBackdrop}
       className={`hig-sheet ${maxWidthClass}`}
     >
-      <div className="flex max-h-[calc(100vh-2.5rem)] flex-col overflow-hidden rounded-2xl">
+      <div className={`flex max-h-[calc(100vh-2.5rem)] flex-col overflow-hidden rounded-2xl ${heightClass ?? ""}`}>
         <div className="flex items-start justify-between gap-4 border-b border-[var(--ds-separator)] px-5 py-4">
           <div className="min-w-0">
             <h1 id={titleId} className="truncate text-[15px] font-semibold tracking-[-0.01em]">
@@ -127,7 +141,11 @@ export const AppleSheet: React.FC<AppleSheetProps> = ({
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto px-5 py-4">{children}</div>
+        {toolbar && (
+          <div className="border-b border-[var(--ds-separator)] px-5 py-2.5">{toolbar}</div>
+        )}
+
+        <div ref={body} className="min-h-0 flex-1 overflow-y-auto px-5 py-4">{children}</div>
 
         {footer && (
           <div className="flex items-center justify-end gap-2 border-t border-[var(--ds-separator)] px-5 py-3">

@@ -902,6 +902,7 @@ export interface ExternalServiceStatus {
   status_url: string;
   latency_ms: number | null;
   active_incidents: ServiceIncidentItem[];
+  affected_components: string[];
 }
 
 export interface ServiceStatusBoardReport {

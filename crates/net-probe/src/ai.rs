@@ -8,8 +8,7 @@ use chrono::Utc;
 use core_model::{
     AiEndpointProbe, AiReadinessReport, AiServiceReadiness, CheckStatus, EnvConsistencyCheck,
     EvidenceItem, ExternalServiceStatus, IpGeoSummary, PolicyEndpointDef, RouteResult,
-    ScoreBreakdown, ScoringPolicy, ScoringProfileMode, ServiceExitTrace, ServiceIncidentItem,
-    ServiceStatusBoardReport, TraceFailure,
+    ScoreBreakdown, ScoringPolicy, ScoringProfileMode, ServiceExitTrace, TraceFailure,
 };
 use futures_util::future::join_all;
 use serde_json::Value;
@@ -18,7 +17,6 @@ use tokio::sync::Semaphore;
 use crate::{
     build_http_client, detect_hosting_by_asn_or_org, detect_hosting_ptr, detect_local_locale,
     detect_local_timezone,
-    exit::short_reqwest_err,
     fetch_ip_geo,
     intel::{check_all_dnsbl, doh_lookup_ptr},
     is_bogon_ip,
@@ -32,72 +30,9 @@ pub struct ThreatIntelKeys {
     pub abuseipdb_key: Option<String>,
 }
 
-struct StatusSource {
-    id: &'static str,
-    name: &'static str,
-    category: &'static str,
-    summary_url: &'static str,
-    page_url: &'static str,
-}
-
-const STATUS_SOURCES: &[StatusSource] = &[
-    StatusSource {
-        id: "claude",
-        name: "Anthropic / Claude",
-        category: "AI",
-        summary_url: "https://status.anthropic.com/api/v2/summary.json",
-        page_url: "https://status.anthropic.com",
-    },
-    StatusSource {
-        id: "openai",
-        name: "OpenAI / ChatGPT",
-        category: "AI",
-        summary_url: "https://status.openai.com/api/v2/summary.json",
-        page_url: "https://status.openai.com",
-    },
-    StatusSource {
-        id: "github",
-        name: "GitHub",
-        category: "开发",
-        summary_url: "https://www.githubstatus.com/api/v2/summary.json",
-        page_url: "https://www.githubstatus.com",
-    },
-    StatusSource {
-        id: "cloudflare",
-        name: "Cloudflare",
-        category: "云与网络",
-        summary_url: "https://www.cloudflarestatus.com/api/v2/summary.json",
-        page_url: "https://www.cloudflarestatus.com",
-    },
-    StatusSource {
-        id: "vercel",
-        name: "Vercel",
-        category: "云与网络",
-        summary_url: "https://www.vercel-status.com/api/v2/summary.json",
-        page_url: "https://www.vercel-status.com",
-    },
-    StatusSource {
-        id: "discord",
-        name: "Discord",
-        category: "社区",
-        summary_url: "https://discordstatus.com/api/v2/summary.json",
-        page_url: "https://discordstatus.com",
-    },
-    StatusSource {
-        id: "npmjs",
-        name: "npm Registry",
-        category: "开发",
-        summary_url: "https://status.npmjs.org/api/v2/summary.json",
-        page_url: "https://status.npmjs.org",
-    },
-    StatusSource {
-        id: "linear",
-        name: "Linear",
-        category: "开发",
-        summary_url: "https://linearstatus.com/api/v2/summary.json",
-        page_url: "https://linearstatus.com",
-    },
-];
+mod status;
+pub use status::{probe_service_statuses, probe_status_board, service_status_url};
+use status::fetch_single_status;
 
 #[derive(Debug, Clone)]
 struct CfTraceInfo {
@@ -436,7 +371,7 @@ pub async fn probe_ai_readiness_with_options(
         if attempt
             .previous()
             .first()
-            .is_some_and(|u| u.path() == "/cdn-cgi/trace")
+            .is_some_and(|u| matches!(u.path(), "/cdn-cgi/trace" | "/api/v2/summary.json"))
         {
             attempt.stop()
         } else {
@@ -485,8 +420,8 @@ pub async fn probe_ai_readiness_with_options(
             .iter()
             .map(|ep| probe_ai_endpoint(&client, &sem, &ep.name, &ep.url, ep.is_api_endpoint)),
     );
-    let claude_status_fut = fetch_single_status(&client, &STATUS_SOURCES[0]);
-    let openai_status_fut = fetch_single_status(&client, &STATUS_SOURCES[1]);
+    let claude_status_fut = fetch_single_status(&client, &status::CLAUDE);
+    let openai_status_fut = fetch_single_status(&client, &status::OPENAI);
 
     let (
         mut exit_geo,
@@ -1432,137 +1367,6 @@ pub fn stabilize_same_ip_report_with_policy(
     curr: &mut AiReadinessReport,
 ) {
     ScoringEngine::with_policy_and_mode(policy.clone(), mode).stabilize_same_ip_report(prev, curr);
-}
-
-/// Fetches real-time operational status from official public Statuspage v2 JSON APIs.
-pub async fn probe_service_statuses(
-    proxy_port: Option<u16>,
-) -> RouteResult<ServiceStatusBoardReport> {
-    let client = build_http_client(proxy_port, 8)?;
-    let mut services = join_all(
-        STATUS_SOURCES
-            .iter()
-            .map(|src| fetch_single_status(&client, src)),
-    )
-    .await;
-
-    services.sort_by_key(|s| match s.indicator.as_str() {
-        "critical" => 0,
-        "major" => 1,
-        "minor" => 2,
-        "unknown" => 3,
-        _ => 4,
-    });
-
-    let degraded_count = services
-        .iter()
-        .filter(|s| matches!(s.indicator.as_str(), "minor" | "major" | "critical"))
-        .count();
-
-    Ok(ServiceStatusBoardReport {
-        via_proxy: proxy_port.is_some(),
-        services,
-        degraded_count,
-        generated_at: Utc::now().to_rfc3339(),
-    })
-}
-
-async fn fetch_single_status(
-    client: &reqwest::Client,
-    src: &StatusSource,
-) -> ExternalServiceStatus {
-    let start = Instant::now();
-    match client.get(src.summary_url).send().await {
-        Ok(resp) if resp.status().is_success() => {
-            let ms = start.elapsed().as_millis() as u64;
-            match crate::probe_json(resp).await {
-                Ok(val) => {
-                    let indicator = val
-                        .pointer("/status/indicator")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("unknown")
-                        .to_string();
-                    let description = val
-                        .pointer("/status/description")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("状态未知")
-                        .to_string();
-                    let active_incidents = val
-                        .get("incidents")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .take(3)
-                                .map(|inc| ServiceIncidentItem {
-                                    name: inc
-                                        .get("name")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("事件")
-                                        .to_string(),
-                                    status: inc
-                                        .get("status")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("unknown")
-                                        .to_string(),
-                                    impact: inc
-                                        .get("impact")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("minor")
-                                        .to_string(),
-                                    updated_at: inc
-                                        .get("updated_at")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("")
-                                        .to_string(),
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-
-                    ExternalServiceStatus {
-                        id: src.id.to_string(),
-                        name: src.name.to_string(),
-                        category: src.category.to_string(),
-                        indicator,
-                        description,
-                        status_url: src.page_url.to_string(),
-                        latency_ms: Some(ms),
-                        active_incidents,
-                    }
-                }
-                Err(_) => ExternalServiceStatus {
-                    id: src.id.to_string(),
-                    name: src.name.to_string(),
-                    category: src.category.to_string(),
-                    indicator: "unknown".to_string(),
-                    description: "状态响应解析失败".to_string(),
-                    status_url: src.page_url.to_string(),
-                    latency_ms: Some(ms),
-                    active_incidents: Vec::new(),
-                },
-            }
-        }
-        Ok(resp) => ExternalServiceStatus {
-            id: src.id.to_string(),
-            name: src.name.to_string(),
-            category: src.category.to_string(),
-            indicator: "unknown".to_string(),
-            description: format!("HTTP {}", resp.status().as_u16()),
-            status_url: src.page_url.to_string(),
-            latency_ms: Some(start.elapsed().as_millis() as u64),
-            active_incidents: Vec::new(),
-        },
-        Err(e) => ExternalServiceStatus {
-            id: src.id.to_string(),
-            name: src.name.to_string(),
-            category: src.category.to_string(),
-            indicator: "unknown".to_string(),
-            description: short_reqwest_err(&e),
-            status_url: src.page_url.to_string(),
-            latency_ms: Some(start.elapsed().as_millis() as u64),
-            active_incidents: Vec::new(),
-        },
-    }
 }
 
 #[cfg(test)]

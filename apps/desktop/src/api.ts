@@ -267,8 +267,9 @@ export const api = {
   setAdsTelemetryShield: (enabled: boolean) =>
     invoke<RuntimeSnapshot>("set_ads_telemetry_shield", { enabled }),
   applyAiAppsProxyPreset: () => invoke<RuntimeSnapshot>("apply_ai_apps_proxy_preset"),
-  probeServiceStatuses: () =>
-    invoke<ServiceStatusBoardReport>("probe_service_statuses"),
+  openServiceStatus: (id: string) => invoke<void>("open_service_status", { id }),
+  probeServiceStatuses: (modelsOnly: boolean) =>
+    invoke<ServiceStatusBoardReport>("probe_service_statuses", { modelsOnly }),
   privacyZone: () => invoke<string>("privacy_zone"),
   checkBrowser: (id: string, onLink: (url: string) => void) => {
     const link = new Channel<string>();

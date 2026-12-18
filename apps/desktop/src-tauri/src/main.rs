@@ -983,13 +983,38 @@ async fn apply_ai_apps_proxy_preset(state: State<'_, AppState>) -> CmdResult<Run
         .map_err(Into::into)
 }
 
+async fn open_public_page(url: &'static str) -> Result<(), &'static str> {
+    #[cfg(windows)]
+    let opener =
+        std::path::PathBuf::from(std::env::var_os("SystemRoot").ok_or("missing Windows folder")?)
+            .join("explorer.exe");
+    #[cfg(not(windows))]
+    let opener = "/usr/bin/open";
+    let status = tokio::process::Command::new(opener)
+        .arg(url)
+        .status()
+        .await
+        .map_err(|_| "open failed")?;
+    status.success().then_some(()).ok_or("open failed")
+}
+
+#[tauri::command]
+async fn open_service_status(window: tauri::WebviewWindow, id: String) -> Result<(), &'static str> {
+    if window.label() != "main" {
+        return Err("main window required");
+    }
+    let url = orchestrator::service_status_url(&id).ok_or("unknown service")?;
+    open_public_page(url).await
+}
+
 #[tauri::command]
 async fn probe_service_statuses(
     state: State<'_, AppState>,
+    models_only: Option<bool>,
 ) -> CmdResult<ServiceStatusBoardReport> {
     state
         .orch
-        .probe_service_statuses()
+        .probe_service_statuses(models_only.unwrap_or(false))
         .await
         .map_err(Into::into)
 }
@@ -1523,6 +1548,7 @@ fn main() {
             change_chain,
             apply_network_hardening,
             probe_service_statuses,
+            open_service_status,
             check_browser,
             cancel_browser_check,
             privacy_zone,

@@ -24,6 +24,7 @@
 - **分流推演**　输入域名，查看命中的规则、DNS 服务器和出站路径，再与实时连接对照。
 - **链路检测**　在「全局概览 → 查看链路」分别检测 GPT、Claude、Gemini 和直连路径，查看节点、地区和延迟。切页返回可回看上次 AI 目标检测，点击「重新检测」查看当前路径。切换订阅或重启后清空记录。
 - **[AI 出口保护](docs/AI-EXIT-PROTECTION.md)**　发现服务可能直连时默认提醒，也可拦截。仅保护经过当前内核且能识别服务域名的新连接。
+- **[服务健康](docs/AI-EXIT-PROTECTION.md#服务健康)**　在「出口保护」展开「服务健康」，查看 OpenAI、Claude、Gemini 和 Antigravity 企业版的官方通报、异常组件和事件进展。点击服务名可打开官方状态页。
 - **订阅管理**　支持 Clash YAML、sing-box JSON 和节点链接，兼容 VLESS、Trojan、Hysteria2、AnyTLS 等协议。刷新订阅时保留自定义分流规则。
 
 ## 界面预览

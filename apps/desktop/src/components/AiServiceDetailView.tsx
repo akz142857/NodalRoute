@@ -1204,12 +1204,12 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                 <span className="text-[var(--ds-text-secondary)]">{tr("官方服务状态")}</span>
                 <span
                   className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                    !svc?.official_indicator || svc.official_indicator === "none"
+                    svc?.official_indicator === "none"
                       ? "bg-[var(--ds-green)]/14 text-[var(--ds-green)]"
                       : "bg-[var(--ds-amber)]/15 text-[var(--ds-amber)]"
                   }`}
                 >
-                  {svc?.official_status ?? tr("全部服务正常")}
+                  {svc?.official_indicator && svc.official_indicator !== "unknown" ? statusLabel(svc.official_status || tr("状态未知")) : tr("状态未知")}
                 </span>
               </div>
             </div>

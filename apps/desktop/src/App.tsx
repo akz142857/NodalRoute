@@ -1115,7 +1115,7 @@ export default function App() {
 
             {nav === "exit" && (
               <div className={pageScrollClass}>
-                <ExitProtectionPage protection={protection} snapshot={snapshot}
+                <ExitProtectionPage visible={windowVisible && !settingsOpen} protection={protection} snapshot={snapshot}
                   onRules={() => handleMode("rule")} onProxies={() => goTab("proxies")}
                   onOverview={() => goTab("overview")} />
               </div>

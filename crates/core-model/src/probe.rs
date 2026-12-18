@@ -797,11 +797,13 @@ pub struct ExternalServiceStatus {
     pub id: String,
     pub name: String,
     pub category: String,
-    pub indicator: String, // "none" | "minor" | "major" | "critical" | "unknown"
+    pub indicator: String, // "none" | "minor" | "major" | "critical" | "maintenance" | "unknown"
     pub description: String,
     pub status_url: String,
     pub latency_ms: Option<u64>,
     pub active_incidents: Vec<ServiceIncidentItem>,
+    #[serde(default)]
+    pub affected_components: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

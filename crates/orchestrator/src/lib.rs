@@ -1,3 +1,4 @@
+pub use net_probe::ai::service_status_url;
 pub use net_probe::{browser::{BrowserReport, zone as privacy_zone}, privacy::Routes as PrivacyRoutes};
 mod ai_guard;
 mod app_update;
@@ -2750,8 +2751,9 @@ impl Orchestrator {
 
     pub async fn probe_service_statuses(
         &self,
+        models_only: bool,
     ) -> RouteResult<core_model::ServiceStatusBoardReport> {
-        self.run_diagnostic(true, net_probe::ai::probe_service_statuses)
+        self.run_diagnostic(true, |port| net_probe::ai::probe_status_board(port, models_only))
             .await
     }
 

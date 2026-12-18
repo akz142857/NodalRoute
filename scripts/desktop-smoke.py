@@ -142,7 +142,26 @@ window.__TAURI_INTERNALS__ = {
       case "set_webdav_password": return;
       case "get_eval_state": return window.latestEval || {running:false, interval_mins:0};
       case "probe_ai_readiness": throw {stage:"NetProbe", message:"模拟请求中断"};
-      case "probe_service_statuses": return {degraded_count:0, services:[]};
+      case "open_service_status": window.openedService = arg.id; return;
+      case "probe_service_statuses":
+        window.modelsOnly = arg.modelsOnly;
+        if (window.deferStatus) {
+          window.deferStatus=false;
+          await new Promise(resolve=>window.finishStatus=resolve);
+          throw {message:"旧路由结果"};
+        }
+        if (window.statusFailure) throw {message:"模拟状态查询失败"};
+        return {degraded_count:1, via_proxy:false, generated_at:new Date().toISOString(),
+          services:[
+            {id:"openai",name:"OpenAI / ChatGPT",indicator:"minor",description:"Degraded performance",
+              status_url:"https://status.openai.com",affected_components:["Responses"],
+              active_incidents:[{name:"Elevated errors",status:"investigating"}]},
+            {id:"claude",name:"Anthropic / Claude",indicator:"unknown",description:"HTTP 503"},
+            {id:"gemini",name:"Gemini · Workspace",indicator:"none",description:"暂无进行中的官方事件"},
+            {id:"vertex-gemini",name:"Gemini API · Vertex AI",indicator:"none",description:"暂无进行中的官方事件"},
+            {id:"antigravity",name:"Antigravity · Enterprise",indicator:"maintenance",description:"Under maintenance"},
+            {id:"github",name:"GitHub",category:"开发",indicator:"none",description:"All Systems Operational"}
+          ].map(item=>({category:"AI", latency_ms:240, active_incidents:[], affected_components:[], ...item}))};
       case "get_eval_history": return window.historyFixture || {points:[], node_stats:[], guard_events:[]};
       case "list_profiles": return snap.active_profile_id ? [...profiles] : [];
       case "preview_import":
@@ -847,6 +866,33 @@ def check_exit_guard(page, capture):
     expect(page.get_by_role("button", name="提示", exact=True)).to_have_attribute("aria-pressed", "true")
     expect(page.get_by_role("switch")).to_have_count(4)
     capture("exit-idle")
+    health = page.get_by_role("region", name="服务健康")
+    assert page.evaluate('!calls.includes("probe_service_statuses")')
+    toggle = health.get_by_role("button", name=re.compile("^服务健康"))
+    toggle.click()
+    expect(health).to_contain_text("正常 2 · 异常 1 · 维护 1 · 未知 1")
+    assert page.evaluate("window.modelsOnly")
+    expect(health).not_to_contain_text("GitHub")
+    expect(health).to_contain_text("Antigravity · Enterprise")
+    expect(health).to_contain_text("Gemini · Workspace")
+    health.get_by_role("button", name="Gemini API · AI Studio").click()
+    assert page.evaluate("window.openedService") == "ai-studio"
+    expect(health).to_contain_text("Elevated errors")
+    expect(health).to_contain_text("Responses")
+    expect(health).to_contain_text("状态未知")
+    health.get_by_role("button", name="打开 OpenAI / ChatGPT 官方状态页").click()
+    assert page.evaluate("window.openedService") == "openai"
+    capture("service-health")
+    health.get_by_role("combobox").select_option("0")
+    page.evaluate("window.statusFailure=true")
+    health.get_by_role("button", name="刷新服务健康").click()
+    expect(health).to_contain_text("刷新失败，仍显示上次检测结果")
+    expect(health).to_contain_text("模拟状态查询失败")
+    page.evaluate("window.statusFailure=false")
+    health.get_by_role("button", name="刷新服务健康").click()
+    expect(health).not_to_contain_text("模拟状态查询失败")
+    toggle.click()
+    assert page.evaluate('calls.filter(cmd => cmd==="probe_service_statuses").length') == 3
     page.evaluate("""snap = {...snap, revision:2, kernel_ready:true, traffic_routed:true,
         kernel:{status:"running", pid:42, mixed_port:7890, kernel_version:"v1", started_at:"now"},
         routing_mode:"direct",system_proxy:{status:"active",services:["Wi-Fi"],mixed_port:7890}};
@@ -876,7 +922,20 @@ def check_exit_guard(page, capture):
     expect(page.get_by_text("检测到出口 IP 变化", exact=False)).to_have_count(0)
     page.evaluate('exitSample("203.0.113.9", 13)')
     expect(page.get_by_text("出口发生变化", exact=True)).to_be_visible()
+    toggle.click()
+    expect(health.get_by_role("combobox")).to_have_value("0")
+    expect(health).not_to_contain_text("Elevated errors")
+    health.get_by_role("combobox").select_option("5")
+    expect(health).to_contain_text("Elevated errors")
+    page.evaluate("window.deferStatus=true")
+    health.get_by_role("button", name="刷新服务健康").click()
+    page.wait_for_function("typeof window.finishStatus === 'function'")
     page.evaluate('exitSample("203.0.113.10", 14, 3)')
+    expect(health.get_by_role("button", name="刷新服务健康")).to_be_enabled()
+    expect(health).to_contain_text("Elevated errors")
+    page.evaluate("finishStatus()")
+    expect(health).not_to_contain_text("旧路由结果")
+    toggle.click()
     expect(page.get_by_text("出口发生变化", exact=True)).to_have_count(0)
     expect(observed).to_have_count(0)
     page.evaluate('snap={...snap,revision:3}; publish("snapshot",snap)')

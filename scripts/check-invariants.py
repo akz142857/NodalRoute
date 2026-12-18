@@ -1113,3 +1113,33 @@ check("S8 old fleet badge undercounts disabled/missing nodes and old alert cries
       "(and inAttentionFilter (not oldBadgeCounts) deEscalated hasNewKey oldAlertChanged)", True)
 check("S8 unified attention predicate and de-escalation guard preserve badge parity and quiet recovery", s8,
       "(or (distinct inAttentionFilter newBadgeCounts) (and deEscalated newAlertChanged))")
+
+# T9. One live connection with a monotone cumulative counter. Inductive step
+# over one sample: hypothesis attributed = baseline <= counter. In the scanned
+# window the delta is attributed; outside it the old code evicted the baseline,
+# so the next in-window sample treated the whole counter as new.
+t9 = variables("Int", "attributed base c next") + variables("Bool", "inWindow evicted") + """
+(assert (and (>= base 0) (= attributed base) (<= base c) (<= c next)))
+; Old: an evicted connection re-enters as new and contributes its full counter.
+(define-fun oldAttr () Int (ite evicted (+ attributed next) (+ attributed (- next base))))
+; New: present connections keep their baseline; only in-window samples attribute.
+(define-fun newAttr () Int (ite inWindow (+ attributed (- next base)) attributed))
+(define-fun newBase () Int (ite inWindow next base))
+"""
+check("T9 eviction outside the scan window double-counts", t9,
+      "(and evicted (> base 0) (> oldAttr next))", True)
+check("T9 retained baseline: attributed stays equal to baseline and bounded by the counter", t9,
+      "(or (distinct newAttr newBase) (> newBase next) (< newBase base))")
+
+# I64. Central IPC authorization. Labels: 0 main, 1 tray popover, 2 any other.
+# 'listed' means the command is in the tray allowlist; 'ownCheck' is an ad hoc
+# label test inside the command body, which most commands lacked.
+ipc = variables("Int", "label") + variables("Bool", "listed ownCheck") + """
+(assert (<= 0 label 2))
+(define-fun oldReaches () Bool (or (= label 0) (not ownCheck)))
+(define-fun newReaches () Bool (or (= label 0) (and (= label 1) listed)))
+"""
+check("I64 tray popover reached unlisted privileged commands", ipc,
+      "(and (= label 1) (not listed) (not ownCheck) oldReaches)", True)
+check("I64 only main or the tray allowlist reach a handler", ipc,
+      "(and newReaches (distinct label 0) (or (distinct label 1) (not listed)))")

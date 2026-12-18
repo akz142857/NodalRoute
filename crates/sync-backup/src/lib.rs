@@ -262,12 +262,24 @@ pub struct EncryptedBackupEnvelope {
 
 const BACKUP_FORMAT: &str = "nodalroute-e2e-v1";
 const BACKUP_KDF: &str = "pbkdf2-hmac-sha256";
-const BACKUP_KDF_ITERATIONS: u32 = 100_000;
+/// OWASP (2023) recommends 600k PBKDF2-HMAC-SHA256 iterations. Envelopes written
+/// before 1.2.4 used 100k. Decryption accepts exactly these two counts so a
+/// downloaded envelope can neither choose an unbounded cost nor a weaker one.
+const BACKUP_KDF_ITERATIONS: u32 = 600_000;
+const LEGACY_KDF_ITERATIONS: u32 = 100_000;
 
-/// Encrypts a `BackupBundle` using PBKDF2-HMAC-SHA256 (100k iterations) + AES-256-GCM.
+/// Encrypts a `BackupBundle` using PBKDF2-HMAC-SHA256 (600k iterations) + AES-256-GCM.
 pub fn encrypt_backup_bundle(
     bundle: &BackupBundle,
     passphrase: &str,
+) -> RouteResult<EncryptedBackupEnvelope> {
+    encrypt_with_iterations(bundle, passphrase, BACKUP_KDF_ITERATIONS)
+}
+
+fn encrypt_with_iterations(
+    bundle: &BackupBundle,
+    passphrase: &str,
+    iterations: u32,
 ) -> RouteResult<EncryptedBackupEnvelope> {
     if passphrase.is_empty() {
         return Err(RouteError::new(
@@ -292,7 +304,7 @@ pub fn encrypt_backup_bundle(
     let mut key_bytes = [0u8; 32];
     pbkdf2::derive(
         pbkdf2::PBKDF2_HMAC_SHA256,
-        NonZeroU32::new(BACKUP_KDF_ITERATIONS).unwrap(),
+        NonZeroU32::new(iterations).unwrap(),
         &salt,
         passphrase.as_bytes(),
         &mut key_bytes,
@@ -317,7 +329,7 @@ pub fn encrypt_backup_bundle(
     Ok(EncryptedBackupEnvelope {
         format: BACKUP_FORMAT.to_string(),
         kdf: BACKUP_KDF.to_string(),
-        iterations: BACKUP_KDF_ITERATIONS,
+        iterations,
         salt_b64: b64.encode(salt),
         nonce_b64: b64.encode(nonce_bytes),
         ciphertext_b64: b64.encode(in_out),
@@ -330,7 +342,7 @@ pub fn decrypt_backup_bundle(
     passphrase: &str,
 ) -> RouteResult<BackupBundle> {
     if envelope.kdf != BACKUP_KDF
-        || envelope.iterations != BACKUP_KDF_ITERATIONS
+        || !matches!(envelope.iterations, BACKUP_KDF_ITERATIONS | LEGACY_KDF_ITERATIONS)
         || passphrase.is_empty()
         || envelope.salt_b64.len() != 24
         || envelope.nonce_b64.len() != 16
@@ -688,5 +700,32 @@ mod tests {
         invalid.kdf = BACKUP_KDF.into();
         invalid.iterations = u32::MAX;
         assert!(decrypt_backup_bundle(&invalid, "correct-horse-battery").is_err());
+    }
+
+    #[test]
+    fn new_backups_use_current_kdf_and_legacy_envelopes_still_open() {
+        let bundle = BackupBundle {
+            version: 1,
+            exported_at: "2026-12-15T00:00:00Z".into(),
+            settings: serde_json::json!({}),
+            overrides: serde_json::json!([]),
+            profiles: serde_json::json!([{ "name": "Legacy" }]),
+        };
+        assert_eq!(
+            encrypt_backup_bundle(&bundle, "pw").unwrap().iterations,
+            600_000
+        );
+        let legacy = encrypt_with_iterations(&bundle, "pw", LEGACY_KDF_ITERATIONS).unwrap();
+        assert_eq!(legacy.iterations, 100_000);
+        assert_eq!(
+            decrypt_backup_bundle(&legacy, "pw").unwrap().profiles[0]["name"],
+            "Legacy"
+        );
+        // Any other count, weaker or stronger, is refused before key derivation.
+        for iterations in [1, 99_999, 100_001, 599_999, 600_001] {
+            let mut env = legacy.clone();
+            env.iterations = iterations;
+            assert!(decrypt_backup_bundle(&env, "pw").is_err(), "{iterations}");
+        }
     }
 }

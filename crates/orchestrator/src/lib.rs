@@ -19,6 +19,7 @@ pub mod managed_rules;
 #[cfg(test)]
 mod migration_tests;
 pub mod pinning;
+pub mod port_conflict;
 mod refresh;
 mod retention;
 mod service_detail;
@@ -52,8 +53,8 @@ use sha2::{Digest, Sha256};
 use singbox_compiler::{RuntimeInjection, rule_lab::RuleLabPreview};
 use singbox_manager::{
     ClashApiClient, ManagedKernelProcess, TelemetryEvent, allocate_loopback_port,
-    check_latest_singbox_release, download_and_install_singbox, generate_session_secret,
-    inspect_kernel_binary, preflight_check_config, resolve_adaptive_mixed_port,
+    check_latest_singbox_release, check_mixed_port, download_and_install_singbox,
+    generate_session_secret, inspect_kernel_binary, preflight_check_config,
 };
 use tokio::sync::{Mutex, Notify, RwLock, broadcast, watch};
 use tun_provider::{LaunchdTunProvider, TunComponentStatus, TunProvider};
@@ -128,6 +129,7 @@ struct OrchestratorData {
     last_guard_event: Option<core_model::AutoGuardEvent>,
     service_detail_cache: service_detail::DetailCache,
     local_cache: LocalTelemetryCache,
+    port_ticket: Option<port_conflict::Ticket>,
     last_applied_ssid: Option<String>,
 }
 
@@ -370,6 +372,7 @@ impl Orchestrator {
             last_guard_event,
             service_detail_cache: Default::default(),
             local_cache: LocalTelemetryCache::default(),
+            port_ticket: None,
             last_applied_ssid: None,
         };
         let (latest_eval, _) = watch::channel(Arc::new(Self::build_eval_state_locked(&data, 0)));
@@ -1966,6 +1969,18 @@ impl Orchestrator {
                     let error =
                         RouteError::new(FailureStage::TunStart, "TUN 未就绪，请检查虚拟网卡状态。");
                     guard.snapshot.tun = tun;
+                    if guard.active_kernel.is_none()
+                        && matches!(guard.snapshot.system_proxy, SystemProxyState::Active { .. })
+                    {
+                        drop(guard);
+                        let restore = self.restore_proxy_locked().await;
+                        guard = self.data.write().await;
+                        if let Err(cause) = restore {
+                            guard.snapshot.last_error = Some(cause.clone());
+                            self.publish_locked(&mut guard);
+                            return Err(cause);
+                        }
+                    }
                     guard.snapshot.last_error = Some(error.clone());
                     self.publish_locked(&mut guard);
                     return Err(error);
@@ -1973,7 +1988,7 @@ impl Orchestrator {
                 guard.snapshot.tun = tun;
                 guard.snapshot.last_error = None;
                 drop(guard);
-                // Only retire the old path once the authorized daemon is ready.
+                // Retire any remaining user kernel on a different configured port.
                 // On a cleanup error keep the live TUN visible and stoppable.
                 let cleanup = self.retire_kernel_for_tun().await;
                 let mut guard = self.data.write().await;
@@ -1984,7 +1999,11 @@ impl Orchestrator {
                 }
                 Ok(self.publish_locked(&mut guard))
             }
-            Err(err) => {
+            Err(mut err) => {
+                if let Some(conflict) = &mut err.port_conflict {
+                    conflict.tun = true;
+                    conflict.profile_id = guard.state.active_profile_id.clone();
+                }
                 guard.snapshot.tun = TunState::Error {
                     message: err.to_string(),
                 };
@@ -2060,12 +2079,17 @@ impl Orchestrator {
         .await
         .map_err(|e| RouteError::new(FailureStage::TunStart, e.to_string()))??;
 
-        let mixed_port = resolve_adaptive_mixed_port(settings.mixed_port, settings.allow_lan)?;
-        let api_port = lifecycle::separate_api_port(mixed_port)?;
-        let (current_mode, initialized) = {
+        let mixed_port = settings.mixed_port;
+        let allow_lan = settings.allow_lan;
+        let (current_mode, initialized, handoff) = {
             let data = self.data.read().await;
-            (data.snapshot.routing_mode, data.mode_initialized)
+            let handoff = data.active_kernel.as_ref().is_some_and(|k| k.mixed_port == mixed_port);
+            (data.snapshot.routing_mode, data.mode_initialized, handoff)
         };
+        if !handoff {
+            check_mixed_port(mixed_port, allow_lan)?;
+        }
+        let api_port = lifecycle::separate_api_port(mixed_port)?;
         let rt_inj = RuntimeInjection {
             mixed_port,
             allow_lan: settings.allow_lan,
@@ -2123,18 +2147,46 @@ impl Orchestrator {
         vault::commit_file(candidate, &tun_cfg_path)?;
         let run_dir = paths.run_dir.clone();
         let live_path = plan.live_path.clone();
-        let mut tun = tokio::task::spawn_blocking(move || {
-            let result = launch(&bin_path, &tun_cfg_path, &run_dir);
-            if result.is_err() {
+        // Finish compilation and preflight before releasing our own listener.
+        // Keep the proxy ledger intact while ownership moves to the daemon.
+        let launch_path = tun_cfg_path.clone();
+        let mut previous = if handoff {
+            let mut data = self.data.write().await;
+            let warnings = std::mem::take(&mut data.snapshot.isolated_nodes);
+            let old = data.detach_kernel();
+            data.snapshot.kernel = KernelState::Stopped;
+            self.publish_locked(&mut data);
+            old.map(|kernel| (kernel, warnings))
+        } else {
+            None
+        };
+        let launch_result = async {
+            if let Some((old, _)) = &mut previous {
+                old.shutdown().await?;
+                paths.purge_kernel_configs();
+            }
+            check_mixed_port(mixed_port, allow_lan)?;
+            tokio::task::spawn_blocking(move || launch(&bin_path, &launch_path, &run_dir))
+                .await
+                .map_err(|e| RouteError::new(FailureStage::TunStart, e.to_string()))?
+        }
+        .await;
+        let mut tun = match launch_result {
+            Ok(tun) => tun,
+            Err(mut err) => {
                 let _ = std::fs::remove_file(&tun_cfg_path);
                 if let Some(file) = live_path {
                     let _ = std::fs::remove_file(file);
                 }
+                if let Some((old, warnings)) = previous {
+                    let previous = (old.profile_id.clone(), old.binary_path.clone(), old.mixed_port);
+                    err = self
+                        .restore_previous_kernel(&paths, previous, current_mode, warnings, err)
+                        .await;
+                }
+                return Err(err);
             }
-            result
-        })
-        .await
-        .map_err(|e| RouteError::new(FailureStage::TunStart, e.to_string()))??;
+        };
         if let TunState::Active {
             mixed_port: port,
             profile_id: tun_profile_id,

@@ -1071,6 +1071,32 @@ async fn inspect_local_sockets(
 }
 
 #[tauri::command]
+async fn inspect_port_conflict(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    request: String,
+) -> CmdResult<orchestrator::port_conflict::Inspection> {
+    if window.label() != "main" {
+        return Err(core_model::RouteError::new(core_model::FailureStage::NetProbe, "Main window required").into());
+    }
+    state.orch.inspect_port_conflict(request).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn release_port_conflict(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    request: String,
+    ticket: String,
+    force: bool,
+) -> CmdResult<orchestrator::port_conflict::Inspection> {
+    if window.label() != "main" {
+        return Err(core_model::RouteError::new(core_model::FailureStage::NetProbe, "Main window required").into());
+    }
+    state.orch.release_port_conflict(request, ticket, force).await.map_err(Into::into)
+}
+
+#[tauri::command]
 async fn kill_local_process(state: State<'_, AppState>, pid: u32) -> CmdResult<()> {
     state.orch.kill_local_process(pid).await.map_err(Into::into)
 }
@@ -1507,6 +1533,8 @@ fn main() {
             get_local_overview_bundle,
             inspect_local_network,
             inspect_local_sockets,
+            inspect_port_conflict,
+            release_port_conflict,
             kill_local_process,
             scan_lan_devices,
             inspect_tailscale,
@@ -1560,8 +1588,15 @@ fn main() {
             let emit_handle = app_handle.clone();
             let reg_tray_sync = tray_reg_setup.clone();
             tauri::async_runtime::spawn(async move {
+                let mut last_conflict = None;
                 while rx.changed().await.is_ok() {
                     let snap = rx.borrow_and_update().clone();
+                    let conflict = snap.last_error.as_ref().and_then(|e| e.port_conflict.as_ref())
+                        .filter(|c| c.profile_id.is_some()).map(|c| c.id.clone());
+                    if conflict.is_some() && conflict != last_conflict {
+                        tray::show_main_window(&emit_handle, None);
+                    }
+                    last_conflict = conflict;
                     let _ = emit_handle.emit("nodalroute://snapshot", snap);
                     reg_tray_sync.request_rebuild();
                 }

@@ -47,7 +47,24 @@ export type TunState =
   | { status: "residual_detected"; detail: string }
   | { status: "error"; message: string };
 
+export interface PortConflict {
+  id: string;
+  port: number;
+  tcp: boolean;
+  allow_lan: boolean;
+  profile_id: string | null;
+  tun: boolean;
+}
+
+export interface PortInspection {
+  tcp: boolean;
+  status: "available" | "busy" | "unknown" | "protected" | "changed" | "force" | "failed";
+  owners: { pid: number; application: string | null; process: string; address: string }[];
+  ticket: string | null;
+}
+
 export interface RouteError {
+  port_conflict?: PortConflict;
   stage: string;
   message: string;
   detail: string | null;

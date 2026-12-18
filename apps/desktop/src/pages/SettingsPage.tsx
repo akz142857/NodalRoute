@@ -19,7 +19,7 @@ import type { AppUpdateController } from "../hooks/useAppUpdate";
 import { BypassSettings, ConnectionSettings, DnsSettings, SniffSettings, TunSettings } from "../components/settings/Network";
 import "../components/settings/settings.css";
 
-export type SettingsEntry = "general" | "kernel" | "manual" | "updates";
+export type SettingsEntry = "general" | "connection" | "kernel" | "manual" | "updates";
 type Props = KernelProps & {
   update: AppUpdateController; snapshot: RuntimeSnapshot; appBusy: boolean; hideIp: boolean;
   entry: SettingsEntry; profiles: ProfileMeta[];
@@ -49,8 +49,8 @@ const searchText = new Map(categories.map(c => [
 ]));
 
 function validate(s: AppSettings): { page: Category; message: string } | null {
-  if (!Number.isInteger(s.mixed_port) || s.mixed_port < 0 || s.mixed_port > 65535)
-    return { page: "connection", message: tr("混合端口应为 0 到 65535 之间的整数。") };
+  if (!Number.isInteger(s.mixed_port) || s.mixed_port < 1 || s.mixed_port > 65535)
+    return { page: "connection", message: tr("混合端口应为 1 到 65535 之间的整数。") };
   if (!Number.isSafeInteger(s.test_timeout_ms) || s.test_timeout_ms < 500)
     return { page: "evaluation", message: tr("测速超时应为不小于 500 的整数。") };
   if (!Number.isInteger(s.tun.mtu) || s.tun.mtu < 1280 || s.tun.mtu > 9000)

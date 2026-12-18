@@ -41,6 +41,7 @@ import type {
   NetworkToolchainReport,
   OverrideLayer,
   ProfileMeta,
+  PortInspection,
   ProxiesSnapshot,
   ProvenanceOrigin,
   RdapLookupReport,
@@ -290,6 +291,10 @@ export const api = {
     }>("get_local_overview_bundle"),
   inspectLocalNetwork: (force = false) =>
     invoke<LocalNetworkSnapshot>("inspect_local_network", { force }),
+  inspectPortConflict: (request: string) =>
+    invoke<PortInspection>("inspect_port_conflict", { request }),
+  releasePortConflict: (request: string, ticket: string, force: boolean) =>
+    invoke<PortInspection>("release_port_conflict", { request, ticket, force }),
   inspectLocalSockets: (force = false) =>
     invoke<SocketsSnapshot>("inspect_local_sockets", { force }),
   killLocalProcess: (pid: number) => invoke<void>("kill_local_process", { pid }),

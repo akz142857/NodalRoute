@@ -22,6 +22,7 @@ pub struct VaultPaths {
     pub recovery_ledger: PathBuf,
     pub scoring_policy_file: PathBuf,
     pub eval_history_file: PathBuf,
+    pub traffic_stats_file: PathBuf,
     pub cache_db: PathBuf,
 }
 
@@ -64,6 +65,7 @@ impl VaultPaths {
             recovery_ledger: root.join("recovery_ledger.json"),
             scoring_policy_file: root.join("scoring-policy.json"),
             eval_history_file: root.join("eval-history.json"),
+            traffic_stats_file: root.join("traffic-stats.json"),
             cache_db: run_dir.join("cache.db"),
             root,
             profiles_dir,

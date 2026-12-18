@@ -21,9 +21,10 @@ pub use network::{
     NetworkServiceProxy, ProxyConflict, RecoveryLedger, RecoveryReport, ServiceRecoveryRecord,
 };
 pub use observability::{
-    CheckStatus, ConnectionRecord, ConnectionsSnapshot, DoctorCheckItem, DoctorReport, LogEntry,
-    ProxiesSnapshot, ProxyGroupInfo, ProxyNodeInfo, RuleLabInput, RuleLabTrace, RuleSetStatus,
-    TrafficSnapshot,
+    AppTrafficBucket, CheckStatus, ConnectionRecord, ConnectionsSnapshot, DoctorCheckItem,
+    DoctorReport, LogEntry, ProxiesSnapshot, ProxyGroupInfo, ProxyNodeInfo, RuleLabInput,
+    RuleLabTrace, RuleSetStatus, TrafficAppKind, TrafficChartPoint, TrafficRange, TrafficSnapshot,
+    TrafficStatsSnapshot, TrafficTotals,
 };
 pub use probe::{
     AiEndpointProbe, AiReadinessReport, AiServiceDetailReport, AiServiceReadiness, AutoGuardConfig,

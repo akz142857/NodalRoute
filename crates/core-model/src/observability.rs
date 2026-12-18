@@ -53,6 +53,10 @@ pub struct ProxiesSnapshot {
 pub struct ConnectionRecord {
     pub id: String,
     pub host: String,
+    #[serde(default)]
+    pub source_ip: String,
+    #[serde(default)]
+    pub source_port: String,
     pub destination_ip: String,
     pub destination_port: String,
     pub network: String,
@@ -76,6 +80,65 @@ pub struct ConnectionsSnapshot {
 pub struct TrafficSnapshot {
     pub up_bytes_per_sec: u64,
     pub down_bytes_per_sec: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TrafficRange {
+    #[default]
+    Today,
+    Last7d,
+    Last30d,
+    All,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "name", rename_all = "snake_case")]
+pub enum TrafficAppKind {
+    App(String),
+    Unknown,
+    Other,
+    Unattributed,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficTotals {
+    pub upload: u64,
+    pub download: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppTrafficBucket {
+    pub kind: TrafficAppKind,
+    pub upload: u64,
+    pub download: u64,
+    pub proxy_bytes: u64,
+    pub direct_bytes: u64,
+    #[serde(default)]
+    pub connections: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficChartPoint {
+    pub key: String,
+    pub upload: u64,
+    pub download: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficStatsSnapshot {
+    pub range: TrafficRange,
+    pub lifetime: TrafficTotals,
+    pub session: TrafficTotals,
+    pub today_date: String,
+    pub today: TrafficTotals,
+    pub last_7d: TrafficTotals,
+    pub last_30d: TrafficTotals,
+    pub first_recorded_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub daily_30d: Vec<TrafficChartPoint>,
+    pub monthly: Vec<TrafficChartPoint>,
+    pub apps: Vec<AppTrafficBucket>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

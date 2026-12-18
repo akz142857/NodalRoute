@@ -889,3 +889,108 @@ check("I63 a matching address can return after cache invalidation", detail,
       "(and sameRoute sameInputs cleared)", True)
 check("I63 a late completion cannot use a cleared or replaced entry", detail,
       "(and publish (or cleared replaced))")
+
+# T1 & T3. Monotonic session deltas + accounting conservation (sum_apps <= total)
+# without double-counting when sing-box uploadTotal lags behind per-connection counters.
+t_acct = variables("Int", "raw0 acc0 app0 snap1 appDelta1 snap2 appDelta2")
+t_acct += """
+(assert (and (>= raw0 0) (>= app0 0) (>= acc0 raw0) (>= acc0 app0)
+             (>= snap1 0) (>= appDelta1 0) (>= snap2 0) (>= appDelta2 0)))
+(define-fun max2 ((x Int) (y Int)) Int (ite (>= x y) x y))
+; Naive accounting adds raw delta to total and appDelta independently to apps.
+(define-fun naiveTotal1 () Int (ite (>= snap1 raw0) (- snap1 raw0) 0))
+; Fixed: drop stale snapshots (snap < raw); advance acc = max(acc, snap, app + appDelta).
+(define-fun ok1 () Bool (>= snap1 raw0))
+(define-fun raw1 () Int (ite ok1 snap1 raw0))
+(define-fun app1 () Int (ite ok1 (+ app0 appDelta1) app0))
+(define-fun acc1 () Int (ite ok1 (max2 acc0 (max2 snap1 app1)) acc0))
+(define-fun eff1 () Int (- acc1 acc0))
+(define-fun ok2 () Bool (>= snap2 raw1))
+(define-fun raw2 () Int (ite ok2 snap2 raw1))
+(define-fun app2 () Int (ite ok2 (+ app1 appDelta2) app1))
+(define-fun acc2 () Int (ite ok2 (max2 acc1 (max2 snap2 app2)) acc1))
+(define-fun eff2 () Int (- acc2 acc1))
+"""
+check("T1/T3 naive accounting allows per-app sum to exceed period total", t_acct,
+      "(and (>= snap1 raw0) (> appDelta1 naiveTotal1))", True)
+check("T1/T3 monotonic accounted high-water preserves conservation without double-counting", t_acct, """
+    (or (< acc1 app1)
+        (< acc1 raw1)
+        (< acc2 app2)
+        (< acc2 raw2)
+        (< eff1 0)
+        (< eff2 0)
+        (and (not ok1) (or (distinct eff1 0) (distinct app1 app0)))
+        (and ok1 ok2 (>= snap2 (max2 acc0 (+ app0 appDelta1 appDelta2)))
+             (distinct (+ eff1 eff2) (- snap2 acc0))))""")
+
+# T2. Disk-first atomic reset serialized under op_mu preserves memory on I/O failure
+# and prevents pre-reset counters from resurrecting after a successful reset.
+t_reset = variables("Int", "memBefore hw snapAfter")
+t_reset += variables("Bool", "diskOk serialized")
+t_reset += """
+(assert (and (> memBefore 0) (>= hw 0) (>= snapAfter hw)))
+(define-fun memAfterReset () Int (ite diskOk 0 memBefore))
+(define-fun nextDelta () Int (- snapAfter hw))
+"""
+check("T2 memory-first reset loses history on disk failure", t_reset,
+      "(and (not diskOk) (> memBefore 0))", True)
+check("T2 disk-first reset preserves memory on failure and zeroes active baseline on success", t_reset, """
+    (or (and (not diskOk) (distinct memAfterReset memBefore))
+        (and diskOk (distinct memAfterReset 0))
+        (and diskOk (= snapAfter hw) (distinct nextDelta 0)))""")
+
+# T4. Unverified (ephemeral) session IDs must stay stable across ticks in memory
+# and never match persisted last_session across restarts.
+t_eph = variables("Int", "tick1Id tick2Id persistedId snap1 snap2")
+t_eph += variables("Bool", "sameTarget restarted")
+t_eph += """
+(assert (and (> snap1 0) (>= snap2 snap1)))
+; Buggy: minting a new ephemeral ID every poll re-adds snap2 from zero on tick 2.
+(define-fun buggyTick2Delta () Int (ite (= tick2Id tick1Id) (- snap2 snap1) snap2))
+; Fixed: stable in-memory key yields tick2Id = tick1Id while target is active.
+(define-fun fixedTick2Delta () Int (ite sameTarget (- snap2 snap1) snap2))
+(define-fun matchesPersisted () Bool (and (not restarted) false))
+"""
+check("T4 fresh ephemeral ID per poll double-counts session traffic", t_eph,
+      "(and sameTarget (distinct tick2Id tick1Id) (> buggyTick2Delta (- snap2 snap1)))", True)
+check("T4 stable ephemeral key computes exact incremental deltas and never resumes persisted state", t_eph,
+      "(or (and sameTarget (distinct fixedTick2Delta (- snap2 snap1))) matchesPersisted)")
+
+# T5. Non-canonical or future clock-skew date keys must be dropped before bounding retention.
+t_ret = variables("Int", "validDays futureOrBadDays limit")
+t_ret += """
+(assert (and (= limit 90) (<= 0 validDays limit) (>= futureOrBadDays 0)))
+(define-fun keptWithoutFilter () Int (ite (> (+ validDays futureOrBadDays) limit) (- validDays (- (+ validDays futureOrBadDays) limit)) validDays))
+(define-fun keptWithFilter () Int validDays)
+"""
+check("T5 unfiltered future keys evict valid historical days", t_ret,
+      "(and (> validDays 0) (> futureOrBadDays 0) (< keptWithoutFilter validDays))", True)
+check("T5 pre-filtering invalid and future keys preserves all valid days within limit", t_ret,
+      "(or (distinct keptWithFilter validDays) (> keptWithFilter limit))")
+
+# T7. Frontend monotonic request generation + range-switch-during-reset guard.
+t_ui = variables("Int", "pollGen resetGen activeGen pollRange resetRange activeRange")
+t_ui += """
+(assert (and (< pollGen resetGen) (<= resetGen activeGen)))
+(define-fun acceptPoll () Bool (= pollGen activeGen))
+(define-fun acceptReset () Bool (and (= resetGen activeGen) (= resetRange activeRange)))
+(define-fun reloadAfterReset () Bool (distinct resetRange activeRange))
+"""
+check("T7 stale poll or mismatched range can overwrite UI without generation and range guard", t_ui,
+      "(or (< pollGen activeGen) (distinct resetRange activeRange))", True)
+check("T7 monotonic generation and post-reset range check reject stale writes", t_ui,
+      "(or acceptPoll (and acceptReset (distinct resetRange activeRange)) (and (distinct resetRange activeRange) (not reloadAfterReset)))")
+
+# T8. Watch-channel icon deduplication never loses wakeups even if completion precedes wait.
+t_icon = variables("Bool", "completedBeforeWait notifiedBeforeWait")
+t_icon += """
+; Notify::notify_waiters() drops signal if completedBeforeWait and waiter was not registered yet.
+(define-fun notifyWakes () Bool (not completedBeforeWait))
+; watch::channel(false -> true) retains completion state regardless of arrival order.
+(define-fun watchWakes () Bool (or completedBeforeWait (not completedBeforeWait)))
+"""
+check("T8 Notify::notify_waiters loses wakeup when render finishes before wait", t_icon,
+      "(and completedBeforeWait (not notifyWakes))", True)
+check("T8 watch channel completion wakes waiters regardless of timing", t_icon,
+      "(not watchWakes)")

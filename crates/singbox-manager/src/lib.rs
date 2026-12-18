@@ -3,7 +3,7 @@ pub mod kernel_registry;
 pub mod process_guard;
 pub mod telemetry;
 
-pub use clash_api::ClashApiClient;
+pub use clash_api::{ClashApiClient, TrafficConnSample, TrafficConnectionsSample};
 pub use kernel_registry::{
     check_latest_singbox_release, download_and_install_singbox, inspect_kernel_binary,
 };

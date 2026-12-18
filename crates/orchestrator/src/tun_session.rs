@@ -489,6 +489,7 @@ impl Orchestrator {
         resume_proxy: bool,
         stop: impl FnOnce() -> RouteResult<()> + Send + 'static,
     ) -> RouteResult<RuntimeSnapshot> {
+        self.capture_final_traffic_fast().await;
         // A cancelled authorization must leave the existing route and ledger intact.
         tokio::task::spawn_blocking(stop).await.map_err(|e| {
             RouteError::new(

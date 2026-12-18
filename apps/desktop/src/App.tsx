@@ -1171,7 +1171,7 @@ export default function App() {
             )}
 
             {visitedTabs.traffic && (
-              <div className={nav === "traffic" ? "h-full min-w-0 px-6 pt-2 pb-4" : "hidden"}>
+              <div className={nav === "traffic" ? pageScrollClass : "hidden"}>
                 <TrafficPage
                   visible={nav === "traffic" && windowVisible && !settingsOpen}
                   running={!!connectionSession}

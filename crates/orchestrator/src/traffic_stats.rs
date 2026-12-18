@@ -24,8 +24,7 @@ const POLL_TIMEOUT: Duration = Duration::from_millis(1200);
 const FAST_CAPTURE_TIMEOUT: Duration = Duration::from_millis(250);
 const EXIT_FLUSH_TIMEOUT: Duration = Duration::from_millis(400);
 
-const MAX_DAILY_RETENTION: usize = 90;
-const MAX_MONTHLY_RETENTION: usize = 240;
+const MAX_DAILY_RETENTION: usize = 30;
 const MAX_LIFETIME_APPS: usize = 200;
 const MAX_DAILY_APPS: usize = 100;
 const MAX_SEEN_CONNS: usize = 20_000;
@@ -144,7 +143,7 @@ struct SessionHighWater {
     download_total: u64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct StoredAppTotals {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bundle_path: Option<String>,
@@ -196,6 +195,11 @@ impl StoredAppTotals {
     }
 
     fn merge_from(&mut self, other: &StoredAppTotals) {
+        if self.bundle_path.is_none()
+            && let Some(bp) = &other.bundle_path
+        {
+            self.bundle_path = Some(bp.clone());
+        }
         self.upload = self.upload.saturating_add(other.upload);
         self.download = self.download.saturating_add(other.download);
         self.proxy_bytes = self.proxy_bytes.saturating_add(other.proxy_bytes);
@@ -216,7 +220,7 @@ impl StoredAppTotals {
 }
 
 /// Disjoint storage for real application names vs. synthetic buckets (Invariant T6).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct StoredAppGroup {
     #[serde(default)]
     named: BTreeMap<String, StoredAppTotals>,
@@ -938,9 +942,9 @@ fn record_app_delta(
         .add_delta(app, bundle_path, d_up, d_down, direct, count_conn);
 }
 
-/// Drops invalid/non-canonical/future clock-skew keys before enforcing daily and monthly bounds (Invariant T5).
+/// Drops invalid/non-canonical/future clock-skew keys and purges all data older than
+/// `MAX_DAILY_RETENTION` (30 days) from daily, monthly, totals, and app ledgers (Invariant T5).
 fn compact_ledger(ledger: &mut PersistedTrafficLedger, today: NaiveDate) -> bool {
-    let today_month = today.format("%Y-%m").to_string();
     let mut changed = false;
 
     let orig_daily = ledger.daily.len();
@@ -951,42 +955,20 @@ fn compact_ledger(ledger: &mut PersistedTrafficLedger, today: NaiveDate) -> bool
     });
     changed |= ledger.daily.len() != orig_daily;
 
-    let orig_monthly = ledger.monthly.len();
-    ledger.monthly.retain(|month, _| {
-        month.len() == 7
-            && NaiveDate::parse_from_str(&format!("{month}-01"), "%Y-%m-%d")
-                .is_ok_and(|d| d.format("%Y-%m").to_string() == *month)
-            && month.as_str() <= today_month.as_str()
-    });
-    changed |= ledger.monthly.len() != orig_monthly;
-
     let cutoff = (today - chrono::Duration::days((MAX_DAILY_RETENTION as i64) - 1))
         .format("%Y-%m-%d")
         .to_string();
-    let expired: Vec<String> = ledger
-        .daily
-        .keys()
-        .filter(|k| k.as_str() < cutoff.as_str())
-        .cloned()
-        .collect();
-    for key in expired {
-        if let Some(bucket) = ledger.daily.remove(&key) {
-            changed = true;
-            let entry = ledger.monthly.entry(key[..7].to_owned()).or_default();
-            entry.upload = entry.upload.saturating_add(bucket.upload);
-            entry.download = entry.download.saturating_add(bucket.download);
-        }
-    }
+    let before_expiry = ledger.daily.len();
+    ledger.daily.retain(|k, _| k.as_str() >= cutoff.as_str());
+    changed |= ledger.daily.len() != before_expiry;
     while ledger.daily.len() > MAX_DAILY_RETENTION {
-        if let Some((oldest, bucket)) = ledger.daily.pop_first() {
-            changed = true;
-            let entry = ledger.monthly.entry(oldest[..7].to_owned()).or_default();
-            entry.upload = entry.upload.saturating_add(bucket.upload);
-            entry.download = entry.download.saturating_add(bucket.download);
-        }
+        ledger.daily.pop_first();
+        changed = true;
     }
-    while ledger.monthly.len() > MAX_MONTHLY_RETENTION {
-        ledger.monthly.pop_first();
+
+    // Strict 30-day cap: never persist rolled-up monthly totals beyond the daily window.
+    if !ledger.monthly.is_empty() {
+        ledger.monthly.clear();
         changed = true;
     }
 
@@ -995,9 +977,66 @@ fn compact_ledger(ledger: &mut PersistedTrafficLedger, today: NaiveDate) -> bool
         bucket.apps.cap_named(MAX_DAILY_APPS);
         changed |= bucket.apps.named.len() != before;
     }
-    let before = ledger.lifetime_apps.named.len();
-    ledger.lifetime_apps.cap_named(MAX_LIFETIME_APPS);
-    changed |= ledger.lifetime_apps.named.len() != before;
+
+    let mut totals_30d = TrafficTotals::default();
+    let mut apps_30d = StoredAppGroup::default();
+    for bucket in ledger.daily.values() {
+        totals_30d.upload = totals_30d.upload.saturating_add(bucket.upload);
+        totals_30d.download = totals_30d.download.saturating_add(bucket.download);
+        for (name, stats) in &bucket.apps.named {
+            apps_30d
+                .named
+                .entry(name.clone())
+                .or_default()
+                .merge_from(stats);
+        }
+        apps_30d.unknown.merge_from(&bucket.apps.unknown);
+        apps_30d.other.merge_from(&bucket.apps.other);
+    }
+    apps_30d.cap_named(MAX_LIFETIME_APPS);
+
+    if ledger.lifetime != totals_30d {
+        ledger.lifetime = totals_30d;
+        changed = true;
+    }
+    if ledger.lifetime_apps != apps_30d {
+        ledger.lifetime_apps = apps_30d;
+        changed = true;
+    }
+
+    match ledger.daily.keys().next() {
+        None => {
+            if ledger.first_recorded_at.is_some() {
+                ledger.first_recorded_at = None;
+                changed = true;
+            }
+        }
+        Some(oldest_day) => {
+            let needs_clamp = match ledger.first_recorded_at.as_deref() {
+                None => true,
+                Some(raw) => {
+                    let recorded_day = if raw.len() == 10 {
+                        NaiveDate::parse_from_str(raw, "%Y-%m-%d").ok()
+                    } else {
+                        DateTime::parse_from_rfc3339(raw)
+                            .ok()
+                            .map(|dt| dt.with_timezone(&Local).date_naive())
+                    };
+                    match recorded_day {
+                        None => true,
+                        Some(d) => {
+                            let s = d.format("%Y-%m-%d").to_string();
+                            s.as_str() < oldest_day.as_str() || d > today
+                        }
+                    }
+                }
+            };
+            if needs_clamp {
+                ledger.first_recorded_at = Some(oldest_day.clone());
+                changed = true;
+            }
+        }
+    }
 
     changed
 }
@@ -1009,42 +1048,50 @@ fn build_snapshot(
     range: TrafficRange,
 ) -> TrafficStatsSnapshot {
     let today_str = today.format("%Y-%m-%d").to_string();
+    let d3_cutoff = (today - chrono::Duration::days(2))
+        .format("%Y-%m-%d")
+        .to_string();
     let d7_cutoff = (today - chrono::Duration::days(6))
         .format("%Y-%m-%d")
         .to_string();
-    let d30_cutoff = (today - chrono::Duration::days(29))
+    let d14_cutoff = (today - chrono::Duration::days(13))
+        .format("%Y-%m-%d")
+        .to_string();
+    let d30_cutoff = (today - chrono::Duration::days((MAX_DAILY_RETENTION as i64) - 1))
         .format("%Y-%m-%d")
         .to_string();
 
     let mut today_totals = TrafficTotals::default();
+    let mut last_3d = TrafficTotals::default();
     let mut last_7d = TrafficTotals::default();
+    let mut last_14d = TrafficTotals::default();
     let mut last_30d = TrafficTotals::default();
-    let mut by_month: BTreeMap<String, TrafficTotals> = ledger.monthly.clone();
 
     for (date, bucket) in &ledger.daily {
-        if date.as_str() > today_str.as_str() {
+        if date.as_str() < d30_cutoff.as_str() || date.as_str() > today_str.as_str() {
             continue;
         }
+        last_30d.upload = last_30d.upload.saturating_add(bucket.upload);
+        last_30d.download = last_30d.download.saturating_add(bucket.download);
         if date == &today_str {
             today_totals.upload = bucket.upload;
             today_totals.download = bucket.download;
+        }
+        if date.as_str() >= d3_cutoff.as_str() {
+            last_3d.upload = last_3d.upload.saturating_add(bucket.upload);
+            last_3d.download = last_3d.download.saturating_add(bucket.download);
         }
         if date.as_str() >= d7_cutoff.as_str() {
             last_7d.upload = last_7d.upload.saturating_add(bucket.upload);
             last_7d.download = last_7d.download.saturating_add(bucket.download);
         }
-        if date.as_str() >= d30_cutoff.as_str() {
-            last_30d.upload = last_30d.upload.saturating_add(bucket.upload);
-            last_30d.download = last_30d.download.saturating_add(bucket.download);
-        }
-        if date.len() >= 7 {
-            let entry = by_month.entry(date[..7].to_owned()).or_default();
-            entry.upload = entry.upload.saturating_add(bucket.upload);
-            entry.download = entry.download.saturating_add(bucket.download);
+        if date.as_str() >= d14_cutoff.as_str() {
+            last_14d.upload = last_14d.upload.saturating_add(bucket.upload);
+            last_14d.download = last_14d.download.saturating_add(bucket.download);
         }
     }
 
-    let daily_30d = (0..30)
+    let daily_30d = (0..MAX_DAILY_RETENTION as i64)
         .rev()
         .map(|offset| {
             let key = (today - chrono::Duration::days(offset))
@@ -1062,23 +1109,8 @@ fn build_snapshot(
         })
         .collect();
 
-    let monthly_all: Vec<TrafficChartPoint> = by_month
-        .into_iter()
-        .map(|(key, t)| TrafficChartPoint {
-            key,
-            upload: t.upload,
-            download: t.download,
-        })
-        .collect();
-    let monthly = if monthly_all.len() > 12 {
-        monthly_all[monthly_all.len() - 12..].to_vec()
-    } else {
-        monthly_all
-    };
-
     let empty_group = StoredAppGroup::default();
     let apps = match range {
-        TrafficRange::All => materialize_apps(&ledger.lifetime_apps, &ledger.lifetime),
         TrafficRange::Today => {
             let group = ledger
                 .daily
@@ -1086,11 +1118,17 @@ fn build_snapshot(
                 .map_or(&empty_group, |d| &d.apps);
             materialize_apps(group, &today_totals)
         }
-        TrafficRange::Last7d | TrafficRange::Last30d => {
-            let (cutoff, totals) = if range == TrafficRange::Last7d {
-                (&d7_cutoff, &last_7d)
-            } else {
-                (&d30_cutoff, &last_30d)
+        TrafficRange::Last3d
+        | TrafficRange::Last7d
+        | TrafficRange::Last14d
+        | TrafficRange::Last30d
+        | TrafficRange::All => {
+            let (cutoff, totals) = match range {
+                TrafficRange::Last3d => (&d3_cutoff, &last_3d),
+                TrafficRange::Last7d => (&d7_cutoff, &last_7d),
+                TrafficRange::Last14d => (&d14_cutoff, &last_14d),
+                TrafficRange::Last30d | TrafficRange::All => (&d30_cutoff, &last_30d),
+                TrafficRange::Today => unreachable!(),
             };
             let mut merged = StoredAppGroup::default();
             for (date, bucket) in &ledger.daily {
@@ -1112,16 +1150,18 @@ fn build_snapshot(
 
     TrafficStatsSnapshot {
         range,
-        lifetime: ledger.lifetime.clone(),
+        lifetime: last_30d.clone(),
         session: session.clone(),
         today_date: today_str,
         today: today_totals,
+        last_3d,
         last_7d,
+        last_14d,
         last_30d,
         first_recorded_at: ledger.first_recorded_at.clone(),
         updated_at: ledger.updated_at.clone(),
         daily_30d,
-        monthly,
+        monthly: Vec::new(),
         apps,
     }
 }
@@ -2068,9 +2108,129 @@ mod tests {
         assert!(!ledger.daily.contains_key("2099-01-01"));
         assert!(!ledger.daily.contains_key("20-1-1"));
         assert!(!ledger.daily.contains_key("2026-1-5"));
-        assert!(!ledger.monthly.contains_key("2099-01"));
+        assert!(ledger.monthly.is_empty());
         assert_eq!(ledger.daily.len(), MAX_DAILY_RETENTION);
         assert!(ledger.daily.contains_key("2026-12-18"));
+        assert_eq!(
+            ledger.lifetime,
+            TrafficTotals {
+                upload: (MAX_DAILY_RETENTION as u64) * 10,
+                download: (MAX_DAILY_RETENTION as u64) * 20,
+            }
+        );
+    }
+
+    #[test]
+    fn retention_strictly_purges_records_older_than_30_days() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+        let expired_day = (today - chrono::Duration::days(MAX_DAILY_RETENTION as i64))
+            .format("%Y-%m-%d")
+            .to_string();
+        let oldest_kept = (today - chrono::Duration::days((MAX_DAILY_RETENTION as i64) - 1))
+            .format("%Y-%m-%d")
+            .to_string();
+
+        let mut ledger = PersistedTrafficLedger {
+            version: SCHEMA_VERSION,
+            first_recorded_at: Some(format!("{expired_day}T08:00:00Z")),
+            lifetime: TrafficTotals {
+                upload: 500,
+                download: 700,
+            },
+            ..Default::default()
+        };
+        ledger.monthly.insert(
+            "2025-01".into(),
+            TrafficTotals {
+                upload: 9999,
+                download: 9999,
+            },
+        );
+        let mut old_apps = StoredAppGroup::default();
+        old_apps.add_delta(Some("OldApp"), None, 400, 500, false, true);
+        ledger.daily.insert(
+            expired_day.clone(),
+            StoredDailyBucket {
+                upload: 400,
+                download: 500,
+                apps: old_apps.clone(),
+            },
+        );
+        let mut kept_apps = StoredAppGroup::default();
+        kept_apps.add_delta(
+            Some("Safari"),
+            Some("/Applications/Safari.app"),
+            100,
+            200,
+            false,
+            true,
+        );
+        ledger.daily.insert(
+            oldest_kept.clone(),
+            StoredDailyBucket {
+                upload: 100,
+                download: 200,
+                apps: kept_apps,
+            },
+        );
+        ledger.lifetime_apps = old_apps;
+
+        assert!(compact_ledger(&mut ledger, today));
+        assert!(!ledger.daily.contains_key(&expired_day));
+        assert!(ledger.daily.contains_key(&oldest_kept));
+        assert!(ledger.monthly.is_empty());
+        assert_eq!(
+            ledger.lifetime,
+            TrafficTotals {
+                upload: 100,
+                download: 200
+            }
+        );
+        assert!(!ledger.lifetime_apps.named.contains_key("OldApp"));
+        assert_eq!(
+            ledger
+                .lifetime_apps
+                .named
+                .get("Safari")
+                .and_then(|s| s.bundle_path.as_deref()),
+            Some("/Applications/Safari.app")
+        );
+        assert_eq!(ledger.first_recorded_at.as_deref(), Some(oldest_kept.as_str()));
+
+        let snap = build_snapshot(&ledger, &TrafficTotals::default(), today, TrafficRange::All);
+        assert_eq!(
+            snap.lifetime,
+            TrafficTotals {
+                upload: 100,
+                download: 200
+            }
+        );
+        assert!(snap.monthly.is_empty());
+        assert_eq!(snap.apps.len(), 1);
+        assert_eq!(snap.apps[0].kind, TrafficAppKind::App("Safari".into()));
+
+        // Verify 3-day and 14-day boundaries: day -2/-13 included, day -3/-14 excluded.
+        // Note `oldest_kept` (day -29) already contributes (100, 200) to `last_30d`.
+        let d2 = (today - chrono::Duration::days(2)).format("%Y-%m-%d").to_string();
+        let d3 = (today - chrono::Duration::days(3)).format("%Y-%m-%d").to_string();
+        let d13 = (today - chrono::Duration::days(13)).format("%Y-%m-%d").to_string();
+        let d14 = (today - chrono::Duration::days(14)).format("%Y-%m-%d").to_string();
+        for (day, up, down) in [(d2, 10, 20), (d3, 15, 25), (d13, 30, 40), (d14, 70, 80)] {
+            ledger.daily.insert(
+                day,
+                StoredDailyBucket {
+                    upload: up,
+                    download: down,
+                    apps: StoredAppGroup::default(),
+                },
+            );
+        }
+        let snap3 = build_snapshot(&ledger, &TrafficTotals::default(), today, TrafficRange::Last3d);
+        assert_eq!(snap3.last_3d, TrafficTotals { upload: 10, download: 20 });
+        assert_eq!(snap3.last_7d, TrafficTotals { upload: 25, download: 45 });
+        let snap14 = build_snapshot(&ledger, &TrafficTotals::default(), today, TrafficRange::Last14d);
+        assert_eq!(snap14.last_14d, TrafficTotals { upload: 55, download: 85 });
+        assert_eq!(snap14.last_30d, TrafficTotals { upload: 225, download: 365 });
     }
 
     #[tokio::test]

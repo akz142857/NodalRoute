@@ -245,7 +245,7 @@ export interface ConnectionsSnapshot {
   connections: ConnectionRecord[];
 }
 
-export type TrafficRange = "today" | "last_7d" | "last_30d" | "all";
+export type TrafficRange = "today" | "last_3d" | "last_7d" | "last_14d" | "last_30d" | "all";
 
 export type TrafficAppKind =
   | { kind: "app"; name: string }
@@ -279,7 +279,9 @@ export interface TrafficStatsSnapshot {
   session: TrafficTotals;
   today_date: string;
   today: TrafficTotals;
+  last_3d: TrafficTotals;
   last_7d: TrafficTotals;
+  last_14d: TrafficTotals;
   last_30d: TrafficTotals;
   first_recorded_at: string | null;
   updated_at: string | null;

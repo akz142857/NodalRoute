@@ -87,7 +87,13 @@ pub struct TrafficSnapshot {
 pub enum TrafficRange {
     #[default]
     Today,
+    #[serde(rename = "last_3d", alias = "last3d")]
+    Last3d,
+    #[serde(rename = "last_7d", alias = "last7d")]
     Last7d,
+    #[serde(rename = "last_14d", alias = "last14d")]
+    Last14d,
+    #[serde(rename = "last_30d", alias = "last30d")]
     Last30d,
     All,
 }
@@ -132,7 +138,11 @@ pub struct TrafficStatsSnapshot {
     pub session: TrafficTotals,
     pub today_date: String,
     pub today: TrafficTotals,
+    #[serde(default)]
+    pub last_3d: TrafficTotals,
     pub last_7d: TrafficTotals,
+    #[serde(default)]
+    pub last_14d: TrafficTotals,
     pub last_30d: TrafficTotals,
     pub first_recorded_at: Option<String>,
     pub updated_at: Option<String>,

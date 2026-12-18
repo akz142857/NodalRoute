@@ -1810,8 +1810,11 @@ fn main() {
                 let _global_auto = o_init.spawn_global_auto();
                 let _sh_patrol = o_init.spawn_self_hosted_patrol_scheduler();
                 let _traffic = o_init.spawn_traffic_monitor();
-                if !cfg!(debug_assertions) && o_init.get_settings().await.check_app_updates_on_startup {
-                    let _ = updates::check(&update_app, true).await;
+                if !cfg!(debug_assertions) {
+                    if o_init.get_settings().await.check_app_updates_on_startup {
+                        let _ = updates::check(&update_app, true).await;
+                    }
+                    let _app_upd = updates::spawn_periodic_checker(update_app, o_init.clone());
                 }
             });
 

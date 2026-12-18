@@ -1271,7 +1271,7 @@ def check_app_updates(page, capture):
     expect(panel.get_by_role("button", name="前往全局概览")).to_be_visible()
     page.evaluate("publish('snapshot',{...snap,revision:5})")
     expect(install).to_be_enabled()
-    panel.get_by_role("switch", name="启动时检查应用更新").click()
+    panel.get_by_role("switch", name="自动检查应用更新").click()
     expect(install).to_be_disabled()
     panel.get_by_role("button", name="保存设置").click()
     expect(install).to_be_enabled()

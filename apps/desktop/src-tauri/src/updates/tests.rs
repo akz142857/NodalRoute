@@ -103,6 +103,77 @@ fn concurrent_checks_do_not_replace_a_download_or_install() {
 }
 
 #[test]
+fn periodic_background_check_is_non_disruptive_and_respects_revisions() {
+    assert_eq!(CHECK_INTERVAL, Duration::from_secs(5 * 60));
+
+    let client = updater(
+        "1.1.0",
+        Path::new("/tmp/NodalRoute.app/Contents/MacOS/NodalRoute"),
+        None,
+    );
+    #[cfg(windows)]
+    let url = format!(
+        "{}/download/v1.2.0/NodalRoute_1.2.0_x64-setup.exe",
+        source::RELEASES
+    );
+    #[cfg(not(windows))]
+    let url = format!("{}/download/v1.2.0/NodalRoute.app.tar.gz", source::RELEASES);
+    let entry = json!({"url": url, "signature": "placeholder"});
+    let manifest = json!({
+        "version": "1.2.0",
+        "notes": "Bug fixes",
+        "platforms": {
+            "darwin-aarch64": entry,
+            "darwin-x86_64": entry,
+            "windows-x86_64": entry
+        }
+    });
+    let update = source::select(&client, &serde_json::to_vec(&manifest).unwrap())
+        .unwrap()
+        .unwrap();
+
+    let mut s = Session::default();
+    let rev = s.begin_background_check().unwrap();
+    // Overlapping background checks are rejected and phase does not flicker to Checking.
+    assert!(s.begin_background_check().is_none());
+    assert_eq!(s.status.phase, Phase::Idle);
+
+    // Discovers available update cleanly.
+    assert!(s.finish_background_check(rev, Ok(Some(update.clone()))));
+    s.status.revision += 1;
+    assert_eq!(s.status.phase, Phase::Available);
+    assert_eq!(s.status.version.as_deref(), Some("1.2.0"));
+    assert_eq!(s.status.error, None);
+
+    // Transient network failure does not wipe Available or flash an error.
+    let rev = s.begin_background_check().unwrap();
+    assert!(!s.finish_background_check(rev, Err(Failure::Network)));
+    assert_eq!(s.status.phase, Phase::Available);
+    assert_eq!(s.status.version.as_deref(), Some("1.2.0"));
+    assert_eq!(s.status.error, None);
+
+    // Stale background completion is discarded if revision changed while in flight.
+    let rev = s.begin_background_check().unwrap();
+    s.status.revision += 1;
+    assert!(!s.finish_background_check(rev, Ok(None)));
+    assert_eq!(s.status.phase, Phase::Available);
+    assert_eq!(s.status.version.as_deref(), Some("1.2.0"));
+
+    // Never runs during active download, verification, ready, or installation phases.
+    for phase in [
+        Phase::Checking,
+        Phase::Downloading,
+        Phase::Verifying,
+        Phase::Ready,
+        Phase::Installing,
+        Phase::Installed,
+    ] {
+        s.transition(phase, None);
+        assert!(s.begin_background_check().is_none());
+    }
+}
+
+#[test]
 fn cancellation_at_last_chunk_discards_payload_and_allows_retry() {
     let mut session = Session::default();
     session.transition(Phase::Downloading, None);

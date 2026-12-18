@@ -38,8 +38,19 @@ impl Orchestrator {
     /// clash_api + random secret, rolls back on failure, and reconciles active system proxy port.
     pub async fn start_or_reload_profile(&self, profile_id: &str) -> RouteResult<RuntimeSnapshot> {
         let _op = self.op_lock.lock().await;
-
-        self.start_profile_locked(profile_id).await
+        let pending = self.data.write().await.pending_resume.take();
+        let result = self.start_profile_locked(profile_id).await;
+        match (result, pending) {
+            // Retrying after a launch-time port conflict finishes that launch.
+            (Ok(started), Some(session)) if session.profile_id == profile_id => {
+                Ok(self.resume_after_start(started, session).await)
+            }
+            (Err(err), Some(session)) if launch::port_in_use(&err) => {
+                self.data.write().await.pending_resume = Some(session);
+                Err(err)
+            }
+            (result, _) => result,
+        }
     }
 
     pub(super) async fn start_profile_locked(
@@ -519,6 +530,7 @@ impl Orchestrator {
 
     pub async fn stop_kernel(&self) -> RouteResult<RuntimeSnapshot> {
         let _op = self.op_lock.lock().await;
+        self.data.write().await.pending_resume = None;
         let restore = self.restore_proxy_locked().await.map(|_| ());
         self.finish_kernel_stop_locked(restore).await
     }

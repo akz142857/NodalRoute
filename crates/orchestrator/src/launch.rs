@@ -68,7 +68,43 @@ pub(super) fn take_session(data: &OrchestratorData) -> Option<Session> {
     saved.ok().flatten().filter(|_| enabled(data))
 }
 
+pub(super) fn port_in_use(err: &RouteError) -> bool {
+    err.stage == FailureStage::MixedPortInUse
+}
+
+/// How long launch waits for a quitting NodalRoute process to free the port.
+const PORT_RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 impl Orchestrator {
+    /// Caller holds op_lock. Returns true once the configured port can be bound.
+    pub(super) async fn wait_for_mixed_port(&self) -> bool {
+        let (port, lan) = {
+            let data = self.data.read().await;
+            (data.state.settings.mixed_port, data.state.settings.allow_lan)
+        };
+        let until = std::time::Instant::now() + PORT_RELEASE_WAIT;
+        loop {
+            match self.check_or_recover_port(port, lan).await {
+                Ok(()) => return true,
+                Err(err) if !port_in_use(&err) => return false,
+                Err(_) if std::time::Instant::now() >= until => return false,
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
+            }
+        }
+    }
+
+    pub(super) async fn resume_after_start(
+        &self,
+        started: RuntimeSnapshot,
+        session: Session,
+    ) -> RuntimeSnapshot {
+        if matches!(started.system_proxy, SystemProxyState::Disabled) && started.kernel_ready {
+            self.resume_traffic_locked(session).await
+        } else {
+            started
+        }
+    }
+
     pub(super) async fn resume_traffic_locked(&self, session: Session) -> RuntimeSnapshot {
         // Restore the ordinary proxy first. It remains available if the user
         // cancels the administrator prompt or the Tailscale check fails.
@@ -120,11 +156,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn launch_waits_for_a_quitting_process_to_free_the_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = VaultPaths::from_root(dir.path().to_owned()).unwrap();
+        let app = Orchestrator::open_with_paths(paths).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        app.data.write().await.state.settings.mixed_port = port;
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            drop(listener);
+        });
+        let begun = std::time::Instant::now();
+        assert!(app.wait_for_mixed_port().await);
+        assert!(begun.elapsed() >= std::time::Duration::from_millis(500));
+        release.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn fresh_vault_defaults_on_but_legacy_vault_keeps_opt_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = VaultPaths::from_root(dir.path().to_owned()).unwrap();
+        let app = Orchestrator::open_with_paths(paths.clone()).unwrap();
+        assert!(app.is_first_run() && paths.settings_file.exists());
+        let s = app.get_settings().await;
+        assert!(s.auto_start_kernel && s.resume_traffic_on_launch && s.auto_restore_on_exit);
+        let raw = r#"{"outbounds":[{"type":"direct","tag":"direct"}]}"#;
+        app.import_profile_text("p".into(), raw.into(), None).await.unwrap();
+        drop(app);
+        assert!(!Orchestrator::open_with_paths(paths.clone()).unwrap().is_first_run());
+
+        // An older vault with profiles but no settings file must not opt in on upgrade.
+        std::fs::remove_file(&paths.settings_file).unwrap();
+        let legacy = Orchestrator::open_with_paths(paths).unwrap();
+        let s = legacy.get_settings().await;
+        assert!(!legacy.is_first_run() && !s.auto_start_kernel && !s.resume_traffic_on_launch);
+    }
+
+    #[tokio::test]
     async fn only_explicit_opt_in_resumes_a_healthy_tun_once() {
         let dir = tempfile::tempdir().unwrap();
         let paths = VaultPaths::from_root(dir.path().to_owned()).unwrap();
         let app = Orchestrator::open_with_paths(paths).unwrap();
         let mut data = app.data.write().await;
+        data.state.settings.auto_start_kernel = false;
+        data.state.settings.resume_traffic_on_launch = false;
         data.snapshot.active_profile_id = Some("selected".into());
         data.snapshot.tun = TunState::Active {
             pid: Some(1),

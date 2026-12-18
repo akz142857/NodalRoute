@@ -135,6 +135,8 @@ struct OrchestratorData {
     service_detail_cache: service_detail::DetailCache,
     local_cache: LocalTelemetryCache,
     port_ticket: Option<port_conflict::Ticket>,
+    /// Last quit's takeover intent, kept when the launch start lost the port race.
+    pending_resume: Option<launch::Session>,
     last_applied_ssid: Option<String>,
     self_hosted_records: Vec<core_model::SelfHostedNodeRecord>,
     self_hosted_patrol: self_hosted::patrol::SelfHostedPatrolStore,
@@ -288,6 +290,7 @@ pub struct Orchestrator {
     eval_trigger: Arc<Notify>,
     browser_check: privacy::PendingCheck,
     traffic: Arc<traffic_stats::TrafficTracker>,
+    first_run: bool,
     self_hosted: Arc<self_hosted::SelfHostedRuntime>,
 }
 
@@ -319,7 +322,17 @@ impl Orchestrator {
         }
         let overrides: Vec<OverrideLayer> = vault::load_json_or_default(&paths.overrides_index)?;
         let kernels: Vec<KernelVersionRecord> = vault::load_json_or_default(&paths.kernels_index)?;
+        let settings_missing = !paths.settings_file.try_exists().unwrap_or(true);
+        let first_run = settings_missing && profiles.is_empty();
         let mut settings: AppSettings = vault::load_json_or_default(&paths.settings_file)?;
+        if first_run {
+            // Persist fresh-install defaults so later launches never repeat first-run setup.
+            vault::save_json_atomic(&paths.settings_file, &settings)?;
+        } else if settings_missing {
+            // Vaults from before launch defaults were on keep their previous opt-out.
+            settings.auto_start_kernel = false;
+            settings.resume_traffic_on_launch = false;
+        }
         settings
             .link_monitor_enabled
             .get_or_insert(settings.auto_eval_interval_mins > 0);
@@ -406,6 +419,7 @@ impl Orchestrator {
             service_detail_cache: Default::default(),
             local_cache: LocalTelemetryCache::default(),
             port_ticket: None,
+            pending_resume: None,
             last_applied_ssid: None,
             self_hosted_records,
             self_hosted_patrol,
@@ -438,6 +452,7 @@ impl Orchestrator {
             eval_trigger: Arc::new(Notify::new()),
             browser_check: Default::default(),
             traffic,
+            first_run,
             self_hosted: Arc::new(self_hosted::SelfHostedRuntime::default()),
         })
     }
@@ -804,14 +819,25 @@ impl Orchestrator {
         }
 
         if let Some(pid) = maybe_auto_profile {
-            if let Ok(started) = self.start_profile_locked(&pid).await {
-                if let Some(session) = resume
-                    && matches!(started.system_proxy, SystemProxyState::Disabled)
-                    && started.kernel_ready
-                {
-                    return Ok(self.resume_traffic_locked(session).await);
+            let mut started = self.start_profile_locked(&pid).await;
+            // A previous NodalRoute process may still be releasing the port.
+            if started.as_ref().is_err_and(launch::port_in_use) && self.wait_for_mixed_port().await {
+                started = self.start_profile_locked(&pid).await;
+            }
+            match started {
+                Ok(started) => {
+                    if let Some(session) = resume {
+                        return Ok(self.resume_after_start(started, session).await);
+                    }
+                    return Ok(started);
                 }
-                return Ok(started);
+                Err(err) => {
+                    if launch::port_in_use(&err)
+                        && let Some(session) = resume.filter(|s| s.profile_id == pid)
+                    {
+                        self.data.write().await.pending_resume = Some(session);
+                    }
+                }
             }
             return Ok(self.get_snapshot().await);
         }
@@ -1805,6 +1831,15 @@ impl Orchestrator {
             let _ = self
                 .stop_tun_locked(false, || LaunchdTunProvider.stop())
                 .await;
+        }
+    }
+
+    /// Last resort after `shutdown_on_exit` timed out: the process is about to exit
+    /// without running destructors, which would leave the user kernel holding the port.
+    pub fn kill_kernel_now(&self) {
+        if let Ok(mut data) = self.data.try_write() {
+            // Dropping the handle kills the child (`kill_on_drop`).
+            drop(data.detach_kernel());
         }
     }
 

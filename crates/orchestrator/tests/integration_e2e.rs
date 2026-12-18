@@ -698,6 +698,7 @@ async fn failed_index_commit_preserves_profile_and_reorder_is_atomic() {
     let original = &orch.list_profiles().await[0];
     assert_eq!(original.name, meta.name);
     assert_eq!(original.update_interval_secs, meta.update_interval_secs);
+    let _ = std::fs::remove_file(&paths.settings_file);
     std::fs::create_dir(&paths.settings_file).unwrap();
     let original = orch.get_settings().await.block_ads_telemetry;
     assert!(orch.set_ads_telemetry_shield(!original).await.is_err());

@@ -339,7 +339,7 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
   return (
     <div className="tstats-page">
       <div className="tstats-stack">
-          {/* 4 non-interactive KPI summary cards */}
+          {/* 5 non-interactive KPI summary cards */}
           <section className="tstats-kpi-grid" aria-label={tr("流量统计汇总")}>
             {kpis.map(kpi => (
               <div key={kpi.key} className="tstats-kpi hig-card">
@@ -541,6 +541,7 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
                 {filteredRows.map(row => {
                   const sharePct = denomBytes > 0 ? Math.min(100, (row.total / denomBytes) * 100) : 0;
                   const routedSum = row.proxy_bytes + row.direct_bytes;
+                  const unattrBytes = row.hasUnattributed ? Math.max(0, row.total - routedSum) : 0;
                   const barBase = row.hasUnattributed ? Math.max(row.total, routedSum) : routedSum;
                   const proxyPct = barBase > 0 ? (row.proxy_bytes / barBase) * 100 : 0;
                   const directPct = barBase > 0 ? (row.direct_bytes / barBase) * 100 : 0;
@@ -612,7 +613,7 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
                         </div>
                       </td>
                       <td className="tstats-route-col mono text-[11px] tabular-nums">
-                        {row.hasUnattributed ? (
+                        {row.hasUnattributed && routedSum === 0 ? (
                           <span className="tstats-muted">—</span>
                         ) : (
                           <>
@@ -622,6 +623,11 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
                             <div className="truncate">
                               <span className="tstats-down">{tr("直连")}</span> {formatBytes(row.direct_bytes)}
                             </div>
+                            {unattrBytes > 0 && (
+                              <div className="tstats-muted truncate">
+                                {tr("未归属")} {formatBytes(unattrBytes)}
+                              </div>
+                            )}
                           </>
                         )}
                       </td>

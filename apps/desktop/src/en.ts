@@ -2426,6 +2426,7 @@ export const english = {
   "代理 / 直连": "Proxy / Direct",
   "{0} 次连接": "{0} connections",
   "系统进程与短连接": "System & short-lived",
+  "未归属": "Unattributed",
   "没有匹配的应用记录": "No matching apps",
   "当前时间范围暂无流量记录": "No traffic recorded in this range",
   "暂无流量统计记录": "No traffic recorded yet",

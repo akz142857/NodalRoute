@@ -2294,9 +2294,13 @@ def check_traffic_page(page):
     assert bars_box["y"] + bars_box["height"] <= card_box["y"] + card_box["height"] + 1
     assert card_box["y"] + card_box["height"] <= tools_box["y"] + 1
     expect(page.locator(".tstats-app-table")).to_contain_text("Safari")
-    # `unknown` and `unattributed` merge into a single "系统" row in the UI.
+    # `unknown` and `unattributed` merge into a single "系统" row in the UI,
+    # preserving known proxy/direct bytes alongside unattributed bytes.
     expect(page.locator(".tstats-app-table tbody tr")).to_have_count(3)
-    expect(page.locator(".tstats-app-table")).to_contain_text("系统")
+    system_row = page.locator(".tstats-app-table tbody tr", has_text="系统")
+    expect(system_row).to_have_count(1)
+    expect(system_row.locator(".tstats-route-col")).to_contain_text("代理")
+    expect(system_row.locator(".tstats-route-col")).to_contain_text("未归属")
     # Table headers must not overflow their fixed-layout cells.
     assert page.locator(".tstats-app-table th").evaluate_all(
         "ths => ths.every(th => th.scrollWidth <= th.clientWidth + 1)"
@@ -2320,7 +2324,7 @@ def check_traffic_page(page):
     search.fill("Safari")
     expect(page.locator(".tstats-app-table tbody tr")).to_have_count(1)
     search.press("Escape")
-    # Range switch queries backend across all four ranges, and reset clears stats after confirmation.
+    # Range switch queries backend across the remaining ranges, and reset clears stats after confirmation.
     tools = page.locator(".tstats-tools")
     for label in ("近 3 天", "近 7 天", "近 14 天", "近 30 天"):
         tools.get_by_role("button", name=label, exact=True).click()

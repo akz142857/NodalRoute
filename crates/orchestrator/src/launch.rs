@@ -2,7 +2,7 @@
 //! Never persist a Tailscale override, a port, or another app's proxy settings.
 use super::*;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Session {
     pub(super) profile_id: String,
     pub(super) tun: bool,
@@ -14,10 +14,16 @@ fn enabled(data: &OrchestratorData) -> bool {
     settings.auto_start_kernel && settings.resume_traffic_on_launch
 }
 
-pub(super) fn save_session(data: &OrchestratorData) -> RouteResult<()> {
+fn desired(data: &OrchestratorData) -> RouteResult<Option<Session>> {
+    match data.snapshot.active_profile_id.clone().filter(|_| enabled(data)) {
+        Some(profile_id) => capture(data, profile_id).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn write(data: &OrchestratorData, session: Option<&Session>) -> RouteResult<()> {
     let path = data.paths.root.join("launch-session.json");
-    let snap = &data.snapshot;
-    let Some(profile_id) = snap.active_profile_id.clone().filter(|_| enabled(data)) else {
+    let Some(session) = session else {
         if let Err(error) = std::fs::remove_file(&path)
             && error.kind() != std::io::ErrorKind::NotFound
         {
@@ -28,7 +34,35 @@ pub(super) fn save_session(data: &OrchestratorData) -> RouteResult<()> {
         }
         return Ok(());
     };
-    vault::save_json_atomic(&path, &capture(data, profile_id)?)
+    vault::save_json_atomic(&path, session)
+}
+
+pub(super) fn save_session(data: &OrchestratorData) -> RouteResult<()> {
+    write(data, desired(data)?.as_ref())
+}
+
+/// Keeps launch-session.json in step with what is actually routed, so a kill
+/// without graceful shutdown never resumes something the user switched off.
+/// Called from every publish; inert until startup consumed last quit's
+/// session, while a resume is pending, and after shutdown saved the final one.
+pub(super) fn sync_session(data: &mut OrchestratorData) {
+    if !data.launch_session_live || data.pending_resume.is_some() {
+        return;
+    }
+    let next = match desired(data) {
+        Ok(next) => next,
+        Err(error) => {
+            tracing::warn!("Could not capture launch session: {error}");
+            return;
+        }
+    };
+    if data.launch_session_saved.as_ref() == Some(&next) {
+        return;
+    }
+    match write(data, next.as_ref()) {
+        Ok(()) => data.launch_session_saved = Some(next),
+        Err(error) => tracing::warn!("Could not save launch session: {error}"),
+    }
 }
 
 pub(super) fn capture(data: &OrchestratorData, profile_id: String) -> RouteResult<Session> {
@@ -74,6 +108,8 @@ pub(super) fn port_in_use(err: &RouteError) -> bool {
 
 /// How long launch waits for a quitting NodalRoute process to free the port.
 const PORT_RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long launch waits for saved network services (e.g. Wi-Fi) to associate after reboot.
+const NETWORK_READY_WAIT: std::time::Duration = std::time::Duration::from_secs(6);
 
 impl Orchestrator {
     /// Caller holds op_lock. Returns true once the configured port can be bound.
@@ -105,18 +141,49 @@ impl Orchestrator {
         }
     }
 
+    async fn wait_for_saved_services(&self, service_ids: &[String]) {
+        let until = std::time::Instant::now() + NETWORK_READY_WAIT;
+        loop {
+            let backend = self.proxy_backend.clone();
+            let services = tokio::task::spawn_blocking(move || backend.list_services())
+                .await
+                .ok()
+                .and_then(Result::ok);
+            let Some(services) = services else {
+                return;
+            };
+            let matched: Vec<_> = services
+                .iter()
+                .filter(|s| service_ids.contains(&s.service_id))
+                .collect();
+            // Stop waiting immediately if the saved services no longer exist, already have a
+            // third-party proxy configured, or are all active and ready to resume.
+            let all_exist = matched.len() == service_ids.len();
+            let any_proxy = matched
+                .iter()
+                .any(|s| s.http_enabled || s.https_enabled || s.socks_enabled || s.pac_enabled);
+            let all_active = matched.iter().all(|s| s.is_active);
+            if !all_exist || any_proxy || all_active || std::time::Instant::now() >= until {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    }
+
     pub(super) async fn resume_traffic_locked(&self, session: Session) -> RuntimeSnapshot {
         // Restore the ordinary proxy first. It remains available if the user
         // cancels the administrator prompt or the Tailscale check fails.
         // A skipped system proxy (e.g. switched from Ethernet to Wi-Fi) must
         // not prevent TUN from resuming.
         let mut proxy_error = None;
-        if !session.service_ids.is_empty()
-            && let Err(error) = self
+        if !session.service_ids.is_empty() {
+            self.wait_for_saved_services(&session.service_ids).await;
+            if let Err(error) = self
                 .enable_system_proxy_locked(session.service_ids, true)
                 .await
-        {
-            proxy_error = Some(error);
+            {
+                proxy_error = Some(error);
+            }
         }
         let mut tun_error = None;
         if session.tun
@@ -125,6 +192,10 @@ impl Orchestrator {
         {
             tun_error = Some(error);
         }
+        // Persist whatever actually resumed so a subsequent reboot remembers it even if
+        // macOS terminates the background app without completing graceful shutdown.
+        // Failed/cancelled items remain false so they never boot-loop.
+        sync_session(&mut *self.data.write().await);
         if let Some(error) = tun_error.or(proxy_error) {
             let mut data = self.data.write().await;
             data.snapshot.last_error = Some(error);
@@ -231,6 +302,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn publish_keeps_launch_session_in_step_with_routed_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = VaultPaths::from_root(dir.path().to_owned()).unwrap();
+        let app = Orchestrator::open_with_paths(paths).unwrap();
+        let mut data = app.data.write().await;
+        let file = data.paths.root.join("launch-session.json");
+        data.state.settings.auto_start_kernel = true;
+        data.state.settings.resume_traffic_on_launch = true;
+        data.snapshot.active_profile_id = Some("selected".into());
+
+        // Inert until startup consumed last quit's session.
+        app.publish_locked(&mut data);
+        assert!(!file.exists());
+
+        data.launch_session_live = true;
+        app.publish_locked(&mut data);
+        assert!(file.exists());
+
+        // Stopping the kernel or panic reset (not just the public toggles)
+        // clears the session, so a later kill resumes nothing.
+        data.snapshot.active_profile_id = None;
+        app.publish_locked(&mut data);
+        assert!(!file.exists());
+        data.snapshot.active_profile_id = Some("selected".into());
+        app.publish_locked(&mut data);
+        assert!(file.exists());
+
+        // After shutdown saved the final session, exit teardown must not touch it.
+        data.launch_session_live = false;
+        data.snapshot.active_profile_id = None;
+        app.publish_locked(&mut data);
+        assert_eq!(take_session(&data).unwrap().profile_id, "selected");
+    }
+
+    #[tokio::test]
     async fn skipped_proxy_resume_keeps_system_proxy_disabled() {
         let dir = tempfile::tempdir().unwrap();
         let paths = VaultPaths::from_root(dir.path().to_owned()).unwrap();
@@ -279,5 +385,42 @@ mod tests {
         next.auto_start_kernel = false;
         let saved = app.update_settings(next).await.unwrap();
         assert!(!saved.auto_start_kernel && !saved.resume_traffic_on_launch);
+        assert!(!app.data.read().await.paths.root.join("launch-session.json").exists());
+    }
+
+    #[tokio::test]
+    async fn wait_for_saved_services_waits_for_boot_wifi_and_aborts_on_third_party_proxy() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = VaultPaths::from_root(dir.path().to_owned()).unwrap();
+        let backend = Arc::new(StaticBackend(StdMutex::new(vec![NetworkServiceProxy {
+            service_id: "wifi-1".into(),
+            service_name: "Wi-Fi".into(),
+            is_active: false,
+            ..Default::default()
+        }])));
+        let mut app = Orchestrator::open_with_paths(paths).unwrap();
+        app.proxy_backend = backend.clone();
+
+        // Simulate Wi-Fi becoming active 350ms after login launch.
+        let b2 = backend.clone();
+        let activator = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(350));
+            b2.0.lock().unwrap()[0].is_active = true;
+        });
+        let started = std::time::Instant::now();
+        app.wait_for_saved_services(&["wifi-1".into()]).await;
+        activator.join().unwrap();
+        assert!(started.elapsed() >= std::time::Duration::from_millis(300));
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+
+        // If a third-party proxy is already configured on an inactive service, bail immediately.
+        {
+            let mut list = backend.0.lock().unwrap();
+            list[0].is_active = false;
+            list[0].http_enabled = true;
+        }
+        let started = std::time::Instant::now();
+        app.wait_for_saved_services(&["wifi-1".into()]).await;
+        assert!(started.elapsed() < std::time::Duration::from_millis(250));
     }
 }

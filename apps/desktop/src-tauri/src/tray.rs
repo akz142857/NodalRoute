@@ -268,16 +268,33 @@ pub fn open_directory_in_os(path: &Path) -> Result<(), String> {
 }
 
 pub fn show_main_window(app: &AppHandle, tab: Option<&str>) {
-    if let Some(pop) = app.get_webview_window(TRAY_POPOVER_LABEL) {
-        let _ = pop.hide();
-    }
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.unminimize();
-        let _ = win.show();
-        let _ = win.set_focus();
-    }
-    if let Some(target_tab) = tab {
-        let _ = app.emit_to("main", "nodalroute://navigate", target_tab.to_string());
+    let handle = app.clone();
+    let target_tab = tab.map(ToOwned::to_owned);
+    let reveal = move || {
+        if let Some(pop) = handle.get_webview_window(TRAY_POPOVER_LABEL) {
+            let _ = pop.hide();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = handle.set_activation_policy(tauri::ActivationPolicy::Regular);
+            crate::sync_dock_icon(&handle);
+        }
+        if let Some(win) = handle.get_webview_window("main") {
+            let _ = win.unminimize();
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(mtm) = objc2::MainThreadMarker::new() {
+            #[allow(deprecated)]
+            objc2_app_kit::NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+        }
+        if let Some(target_tab) = target_tab {
+            let _ = handle.emit_to("main", "nodalroute://navigate", target_tab);
+        }
+    };
+    if app.run_on_main_thread(reveal).is_err() {
+        tracing::warn!("Failed dispatching main window reveal onto main thread");
     }
 }
 

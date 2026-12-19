@@ -1367,18 +1367,45 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                                   )}
                                 </div>
                               )}
-                              {kernelReady && (
-                                <button
-                                  type="button"
-                                  disabled={testing}
-                                  onClick={() => handleTestSingle(nodeName)}
-                                  className={`relative mono ml-auto inline-flex shrink-0 items-center gap-1.5 rounded-md px-1.5 py-0.5 text-right font-medium tabular-nums transition hover:bg-black/6 dark:hover:bg-white/10 ${isCompact ? "text-[12px]" : "text-[11.5px]"} ${readOnly && !hasDelay && !unavailable ? "text-[var(--ds-accent)]" : delayTextClass}`}
-                                  aria-label={tr("测试「{0}」的延迟", nodeName)}
-                                  title={tr("点击单独测速")}
-                                >
-                                  {!isCompact && <span className={`h-1.5 w-1.5 rounded-full ${dotClass}`} />}
-                                  {testing ? tr("测速中") : unavailable ? tr("超时") : hasDelay ? `${delay} ms` : tr("测速")}
-                                </button>
+                              {(kernelReady || (canManageSelfHosted && activeProfileId)) && (
+                                <div className="ml-auto flex shrink-0 items-center gap-1">
+                                  {kernelReady && (
+                                    <button
+                                      type="button"
+                                      disabled={testing}
+                                      onClick={() => handleTestSingle(nodeName)}
+                                      className={`relative mono inline-flex shrink-0 items-center gap-1.5 rounded-md px-1.5 py-0.5 text-right font-medium tabular-nums transition hover:bg-black/6 dark:hover:bg-white/10 ${isCompact ? "text-[12px]" : "text-[11.5px]"} ${readOnly && !hasDelay && !unavailable ? "text-[var(--ds-accent)]" : delayTextClass}`}
+                                      aria-label={tr("测试「{0}」的延迟", nodeName)}
+                                      title={tr("点击单独测速")}
+                                    >
+                                      {!isCompact && <span className={`h-1.5 w-1.5 rounded-full ${dotClass}`} />}
+                                      {testing ? tr("测速中") : unavailable ? tr("超时") : hasDelay ? `${delay} ms` : tr("测速")}
+                                    </button>
+                                  )}
+                                  {canManageSelfHosted && activeProfileId && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setSelfHostedSheetTarget({
+                                          profileId: activeProfileId,
+                                          nodeTag: nodeName,
+                                          tab: "security",
+                                        });
+                                      }}
+                                      className={`relative inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 font-medium transition hover:bg-black/6 dark:hover:bg-white/10 ${isCompact ? "text-[11px]" : "text-[11px]"} ${
+                                        shBinding
+                                          ? "text-[var(--ds-accent)]"
+                                          : "text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
+                                      }`}
+                                      aria-label={shBinding ? tr("管理「{0}」的自建节点加固", nodeName) : tr("加固「{0}」", nodeName)}
+                                      title={shBinding ? tr("自建节点安全体检与加固") : tr("标记为自建节点（安全体检 / 加固）")}
+                                    >
+                                      <ShieldCheck className="h-3 w-3 shrink-0" />
+                                      {!isCompact && <span>{tr("加固")}</span>}
+                                    </button>
+                                  )}
+                                </div>
                               )}
                             </div>}
                           </div>

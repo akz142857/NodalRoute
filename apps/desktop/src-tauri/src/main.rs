@@ -1456,11 +1456,13 @@ async fn open_data_dir(state: State<'_, AppState>) -> CmdResult<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn update_dock_icon(app: &AppHandle, event: &tauri::RunEvent) {
-    use objc2::{AllocAnyThread, MainThreadMarker};
-    use objc2_app_kit::{NSApplication, NSImage};
-    use objc2_foundation::NSData;
+pub(crate) fn sync_dock_icon(app: &AppHandle) {
+    let theme = app.get_webview_window("main").and_then(|w| w.theme().ok());
+    apply_dock_icon_for_theme(app, theme);
+}
 
+#[cfg(target_os = "macos")]
+fn update_dock_icon(app: &AppHandle, event: &tauri::RunEvent) {
     // Tauri installs its development ICNS just before delivering Ready.
     let theme = match event {
         tauri::RunEvent::Ready => app.get_webview_window("main").and_then(|w| w.theme().ok()),
@@ -1474,6 +1476,14 @@ fn update_dock_icon(app: &AppHandle, event: &tauri::RunEvent) {
         }
         _ => return,
     };
+    apply_dock_icon_for_theme(app, theme);
+}
+
+#[cfg(target_os = "macos")]
+fn apply_dock_icon_for_theme(app: &AppHandle, theme: Option<tauri::Theme>) {
+    use objc2::{AllocAnyThread, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
 
     // A packaged app on macOS 26+ should respect the user's separate icon style.
     if !tauri::is_dev()
@@ -1716,15 +1726,21 @@ fn main() {
             tray::setup_tray(&app_handle, orch_setup.clone(), tray_reg_setup.clone())?;
 
             // Intercept red close button on "main" so closing hides to tray instead of
-            // permanently destroying the main window (Invariant I29).
+            // permanently destroying the main window (Invariant I29). On macOS, switch to
+            // Accessory activation policy so the Dock shows the app as closed and Cmd+Tab
+            // hides it while the menu bar icon and proxy keep running.
             if let Some(main_win) = app.get_webview_window("main") {
                 let win_clone = main_win.clone();
+                #[cfg(target_os = "macos")]
+                let close_app = app_handle.clone();
                 main_win.on_window_event(move |evt| {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = evt
                         && !tray::is_quitting()
                     {
                         api.prevent_close();
                         let _ = win_clone.hide();
+                        #[cfg(target_os = "macos")]
+                        let _ = close_app.set_activation_policy(tauri::ActivationPolicy::Accessory);
                     }
                 });
             }

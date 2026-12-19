@@ -137,6 +137,10 @@ struct OrchestratorData {
     port_ticket: Option<port_conflict::Ticket>,
     /// Last quit's takeover intent, kept when the launch start lost the port race.
     pending_resume: Option<launch::Session>,
+    /// Set once startup consumed last quit's session; cleared after shutdown saves it.
+    launch_session_live: bool,
+    /// What launch-session.json was last synced to (None until the first sync).
+    launch_session_saved: Option<Option<launch::Session>>,
     last_applied_ssid: Option<String>,
     self_hosted_records: Vec<core_model::SelfHostedNodeRecord>,
     self_hosted_patrol: self_hosted::patrol::SelfHostedPatrolStore,
@@ -420,6 +424,8 @@ impl Orchestrator {
             local_cache: LocalTelemetryCache::default(),
             port_ticket: None,
             pending_resume: None,
+            launch_session_live: false,
+            launch_session_saved: None,
             last_applied_ssid: None,
             self_hosted_records,
             self_hosted_patrol,
@@ -780,6 +786,8 @@ impl Orchestrator {
             let update = app_update::take_session(&guard);
             let recovery = chain::recovery_profile(&guard.paths);
             let pending_chain = !matches!(recovery, Ok(None));
+            // An interrupted chain change must not be replayed by a recreated session.
+            guard.launch_session_live = !pending_chain;
             if pending_chain {
                 // Expose the owning profile for inspection without starting it.
                 if let Ok(Some(id)) = recovery
@@ -914,7 +922,7 @@ impl Orchestrator {
             let scoring = old.scoring_profile_mode != settings.scoring_profile_mode;
             let guard = old.ai_guard != settings.ai_guard;
             data.edit_settings(|current| current.clone_from(&settings))?;
-            let _ = launch::save_session(&data);
+            launch::sync_session(&mut data);
             // The settings commit is durable even if applying the bypass later fails.
             if monitor {
                 data.reset_link();
@@ -1803,10 +1811,12 @@ impl Orchestrator {
         self.flush_traffic_on_exit().await;
         let auto_restore = {
             let _op = self.op_lock.lock().await;
-            let data = self.data.read().await;
+            let mut data = self.data.write().await;
             if let Err(error) = launch::save_session(&data) {
                 tracing::warn!("Could not save launch session: {error}");
             }
+            // The exit teardown below must not overwrite what the user left on.
+            data.launch_session_live = false;
             data.state.settings.auto_restore_on_exit
         };
         if auto_restore {
@@ -1846,9 +1856,7 @@ impl Orchestrator {
 
     pub async fn enable_system_proxy(&self, services: Vec<String>) -> RouteResult<RuntimeSnapshot> {
         let _op = self.op_lock.lock().await;
-        let snap = self.enable_system_proxy_locked(services, false).await?;
-        let _ = launch::save_session(&*self.data.read().await);
-        Ok(snap)
+        self.enable_system_proxy_locked(services, false).await
     }
 
     async fn enable_system_proxy_locked(
@@ -1939,9 +1947,7 @@ impl Orchestrator {
 
     pub async fn disable_system_proxy(&self) -> RouteResult<(RuntimeSnapshot, RecoveryReport)> {
         let _op = self.op_lock.lock().await;
-        let out = self.disable_system_proxy_locked().await?;
-        let _ = launch::save_session(&*self.data.read().await);
-        Ok(out)
+        self.disable_system_proxy_locked().await
     }
 
     async fn disable_system_proxy_locked(&self) -> RouteResult<(RuntimeSnapshot, RecoveryReport)> {
@@ -2040,9 +2046,7 @@ impl Orchestrator {
         allow_unverified: bool,
     ) -> RouteResult<RuntimeSnapshot> {
         let _op = self.op_lock.lock().await;
-        let snap = self.enable_tun_locked(allow_unverified).await?;
-        let _ = launch::save_session(&*self.data.read().await);
-        Ok(snap)
+        self.enable_tun_locked(allow_unverified).await
     }
 
     async fn enable_tun_locked(&self, allow_unverified: bool) -> RouteResult<RuntimeSnapshot> {
@@ -2351,11 +2355,8 @@ impl Orchestrator {
 
     pub async fn disable_tun(&self) -> RouteResult<RuntimeSnapshot> {
         let _op = self.op_lock.lock().await;
-        let snap = self
-            .stop_tun_locked(true, || LaunchdTunProvider.stop())
-            .await?;
-        let _ = launch::save_session(&*self.data.read().await);
-        Ok(snap)
+        self.stop_tun_locked(true, || LaunchdTunProvider.stop())
+            .await
     }
 
     pub async fn uninstall_tun(&self) -> RouteResult<RuntimeSnapshot> {
@@ -2364,11 +2365,8 @@ impl Orchestrator {
         if tun_provider::kill_switch::installed() {
             return Err(RouteError::new(FailureStage::TunUninstall, "请先在虚拟网卡 TUN 设置中解除全机断线保护。"));
         }
-        let snap = self
-            .stop_tun_locked(false, || LaunchdTunProvider.uninstall())
-            .await?;
-        let _ = launch::save_session(&*self.data.read().await);
-        Ok(snap)
+        self.stop_tun_locked(false, || LaunchdTunProvider.uninstall())
+            .await
     }
 
     pub async fn get_proxies(&self) -> RouteResult<ProxiesSnapshot> {
@@ -3241,6 +3239,7 @@ impl Orchestrator {
             guard.reset_link();
             self.publish_eval_locked(guard);
         }
+        launch::sync_session(guard);
         guard.snapshot.updated_at = Utc::now();
         let snap = guard.snapshot.clone();
         self.snapshot_tx.send_replace(snap.clone());

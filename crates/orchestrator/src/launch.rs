@@ -2,7 +2,7 @@
 //! Never persist a Tailscale override, a port, or another app's proxy settings.
 use super::*;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Session {
     pub(super) profile_id: String,
     pub(super) tun: bool,
@@ -14,10 +14,16 @@ fn enabled(data: &OrchestratorData) -> bool {
     settings.auto_start_kernel && settings.resume_traffic_on_launch
 }
 
-pub(super) fn save_session(data: &OrchestratorData) -> RouteResult<()> {
+fn desired(data: &OrchestratorData) -> RouteResult<Option<Session>> {
+    match data.snapshot.active_profile_id.clone().filter(|_| enabled(data)) {
+        Some(profile_id) => capture(data, profile_id).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn write(data: &OrchestratorData, session: Option<&Session>) -> RouteResult<()> {
     let path = data.paths.root.join("launch-session.json");
-    let snap = &data.snapshot;
-    let Some(profile_id) = snap.active_profile_id.clone().filter(|_| enabled(data)) else {
+    let Some(session) = session else {
         if let Err(error) = std::fs::remove_file(&path)
             && error.kind() != std::io::ErrorKind::NotFound
         {
@@ -28,7 +34,35 @@ pub(super) fn save_session(data: &OrchestratorData) -> RouteResult<()> {
         }
         return Ok(());
     };
-    vault::save_json_atomic(&path, &capture(data, profile_id)?)
+    vault::save_json_atomic(&path, session)
+}
+
+pub(super) fn save_session(data: &OrchestratorData) -> RouteResult<()> {
+    write(data, desired(data)?.as_ref())
+}
+
+/// Keeps launch-session.json in step with what is actually routed, so a kill
+/// without graceful shutdown never resumes something the user switched off.
+/// Called from every publish; inert until startup consumed last quit's
+/// session, while a resume is pending, and after shutdown saved the final one.
+pub(super) fn sync_session(data: &mut OrchestratorData) {
+    if !data.launch_session_live || data.pending_resume.is_some() {
+        return;
+    }
+    let next = match desired(data) {
+        Ok(next) => next,
+        Err(error) => {
+            tracing::warn!("Could not capture launch session: {error}");
+            return;
+        }
+    };
+    if data.launch_session_saved.as_ref() == Some(&next) {
+        return;
+    }
+    match write(data, next.as_ref()) {
+        Ok(()) => data.launch_session_saved = Some(next),
+        Err(error) => tracing::warn!("Could not save launch session: {error}"),
+    }
 }
 
 pub(super) fn capture(data: &OrchestratorData, profile_id: String) -> RouteResult<Session> {
@@ -161,10 +195,7 @@ impl Orchestrator {
         // Persist whatever actually resumed so a subsequent reboot remembers it even if
         // macOS terminates the background app without completing graceful shutdown.
         // Failed/cancelled items remain false so they never boot-loop.
-        {
-            let data = self.data.read().await;
-            let _ = save_session(&data);
-        }
+        sync_session(&mut *self.data.write().await);
         if let Some(error) = tun_error.or(proxy_error) {
             let mut data = self.data.write().await;
             data.snapshot.last_error = Some(error);
@@ -268,6 +299,41 @@ mod tests {
         save_session(&data).unwrap();
         assert!(!data.paths.root.join("launch-session.json").exists());
         assert!(take_session(&data).is_none());
+    }
+
+    #[tokio::test]
+    async fn publish_keeps_launch_session_in_step_with_routed_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = VaultPaths::from_root(dir.path().to_owned()).unwrap();
+        let app = Orchestrator::open_with_paths(paths).unwrap();
+        let mut data = app.data.write().await;
+        let file = data.paths.root.join("launch-session.json");
+        data.state.settings.auto_start_kernel = true;
+        data.state.settings.resume_traffic_on_launch = true;
+        data.snapshot.active_profile_id = Some("selected".into());
+
+        // Inert until startup consumed last quit's session.
+        app.publish_locked(&mut data);
+        assert!(!file.exists());
+
+        data.launch_session_live = true;
+        app.publish_locked(&mut data);
+        assert!(file.exists());
+
+        // Stopping the kernel or panic reset (not just the public toggles)
+        // clears the session, so a later kill resumes nothing.
+        data.snapshot.active_profile_id = None;
+        app.publish_locked(&mut data);
+        assert!(!file.exists());
+        data.snapshot.active_profile_id = Some("selected".into());
+        app.publish_locked(&mut data);
+        assert!(file.exists());
+
+        // After shutdown saved the final session, exit teardown must not touch it.
+        data.launch_session_live = false;
+        data.snapshot.active_profile_id = None;
+        app.publish_locked(&mut data);
+        assert_eq!(take_session(&data).unwrap().profile_id, "selected");
     }
 
     #[tokio::test]

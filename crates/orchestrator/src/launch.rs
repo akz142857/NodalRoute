@@ -74,6 +74,8 @@ pub(super) fn port_in_use(err: &RouteError) -> bool {
 
 /// How long launch waits for a quitting NodalRoute process to free the port.
 const PORT_RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long launch waits for saved network services (e.g. Wi-Fi) to associate after reboot.
+const NETWORK_READY_WAIT: std::time::Duration = std::time::Duration::from_secs(6);
 
 impl Orchestrator {
     /// Caller holds op_lock. Returns true once the configured port can be bound.
@@ -105,18 +107,49 @@ impl Orchestrator {
         }
     }
 
+    async fn wait_for_saved_services(&self, service_ids: &[String]) {
+        let until = std::time::Instant::now() + NETWORK_READY_WAIT;
+        loop {
+            let backend = self.proxy_backend.clone();
+            let services = tokio::task::spawn_blocking(move || backend.list_services())
+                .await
+                .ok()
+                .and_then(Result::ok);
+            let Some(services) = services else {
+                return;
+            };
+            let matched: Vec<_> = services
+                .iter()
+                .filter(|s| service_ids.contains(&s.service_id))
+                .collect();
+            // Stop waiting immediately if the saved services no longer exist, already have a
+            // third-party proxy configured, or are all active and ready to resume.
+            let all_exist = matched.len() == service_ids.len();
+            let any_proxy = matched
+                .iter()
+                .any(|s| s.http_enabled || s.https_enabled || s.socks_enabled || s.pac_enabled);
+            let all_active = matched.iter().all(|s| s.is_active);
+            if !all_exist || any_proxy || all_active || std::time::Instant::now() >= until {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    }
+
     pub(super) async fn resume_traffic_locked(&self, session: Session) -> RuntimeSnapshot {
         // Restore the ordinary proxy first. It remains available if the user
         // cancels the administrator prompt or the Tailscale check fails.
         // A skipped system proxy (e.g. switched from Ethernet to Wi-Fi) must
         // not prevent TUN from resuming.
         let mut proxy_error = None;
-        if !session.service_ids.is_empty()
-            && let Err(error) = self
+        if !session.service_ids.is_empty() {
+            self.wait_for_saved_services(&session.service_ids).await;
+            if let Err(error) = self
                 .enable_system_proxy_locked(session.service_ids, true)
                 .await
-        {
-            proxy_error = Some(error);
+            {
+                proxy_error = Some(error);
+            }
         }
         let mut tun_error = None;
         if session.tun
@@ -124,6 +157,13 @@ impl Orchestrator {
             && let Err(error) = self.enable_tun_locked(false).await
         {
             tun_error = Some(error);
+        }
+        // Persist whatever actually resumed so a subsequent reboot remembers it even if
+        // macOS terminates the background app without completing graceful shutdown.
+        // Failed/cancelled items remain false so they never boot-loop.
+        {
+            let data = self.data.read().await;
+            let _ = save_session(&data);
         }
         if let Some(error) = tun_error.or(proxy_error) {
             let mut data = self.data.write().await;
@@ -279,5 +319,42 @@ mod tests {
         next.auto_start_kernel = false;
         let saved = app.update_settings(next).await.unwrap();
         assert!(!saved.auto_start_kernel && !saved.resume_traffic_on_launch);
+        assert!(!app.data.read().await.paths.root.join("launch-session.json").exists());
+    }
+
+    #[tokio::test]
+    async fn wait_for_saved_services_waits_for_boot_wifi_and_aborts_on_third_party_proxy() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = VaultPaths::from_root(dir.path().to_owned()).unwrap();
+        let backend = Arc::new(StaticBackend(StdMutex::new(vec![NetworkServiceProxy {
+            service_id: "wifi-1".into(),
+            service_name: "Wi-Fi".into(),
+            is_active: false,
+            ..Default::default()
+        }])));
+        let mut app = Orchestrator::open_with_paths(paths).unwrap();
+        app.proxy_backend = backend.clone();
+
+        // Simulate Wi-Fi becoming active 350ms after login launch.
+        let b2 = backend.clone();
+        let activator = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(350));
+            b2.0.lock().unwrap()[0].is_active = true;
+        });
+        let started = std::time::Instant::now();
+        app.wait_for_saved_services(&["wifi-1".into()]).await;
+        activator.join().unwrap();
+        assert!(started.elapsed() >= std::time::Duration::from_millis(300));
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+
+        // If a third-party proxy is already configured on an inactive service, bail immediately.
+        {
+            let mut list = backend.0.lock().unwrap();
+            list[0].is_active = false;
+            list[0].http_enabled = true;
+        }
+        let started = std::time::Instant::now();
+        app.wait_for_saved_services(&["wifi-1".into()]).await;
+        assert!(started.elapsed() < std::time::Duration::from_millis(250));
     }
 }

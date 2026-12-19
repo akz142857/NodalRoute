@@ -453,13 +453,13 @@ pub struct AppSettings {
     #[serde(default = "default_true")]
     pub store_fakeip: bool,
     /// Blocks UDP/443 QUIC traffic so browsers fall back to reliable HTTP/2 over TLS/TCP.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub block_quic: bool,
     /// Enables TCP Fast Open on direct and proxy outbounds where supported.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub tcp_fast_open: bool,
     /// Blocks common ad & background telemetry tracker domains via native sing-box reject rules.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub block_ads_telemetry: bool,
     /// First-class core AI stability guard: pins Anthropic/Claude, OpenAI/GPT, Google Gemini,
     /// and Google Antigravity domains to the primary AI/Proxy group & remote DoH DNS.
@@ -520,9 +520,9 @@ impl Default for AppSettings {
             enable_ipv6: false,
             log_level: default_log_level(),
             store_fakeip: true,
-            block_quic: false,
-            tcp_fast_open: false,
-            block_ads_telemetry: false,
+            block_quic: true,
+            tcp_fast_open: true,
+            block_ads_telemetry: true,
             ai_core_stability: true,
             chain_proxies: Vec::new(),
             profile_chains: Default::default(),

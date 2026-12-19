@@ -56,7 +56,8 @@ export function GeneralSettings({ settings, change, login, setLogin, onNotify }:
     </Group>
     <Group title={tr("启动与退出")}>
       <Toggle title={tr("登录时打开 NodalRoute")} value={login ?? false} disabled={login === null}
-        hint={login === null ? tr("暂时无法读取登录项状态。") : tr("登录 macOS 后自动打开应用。")} onChange={setLogin} />
+        hint={login === null ? tr("暂时无法读取登录项状态。")
+          : isWindows ? tr("登录 Windows 后自动打开应用。") : tr("登录 macOS 后自动打开应用。")} onChange={setLogin} />
       <Toggle title={tr("启动时自动运行内核")} hint={tr("使用上次选中的订阅配置。")}
         value={settings.auto_start_kernel}
         onChange={auto_start_kernel => change(auto_start_kernel ? { auto_start_kernel } : { auto_start_kernel, resume_traffic_on_launch: false })} />

@@ -914,6 +914,7 @@ impl Orchestrator {
             let scoring = old.scoring_profile_mode != settings.scoring_profile_mode;
             let guard = old.ai_guard != settings.ai_guard;
             data.edit_settings(|current| current.clone_from(&settings))?;
+            let _ = launch::save_session(&data);
             // The settings commit is durable even if applying the bypass later fails.
             if monitor {
                 data.reset_link();
@@ -1845,7 +1846,9 @@ impl Orchestrator {
 
     pub async fn enable_system_proxy(&self, services: Vec<String>) -> RouteResult<RuntimeSnapshot> {
         let _op = self.op_lock.lock().await;
-        self.enable_system_proxy_locked(services, false).await
+        let snap = self.enable_system_proxy_locked(services, false).await?;
+        let _ = launch::save_session(&*self.data.read().await);
+        Ok(snap)
     }
 
     async fn enable_system_proxy_locked(
@@ -1936,7 +1939,9 @@ impl Orchestrator {
 
     pub async fn disable_system_proxy(&self) -> RouteResult<(RuntimeSnapshot, RecoveryReport)> {
         let _op = self.op_lock.lock().await;
-        self.disable_system_proxy_locked().await
+        let out = self.disable_system_proxy_locked().await?;
+        let _ = launch::save_session(&*self.data.read().await);
+        Ok(out)
     }
 
     async fn disable_system_proxy_locked(&self) -> RouteResult<(RuntimeSnapshot, RecoveryReport)> {
@@ -2035,7 +2040,9 @@ impl Orchestrator {
         allow_unverified: bool,
     ) -> RouteResult<RuntimeSnapshot> {
         let _op = self.op_lock.lock().await;
-        self.enable_tun_locked(allow_unverified).await
+        let snap = self.enable_tun_locked(allow_unverified).await?;
+        let _ = launch::save_session(&*self.data.read().await);
+        Ok(snap)
     }
 
     async fn enable_tun_locked(&self, allow_unverified: bool) -> RouteResult<RuntimeSnapshot> {
@@ -2344,8 +2351,11 @@ impl Orchestrator {
 
     pub async fn disable_tun(&self) -> RouteResult<RuntimeSnapshot> {
         let _op = self.op_lock.lock().await;
-        self.stop_tun_locked(true, || LaunchdTunProvider.stop())
-            .await
+        let snap = self
+            .stop_tun_locked(true, || LaunchdTunProvider.stop())
+            .await?;
+        let _ = launch::save_session(&*self.data.read().await);
+        Ok(snap)
     }
 
     pub async fn uninstall_tun(&self) -> RouteResult<RuntimeSnapshot> {
@@ -2354,8 +2364,11 @@ impl Orchestrator {
         if tun_provider::kill_switch::installed() {
             return Err(RouteError::new(FailureStage::TunUninstall, "请先在虚拟网卡 TUN 设置中解除全机断线保护。"));
         }
-        self.stop_tun_locked(false, || LaunchdTunProvider.uninstall())
-            .await
+        let snap = self
+            .stop_tun_locked(false, || LaunchdTunProvider.uninstall())
+            .await?;
+        let _ = launch::save_session(&*self.data.read().await);
+        Ok(snap)
     }
 
     pub async fn get_proxies(&self) -> RouteResult<ProxiesSnapshot> {

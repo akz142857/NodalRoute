@@ -41,7 +41,7 @@ import { DesktopLayout } from "./components/DesktopLayout";
 import { SidebarLogo } from "./components/SidebarLogo";
 import { SidebarVersion } from "./components/SidebarVersion";
 import type { ActivitySubtab } from "./pages/ActivityPage";
-import type { SettingsEntry } from "./pages/SettingsPage";
+import SettingsPage, { type SettingsEntry } from "./pages/SettingsPage";
 import type { LocalNetTab } from "./pages/LocalNetworkPage";
 import type { ProbeSection } from "./components/NetworkProbePanel";
 import type { AiServiceId } from "./components/AiServiceDetailView";
@@ -89,7 +89,6 @@ const ActivityPage = lazy(() =>
 const TrafficPage = lazy(() =>
   import("./pages/TrafficPage").then((m) => ({ default: m.TrafficPage })),
 );
-const SettingsPage = lazy(() => import("./pages/SettingsPage"));
 const ExitProtectionPage = lazy(() => import("./pages/ExitProtectionPage"));
 const BuddiesPage = lazy(() => import("./pages/BuddiesPage"));
 const BuddyIcon = lazy(() => import("./components/BuddyIcon"));
@@ -1184,25 +1183,23 @@ export default function App() {
       </div>
 
       {settingsEntry && (
-        <Suspense fallback={<PageLoadingFallback />}>
-          <SettingsPage
-            hideIp={hideIp}
-            entry={settingsEntry}
-            update={update}
-            snapshot={snapshot}
-            onProxyOptions={() => setProxyOptionsOpen(true)}
-            onOverview={() => { closeSettings(); goTab("overview"); }}
-            appBusy={busy || downloadingKernel || resettingNetwork}
-            kernels={kernels}
-            profiles={profiles}
-            activeKernelId={snapshot.active_kernel_id}
-            downloadingKernel={downloadingKernel}
-            onDownloadKernel={handleDownloadKernel}
-            onClose={closeSettings}
-            onRefreshData={refreshData}
-            onNotify={notify}
-          />
-        </Suspense>
+        <SettingsPage
+          hideIp={hideIp}
+          entry={settingsEntry}
+          update={update}
+          snapshot={snapshot}
+          onProxyOptions={() => setProxyOptionsOpen(true)}
+          onOverview={() => { closeSettings(); goTab("overview"); }}
+          appBusy={busy || downloadingKernel || resettingNetwork}
+          kernels={kernels}
+          profiles={profiles}
+          activeKernelId={snapshot.active_kernel_id}
+          downloadingKernel={downloadingKernel}
+          onDownloadKernel={handleDownloadKernel}
+          onClose={closeSettings}
+          onRefreshData={refreshData}
+          onNotify={notify}
+        />
       )}
 
       <CommandPalette

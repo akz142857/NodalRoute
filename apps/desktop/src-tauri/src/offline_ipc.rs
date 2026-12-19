@@ -89,7 +89,11 @@ fn tray_allowlist_names_only_registered_commands() {
     let source = include_str!("main.rs");
     for cmd in TRAY_COMMANDS {
         assert!(source.contains(&format!("fn {cmd}(")), "{cmd}");
-        assert!(source.contains(&format!("            {cmd},\n")), "{cmd} not registered");
+        let registered = format!("            {cmd},");
+        assert!(
+            source.lines().any(|line| line == registered),
+            "{cmd} not registered"
+        );
     }
 }
 

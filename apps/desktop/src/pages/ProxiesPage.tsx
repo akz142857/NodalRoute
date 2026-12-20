@@ -103,6 +103,7 @@ interface Props {
   visible: boolean;
   session: string | null;
   kernelReady: boolean;
+  waitingPort: number | null;
   routingMode: RoutingMode;
   activeProfileId: string | null;
   hasKernel: boolean;
@@ -180,6 +181,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
   visible: pageVisible,
   session,
   kernelReady,
+  waitingPort,
   routingMode,
   activeProfileId,
   hasKernel,
@@ -866,7 +868,14 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
       </div>
 
       {/* Calm Apple Status Banner when Kernel is Idle */}
-      {!kernelReady && (
+      {waitingPort !== null ? (
+        <div role="status" className="hig-card rounded-2xl px-4 py-3.5">
+          <div className="text-[13px] font-semibold">{tr("正在等待端口 {0} 释放", waitingPort)}</div>
+          <p className="mt-0.5 text-[11.5px] text-[var(--ds-text-secondary)]">
+            {tr("端口可用后会自动重试，无需修改设置。")}
+          </p>
+        </div>
+      ) : !kernelReady && (
         <div className="hig-card flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-3.5">
           <div className="flex min-w-0 items-center gap-3.5">
             <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[9px] bg-[var(--ds-accent)]/14 text-[var(--ds-accent)]">

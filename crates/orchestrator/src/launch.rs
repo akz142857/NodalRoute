@@ -124,13 +124,12 @@ async fn wait_for_mixed_port(port: u16, lan: bool) -> RouteResult<()> {
             Err(error) if port_in_use(&error) => error,
             other => return other,
         };
-        if start.elapsed() >= PORT_DRAIN_WAIT {
+        let elapsed = start.elapsed();
+        let can_drain = cfg!(target_os = "macos") && error.port_conflict.as_ref().is_some_and(|c| c.tcp);
+        if elapsed >= PORT_DRAIN_WAIT || (elapsed >= PORT_RELEASE_WAIT && !can_drain) {
             return Err(error);
         }
-        if !draining && start.elapsed() >= PORT_RELEASE_WAIT {
-            if !cfg!(target_os = "macos") || !error.port_conflict.as_ref().is_some_and(|c| c.tcp) {
-                return Err(error);
-            }
+        if !draining && elapsed >= PORT_RELEASE_WAIT {
             let listener = tokio::task::spawn_blocking(move || {
                 !local_net::port_owner::listeners(port, true, lan).is_empty()
             });
@@ -151,8 +150,11 @@ impl Orchestrator {
         &self,
         profile_id: &str,
         resume: Option<Session>,
+        mut cancel: watch::Receiver<()>,
     ) -> RuntimeSnapshot {
-        let cancel = self.cancel_port_wait.notified();
+        if cancel.has_changed().unwrap_or(true) {
+            return self.get_snapshot().await;
+        }
         let mut result = self.switch_profile_locked(profile_id, None, None).await;
         if let Err(error) = &result
             && let Some(conflict) = error.port_conflict.as_deref()
@@ -165,7 +167,7 @@ impl Orchestrator {
             }
             let ready = tokio::select! {
                 biased;
-                _ = cancel => {
+                _ = cancel.changed() => {
                     let mut data = self.data.write().await;
                     data.snapshot.kernel = KernelState::Stopped;
                     return self.publish_locked(&mut data);
@@ -177,7 +179,9 @@ impl Orchestrator {
                 Err(error) => Err(error),
             };
         }
-        let resume = resume.filter(|s| s.profile_id == profile_id);
+        let resume = resume.filter(|s| {
+            s.profile_id == profile_id && !cancel.has_changed().unwrap_or(true)
+        });
         match (result, resume) {
             (Ok(started), Some(session)) => self.resume_after_start(started, session).await,
             (Ok(started), None) => started,
@@ -316,6 +320,24 @@ mod tests {
         wait_for_mixed_port(port, false).await.unwrap();
         assert!(start.elapsed() >= Duration::from_secs(31));
         assert!(start.elapsed() < PORT_DRAIN_WAIT);
+        release.await.unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(start_paused = true)]
+    async fn udp_conflict_after_tcp_drains_does_not_inherit_the_extension() {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let _udp = std::net::UdpSocket::bind(("127.0.0.1", port)).unwrap();
+        let start = Instant::now();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            drop(socket);
+        });
+        let error = wait_for_mixed_port(port, false).await.unwrap_err();
+        assert!(!error.port_conflict.unwrap().tcp);
+        assert!(start.elapsed() < Duration::from_secs(16));
         release.await.unwrap();
     }
 

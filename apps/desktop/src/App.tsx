@@ -186,7 +186,9 @@ export default function App() {
   const historyLoaded = useRef(false);
   const [logs, setLogs] = useState<LogEntry[]>([]);
 
-  const [busy, setBusy] = useState(false);
+  const [actionBusy, setBusy] = useState(false);
+  const waitingPort = snapshot.kernel.status === "waiting_for_port" ? snapshot.kernel.port : null;
+  const busy = actionBusy || waitingPort !== null;
   const busyRef = useRef(false);
   busyRef.current = busy;
   const [downloadingKernel, setDownloadingKernel] = useState(false);
@@ -1053,6 +1055,7 @@ export default function App() {
               <div className={nav === "proxies" ? pageScrollClass : "hidden"}>
                 <ProxiesPage
                   visible={nav === "proxies" && windowVisible && !settingsOpen}
+                  waitingPort={waitingPort}
                   kernelReady={!!connectionSession}
                   session={connectionSession}
                   routingMode={snapshot.routing_mode}

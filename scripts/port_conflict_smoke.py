@@ -71,6 +71,12 @@ def exercise(page, out):
     expect(dialog).to_have_count(0)
     if out:
         page.locator(".overview-hero").first.screenshot(path=out / "port-wait.png", animations="disabled", scale="css")
+    page.keyboard.press("Meta+2")
+    expect(page.get_by_role("status").filter(has_text="正在等待端口 7890 释放")).to_be_visible()
+    expect(button("启动代理")).to_have_count(0)
+    page.keyboard.press("Meta+3")
+    expect(button("启用配置 线路 1")).to_be_disabled()
+    page.keyboard.press("Meta+1")
     page.evaluate("""publish('snapshot', {...snap, revision:snap.revision+2, last_error:null,
       kernel:{status:'running',pid:84,mixed_port:7890,started_at:'t',kernel_version:'1.14.9'},
       kernel_ready:true, traffic_routed:true,

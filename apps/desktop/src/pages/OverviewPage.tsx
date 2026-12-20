@@ -194,7 +194,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
   snapshot,
   profiles,
   connCount,
-  busy: actionBusy,
+  busy,
   downloadingKernel,
   hideIp,
   onStartProfile,
@@ -215,7 +215,6 @@ export const OverviewPage: React.FC<Props> = React.memo(({
   onGoLocalNetwork,
 }) => {
   const waitingForPort = snapshot.kernel.status === "waiting_for_port";
-  const busy = actionBusy || waitingForPort;
   const visible = active && windowVisible;
   useLanguage();
   const { detailed } = useExperience();

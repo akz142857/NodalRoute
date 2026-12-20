@@ -567,7 +567,7 @@ impl Orchestrator {
     }
 
     pub async fn stop_kernel(&self) -> RouteResult<RuntimeSnapshot> {
-        self.cancel_port_wait.notify_waiters();
+        self.cancel_launch.send_replace(());
         let _op = self.op_lock.lock().await;
         self.data.write().await.pending_resume = None;
         let restore = self.restore_proxy_locked().await.map(|_| ());

@@ -1085,7 +1085,24 @@ async fn app_update_round_trip_and_rollback() {
     let manual = cancelled.start_or_reload_profile(&profile.id).await.unwrap();
     assert!(manual.kernel_ready && !manual.traffic_routed);
     cancelled.enable_system_proxy(vec!["Wi-Fi".into()]).await.unwrap();
-    let reopened = cancelled;
+
+    // Stop queued while discovery holds op_lock must also interrupt startup,
+    // even before the first WaitingForPort snapshot has been published.
+    drop(cancelled.reserve_app_update(version).await.unwrap());
+    let busy = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let reopened = open();
+    let (startup, stopped) = timeout(Duration::from_secs(5), async {
+        tokio::join!(biased; reopened.initialize_with_tun(inspect), reopened.stop_kernel())
+    })
+    .await
+    .expect("stop during discovery must not wait for the port deadline");
+    assert!(matches!(startup.unwrap().kernel, KernelState::Stopped));
+    assert!(stopped.unwrap().last_error.is_none() && !marker.exists());
+    assert_eq!(live(), original);
+    drop(busy);
+    let manual = reopened.start_or_reload_profile(&profile.id).await.unwrap();
+    assert!(manual.kernel_ready && !manual.traffic_routed);
+    reopened.enable_system_proxy(vec!["Wi-Fi".into()]).await.unwrap();
 
     // The privileged inbound is a real sing-box loopback fixture. No system changes.
     let (_, daemon, _) = start(&reopened, false).await;

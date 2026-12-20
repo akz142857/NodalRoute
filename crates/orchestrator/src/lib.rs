@@ -284,7 +284,7 @@ impl OrchestratorData {
 pub struct Orchestrator {
     proxy_backend: Arc<dyn SystemProxyBackend>,
     op_lock: Arc<Mutex<()>>,
-    cancel_port_wait: Arc<Notify>,
+    cancel_launch: watch::Sender<()>,
     chain_lock: Arc<Mutex<()>>,
     audit_lock: Arc<Mutex<()>>,
     imports: Arc<Mutex<Option<imports::Pending>>>,
@@ -450,7 +450,7 @@ impl Orchestrator {
         Ok(Self {
             proxy_backend: Arc::new(NativeSystemProxyBackend),
             op_lock: Arc::new(Mutex::new(())),
-            cancel_port_wait: Default::default(),
+            cancel_launch: watch::Sender::new(()),
             chain_lock: Default::default(),
             audit_lock: Arc::new(Mutex::new(())),
             imports: Default::default(),
@@ -713,6 +713,8 @@ impl Orchestrator {
         &self,
         inspect: impl Fn() -> TunComponentStatus + Clone + Send + Sync + 'static,
     ) -> RouteResult<RuntimeSnapshot> {
+        // Stop can arrive during discovery, before the first port check.
+        let cancel = self.cancel_launch.subscribe();
         let _op = self.op_lock.lock().await;
         let (ledger_path, cores_dir, kernels, tun_stack) = {
             let guard = self.data.read().await;
@@ -847,11 +849,11 @@ impl Orchestrator {
 
         // A verified update carries its own one-shot intent, including staying stopped.
         if let Some(update) = update {
-            return Ok(self.resume_update_locked(update).await);
+            return Ok(self.resume_update_locked(update, cancel).await);
         }
 
         if let Some(pid) = maybe_auto_profile {
-            return Ok(self.start_on_launch_locked(&pid, resume).await);
+            return Ok(self.start_on_launch_locked(&pid, resume, cancel).await);
         }
 
         Ok(snap)
@@ -1827,7 +1829,7 @@ impl Orchestrator {
     /// Graceful application-exit cleanup honoring `AppSettings.auto_restore_on_exit`
     /// and stopping active TUN / user-mode kernel instances.
     pub async fn shutdown_on_exit(&self) {
-        self.cancel_port_wait.notify_waiters();
+        self.cancel_launch.send_replace(());
         self.flush_traffic_on_exit().await;
         let auto_restore = {
             let _op = self.op_lock.lock().await;
@@ -2002,7 +2004,7 @@ impl Orchestrator {
     }
 
     pub async fn panic_reset(&self) -> RouteResult<RuntimeSnapshot> {
-        self.cancel_port_wait.notify_waiters();
+        self.cancel_launch.send_replace(());
         let _op = self.op_lock.lock().await;
         let ledger_path = {
             let mut data = self.data.write().await;

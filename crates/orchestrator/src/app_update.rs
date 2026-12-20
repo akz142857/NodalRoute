@@ -20,6 +20,7 @@ pub struct AppUpdateGuard {
     app: Orchestrator,
     path: PathBuf,
     session: UpdateSession,
+    cancel: watch::Receiver<()>,
 }
 
 impl AppUpdateGuard {
@@ -28,7 +29,7 @@ impl AppUpdateGuard {
         if let Err(err) = std::fs::remove_file(&self.path) {
             tracing::warn!("Could not clear update session: {err}");
         }
-        self.app.resume_update_locked(self.session).await;
+        self.app.resume_update_locked(self.session, self.cancel).await;
     }
 }
 
@@ -101,6 +102,7 @@ impl Orchestrator {
         version: &str,
         stop: impl FnOnce(u32) -> RouteResult<()> + Send + 'static,
     ) -> Option<AppUpdateGuard> {
+        let cancel = self.cancel_launch.subscribe();
         let operation = self.op_lock.clone().try_lock_owned().ok()?;
         let (session, path) = {
             let data = self.data.read().await;
@@ -114,7 +116,12 @@ impl Orchestrator {
         }
         // Windows NSIS can terminate the process inside install(), so commit first.
         if let Err(error) = vault::save_json_atomic(&path, &session) {
-            self.resume_update_locked(session).await;
+            let restored = self.resume_update_locked(session, cancel).await;
+            if restored.last_error.as_ref().is_some_and(launch::port_in_use) {
+                // Keep the actionable retry ticket when rollback itself is blocked.
+                tracing::warn!("Could not save update session: {error}");
+                return None;
+            }
             let mut data = self.data.write().await;
             data.snapshot.last_error = Some(error);
             self.publish_locked(&mut data);
@@ -125,6 +132,7 @@ impl Orchestrator {
             app: self.clone(),
             path,
             session,
+            cancel,
         })
     }
 
@@ -196,7 +204,11 @@ impl Orchestrator {
         Ok(())
     }
 
-    pub(super) async fn resume_update_locked(&self, session: UpdateSession) -> RuntimeSnapshot {
+    pub(super) async fn resume_update_locked(
+        &self,
+        session: UpdateSession,
+        cancel: watch::Receiver<()>,
+    ) -> RuntimeSnapshot {
         let Some(route) = session.route else {
             return self.get_snapshot().await;
         };
@@ -224,7 +236,7 @@ impl Orchestrator {
             data.snapshot.routing_mode = session.mode;
         }
         let profile_id = route.profile_id.clone();
-        self.start_on_launch_locked(&profile_id, Some(route)).await
+        self.start_on_launch_locked(&profile_id, Some(route), cancel).await
     }
 }
 
@@ -304,7 +316,7 @@ mod tests {
                 "内置内核缺失或未通过校验，请重新安装应用或选择其他内核",
             ));
         }
-        let snap = app.resume_update_locked(session).await;
+        let snap = app.resume_update_locked(session, app.cancel_launch.subscribe()).await;
         assert_eq!(
             snap.last_error.as_ref().map(|e| e.message.as_str()),
             Some("内置内核缺失或未通过校验，请重新安装应用或选择其他内核")

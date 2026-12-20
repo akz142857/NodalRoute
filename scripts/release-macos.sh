@@ -8,17 +8,39 @@ out="$root/target/distribution/$revision"
 stage="$out/volume"
 app="$stage/NodalRoute.app"
 src="$out/source"
-git diff --quiet HEAD -- scripts/release-macos.sh scripts/verify-macos.sh scripts/github-release.py scripts/update_package.py scripts/clean_build.py scripts/bundle_core.py licenses LICENSE
+git diff --quiet HEAD -- .github/workflows/ci.yml scripts/release-macos.sh scripts/verify-macos.sh scripts/github-release.py scripts/update_package.py scripts/clean_build.py scripts/bundle_core.py licenses LICENSE
+toolchain=$(sed -n 's/^  RUSTUP_TOOLCHAIN: //p' .github/workflows/ci.yml)
+[[ "$toolchain" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid CI Rust toolchain" >&2; exit 1; }
+export RUSTUP_TOOLCHAIN="$toolchain"
 version=$(python3 -B scripts/github-release.py check)
 git diff --quiet HEAD -- "docs/releases/$version.md" "docs/releases/$version-windows.md" \
   apps/desktop/src-tauri/tauri.conf.json apps/desktop/src-tauri/tauri.windows.conf.json scripts/windows-update.py
 file="NodalRoute_${version}_universal.dmg"
 dmg="$out/$file"
 
+build_python() {
+  local candidate
+  for candidate in python3 python3.12 python3.13 python3.14; do
+    if "$candidate" -c 'import sys; sys.exit(sys.version_info < (3, 12))' 2>/dev/null; then
+      echo "$candidate"
+      return 0
+    fi
+  done
+  echo "Building the core requires Python 3.12+" >&2
+  return 1
+}
+
 build() {
   # No untracked resources, local .env files, or credentials from the signing step.
   unset APPLE_API_KEY APPLE_API_KEY_PATH APPLE_API_ISSUER APPLE_SIGNING_IDENTITY APPLE_NOTARY_PROFILE
   unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PATH TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+  # Fail before compiling either architecture or creating a partial staging tree.
+  local python arch
+  python=$(build_python)
+  for arch in aarch64 x86_64; do
+    rustup target list --installed | grep -Fxq "$arch-apple-darwin" ||
+      { echo "Missing $arch-apple-darwin for Rust $toolchain" >&2; exit 1; }
+  done
   # A signed release no longer has a source snapshot. Windows may stage first.
   mkdir -p "$out"
   if [[ -e "$out/SHA256SUMS" || -e "$out/app.submit.json" || -e "$out/dmg.submit.json" ]]; then
@@ -37,7 +59,7 @@ build() {
     --target aarch64-apple-darwin --target x86_64-apple-darwin
   mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
   # Keep nested code in MacOS, separate from the non-executable notices.
-  python3 -B scripts/bundle_core.py macos --output "$app/Contents/Resources/cores" \
+  "$python" -B scripts/bundle_core.py macos --output "$app/Contents/Resources/cores" \
     --kit "$out/$(python3 -B -c 'from scripts.bundle_core import SOURCE; print(SOURCE)')"
   mv "$app/Contents/Resources/cores/sing-box" "$app/Contents/MacOS/sing-box"
   "$app/Contents/MacOS/sing-box" version
@@ -100,7 +122,7 @@ sign_release() {
   [[ "$identity" =~ ^[A-F0-9]{40}$ ]]
   local identities
   identities=$(security find-identity -v -p codesigning)
-  grep -F "$identity \"Developer ID Application:" <<< "$identities" | grep -F '(V49J3X8K3S)'
+  grep -F "$identity \"Developer ID Application:" <<< "$identities" | grep -F '(V49J3X8K3S)' >/dev/null
   if [[ -n "${APPLE_NOTARY_PROFILE:-}" ]]; then
     auth=(--keychain-profile "$APPLE_NOTARY_PROFILE")
   else
@@ -142,5 +164,6 @@ case "${1:-}" in
   build) build ;;
   sign) sign_release ;;
   stage) python3 -B scripts/github-release.py stage ;;
-  *) echo "Usage: $0 build | sign | stage" >&2; exit 2 ;;
+  published) python3 -B scripts/github-release.py published ;;
+  *) echo "Usage: $0 build | sign | stage | published" >&2; exit 2 ;;
 esac

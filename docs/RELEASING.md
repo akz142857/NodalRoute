@@ -22,6 +22,8 @@
 
 在已审核的提交上依次执行，每一步成功后继续。
 
+发布脚本自动使用 `.github/workflows/ci.yml` 指定的 Rust 版本。构建前检查两个 macOS 编译目标，依次寻找满足 3.12 版本要求的 `python3`、`python3.12`、`python3.13` 或 `python3.14`。可先运行 `python3 -B scripts/github-release.py check` 校验双端更新地址、版本和发版说明。构建可与同一提交的 CI 并行，发布前必须确认双端工作流都已通过。
+
 ```sh
 ./scripts/release-macos.sh build
 ./scripts/release-macos.sh sign
@@ -34,6 +36,8 @@ python3 -B scripts/windows-update.py "target/distribution/$(git rev-parse HEAD)"
 2. sign 先签名 Contents/MacOS 下的 sing-box，再签名应用，两者均启用 Hardened Runtime 和安全时间戳，先提交应用 ZIP 并装订票据，再封装、签名、公证并装订 DMG。两次提交的 ID 和结果保存在输出目录。用同一份已装订的 Universal 应用生成 `NodalRoute.app.tar.gz`，签名绑定版本号。脚本挂载只读映像，验证双架构、团队、版本、源提交、Gatekeeper 和公证票据，逐文件对比更新包，使用客户端内置公钥在临时目录验签并替换测试应用。仅此步骤需要 Apple 凭据和更新私钥。
 3. windows 下载并校验 Windows x64 的 CI 产物，拒绝覆盖已有安装包。`windows-update.py` 使用同一把更新私钥签署安装包，生成独立的 `latest-windows.json` 和 `SHA256SUMS-windows`。更新签名与 Authenticode 代码签名相互独立。
 4. stage 比对 CI 安装包、用客户端公钥验签并复核磁盘映像，将两个平台的安装包、更新文件及内核源码包共九个文件纳入总表 `SHA256SUMS`。十个文件共同上传到草稿，并[触发工作流](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)。GitHub 重新下载并核验全部文件，独立发布任务再核对 main、两项 CI、正文和所有文件的摘要。公开后核实标签、`latest.json`、`latest-windows.json` 和版本化下载地址。
+
+发布工作流成功后，在本机保持同一个提交并运行 `./scripts/release-macos.sh published`。它只读核对 Latest、标签指向、正文和十个文件的摘要，并从用户实际访问的地址下载两份更新清单及总校验表，与本地签名产物逐字节比对。若下载缓存尚未刷新，稍后单独重跑此检查，保留现有标签和版本。
 
 ## 构建文件清理
 

@@ -85,7 +85,7 @@ pub(super) fn recovery_profile(paths: &VaultPaths) -> RouteResult<Option<String>
     Ok(vault::load_json_or_default::<Option<Record>>(&journal(paths))?.map(|r| r.profile))
 }
 pub(super) fn pending(paths: &VaultPaths) -> bool {
-    !matches!(recovery_profile(paths), Ok(None))
+    crate::local_ai::pending(paths) || !matches!(recovery_profile(paths), Ok(None))
 }
 
 fn read_doc(path: &Path) -> RouteResult<Value> {
@@ -570,6 +570,9 @@ impl Orchestrator {
             .try_lock()
             .map_err(|_| invalid("链路操作进行中，请稍后刷新。"))?;
         let op = self.op_lock.lock().await;
+        if crate::local_ai::pending(&self.data.read().await.paths) {
+            return Err(invalid("AI 修复待确认，请先在通用设置中检查。"));
+        }
         let Context {
             preview,
             doc,

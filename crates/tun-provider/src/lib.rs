@@ -43,6 +43,38 @@ pub trait TunProvider: Send + Sync {
 #[derive(Debug, Default)]
 pub struct LaunchdTunProvider;
 
+impl LaunchdTunProvider {
+    /// Automatic cleanup must never boot out a replacement daemon by label alone.
+    pub fn stop_owned(&self, pid: u32) -> RouteResult<()> {
+        #[cfg(unix)]
+        if pid > 1 && Self::query_launchd_pid() == Some(pid) {
+            return Self::run_privileged_shell(
+                &Self::owned_stop_script(pid),
+                FailureStage::TunStop,
+            )
+            .map(|_| ());
+        }
+        Err(RouteError::new(
+            FailureStage::TunStop,
+            format!("无法确认原 TUN 进程 ({pid})，已取消自动停止。请检查 TUN 状态。"),
+        ))
+    }
+
+    #[cfg(unix)]
+    fn owned_stop_script(pid: u32) -> String {
+        // The authorization dialog may have been open for minutes. Match only
+        // top-level launchctl fields, just as running_pid does before the prompt.
+        let desktop = std::process::id();
+        format!(
+            r#"set -e
+kill -0 {desktop}
+job=$(/bin/launchctl print system/{TUN_LABEL})
+printf '%s\n' "$job" | /usr/bin/awk '/^\tstate = running$/ {{running=1}} /^\tpid = {pid}$/ {{same=1}} END {{exit !(running && same)}}'
+/bin/launchctl bootout system/{TUN_LABEL}"#
+        )
+    }
+}
+
 #[cfg(windows)]
 impl LaunchdTunProvider {
     pub fn daemon_running() -> bool {
@@ -176,7 +208,10 @@ impl LaunchdTunProvider {
     }
 
     fn run_privileged_shell(script: &str, stage: FailureStage) -> RouteResult<String> {
-        let escaped = script.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+        let escaped = script
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n");
         let apple_script = format!("do shell script \"{escaped}\" with administrator privileges");
         let out = Command::new("/usr/bin/osascript")
             .args(["-e", &apple_script])
@@ -436,6 +471,30 @@ mod tests {
         );
         let ifaces = "utun3: flags=8051\n\tinet 172.19.5.1\nutun4: flags=8050<POINTOPOINT>\n\tinet 172.19.0.1\nutun77: flags=8051<UP,POINTOPOINT,RUNNING>\n\tinet 172.19.0.1 --> 172.19.0.1 netmask 0xfffffffc\n";
         assert_eq!(LaunchdTunProvider::utuns_from_ifconfig(ifaces), ["utun77"]);
+    }
+
+    #[test]
+    fn delayed_stop_refuses_replaced_or_inactive_daemon() {
+        let script = LaunchdTunProvider::owned_stop_script(42)
+            .replace(
+                &format!("/bin/launchctl print system/{TUN_LABEL}"),
+                "printf '%s' \"$STATE\"",
+            )
+            .replace("/bin/launchctl bootout", "echo stopped");
+        for (state, expected) in [
+            ("\tstate = running\n\tpid = 42", true),
+            ("\tstate = running\n\tpid = 420\n\t\tpid = 42", false),
+            ("\tstate = exited\n\tpid = 42", false),
+            ("", false),
+        ] {
+            let output = Command::new("/bin/sh")
+                .args(["-c", &script])
+                .env("STATE", state)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.success(), expected);
+            assert_eq!(output.stdout.starts_with(b"stopped "), expected);
+        }
     }
 
     #[test]

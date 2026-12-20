@@ -29,6 +29,11 @@ pub struct VaultPaths {
 
 impl VaultPaths {
     pub fn resolve() -> RouteResult<Self> {
+        Self::from_root(Self::locate()?)
+    }
+
+    /// Compute the IPC address without creating or chmod-ing the vault in an adapter.
+    pub(crate) fn locate() -> RouteResult<PathBuf> {
         let root = if let Ok(custom) = std::env::var("NODAL_ROUTE_HOME") {
             PathBuf::from(custom)
         } else {
@@ -45,7 +50,7 @@ impl VaultPaths {
                     "NodalRoute"
                 })
         };
-        Self::from_root(root)
+        Ok(root)
     }
 
     pub fn from_root(root: PathBuf) -> RouteResult<Self> {

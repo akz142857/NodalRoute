@@ -1,0 +1,505 @@
+//! Local AI access. The two wire protocols have no path to desktop consent.
+use super::*;
+use serde_json::json;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+mod http;
+mod ipc;
+mod mcp;
+mod probe;
+mod repair;
+mod tools;
+pub use mcp::stdio;
+type Result<T> = std::result::Result<T, &'static str>;
+fn id() -> String {
+    Uuid::new_v4().simple().to_string()
+}
+fn digest(input: impl Serialize) -> String {
+    hex::encode(Sha256::digest(
+        serde_json::to_vec(&input).expect("serializable AI identifier"),
+    ))
+}
+#[derive(Default, Serialize, Deserialize, Clone)]
+struct Preferences {
+    disabled: bool,
+    clients: Vec<Client>,
+}
+#[derive(Serialize, Deserialize, Clone)]
+struct Client {
+    id: String,
+    name: String,
+    executable: Option<String>,
+    checks: bool,
+    proposals: bool,
+}
+#[derive(Clone)]
+struct Grant {
+    owner: String,
+    checks: bool,
+    proposals: bool,
+    until: Option<Instant>,
+}
+struct Pair {
+    credential: String,
+    code: String,
+    id: String,
+    approved: Option<Grant>,
+    until: Instant,
+}
+struct Binding {
+    id: String,
+    client: String,
+    exe: String,
+    until: Instant,
+}
+struct Job {
+    owner: String,
+    id: String,
+    key: String,
+    created: Instant,
+    status: &'static str,
+    result: Value,
+    plan: Option<repair::Plan>,
+    baseline: Option<probe::Baseline>,
+}
+impl Job {
+    fn json(&self) -> Value {
+        json!({"job_id":self.id,"status":self.status,"result":self.result})
+    }
+    fn live(&self) -> bool {
+        matches!(
+            self.status,
+            "review"
+                | "proposed"
+                | "check_review"
+                | "checking"
+                | "applying"
+                | "verifying"
+                | "retry"
+        )
+    }
+}
+#[derive(Default)]
+struct State {
+    prefs: Preferences,
+    http: Option<(String, tokio::task::JoinHandle<()>)>,
+    ipc: Option<tokio::task::JoinHandle<()>>,
+    pair_until: Option<Instant>,
+    pair: Option<Pair>,
+    binding: Option<Binding>,
+    grants: HashMap<String, Grant>,
+    jobs: Vec<Job>,
+    last_check: Option<Instant>,
+    last_compile: Option<Instant>,
+    rate: Option<(Instant, u32)>,
+    failure: Option<&'static str>,
+}
+impl State {
+    fn prune(&mut self) {
+        let now = Instant::now();
+        if self.pair.as_ref().is_some_and(|p| p.until <= now) {
+            self.pair = None;
+        }
+        if self.binding.as_ref().is_some_and(|b| b.until <= now) {
+            self.binding = None;
+        }
+        self.grants.retain(|_, g| g.until.is_none_or(|t| t > now));
+        let active = |owner: &str| {
+            self.grants.values().any(|g| g.owner == owner)
+                || self
+                    .prefs
+                    .clients
+                    .iter()
+                    .any(|c| c.id == owner && c.executable.is_some())
+        };
+        for j in &mut self.jobs {
+            if matches!(j.status, "proposed" | "review" | "check_review")
+                && (j.created.elapsed() >= Duration::from_secs(120) || !active(&j.owner))
+            {
+                j.status = "expired";
+                j.plan = None;
+            }
+        }
+        self.jobs
+            .retain(|j| j.live() || j.created.elapsed() < Duration::from_secs(900));
+    }
+    fn reserve(
+        &mut self,
+        owner: &str,
+        key: String,
+        status: &'static str,
+        result: Value,
+        plan: Option<repair::Plan>,
+    ) -> Result<Value> {
+        self.prune();
+        if !self.authorized(owner) {
+            return Err("unauthorized");
+        }
+        if let Some(old) = self.jobs.iter().find(|j| j.owner == owner && j.key == key) {
+            return Ok(old.json());
+        }
+        if self.jobs.len() >= 64
+            || self
+                .jobs
+                .iter()
+                .filter(|j| j.live() && j.owner == owner)
+                .count()
+                >= 3
+        {
+            return Err("busy");
+        }
+        let job = Job {
+            owner: owner.into(),
+            id: id(),
+            key,
+            created: Instant::now(),
+            status,
+            result,
+            plan,
+            baseline: None,
+        };
+        let out = job.json();
+        self.jobs.push(job);
+        Ok(out)
+    }
+    fn authorized(&self, owner: &str) -> bool {
+        !self.prefs.disabled
+            && (self
+                .grants
+                .values()
+                .any(|g| g.owner == owner && g.until.is_none_or(|t| t > Instant::now()))
+                || self
+                    .prefs
+                    .clients
+                    .iter()
+                    .any(|c| c.id == owner && c.executable.is_some()))
+    }
+    fn rate(&mut self) -> Result<()> {
+        let r = self.rate.get_or_insert((Instant::now(), 0));
+        if r.0.elapsed() >= Duration::from_secs(10) {
+            *r = (Instant::now(), 0)
+        }
+        r.1 += 1;
+        if r.1 > 60 {
+            return Err("rate_limited");
+        }
+        Ok(())
+    }
+}
+struct Inner {
+    orch: Orchestrator,
+    paths: VaultPaths,
+    state: Mutex<State>,
+    notify: Box<dyn Fn() + Send + Sync>,
+    compile: Mutex<()>,
+    execution: Mutex<()>,
+    exit: tokio::sync::Notify,
+    #[cfg(test)]
+    cert: Option<reqwest::Certificate>,
+    #[cfg(test)]
+    fixture_connections: Mutex<Option<Vec<core_model::ConnectionRecord>>>,
+    salt: String,
+}
+#[derive(Clone)]
+pub struct Access(Arc<Inner>);
+
+impl Access {
+    pub fn new(
+        orch: Orchestrator,
+        paths: VaultPaths,
+        notify: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        let prefs = vault::load_json_or_default(&paths.root.join("ai-access.json")).unwrap_or(
+            Preferences {
+                disabled: true,
+                ..Default::default()
+            },
+        );
+        Self(Arc::new(Inner {
+            orch,
+            paths,
+            state: Mutex::new(State {
+                prefs,
+                ..Default::default()
+            }),
+            notify: Box::new(notify),
+            compile: Mutex::new(()),
+            execution: Mutex::new(()),
+            exit: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            cert: None,
+            #[cfg(test)]
+            fixture_connections: Mutex::new(None),
+            salt: id(),
+        }))
+    }
+    fn save(&self, prefs: &Preferences) -> Result<()> {
+        vault::save_json_atomic(&self.0.paths.root.join("ai-access.json"), prefs)
+            .map_err(|_| "storage")
+    }
+    fn notify(&self) {
+        (self.0.notify)()
+    }
+    /// Interrupt only the selector's network wait. The existing transaction
+    /// still checks ownership before rolling back. A kernel reload cannot be
+    /// bounded to the quit budget, so leave its journal for startup.
+    pub async fn prepare_exit(&self) {
+        let verifying_node = self.0.state.try_lock().is_ok_and(|s| {
+            s.jobs
+                .iter()
+                .any(|j| j.status == "verifying" && j.result["action"] == "select_node")
+        });
+        if verifying_node {
+            self.0.exit.notify_waiters();
+            let _ = tokio::time::timeout(Duration::from_millis(300), self.0.execution.lock()).await;
+        }
+    }
+    pub async fn resume(&self) {
+        let mut s = self.0.state.lock().await;
+        if !s.prefs.disabled && !s.prefs.clients.is_empty() && self.listen_ipc(&mut s).is_err() {
+            s.failure = Some("ipc_unavailable")
+        }
+    }
+    pub async fn desktop(
+        &self,
+        action: &str,
+        item: &str,
+        checks: bool,
+        proposals: bool,
+    ) -> Result<Value> {
+        let mut s = self.0.state.lock().await;
+        s.prune();
+        let mut prefs = s.prefs.clone();
+        match action {
+            "status" => (),
+            "enable" | "copy" => {
+                if prefs.disabled && action == "copy" {
+                    return Err("disabled");
+                }
+                if prefs.disabled {
+                    prefs.disabled = false;
+                    self.save(&prefs)?;
+                    s.prefs = prefs;
+                }
+                if s.http.is_none() {
+                    s.http = Some(self.listen_http().await?);
+                }
+                if action == "copy" {
+                    s.pair_until = Some(Instant::now() + Duration::from_secs(300));
+                }
+            }
+            "disable" => {
+                let prefs = Preferences {
+                    disabled: true,
+                    ..Default::default()
+                };
+                self.save(&prefs)?;
+                if let Some((_, h)) = s.http.take() {
+                    h.abort()
+                }
+                if let Some(h) = s.ipc.take() {
+                    h.abort()
+                }
+                s.prefs = prefs;
+                s.grants.clear();
+                s.pair = None;
+                s.pair_until = None;
+                s.binding = None;
+                s.failure = None;
+            }
+            "register" => {
+                if prefs.disabled {
+                    return Err("disabled");
+                }
+                if prefs.clients.len() >= 12 || item.trim().is_empty() || item.len() > 96 {
+                    return Err("invalid_client");
+                }
+                self.listen_ipc(&mut s)?;
+                prefs.clients.push(Client {
+                    id: id(),
+                    name: item.trim().into(),
+                    executable: None,
+                    checks,
+                    proposals,
+                });
+                self.save(&prefs)?;
+                s.prefs = prefs;
+                s.failure = None;
+            }
+            "revoke" => {
+                prefs.clients.retain(|c| c.id != item);
+                self.save(&prefs)?;
+                s.prefs = prefs;
+                if s.prefs.clients.is_empty()
+                    && let Some(h) = s.ipc.take()
+                {
+                    h.abort()
+                }
+                if s.binding.as_ref().is_some_and(|b| b.client == item) {
+                    s.binding = None;
+                }
+                s.grants.retain(|_, g| g.owner != item);
+            }
+            "allow" | "deny" => {
+                let yes = action == "allow";
+                if s.pair
+                    .as_ref()
+                    .is_some_and(|p| p.id == item && p.approved.is_none())
+                {
+                    if yes {
+                        s.pair.as_mut().unwrap().approved = Some(Grant {
+                            owner: id(),
+                            checks,
+                            proposals,
+                            until: None,
+                        });
+                    } else {
+                        s.pair = None;
+                        s.pair_until = None;
+                    }
+                } else if let Some(b) = s.binding.take_if(|b| b.id == item) {
+                    if yes {
+                        let c = prefs
+                            .clients
+                            .iter_mut()
+                            .find(|c| c.id == b.client)
+                            .ok_or("expired")?;
+                        c.executable = Some(b.exe);
+                    } else {
+                        prefs.clients.retain(|c| c.id != b.client);
+                    }
+                    self.save(&prefs)?;
+                    s.prefs = prefs;
+                } else {
+                    let j = s
+                        .jobs
+                        .iter_mut()
+                        .find(|j| j.id == item && matches!(j.status, "review" | "check_review"))
+                        .ok_or("expired")?;
+                    if !yes {
+                        j.status = "denied";
+                        j.plan = None;
+                    } else {
+                        let plan = j.plan.take();
+                        let jid = j.id.clone();
+                        let spec = j.result.clone();
+                        j.status = if plan.is_some() {
+                            "applying"
+                        } else {
+                            "checking"
+                        };
+                        let this = self.clone();
+                        let task = async move {
+                            let permit = this.0.execution.try_lock();
+                            let outcome = if permit.is_ok() {
+                                if let Some(plan) = plan {
+                                    this.execute(&jid, plan).await
+                                } else {
+                                    this.run_check(&jid, &spec).await
+                                }
+                            } else {
+                                Err("busy")
+                            };
+                            if matches!(outcome, Err("recovery_pending")) {
+                                repair::require_review(&this.0.paths);
+                            }
+                            drop(permit);
+                            let mut s = this.0.state.lock().await;
+                            if let Some(job) = s.jobs.iter_mut().find(|j| j.id == jid) {
+                                match outcome {
+                                    Ok((status, result)) => {
+                                        job.status = status;
+                                        job.result = result;
+                                    }
+                                    Err(code) => {
+                                        job.status = "failed";
+                                        job.result = json!({"error":code});
+                                    }
+                                }
+                            }
+                            drop(s);
+                            this.notify();
+                        };
+                        #[cfg(all(test, target_os = "macos"))]
+                        if let Ok(flag) = repair::FIXTURE_PF.try_with(|v| *v) {
+                            tokio::spawn(repair::FIXTURE_PF.scope(flag, task));
+                        } else {
+                            tokio::spawn(task);
+                        }
+                        #[cfg(not(all(test, target_os = "macos")))]
+                        tokio::spawn(task);
+                    }
+                }
+            }
+            "acknowledge" => {
+                if s.jobs
+                    .iter()
+                    .any(|j| matches!(j.status, "applying" | "verifying" | "retry"))
+                {
+                    return Err("busy");
+                }
+                let _permit = self.0.execution.try_lock().map_err(|_| "busy")?;
+                std::fs::remove_file(repair::journal(&self.0.paths)).map_err(|_| "storage")?;
+            }
+            _ => return Err("bad_request"),
+        }
+        s.prune();
+        let mut pending = vec![];
+        if let Some(p) = &s.pair
+            && p.approved.is_none()
+        {
+            pending.push(json!({"kind":"pair","id":p.id,"code":p.code}))
+        }
+        if let Some(b) = &s.binding
+            && let Some(c) = s.prefs.clients.iter().find(|c| c.id == b.client)
+        {
+            pending.push(json!({"kind":"bind","id":b.id,"name":c.name,"exe":b.exe,"checks":c.checks,"proposals":c.proposals}));
+        }
+        let mut recent = vec![];
+        for j in &s.jobs {
+            let name = s
+                .prefs
+                .clients
+                .iter()
+                .find(|c| c.id == j.owner)
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| format!("HTTP · {}", j.owner.get(..6).unwrap_or("…")));
+            if matches!(j.status, "review" | "check_review") {
+                pending.push(json!({"kind":j.status,"id":j.id,"name":name,"info":j.result,"diff":j.plan.as_ref().map(|p|p.diff())}));
+            } else if j.status != "proposed" {
+                recent.push(json!({"id":j.id,"name":name,"status":j.status,"result":j.result}));
+            }
+        }
+        let clients=s.prefs.clients.iter().map(|c|json!({"id":c.id,"name":c.name,"bound":c.executable.is_some(),"checks":c.checks,"proposals":c.proposals})).collect::<Vec<_>>();
+        let sessions=s.grants.values().map(|g|json!({"id":g.owner,"seconds":g.until.map(|t|t.saturating_duration_since(Instant::now()).as_secs())})).collect::<Vec<_>>();
+        let result = json!({"disabled":s.prefs.disabled,"url":s.http.as_ref().map(|h|&h.0),"clients":clients,"sessions":sessions,"pending":pending,"recent":recent,
+            "executable":std::env::current_exe().ok(),"failure":s.failure,
+            "recovery":repair::pending(&self.0.paths)&&!s.jobs.iter().any(|j|matches!(j.status,"verifying"|"applying"|"retry"))});
+        drop(s);
+        if action != "status" {
+            self.notify();
+        }
+        Ok(result)
+    }
+    async fn progress(&self, jid: &str, status: &'static str) {
+        if let Some(j) = self
+            .0
+            .state
+            .lock()
+            .await
+            .jobs
+            .iter_mut()
+            .find(|j| j.id == jid)
+        {
+            j.status = status;
+            if status == "retry" {
+                j.result["retry_until"] = json!(Utc::now() + chrono::Duration::seconds(45));
+            }
+        }
+        self.notify();
+    }
+}
+pub(crate) use repair::{AppReload, pending, reconcile};
+
+#[cfg(test)]
+mod tests;

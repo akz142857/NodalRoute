@@ -100,6 +100,7 @@ window.__TAURI_INTERNALS__ = {
   async invoke(cmd, arg) {
     window.calls.push(cmd);
     switch(cmd) {
+      case "local_ai_access": return {disabled:false, clients:[], sessions:[], pending:[], recent:[], executable:"/mock/NodalRoute"};
       case "set_interface_preferences": window.nativeUI = arg; return;
       case "plugin:event|listen": listeners[arg.event] = callbacks[arg.handler]; return arg.handler;
       case "plugin:event|unlisten": return;

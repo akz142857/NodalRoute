@@ -17,7 +17,7 @@ COMMIT = "45705f2fd5aaece9b64ee55802b5ec04e658c6a0"
 UPSTREAM = f"sing-box-{VERSION}.tar.gz"
 SOURCE = f"sing-box-{VERSION}-source.zip"
 SHA256 = "04cbbccd0efe6637527e0f2a0843b0f74ef02c3c50283fc8aadaa57298044389"
-TREE_SHA256 = "e287eae06824a3361a4d35c647d5f74892825431b293385ffb47904d6fc37de6"
+TREE_SHA256 = "8bcfc090f787aeeeff7af21723a06dbd6a65bfa77a4e336f72fb8941471e6e61"
 GO = "go1.26.11"
 KIT = (ROOT / "proxy").is_dir() and (ROOT / "source/go.mod").is_file()
 # All .mod and .zip files used across the three targets, sorted by proxy path.
@@ -51,6 +51,25 @@ def fetch():
             download.replace(archive)
     require(digest(archive) == SHA256, f"Invalid sing-box source: {archive}")
     return archive
+
+
+def prepare_source(src):
+    # Run only on the verified archive. The offline kit already contains
+    # these exact sources, including the Darwin-only implementation.
+    folder = src / "common/process"
+    searcher = folder / "searcher_darwin.go"
+    original = searcher.read_text()
+    call = "return FindDarwinConnectionOwner(network, source, destination)"
+    marker = "type darwinSearcher struct{}"
+    require(original.count(call) == 1 and original.count(marker) == 1, "Unexpected Darwin searcher")
+    patched = original.replace(marker,
+        "// NodalRoute, 2026-12-20: verify local sockets with cgo before the standard search.\n"
+        "var searchDarwinOwner = FindDarwinConnectionOwner\n\n" + marker).replace(
+        call, "return searchDarwinOwner(network, source, destination)")
+    # Keep the source kit hash independent of checkout and host line endings.
+    searcher.write_bytes(patched.encode())
+    helper = ROOT / "scripts/singbox/nodalroute_darwin.go"
+    (folder / helper.name).write_bytes(helper.read_text(encoding="utf-8").encode())
 
 
 def go_env():
@@ -120,7 +139,11 @@ def build(src, platform, output):
 
 def source_note():
     return f"""NodalRoute distributes sing-box {VERSION} as a separate executable (GPL-3.0-or-later).
-Upstream sources are unmodified. This is an independent build, not an official SagerNet release.
+Independent NodalRoute build. On macOS we check live same-user loopback
+TCP sockets via libproc for the local mixed port, prioritizing recent clients.
+Unmatched connections use the standard process search. A foreground proxy
+started with NODALROUTE_PARENT_PIPE=1 terminates when its stdin pipe closes.
+See common/process/searcher_darwin.go and common/process/nodalroute_darwin.go.
 Source revision: https://github.com/SagerNet/sing-box/tree/{COMMIT}
 Upstream archive SHA-256: {SHA256}
 
@@ -215,6 +238,7 @@ def main():
             with tarfile.open(archive) as tar:
                 tar.extractall(work, filter="data")
             src = work / f"sing-box-{COMMIT}"
+            prepare_source(src)
         require(go(src, go_env(), "env", "GOVERSION") == GO, f"Use {GO}")
         platforms = TARGETS[2:] if windows else TARGETS[:2]
         modules, notices = dependencies(src, TARGETS if args.kit else platforms)

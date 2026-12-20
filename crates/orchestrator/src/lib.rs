@@ -17,6 +17,7 @@ mod kernels;
 mod launch;
 mod lifecycle;
 mod link_monitor;
+pub mod local_ai;
 pub mod local_ops;
 pub mod managed_rules;
 #[cfg(test)]
@@ -120,6 +121,8 @@ struct OrchestratorData {
     link_epoch: u64,
     link_epoch_tx: watch::Sender<u64>,
     eval_completed_at: Option<(tokio::time::Instant, RouteResult<()>)>,
+    // Settings edits may leave eval_route unchanged, including ABA changes.
+    config_revision: u64,
     // A node switch can change the exit without changing the kernel PID or port.
     eval_route: u64,
     route_changed_at: chrono::DateTime<Utc>,
@@ -205,6 +208,7 @@ impl OrchestratorData {
             .previous_kernel_id
             .take()
             .filter(|id| kernels.iter().any(|k| k.id == *id));
+        self.config_revision += 1;
         self.state.kernels = kernels;
         self.state.active_kernel_id = active.clone();
         self.snapshot.active_kernel_id = active;
@@ -231,6 +235,7 @@ impl OrchestratorData {
             singbox_compiler::validate_dns_settings(&settings)?;
         }
         vault::save_json_atomic(&self.paths.settings_file, &settings)?;
+        self.config_revision += 1;
         self.state.settings = settings;
         self.compile_cache.clear();
         self.local_cache.invalidate();
@@ -251,12 +256,14 @@ impl OrchestratorData {
         edit(entry);
         let updated = entry.clone();
         vault::save_json_atomic(&self.paths.profiles_index, &profiles)?;
+        self.config_revision += 1;
         self.state.profiles = profiles;
         Ok(updated)
     }
 
     fn save_overrides(&mut self, layers: Vec<OverrideLayer>) -> RouteResult<()> {
         vault::save_json_atomic(&self.paths.overrides_index, &layers)?;
+        self.config_revision += 1;
         self.state.overrides = layers;
         self.compile_cache.clear();
         Ok(())
@@ -410,6 +417,7 @@ impl Orchestrator {
             link_epoch: 0,
             link_epoch_tx: link_epoch_tx.clone(),
             eval_completed_at: None,
+            config_revision: 0,
             eval_route: 0,
             route_changed_at: Utc::now(),
             pending_repair: None,
@@ -784,6 +792,14 @@ impl Orchestrator {
             // recovery prevents startup. Never defer it to a later launch.
             let resume = launch::take_session(&guard);
             let update = app_update::take_session(&guard);
+            if local_ai::reconcile(&mut guard).is_err() {
+                guard.launch_session_live = false;
+                guard.snapshot.last_error = Some(RouteError::new(
+                    FailureStage::KernelPreflight,
+                    "AI 修复未确认，已暂停自动启动。请在通用设置中检查恢复记录。",
+                ));
+                return Ok(self.publish_locked(&mut guard));
+            }
             let recovery = chain::recovery_profile(&guard.paths);
             let pending_chain = !matches!(recovery, Ok(None));
             // An interrupted chain change must not be replayed by a recreated session.
@@ -870,7 +886,17 @@ impl Orchestrator {
         self.data.read().await.state.settings.clone()
     }
 
-    pub async fn update_settings(&self, mut settings: AppSettings) -> RouteResult<AppSettings> {
+    pub async fn update_settings(&self, settings: AppSettings) -> RouteResult<AppSettings> {
+        self.update_settings_inner(settings, false).await
+    }
+
+    /// The preferences form doesn't own process rules. Don't undo a repair
+    /// (or a concurrent rule editor) when an old form saves another field.
+    pub async fn update_preferences(&self, settings: AppSettings) -> RouteResult<AppSettings> {
+        self.update_settings_inner(settings, true).await
+    }
+
+    async fn update_settings_inner(&self, mut settings: AppSettings, from_preferences: bool) -> RouteResult<AppSettings> {
         let _op = self.op_lock.lock().await;
         // This form has no guard approval. A stale settings view must not re-arm
         // an automation paused by a manual choice or overwrite a newer decision.
@@ -880,6 +906,9 @@ impl Orchestrator {
                 || settings.profile_chains != data.state.settings.profile_chains
             {
                 return Err(chain::stale());
+            }
+            if from_preferences {
+                settings.app_route_rules.clone_from(&data.state.settings.app_route_rules);
             }
             settings.ai_guard = data.state.settings.ai_guard.clone();
             settings.scoring_profile_mode = data.state.settings.scoring_profile_mode;
@@ -1151,6 +1180,7 @@ impl Orchestrator {
             let _ = std::fs::remove_dir_all(paths.profile_dir(&id));
             return Err(e);
         }
+        guard.config_revision += 1;
         guard.state.profiles = profiles;
         if guard.state.active_profile_id.is_none() {
             guard.state.active_profile_id = Some(id.clone());
@@ -1773,6 +1803,7 @@ impl Orchestrator {
         profiles.retain(|p| p.id != profile_id);
         // Never destroy backing files before committing a new index.
         vault::save_json_atomic(&guard.paths.profiles_index, &profiles)?;
+        guard.config_revision += 1;
         guard.state.profiles = profiles;
         guard.compile_cache.clear();
         let cleanup = if guard.state.settings.profile_chains.contains_key(profile_id) {
@@ -1832,15 +1863,11 @@ impl Orchestrator {
             }
             self.data.read().await.paths.purge_kernel_configs();
         }
-        let tun_needs_stop = {
-            let _op = self.op_lock.lock().await;
-            let guard = self.data.read().await;
-            !matches!(guard.snapshot.tun, TunState::Disabled)
-        };
-        if tun_needs_stop {
-            let _op = self.op_lock.lock().await;
+        let _op = self.op_lock.lock().await;
+        let owned = self.data.read().await.automatic_tun_stop_pid();
+        if let Some(pid) = owned {
             let _ = self
-                .stop_tun_locked(false, || LaunchdTunProvider.stop())
+                .stop_tun_locked(false, move || LaunchdTunProvider.stop_owned(pid))
                 .await;
         }
     }
@@ -2328,6 +2355,10 @@ impl Orchestrator {
             .await;
             let guard_verified = live_mode.is_some() && plan.verify_live(&tun_client, mixed_port).await;
             let mut data = self.data.write().await;
+            if let TunState::Active { pid, .. } = &tun {
+                // Even if readiness times out, this is the daemon we launched.
+                data.exit.owned_tun_pid = *pid;
+            }
             data.snapshot.tun = tun.clone();
             data.snapshot.tun_isolated_nodes = resolved.isolated;
             if let Some(mode) = live_mode {
@@ -3193,6 +3224,7 @@ impl Orchestrator {
             guard.exit.tun = None;
             guard.exit.tun_unverified = false;
             guard.exit.tun_client = None;
+            guard.exit.owned_tun_pid = None;
             for task in guard.tun_tasks.drain(..) {
                 task.abort();
             }

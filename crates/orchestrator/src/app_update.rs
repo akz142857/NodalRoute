@@ -82,8 +82,8 @@ fn capture(data: &OrchestratorData, version: &str) -> Option<UpdateSession> {
 
 impl Orchestrator {
     pub async fn reserve_app_update(&self, version: &str) -> Option<AppUpdateGuard> {
-        self.prepare_update_with(version, || {
-            LaunchdTunProvider.stop()?;
+        self.prepare_update_with(version, |pid| {
+            LaunchdTunProvider.stop_owned(pid)?;
             for _ in 0..30 {
                 let status = LaunchdTunProvider.status();
                 if status.running_pid.is_none() && status.active_utun.is_empty() {
@@ -99,7 +99,7 @@ impl Orchestrator {
     pub(super) async fn prepare_update_with(
         &self,
         version: &str,
-        stop: impl FnOnce() -> RouteResult<()> + Send + 'static,
+        stop: impl FnOnce(u32) -> RouteResult<()> + Send + 'static,
     ) -> Option<AppUpdateGuard> {
         let operation = self.op_lock.clone().try_lock_owned().ok()?;
         let (session, path) = {
@@ -131,7 +131,7 @@ impl Orchestrator {
     async fn stop_for_update(
         &self,
         session: &UpdateSession,
-        stop: impl FnOnce() -> RouteResult<()> + Send + 'static,
+        stop: impl FnOnce(u32) -> RouteResult<()> + Send + 'static,
     ) -> RouteResult<()> {
         let unsafe_route = || {
             RouteError::new(
@@ -159,7 +159,18 @@ impl Orchestrator {
             }
             if route.tun {
                 // Unlike the Overview toggle, don't start a replacement user-mode core.
-                self.stop_tun_locked(false, stop).await?;
+                let pid = self
+                    .data
+                    .read()
+                    .await
+                    .automatic_tun_stop_pid()
+                    .ok_or_else(|| {
+                        RouteError::new(
+                            FailureStage::TunStop,
+                            "无法确认当前 TUN 进程的归属，已取消安装。请检查 TUN 状态。",
+                        )
+                    })?;
+                self.stop_tun_locked(false, move || stop(pid)).await?;
             } else {
                 if !route.service_ids.is_empty() {
                     let report = self.restore_proxy_locked().await?;

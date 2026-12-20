@@ -1,8 +1,9 @@
+import { AccessSettings, ReportPreview } from "../LocalAI";
 import { experiences } from "../../experience";
 import { isWindows } from "../../platform";
 import { setExperience, useExperience, setAppearance, setLanguage, tr, useAppearance, useLanguage } from "../../interface";
 import { useState } from "react";
-import { Check, ChevronRight, Clipboard, Download, RefreshCw, Undo2 } from "lucide-react";
+import { Check, ChevronRight, Download, RefreshCw, Undo2 } from "lucide-react";
 import { api, formatError } from "../../api";
 import type { IntelApiKeysStatus, KernelUpdateInfo, KernelVersionRecord } from "../../types";
 import { ConfirmAction, Group, Row, Toggle, type SettingsEditor } from "./Controls";
@@ -15,15 +16,6 @@ export function GeneralSettings({ settings, change, login, setLogin, onNotify }:
   const experience = useExperience();
   const appearance = useAppearance();
   const language = useLanguage();
-  async function copyReport() {
-    try {
-      const bundle = await api.exportDiagnostics();
-      await navigator.clipboard.writeText(JSON.stringify(bundle, null, 2));
-      onNotify(tr("已复制脱敏诊断报告"));
-    } catch (error) {
-      onNotify(formatError(error));
-    }
-  }
   return <>
     <Group title={tr("外观与体验")} note={tr("更改立即生效，仅保存在此设备上。")}>
       <Row title={tr("外观")}>
@@ -82,9 +74,10 @@ export function GeneralSettings({ settings, change, login, setLogin, onNotify }:
         </select>
       </Row>
       <Row title={tr("诊断报告")} hint={tr("将脱敏后的运行信息复制到剪贴板，便于排查问题。")}>
-        <button className="pref-button" onClick={copyReport}><Clipboard className="size-3.5" aria-hidden />{tr("复制报告")}</button>
+        <ReportPreview onNotify={onNotify}/>
       </Row>
     </Group>
+    <AccessSettings/>
   </>;
 }
 

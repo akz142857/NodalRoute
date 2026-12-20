@@ -186,6 +186,26 @@ fn read_port<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
     d.deserialize_any(PortVisitor)
 }
 
+// sing-box on macOS decorates processPath with " (login)". Match the
+// effective account exactly, preserving parenthesized application names.
+fn executable_path(path: std::borrow::Cow<'_, str>) -> String {
+    let path = path.into_owned();
+    #[cfg(target_os = "macos")]
+    if path.starts_with('/') && path.ends_with(')') {
+        use nix::unistd::{Uid, User};
+        static SUFFIX: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        let suffix = SUFFIX.get_or_init(|| {
+            User::from_uid(Uid::effective()).ok().flatten().map(|u| format!(" ({})", u.name))
+        });
+        if let Some(base) = suffix.as_deref().and_then(|s| path.strip_suffix(s))
+            && !base.ends_with('/')
+        {
+            return base.to_owned();
+        }
+    }
+    path
+}
+
 fn read_opt_string<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<std::borrow::Cow<'de, str>>, D::Error> {
@@ -585,8 +605,8 @@ fn read_traffic_connections<'de, D: serde::Deserializer<'de>>(
                 let process = meta
                     .process_path
                     .filter(|s| !s.is_empty())
-                    .or_else(|| meta.process.filter(|s| !s.is_empty()))
-                    .map(Cow::into_owned);
+                    .map(executable_path)
+                    .or_else(|| meta.process.filter(|s| !s.is_empty()).map(Cow::into_owned));
                 rows.push(TrafficConnSample {
                     id: id.into_owned(),
                     source_ip: meta.source_ip.map(Cow::into_owned).unwrap_or_default(),
@@ -775,8 +795,8 @@ fn read_connections<'de, D: serde::Deserializer<'de>>(
                 let process = meta
                     .process_path
                     .filter(|s| !s.is_empty())
-                    .or_else(|| meta.process.filter(|s| !s.is_empty()))
-                    .map(Cow::into_owned);
+                    .map(executable_path)
+                    .or_else(|| meta.process.filter(|s| !s.is_empty()).map(Cow::into_owned));
                 rows.push(ConnectionRecord {
                     id: id.into_owned(),
                     host,
@@ -1286,6 +1306,20 @@ pub fn encode_path_segment(segment: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn process_owner_suffix_is_not_part_of_the_executable() {
+        use nix::unistd::{Uid, User};
+        let user = User::from_uid(Uid::effective()).unwrap().unwrap();
+        let name = "/Applications/Chrome Helper (Renderer)";
+        let decorated = format!("{name} ({})", user.name);
+        let body = serde_json::json!({"connections":[{"id":"a","metadata":{"processPath":decorated}}]});
+        let parsed: Details = serde_json::from_str(&body.to_string()).unwrap();
+        assert_eq!(parsed.connections[0].process.as_deref(), Some(name));
+        assert_eq!(executable_path(name.into()), name);
+        assert_eq!(executable_path("App (Beta)".into()), "App (Beta)");
+    }
 
     #[test]
     fn overview_and_detail_agree() {

@@ -16,6 +16,101 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const LOCK: &str = ".desktop.lock";
 const REQUEST: &str = ".desktop.handoff";
 
+// LaunchServices can decline to send a second quit to an app which
+// itself just took over. A notification only wakes the existing owner.
+// No path, version, PID or authorization is accepted from the notification.
+unsafe extern "C" {
+    fn notify_post(name: *const libc::c_char) -> u32;
+    fn notify_register_dispatch(
+        name: *const libc::c_char,
+        token: *mut i32,
+        queue: *const libc::c_void,
+        handler: *mut libc::c_void,
+    ) -> u32;
+    fn notify_cancel(token: i32) -> u32;
+}
+
+fn wake_name(pid: i32) -> std::ffi::CString {
+    std::ffi::CString::new(format!("{ID}.handoff.{pid}")).expect("static identifier and PID")
+}
+
+pub struct HandoffObserver(i32);
+
+impl HandoffObserver {
+    pub fn install(wake: impl Fn() + Send + Sync + 'static) -> Option<Self> {
+        let name = wake_name(std::process::id() as i32);
+        let callback = block2::RcBlock::new(move |_: i32| wake());
+        let mut token = 0;
+        // SAFETY: libnotify copies the void (^)(int) block. The main queue
+        // has static lifetime and the token is valid on success only.
+        let status = unsafe {
+            notify_register_dispatch(
+                name.as_ptr(),
+                &mut token,
+                std::ptr::from_ref(dispatch2::DispatchQueue::main()).cast(),
+                block2::RcBlock::as_ptr(&callback).cast(),
+            )
+        };
+        (status == 0).then(|| Self(token))
+    }
+}
+
+impl Drop for HandoffObserver {
+    fn drop(&mut self) {
+        // SAFETY: we own this successful registration.
+        unsafe { notify_cancel(self.0) };
+    }
+}
+
+/// NSRunningApplication.terminate() asks AppKit, not Tauri, to quit. Tao
+/// only emits LoopDestroyed at applicationWillTerminate, too late to veto
+/// an unsafe handoff. Supply the optional delegate method before that point.
+pub fn install_native_quit(request: impl Fn() -> bool + Send + Sync + 'static) {
+    let mtm = MainThreadMarker::new().expect("AppKit main thread");
+    let app = NSApplication::sharedApplication(mtm);
+    let delegate = app.delegate().expect("Tao application delegate");
+    add_native_quit(delegate.as_ref(), request);
+}
+
+fn add_native_quit(
+    delegate: &objc2::runtime::AnyObject,
+    request: impl Fn() -> bool + Send + Sync + 'static,
+) {
+    use block2::RcBlock;
+    use objc2::{ffi, runtime::AnyObject, sel};
+    use objc2_app_kit::NSApplicationTerminateReply as Reply;
+
+    let class = delegate.class();
+    let selector = sel!(applicationShouldTerminate:);
+    // Never replace a delegate implementation supplied by the runtime.
+    if class.instance_method(selector).is_some() {
+        return;
+    }
+    let callback = RcBlock::new(move |_: *mut AnyObject, _: *mut AnyObject| {
+        if request() {
+            Reply::TerminateNow
+        } else {
+            Reply::TerminateCancel
+        }
+    });
+    // SAFETY: imp_implementationWithBlock copies the block for the lifetime
+    // of the method. AppKit passes self and sender (no _cmd to the block).
+    // On both supported macOS architectures the reply is NSUInteger (Q).
+    unsafe {
+        let imp = ffi::imp_implementationWithBlock(RcBlock::as_ptr(&callback).cast());
+        if !ffi::class_addMethod(
+            std::ptr::from_ref(class).cast_mut(),
+            selector,
+            imp,
+            c"Q@:@".as_ptr(),
+        )
+        .as_bool()
+        {
+            ffi::imp_removeBlock(imp);
+        }
+    }
+}
+
 pub struct Instance {
     _lock: File,
     root: PathBuf,
@@ -157,7 +252,11 @@ fn acquire_inner(root: &Path) -> io::Result<Option<Instance>> {
             }
             // LaunchServices addresses the application object. Never signal
             // a desktop PID or escalate if the old instance declines to quit.
-            if !old.terminate() {
+            // SAFETY: notify_post only borrows this NUL-terminated name.
+            // Never notify a pre-lock app. A refusal leaves it in control.
+            if !old.terminate()
+                && (held || unsafe { notify_post(wake_name(old_pid).as_ptr()) } != 0)
+            {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
             let until = Instant::now() + Duration::from_secs(20);
@@ -207,6 +306,32 @@ pub fn acquire(root: &Path) -> Option<Instance> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_termination_can_veto_then_allow_without_replacing_a_handler() {
+        use objc2::{
+            class, msg_send,
+            rc::Retained,
+            runtime::{AnyObject, ClassBuilder},
+        };
+        use objc2_app_kit::NSApplicationTerminateReply as Reply;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let class = ClassBuilder::new(c"NodalRouteTestQuitDelegate", class!(NSObject))
+            .unwrap()
+            .register();
+        // SAFETY: this private test subclass uses NSObject's initializer.
+        let delegate: Retained<AnyObject> = unsafe { msg_send![class, new] };
+        let ready = AtomicBool::new(false);
+        add_native_quit(&delegate, move || ready.swap(true, Ordering::SeqCst));
+        add_native_quit(&delegate, || true);
+        // SAFETY: the handler above ignores the sender and returns the AppKit reply.
+        let request = || -> Reply {
+            unsafe { msg_send![&*delegate, applicationShouldTerminate: &*delegate] }
+        };
+        assert_eq!(request(), Reply::TerminateCancel);
+        assert_eq!(request(), Reply::TerminateNow);
+    }
 
     #[test]
     fn one_desktop_per_vault_and_restart_after_drop() {

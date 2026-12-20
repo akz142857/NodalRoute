@@ -3,6 +3,33 @@ use serde_json::json;
 use std::sync::Mutex as StdMutex;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
+#[tokio::test]
+async fn automatic_shutdown_requires_ownership_of_current_tun() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = VaultPaths::from_root(dir.path().into()).unwrap();
+    let app = Orchestrator::open_with_paths(paths).unwrap();
+    let mut data = app.data.write().await;
+    data.snapshot.tun = TunState::Active {
+        interface_name: "utun9".into(),
+        stack: "system".into(),
+        provider: "launchd-singbox-tun".into(),
+        pid: Some(42),
+        mixed_port: Some(7890),
+        profile_id: Some("profile".into()),
+    };
+    assert_eq!(data.automatic_tun_stop_pid(), None);
+    data.exit.owned_tun_pid = Some(43);
+    assert_eq!(data.automatic_tun_stop_pid(), None);
+    data.exit.owned_tun_pid = Some(42);
+    assert_eq!(data.automatic_tun_stop_pid(), Some(42));
+    data.snapshot.tun = TunState::ResidualDetected {
+        detail: "replaced".into(),
+    };
+    assert_eq!(data.automatic_tun_stop_pid(), None);
+    app.publish_locked(&mut data);
+    assert_eq!(data.exit.owned_tun_pid, None);
+}
+
 #[derive(Default)]
 struct Services(StdMutex<NetworkServiceProxy>);
 
@@ -1003,7 +1030,7 @@ async fn app_update_round_trip_and_rollback() {
     *services.0.lock().unwrap() = external.clone();
     assert!(
         reopened
-            .prepare_update_with(version, || panic!("must not stop TUN"))
+            .prepare_update_with(version, |_| panic!("must not stop TUN"))
             .await
             .is_none()
     );
@@ -1022,7 +1049,7 @@ async fn app_update_round_trip_and_rollback() {
         .unwrap();
     assert!(
         reopened
-            .prepare_update_with(version, || {
+            .prepare_update_with(version, |_| {
                 Err(RouteError::new(FailureStage::TunStop, "cancelled"))
             })
             .await
@@ -1032,7 +1059,8 @@ async fn app_update_round_trip_and_rollback() {
     assert_eq!(live(), before);
     assert!(!marker.exists());
     let guard = reopened
-        .prepare_update_with(version, move || {
+        .prepare_update_with(version, move |pid| {
+            assert_eq!(pid, daemon.0.id());
             drop(daemon);
             Ok(())
         })

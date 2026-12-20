@@ -99,6 +99,17 @@ impl Orchestrator {
         candidate_raw: Option<(String, pinning::Verified)>,
         chain: Option<&chain::Reload<'_>>,
     ) -> RouteResult<RuntimeSnapshot> {
+        self.switch_staged_locked(profile_id, proposed, candidate_raw, chain, None).await
+    }
+
+    pub(super) async fn switch_staged_locked(
+        &self,
+        profile_id: &str,
+        proposed: Option<&managed_rules::Record>,
+        candidate_raw: Option<(String, pinning::Verified)>,
+        chain: Option<&chain::Reload<'_>>,
+        app_rule: Option<&local_ai::AppReload>,
+    ) -> RouteResult<RuntimeSnapshot> {
         let (candidate_raw, verified) = candidate_raw
             .map(|(raw, pins)| (Some(raw), Some(pins)))
             .unwrap_or_default();
@@ -190,6 +201,9 @@ impl Orchestrator {
         if let Some(change) = chain {
             change.stage(&mut settings_clone);
         }
+        if let Some(change) = app_rule {
+            change.stage(&mut settings_clone)?;
+        }
         let compiled = tokio::task::spawn_blocking(move || {
             singbox_compiler::compile_profile(
                 &pid_owned,
@@ -205,6 +219,9 @@ impl Orchestrator {
         .map_err(|e| RouteError::new(FailureStage::CompileOverride, e.to_string()))??;
 
         let compiled = managed_rules::resolve(&paths, profile_id, compiled, proposed)?;
+        if app_rule.is_some() && pinning::required(&compiled.compiled_json) {
+            return Err(chain::stale());
+        }
         let pins = match verified {
             Some(pins) => pins,
             None => pinning::Verified::prepare(&compiled.compiled_json).await?,
@@ -222,6 +239,9 @@ impl Orchestrator {
         )?;
         preflight_check_config(&bin_path, candidate.path()).await?;
         if let Some(change) = chain {
+            change.commit(self, candidate.path()).await?;
+        }
+        if let Some(change) = app_rule {
             change.commit(self, candidate.path()).await?;
         }
         let runtime_path = paths.profile_runtime_path(profile_id);

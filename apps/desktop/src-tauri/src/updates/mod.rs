@@ -185,6 +185,12 @@ impl Session {
 #[derive(Default)]
 pub struct Updates(Mutex<Session>);
 
+pub enum ExitAction {
+    Cancel,
+    Prepared,
+    Prepare,
+}
+
 impl Updates {
     pub fn new(version: String) -> Self {
         let mut session = Session::default();
@@ -214,15 +220,18 @@ impl Updates {
         self.0.lock().expect("update state").exit_guard = Some(guard);
     }
 
-    pub fn handle_exit(&self, api: &tauri::ExitRequestApi) -> bool {
+    pub fn exit_action(&self) -> ExitAction {
         let session = self.0.lock().expect("update state");
         if session.status.phase == Phase::Installing {
-            api.prevent_exit();
-            return true;
+            return ExitAction::Cancel;
         }
         tray::mark_quitting();
         // A successful install already owns the operation lock on a stopped route.
-        session.exit_guard.is_some()
+        if session.exit_guard.is_some() {
+            ExitAction::Prepared
+        } else {
+            ExitAction::Prepare
+        }
     }
 }
 
@@ -389,6 +398,7 @@ pub async fn install_app_update(window: WebviewWindow) -> Result<(), &'static st
         // Check that replacement is possible before interrupting a working route.
         let exe = std::env::current_exe().map_err(|_| Failure::Location)?;
         let bundle = package::installed_bundle(&exe)?;
+        app.state::<orchestrator::local_ai::Access>().prepare_exit().await;
         let guard = app
             .state::<AppState>()
             .orch

@@ -25,6 +25,7 @@ export interface UpgradePanelProps {
   status: SelfHostedNodeStatus | null;
   activeTab: boolean;
   disabled: boolean;
+  onRefreshing: (active: boolean) => void;
   onAuditRefreshed?: () => void;
   onNotify: (msg: string) => void;
 }
@@ -65,6 +66,7 @@ export const SelfHostedUpgradePanel: React.FC<UpgradePanelProps> = ({
   status,
   activeTab,
   disabled,
+  onRefreshing,
   onAuditRefreshed,
   onNotify,
 }) => {
@@ -110,6 +112,7 @@ export const SelfHostedUpgradePanel: React.FC<UpgradePanelProps> = ({
       if (refreshAudit) {
         refreshingRef.current = true;
         setRefreshingAudit(true);
+        onRefreshing(true);
       } else {
         setLoading(true);
       }
@@ -129,10 +132,11 @@ export const SelfHostedUpgradePanel: React.FC<UpgradePanelProps> = ({
           refreshingRef.current = false;
           setLoading(false);
           setRefreshingAudit(false);
+          if (refreshAudit) onRefreshing(false);
         }
       }
     },
-    [hasBinding, nodeTag, profileId],
+    [hasBinding, nodeTag, profileId, onRefreshing],
   );
 
   // Clear stale assessment immediately when binding or SSH target changes / is removed.
@@ -157,7 +161,7 @@ export const SelfHostedUpgradePanel: React.FC<UpgradePanelProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2 font-semibold">
           <ArrowUpCircle className="h-4 w-4 text-[var(--ds-accent)]" />
-          <span>{tr("远端内核升级与回滚评估（只读计划）")}</span>
+          <span>{tr("内核版本与升级评估")}</span>
           <StatusPill tone="neutral" className="font-normal">
             {tr("仅只读评估 · 不执行远端升级")}
           </StatusPill>
@@ -175,16 +179,6 @@ export const SelfHostedUpgradePanel: React.FC<UpgradePanelProps> = ({
           {refreshingAudit ? tr("只读体检评估中…") : tr("刷新只读体检并评估")}
         </button>
       </div>
-
-      <InlineBanner tone="info">
-        <div className="font-medium">{tr("远程内核升级与回滚自动执行尚未开放")}</div>
-        <p className="mt-0.5 text-[11px] leading-relaxed text-[var(--ds-text-secondary)]">
-          {assessment?.execution_disabled_reason ??
-            tr(
-              "按前期约定，远程内核升级与回滚执行须在真机验收后实施；此处仅提供只读版本对比、阻断/风险评估、影响范围与人工备份/回滚/验证清单，绝不执行远端写入、下载或替换。",
-            )}
-        </p>
-      </InlineBanner>
 
       {!hasBinding && (
         <InlineBanner tone="warning">

@@ -78,7 +78,17 @@ pub fn validate_remote_command(remote_command: &str) -> RouteResult<()> {
 pub fn build_openssh_args(target: &SshTargetConfig, remote_command: &str) -> RouteResult<Vec<String>> {
     let target = target.normalized()?;
     validate_remote_command(remote_command)?;
-    Ok(vec![
+    let mut args = Vec::new();
+    #[cfg(target_os = "macos")]
+    if target.direct_management {
+        let iface = macos_net::sysproxy::read_primary_interface_via_sc()
+            .filter(|name| name.strip_prefix("en").is_some_and(|n| {
+                !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+            }))
+            .ok_or_else(|| RouteError::new(FailureStage::NetProbe, "没有可用的主网络接口，请检查 Wi-Fi 或以太网。"))?;
+        args.extend(["-B".to_owned(), iface]);
+    }
+    args.extend([
         "-F".into(),
         "none".into(),
         "-T".into(),
@@ -131,7 +141,8 @@ pub fn build_openssh_args(target: &SshTargetConfig, remote_command: &str) -> Rou
         "--".into(),
         target.host,
         remote_command.to_string(),
-    ])
+    ]);
+    Ok(args)
 }
 
 pub fn resolve_openssh_binary() -> RouteResult<PathBuf> {
@@ -196,6 +207,8 @@ pub fn classify_ssh_failure(exit_code: i32, stderr: &str) -> RouteError {
         "SSH 认证失败（BatchMode=yes）：请确认本机 ssh-agent 或默认密钥已授权访问该主机。"
     } else if low.contains("connection timed out") || low.contains("operation timed out") {
         "SSH 连接超时，请检查主机地址、端口与网络连通性。"
+    } else if low.contains("connection closed by") || low.contains("kex_exchange_identification") {
+        "SSH 连接在认证前中断。请检查服务器访问限制，以及 TUN 是否将 SSH 转回此节点。"
     } else if low.contains("connection refused") {
         "SSH 连接被拒绝，请确认远端 SSH 端口配置正确。"
     } else if low.contains("could not resolve hostname") {

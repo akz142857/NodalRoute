@@ -1330,10 +1330,10 @@ def check_app_updates(page, capture):
     page.evaluate("localStorage.removeItem('nodalroute.language')")
 
 
-def check_proxy_switching(page, capture):
+def open_proxy_fixture(page, protocol="Trojan"):
     page.goto("https://app.test/")
     expect(page.get_by_text("NodalRoute 待机中", exact=True)).to_be_visible()
-    page.evaluate("""() => {
+    page.evaluate("""protocol => {
       window.selections = [];
       const tags = ["SG-02","SG-Edison-01","US-Residential"];
       window.proxyData = {
@@ -1343,13 +1343,109 @@ def check_proxy_switching(page, capture):
           {name:"Auto",type:"URLTest",all:tags.slice(0,2),now:tags[0]},
           {name:"GLOBAL",type:"Fallback",all:["AI-Exit",...tags,"Manual-Exit"],now:"AI-Exit"},
           {name:"Manual-Exit",type:"Selector",all:tags.slice(0,2),now:tags[1]}
-        ],nodes:Object.fromEntries(tags.map(name => [name,{name,type:"Trojan"}]))
+        ],nodes:Object.fromEntries(tags.map(name => [name,{name,type:protocol}]))
       };
       snap = {...snap, revision:2, routing_mode:"global", tun_proxy_ready:true,
         tun:{status:"active",pid:42,interface_name:"utunX",mixed_port:7891}};
       publish("snapshot",snap)
-    }""")
+    }""", protocol)
     page.keyboard.press("Meta+2")
+
+
+def check_self_hosted(page):
+    open_proxy_fixture(page, "Hysteria2")
+    page.evaluate("""() => {
+      const native = window.__TAURI_INTERNALS__;
+      const invoke = native.invoke.bind(native);
+      const endpoint = {protocol:"hysteria2",server:"192.0.2.5",server_port:24443,sni:null};
+      const audit = {audited_at:new Date().toISOString(),findings:[],deployment:{},version:{},
+        audit_id:"audit1",binding_id:"b1",isolation:{latest_backup_restored:false,
+          latest_backup_id:"nr_20261219000102_new"},firewall:{},listeners:{},auth:{},tls:{},permissions:[]};
+      let binding, policy = {enabled:false,interval_mins:60};
+      window.serverCalls = [];
+      native.invoke = async (cmd, arg) => {
+        if (!cmd.includes("self_hosted")) return invoke(cmd,arg);
+        serverCalls.push(cmd);
+        if (cmd === "monitor_self_hosted_node" || cmd === "diagnose_self_hosted_llm")
+          return new Promise((_, reject) => { window.failProbe = () => reject("Mock probe stopped"); });
+        if (cmd === "connect_self_hosted_node") binding = {
+          id:"b1",profile_id:arg.profileId,last_node_tag:arg.nodeTag,endpoint,ssh:arg.ssh,last_backup_id:"old"
+        };
+        if (cmd === "connect_self_hosted_node" || cmd === "get_self_hosted_node_status")
+          return {endpoint,binding,cached_audit:binding ? audit : null,protocol_supported_for_audit:true,tls_pin_supported:true};
+        if (cmd === "list_self_hosted_nodes") return binding ? [binding] : [];
+        if (cmd === "set_self_hosted_patrol_policy") {
+          policy = {enabled:arg.enabled,interval_mins:arg.intervalMins};
+          return {};
+        }
+        if (cmd === "get_self_hosted_fleet_overview") return {items:binding ? [{
+          binding,profile_name:"test",is_active_profile:true,current_node_tag:"SG-02",
+          endpoint_present_in_profile:true,protocol_supported_for_audit:true,patrol_policy:policy,
+          patrol_state:{health:"healthy",active_anomalies:[],history:[],alert_state:{}}
+        }] : []};
+        if (cmd === "preview_self_hosted_hardening") return {audit_id:"audit1",binding_id:"b1",
+          expires_at:new Date(Date.now()+120000).toISOString(),plan_id:"p",rollback_window_secs:90,
+          eligible:true,actions:[],explicit_exclusions:[]};
+        throw "Mock service unavailable";
+      };
+    }""")
+    page.get_by_text("自建服务器", exact=True).first.click()
+    sheet = page.get_by_role("dialog").last
+    def hit(label):
+        sheet.get_by_text(label, exact=True).last.click()
+    hit("添加服务器")
+    hit("SG-02")
+    expect(sheet.get_by_role("tab")).to_have_count(0)
+    direct = sheet.get_by_role("checkbox", name="仅 SSH 直连此节点")
+    if direct.count():
+        expect(direct).not_to_be_checked()
+        direct.check()
+    hit("连接并进行安全体检")
+    toggle = sheet.get_by_role("checkbox", name="定期只读安全巡检")
+    toggle.check()
+    expect(toggle).to_be_checked()
+    hit("实时监控")
+    assert not page.evaluate("serverCalls.includes('monitor_self_hosted_node')")
+    hit("手动刷新")
+    expect(sheet.get_by_text("采集中", exact=True)).to_be_visible()
+    expect(sheet).not_to_contain_text("尚未开始采集")
+    expect(sheet).not_to_contain_text("已停止采集")
+    page.evaluate("window.failProbe()")
+    expect(sheet).to_contain_text("Mock probe stopped")
+    hit("连接诊断")
+    assert not page.evaluate("serverCalls.includes('diagnose_self_hosted_llm')")
+    hit("执行联合诊断")
+    expect(sheet.get_by_text("联合诊断中…", exact=True)).to_be_visible()
+    expect(sheet).not_to_contain_text("尚未执行诊断")
+    page.evaluate("window.failProbe()")
+    expect(sheet).to_contain_text("Mock probe stopped")
+    hit("维护")
+    hit("预览加固方案")
+    sheet.get_by_role("checkbox").last.check()
+    sheet.locator("summary").filter(has_text="自动回滚窗口").click()
+    sheet.locator('input[inputmode="numeric"]').last.fill("120")
+    expect(sheet.get_by_text("确认加固并复测")).to_have_count(0)
+    hit("设置")
+    if direct.count():
+        expect(direct).to_be_checked()
+    sheet.get_by_label("SSH 主机").fill("192.0.2.77")
+    expect(direct).to_have_count(0)
+    expect(sheet.get_by_text("手动恢复此备份")).to_have_count(0)
+    hit("返回")
+    hit("放弃修改")
+    hit("手动恢复此备份")
+    expect(sheet).to_contain_text("nr_20261219000102_new")
+    hit("取消")
+    assert page.evaluate("serverCalls.filter(c => /^(rollback|apply|monitor|diagnose)_/.test(c))") == [
+        "monitor_self_hosted_node", "diagnose_self_hosted_llm"
+    ]
+    sheet.get_by_label("关闭窗口").click()
+    expect(sheet.get_by_role("checkbox", name="定期只读安全巡检")).to_be_checked()
+    sheet.get_by_label("关闭窗口").click()
+
+
+def check_proxy_switching(page, capture):
+    open_proxy_fixture(page)
     manual = page.get_by_role("region", name="Manual-Exit", exact=True)
     auto = page.get_by_role("region", name="Auto", exact=True)
     inventory = page.get_by_role("region", name="全部节点", exact=True)
@@ -1579,6 +1675,7 @@ def smoke(page):
     def nav(key):
         page.keyboard.press("Meta+" + key)
 
+    check_self_hosted(page)
     check_proxy_switching(page, capture)
     check_proxy_info_mode(page)
     check_workspace_layout(page)

@@ -167,6 +167,7 @@ fn mock_audit_payload(
             "other_singbox_units": extra_units,
             "exec_start_summary": "{ path=/usr/bin/sing-box ; argv[]=/usr/bin/sing-box run -c /etc/sing-box/config.json }",
             "state_digest": "c".repeat(64),
+            "recovery_digest": "d".repeat(64),
             "can_privilege_escalate": true
         },
         "version": {
@@ -194,6 +195,7 @@ fn mock_audit_payload(
             "capability_bounding_set": "",
             "nodalroute_dropin_present": hardened,
             "nodalroute_backup_count": if hardened { 1 } else { 0 },
+            "latest_backup_restored": false,
             "latest_backup_id": if hardened { Some("nr_20261218010101_abcd1234") } else { None }
         },
         "permissions": perms,
@@ -313,10 +315,28 @@ fn mock_debian13_edison_audit(
 
 fn ssh_cfg() -> SshTargetConfig {
     SshTargetConfig {
+        direct_management: false,
         user: "admin".into(),
         host: "198.51.100.20".into(),
         port: 2222,
     }
+}
+
+#[test]
+fn ssh_direct_management_is_opt_in_and_endpoint_scoped() {
+    let mut target: SshTargetConfig = serde_json::from_value(json!({
+        "user":"admin", "host":"198.51.100.20", "port":22
+    })).unwrap();
+    assert!(!target.direct_management);
+    assert!(serde_json::to_value(&target).unwrap().get("direct_management").is_none());
+    assert!(!build_openssh_args(&target, "sh -s -- audit hysteria2 24443").unwrap().iter().any(|s| s == "-B"));
+    let ep = core_model::SelfHostedEndpoint::new(SelfHostedProtocol::Hysteria2, &target.host, 24443, None);
+    target.direct_management = true;
+    assert!(super::ensure_ssh_scope(&target, &ep).is_ok());
+    target.host = "198.51.100.21".into();
+    assert!(super::ensure_ssh_scope(&target, &ep).is_err());
+    target.host = "other.example.com".into();
+    assert!(target.normalized().is_err());
 }
 
 #[test]
@@ -342,12 +362,12 @@ fn openssh_args_enforce_hardening_and_reject_injection() {
     assert!(pairs.contains(&("--", "198.51.100.20")));
 
     for bad in [
-        SshTargetConfig { user: "-oProxyCommand=id".into(), host: "198.51.100.20".into(), port: 22 },
-        SshTargetConfig { user: "root;id".into(), host: "198.51.100.20".into(), port: 22 },
-        SshTargetConfig { user: "root".into(), host: "-oProxyCommand=id".into(), port: 22 },
-        SshTargetConfig { user: "root".into(), host: "127.0.0.1".into(), port: 22 },
-        SshTargetConfig { user: "root".into(), host: "localhost".into(), port: 22 },
-        SshTargetConfig { user: "root".into(), host: "198.51.100.20".into(), port: 0 },
+        SshTargetConfig { direct_management: false, user: "-oProxyCommand=id".into(), host: "198.51.100.20".into(), port: 22 },
+        SshTargetConfig { direct_management: false, user: "root;id".into(), host: "198.51.100.20".into(), port: 22 },
+        SshTargetConfig { direct_management: false, user: "root".into(), host: "-oProxyCommand=id".into(), port: 22 },
+        SshTargetConfig { direct_management: false, user: "root".into(), host: "127.0.0.1".into(), port: 22 },
+        SshTargetConfig { direct_management: false, user: "root".into(), host: "localhost".into(), port: 22 },
+        SshTargetConfig { direct_management: false, user: "root".into(), host: "198.51.100.20".into(), port: 0 },
     ] {
         assert!(build_openssh_args(&bad, "sh -s -- audit hysteria2 24443").is_err());
     }
@@ -425,6 +445,23 @@ async fn debian13_config_dir_and_existing_pure_hardening_dropin_scenario() {
     assert_eq!(audit.deployment.config_mode, "config_dir_single_json");
     assert!(audit.deployment.has_state_dir_flag);
     assert_eq!(audit.listeners.all_inbounds.len(), 2);
+
+    // A previous rollback marker, a changed file or an inactive unit cannot
+    // authorize switching back after a lost management session.
+    let mut recovery = audit.clone();
+    let id = Some("nr_current");
+    let digest = audit.deployment.recovery_digest.as_deref().unwrap();
+    recovery.deployment.state_digest = Some("e".repeat(64));
+    recovery.isolation.latest_backup_id = id.map(str::to_owned);
+    recovery.isolation.latest_backup_restored = Some(true);
+    assert!(super::maintenance::restored(&recovery, id, digest));
+    assert!(!super::maintenance::restored(&recovery, Some("nr_old"), digest));
+    assert!(!super::maintenance::restored(&recovery, id, "different"));
+    recovery.isolation.latest_backup_restored = None;
+    assert!(!super::maintenance::restored(&recovery, id, digest));
+    recovery.isolation.latest_backup_restored = Some(true);
+    recovery.deployment.unit_active_state = "inactive".into();
+    assert!(!super::maintenance::restored(&recovery, id, digest));
 
     let preview = orch
         .preview_self_hosted_hardening(&profile.id, "Self-HY2", Some(90))
@@ -522,6 +559,12 @@ async fn binding_persists_by_local_profile_and_real_endpoint_and_survives_restar
     reopened.save_profile_raw(&p1.id, changed_raw).await.unwrap();
     let after_change = reopened.get_self_hosted_node_status(&p1.id, "Self-HY2").await.unwrap();
     assert!(after_change.binding.is_none());
+    let old = restored.binding.unwrap();
+    let replacement = reopened.mark_self_hosted_node(&p1.id, "Self-HY2", Some(ssh_cfg()))
+        .await.unwrap().binding.unwrap();
+    assert!(reopened.forget_missing_self_hosted_node(&replacement.id).await.is_err());
+    reopened.forget_missing_self_hosted_node(&old.id).await.unwrap();
+    assert_eq!(reopened.list_self_hosted_nodes(&p1.id).await.unwrap(), vec![replacement]);
 }
 
 #[tokio::test]
@@ -787,7 +830,14 @@ async fn hardening_handles_drift_abort_expired_disarm_forwarding_failure_and_sta
             .preview_self_hosted_hardening(&profile.id, "Self-HY2", Some(90))
             .await
             .unwrap();
-        let result = orch.apply_self_hosted_hardening(&preview.plan_id, true).await.unwrap();
+        let stages = std::sync::Mutex::new(Vec::new());
+        let result = orch.apply_hardening_with_progress(&preview.plan_id, true, |stage| {
+            stages.lock().unwrap().push(stage);
+        }).await.unwrap();
+        #[cfg(not(target_os="macos"))]
+        assert_eq!(*stages.lock().unwrap(), ["apply", "ssh", "forward", "rollback"]);
+        #[cfg(target_os="macos")]
+        assert_eq!(*stages.lock().unwrap(), ["protect", "apply", "ssh", "forward", "rollback"]);
         assert_eq!(result.status, HardeningOutcomeStatus::RolledBackAfterFailure);
         assert!(result.ssh_verified && !result.forwarding_verified);
         assert!(
@@ -804,7 +854,9 @@ async fn hardening_handles_drift_abort_expired_disarm_forwarding_failure_and_sta
         let ssh = Arc::new(MockSshExecutor::new(vec![
             ok_out(mock_audit_payload("shadowsocks", 8080, false, vec![], None)),
             Err(RouteError::new(FailureStage::NetProbe, "SSH 连接超时")),
+            ok_out(mock_audit_payload("shadowsocks", 8080, true, vec![], None)),
             ok_out(json!({"ok":false,"restored":false,"error":"stale_backup_rejected"})),
+            ok_out(mock_audit_payload("shadowsocks", 8080, true, vec![], None)),
             ok_out(json!({"ok":true,"restored":true,"backup_id":"nr_manual"})),
             ok_out(mock_audit_payload("shadowsocks", 8080, false, vec![], None)),
         ]));
@@ -829,15 +881,20 @@ async fn hardening_handles_drift_abort_expired_disarm_forwarding_failure_and_sta
         assert!(!res.disarmed_auto_rollback);
         assert!(res.backup_id.is_some());
 
-        // Stale backup MUST fail cleanly, never misreport success!
+        let audit = orch.audit_self_hosted_node(&profile.id, "Self-SS").await.unwrap();
+        let latest = audit.isolation.latest_backup_id.unwrap();
+        // Local mismatches must not consume the mock SSH response.
+        assert!(orch.rollback_self_hosted_hardening(&profile.id, "Self-SS", latest.clone(), "stale").await.is_err());
+        assert!(orch.rollback_self_hosted_hardening(&profile.id, "Self-SS", "nr_old_00000001".into(), &audit.audit_id).await.is_err());
         assert!(
-            orch.rollback_self_hosted_hardening(&profile.id, "Self-SS", Some("nr_old_00000001".into()))
+            orch.rollback_self_hosted_hardening(&profile.id, "Self-SS", latest.clone(), &audit.audit_id)
                 .await
                 .is_err()
         );
 
+        let fresh = orch.audit_self_hosted_node(&profile.id, "Self-SS").await.unwrap();
         let manual = orch
-            .rollback_self_hosted_hardening(&profile.id, "Self-SS", None)
+            .rollback_self_hosted_hardening(&profile.id, "Self-SS", latest, &fresh.audit_id)
             .await
             .unwrap();
         assert!(manual.restored);
@@ -2034,6 +2091,7 @@ async fn p1_monitor_and_diagnose_abort_or_discard_on_ssh_target_or_eval_route_ch
 
         // Change SSH host while t1 is mid-SSH and t2 is waiting for lock.
         let new_ssh = SshTargetConfig {
+            direct_management: false,
             user: "admin".into(),
             host: "203.0.113.99".into(),
             port: 2222,
@@ -2210,6 +2268,7 @@ async fn p1_monitor_and_diagnose_abort_or_discard_on_ssh_target_or_eval_route_ch
             &profile.id,
             "Self-HY2",
             Some(SshTargetConfig {
+                direct_management: false,
                 user: "admin".into(),
                 host: "203.0.113.88".into(),
                 port: 2222,
@@ -2655,6 +2714,7 @@ async fn p2_patrol_lifecycle_binding_changes_partial_failure_and_local_persisten
             &profile.id,
             "Self-SS",
             Some(SshTargetConfig {
+                direct_management: false,
                 user: "admin".into(),
                 host: "198.51.100.99".into(),
                 port: 2222,
@@ -2777,6 +2837,7 @@ async fn p2_patrol_lifecycle_binding_changes_partial_failure_and_local_persisten
             &profile.id,
             "Self-HY2",
             Some(SshTargetConfig {
+                direct_management: false,
                 user: "root".into(),
                 host: "203.0.113.55".into(),
                 port: 2222,
@@ -2924,6 +2985,7 @@ async fn p2_patrol_blocks_overlap_and_discards_stale_result_on_midflight_rebind(
         &profile.id,
         "Self-HY2",
         Some(SshTargetConfig {
+            direct_management: false,
             user: "admin".into(),
             host: "203.0.113.77".into(),
             port: 2222,
@@ -3723,6 +3785,7 @@ async fn s5_ssh_rebind_resets_patrol_health_and_preserves_disabled_reason_on_int
         .await
         .unwrap();
     let ssh1 = SshTargetConfig {
+        direct_management: false,
         user: "admin".into(),
         host: "myhost.example.com".into(),
         port: 2222,
@@ -3750,6 +3813,7 @@ async fn s5_ssh_rebind_resets_patrol_health_and_preserves_disabled_reason_on_int
 
     // Rebind SSH to a new host -> MUST reset health=NeverChecked, counts=0, history=[], disabled_reason=ssh_rebound.
     let ssh2 = SshTargetConfig {
+        direct_management: false,
         user: "admin".into(),
         host: "203.0.113.88".into(),
         port: 2222,
@@ -3781,4 +3845,29 @@ async fn s5_ssh_rebind_resets_patrol_health_and_preserves_disabled_reason_on_int
         updated.patrol_policy.disabled_reason.as_deref(),
         Some("ssh_rebound")
     );
+}
+
+#[tokio::test]
+async fn connect_validates_before_persisting_and_preserves_good_binding_on_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = VaultPaths::from_root(dir.path().to_path_buf()).unwrap();
+    let ssh = Arc::new(MockSshExecutor::new(vec![
+        Err(RouteError::new(FailureStage::NetProbe, "auth")),
+        ok_out(mock_audit_payload("hysteria2", 24443, false, vec![], None)),
+        Err(RouteError::new(FailureStage::NetProbe, "auth")),
+    ]));
+    let orch = Orchestrator::open_with_paths(paths).unwrap()
+        .with_self_hosted_runtime(SelfHostedRuntime::with_mocks(ssh.clone(), None, None));
+    let p = orch.import_profile_text("new".into(), sample_profile_json(), None).await.unwrap();
+    let tag = "Self-HY2";
+    let ep = orch.get_self_hosted_node_status(&p.id, tag).await.unwrap().endpoint.unwrap();
+    assert!(orch.connect_self_hosted_node(&p.id, tag, ssh_cfg(), ep.clone()).await.is_err());
+    assert!(orch.list_self_hosted_nodes(&p.id).await.unwrap().is_empty());
+    let status = orch.connect_self_hosted_node(&p.id, tag, ssh_cfg(), ep.clone()).await.unwrap();
+    assert_eq!(status.cached_audit.unwrap().binding_id, status.binding.as_ref().unwrap().id);
+    let mut other = ssh_cfg();
+    other.host = "192.0.2.88".into();
+    assert!(orch.connect_self_hosted_node(&p.id, tag, other, ep).await.is_err());
+    assert_eq!(orch.get_self_hosted_node_status(&p.id, tag).await.unwrap().binding, status.binding);
+    assert_eq!(ssh.commands().len(), 3);
 }

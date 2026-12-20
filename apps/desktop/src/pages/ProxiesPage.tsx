@@ -212,7 +212,6 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
     profileName?: string;
     nodeTag: string;
     tab: SelfHostedSheetTab;
-    returnToFleet?: boolean;
   } | null>(null);
   const [pendingUnbind, setPendingUnbind] = useState<{
     profileId: string;
@@ -1226,8 +1225,8 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                                   ...(canManageSelfHosted && activeProfileId ? [{
                                     id: "self-hosted-manage",
                                     label: shBinding
-                                      ? tr("自建节点安全体检与加固")
-                                      : tr("标记为自建节点（安全体检 / 加固）"),
+                                      ? tr("管理自建服务器")
+                                      : tr("连接自建服务器"),
                                     separatorBefore: true,
                                     onSelect: () => {
                                       setSelfHostedSheetTarget({
@@ -1398,11 +1397,11 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                                           ? "text-[var(--ds-accent)]"
                                           : "text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
                                       }`}
-                                      aria-label={shBinding ? tr("管理「{0}」的自建节点加固", nodeName) : tr("加固「{0}」", nodeName)}
-                                      title={shBinding ? tr("自建节点安全体检与加固") : tr("标记为自建节点（安全体检 / 加固）")}
+                                      aria-label={shBinding ? tr("管理自建服务器「{0}」", nodeName) : tr("连接自建服务器「{0}」", nodeName)}
+                                      title={shBinding ? tr("管理自建服务器") : tr("连接自建服务器")}
                                     >
                                       <ShieldCheck className="h-3 w-3 shrink-0" />
-                                      {!isCompact && <span>{tr("加固")}</span>}
+                                      {!isCompact && <span>{shBinding ? tr("管理") : tr("自建")}</span>}
                                     </button>
                                   )}
                                 </div>
@@ -1438,19 +1437,23 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
       {fleetOpen && (
         <SelfHostedFleetSheet
           open={fleetOpen}
+          activeProfileId={activeProfileId ?? null}
+          candidates={activeProfileId ? Object.entries(effectiveData?.nodes ?? {})
+            .filter(([name, n]) => /^(shadowsocks|ss|hy2|hysteria2)$/i.test(n.type) &&
+              !fleetOverview.items.some(i => i.binding.profile_id === activeProfileId && i.current_node_tag === name && i.endpoint_present_in_profile))
+            .map(([name]) => name) : []}
+          onRemoved={() => void loadSelfHostedNodes(activeProfileId)}
           onClose={() => setFleetOpen(false)}
           onLocateNode={locateSelfHostedNode}
           onOpenNodeManage={(pid, tag, tab = "security") => {
             const matchedItem = fleetOverview.items.find(
               (i) => i.binding.profile_id === pid && (i.current_node_tag ?? i.binding.last_node_tag) === tag,
             );
-            setFleetOpen(false);
             setSelfHostedSheetTarget({
               profileId: pid,
               profileName: matchedItem && !matchedItem.is_active_profile ? matchedItem.profile_name : undefined,
               nodeTag: tag,
               tab,
-              returnToFleet: true,
             });
           }}
           onNotify={onNotify}
@@ -1467,9 +1470,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
           pageVisible={pageVisible}
           initialTab={selfHostedSheetTarget.tab}
           onClose={() => {
-            const shouldReturn = Boolean(selfHostedSheetTarget.returnToFleet);
             setSelfHostedSheetTarget(null);
-            if (shouldReturn) setFleetOpen(true);
           }}
           onChanged={() => {
             void loadSelfHostedNodes(activeProfileId);

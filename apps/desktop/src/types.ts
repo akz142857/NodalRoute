@@ -1445,6 +1445,7 @@ export interface SelfHostedEndpoint {
 }
 
 export interface SshTargetConfig {
+  direct_management?: boolean;
   user: string;
   host: string;
   port: number;
@@ -1480,6 +1481,7 @@ export interface SelfHostedNodeStatus {
   has_salamander: boolean;
   outbound_insecure: boolean;
   binding: SelfHostedNodeRecord | null;
+  cached_audit?: SelfHostedAuditReport | null;
 }
 
 export type AuditSeverity = "pass" | "info" | "warn" | "critical";
@@ -1551,6 +1553,7 @@ export interface IsolationSummary {
   nodalroute_dropin_present: boolean;
   nodalroute_backup_count: number;
   latest_backup_id: string | null;
+  latest_backup_restored?: boolean | null;
 }
 
 export interface FilePermissionSummary {

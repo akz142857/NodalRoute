@@ -1513,6 +1513,8 @@ fn apply_dock_icon_for_theme(app: &AppHandle, theme: Option<tauri::Theme>) {
 
 fn main() {
     #[cfg(target_os = "macos")]
+    if orchestrator::self_hosted::maintenance_helper(recovery::relaunch) { return; }
+    #[cfg(target_os = "macos")]
     if recovery::helper() { return; }
     // A second Windows launch must not reconcile the first instance's live proxy ledger.
     #[cfg(windows)]
@@ -1616,7 +1618,9 @@ fn main() {
             managed_rules::remove_managed_rule,
             self_hosted::list_self_hosted_nodes,
             self_hosted::get_self_hosted_node_status,
+            self_hosted::connect_self_hosted_node,
             self_hosted::mark_self_hosted_node,
+            self_hosted::forget_missing_self_hosted_node,
             self_hosted::unbind_self_hosted_node,
             self_hosted::audit_self_hosted_node,
             self_hosted::verify_self_hosted_cert_pin,
@@ -1951,6 +1955,9 @@ fn main() {
                 titlebar = app_handle
                     .get_webview_window("main")
                     .and_then(|w| titlebar::Observers::install(&w));
+                if recovery::is_relaunch() {
+                    tray::show_main_window(app_handle, None);
+                }
             }
             tauri::RunEvent::Exit => {
                 drop(wake.take());

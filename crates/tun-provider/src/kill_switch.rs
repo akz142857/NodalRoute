@@ -3,7 +3,7 @@
 use core_model::{FailureStage, RouteError, RouteResult};
 use std::net::SocketAddr;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Peer {
     pub address: SocketAddr,
     pub udp: bool,
@@ -15,19 +15,21 @@ impl Peer {
     }
 
     pub fn pf(self, interface: &str) -> RouteResult<String> {
+        self.pf_with_backup(interface, None)
+    }
+
+    pub fn pf_with_backup(self, interface: &str, backup: Option<Peer>) -> RouteResult<String> {
+        let mut rules = self.peer_rule()?;
+        if let Some(second) = backup {
+            if second.address.ip().to_canonical() == self.address.ip().to_canonical() {
+                return Err(invalid());
+            }
+            rules.push_str(&second.peer_rule()?);
+        }
         let valid = interface.strip_prefix("utun").is_some_and(|n| {
             !n.is_empty() && n.len() <= 6 && n.bytes().all(|c| c.is_ascii_digit())
         });
-        let ip = self.address.ip();
-        if !valid
-            || ip.is_unspecified()
-            || ip.is_loopback()
-            || ip.is_multicast()
-            || self.address.port() == 0
-        {
-            return Err(invalid());
-        }
-        let family = if ip.is_ipv6() { "inet6" } else { "inet" };
+        if !valid { return Err(invalid()); }
         let v4 = core_model::profile::TUN_IPV4.split('/').next().unwrap();
         let v6 = core_model::profile::TUN_IPV6.split('/').next().unwrap();
         // No floating state on the tunnel. A connection must not carry a pass
@@ -37,8 +39,21 @@ impl Peer {
             "pass out on lo0 all no state tag NRKS\n\
             pass out on {interface} inet from {v4} to any no state tag NRKS\n\
             pass out on {interface} inet6 from {v6} to any no state tag NRKS\n\
-            pass out {family} proto {} from any to {ip} port {} user root no state tag NRKS\n\
-            block drop out quick all ! tagged NRKS label \"nodalroute-lock\"\n",
+            {rules}block drop out quick all ! tagged NRKS label \"nodalroute-lock\"\n",
+        ))
+    }
+
+    fn peer_rule(self) -> RouteResult<String> {
+        let ip = self.address.ip();
+        if ip.is_unspecified()
+            || ip.is_loopback()
+            || ip.is_multicast()
+            || self.address.port() == 0
+        {
+            return Err(invalid());
+        }
+        let family = if ip.is_ipv6() { "inet6" } else { "inet" };
+        Ok(format!("pass out {family} proto {} from any to {ip} port {} user root no state tag NRKS\n",
             self.protocol(),
             self.address.port()
         ))
@@ -59,6 +74,18 @@ pub fn installed() -> bool {
 
 #[cfg(target_os = "macos")]
 pub fn apply(action: &str, session: Option<(String, u32, Peer)>) -> RouteResult<()> {
+    apply_scoped(action, session, None, None)
+}
+
+// The caller can only add a second fixed, root-owned transport, never a general
+// bypass. Compare the live source inside the PF lock before ending a lease.
+#[cfg(target_os = "macos")]
+pub fn apply_scoped(
+    action: &str,
+    session: Option<(String, u32, Peer)>,
+    backup: Option<Peer>,
+    expected: Option<&str>,
+) -> RouteResult<()> {
     use super::{LaunchdTunProvider, TunProvider, shell_single_quote};
     let (rules, iface, pid) = match (action, session) {
         ("arm" | "retarget", Some((iface, pid, peer))) => {
@@ -66,25 +93,52 @@ pub fn apply(action: &str, session: Option<(String, u32, Peer)>) -> RouteResult<
             if live.running_pid != Some(pid) || live.active_utun != [iface.clone()] {
                 return Err(invalid());
             }
-            (peer.pf(&iface)?, iface, pid)
+            (peer.pf_with_backup(&iface, backup)?, iface, pid)
         }
         ("release" | "verify", None) => (String::new(), String::new(), 0),
         _ => return Err(invalid()),
     };
     const SCRIPT: &str = include_str!("pf-session.sh");
     let command = format!(
-        "/usr/bin/lockf -k -t 5 /private/var/run/com.claycosmos.nodalroute.pf.lock /bin/sh -c {} nr {} {} {} {} {}",
+        "/usr/bin/lockf -k -t 5 /private/var/run/com.claycosmos.nodalroute.pf.lock /bin/sh -c {} nr {} {} {} {} {} {}",
         shell_single_quote(SCRIPT),
         action,
         shell_single_quote(&iface),
         pid,
         shell_single_quote(rules.trim_end()),
-        shell_single_quote(if action == "arm" { SCRIPT } else { "" })
+        shell_single_quote(if action == "arm" { SCRIPT } else { "" }),
+        shell_single_quote(expected.unwrap_or("").trim_end())
     );
     let result = LaunchdTunProvider::run_privileged_shell(&command, FailureStage::TunStart)?;
     if result.trim() != "ok" {
         return Err(invalid());
     }
+    Ok(())
+}
+
+/// Fixed command for the short-lived macOS maintenance supervisor.
+/// The only two possible final rules and the original PF state are immutable.
+#[cfg(target_os = "macos")]
+pub fn supervise_maintenance(
+    iface: &str, pid: u32, original: Peer, second: Peer, prior: bool, id: uuid::Uuid,
+) -> RouteResult<()> {
+    use super::{LaunchdTunProvider, TunProvider, shell_single_quote};
+    let live = LaunchdTunProvider.status();
+    let uid = unsafe { libc::getuid() };
+    if uid == 0 || live.running_pid != Some(pid) || live.active_utun != [iface] || installed() != prior {
+        return Err(invalid());
+    }
+    let args = [
+        include_str!("pf-maintenance.sh").to_string(),
+        include_str!("pf-session.sh").to_string(),
+        iface.to_string(), pid.to_string(), original.pf_with_backup(iface, Some(second))?,
+        original.pf(iface)?, second.pf(iface)?, u8::from(prior).to_string(),
+        uid.to_string(), id.to_string(),
+    ];
+    let cmd = format!("/bin/sh -c {} nr {}", shell_single_quote(&args[0]),
+        args[1..].iter().map(|s| shell_single_quote(s.trim_end())).collect::<Vec<_>>().join(" "));
+    let result = LaunchdTunProvider::run_privileged_shell(&cmd, FailureStage::TunStart)?;
+    if result.trim() != "ok" { return Err(invalid()); }
     Ok(())
 }
 
@@ -111,6 +165,18 @@ mod tests {
                 .unwrap()
                 .starts_with("block drop out quick")
         );
+    }
+
+    #[test]
+    fn maintenance_only_allows_two_distinct_root_transports() {
+        let a = Peer { address: "192.0.2.1:443".parse().unwrap(), udp: true };
+        let b = Peer { address: "192.0.2.2:443".parse().unwrap(), udp: false };
+        let rules = a.pf_with_backup("utun9", Some(b)).unwrap();
+        assert_eq!(rules.matches("user root no state").count(), 2);
+        assert!(rules.contains("proto tcp from any to 192.0.2.2 port 443 user root"));
+        assert!(rules.lines().last().unwrap().contains("block drop out quick"));
+        assert!(a.pf_with_backup("utun9", Some(a)).is_err());
+        assert!(a.pf_with_backup("en0", Some(b)).is_err());
     }
 
     #[cfg(target_os = "macos")]

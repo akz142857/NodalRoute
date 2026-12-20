@@ -21,7 +21,7 @@ import {
   formatNextCheckCountdown,
   groupFleetNodesByServer,
   needsFleetAttention,
-  PATROL_INTERVAL_OPTIONS_MINS,
+
 } from "../selfHosted";
 import {
   refreshSelfHostedFleet,
@@ -33,12 +33,17 @@ import type {
   SelfHostedFleetNodeItem,
   SelfHostedPatrolAllReport,
 } from "../types";
+import { PatrolControls, intervalLabel, disabledReasonLabel } from "./SelfHostedPatrol";
+import { ConfirmSheet } from "./ConfirmSheet";
 import { AppleSheet } from "./AppleSheet";
 import type { SelfHostedSheetTab } from "./SelfHostedNodeSheet";
 import { InlineBanner, StatusPill, type BadgeTone } from "./SelfHostedUi";
 
 interface Props {
   open: boolean;
+  candidates: string[];
+  activeProfileId: string | null;
+  onRemoved: () => void;
   onClose: () => void;
   onLocateNode: (profileId: string, nodeTag: string) => void;
   onOpenNodeManage: (
@@ -66,32 +71,6 @@ function healthMeta(health: PatrolHealthStatus): { label: string; tone: BadgeTon
   }
 }
 
-function disabledReasonLabel(reason: string | null): string {
-  switch (reason) {
-    case "ssh_rebound":
-      return tr("SSH 绑定已变更，定期巡检已自动停用");
-    case "subscription_node_changed":
-      return tr("订阅节点或端点已变动，定期巡检已自动停用");
-    case "subscription_source_changed":
-      return tr("订阅来源已更改或取消，定期巡检已自动停用");
-    case "ssh_unbound":
-      return tr("SSH 绑定已移除，定期巡检已自动停用");
-    case "binding_changed":
-    case "binding_removed":
-      return tr("节点绑定状态已变动，定期巡检已自动停用");
-    case "protocol_unsupported":
-      return tr("当前协议不支持定期安全巡检，已自动停用");
-    default:
-      return reason ? tr("定期巡检已安全停用（{0}）", reason) : "";
-  }
-}
-
-function intervalLabel(mins: number): string {
-  if (mins < 60) return tr("每 {0} 分钟", mins);
-  const hours = Math.round(mins / 60);
-  return tr("每 {0} 小时", hours);
-}
-
 function versionPillClass(cmp: RemoteVersionComparison): string {
   switch (cmp) {
     case "matches_baseline":
@@ -109,6 +88,7 @@ function versionPillClass(cmp: RemoteVersionComparison): string {
 
 export const SelfHostedFleetSheet: React.FC<Props> = ({
   open,
+  candidates, activeProfileId, onRemoved,
   onClose,
   onLocateNode,
   onOpenNodeManage,
@@ -117,6 +97,9 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
   const language = useLanguage();
   const { overview, summary, loading, refreshing, error: storeError } = useSelfHostedFleet();
 
+  const [adding, setAdding] = useState(false);
+  const [query, setQuery] = useState("");
+  const [forget, setForget] = useState<SelfHostedFleetNodeItem | null>(null);
   const [filter, setFilter] = useState<FleetFilter>("all");
   const [patrollingAll, setPatrollingAll] = useState(false);
   const [batchReport, setBatchReport] = useState<SelfHostedPatrolAllReport | null>(null);
@@ -277,16 +260,15 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
     <AppleSheet
       open={open}
       title={tr("自建服务器集中管理")}
-      subtitle={tr(
-        "按 SSH 端点分组展示全部已绑定自建节点 · 定期只读安全巡检默认关闭 · 锁定基线 v{0}",
-        overview.project_locked_singbox_version,
-      )}
+      subtitle={tr("按服务器分组。刷新只更新列表，巡检会通过 SSH 读取服务器状态。")}
+      headerActions={<button type="button" className="rounded-lg bg-[var(--ds-accent)] px-3 py-1.5 text-xs font-medium text-[var(--ds-on-accent)]"
+        onClick={() => { setQuery(""); setAdding(true); }}>{tr("添加服务器")}</button>}
       maxWidthClass="w-[min(920px,calc(100vw-2rem))]"
       onClose={onClose}
       footer={
         <div className="flex w-full flex-wrap items-center justify-between gap-2">
           <span className="text-[11px] text-[var(--ds-text-secondary)]">
-            {tr("巡检纯只读（仅复用安全体检与必要状态监控），绝不自动写服务器、加固、切节点或触发大模型测试；数据仅存本机不同步。")}
+            {tr("巡检只读取服务器状态，记录仅保存在本机。")}
           </span>
           <button
             type="button"
@@ -343,7 +325,7 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
               className="hig-bezel inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-[11.5px] font-medium disabled:opacity-40"
             >
               <RefreshCw className={`h-3 w-3 text-[var(--ds-accent)] ${refreshing ? "animate-spin" : ""}`} />
-              {tr("刷新")}
+              {tr("刷新列表")}
             </button>
 
             <button
@@ -448,7 +430,7 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
             <Server className="mx-auto h-7 w-7 text-[var(--ds-text-secondary)]/60" />
             <div className="text-[13px] font-medium">{tr("尚未绑定任何自建服务器节点")}</div>
             <p className="mx-auto max-w-md text-[11.5px] text-[var(--ds-text-secondary)]">
-              {tr("在「代理节点」页面右键任意自建节点，选择「标记为自建节点」并配置 SSH 后，即可在此统一管理多台服务器与定期只读安全巡检。")}
+              {tr("点击「添加服务器」，从当前配置选择你管理的节点。")}
             </p>
           </div>
         )}
@@ -679,6 +661,7 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
                             <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                             <span>
                               {tr("该真实端点当前未出现在所属订阅配置中（可能已退订或节点已变动），定期巡检已安全停用。")}
+                              <button className="ml-2 text-[var(--ds-red)]" onClick={() => setForget(item)}>{tr("移除本地绑定")}</button>
                             </span>
                           </div>
                         )}
@@ -741,51 +724,7 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
                         {/* Per-Node Periodic Patrol Controls & Bounded History */}
                         <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px]">
                           <div className="flex flex-wrap items-center gap-2">
-                            <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
-                              <input
-                                type="checkbox"
-                                checked={item.patrol_policy.enabled}
-                                disabled={policyBusy || (!item.patrol_policy.enabled && !canPatrol)}
-                                onChange={(e) =>
-                                  void handleTogglePatrol(
-                                    item,
-                                    e.target.checked,
-                                    item.patrol_policy.interval_mins,
-                                  )
-                                }
-                                className="accent-[var(--ds-accent)]"
-                              />
-                              <span className="font-medium text-[var(--ds-text-primary)]">
-                                {tr("定期只读安全巡检")}
-                              </span>
-                            </label>
-
-                            <select
-                              aria-label={tr("定期巡检周期")}
-                              value={item.patrol_policy.interval_mins}
-                              disabled={policyBusy || !canPatrol}
-                              onChange={(e) => {
-                                const mins = Number(e.target.value);
-                                void handleTogglePatrol(item, item.patrol_policy.enabled, mins);
-                              }}
-                              className="hig-bezel h-6 rounded-md px-1.5 text-[11px] tabular-nums disabled:opacity-40"
-                            >
-                              {PATROL_INTERVAL_OPTIONS_MINS.map((m) => (
-                                <option key={m} value={m}>
-                                  {intervalLabel(m)}
-                                </option>
-                              ))}
-                            </select>
-
-                            {!canPatrol && (
-                              <span className="text-[10.5px] text-[var(--ds-text-secondary)]">
-                                {!item.binding.ssh
-                                  ? tr("需先绑定 SSH")
-                                  : !item.protocol_supported_for_audit
-                                    ? tr("仅支持 SS2022 / HY2")
-                                    : tr("节点已不在当前配置")}
-                              </span>
-                            )}
+                            <PatrolControls item={item} policyBusy={policyBusy} onChange={handleTogglePatrol} />
                           </div>
 
                           {item.patrol_state.history.length > 0 && (
@@ -859,6 +798,23 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
           })}
         </div>
       </div>
+      {adding && <AppleSheet open title={tr("添加服务器")} onClose={() => setAdding(false)}
+        subtitle={tr("选择当前配置中的 Shadowsocks 或 Hysteria2 节点。")}>
+        <input data-initial-focus="" type="search" className="hig-input mb-3 h-8 w-full rounded-lg px-3 text-xs" value={query}
+          onChange={e => setQuery(e.target.value)} placeholder={tr("搜索节点")} aria-label={tr("搜索节点")} />
+        {candidates.length === 0 ? <p className="text-xs">{tr("没有可添加的节点，请检查当前配置或查看已有绑定。")}</p> :
+          !candidates.some(n => n.toLowerCase().includes(query.trim().toLowerCase())) ? <p className="text-xs">{tr("没有匹配的节点")}</p> :
+          candidates.filter(n => n.toLowerCase().includes(query.trim().toLowerCase())).map(n =>
+          <button key={n} type="button" className="block w-full truncate rounded-lg px-3 py-2 text-left text-xs hover:bg-[var(--ds-control-bg)]"
+            onClick={() => { if (activeProfileId) { setAdding(false); onOpenNodeManage(activeProfileId, n); } }}>{n}</button>)}
+      </AppleSheet>}
+      {forget && <ConfirmSheet title={tr("移除本地绑定")} action={tr("移除本地绑定")} onCancel={() => setForget(null)}
+        message={tr("将移除 {0} 的 SSH 配置、证书指纹和巡检记录，不修改服务器。", forget.profile_name + " · " + forget.binding.last_node_tag + " · " + forget.binding.endpoint.server)}
+        onConfirm={async () => {
+          await api.forgetMissingSelfHostedNode(forget.binding.id);
+          await refreshSelfHostedFleet();
+          onRemoved();
+        }} />}
     </AppleSheet>
   );
 };

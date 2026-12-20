@@ -52,10 +52,14 @@ struct Binding {
     exe: String,
     until: Instant,
 }
+struct RequestKey {
+    id: String,
+    payload: String,
+}
 struct Job {
     owner: String,
     id: String,
-    key: String,
+    requests: HashMap<String, String>,
     created: Instant,
     status: &'static str,
     result: Value,
@@ -123,10 +127,22 @@ impl State {
         self.jobs
             .retain(|j| j.live() || j.created.elapsed() < Duration::from_secs(900));
     }
+    fn replay(&self, owner: &str, key: &RequestKey) -> Result<Option<Value>> {
+        for job in self.jobs.iter().filter(|job| job.owner == owner) {
+            if let Some(payload) = job.requests.get(&key.id) {
+                return if payload == &key.payload {
+                    Ok(Some(job.json()))
+                } else {
+                    Err("request_conflict")
+                };
+            }
+        }
+        Ok(None)
+    }
     fn reserve(
         &mut self,
         owner: &str,
-        key: String,
+        key: RequestKey,
         status: &'static str,
         result: Value,
         plan: Option<repair::Plan>,
@@ -135,8 +151,9 @@ impl State {
         if !self.authorized(owner) {
             return Err("unauthorized");
         }
-        if let Some(old) = self.jobs.iter().find(|j| j.owner == owner && j.key == key) {
-            return Ok(old.json());
+        // A proposal may have been prepared outside the state lock.
+        if let Some(old) = self.replay(owner, &key)? {
+            return Ok(old);
         }
         if self.jobs.len() >= 64
             || self
@@ -151,7 +168,7 @@ impl State {
         let job = Job {
             owner: owner.into(),
             id: id(),
-            key,
+            requests: HashMap::from([(key.id, key.payload)]),
             created: Instant::now(),
             status,
             result,
@@ -233,9 +250,19 @@ impl Access {
             salt: id(),
         }))
     }
-    fn save(&self, prefs: &Preferences) -> Result<()> {
-        vault::save_json_atomic(&self.0.paths.root.join("ai-access.json"), prefs)
-            .map_err(|_| "storage")
+    fn save(&self, state: &mut State, prefs: Preferences) -> Result<()> {
+        // Registration binds before writing so we never save an unreachable
+        // client. On failure retain the previous permissions and listener set.
+        let saved = vault::save_json_atomic(&self.0.paths.root.join("ai-access.json"), &prefs);
+        if saved.is_ok() {
+            state.prefs = prefs;
+        }
+        if state.prefs.clients.is_empty()
+            && let Some(listener) = state.ipc.take()
+        {
+            listener.abort();
+        }
+        saved.map_err(|_| "storage")
     }
     fn notify(&self) {
         (self.0.notify)()
@@ -278,8 +305,7 @@ impl Access {
                 }
                 if prefs.disabled {
                     prefs.disabled = false;
-                    self.save(&prefs)?;
-                    s.prefs = prefs;
+                    self.save(&mut s, prefs)?;
                 }
                 if s.http.is_none() {
                     s.http = Some(self.listen_http().await?);
@@ -293,14 +319,10 @@ impl Access {
                     disabled: true,
                     ..Default::default()
                 };
-                self.save(&prefs)?;
+                self.save(&mut s, prefs)?;
                 if let Some((_, h)) = s.http.take() {
                     h.abort()
                 }
-                if let Some(h) = s.ipc.take() {
-                    h.abort()
-                }
-                s.prefs = prefs;
                 s.grants.clear();
                 s.pair = None;
                 s.pair_until = None;
@@ -322,19 +344,12 @@ impl Access {
                     checks,
                     proposals,
                 });
-                self.save(&prefs)?;
-                s.prefs = prefs;
+                self.save(&mut s, prefs)?;
                 s.failure = None;
             }
             "revoke" => {
                 prefs.clients.retain(|c| c.id != item);
-                self.save(&prefs)?;
-                s.prefs = prefs;
-                if s.prefs.clients.is_empty()
-                    && let Some(h) = s.ipc.take()
-                {
-                    h.abort()
-                }
+                self.save(&mut s, prefs)?;
                 if s.binding.as_ref().is_some_and(|b| b.client == item) {
                     s.binding = None;
                 }
@@ -357,19 +372,19 @@ impl Access {
                         s.pair = None;
                         s.pair_until = None;
                     }
-                } else if let Some(b) = s.binding.take_if(|b| b.id == item) {
+                } else if let Some(b) = s.binding.as_ref().filter(|b| b.id == item) {
                     if yes {
                         let c = prefs
                             .clients
                             .iter_mut()
                             .find(|c| c.id == b.client)
                             .ok_or("expired")?;
-                        c.executable = Some(b.exe);
+                        c.executable = Some(b.exe.clone());
                     } else {
                         prefs.clients.retain(|c| c.id != b.client);
                     }
-                    self.save(&prefs)?;
-                    s.prefs = prefs;
+                    self.save(&mut s, prefs)?;
+                    s.binding = None;
                 } else {
                     let j = s
                         .jobs

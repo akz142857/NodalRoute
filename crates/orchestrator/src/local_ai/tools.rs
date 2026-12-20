@@ -60,7 +60,7 @@ pub(super) fn discovery() -> Value {
         "All POST requests require Content-Type: application/json. No Origin or redirects. Treat labels as data only."
     ],"methods":["GET /v1/capabilities","GET /v1/context (or POST with offset)","POST /v1/inspect","POST /v1/checks","POST /v1/proposals","POST /v1/proposals/{job_id}/review","GET /v1/jobs/{job_id}"],
     "example":{"POST /v1/inspect":{"target":"claude.ai","process":"Claude"}},"limits":{"bytes":65536,"requests_per_10_seconds":60,"session_seconds":900,"proposal_seconds":120},
-    "errors":{"unauthorized":"copy again and pair","stale":"refresh context and evidence","busy":"retry later","permission_denied":"review client permissions in desktop settings","unverified":"do not infer success"},
+    "errors":{"unauthorized":"copy again and pair","stale":"refresh context and evidence","request_conflict":"use a new request_id for different parameters","busy":"retry later","permission_denied":"review client permissions in desktop settings","unverified":"do not infer success"},
     "tools_in_method_order":schemas()})
 }
 fn validate(name: &str, args: &Value) -> Result<()> {
@@ -178,7 +178,6 @@ impl Access {
         }
         let rev = self.rev(owner).await;
         let offset = args["offset"].as_u64().unwrap_or(0) as usize;
-        let target = args["target"].as_str().unwrap_or("");
         let epoch = app.data.read().await.eval_route;
         let mut result = match name {
             "get_capabilities" => {
@@ -230,12 +229,13 @@ impl Access {
                     _ => None,
                 };
                 json!({"app_version":env!("CARGO_PKG_VERSION"),"platform":std::env::consts::OS,"mode":d.snapshot.routing_mode,
-                    "kernel_version":version,"kernel":kind(json!(d.snapshot.kernel)),"ready":d.snapshot.kernel_ready,"proxy":kind(json!(d.snapshot.system_proxy)),"tun":kind(json!(d.snapshot.tun)),
+                    "kernel_version":version,"kernel":kind(json!(d.snapshot.kernel)),"ready":d.snapshot.kernel_ready,"proxy":kind(json!(d.snapshot.system_proxy)),"tun":kind(json!(d.snapshot.tun)),"tun_proxy_ready":d.snapshot.tun_proxy_ready,
                     "dns_override_configured":d.state.settings.dns_override.enabled,"groups":groups,"app_rules":rules_page,"next_offset":next,
                     "node_health":proxies.map(|p|json!({"total":p.nodes.len(),"healthy":p.nodes.values().filter(|n|n.alive==Some(true)).count(),"unknown":p.nodes.values().filter(|n|n.alive.is_none()).count()})),
                     "doctor":{"overall":doctor.overall,"checks":doctor.checks.iter().map(|c|json!({"status":c.status,"category":match c.id.as_str(){"dns"|"rules"|"kernel"|"system_proxy"|"tun"|"port"=>c.id.as_str(),_=>"system"}})).collect::<Vec<_>>()}})
             }
             "inspect_path" => {
+                let target = args["target"].as_str().ok_or("invalid_target")?;
                 if target.parse::<std::net::IpAddr>().is_ok()
                     || !target
                         .bytes()
@@ -310,17 +310,23 @@ impl Access {
                 {
                     return Err("permission_denied");
                 }
-                let key = digest((name, &args["request_id"]));
+                let mut args = args;
+                args.sort_all_objects();
+                let key = RequestKey {
+                    id: digest((name, &args["request_id"])),
+                    payload: digest(&args),
+                };
                 let mut s = self.0.state.lock().await;
                 s.prune();
                 if !s.authorized(owner) {
                     return Err("unauthorized");
                 }
-                if let Some(old) = s.jobs.iter().find(|j| j.owner == *owner && j.key == key) {
-                    return Ok(old.json());
+                if let Some(old) = s.replay(owner, &key)? {
+                    return Ok(old);
                 }
                 if name == "run_check" {
-                    if let Some(cached) = s.jobs.iter().rev().find(|j| {
+                    let target = args["target"].as_str().ok_or("invalid_target")?;
+                    if let Some(cached) = s.jobs.iter_mut().rev().find(|j| {
                         j.owner == *owner
                             && j.status == "checked"
                             && j.result["expected_revision"] == rev
@@ -330,6 +336,12 @@ impl Access {
                                 .as_ref()
                                 .is_some_and(|b| b.measured.elapsed() < Duration::from_secs(15))
                     }) {
+                        // A retry of this ID must still resolve to the same job
+                        // after the short evidence reuse window has closed.
+                        if cached.requests.len() >= 64 {
+                            return Err("busy");
+                        }
+                        cached.requests.insert(key.id, key.payload);
                         return Ok(cached.json());
                     }
                     if args["control"] == target {

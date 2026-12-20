@@ -19,6 +19,92 @@ async fn grant(a: &Access) -> Grant {
     g
 }
 #[tokio::test]
+async fn request_ids_bind_the_payload_even_when_a_recent_check_is_reused() {
+    let (_dir, a) = fixture();
+    let g = grant(&a).await;
+    let mut args = json!({"target":"chatgpt.com","control":"claude.ai","request_id":"first"});
+    let first = a.call(&g, "run_check", args.clone()).await.unwrap();
+    let reordered = json!({"request_id":"first","control":"claude.ai","target":"chatgpt.com"});
+    assert_eq!(a.call(&g, "run_check", reordered).await.unwrap(), first);
+    let mut changed = args.clone();
+    changed["target"] = json!("gemini.google.com");
+    assert_eq!(
+        a.call(&g, "run_check", changed.clone()).await,
+        Err("request_conflict")
+    );
+    let rev = a.rev(&g.owner).await;
+    {
+        let mut state = a.0.state.lock().await;
+        let job = &mut state.jobs[0];
+        job.status = "checked";
+        job.baseline = Some(probe::Baseline {
+            rev,
+            measured: Instant::now(),
+            target: "chatgpt.com".into(),
+            control: "claude.ai".into(),
+            group: "test".into(),
+            node: "test".into(),
+            outcome: "reachable",
+        });
+    }
+    args["request_id"] = json!("cached");
+    let cached = a.call(&g, "run_check", args.clone()).await.unwrap();
+    assert_eq!(cached["job_id"], first["job_id"]);
+    a.0.state.lock().await.jobs[0]
+        .baseline
+        .as_mut()
+        .unwrap()
+        .measured -= Duration::from_secs(16);
+    assert_eq!(a.call(&g, "run_check", args).await.unwrap(), cached);
+    changed["request_id"] = json!("cached");
+    assert_eq!(
+        a.call(&g, "run_check", changed.clone()).await,
+        Err("request_conflict")
+    );
+    let other = grant(&a).await;
+    assert_ne!(
+        a.call(&other, "run_check", changed).await.unwrap()["job_id"],
+        first["job_id"]
+    );
+}
+
+#[tokio::test]
+#[ignore = "local socket"]
+async fn ipc_denial_and_storage_failure_leave_no_unused_listener() {
+    let (_dir, a) = fixture();
+    let path = a.0.paths.root.join("ai-access.json");
+    std::fs::create_dir(&path).unwrap();
+    assert_eq!(
+        a.desktop("register", "test", true, true).await,
+        Err("storage")
+    );
+    assert!(a.0.state.lock().await.ipc.is_none());
+    std::fs::remove_dir(path).unwrap();
+    tokio::task::yield_now().await;
+    let registered = command(&a, "register", "test").await;
+    let req = json!({"client":registered["clients"][0]["id"],"name":"get_context","arguments":{}});
+    ipc::request(&a.0.paths.root, &req).await.unwrap();
+    let status = command(&a, "status", "").await;
+    let binding = status["pending"][0]["id"].as_str().unwrap();
+    let path = a.0.paths.root.join("ai-access.json");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert_eq!(
+        a.desktop("allow", binding, true, true).await,
+        Err("storage")
+    );
+    let retry = command(&a, "status", "").await;
+    assert_eq!(retry["pending"][0]["id"], binding);
+    assert_eq!(retry["clients"][0]["bound"], false);
+    std::fs::remove_dir(path).unwrap();
+    let result = command(&a, "deny", binding).await;
+    assert_eq!(result["clients"], json!([]));
+    assert!(a.0.state.lock().await.ipc.is_none());
+    tokio::task::yield_now().await;
+    assert!(ipc::request(&a.0.paths.root, &req).await.is_err());
+}
+
+#[tokio::test]
 async fn revoked_while_waiting_for_revision_cannot_read_or_replay_jobs() {
     for method in ["get_result", "request_review", "run_check"] {
         let (_dir, a) = fixture();
@@ -190,7 +276,20 @@ async fn http_pairing_replay_origins_and_disable() {
             .status(),
         404
     );
+    let check = |target: &str| {
+        c.post(format!("{base}checks"))
+            .bearer_auth(token)
+            .json(&json!({"target":target,"control":"claude.ai","request_id":"retry"}))
+    };
+    assert_eq!(check("chatgpt.com").send().await.unwrap().status(), 200);
+    let conflict = check("gemini.google.com").send().await.unwrap();
+    assert_eq!(conflict.status(), 409);
+    assert_eq!(
+        conflict.json::<Value>().await.unwrap()["error"],
+        "request_conflict"
+    );
     let sessions = command(&a, "status", "").await;
+    assert_eq!(sessions["pending"].as_array().unwrap().len(), 1);
     command(
         &a,
         "revoke",
@@ -198,6 +297,7 @@ async fn http_pairing_replay_origins_and_disable() {
     )
     .await;
     assert_eq!(context().send().await.unwrap().status(), 401);
+    assert_eq!(command(&a, "status", "").await["pending"], json!([]));
     command(&a, "disable", "").await;
     tokio::task::yield_now().await;
     assert!(c.get(url).send().await.is_err());

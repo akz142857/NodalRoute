@@ -167,7 +167,7 @@ async fn async_reply(
                 "not_found" => 404,
                 "rate_limited" | "busy" => 429,
                 "pending" => 202,
-                "stale" => 409,
+                "stale" | "request_conflict" => 409,
                 _ => 400,
             },
             json!({"error":code}),

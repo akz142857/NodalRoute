@@ -1,4 +1,7 @@
 use super::*;
+use hyper_util::client::legacy::connect::HttpInfo;
+use std::net::SocketAddr;
+
 pub(super) const HOSTS: &[&str] = &[
     #[cfg(test)]
     "profile.example.org",
@@ -84,10 +87,49 @@ fn endpoint(host: &str) -> String {
     };
     format!("https://{host}{path}")
 }
-async fn fetch(c: reqwest::Client, host: &str) -> &'static str {
+// Never export socket identity or executable paths to the caller.
+#[derive(PartialEq, Eq)]
+struct Observation {
+    id: String,
+    local: SocketAddr,
+    desktop: bool,
+}
+impl Observation {
+    fn read(row: &core_model::ConnectionRecord, desktop: Option<&Path>) -> Option<Self> {
+        let ip = row
+            .source_ip
+            .parse::<std::net::IpAddr>()
+            .ok()?
+            .to_canonical();
+        let port = row.source_port.parse::<u16>().ok()?;
+        if !ip.is_loopback() || port == 0 || row.id.is_empty() {
+            return None;
+        }
+        Some(Self {
+            id: row.id.clone(),
+            local: SocketAddr::new(ip, port),
+            desktop: desktop.is_some_and(|exe| row.process.as_deref().map(Path::new) == Some(exe)),
+        })
+    }
+
+    fn matches(&self, outcome: &str, socket: Option<SocketAddr>) -> bool {
+        match socket {
+            Some(addr) => self.local == SocketAddr::new(addr.ip().to_canonical(), addr.port()),
+            // A failed CONNECT or TLS handshake has no HTTP response. Only
+            // accept a unique connection attributed to this desktop binary.
+            None => outcome == "transport" && self.desktop,
+        }
+    }
+}
+
+async fn fetch(c: reqwest::Client, host: &str) -> (&'static str, Option<SocketAddr>) {
     let Ok(mut response) = c.get(endpoint(host)).send().await else {
-        return "transport";
+        return ("transport", None);
     };
+    let local = response
+        .extensions()
+        .get::<HttpInfo>()
+        .map(HttpInfo::local_addr);
     let status = response.status().as_u16();
     let mitigated = response.headers().contains_key("cf-mitigated");
     let mut buf = vec![];
@@ -95,10 +137,13 @@ async fn fetch(c: reqwest::Client, host: &str) -> &'static str {
         match response.chunk().await {
             Ok(Some(chunk)) => buf.extend_from_slice(&chunk[..chunk.len().min(16384 - buf.len())]),
             Ok(None) => break,
-            Err(_) => return "inconclusive",
+            Err(_) => return ("inconclusive", local),
         }
     }
-    classify(status, mitigated, &String::from_utf8_lossy(&buf))
+    (
+        classify(status, mitigated, &String::from_utf8_lossy(&buf)),
+        local,
+    )
 }
 
 pub(super) fn leaf(doc: &Value, name: &str) -> bool {
@@ -308,10 +353,11 @@ impl Access {
         let start = Utc::now();
         let probes = async { tokio::join!(fetch(client.clone(), target), fetch(client, control)) };
         tokio::pin!(probes);
-        let mut seen: [Option<String>; 2] = [None, None];
+        let desktop = std::env::current_exe().ok();
+        let mut seen: [Option<Observation>; 2] = [None, None];
         let mut valid = true;
         let mut polls = 0;
-        let (outcome, comparison) = loop {
+        let ((outcome, target_socket), (comparison, control_socket)) = loop {
             if polls == 12 {
                 break probes.await;
             }
@@ -322,29 +368,49 @@ impl Access {
                 _ => 550,
             };
             polls += 1;
-            tokio::select! {
-                result=&mut probes=>break result,
-                batch=async{
+            let batch = tokio::select! {
+                result = &mut probes => break result,
+                batch = async {
                     tokio::time::sleep(Duration::from_millis(pause)).await;
                     api.get_connections().await
-                }=>{
-                    if let Ok(batch)=batch{
-                        for c in batch.connections{
-                            if let Some(idx)=[target,control].iter().position(|h|**h==c.host)&&c.destination_port=="443"&&c.network=="tcp"{
-                                let Ok(time)=chrono::DateTime::parse_from_rfc3339(&c.start)else{valid=false;continue};
-                                if time<start{continue}
-                                valid &= time<=Utc::now()&&!c.id.is_empty()&&exact(&c,&group,&node)&&seen[idx].get_or_insert(c.id.clone())==&c.id;
-                            }
-                        }
-                    }
+                } => batch,
+            };
+            let Ok(batch) = batch else { continue };
+            for c in batch.connections {
+                let Some(idx) = [target, control].iter().position(|h| *h == c.host) else {
+                    continue;
+                };
+                if c.destination_port != "443" || c.network != "tcp" {
+                    continue;
                 }
+                let Ok(time) = chrono::DateTime::parse_from_rfc3339(&c.start) else {
+                    valid = false;
+                    continue;
+                };
+                if time < start {
+                    continue;
+                }
+                let Some(connection) = Observation::read(&c, desktop.as_deref()) else {
+                    valid = false;
+                    continue;
+                };
+                valid &= time <= Utc::now()
+                    && exact(&c, &group, &node)
+                    && seen[idx].as_ref().is_none_or(|old| *old == connection);
+                seen[idx] = Some(connection);
             }
         };
         if self.rev(owner).await != rev {
             return Err("stale");
         }
-        let proven =
-            valid && seen.iter().all(Option::is_some) && repair::owns(&api, &group, &node).await;
+        let proven = valid
+            && seen[0]
+                .as_ref()
+                .is_some_and(|c| c.matches(outcome, target_socket))
+            && seen[1]
+                .as_ref()
+                .is_some_and(|c| c.matches(comparison, control_socket))
+            && repair::owns(&api, &group, &node).await;
         if self.rev(owner).await != rev {
             return Err("stale");
         }
@@ -367,6 +433,29 @@ impl Access {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unrelated_connections_cannot_prove_a_probe_path() {
+        let mut row: core_model::ConnectionRecord = serde_json::from_value(json!({
+            "id":"test", "source_ip":"::ffff:127.0.0.1","source_port":"32000",
+            "host":"claude.ai","destination_ip":"","destination_port":"443","network":"tcp",
+            "process":"/other","rule":"","rule_payload":"","chains":["A","Choice"],
+            "upload":0,"download":0,"start":Utc::now()
+        }))
+        .unwrap();
+        let desktop = Some(Path::new("/desktop"));
+        let observed = Observation::read(&row, desktop).unwrap();
+        let socket = Some("127.0.0.1:32000".parse().unwrap());
+        assert!(observed.matches("reachable", socket));
+        assert!(!observed.matches("reachable", Some("127.0.0.1:32001".parse().unwrap())));
+        assert!(!observed.matches("transport", None));
+        row.process = Some("/desktop".into());
+        let owned = Observation::read(&row, desktop).unwrap();
+        assert!(owned.matches("transport", None));
+        assert!(!owned.matches("reachable", None));
+        row.source_ip = "192.0.2.1".into();
+        assert!(Observation::read(&row, desktop).is_none());
+    }
+
     #[test]
     fn no_false_recovery_for_denials_redirects_or_challenges() {
         for before in ["geo_blocked", "forbidden", "cf_mitigated", "transport"] {

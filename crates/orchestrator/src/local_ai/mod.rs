@@ -39,6 +39,17 @@ struct Grant {
     proposals: bool,
     until: Option<Instant>,
 }
+impl Grant {
+    // Use the same revocation ID before and after the HTTP credential exchange.
+    // Neither the request token nor the bearer token belongs in the desktop view.
+    fn desktop_session(&self, deadline: Instant, awaiting_exchange: bool) -> Value {
+        json!({
+            "id": self.owner, "checks": self.checks, "proposals": self.proposals,
+            "seconds": deadline.saturating_duration_since(Instant::now()).as_secs(),
+            "awaiting_exchange": awaiting_exchange,
+        })
+    }
+}
 struct Pair {
     credential: String,
     code: String,
@@ -58,6 +69,7 @@ struct RequestKey {
 }
 struct Job {
     owner: String,
+    display_name: String,
     id: String,
     requests: HashMap<String, String>,
     created: Instant,
@@ -165,8 +177,18 @@ impl State {
         {
             return Err("busy");
         }
+        // A revoked MCP client's already-running repair still belongs to that
+        // client. Keep its desktop label locally, outside the protocol response.
+        let display_name = self
+            .prefs
+            .clients
+            .iter()
+            .find(|c| c.id == owner)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| format!("HTTP · {}", owner.get(..6).unwrap_or("…")));
         let job = Job {
             owner: owner.into(),
+            display_name,
             id: id(),
             requests: HashMap::from([(key.id, key.payload)]),
             created: Instant::now(),
@@ -299,19 +321,35 @@ impl Access {
         let mut prefs = s.prefs.clone();
         match action {
             "status" => (),
-            "enable" | "copy" => {
-                if prefs.disabled && action == "copy" {
-                    return Err("disabled");
+            "enable" | "prepare_copy" | "copy" => {
+                if action != "enable" {
+                    if prefs.disabled {
+                        return Err("disabled");
+                    }
+                    if s.pair.is_some() {
+                        return Err("pair_pending");
+                    }
+                    if s.grants.len() >= 8 {
+                        return Err("session_limit");
+                    }
                 }
-                if prefs.disabled {
-                    prefs.disabled = false;
-                    self.save(&mut s, prefs)?;
-                }
-                if s.http.is_none() {
-                    s.http = Some(self.listen_http().await?);
-                }
+                // Only commit after the clipboard write, and only for the listener
+                // whose address was copied. A late reply must never restart it.
                 if action == "copy" {
+                    if s.http.as_ref().is_none_or(|(url, _)| url != item) {
+                        return Err("address_changed");
+                    }
                     s.pair_until = Some(Instant::now() + Duration::from_secs(300));
+                } else if s.http.is_none() {
+                    let listener = self.listen_http().await?;
+                    if prefs.disabled {
+                        prefs.disabled = false;
+                        if let Err(e) = self.save(&mut s, prefs) {
+                            listener.1.abort();
+                            return Err(e);
+                        }
+                    }
+                    s.http = Some(listener);
                 }
             }
             "disable" => {
@@ -348,8 +386,19 @@ impl Access {
                 s.failure = None;
             }
             "revoke" => {
-                prefs.clients.retain(|c| c.id != item);
-                self.save(&mut s, prefs)?;
+                // An in-memory HTTP revocation must not depend on disk availability.
+                if prefs.clients.iter().any(|c| c.id == item) {
+                    prefs.clients.retain(|c| c.id != item);
+                    self.save(&mut s, prefs)?;
+                }
+                if s.pair
+                    .as_ref()
+                    .and_then(|p| p.approved.as_ref())
+                    .is_some_and(|g| g.owner == item)
+                {
+                    s.pair = None;
+                    s.pair_until = None;
+                }
                 if s.binding.as_ref().is_some_and(|b| b.client == item) {
                     s.binding = None;
                 }
@@ -361,6 +410,7 @@ impl Access {
                     .as_ref()
                     .is_some_and(|p| p.id == item && p.approved.is_none())
                 {
+                    s.pair_until = None;
                     if yes {
                         s.pair.as_mut().unwrap().approved = Some(Grant {
                             owner: id(),
@@ -370,7 +420,6 @@ impl Access {
                         });
                     } else {
                         s.pair = None;
-                        s.pair_until = None;
                     }
                 } else if let Some(b) = s.binding.as_ref().filter(|b| b.id == item) {
                     if yes {
@@ -472,13 +521,7 @@ impl Access {
         }
         let mut recent = vec![];
         for j in &s.jobs {
-            let name = s
-                .prefs
-                .clients
-                .iter()
-                .find(|c| c.id == j.owner)
-                .map(|c| c.name.clone())
-                .unwrap_or_else(|| format!("HTTP · {}", j.owner.get(..6).unwrap_or("…")));
+            let name = &j.display_name;
             if matches!(j.status, "review" | "check_review") {
                 pending.push(json!({"kind":j.status,"id":j.id,"name":name,"info":j.result,"diff":j.plan.as_ref().map(|p|p.diff())}));
             } else if j.status != "proposed" {
@@ -486,7 +529,16 @@ impl Access {
             }
         }
         let clients=s.prefs.clients.iter().map(|c|json!({"id":c.id,"name":c.name,"bound":c.executable.is_some(),"checks":c.checks,"proposals":c.proposals})).collect::<Vec<_>>();
-        let sessions=s.grants.values().map(|g|json!({"id":g.owner,"seconds":g.until.map(|t|t.saturating_duration_since(Instant::now()).as_secs())})).collect::<Vec<_>>();
+        let mut sessions = s
+            .grants
+            .values()
+            .filter_map(|g| g.until.map(|t| g.desktop_session(t, false)))
+            .collect::<Vec<_>>();
+        if let Some(p) = &s.pair
+            && let Some(grant) = &p.approved
+        {
+            sessions.push(grant.desktop_session(p.until, true));
+        }
         let result = json!({"disabled":s.prefs.disabled,"url":s.http.as_ref().map(|h|&h.0),"clients":clients,"sessions":sessions,"pending":pending,"recent":recent,
             "executable":std::env::current_exe().ok(),"failure":s.failure,
             "recovery":repair::pending(&self.0.paths)&&!s.jobs.iter().any(|j|matches!(j.status,"verifying"|"applying"|"retry"))});

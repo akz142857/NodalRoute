@@ -200,6 +200,93 @@ async fn stale_preferences_and_expired_approval() {
     );
 }
 #[tokio::test]
+async fn revoked_mcp_jobs_keep_their_desktop_label_but_not_authority() {
+    let (_dir, a) = fixture();
+    let g = grant(&a).await;
+    {
+        let mut state = a.0.state.lock().await;
+        state.grants.clear();
+        state.prefs.clients.push(Client {
+            id: g.owner.clone(),
+            name: "Test Client".into(),
+            executable: Some("fixture".into()),
+            checks: true,
+            proposals: true,
+        });
+    }
+    let args = json!({"target":"chatgpt.com","control":"claude.ai","request_id":"label"});
+    let job = a.call(&g, "run_check", args).await.unwrap();
+    assert!(!job.to_string().contains("Test Client"));
+    let desktop = command(&a, "revoke", &g.owner).await;
+    assert_eq!(desktop["recent"][0]["name"], "Test Client");
+    assert_eq!(desktop["recent"][0]["status"], "expired");
+    assert_eq!(
+        a.call(&g, "get_context", json!({})).await,
+        Err("unauthorized")
+    );
+}
+
+#[tokio::test]
+#[ignore = "loopback HTTP"]
+async fn unclaimed_http_access_can_be_revoked_without_writing_preferences() {
+    let (_dir, a) = fixture();
+    let c = reqwest::Client::builder().no_proxy().build().unwrap();
+    let prepared = command(&a, "prepare_copy", "").await;
+    let url = prepared["url"].as_str().unwrap();
+    let base = url.trim_end_matches("ai");
+    let pair = || c.post(format!("{base}pair")).json(&json!({}));
+    assert_eq!(pair().send().await.unwrap().status(), 403);
+    assert_eq!(
+        a.desktop("copy", "stale address", false, false).await,
+        Err("address_changed")
+    );
+    assert_eq!(pair().send().await.unwrap().status(), 403);
+    command(&a, "copy", url).await;
+    let p = pair().send().await.unwrap().json::<Value>().await.unwrap();
+    let token = p["request_token"].as_str().unwrap();
+    let pending = command(&a, "status", "").await;
+    let id = pending["pending"][0]["id"].as_str().unwrap();
+    let approved = a.desktop("allow", id, false, false).await.unwrap();
+    assert_eq!(approved["pending"], json!([]));
+    let session = &approved["sessions"][0];
+    assert_eq!(session["awaiting_exchange"], true);
+    assert_eq!(session["checks"], false);
+    assert_eq!(session["proposals"], false);
+    assert!(!approved.to_string().contains(token));
+    assert_eq!(
+        a.desktop("copy", url, false, false).await,
+        Err("pair_pending")
+    );
+    std::fs::create_dir(a.0.paths.root.join("ai-access.json")).unwrap();
+    let state = command(&a, "revoke", session["id"].as_str().unwrap()).await;
+    assert_eq!(state["sessions"], json!([]));
+    let exchange = c
+        .post(format!("{base}session"))
+        .bearer_auth(token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exchange.status(), 401);
+    assert_eq!(pair().send().await.unwrap().status(), 403);
+    // Capacity can change while the clipboard operation is in progress.
+    command(&a, "prepare_copy", "").await;
+    for _ in 0..8 {
+        grant(&a).await;
+    }
+    for action in ["prepare_copy", "copy"] {
+        assert_eq!(
+            a.desktop(action, url, false, false).await,
+            Err("session_limit")
+        );
+    }
+    assert_eq!(pair().send().await.unwrap().status(), 403);
+    a.0.state.lock().await.grants.clear();
+    command(&a, "copy", url).await;
+    assert_eq!(pair().send().await.unwrap().status(), 200);
+}
+
+#[tokio::test]
 #[ignore = "loopback HTTP"]
 async fn http_pairing_replay_origins_and_disable() {
     let (_dir, a) = fixture();
@@ -212,7 +299,8 @@ async fn http_pairing_replay_origins_and_disable() {
     let base = url.trim_end_matches("ai");
     let pair = || c.post(format!("{base}pair")).json(&json!({}));
     assert_eq!(pair().send().await.unwrap().status(), 403);
-    assert_eq!(command(&a, "copy", "").await["url"], url);
+    assert_eq!(command(&a, "prepare_copy", "").await["url"], url);
+    assert_eq!(command(&a, "copy", &url).await["url"], url);
     assert_eq!(c.get(&url).send().await.unwrap().status(), 200);
     for (k, v) in [
         ("Host", "localhost"),
@@ -246,7 +334,7 @@ async fn http_pairing_replay_origins_and_disable() {
     let s = command(&a, "status", "").await;
     assert_eq!(s["pending"][0]["code"], p["code"]);
     assert!(!s.to_string().contains(p["request_token"].as_str().unwrap()));
-    command(&a, "allow", s["pending"][0]["id"].as_str().unwrap()).await;
+    let approval = command(&a, "allow", s["pending"][0]["id"].as_str().unwrap()).await;
     let token = session()
         .send()
         .await
@@ -289,6 +377,9 @@ async fn http_pairing_replay_origins_and_disable() {
         "request_conflict"
     );
     let sessions = command(&a, "status", "").await;
+    assert_eq!(sessions["sessions"][0]["id"], approval["sessions"][0]["id"]);
+    assert_eq!(sessions["sessions"][0]["awaiting_exchange"], false);
+    assert_eq!(sessions["sessions"][0]["proposals"], true);
     assert_eq!(sessions["pending"].as_array().unwrap().len(), 1);
     command(
         &a,
@@ -298,11 +389,25 @@ async fn http_pairing_replay_origins_and_disable() {
     .await;
     assert_eq!(context().send().await.unwrap().status(), 401);
     assert_eq!(command(&a, "status", "").await["pending"], json!([]));
+    command(&a, "prepare_copy", "").await;
     command(&a, "disable", "").await;
+    assert_eq!(a.desktop("copy", &url, false, false).await, Err("disabled"));
+    assert!(command(&a, "status", "").await["url"].is_null());
     tokio::task::yield_now().await;
     assert!(c.get(url).send().await.is_err());
     let b = Access::new(a.0.orch.clone(), a.0.paths.clone(), || {});
     assert_eq!(b.desktop("copy", "", false, false).await, Err("disabled"));
+    assert_eq!(
+        b.desktop("prepare_copy", "", false, false).await,
+        Err("disabled")
+    );
+    let path = b.0.paths.root.join("ai-access.json");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert_eq!(b.desktop("enable", "", false, false).await, Err("storage"));
+    let status = command(&b, "status", "").await;
+    assert_eq!(status["disabled"], true);
+    assert!(status["url"].is_null());
 }
 #[tokio::test]
 #[ignore = "local socket"]

@@ -5,13 +5,13 @@ import { setExperience, useExperience, setAppearance, setLanguage, tr, useAppear
 import { useState } from "react";
 import { Check, ChevronRight, Download, RefreshCw, Undo2 } from "lucide-react";
 import { api, formatError } from "../../api";
-import type { IntelApiKeysStatus, KernelUpdateInfo, KernelVersionRecord } from "../../types";
+import type { RuntimeSnapshot, IntelApiKeysStatus, KernelUpdateInfo, KernelVersionRecord } from "../../types";
 import { ConfirmAction, Group, Row, Toggle, type SettingsEditor } from "./Controls";
 
 type Feedback = { onNotify: (message: string) => void };
 
-export function GeneralSettings({ settings, change, login, setLogin, onNotify }: SettingsEditor & Feedback & {
-  login: boolean | null; setLogin: (value: boolean) => void;
+export function GeneralSettings({ settings, change, login, setLogin, onNotify, snapshot, revealAccess }: SettingsEditor & Feedback & {
+  snapshot: RuntimeSnapshot; revealAccess: boolean; login: boolean | null; setLogin: (value: boolean) => void;
 }) {
   const experience = useExperience();
   const appearance = useAppearance();
@@ -77,7 +77,7 @@ export function GeneralSettings({ settings, change, login, setLogin, onNotify }:
         <ReportPreview onNotify={onNotify}/>
       </Row>
     </Group>
-    <AccessSettings/>
+    <AccessSettings snapshot={snapshot} reveal={revealAccess}/>
   </>;
 }
 

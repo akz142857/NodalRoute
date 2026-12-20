@@ -179,7 +179,7 @@ mod tests {
     // Run a real kernel on disposable loopback ports. Exit the test host without
     // destructors to model a crash; the parent then exercises normal recovery.
     #[tokio::test]
-    #[ignore = "requires NODAL_ROUTE_TEST_SING_BOX and local loopback sockets"]
+    #[ignore = "requires standalone NODAL_ROUTE_TEST_SING_BOX without the parent-pipe watchdog and local loopback sockets"]
     async fn orphan_round_trip() {
         const FIXTURE: &str = "NODAL_TEST_ORPHAN_VAULT";
         if let Some(path) = std::env::var_os(FIXTURE) {

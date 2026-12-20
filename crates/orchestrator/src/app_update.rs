@@ -223,19 +223,8 @@ impl Orchestrator {
             data.mode_initialized = true;
             data.snapshot.routing_mode = session.mode;
         }
-        match self.start_profile_locked(&route.profile_id).await {
-            Ok(snap)
-                if snap.kernel_ready && matches!(snap.system_proxy, SystemProxyState::Disabled) =>
-            {
-                self.resume_traffic_locked(route).await
-            }
-            Ok(snap) => snap,
-            Err(error) => {
-                let mut data = self.data.write().await;
-                data.snapshot.last_error = Some(error);
-                self.publish_locked(&mut data)
-            }
-        }
+        let profile_id = route.profile_id.clone();
+        self.start_on_launch_locked(&profile_id, Some(route)).await
     }
 }
 

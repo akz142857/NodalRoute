@@ -61,6 +61,24 @@ def exercise(page, out):
         return page.get_by_role("button", name=name, exact=True)
 
     dialog = page.get_by_role("dialog")
+    page.goto("https://app.test/?pins")
+    expect(button("启动代理")).to_be_visible()
+    page.evaluate("""publish('snapshot', {...snap, revision:snap.revision+1,
+      kernel:{status:'waiting_for_port',port:7890}, kernel_ready:false, last_error:null})""")
+    expect(page.get_by_text("正在等待端口 7890 释放", exact=True).first).to_be_visible()
+    expect(page.get_by_text("端口可用后会自动重试", exact=False).first).to_be_visible()
+    expect(button("启动代理")).to_have_count(0)
+    expect(dialog).to_have_count(0)
+    if out:
+        page.locator(".overview-hero").first.screenshot(path=out / "port-wait.png", animations="disabled", scale="css")
+    page.evaluate("""publish('snapshot', {...snap, revision:snap.revision+2, last_error:null,
+      kernel:{status:'running',pid:84,mixed_port:7890,started_at:'t',kernel_version:'1.14.9'},
+      kernel_ready:true, traffic_routed:true,
+      system_proxy:{status:'active',mixed_port:7890,services:['Wi-Fi']}})""")
+    expect(button("停止")).to_be_visible()
+    expect(page.get_by_text("正在等待端口 7890 释放", exact=True)).to_have_count(0)
+    expect(dialog).to_have_count(0)
+    assert not page.evaluate("actions")
     start()
     expect(dialog).to_contain_text("PID 38271")
     expect(dialog).to_contain_text("127.0.0.1:7890")

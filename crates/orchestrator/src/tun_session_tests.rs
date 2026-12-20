@@ -1008,7 +1008,27 @@ async fn app_update_round_trip_and_rollback() {
 
     drop(app.reserve_app_update(version).await.unwrap());
     let reopened = open();
+    // The old process has stopped, but the same address cannot be rebound yet.
+    // No intermediate error should reach the desktop and open the conflict sheet.
+    let port = app.effective_mixed_port().await;
+    let lingering = tokio::net::TcpSocket::new_v4().unwrap();
+    lingering.bind(([127, 0, 0, 1], port).into()).unwrap();
+    let mut events = reopened.subscribe_snapshots();
+    let mut progress = reopened.watch_snapshots();
+    let release = tokio::spawn(async move {
+        progress
+            .wait_for(|s| matches!(s.kernel, KernelState::WaitingForPort { port: p } if p == port))
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(300)).await;
+        drop(lingering);
+    });
     let snap = reopened.initialize_with_tun(inspect).await.unwrap();
+    assert!(snap.kernel_ready, "{:?}", snap.last_error);
+    release.await.unwrap();
+    while let Ok(event) = events.try_recv() {
+        assert!(event.last_error.as_ref().is_none_or(|e| !launch::port_in_use(e)));
+    }
     assert!(
         snap.kernel_ready && snap.traffic_routed,
         "{:?}",
@@ -1022,6 +1042,50 @@ async fn app_update_round_trip_and_rollback() {
         live().http_port,
         Some(reopened.effective_mixed_port().await)
     );
+
+    // A real listener survives the bounded wait. Retrying the same profile
+    // after release must still restore only the saved service, exactly once.
+    drop(reopened.reserve_app_update(version).await.unwrap());
+    let busy = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let reopened = open();
+    tokio::time::pause();
+    let failed = reopened.initialize_with_tun(inspect).await.unwrap();
+    tokio::time::resume();
+    let conflict = failed.last_error.unwrap().port_conflict.unwrap();
+    assert_eq!(conflict.port, port);
+    assert_eq!(conflict.profile_id.as_deref(), Some(profile.id.as_str()));
+    assert_eq!(live(), original);
+    assert!(!marker.exists());
+    let err = reopened.start_or_reload_profile(&profile.id).await.unwrap_err();
+    assert!(launch::port_in_use(&err));
+    drop(busy);
+    let retried = reopened.start_or_reload_profile(&profile.id).await.unwrap();
+    assert!(retried.kernel_ready && retried.traffic_routed);
+    assert_eq!(retried.routing_mode, RoutingMode::Direct);
+    assert_eq!(live().http_port, Some(port));
+    assert!(reopened.data.read().await.pending_resume.is_none());
+
+    // Stop must cancel a pending automatic restart without waiting for the
+    // socket deadline or replaying the saved takeover on a later manual start.
+    drop(reopened.reserve_app_update(version).await.unwrap());
+    let busy = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let cancelled = open();
+    let mut snapshots = cancelled.watch_snapshots();
+    let stop = async {
+        snapshots.wait_for(|s| matches!(s.kernel, KernelState::WaitingForPort { .. })).await.unwrap();
+        cancelled.stop_kernel().await.unwrap()
+    };
+    let (startup, stopped) = timeout(Duration::from_secs(5), async {
+        tokio::join!(cancelled.initialize_with_tun(inspect), stop)
+    }).await.unwrap();
+    assert!(matches!(startup.unwrap().kernel, KernelState::Stopped));
+    assert!(stopped.last_error.is_none() && !marker.exists());
+    assert_eq!(live(), original);
+    drop(busy);
+    let manual = cancelled.start_or_reload_profile(&profile.id).await.unwrap();
+    assert!(manual.kernel_ready && !manual.traffic_routed);
+    cancelled.enable_system_proxy(vec!["Wi-Fi".into()]).await.unwrap();
+    let reopened = cancelled;
 
     // The privileged inbound is a real sing-box loopback fixture. No system changes.
     let (_, daemon, _) = start(&reopened, false).await;

@@ -84,6 +84,7 @@ export function runtimeTitle(snapshot: RuntimeSnapshot) {
   if (snapshot.tun.status === "residual_detected") return tr("TUN 待清理");
   if (snapshot.tun.status === "installing") return tr("正在准备 TUN…");
   switch (snapshot.kernel.status) {
+    case "waiting_for_port": return tr("正在等待端口 {0} 释放", snapshot.kernel.port);
     case "validating": return tr("正在校验配置…");
     case "starting": return tr("正在启动内核…");
     case "rolling_back": return tr("正在恢复上次配置…");

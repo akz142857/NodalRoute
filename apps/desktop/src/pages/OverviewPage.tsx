@@ -194,7 +194,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
   snapshot,
   profiles,
   connCount,
-  busy,
+  busy: actionBusy,
   downloadingKernel,
   hideIp,
   onStartProfile,
@@ -214,6 +214,8 @@ export const OverviewPage: React.FC<Props> = React.memo(({
   stealthSummary,
   onGoLocalNetwork,
 }) => {
+  const waitingForPort = snapshot.kernel.status === "waiting_for_port";
+  const busy = actionBusy || waitingForPort;
   const visible = active && windowVisible;
   useLanguage();
   const { detailed } = useExperience();
@@ -300,7 +302,12 @@ export const OverviewPage: React.FC<Props> = React.memo(({
                 {tr("导入配置")}
               </button>
             )}
-            {tunNeedsStop ? (
+            {waitingForPort ? (
+              <span role="status" className="flex items-center gap-2 text-[13px] text-[var(--ds-text-secondary)]">
+                <LoaderCircle aria-hidden className="size-4 motion-safe:animate-spin" />
+                {tr("正在恢复连接…")}
+              </span>
+            ) : tunNeedsStop ? (
               <button type="button" disabled={busy} onClick={onToggleTun}
                 className="flex items-center gap-2 rounded-full bg-[var(--ds-red)]/15 px-5 py-2 text-[13px] font-medium text-[var(--ds-red)] transition hover:bg-[var(--ds-red)]/25 disabled:opacity-50">
                 <Square className="h-3.5 w-3.5 fill-current" />

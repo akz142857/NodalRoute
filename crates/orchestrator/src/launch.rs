@@ -1,6 +1,7 @@
 //! A normal quit records intent separately from the crash recovery ledger.
 //! Never persist a Tailscale override, a port, or another app's proxy settings.
 use super::*;
+use tokio::time::{Duration, Instant};
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Session {
@@ -106,25 +107,86 @@ pub(super) fn port_in_use(err: &RouteError) -> bool {
     err.stage == FailureStage::MixedPortInUse
 }
 
-/// How long launch waits for a quitting NodalRoute process to free the port.
-const PORT_RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+const PORT_RELEASE_WAIT: Duration = Duration::from_secs(10);
+// On macOS a stopped root TUN can leave sockets in TIME_WAIT for ~30s.
+// A user-mode bind can fail throughout that interval with no listener.
+const PORT_DRAIN_WAIT: Duration = Duration::from_secs(45);
 /// How long launch waits for saved network services (e.g. Wi-Fi) to associate after reboot.
 const NETWORK_READY_WAIT: std::time::Duration = std::time::Duration::from_secs(6);
 
-impl Orchestrator {
-    /// Caller holds op_lock. Returns true once the configured port can be bound.
-    pub(super) async fn wait_for_mixed_port(&self) -> bool {
-        let (port, lan) = {
-            let data = self.data.read().await;
-            (data.state.settings.mixed_port, data.state.settings.allow_lan)
+// After the first ownership-aware preflight, poll by binding only. Never
+// repeatedly signal a process, reload a profile or scan the process table.
+async fn wait_for_mixed_port(port: u16, lan: bool) -> RouteResult<()> {
+    let start = Instant::now();
+    let mut draining = false;
+    loop {
+        let error = match check_mixed_port(port, lan) {
+            Err(error) if port_in_use(&error) => error,
+            other => return other,
         };
-        let until = std::time::Instant::now() + PORT_RELEASE_WAIT;
-        loop {
-            match self.check_or_recover_port(port, lan).await {
-                Ok(()) => return true,
-                Err(err) if !port_in_use(&err) => return false,
-                Err(_) if std::time::Instant::now() >= until => return false,
-                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
+        if start.elapsed() >= PORT_DRAIN_WAIT {
+            return Err(error);
+        }
+        if !draining && start.elapsed() >= PORT_RELEASE_WAIT {
+            if !cfg!(target_os = "macos") || !error.port_conflict.as_ref().is_some_and(|c| c.tcp) {
+                return Err(error);
+            }
+            let listener = tokio::task::spawn_blocking(move || {
+                !local_net::port_owner::listeners(port, true, lan).is_empty()
+            });
+            if matches!(tokio::time::timeout(Duration::from_secs(2), listener).await, Ok(Ok(true))) {
+                return check_mixed_port(port, lan);
+            }
+            draining = true;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+impl Orchestrator {
+    /// Ordinary launch, update handoff and installer rollback share this path.
+    /// Only publish a conflict once it requires user intervention. Holding
+    /// op_lock keeps the selected profile, kernel and route stable while waiting.
+    pub(super) async fn start_on_launch_locked(
+        &self,
+        profile_id: &str,
+        resume: Option<Session>,
+    ) -> RuntimeSnapshot {
+        let cancel = self.cancel_port_wait.notified();
+        let mut result = self.switch_profile_locked(profile_id, None, None).await;
+        if let Err(error) = &result
+            && let Some(conflict) = error.port_conflict.as_deref()
+        {
+            let (port, lan) = (conflict.port, conflict.allow_lan);
+            {
+                let mut data = self.data.write().await;
+                data.snapshot.kernel = KernelState::WaitingForPort { port };
+                self.publish_locked(&mut data);
+            }
+            let ready = tokio::select! {
+                biased;
+                _ = cancel => {
+                    let mut data = self.data.write().await;
+                    data.snapshot.kernel = KernelState::Stopped;
+                    return self.publish_locked(&mut data);
+                }
+                ready = wait_for_mixed_port(port, lan) => ready,
+            };
+            result = match ready {
+                Ok(()) => self.switch_profile_locked(profile_id, None, None).await,
+                Err(error) => Err(error),
+            };
+        }
+        let resume = resume.filter(|s| s.profile_id == profile_id);
+        match (result, resume) {
+            (Ok(started), Some(session)) => self.resume_after_start(started, session).await,
+            (Ok(started), None) => started,
+            (Err(mut error), session) => {
+                let mut data = self.data.write().await;
+                if port_in_use(&error) {
+                    data.pending_resume = session;
+                }
+                self.publish_start_error(&mut data, profile_id, &mut error)
             }
         }
     }
@@ -228,20 +290,63 @@ mod tests {
 
     #[tokio::test]
     async fn launch_waits_for_a_quitting_process_to_free_the_port() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = VaultPaths::from_root(dir.path().to_owned()).unwrap();
-        let app = Orchestrator::open_with_paths(paths).unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        app.data.write().await.state.settings.mixed_port = port;
         let release = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(600));
             drop(listener);
         });
         let begun = std::time::Instant::now();
-        assert!(app.wait_for_mixed_port().await);
+        wait_for_mixed_port(port, false).await.unwrap();
         assert!(begun.elapsed() >= std::time::Duration::from_millis(500));
         release.join().unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(start_paused = true)]
+    async fn tcp_without_a_listener_can_drain_past_the_normal_deadline() {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let start = Instant::now();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(31)).await;
+            drop(socket);
+        });
+        wait_for_mixed_port(port, false).await.unwrap();
+        assert!(start.elapsed() >= Duration::from_secs(31));
+        assert!(start.elapsed() < PORT_DRAIN_WAIT);
+        release.await.unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(start_paused = true)]
+    async fn even_an_unidentified_holder_has_a_deadline() {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let start = Instant::now();
+        assert!(wait_for_mixed_port(port, false).await.is_err_and(|e| port_in_use(&e)));
+        assert!(start.elapsed() >= PORT_DRAIN_WAIT);
+        assert!(start.elapsed() < PORT_DRAIN_WAIT + Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_persistent_listener_stays_owned_and_udp_never_gets_the_tcp_extension() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let start = Instant::now();
+        let conflict = wait_for_mixed_port(port, false).await.unwrap_err().port_conflict.unwrap();
+        assert_eq!(conflict.port, port);
+        assert!(conflict.tcp);
+        assert!(start.elapsed() < PORT_DRAIN_WAIT);
+        drop(listener);
+        let udp = std::net::UdpSocket::bind(("127.0.0.1", port)).unwrap();
+        let start = Instant::now();
+        let conflict = wait_for_mixed_port(port, false).await.unwrap_err().port_conflict.unwrap();
+        assert!(!conflict.tcp);
+        assert_eq!(start.elapsed(), PORT_RELEASE_WAIT);
+        drop(udp);
     }
 
     #[tokio::test]

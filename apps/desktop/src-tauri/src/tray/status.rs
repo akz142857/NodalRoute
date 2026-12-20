@@ -124,6 +124,13 @@ fn status_text(snap: &RuntimeSnapshot, english: bool) -> String {
         _ if snap.tun_issue.is_some() => label("TUN 连接异常", "TUN connection issue"),
         (TunState::ResidualDetected { .. }, _) => label("TUN 待清理", "TUN cleanup required"),
         (TunState::Installing, _) => label("正在准备 TUN…", "Preparing TUN…"),
+        (_, KernelState::WaitingForPort { port }) => {
+            return if english {
+                format!("Waiting for port {port} to be released")
+            } else {
+                format!("正在等待端口 {port} 释放")
+            };
+        }
         (_, KernelState::Validating { .. }) => label("正在校验配置…", "Validating profile…"),
         (_, KernelState::Starting { .. }) => label("正在启动内核…", "Starting core…"),
         (_, KernelState::RollingBack { .. }) => label("正在恢复上次配置…", "Restoring profile…"),

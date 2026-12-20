@@ -539,6 +539,7 @@ pub async fn rebuild_tray_menu(
         let _ = menu.append(&item);
     }
 
+    let waiting = matches!(snap.kernel, KernelState::WaitingForPort { .. });
     let tun_active = matches!(
         snap.tun,
         TunState::Active { .. } | TunState::ResidualDetected { .. }
@@ -553,7 +554,7 @@ pub async fn rebuild_tray_menu(
             app,
             id,
             label,
-            !tun_active || snap.tun_proxy_ready,
+            !waiting && (!tun_active || snap.tun_proxy_ready),
             snap.routing_mode == mode,
             None::<&str>,
         ) {
@@ -570,7 +571,7 @@ pub async fn rebuild_tray_menu(
     let proxy_changed = matches!(snap.system_proxy, SystemProxyState::Conflict { .. });
     let sys_enabled = snap.kernel_ready || snap.tun_proxy_ready || sys_active;
     #[cfg(not(windows))]
-    let tun_enabled = snap.active_profile_id.is_some() || tun_active;
+    let tun_enabled = !waiting && snap.active_profile_id.is_some() || tun_active;
 
     if proxy_changed {
         if let Ok(item) = MenuItem::with_id(app, "proxy_options", label("系统代理选项…", "System Proxy Options…"), true, None::<&str>) {
@@ -673,7 +674,7 @@ pub async fn rebuild_tray_menu(
         if let Ok(sep) = PredefinedMenuItem::separator(app) {
             let _ = menu.append(&sep);
         }
-        if let Ok(sub) = Submenu::new(app, label("订阅配置", "Profiles"), !tun_active) {
+        if let Ok(sub) = Submenu::new(app, label("订阅配置", "Profiles"), !tun_active && !waiting) {
             for (i, prof) in profiles.iter().take(20).enumerate() {
                 let id = format!("prof_{i}");
                 let checked = snap.active_profile_id.as_deref() == Some(prof.id.as_str());

@@ -201,6 +201,7 @@ impl OrchestratorData {
         vault::save_json_atomic(&self.paths.kernels_index, &kernels)?;
         let active = kernels.first().map(|item| item.id.clone());
         if self.state.active_kernel_id != active {
+            self.pending_resume = None;
             self.state.previous_kernel_id = self.state.active_kernel_id.take();
         }
         self.state.previous_kernel_id = self
@@ -235,6 +236,11 @@ impl OrchestratorData {
             singbox_compiler::validate_dns_settings(&settings)?;
         }
         vault::save_json_atomic(&self.paths.settings_file, &settings)?;
+        if settings.mixed_port != self.state.settings.mixed_port
+            || settings.allow_lan != self.state.settings.allow_lan
+        {
+            self.pending_resume = None;
+        }
         self.config_revision += 1;
         self.state.settings = settings;
         self.compile_cache.clear();
@@ -278,6 +284,7 @@ impl OrchestratorData {
 pub struct Orchestrator {
     proxy_backend: Arc<dyn SystemProxyBackend>,
     op_lock: Arc<Mutex<()>>,
+    cancel_launch: watch::Sender<()>,
     chain_lock: Arc<Mutex<()>>,
     audit_lock: Arc<Mutex<()>>,
     imports: Arc<Mutex<Option<imports::Pending>>>,
@@ -443,6 +450,7 @@ impl Orchestrator {
         Ok(Self {
             proxy_backend: Arc::new(NativeSystemProxyBackend),
             op_lock: Arc::new(Mutex::new(())),
+            cancel_launch: watch::Sender::new(()),
             chain_lock: Default::default(),
             audit_lock: Arc::new(Mutex::new(())),
             imports: Default::default(),
@@ -705,6 +713,8 @@ impl Orchestrator {
         &self,
         inspect: impl Fn() -> TunComponentStatus + Clone + Send + Sync + 'static,
     ) -> RouteResult<RuntimeSnapshot> {
+        // Stop can arrive during discovery, before the first port check.
+        let cancel = self.cancel_launch.subscribe();
         let _op = self.op_lock.lock().await;
         let (ledger_path, cores_dir, kernels, tun_stack) = {
             let guard = self.data.read().await;
@@ -839,31 +849,11 @@ impl Orchestrator {
 
         // A verified update carries its own one-shot intent, including staying stopped.
         if let Some(update) = update {
-            return Ok(self.resume_update_locked(update).await);
+            return Ok(self.resume_update_locked(update, cancel).await);
         }
 
         if let Some(pid) = maybe_auto_profile {
-            let mut started = self.start_profile_locked(&pid).await;
-            // A previous NodalRoute process may still be releasing the port.
-            if started.as_ref().is_err_and(launch::port_in_use) && self.wait_for_mixed_port().await {
-                started = self.start_profile_locked(&pid).await;
-            }
-            match started {
-                Ok(started) => {
-                    if let Some(session) = resume {
-                        return Ok(self.resume_after_start(started, session).await);
-                    }
-                    return Ok(started);
-                }
-                Err(err) => {
-                    if launch::port_in_use(&err)
-                        && let Some(session) = resume.filter(|s| s.profile_id == pid)
-                    {
-                        self.data.write().await.pending_resume = Some(session);
-                    }
-                }
-            }
-            return Ok(self.get_snapshot().await);
+            return Ok(self.start_on_launch_locked(&pid, resume, cancel).await);
         }
 
         Ok(snap)
@@ -1839,6 +1829,7 @@ impl Orchestrator {
     /// Graceful application-exit cleanup honoring `AppSettings.auto_restore_on_exit`
     /// and stopping active TUN / user-mode kernel instances.
     pub async fn shutdown_on_exit(&self) {
+        self.cancel_launch.send_replace(());
         self.flush_traffic_on_exit().await;
         let auto_restore = {
             let _op = self.op_lock.lock().await;
@@ -2013,8 +2004,13 @@ impl Orchestrator {
     }
 
     pub async fn panic_reset(&self) -> RouteResult<RuntimeSnapshot> {
+        self.cancel_launch.send_replace(());
         let _op = self.op_lock.lock().await;
-        let ledger_path = self.data.read().await.paths.recovery_ledger.clone();
+        let ledger_path = {
+            let mut data = self.data.write().await;
+            data.pending_resume = None;
+            data.paths.recovery_ledger.clone()
+        };
         let tun_active = !matches!(self.snapshot_rx.borrow().tun, TunState::Disabled);
         // Invariant I24: Always attempt TUN teardown even if system proxy reset fails,
         // so an emergency reset never leaves a root TUN hijacking OS traffic.

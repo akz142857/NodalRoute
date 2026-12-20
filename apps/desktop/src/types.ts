@@ -2,6 +2,7 @@ export type RoutingMode = "rule" | "global" | "direct";
 
 export type KernelState =
   | { status: "stopped" }
+  | { status: "waiting_for_port"; port: number }
   | { status: "validating"; profile_id: string }
   | { status: "starting"; profile_id: string }
   | {

@@ -38,11 +38,20 @@ impl Orchestrator {
     /// clash_api + random secret, rolls back on failure, and reconciles active system proxy port.
     pub async fn start_or_reload_profile(&self, profile_id: &str) -> RouteResult<RuntimeSnapshot> {
         let _op = self.op_lock.lock().await;
-        let pending = self.data.write().await.pending_resume.take();
+        let pending = {
+            let mut data = self.data.write().await;
+            data.pending_resume.take().filter(|session| {
+                session.profile_id == profile_id
+                    && data.active_kernel.is_none()
+                    && matches!(data.snapshot.tun, TunState::Disabled)
+                    && matches!(data.snapshot.system_proxy, SystemProxyState::Disabled)
+                    && data.snapshot.last_error.as_ref().is_some_and(launch::port_in_use)
+            })
+        };
         let result = self.start_profile_locked(profile_id).await;
         match (result, pending) {
             // Retrying after a launch-time port conflict finishes that launch.
-            (Ok(started), Some(session)) if session.profile_id == profile_id => {
+            (Ok(started), Some(session)) => {
                 Ok(self.resume_after_start(started, session).await)
             }
             (Err(err), Some(session)) if launch::port_in_use(&err) => {
@@ -67,20 +76,29 @@ impl Orchestrator {
     ) -> RouteResult<RuntimeSnapshot> {
         let mut result = self.switch_profile_locked(profile_id, proposed, None).await;
         if let Err(err) = &mut result {
-            if let Some(conflict) = &mut err.port_conflict {
-                conflict.profile_id = Some(profile_id.to_owned());
-            }
             let mut guard = self.data.write().await;
-            if guard.active_kernel.is_none() {
-                guard.snapshot.kernel = KernelState::Error {
-                    stage: format!("{:?}", err.stage),
-                    message: err.to_string(),
-                };
-            }
-            guard.snapshot.last_error = Some(err.clone());
-            self.publish_locked(&mut guard);
+            self.publish_start_error(&mut guard, profile_id, err);
         }
         result
+    }
+
+    pub(super) fn publish_start_error(
+        &self,
+        data: &mut OrchestratorData,
+        profile_id: &str,
+        err: &mut RouteError,
+    ) -> RuntimeSnapshot {
+        if let Some(conflict) = &mut err.port_conflict {
+            conflict.profile_id = Some(profile_id.to_owned());
+        }
+        if data.active_kernel.is_none() {
+            data.snapshot.kernel = KernelState::Error {
+                stage: format!("{:?}", err.stage),
+                message: err.to_string(),
+            };
+        }
+        data.snapshot.last_error = Some(err.clone());
+        self.publish_locked(data)
     }
 
     pub(super) async fn switch_profile_locked(
@@ -549,6 +567,7 @@ impl Orchestrator {
     }
 
     pub async fn stop_kernel(&self) -> RouteResult<RuntimeSnapshot> {
+        self.cancel_launch.send_replace(());
         let _op = self.op_lock.lock().await;
         self.data.write().await.pending_resume = None;
         let restore = self.restore_proxy_locked().await.map(|_| ());

@@ -1,3 +1,4 @@
+import { AccessPrompts } from "./components/LocalAI";
 import { isWindows, modifier, primaryKey, shortcut } from "./platform";
 import { ConfirmSheet } from "./components/ConfirmSheet";
 import { tr, useLanguage } from "./interface";
@@ -1465,6 +1466,7 @@ export default function App() {
         {resetError && <p role="alert" className="mt-3 text-[13px] text-[var(--ds-red)]">{resetError}</p>}
       </AppleSheet>
 
+      <AccessPrompts />
       <ToastViewport />
     </DesktopLayout>
   );

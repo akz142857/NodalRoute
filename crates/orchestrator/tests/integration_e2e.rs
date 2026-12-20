@@ -495,8 +495,18 @@ async fn e2e_kernel_forwarding_cjk_api_rollback_and_crash_watchdog() {
     let conns = orch.get_connections().await.unwrap();
     assert_eq!(conns.connections.len(), 1);
     let before = orch.get_snapshot().await;
-    let unchanged = orch.set_routing_mode(before.routing_mode).await.unwrap();
-    assert_eq!(unchanged.revision, before.revision);
+    // The host PF guard takes precedence even over a same-mode request.
+    #[cfg(target_os = "macos")]
+    let guarded = tun_provider::kill_switch::installed();
+    #[cfg(not(target_os = "macos"))]
+    let guarded = false;
+    let result = orch.set_routing_mode(before.routing_mode).await;
+    if guarded && before.routing_mode != core_model::RoutingMode::Global {
+        assert_eq!(result.unwrap_err().stage, FailureStage::TunStart);
+    } else {
+        assert_eq!(result.unwrap().revision, before.revision);
+    }
+    assert_eq!(orch.get_snapshot().await.revision, before.revision);
     assert_eq!(orch.get_connections().await.unwrap().connections.len(), 1);
     assert_eq!(orch.get_connection_count().await.unwrap(), 1);
     let choices = orch.get_proxies().await.unwrap();
@@ -514,9 +524,13 @@ async fn e2e_kernel_forwarding_cjk_api_rollback_and_crash_watchdog() {
         assert_eq!(error.stage, core_model::FailureStage::SelectorRejected);
         assert_eq!(orch.get_snapshot().await.revision, before);
     }
-    orch.select_proxy("🚀 节点选择", "🇭🇰 香港 / 01")
-        .await
-        .unwrap();
+    let selection = orch.select_proxy("🚀 节点选择", "🇭🇰 香港 / 01").await;
+    if guarded {
+        // The mock kernel has no protected TUN session.
+        assert_eq!(selection.unwrap_err().stage, FailureStage::SelectorRejected);
+    } else {
+        selection.unwrap();
+    }
     let delay = orch.test_proxy_delay("🇭🇰 香港 / 01").await.unwrap();
     assert_eq!(delay, 37);
     let batch = orch

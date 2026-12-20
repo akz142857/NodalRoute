@@ -162,11 +162,13 @@ mod tests {
     use super::*;
     use serde_json::json;
     fn simulate(commands: &str) -> String {
-        let script = format!("{commands}\n{LAUNCH}")
+        // Rewrite only the launcher. The mock delay itself uses /bin/sleep.
+        let launcher = LAUNCH
             .replace("/sbin/ifconfig", "interfaces")
             .replace("/usr/bin/dig", "lookup")
             .replace("/usr/sbin/scutil", "store")
             .replace("/bin/sleep", "delay");
+        let script = format!("{commands}\n{launcher}");
         let mut daemon = std::process::Command::new("/bin/sh")
             .args([
                 "-c",

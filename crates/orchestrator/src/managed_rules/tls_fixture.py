@@ -19,6 +19,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?", 1)[0]
+        if path in ("/demo.git/info/refs", "/demo.git/HEAD"):
+            body = (b"ref: refs/heads/main\n" if path.endswith("/HEAD")
+                    else b"1234567890123456789012345678901234567890\trefs/heads/main\n")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if path in ("/start", "/nodes", "/other", "/slow"):
             ua = self.headers.get("User-Agent", "")
             with Path("requests").open("a") as stream:

@@ -167,7 +167,14 @@ impl ManagedKernelProcess {
         secret: String,
         mixed_port: u16,
     ) -> RouteResult<Self> {
-        let mut child = kernel_command(&binary_path)
+        let mut command = kernel_command(&binary_path);
+        // A SIGKILL skips Drop. Only the foreground child gets this pipe,
+        // never the privileged launchd service or preflight commands.
+        #[cfg(target_os = "macos")]
+        command
+            .stdin(Stdio::piped())
+            .env("NODALROUTE_PARENT_PIPE", "1");
+        let mut child = command
             .args(["run", "--disable-color", "-c"])
             .arg(&config_path)
             .arg("-D")
@@ -296,6 +303,10 @@ impl ManagedKernelProcess {
         let Some(mut child) = self.child.take() else {
             return Ok(());
         };
+        // wait() normally closes stdin. Keep the lifetime pipe open through
+        // graceful shutdown so the child receives just one termination signal.
+        #[cfg(target_os = "macos")]
+        let _parent_pipe = child.stdin.take();
         #[cfg(windows)]
         child
             .start_kill()
@@ -453,4 +464,43 @@ async fn drains_long_and_invalid_lines_without_losing_next_record() {
     }
     drain_logs(&b"hello\n".repeat(700)[..], "info", ring.clone()).await;
     assert_eq!(ring.read().unwrap().len(), 500);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "requires the bundled macOS NODAL_ROUTE_TEST_SING_BOX"]
+async fn idle_kernel_exits_when_the_desktop_pipe_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mixed = allocate_loopback_port().unwrap();
+    let api = allocate_loopback_port().unwrap();
+    let addr = format!("127.0.0.1:{api}");
+    let config = dir.path().join("test.json");
+    let secret = uuid::Uuid::new_v4().to_string();
+    let doc = serde_json::json!({
+        "log": {"disabled": true},
+        "inbounds": [{"type":"mixed","listen":"127.0.0.1","listen_port":mixed}],
+        "outbounds": [{"type":"direct"}],
+        "experimental": {"clash_api":{"external_controller":addr,"secret":secret}}
+    });
+    std::fs::write(&config, doc.to_string()).unwrap();
+    let mut core = ManagedKernelProcess::spawn_and_probe(
+        "test".into(),
+        std::env::var("NODAL_ROUTE_TEST_SING_BOX").unwrap().into(),
+        config,
+        dir.path().into(),
+        addr,
+        secret,
+        mixed,
+    )
+    .await
+    .unwrap();
+    // No log writes or new traffic to make an orphan notice a broken pipe.
+    let child = core.child.as_mut().unwrap();
+    assert!(child.try_wait().unwrap().is_none());
+    drop(child.stdin.take().unwrap());
+    tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("orphaned foreground kernel")
+        .unwrap();
+    check_mixed_port(mixed, false).unwrap();
 }

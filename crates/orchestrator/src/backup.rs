@@ -126,6 +126,7 @@ impl Orchestrator {
         {
             let mut g = self.data.write().await;
             vault::save_json_atomic(&paths.profiles_index, &index)?;
+            g.config_revision += 1;
             g.state.profiles = index;
             if g.state.active_profile_id.is_none() {
                 let active = g.state.profiles.first().map(|p| p.id.clone());

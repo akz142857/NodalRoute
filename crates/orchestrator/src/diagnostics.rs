@@ -33,7 +33,7 @@ fn fingerprint(route: &Value, dns: Option<&Value>) -> Option<String> {
     )))
 }
 
-fn unique_connection<'a>(
+pub(super) fn unique_connection<'a>(
     input: &RuleLabInput,
     connections: &'a [ConnectionRecord],
     boundary: DateTime<Utc>,

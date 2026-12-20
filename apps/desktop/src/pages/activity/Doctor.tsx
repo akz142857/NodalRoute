@@ -1,3 +1,4 @@
+import { copyAI } from "../../components/LocalAI";
 import { statusLabel, tr } from "../../interface";
 import { useEffect, useState } from "react";
 import { AlertTriangle, CheckCircle2, RefreshCw, ShieldAlert, XCircle } from "lucide-react";
@@ -104,6 +105,7 @@ export function Doctor({ visible, hideIp, onLeaks, onReset }: Props) {
     <div className="act-tools">
       <span className="act-count" role="status">{busy ? tr("检查中…") : report ?
         report.checks.length + tr(" 项检查 · ") + status[report.overall].label : tr("检查未完成")}</span>
+      <button className="act-button hig-bezel" onClick={copyAI}>{tr("复制给 AI")}</button>
       <button className="act-button hig-bezel" onClick={onLeaks}><ShieldAlert size={14} />{tr("检测 DNS 与 UDP")}</button>
       <button className="act-button hig-bezel" disabled={busy || repairing} onClick={() => { setNotice(""); reload(); }}><RefreshCw size={13} />{tr("重新检查")}</button>
       <button className="act-button hig-bezel" disabled={repairing} onClick={() => onReset(reload)}>{tr("还原网络…")}</button>

@@ -74,6 +74,7 @@ fn tray_popover_reaches_only_its_allowlisted_commands() {
     for (cmd, args) in [
         ("get_traffic_stats", json!({})),
         ("reset_traffic_stats", json!({})),
+        ("local_ai_access", json!({"action":"allow","item":"untrusted","checks":true,"proposals":true})),
         ("set_exit_protection", json!({"policy":{"mode":"block","services":[]},"revision":0,"reload":false})),
     ] {
         let err = tray(cmd, args).unwrap_err();

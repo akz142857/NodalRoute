@@ -7,6 +7,17 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::{Duration, sleep, timeout};
 
 impl OrchestratorData {
+    pub(super) fn automatic_tun_stop_pid(&self) -> Option<u32> {
+        match self.snapshot.tun {
+            TunState::Active {
+                pid: Some(pid),
+                profile_id: Some(_),
+                ..
+            } if self.exit.owned_tun_pid == Some(pid) && pid > 1 => Some(pid),
+            _ => None,
+        }
+    }
+
     pub(super) fn proxy_port(&self) -> Option<u16> {
         if let TunState::Active { mixed_port, .. } = self.snapshot.tun {
             return mixed_port.filter(|&p| {
@@ -394,6 +405,9 @@ impl Orchestrator {
         data.mode_initialized = true;
         data.snapshot.routing_mode = mode;
         data.snapshot.tun_issue = None;
+        if let TunState::Active { pid, .. } = data.snapshot.tun {
+            data.exit.owned_tun_pid = pid;
+        }
         data.exit.tun_client = Some(client.clone());
         for task in data.tun_tasks.drain(..) {
             task.abort();

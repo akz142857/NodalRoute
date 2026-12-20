@@ -42,10 +42,11 @@ const categories = ([
 ] as const).filter(c => !isWindows || (c.id !== "tun" && c.id !== "wifi"));
 type Category = typeof categories[number]["id"];
 const groups = [...new Set(categories.map(item => item.group))];
+const accessKeywords = "AI 接入 本地接入 本地AI AI接入 复制给 AI HTTP MCP 客户端 配对 登记 授权 撤销 Codex Claude Code Antigravity local access pair client register revoke assistant".toLowerCase();
 // Keep the active search valid when the language changes.
 const searchText = new Map(categories.map(c => [
   c.id, [c.title, c.group, c.keywords, ...(c.id === "general" ? ["体验模式" as const, ...experiences.map(p => p.label)] : [])]
-    .flatMap(key => [key, english[key]]).join(" ").toLowerCase(),
+    .flatMap(key => [key, english[key]]).join(" ").toLowerCase() + (c.id === "general" ? " " + accessKeywords : ""),
 ]));
 
 function validate(s: AppSettings): { page: Category; message: string } | null {
@@ -95,6 +96,7 @@ function SettingsPage({ hideIp, entry, onClose, profiles, snapshot, update, onPr
   const matches = categories.filter(c => terms.every(term => searchText.get(c.id)?.includes(term)));
   const current = matches.find(item => item.id === tab) ?? matches[0];
   const active = current?.id;
+  const revealAccess = active === "general" && query.trim().length >= 2 && terms.every(term => accessKeywords.includes(term));
   const patch = useMemo(() => {
     if (!initial || !settings) return {};
     // Keep backend fields not edited here, including new guard and scoring options.
@@ -240,7 +242,7 @@ function SettingsPage({ hideIp, entry, onClose, profiles, snapshot, update, onPr
     },
   };
   const pages: Record<Category, React.ReactNode> | null = editor && {
-    general: <GeneralSettings {...editor} onNotify={onNotify} login={login} setLogin={setLogin} />,
+    general: <GeneralSettings {...editor} revealAccess={revealAccess} snapshot={snapshot} onNotify={onNotify} login={login} setLogin={setLogin} />,
     updates: <AppUpdates {...editor} update={update} dirty={dirty} snapshot={snapshot} appBusy={appBusy}
       onProxyOptions={onProxyOptions} onOverview={onOverview} />,
     kernel: <KernelSettings {...editor} {...kernelProps} showRegistration={entry === "manual"} />,

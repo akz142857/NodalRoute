@@ -49,13 +49,17 @@ impl MockSshExecutor {
 
 impl SshExecutor for MockSshExecutor {
     fn execute<'a>(&'a self, request: SshCommandRequest) -> SshExecFuture<'a> {
+        let request_id = request.remote_command.split_whitespace().nth(4).map(str::to_owned);
         self.recorded.lock().unwrap().push(request);
-        let next = self
+        let mut next = self
             .responses
             .lock()
             .unwrap()
             .pop_front()
             .unwrap_or_else(|| Err(RouteError::new(FailureStage::NetProbe, "unexpected ssh call")));
+        if let (Ok(reply), Some(id)) = (&mut next, request_id) {
+            reply.stdout = reply.stdout.replace("$REQUEST_ID", &id);
+        }
         Box::pin(async move { next })
     }
 }
@@ -421,9 +425,9 @@ async fn debian13_config_dir_and_existing_pure_hardening_dropin_scenario() {
     let paths = VaultPaths::from_root(dir.path().to_path_buf()).unwrap();
     let ssh = Arc::new(MockSshExecutor::new(vec![
         ok_out(mock_debian13_edison_audit("hysteria2", 24443, false, vec![], true, true)),
-        ok_out(json!({"ok":true,"rolled_back":false,"backup_id":"nr_20261218_d1300001","timer_unit":"nodalroute-rollback-nr_20261218_d1300001.timer"})),
+        ok_out(json!({"ok":true,"rolled_back":false,"backup_id":"$REQUEST_ID","timer_unit":"nodalroute-rollback-$REQUEST_ID.timer"})),
         ok_out(mock_debian13_edison_audit("hysteria2", 24443, true, vec![], true, true)),
-        ok_out(json!({"ok":true,"disarmed":true,"backup_id":"nr_20261218_d1300001"})),
+        ok_out(json!({"ok":true,"disarmed":true,"backup_id":"$REQUEST_ID"})),
     ]));
     let fwd = Arc::new(|tag: &str| {
         assert_eq!(tag, "Self-HY2");
@@ -778,7 +782,7 @@ async fn hardening_handles_drift_abort_expired_disarm_forwarding_failure_and_sta
         let paths = VaultPaths::from_root(dir.path().to_path_buf()).unwrap();
         let ssh = Arc::new(MockSshExecutor::new(vec![
             ok_out(mock_audit_payload("hysteria2", 24443, false, vec![], None)),
-            ok_out(json!({"ok":true,"rolled_back":false,"backup_id":"nr_20261218_33333333"})),
+            ok_out(json!({"ok":true,"rolled_back":false,"backup_id":"$REQUEST_ID"})),
             ok_out(mock_audit_payload("hysteria2", 24443, true, vec![], None)),
             ok_out(json!({"ok":false,"disarmed":false,"error":"already_rolled_back"})),
         ]));
@@ -809,9 +813,9 @@ async fn hardening_handles_drift_abort_expired_disarm_forwarding_failure_and_sta
         let paths = VaultPaths::from_root(dir.path().to_path_buf()).unwrap();
         let ssh = Arc::new(MockSshExecutor::new(vec![
             ok_out(mock_audit_payload("hysteria2", 24443, false, vec![], None)),
-            ok_out(json!({"ok":true,"rolled_back":false,"backup_id":"nr_20261218_22222222"})),
+            ok_out(json!({"ok":true,"rolled_back":false,"backup_id":"$REQUEST_ID"})),
             ok_out(mock_audit_payload("hysteria2", 24443, true, vec![], None)),
-            ok_out(json!({"ok":true,"restored":true,"backup_id":"nr_20261218_22222222"})),
+            ok_out(json!({"ok":true,"restored":true,"backup_id":"$REQUEST_ID"})),
             ok_out(mock_audit_payload("hysteria2", 24443, false, vec![], None)),
         ]));
         let fwd = Arc::new(|_tag: &str| Err(RouteError::new(FailureStage::ApiProbe, "timeout")));
@@ -851,14 +855,17 @@ async fn hardening_handles_drift_abort_expired_disarm_forwarding_failure_and_sta
     {
         let dir = tempfile::tempdir().unwrap();
         let paths = VaultPaths::from_root(dir.path().to_path_buf()).unwrap();
+        let mut restored = mock_audit_payload("shadowsocks", 8080, false, vec![], None);
+        restored["isolation"]["latest_backup_id"] = json!("nr_20261218010101_abcd1234");
+        restored["isolation"]["latest_backup_restored"] = json!(true);
         let ssh = Arc::new(MockSshExecutor::new(vec![
             ok_out(mock_audit_payload("shadowsocks", 8080, false, vec![], None)),
             Err(RouteError::new(FailureStage::NetProbe, "SSH 连接超时")),
             ok_out(mock_audit_payload("shadowsocks", 8080, true, vec![], None)),
             ok_out(json!({"ok":false,"restored":false,"error":"stale_backup_rejected"})),
             ok_out(mock_audit_payload("shadowsocks", 8080, true, vec![], None)),
-            ok_out(json!({"ok":true,"restored":true,"backup_id":"nr_manual"})),
-            ok_out(mock_audit_payload("shadowsocks", 8080, false, vec![], None)),
+            ok_out(json!({"ok":true,"restored":true,"backup_id":"$REQUEST_ID"})),
+            ok_out(restored),
         ]));
         let fwd = Arc::new(|_tag: &str| Ok(35u64));
         let orch = Orchestrator::open_with_paths(paths)
@@ -3870,4 +3877,40 @@ async fn connect_validates_before_persisting_and_preserves_good_binding_on_failu
     assert!(orch.connect_self_hosted_node(&p.id, tag, other, ep).await.is_err());
     assert_eq!(orch.get_self_hosted_node_status(&p.id, tag).await.unwrap().binding, status.binding);
     assert_eq!(ssh.commands().len(), 3);
+}
+
+#[test]
+fn maintenance_replies_are_bound_to_the_requested_backup() {
+    let id = "nr_current";
+    for response in [
+        json!({"ok":true}),
+        json!({"ok":true,"backup_id":"nr_other"}),
+        json!({"ok":false,"rolled_back":true,"backup_id":"nr_other"}),
+        json!({"ok":false,"error":"restart_and_rollback_failed"}),
+    ] {
+        assert!(super::parse_apply_response(&response.to_string(), id).is_err());
+    }
+    assert!(super::parse_apply_response(r#"{"ok":false,"error":"config_missing"}"#, id).is_ok());
+    for claimed in [None, Some("nr_other"), Some(id)] {
+        let reply: super::RemoteRollbackPayload = serde_json::from_value(
+            json!({"ok":true,"restored":true,"backup_id":claimed})
+        ).unwrap();
+        assert_eq!(reply.confirms(id), claimed == Some(id));
+    }
+}
+
+#[tokio::test]
+async fn maintenance_rechecks_audit_and_plan_after_authorization() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = VaultPaths::from_root(dir.path().to_path_buf()).unwrap();
+    let orch = Orchestrator::open_with_paths(paths).unwrap();
+    let now = chrono::Utc::now();
+    let stale = now - chrono::Duration::seconds(super::AUDIT_FRESHNESS_SECS + 1);
+    let valid = now + chrono::Duration::minutes(1);
+    for (audit, expiry) in [(stale, None), (stale, Some(valid)), (now, Some(now))] {
+        assert!(orch.prepare_maintenance_write(None, audit, expiry).await.is_err());
+    }
+    for expiry in [None, Some(valid)] {
+        assert!(orch.prepare_maintenance_write(None, now, expiry).await.is_ok());
+    }
 }

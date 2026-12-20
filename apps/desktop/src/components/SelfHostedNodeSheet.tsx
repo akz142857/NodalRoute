@@ -20,6 +20,7 @@ import { tr, useLanguage } from "../interface";
 import {
   auditIsFresh,
   backupTime,
+  rollbackFollowUp,
   rollbackSeconds,
   formatShortFingerprint,
   summarizeAuditFindings,
@@ -297,11 +298,11 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
     try {
       const report = await api.auditSelfHostedNode(profileId, nodeTag);
       setAudit(report);
-      if (checkAt && Date.now() >= checkAt && !report.isolation.latest_backup_restored) {
+      const followUp = rollbackFollowUp(checkAt, Date.now(), hardeningResult?.backup_id, report.isolation);
+      if (followUp === "unverified") {
         setCheckAt(null);
         setError(tr("尚未确认回滚。请核对当前服务与最新备份，再决定是否手动恢复。"));
-      }
-      if (report.isolation.latest_backup_restored && report.isolation.latest_backup_id === hardeningResult?.backup_id) {
+      } else if (followUp === "confirmed") {
         setCheckAt(null);
         setHardeningResult(null);
       }

@@ -1,6 +1,7 @@
 import type {
   AuditFinding,
   DiagnosisVerdict,
+  IsolationSummary,
   LlmJointServiceDiagnosis,
   PatrolHealthStatus,
   ProbeEndpointOutcome,
@@ -598,6 +599,17 @@ export function formatPatrolAlertToastDetail(
 export function auditIsFresh(when: string | undefined, now: number): boolean {
   const age = now - Date.parse(when ?? "");
   return age >= -30_000 && age <= 300_000;
+}
+
+export function rollbackFollowUp(
+  checkAt: number | null,
+  now: number,
+  expectedId: string | null | undefined,
+  isolation: Pick<IsolationSummary, "latest_backup_id" | "latest_backup_restored">,
+) {
+  if (expectedId && isolation.latest_backup_id === expectedId && isolation.latest_backup_restored === true)
+    return "confirmed";
+  return checkAt !== null && now >= checkAt ? "unverified" : "pending";
 }
 
 export function rollbackSeconds(input: string): number | null {

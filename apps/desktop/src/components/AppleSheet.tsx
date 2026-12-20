@@ -84,6 +84,7 @@ interface AppleSheetProps {
   /** Fixed sheet height. Content that changes size (e.g. tabs) then scrolls
    * inside the sheet instead of resizing and re-centering the dialog. */
   heightClass?: string;
+  headerActions?: React.ReactNode;
   /** Pinned below the title, outside the scroll area (segmented control, etc.). */
   toolbar?: React.ReactNode;
   /** Changing this value scrolls the body back to the top. */
@@ -100,6 +101,7 @@ export const AppleSheet: React.FC<AppleSheetProps> = ({
   subtitle,
   maxWidthClass = "w-[min(520px,calc(100vw-2rem))]",
   heightClass,
+  headerActions,
   toolbar,
   scrollKey,
   onClose,
@@ -123,7 +125,7 @@ export const AppleSheet: React.FC<AppleSheetProps> = ({
     >
       <div className={`flex max-h-[calc(100vh-2.5rem)] flex-col overflow-hidden rounded-2xl ${heightClass ?? ""}`}>
         <div className="flex items-start justify-between gap-4 border-b border-[var(--ds-separator)] px-5 py-4">
-          <div className="min-w-0">
+          <div className="min-w-0 flex-1">
             <h1 id={titleId} className="truncate text-[15px] font-semibold tracking-[-0.01em]">
               {title}
             </h1>
@@ -131,6 +133,7 @@ export const AppleSheet: React.FC<AppleSheetProps> = ({
               <p className="mt-0.5 text-[11.5px] text-[var(--ds-text-secondary)]">{subtitle}</p>
             )}
           </div>
+          {headerActions}
           <button
             type="button"
             aria-label={tr("关闭窗口")}

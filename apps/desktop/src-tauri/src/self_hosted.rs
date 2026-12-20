@@ -53,6 +53,23 @@ pub(super) async fn get_self_hosted_node_status<R: Runtime>(
 }
 
 #[tauri::command]
+pub(super) async fn connect_self_hosted_node<R: Runtime>(
+    window: WebviewWindow<R>,
+    state: State<'_, AppState>,
+    profile_id: String,
+    node_tag: String,
+    ssh: SshTargetConfig,
+    endpoint: core_model::SelfHostedEndpoint,
+) -> CmdResult<SelfHostedNodeStatus> {
+    require_main_window(&window)?;
+    state
+        .orch
+        .connect_self_hosted_node(&profile_id, &node_tag, ssh, endpoint)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
 pub(super) async fn mark_self_hosted_node<R: Runtime>(
     window: WebviewWindow<R>,
     state: State<'_, AppState>,
@@ -66,6 +83,16 @@ pub(super) async fn mark_self_hosted_node<R: Runtime>(
         .mark_self_hosted_node(&profile_id, &node_tag, ssh)
         .await
         .map_err(Into::into)
+}
+
+#[tauri::command]
+pub(super) async fn forget_missing_self_hosted_node<R: Runtime>(
+    window: WebviewWindow<R>,
+    state: State<'_, AppState>,
+    binding_id: String,
+) -> CmdResult<()> {
+    require_main_window(&window)?;
+    state.orch.forget_missing_self_hosted_node(&binding_id).await.map_err(Into::into)
 }
 
 #[tauri::command]
@@ -167,11 +194,14 @@ pub(super) async fn apply_self_hosted_hardening<R: Runtime>(
     state: State<'_, AppState>,
     plan_id: String,
     confirm: bool,
+    progress: tauri::ipc::Channel<String>,
 ) -> CmdResult<HardeningApplyResult> {
     require_main_window(&window)?;
     state
         .orch
-        .apply_self_hosted_hardening(&plan_id, confirm)
+        .apply_hardening_with_progress(&plan_id, confirm, |stage| {
+            let _ = progress.send(stage.to_owned());
+        })
         .await
         .map_err(Into::into)
 }
@@ -182,12 +212,13 @@ pub(super) async fn rollback_self_hosted_hardening<R: Runtime>(
     state: State<'_, AppState>,
     profile_id: String,
     node_tag: String,
-    backup_id: Option<String>,
+    backup_id: String,
+    audit_id: String,
 ) -> CmdResult<HardeningRollbackResult> {
     require_main_window(&window)?;
     state
         .orch
-        .rollback_self_hosted_hardening(&profile_id, &node_tag, backup_id)
+        .rollback_self_hosted_hardening(&profile_id, &node_tag, backup_id, &audit_id)
         .await
         .map_err(Into::into)
 }

@@ -1019,7 +1019,7 @@ pub fn build_hardening_preview(
         kind: "validate_and_restart".into(),
         target_path: SINGBOX_UNIT_NAME.into(),
         summary: format!(
-            "使用实际启动参数执行 `{check_cmd_desc}`、systemctl daemon-reload、重启 sing-box.service（将短暂影响同机全部节点），随后执行 SSH 隔离复核与当前选中节点实际转发复测。"
+            "使用实际启动参数执行 `{check_cmd_desc}`、systemctl daemon-reload、重启 sing-box.service（将短暂影响同机全部节点），随后执行 SSH 隔离复核与维护目标节点的实际转发复测。"
         ),
         before: None,
         after: Some("两项复测全部通过后在窗口内解除服务端定时回滚".into()),
@@ -1029,7 +1029,7 @@ pub fn build_hardening_preview(
         "不会修改 /etc/sing-box/config.json 内容或文件权限".into(),
         "不会覆盖或修改任何既有 drop-in（如 20-*.conf）或主单元文件".into(),
         "不会扩大 CapabilityBoundingSet 或写路径权限".into(),
-        "不会修改任何防火墙规则（ufw / nftables / iptables / 云安全组）".into(),
+        "不会修改服务器防火墙规则（ufw / nftables / iptables / 云安全组）".into(),
         "不会修改 SSH 配置、端口或 authorized_keys".into(),
         "不会修改或读取任何代理密码、用户列表或 TLS 私钥".into(),
         "不会修改其他系统服务或其他 sing-box 实例，也不会执行自动升级".into(),

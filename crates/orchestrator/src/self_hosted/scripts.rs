@@ -392,24 +392,32 @@ single_file = (
 )
 
 # Canonical state digest for apply-time drift verification (exact match with apply script)
+# Keep the exact pre-write check. Only the rollback comparison may
+# ignore volatile process metadata appended by systemctl after ignore_errors.
+stable_exec = re.sub(r"(; ignore_errors=(?:yes|no) ;) start_time=\[[^\]]*\] ; stop_time=\[[^\]]*\] ; pid=\d+ ; code=[^;]+ ; status=[^}]+}", r"\1 }", exec_start)
 h = hashlib.sha256()
-h.update(b"exec:")
-h.update(exec_start.encode("utf-8", errors="replace"))
-h.update(b"\0cfg:")
-h.update(cfg_bytes or b"")
-h.update(b"\0jsons:")
-h.update("\n".join(json_files).encode("utf-8", errors="replace"))
+recovery = hashlib.sha256()
+for digest, command in ((h, exec_start), (recovery, stable_exec)):
+    digest.update(b"exec:")
+    digest.update(command.encode("utf-8", errors="replace"))
+def add_part(value):
+    h.update(value)
+    recovery.update(value)
+add_part(b"\0cfg:")
+add_part(cfg_bytes or b"")
+add_part(b"\0jsons:")
+add_part("\n".join(json_files).encode("utf-8", errors="replace"))
 frag = unit_props.get("FragmentPath") or ""
 if frag:
-    h.update(b"\0frag:")
-    h.update(frag.encode("utf-8", errors="replace"))
-    h.update(b"\0")
-    h.update(read_file_bytes(frag, 65536) or b"")
+    add_part(b"\0frag:")
+    add_part(frag.encode("utf-8", errors="replace"))
+    add_part(b"\0")
+    add_part(read_file_bytes(frag, 65536) or b"")
 for dp in dropin_paths:
-    h.update(b"\0dropin:")
-    h.update(dp.encode("utf-8", errors="replace"))
-    h.update(b"\0")
-    h.update(read_file_bytes(dp, 65536) or b"")
+    add_part(b"\0dropin:")
+    add_part(dp.encode("utf-8", errors="replace"))
+    add_part(b"\0")
+    add_part(read_file_bytes(dp, 65536) or b"")
 state_digest = h.hexdigest()
 
 sb_version = None
@@ -453,6 +461,11 @@ if backup_entries is None and CAN_PRIV:
 if backup_entries:
     backup_count = len(backup_entries)
     latest_backup = backup_entries[-1]
+latest_restored = None
+if latest_backup and CAN_PRIV:
+    rc_marker, _, _ = run(["test", "-f", os.path.join(BACKUP_ROOT, latest_backup, "rolled_back")], use_sudo=True)
+    if rc_marker in (0, 1):
+        latest_restored = rc_marker == 0
 
 cfg_obj = None
 if cfg_bytes is not None:
@@ -764,6 +777,7 @@ result = {
         "other_singbox_units": other_units[:16],
         "exec_start_summary": exec_start[:200] if exec_start else None,
         "state_digest": state_digest,
+        "recovery_digest": recovery.hexdigest(),
         "can_privilege_escalate": CAN_PRIV,
     },
     "version": {
@@ -792,6 +806,7 @@ result = {
         "nodalroute_dropin_present": (DROPIN_PATH in dropin_paths) or os.path.isfile(DROPIN_PATH),
         "nodalroute_backup_count": backup_count,
         "latest_backup_id": latest_backup,
+        "latest_backup_restored": latest_restored,
     },
     "permissions": perms,
     "firewall": fw,
@@ -1176,7 +1191,7 @@ fi
 chmod 0700 "$BACKUP_DIR/rollback.sh" || {{ rm -rf "$BACKUP_DIR"; printf '{{"ok":false,"rolled_back":false,"error":"rollback_script_failed"}}\n'; exit 0; }}
 
 # Arm independent transient systemd timer and CONFIRM active BEFORE writing drop-in
-if ! systemd-run --unit="$ROLLBACK_UNIT" --on-active="${{ROLLBACK_SECS}}s" --collect --description="NodalRoute auto-rollback guard ($BACKUP_ID)" /bin/sh "$BACKUP_DIR/rollback.sh" >/dev/null 2>&1; then
+if ! systemd-run --unit="$ROLLBACK_UNIT" --on-active="${{ROLLBACK_SECS}}s" --timer-property=AccuracySec=1s --collect --description="NodalRoute auto-rollback guard ($BACKUP_ID)" /bin/sh "$BACKUP_DIR/rollback.sh" >/dev/null 2>&1; then
   rm -rf "$BACKUP_DIR"
   printf '{{"ok":false,"rolled_back":false,"error":"rollback_timer_arm_failed"}}\n'
   exit 0

@@ -164,6 +164,12 @@ verify() {
     owned && watching || return 1
     live_tun "$(cat "$dir/tun")" "$(cat "$dir/pid")"
 }
+if [ -n "${7:-}" ]; then
+    same_session "$7" && verify && [ "$2" = "$(cat "$dir/tun")" ] && [ "$3" = "$(cat "$dir/pid")" ] || fail "lease identity changed"
+fi
+if [ -n "${6:-}" ]; then
+    [ -f "$dir/source" ] && [ "$(cat "$dir/source")" = "$6" ] || fail "maintenance session changed"
+fi
 case "$1" in
 arm)
     [ ! -e "$dir" ] || fail "existing session"

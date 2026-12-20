@@ -72,7 +72,7 @@ fn newer(new: &str, old: &str) -> bool {
     matches!((parse(new), parse(old)), (Some(a), Some(b)) if a > b)
 }
 
-fn installed(exe: &Path, version: &str) -> bool {
+pub(crate) fn installed(exe: &Path, version: &str) -> bool {
     if !exe.ends_with("NodalRoute.app/Contents/MacOS/NodalRoute") || exe.starts_with("/Volumes") {
         return false;
     }

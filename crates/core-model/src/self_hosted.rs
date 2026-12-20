@@ -98,6 +98,9 @@ impl SelfHostedEndpoint {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SshTargetConfig {
+    /// Explicit per-binding opt-in. Never applies to other traffic or proxy probes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub direct_management: bool,
     pub user: String,
     pub host: String,
     #[serde(default = "default_ssh_port")]
@@ -121,7 +124,10 @@ impl SshTargetConfig {
                 "SSH 端口必须在 1–65535 之间。",
             ));
         }
-        Ok(Self { user, host, port })
+        if self.direct_management && (!cfg!(target_os = "macos") || host.parse::<std::net::Ipv4Addr>().is_err()) {
+            return Err(RouteError::new(FailureStage::SchemaGuard, "SSH 直连仅支持 macOS 上的节点 IPv4 地址。"));
+        }
+        Ok(Self { user, host, port, direct_management: self.direct_management })
     }
 }
 
@@ -302,6 +308,8 @@ pub struct SelfHostedNodeStatus {
     pub has_salamander: bool,
     pub outbound_insecure: bool,
     pub binding: Option<SelfHostedNodeRecord>,
+    #[serde(default)]
+    pub cached_audit: Option<SelfHostedAuditReport>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -366,6 +374,9 @@ pub struct DeploymentSummary {
     pub exec_start_summary: Option<String>,
     #[serde(default)]
     pub state_digest: Option<String>,
+    /// Same files and launch arguments without the systemd runtime PID and timestamps.
+    #[serde(default)]
+    pub recovery_digest: Option<String>,
     pub can_privilege_escalate: bool,
 }
 
@@ -418,6 +429,8 @@ pub struct IsolationSummary {
     pub nodalroute_backup_count: u32,
     #[serde(default)]
     pub latest_backup_id: Option<String>,
+    #[serde(default)]
+    pub latest_backup_restored: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

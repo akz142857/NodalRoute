@@ -250,6 +250,8 @@ fn self_hosted_ipc_enforces_main_window_and_validates_ssh_parameters() {
             self_hosted::get_self_hosted_node_status,
             self_hosted::mark_self_hosted_node,
             self_hosted::unbind_self_hosted_node,
+            self_hosted::connect_self_hosted_node,
+            self_hosted::forget_missing_self_hosted_node,
             self_hosted::audit_self_hosted_node,
             self_hosted::apply_self_hosted_hardening,
             self_hosted::rollback_self_hosted_hardening,
@@ -324,6 +326,16 @@ fn self_hosted_ipc_enforces_main_window_and_validates_ssh_parameters() {
     // Non-main window MUST be rejected on every self-hosted command (P0 + P1 + P2).
     let tray_err = call(&tray_win, "list_self_hosted_nodes", json!({"profileId": pid})).unwrap_err();
     assert_eq!(tray_err["stage"], "SchemaGuard");
+    let connect = call(
+        &tray_win,
+        "connect_self_hosted_node",
+        json!({"profileId":pid, "nodeTag":"My-HY2",
+            "ssh":{"user":"root","host":"192.0.2.88","port":22},
+            "endpoint":{"protocol":"hysteria2","server":"192.0.2.88","server_port":443}}),
+    ).unwrap_err();
+    assert_eq!(connect["stage"], "SchemaGuard");
+    let forget = call(&tray_win, "forget_missing_self_hosted_node", json!({"bindingId":"demo"})).unwrap_err();
+    assert_eq!(forget["stage"], "SchemaGuard");
     let tray_audit = call(
         &tray_win,
         "audit_self_hosted_node",
@@ -334,14 +346,14 @@ fn self_hosted_ipc_enforces_main_window_and_validates_ssh_parameters() {
     let tray_apply = call(
         &tray_win,
         "apply_self_hosted_hardening",
-        json!({"planId": "plan-x", "confirm": true}),
+        json!({"planId": "plan-x", "confirm": true, "progress": "__CHANNEL__:42"}),
     )
     .unwrap_err();
     assert_eq!(tray_apply["stage"], "SchemaGuard");
     let tray_rb = call(
         &tray_win,
         "rollback_self_hosted_hardening",
-        json!({"profileId": pid, "nodeTag": "My-HY2"}),
+        json!({"profileId": pid, "nodeTag": "My-HY2", "backupId": "test", "auditId": "test"}),
     )
     .unwrap_err();
     assert_eq!(tray_rb["stage"], "SchemaGuard");

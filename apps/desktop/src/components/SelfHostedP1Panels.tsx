@@ -354,7 +354,7 @@ export const SelfHostedMonitorPanel: React.FC<MonitorPanelProps> = ({
           <Activity className="h-4 w-4 text-[var(--ds-accent)]" />
           <span>{tr("服务器实时监控（只读）")}</span>
           <span className="rounded-full bg-[var(--ds-control-bg)] px-2 py-0.5 text-[10.5px] font-normal text-[var(--ds-text-secondary)]">
-            {monitoring ? tr("采集中") : tr("已停止采集")}
+            {monitoring || fetching ? tr("采集中") : tr("已停止采集")}
           </span>
         </div>
 
@@ -418,7 +418,7 @@ export const SelfHostedMonitorPanel: React.FC<MonitorPanelProps> = ({
       </div>
 
       <p className="text-[11.5px] leading-relaxed text-[var(--ds-text-secondary)]">
-        {tr("纯只读 OpenSSH 采样，绝不安装代理程序、不写服务器文件、不读取密码或私钥。进入页面不会自动连 SSH；收起面板、切换标签、隐藏窗口、离开节点页或解绑时将自动停止采集。")}
+        {tr("手动启动后通过 SSH 只读采样。离开此页或隐藏窗口会停止，长期检查请在概览开启定期巡检。")}
       </p>
 
       <SshPrereqNotice
@@ -638,7 +638,7 @@ export const SelfHostedMonitorPanel: React.FC<MonitorPanelProps> = ({
         </div>
       )}
 
-      {expanded && !sample && hasSsh && protocolSupported && !error && (
+      {expanded && !sample && !monitoring && !fetching && hasSsh && protocolSupported && !error && (
         <div className="rounded-lg border border-dashed border-[var(--ds-separator)] py-6 text-center text-[11.5px] text-[var(--ds-text-secondary)]">
           {tr("尚未开始采集。点击上方「启动监控」或「手动刷新」以发起只读 SSH 采样。")}
         </div>
@@ -750,7 +750,9 @@ const ServiceDiagnosisCard: React.FC<{
 
       <p className="text-[11.5px] text-[var(--ds-text-primary)]">{svc.summary}</p>
 
-      {/* 3-Layer Evidence */}
+      {svc.suggestions.length > 0 && <p className="text-[var(--ds-accent)]">{svc.suggestions[0]}</p>}
+      <details>
+      <summary className="mb-2 cursor-pointer text-[var(--ds-text-secondary)]">{tr("技术详情")}</summary>
       <div className="grid grid-cols-1 gap-2 lg:grid-cols-3">
         {/* Layer 1: Official Status */}
         <div className="rounded-lg bg-[var(--ds-control-bg)] p-2.5 space-y-1">
@@ -846,8 +848,9 @@ const ServiceDiagnosisCard: React.FC<{
         </div>
       </div>
 
+      </details>
       {/* Possible Causes & Suggestions */}
-      {(svc.possible_causes.length > 0 || svc.suggestions.length > 0) && (
+      {(svc.possible_causes.length > 0 || svc.suggestions.length > 1) && (
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 text-[11px]">
           {svc.possible_causes.length > 0 && (
             <div className="rounded-lg border border-[var(--ds-separator)]/70 px-2.5 py-2 space-y-1">
@@ -859,11 +862,11 @@ const ServiceDiagnosisCard: React.FC<{
               </ul>
             </div>
           )}
-          {svc.suggestions.length > 0 && (
+          {svc.suggestions.length > 1 && (
             <div className="rounded-lg border border-[var(--ds-separator)]/70 px-2.5 py-2 space-y-1">
               <div className="font-medium text-[var(--ds-text-primary)]">{tr("排查建议")}</div>
               <ul className="list-disc pl-4 space-y-0.5 text-[var(--ds-text-secondary)]">
-                {svc.suggestions.map((s, i) => (
+                {svc.suggestions.slice(1).map((s, i) => (
                   <li key={i}>{s}</li>
                 ))}
               </ul>
@@ -957,7 +960,7 @@ export const SelfHostedLlmDiagnosisPanel: React.FC<DiagnosisPanelProps> = ({
       </div>
 
       <p className="text-[11.5px] leading-relaxed text-[var(--ds-text-secondary)]">
-        {tr("手动触发三层只读比对（官方状态源 + 服务器固定官方 HTTPS 端点探测 + 本机经此自建节点实测与路由证据）。绝不切换节点、绝不绕过出口保护、不使用任意 URL、不凭延迟推断出口、不把其他节点结果归给本节点，401/403/400/404/405/429 及本机未测试不会误报宕机或本地故障。")}
+        {tr("对比官方状态、服务器出口和本机代理路径。只检查指定服务，不会切换节点。")}
       </p>
 
       <SshPrereqNotice
@@ -972,6 +975,17 @@ export const SelfHostedLlmDiagnosisPanel: React.FC<DiagnosisPanelProps> = ({
 
       {report && (
         <div className="space-y-3">
+          {/* Per-service cards */}
+          <div className="space-y-2.5">
+            {report.services.map((svc) => (
+              <ServiceDiagnosisCard
+                key={svc.service_id}
+                svc={svc}
+                language={language}
+                onNotify={onNotify}
+              />
+            ))}
+          </div>
           {/* Summary Bar: Server + Local Context + Verdict Counts */}
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 text-[11px]">
             <div className="rounded-lg bg-[var(--ds-control-bg)] p-2.5 space-y-0.5">
@@ -1035,21 +1049,10 @@ export const SelfHostedLlmDiagnosisPanel: React.FC<DiagnosisPanelProps> = ({
             </div>
           )}
 
-          {/* Per-service cards */}
-          <div className="space-y-2.5">
-            {report.services.map((svc) => (
-              <ServiceDiagnosisCard
-                key={svc.service_id}
-                svc={svc}
-                language={language}
-                onNotify={onNotify}
-              />
-            ))}
-          </div>
         </div>
       )}
 
-      {!report && hasSsh && protocolSupported && !error && (
+      {!report && !running && hasSsh && protocolSupported && !error && (
         <div className="rounded-lg border border-dashed border-[var(--ds-separator)] py-6 text-center text-[11.5px] text-[var(--ds-text-secondary)]">
           {tr("尚未执行诊断。点击上方「执行联合诊断」按需核验四大模型的官方状态、服务器出口与本机经此节点链路。")}
         </div>

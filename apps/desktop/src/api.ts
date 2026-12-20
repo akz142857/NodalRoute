@@ -363,8 +363,12 @@ export const api = {
     invoke<SelfHostedNodeRecord[]>("list_self_hosted_nodes", { profileId }),
   getSelfHostedNodeStatus: (profileId: string, nodeTag: string) =>
     invoke<SelfHostedNodeStatus>("get_self_hosted_node_status", { profileId, nodeTag }),
+  connectSelfHostedNode: (profileId: string, nodeTag: string, ssh: SshTargetConfig, endpoint: NonNullable<SelfHostedNodeStatus["endpoint"]>) =>
+    invoke<SelfHostedNodeStatus>("connect_self_hosted_node", { profileId, nodeTag, ssh, endpoint }),
   markSelfHostedNode: (profileId: string, nodeTag: string, ssh: SshTargetConfig | null) =>
     invoke<SelfHostedNodeStatus>("mark_self_hosted_node", { profileId, nodeTag, ssh }),
+  forgetMissingSelfHostedNode: (bindingId: string) =>
+    invoke<void>("forget_missing_self_hosted_node", { bindingId }),
   unbindSelfHostedNode: (profileId: string, nodeTag: string) =>
     invoke<void>("unbind_self_hosted_node", { profileId, nodeTag }),
   auditSelfHostedNode: (profileId: string, nodeTag: string) =>
@@ -397,17 +401,22 @@ export const api = {
       nodeTag,
       rollbackWindowSecs: rollbackWindowSecs ?? null,
     }),
-  applySelfHostedHardening: (planId: string, confirm: boolean) =>
-    invoke<HardeningApplyResult>("apply_self_hosted_hardening", { planId, confirm }),
+  applySelfHostedHardening: (planId: string, confirm: boolean, onProgress: (step: string) => void) => {
+    const progress = new Channel<string>();
+    progress.onmessage = onProgress;
+    return invoke<HardeningApplyResult>("apply_self_hosted_hardening", { planId, confirm, progress });
+  },
   rollbackSelfHostedHardening: (
     profileId: string,
     nodeTag: string,
-    backupId?: string | null,
+    backupId: string,
+    auditId: string,
   ) =>
     invoke<HardeningRollbackResult>("rollback_self_hosted_hardening", {
       profileId,
       nodeTag,
-      backupId: backupId ?? null,
+      backupId,
+      auditId,
     }),
   monitorSelfHostedNode: (
     profileId: string,

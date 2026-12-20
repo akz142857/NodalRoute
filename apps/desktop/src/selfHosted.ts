@@ -1,6 +1,7 @@
 import type {
   AuditFinding,
   DiagnosisVerdict,
+  IsolationSummary,
   LlmJointServiceDiagnosis,
   PatrolHealthStatus,
   ProbeEndpointOutcome,
@@ -593,4 +594,30 @@ export function formatPatrolAlertToastDetail(
   evt: Pick<SelfHostedPatrolAlertEvent, "detail" | "profile_name">,
 ): string {
   return [evt.detail, evt.profile_name].filter(Boolean).join("\n");
+}
+
+export function auditIsFresh(when: string | undefined, now: number): boolean {
+  const age = now - Date.parse(when ?? "");
+  return age >= -30_000 && age <= 300_000;
+}
+
+export function rollbackFollowUp(
+  checkAt: number | null,
+  now: number,
+  expectedId: string | null | undefined,
+  isolation: Pick<IsolationSummary, "latest_backup_id" | "latest_backup_restored">,
+) {
+  if (expectedId && isolation.latest_backup_id === expectedId && isolation.latest_backup_restored === true)
+    return "confirmed";
+  return checkAt !== null && now >= checkAt ? "unverified" : "pending";
+}
+
+export function rollbackSeconds(input: string): number | null {
+  const value = Number(input);
+  return /^\d+$/.test(input) && value >= 60 && value <= 180 ? value : null;
+}
+
+export function backupTime(id: string): string {
+  const m = /^nr_(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)_/.exec(id);
+  return m ? `${m[1]}-${m[2]}-${m[3]} ${m[4]}:${m[5]}:${m[6]} UTC` : "";
 }

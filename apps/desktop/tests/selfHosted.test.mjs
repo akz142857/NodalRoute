@@ -600,3 +600,29 @@ test("S3 & S8 frontend SSH canonical validation and fleet attention count parity
   assert.equal(summary.attentionCount, 2);
   assert.equal(summary.criticalOrOfflineCount + summary.warningCount, 0);
 });
+
+import { auditIsFresh, rollbackFollowUp, rollbackSeconds, backupTime } from "../src/selfHosted.ts";
+
+test("maintenance requires recent observed state and an exact rollback duration", () => {
+  const time = "2026-12-19T11:20:00Z";
+  const now = Date.parse(time);
+  assert.equal(auditIsFresh(time, now + 300000), true);
+  assert.equal(auditIsFresh(time, now + 300001), false);
+  assert.equal(auditIsFresh(time, now - 31000), false);
+  assert.equal(auditIsFresh(undefined, now), false);
+  for (const invalid of ["", "-1", "59", "181", "90.1", "1e2", "90s"])
+    assert.equal(rollbackSeconds(invalid), null);
+  for (const value of [60,90,180]) assert.equal(rollbackSeconds(String(value)), value);
+  assert.equal(backupTime("nr_20261219000102_abc"), "2026-12-19 00:01:02 UTC");
+});
+
+test("rollback follow-up releases the wait without confirming a different backup", () => {
+  const prior = { latest_backup_id: "prior", latest_backup_restored: true };
+  assert.equal(rollbackFollowUp(100, 99, "current", prior), "pending");
+  assert.equal(rollbackFollowUp(100, 100, "current", prior), "unverified");
+  assert.equal(rollbackFollowUp(100, 101, null, { latest_backup_id: null, latest_backup_restored: true }), "unverified");
+  for (const restored of [false, null, undefined, true]) {
+    const current = { latest_backup_id: "current", latest_backup_restored: restored };
+    assert.equal(rollbackFollowUp(100, 101, "current", current), restored ? "confirmed" : "unverified");
+  }
+});

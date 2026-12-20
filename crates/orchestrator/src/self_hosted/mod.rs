@@ -4,6 +4,11 @@
 
 pub mod audit;
 pub mod diagnose;
+mod maintenance;
+#[cfg(target_os="macos")]
+mod guardian;
+#[cfg(target_os="macos")]
+pub use guardian::helper as maintenance_helper;
 pub mod monitor;
 pub mod patrol;
 pub mod scripts;
@@ -112,6 +117,7 @@ struct PendingHardeningPlan {
     audit_id: String,
     audit_digest: String,
     state_digest: String,
+    recovery_digest: Option<String>,
     check_mode: &'static str,
     rollback_window_secs: u64,
     dropin_content: String,
@@ -305,6 +311,7 @@ struct RemoteApplyPayload {
 #[derive(Debug, Deserialize)]
 struct RemoteDisarmPayload {
     ok: bool,
+    backup_id: Option<String>,
     #[serde(default)]
     disarmed: bool,
     #[serde(default)]
@@ -314,10 +321,31 @@ struct RemoteDisarmPayload {
 #[derive(Debug, Deserialize)]
 struct RemoteRollbackPayload {
     ok: bool,
+    backup_id: Option<String>,
     #[serde(default)]
     restored: bool,
     #[serde(default)]
     error: Option<String>,
+}
+
+impl RemoteRollbackPayload {
+    fn confirms(&self, backup_id: &str) -> bool {
+        self.ok && self.restored && self.backup_id.as_deref() == Some(backup_id)
+    }
+}
+
+// A response from an interrupted write is not permission to operate on a
+// different backup. Preserve the locally generated ID for recovery checks.
+fn parse_apply_response(stdout: &str, backup_id: &str) -> RouteResult<RemoteApplyPayload> {
+    let payload: RemoteApplyPayload = serde_json::from_str(stdout.trim()).map_err(|_| {
+        schema_err("无法解析远端加固执行结果。")
+    })?;
+    let changed = payload.ok || payload.rolled_back
+        || payload.error.as_deref().is_some_and(|code| code.ends_with("rollback_failed"));
+    if (changed || payload.backup_id.is_some()) && payload.backup_id.as_deref() != Some(backup_id) {
+        return Err(schema_err("服务器返回的备份标识与本次操作不一致，未解除回滚保护。"));
+    }
+    Ok(payload)
 }
 
 fn verify_applied_directives(isolation: &IsolationSummary, expected: &[String]) -> bool {
@@ -500,6 +528,13 @@ fn find_matching_binding<'a>(
         .find(|r| r.profile_id == profile_id && r.endpoint.matches_endpoint(endpoint))
 }
 
+fn ensure_ssh_scope(target: &SshTargetConfig, endpoint: &SelfHostedEndpoint) -> RouteResult<()> {
+    if target.direct_management && target.host != SelfHostedEndpoint::normalize_server(&endpoint.server) {
+        return Err(schema_err("SSH 直连仅限当前节点的同一 IP，无法用于其他管理主机。"));
+    }
+    Ok(())
+}
+
 fn make_backup_id() -> String {
     let ts = Utc::now().format("%Y%m%d%H%M%S");
     let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
@@ -544,12 +579,22 @@ impl Orchestrator {
         let binding =
             find_matching_binding(&guard.self_hosted_records, profile_id, &resolved.endpoint)
                 .cloned();
+        drop(guard);
+        let cached_audit = if let Some(rec) = &binding {
+            self.self_hosted.audits.lock().await.get(&rec.id)
+                .filter(|cached| rec.ssh.as_ref() == Some(&cached.ssh_target)
+                    && cached.report.endpoint.matches_endpoint(&resolved.endpoint))
+                .map(|cached| cached.report.clone())
+        } else {
+            None
+        };
         let protocol_supported_for_audit = matches!(
             resolved.endpoint.protocol,
             SelfHostedProtocol::Shadowsocks | SelfHostedProtocol::Hysteria2
         );
         let tls_pin_supported = resolved.endpoint.protocol == SelfHostedProtocol::Hysteria2;
         Ok(SelfHostedNodeStatus {
+            cached_audit,
             profile_id: profile_id.to_string(),
             node_tag: tag.to_string(),
             endpoint: Some(resolved.endpoint),
@@ -569,19 +614,72 @@ impl Orchestrator {
         node_tag: &str,
         ssh: Option<SshTargetConfig>,
     ) -> RouteResult<SelfHostedNodeStatus> {
+        self.save_node_binding(profile_id, node_tag, ssh, None).await
+    }
+
+    /// Probe the proposed SSH target before persisting anything. A failed login never
+    /// replaces a working binding or disables that binding's patrol policy.
+    pub async fn connect_self_hosted_node(
+        &self,
+        profile_id: &str,
+        node_tag: &str,
+        ssh: SshTargetConfig,
+        expected_endpoint: SelfHostedEndpoint,
+    ) -> RouteResult<SelfHostedNodeStatus> {
+        let target = ssh.normalized()?;
+        let status = self.get_self_hosted_node_status(profile_id, node_tag).await?;
+        if !status.protocol_supported_for_audit || status.endpoint.as_ref() != Some(&expected_endpoint) {
+            return Err(schema_err("节点已变更或不支持体检，请重新选择节点。"));
+        }
+        ensure_ssh_scope(&target, &expected_endpoint)?;
+        let now = Utc::now();
+        let candidate = status.binding.clone().unwrap_or_else(|| SelfHostedNodeRecord {
+            id: format!("sh-{}", uuid::Uuid::new_v4()),
+            profile_id: profile_id.to_owned(),
+            last_node_tag: node_tag.to_owned(),
+            endpoint: expected_endpoint.clone(),
+            ssh: Some(target.clone()),
+            trusted_cert_pin: None,
+            last_backup_id: None,
+            marked_at: now,
+            updated_at: now,
+        });
+        let report = self.run_readonly_audit_with_target(
+            &candidate, &expected_endpoint, node_tag, &target,
+        ).await?;
+        self.save_node_binding(profile_id, node_tag, Some(target), Some((status.binding, report))).await
+    }
+
+    async fn save_node_binding(
+        &self,
+        profile_id: &str,
+        node_tag: &str,
+        ssh: Option<SshTargetConfig>,
+        verified: Option<(Option<SelfHostedNodeRecord>, SelfHostedAuditReport)>,
+    ) -> RouteResult<SelfHostedNodeStatus> {
         let tag = validate_node_tag(node_tag)?.to_string();
         let normalized_ssh = match ssh {
             Some(cfg) => Some(cfg.normalized()?),
             None => None,
         };
+        let _mutate = self.self_hosted.mutate_lock.lock().await;
+        let _op = self.op_lock.lock().await;
         let resolved = self.resolve_profile_outbound(profile_id, &tag).await?;
 
+        if let Some(target) = &normalized_ssh {
+            ensure_ssh_scope(target, &resolved.endpoint)?;
+        }
         let (record, ssh_changed) = {
-            let _op = self.op_lock.lock().await;
             let mut guard = self.data.write().await;
             guard.profile(profile_id)?;
             let now = Utc::now();
             let mut records = guard.self_hosted_records.clone();
+            if let Some((expected, report)) = &verified
+                && (report.endpoint != resolved.endpoint
+                    || find_matching_binding(&records, profile_id, &resolved.endpoint) != expected.as_ref())
+            {
+                return Err(schema_err("连接期间节点或绑定已更改，请重新打开服务器设置。"));
+            }
             let mut ssh_changed = false;
             let saved = if let Some(existing) = records
                 .iter_mut()
@@ -592,6 +690,7 @@ impl Orchestrator {
                 if normalized_ssh.is_some() {
                     if existing.ssh != normalized_ssh {
                         ssh_changed = true;
+                        existing.last_backup_id = None;
                     }
                     existing.ssh = normalized_ssh;
                 }
@@ -599,7 +698,8 @@ impl Orchestrator {
                 existing.clone()
             } else {
                 let rec = SelfHostedNodeRecord {
-                    id: format!("sh-{}", uuid::Uuid::new_v4()),
+                    id: verified.as_ref().map(|(_, report)| report.binding_id.clone())
+                        .unwrap_or_else(|| format!("sh-{}", uuid::Uuid::new_v4())),
                     profile_id: profile_id.to_string(),
                     last_node_tag: tag.clone(),
                     endpoint: resolved.endpoint.clone(),
@@ -634,7 +734,13 @@ impl Orchestrator {
         if ssh_changed {
             self.self_hosted.bump_binding_generation(&record.id);
         }
-        self.self_hosted.audits.lock().await.remove(&record.id);
+        {
+            let mut audits = self.self_hosted.audits.lock().await;
+            audits.remove(&record.id);
+            if let (Some((_, report)), Some(ssh_target)) = (verified, record.ssh.clone()) {
+                audits.insert(record.id.clone(), CachedAudit { report, ssh_target });
+            }
+        }
         self.self_hosted
             .monitor_baselines
             .lock()
@@ -662,24 +768,49 @@ impl Orchestrator {
         node_tag: &str,
     ) -> RouteResult<()> {
         let tag = validate_node_tag(node_tag)?.to_string();
+        let _mutate = self.self_hosted.mutate_lock.lock().await;
+        let _op = self.op_lock.lock().await;
         let resolved_ep = self
             .resolve_profile_outbound(profile_id, &tag)
             .await
             .ok()
             .map(|r| r.endpoint);
 
+        self.data.read().await.profile(profile_id)?;
+        self.remove_local_bindings(|r| {
+            r.profile_id == profile_id && match &resolved_ep {
+                Some(ep) => r.endpoint.matches_endpoint(ep),
+                None => r.last_node_tag == tag,
+            }
+        }).await
+    }
+
+    /// Remove only the selected orphan, never a replacement node reusing its tag.
+    pub async fn forget_missing_self_hosted_node(&self, binding_id: &str) -> RouteResult<()> {
+        let _mutate = self.self_hosted.mutate_lock.lock().await;
         let _op = self.op_lock.lock().await;
+        let (rec, profile_exists) = {
+            let guard = self.data.read().await;
+            let rec = guard.self_hosted_records.iter().find(|r| r.id == binding_id)
+                .ok_or_else(|| schema_err("绑定已移除，请刷新列表。"))?;
+            (rec.clone(), guard.state.profiles.iter().any(|p| p.id == rec.profile_id))
+        };
+        if profile_exists {
+            let compiled = self.preview_compile_cached(&rec.profile_id).await?;
+            if find_outbound_by_endpoint(&compiled.output().compiled_json, &rec.endpoint).is_some() {
+                return Err(schema_err("节点已重新出现，请刷新列表。"));
+            }
+        }
+        self.remove_local_bindings(|r| r.id == binding_id).await
+    }
+
+    async fn remove_local_bindings(&self, matches: impl Fn(&SelfHostedNodeRecord) -> bool) -> RouteResult<()> {
         let removed_ids: Vec<String> = {
             let mut guard = self.data.write().await;
-            guard.profile(profile_id)?;
             let mut records = guard.self_hosted_records.clone();
             let mut removed = Vec::new();
             records.retain(|r| {
-                let matches = r.profile_id == profile_id
-                    && match &resolved_ep {
-                        Some(ep) => r.endpoint.matches_endpoint(ep),
-                        None => r.last_node_tag == tag,
-                    };
+                let matches = matches(r);
                 if matches {
                     removed.push(r.id.clone());
                 }
@@ -749,6 +880,7 @@ impl Orchestrator {
             .clone()
             .ok_or_else(|| schema_err("请先为该自建节点配置 SSH 用户名、主机和端口。"))?
             .normalized()?;
+        ensure_ssh_scope(&ssh, &resolved.endpoint)?;
         Ok((resolved, binding, ssh))
     }
 
@@ -1203,6 +1335,7 @@ impl Orchestrator {
                     audit_id: cached.report.audit_id,
                     audit_digest: cached.report.audit_digest,
                     state_digest,
+                    recovery_digest: cached.report.deployment.recovery_digest,
                     check_mode,
                     rollback_window_secs: preview.rollback_window_secs,
                     dropin_content,
@@ -1238,6 +1371,15 @@ impl Orchestrator {
         plan_id: &str,
         confirm: bool,
     ) -> RouteResult<HardeningApplyResult> {
+        self.apply_hardening_with_progress(plan_id, confirm, |_| {}).await
+    }
+
+    pub async fn apply_hardening_with_progress(
+        &self,
+        plan_id: &str,
+        confirm: bool,
+        progress: impl Fn(&'static str) + Send + Sync,
+    ) -> RouteResult<HardeningApplyResult> {
         if !confirm {
             return Err(schema_err("一键加固必须经过明确预览与显式确认后方可执行。"));
         }
@@ -1262,7 +1404,7 @@ impl Orchestrator {
         {
             return Err(schema_err("自建节点绑定或端点已发生变化，已取消执行加固。"));
         }
-        {
+        let audited_at = {
             let audits = self.self_hosted.audits.lock().await;
             let cached = audits
                 .get(&plan.binding_id)
@@ -1275,21 +1417,121 @@ impl Orchestrator {
             {
                 return Err(schema_err("体检记录已过期或已更新，请重新生成加固预览。"));
             }
-        }
+            cached.report.audited_at
+        };
         if !self.is_local_kernel_ready_for_profile(&plan.profile_id).await {
             return Err(schema_err(
                 "本地内核未在当前配置上运行，无法执行选定节点转发复测，已拒绝执行加固。",
             ));
         }
 
+        #[cfg(target_os="macos")]
+        progress("protect");
         let backup_id = make_backup_id();
+        let intent = maintenance::Intent {
+            backup_id:&backup_id, digest:plan.recovery_digest.as_deref(), window:plan.rollback_window_secs,
+        };
+        let lease = self.begin_maintenance(&plan.profile_id, &plan.node_tag, &plan.endpoint, &binding, &ssh_target,intent).await?;
+        let lease = self.prepare_maintenance_write(lease, audited_at, Some(plan.expires_at)).await?;
+        let mut transport = ssh_target.clone();
+        if lease.is_some() { transport.direct_management = false; }
+        let started = tokio::time::Instant::now();
+        let mut result = self.execute_hardening(&plan, &binding, transport.clone(), backup_id, &progress).await;
+        if let Some(lease) = lease {
+            let mut restore = false;
+            if let Ok(res) = &mut result {
+                use HardeningOutcomeStatus::*;
+                match res.status {
+                    AppliedVerified => restore = res.ssh_verified && res.forwarding_verified,
+                    AbortedBeforeChange => restore = self.retest_selected_node_forwarding(&plan.node_tag).await.is_ok(),
+                    PendingServerAutoRollback | RolledBackAfterFailure => {
+                        if res.status == PendingServerAutoRollback {
+                            progress("waiting");
+                            tokio::time::sleep_until(started + Duration::from_secs(plan.rollback_window_secs + 3)).await;
+                        }
+                        progress("verify_recovery");
+                        for attempt in 0..3 {
+                            if attempt > 0 { tokio::time::sleep(Duration::from_secs(5)).await; }
+                            if let Ok(report) = self.run_readonly_audit_with_target(&binding, &plan.endpoint, &plan.node_tag, &transport).await
+                                && let Some(digest) = plan.recovery_digest.as_deref()
+                                && maintenance::restored(&report, res.backup_id.as_deref(), digest)
+                                && let Ok(ms) = self.retest_selected_node_forwarding(&plan.node_tag).await
+                            {
+                                restore = true;
+                                res.status = RolledBackAfterFailure;
+                                res.summary = "已核实本次备份回滚，原配置、服务和节点转发均已恢复。".into();
+                                res.ssh_verified = true;
+                                res.forwarding_verified = true;
+                                res.forwarding_delay_ms = Some(ms);
+                                res.disarmed_auto_rollback = true;
+                                self.self_hosted.audits.lock().await.insert(binding.id.clone(), CachedAudit {
+                                    report: report.clone(), ssh_target: ssh_target.clone()
+                                });
+                                res.post_audit = Some(report);
+                                break;
+                            }
+                        }
+                        if !restore {
+                            res.summary = "尚未核实本次备份回滚和原线路状态，请重新体检。".into();
+                            res.ssh_verified = false;
+                            res.forwarding_verified = false;
+                            res.forwarding_delay_ms = None;
+                        }
+                    }
+                }
+            }
+            progress("restore_route");
+            let note = lease.finish(self,restore).await;
+            match &mut result {
+                Ok(res) => res.summary.push_str(&note),
+                Err(e) => e.message.push_str(&note),
+            }
+        }
+        result
+    }
+
+    // System authorization and backup route verification may outlive the audit.
+    // No remote write has occurred yet, so an expired request can safely return.
+    async fn prepare_maintenance_write(
+        &self,
+        mut lease: Option<maintenance::Lease>,
+        audited_at: DateTime<Utc>,
+        plan_expiry: Option<DateTime<Utc>>,
+    ) -> RouteResult<Option<maintenance::Lease>> {
+        let fresh = || {
+            let now = Utc::now();
+            (-30..=AUDIT_FRESHNESS_SECS).contains(&(now - audited_at).num_seconds())
+                && plan_expiry.is_none_or(|deadline| now < deadline)
+        };
+        if fresh() {
+            if let Some(active) = &mut lease {
+                active.mark_write().await?;
+            }
+            if fresh() {
+                return Ok(lease);
+            }
+        }
+        let mut err = schema_err("体检或预览已过期，未修改服务器。请重新体检。");
+        if let Some(lease) = lease {
+            err.message.push_str(&lease.finish(self, true).await);
+        }
+        Err(err)
+    }
+
+    async fn execute_hardening(
+        &self, plan: &PendingHardeningPlan, binding: &SelfHostedNodeRecord, ssh_target: SshTargetConfig,
+        backup_id: String,
+        progress: &(impl Fn(&'static str) + Send + Sync),
+    ) -> RouteResult<HardeningApplyResult> {
         validate_backup_id(&backup_id)?;
+        self.self_hosted.audits.lock().await.remove(&binding.id);
         let apply_script = build_hardening_apply_script(&plan.dropin_content);
         let apply_cmd = format!(
             "sh -s -- apply {} {} {} {}",
             backup_id, plan.rollback_window_secs, plan.check_mode, plan.state_digest
         );
 
+        progress("apply");
         let apply_exec = self
             .self_hosted
             .ssh
@@ -1301,8 +1543,8 @@ impl Orchestrator {
             })
             .await;
 
-        let apply_out = match apply_exec {
-            Ok(out) => out,
+        let apply_payload = match apply_exec.and_then(|out| parse_apply_response(&out.stdout, &backup_id)) {
+            Ok(payload) => payload,
             Err(err) => {
                 // Connection dropped or timed out mid-apply; server-side independent timer
                 // protects recovery if it had already been armed.
@@ -1316,7 +1558,7 @@ impl Orchestrator {
                     forwarding_delay_ms: None,
                     disarmed_auto_rollback: false,
                     summary: format!(
-                        "加固执行期间 SSH 中断或超时；若服务端已启动保护计时器，将在 {} 秒内独立自动回滚。",
+                        "未能确认加固结果。若服务端已启动保护计时器，将在 {} 秒内独立自动回滚。",
                         plan.rollback_window_secs
                     ),
                     detail: Some(err.to_string()),
@@ -1325,21 +1567,11 @@ impl Orchestrator {
             }
         };
 
-        let apply_payload: RemoteApplyPayload = serde_json::from_str(apply_out.stdout.trim())
-            .map_err(|e| {
-                RouteError::new(FailureStage::NetProbe, "无法解析远端加固执行结果。")
-                    .with_detail(sanitize_ssh_message(&e.to_string(), 200))
-            })?;
-
         if !apply_payload.ok {
             let err_code = apply_payload.error.as_deref().unwrap_or("aborted");
             let rollback_failed = err_code.contains("rollback_failed");
             if apply_payload.rolled_back || rollback_failed {
-                let effective_backup = apply_payload
-                    .backup_id
-                    .clone()
-                    .filter(|id| validate_backup_id(id).is_ok())
-                    .unwrap_or_else(|| backup_id.clone());
+                let effective_backup = backup_id;
                 self.persist_last_backup_id(&binding.id, &effective_backup)
                     .await;
                 return Ok(HardeningApplyResult {
@@ -1388,17 +1620,14 @@ impl Orchestrator {
             });
         }
 
-        let effective_backup = apply_payload
-            .backup_id
-            .clone()
-            .filter(|id| validate_backup_id(id).is_ok())
-            .unwrap_or_else(|| backup_id.clone());
+        let effective_backup = backup_id;
         self.persist_last_backup_id(&binding.id, &effective_backup)
             .await;
 
+        progress("ssh");
         // Post-apply Step 1: SSH read-only audit verification
         let post_audit_res = self
-            .run_readonly_audit_with_target(&binding, &plan.endpoint, &plan.node_tag, &ssh_target)
+            .run_readonly_audit_with_target(binding, &plan.endpoint, &plan.node_tag, &ssh_target)
             .await;
         let (ssh_verified, post_audit, ssh_err) = match post_audit_res {
             Ok(report) => {
@@ -1413,6 +1642,7 @@ impl Orchestrator {
             Err(e) => (false, None, Some(e.to_string())),
         };
 
+        progress("forward");
         // Post-apply Step 2: Actual selected node forwarding retest
         let (forwarding_verified, forwarding_delay_ms, fwd_err) =
             match self.retest_selected_node_forwarding(&plan.node_tag).await {
@@ -1422,6 +1652,7 @@ impl Orchestrator {
 
         if ssh_verified && forwarding_verified {
             // Both verified -> disarm server-side timed rollback under lock & deadline check!
+            progress("disarm");
             let disarm_res = self
                 .self_hosted
                 .ssh
@@ -1436,7 +1667,7 @@ impl Orchestrator {
                 .as_ref()
                 .ok()
                 .and_then(|o| serde_json::from_str::<RemoteDisarmPayload>(o.stdout.trim()).ok());
-            let disarmed = parsed_disarm.as_ref().is_some_and(|p| p.ok && p.disarmed);
+            let disarmed = parsed_disarm.as_ref().is_some_and(|p| p.ok && p.disarmed && p.backup_id.as_deref() == Some(effective_backup.as_str()));
 
             if disarmed {
                 if let Some(ref report) = post_audit {
@@ -1444,7 +1675,7 @@ impl Orchestrator {
                         binding.id.clone(),
                         CachedAudit {
                             report: report.clone(),
-                            ssh_target,
+                            ssh_target: plan.ssh_target.clone(),
                         },
                     );
                 }
@@ -1456,7 +1687,7 @@ impl Orchestrator {
                     forwarding_verified: true,
                     forwarding_delay_ms,
                     disarmed_auto_rollback: true,
-                    summary: "最小范围加固已应用，SSH 与当前选中节点实际转发复测均已通过，服务端定时回滚已解除。".into(),
+                    summary: "最小范围加固已应用，SSH 与维护目标节点的实际转发复测均已通过，服务端定时回滚已解除。".into(),
                     detail: None,
                     post_audit,
                 });
@@ -1497,6 +1728,7 @@ impl Orchestrator {
             .flatten()
             .collect::<Vec<_>>()
             .join(" | ");
+        progress("rollback");
         let rb_res = self
             .self_hosted
             .ssh
@@ -1511,11 +1743,11 @@ impl Orchestrator {
             .as_ref()
             .ok()
             .and_then(|o| serde_json::from_str::<RemoteRollbackPayload>(o.stdout.trim()).ok())
-            .is_some_and(|p| p.ok && p.restored);
+            .is_some_and(|p| p.confirms(&effective_backup));
 
         if rolled_back_now {
             let refreshed = self
-                .run_readonly_audit_with_target(&binding, &plan.endpoint, &plan.node_tag, &ssh_target)
+                .run_readonly_audit_with_target(binding, &plan.endpoint, &plan.node_tag, &ssh_target)
                 .await
                 .ok();
             if let Some(ref r) = refreshed {
@@ -1523,7 +1755,7 @@ impl Orchestrator {
                     binding.id.clone(),
                     CachedAudit {
                         report: r.clone(),
-                        ssh_target,
+                        ssh_target: plan.ssh_target.clone(),
                     },
                 );
             }
@@ -1563,37 +1795,51 @@ impl Orchestrator {
         &self,
         profile_id: &str,
         node_tag: &str,
-        backup_id: Option<String>,
+        target_backup: String,
+        audit_id: &str,
     ) -> RouteResult<HardeningRollbackResult> {
         let _mutate = self.self_hosted.mutate_lock.lock().await;
         let (resolved, binding, ssh_target) = self.require_bound_ssh(profile_id, node_tag).await?;
-
-        let target_backup = match backup_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-        {
-            Some(id) => id,
-            None => {
-                if let Some(id) = binding.last_backup_id.clone() {
-                    id
-                } else {
-                    let cached_id = self
-                        .self_hosted
-                        .audits
-                        .lock()
-                        .await
-                        .get(&binding.id)
-                        .and_then(|c| c.report.isolation.latest_backup_id.clone());
-                    cached_id.ok_or_else(|| {
-                        schema_err("未找到可恢复的备份标识，请先执行体检确认远端备份。")
-                    })?
-                }
-            }
-        };
         validate_backup_id(&target_backup)?;
+        // The confirmation belongs to one observed backup on one verified SSH target.
+        let audited_at = {
+            let mut audits = self.self_hosted.audits.lock().await;
+            let cached = audits.get(&binding.id).ok_or_else(|| schema_err("请重新体检以核实服务器备份。"))?;
+            let report = &cached.report;
+            if cached.ssh_target != ssh_target
+                || !report.endpoint.matches_endpoint(&resolved.endpoint)
+                || report.audit_id != audit_id
+                || report.isolation.latest_backup_id.as_deref() != Some(target_backup.as_str())
+                || report.isolation.latest_backup_restored != Some(false)
+                || !(-30..=AUDIT_FRESHNESS_SECS).contains(&(Utc::now() - report.audited_at).num_seconds())
+            {
+                return Err(schema_err("服务器或备份状态已变化，请重新体检并确认最新备份。"));
+            }
+            let audited_at = report.audited_at;
+            audits.remove(&binding.id);
+            audited_at
+        };
 
+        let intent = maintenance::Intent { backup_id:&target_backup, digest:None, window:0 };
+        let lease = self.begin_maintenance(profile_id, node_tag, &resolved.endpoint, &binding, &ssh_target,intent).await?;
+        let lease = self.prepare_maintenance_write(lease, audited_at, None).await?;
+        let mut transport = ssh_target.clone();
+        if lease.is_some() { transport.direct_management = false; }
+        let mut result = self.execute_restore(&binding, &resolved.endpoint, node_tag, transport, target_backup).await;
+        if let Some(lease) = lease {
+            let restore = result.as_ref().is_ok_and(|res| res.restored && res.ssh_verified && res.forwarding_verified == Some(true));
+            let note = lease.finish(self, restore).await;
+            match &mut result {
+                Ok(res) => res.summary.push_str(&note),
+                Err(e) => e.message.push_str(&note),
+            }
+        }
+        result
+    }
+
+    async fn execute_restore(&self, binding: &SelfHostedNodeRecord, endpoint:&SelfHostedEndpoint, node_tag:&str,
+        ssh_target:SshTargetConfig, target_backup:String) -> RouteResult<HardeningRollbackResult> {
+        let profile_id = &binding.profile_id;
         let out = self
             .self_hosted
             .ssh
@@ -1609,7 +1855,7 @@ impl Orchestrator {
                 RouteError::new(FailureStage::Rollback, "无法解析远端手动恢复结果。")
                     .with_detail(sanitize_ssh_message(&e.to_string(), 200))
             })?;
-        if !parsed.ok || !parsed.restored {
+        if !parsed.confirms(&target_backup) {
             let reason = match parsed.error.as_deref() {
                 Some("stale_backup_rejected") => "拒绝恢复非最新备份，请先重新体检确认最新备份标识。",
                 Some("backup_already_restored") => "该备份已恢复过，请勿重复回滚。",
@@ -1623,10 +1869,14 @@ impl Orchestrator {
         }
 
         let post_audit = self
-            .run_readonly_audit_with_target(&binding, &resolved.endpoint, node_tag, &ssh_target)
+            .run_readonly_audit_with_target(binding, endpoint, node_tag, &ssh_target)
             .await
             .ok();
-        let ssh_verified = post_audit
+        let restored = post_audit.as_ref().is_some_and(|r| {
+            r.isolation.latest_backup_id.as_deref() == Some(target_backup.as_str())
+                && r.isolation.latest_backup_restored == Some(true)
+        });
+        let ssh_verified = restored && post_audit
             .as_ref()
             .is_some_and(|r| r.deployment.unit_active_state == "active");
         if let Some(ref report) = post_audit {
@@ -1634,7 +1884,7 @@ impl Orchestrator {
                 binding.id.clone(),
                 CachedAudit {
                     report: report.clone(),
-                    ssh_target,
+                    ssh_target: binding.ssh.clone().unwrap_or(ssh_target),
                 },
             );
         }
@@ -1651,14 +1901,14 @@ impl Orchestrator {
 
         Ok(HardeningRollbackResult {
             backup_id: target_backup,
-            restored: true,
+            restored,
             ssh_verified,
             forwarding_verified,
             forwarding_delay_ms,
             summary: if ssh_verified {
                 "已按备份恢复 sing-box.service 配置并确认服务运行正常。".into()
             } else {
-                "已执行恢复脚本，但未能经 SSH 确认服务状态，请重新体检核对。".into()
+                "已执行恢复脚本，但未能确认本次备份已恢复且服务正常，请重新体检核对。".into()
             },
             post_audit,
         })
@@ -4048,6 +4298,7 @@ mod patrol_race_tests {
 
     fn ssh_target(host: &str) -> SshTargetConfig {
         SshTargetConfig {
+            direct_management: false,
             user: "admin".into(),
             host: host.into(),
             port: 2222,

@@ -175,6 +175,11 @@ impl LinkPaths {
             .collect()
     }
 
+    pub(super) fn standalone_peer(&self, tag: &str) -> Option<tun_provider::kill_switch::Peer> {
+        if self.groups.contains(tag) || self.detours.contains_key(tag) { return None; }
+        self.peers.get(tag).copied()
+    }
+
     pub(super) fn global_peer(&self, snapshot: core_model::ProxiesSnapshot) -> Option<tun_provider::kill_switch::Peer> {
         let selected = snapshot.groups.into_iter().filter_map(|g| {
             let target = g.now.filter(|n| g.all.contains(n))?;

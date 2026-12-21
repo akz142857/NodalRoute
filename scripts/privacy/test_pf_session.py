@@ -89,6 +89,7 @@ arm)""")
         sockets.write_text("p457\nn192.168.1.5:51234->203.0.113.2:443\n"
                            "n[2001:db8::2]:50100->[2001:db8::3]:80\n"
                            "n192.168.1.5:5000->10.0.0.5:443\nn192.168.1.5:5000->100.116.0.1:443\n"
+                           "n192.168.1.5:5000->198.18.0.5:443\n"
                            "n*:41641\nn192.168.1.5:5000->1.2.3.4:22\n"
                            "n192.168.1.5:5000->any:443\nn1.2.3.4:70000->1.1.1.1:443\n"
                            "p123\nn192.168.1.5:51235->1.2.3.4:443\n")
@@ -196,6 +197,19 @@ arm)""")
         self.assertIn("on utun22 ", (self.root / "active").read_text())
         self.assertTrue((self.root / "session/live").read_text().startswith("utun22 19 "))
         self.invoke("verify")
+
+    def test_restart_with_tailscale_refreshes_rules_immediately(self):
+        (self.root / "sockets").write_text("p457\nn192.168.1.5:53100->203.0.113.2:443\n")
+        self.invoke("arm", policy='{"mode":"node"}', tailscale=True,
+                    extra="pass out on utun1 all\n")
+        self.invoke("recover", iface="fixture")
+        text = (self.root / "active").read_text()
+        self.assertIn("on utun22 ", text)
+        self.assertIn('label "nr-ts"', text)
+        self.assertIn("53100", text)
+        self.invoke("verify")
+        (self.root / "session/restart").unlink()
+        self.invoke("release")
 
     def test_recovery_rejects_mutation_bootout_foreign_pid_and_stale_session(self):
         self.invoke("arm")

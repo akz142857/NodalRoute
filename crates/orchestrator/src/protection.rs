@@ -539,15 +539,18 @@ impl Orchestrator {
             _ => return Err(invalid()),
         };
         let result = operation.await.unwrap_or_else(|_| Err(invalid()));
+        if result.is_ok() && !verify {
+            self.invalidate_eval_network(&mut *self.data.write().await);
+        }
         if !verify
             && !kill_switch::installed()
             && (!arm || result.is_err())
             && let Some(path) = &file
         {
-            guard_dns::switch(path, false).await?;
-        }
-        if result.is_ok() && !verify {
-            self.invalidate_eval_network(&mut *self.data.write().await);
+            let dns_reset = guard_dns::switch(path, false).await;
+            if result.is_ok() {
+                dns_reset?;
+            }
         }
         result
     }

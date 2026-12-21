@@ -2025,10 +2025,19 @@ impl Orchestrator {
     pub async fn panic_reset(&self) -> RouteResult<RuntimeSnapshot> {
         self.cancel_launch.send_replace(());
         let _op = self.op_lock.lock().await;
-        let ledger_path = {
+        let (ledger_path, guard_dns_file) = {
             let mut data = self.data.write().await;
             data.pending_resume = None;
-            data.paths.recovery_ledger.clone()
+            #[cfg(target_os = "macos")]
+            let dns_file = data
+                .exit
+                .tun_client
+                .as_ref()
+                .map(|c| guard_dns::path(&data.paths.run_dir, c.secret()))
+                .filter(|p| p.is_file());
+            #[cfg(not(target_os = "macos"))]
+            let dns_file: Option<PathBuf> = None;
+            (data.paths.recovery_ledger.clone(), dns_file)
         };
         let tun_active = !matches!(self.snapshot_rx.borrow().tun, TunState::Disabled);
         // Invariant I24: Always attempt TUN teardown even if system proxy reset fails,
@@ -2055,6 +2064,16 @@ impl Orchestrator {
         })
         .await
         .map_err(|e| RouteError::new(FailureStage::SystemProxyRestore, e.to_string()))?;
+
+        #[cfg(target_os = "macos")]
+        if tun_result.is_err()
+            && !tun_provider::kill_switch::installed()
+            && let Some(path) = &guard_dns_file
+        {
+            let _ = guard_dns::switch(path, false).await;
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = guard_dns_file;
 
         let mut guard = self.data.write().await;
         if proxy_result.is_ok() {

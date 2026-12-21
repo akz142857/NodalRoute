@@ -162,9 +162,9 @@ ts_transport() {
             if (!endpoint(pair[1]) || port+0<1024) next
             src=ip; sport=port; af=family
             if (!endpoint(pair[2]) || family!=af || (port!=80 && port!=443)) next
-            # Local control endpoints are not Internet relays. Do not create
-            # implicit LAN or tailnet exceptions on the physical interface.
-            if (af=="inet" && (ip~/^(10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.)/ ||
+            # Local control endpoints and FakeIP are not Internet relays. Do not
+            # create implicit LAN, FakeIP or tailnet exceptions on the physical interface.
+            if (af=="inet" && (ip~/^(10\.|192\.168\.|169\.254\.|198\.1[89]\.|172\.(1[6-9]|2[0-9]|3[01])\.)/ ||
                 ip~/^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\./)) next
             if (++count>64) exit
             print "pass out on " dev " " af " proto tcp from " src " port " sport " to " ip " port " port " user root no state tag NRKS label \"nr-ts\""
@@ -187,7 +187,7 @@ ts_rules() {
                 print "pass out on " dev " inet from " $2 " to 100.64.0.0/10 no state tag NRKS label \"nr-ts\""; n++
             }
         }
-        $1=="inet6" && $2~/^fd7a:115c:a1e0:[0-9a-f:]+$/ {
+        $1=="inet6" && $2~/^fd7a:115c:a1e0:[0-9a-fA-F:]+$/ {
             print "pass out on " dev " inet6 from " $2 " to fd7a:115c:a1e0::/48 no state tag NRKS label \"nr-ts\""
         }
         END {if(n!=1)exit 1}') || return 1
@@ -248,6 +248,7 @@ recover_job() {
                 owned || fail "rules changed after restart"
                 publish "$newtun" "$newpid"
             fi
+            refresh_ts
             return 0
         fi
         sleep .2

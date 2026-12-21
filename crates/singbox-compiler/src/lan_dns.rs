@@ -129,19 +129,20 @@ pub(super) fn install(doc: &mut Value, resolver: LanDns, cgnat: bool) {
     let public_local = servers.iter().any(|s| {
         s["tag"] == "local-dns"
             && s["detour"].is_null()
-            && matches!(s["type"].as_str(), Some("udp" | "tcp" | "https" | "tls"))
+            && matches!(
+                s["type"].as_str(),
+                Some("udp" | "tcp" | "https" | "tls" | "quic" | "h3")
+            )
             && s["server"]
                 .as_str()
                 .and_then(|ip| ip.parse::<std::net::IpAddr>().ok())
                 .is_some_and(|ip| match ip.to_canonical() {
-                    std::net::IpAddr::V4(v) => {
-                        !v.is_private()
-                            && !v.is_loopback()
-                            && !v.is_link_local()
-                            && !v.is_unspecified()
-                            && !v.is_multicast()
-                            && !(v.octets()[0] == 100 && v.octets()[1] & 0xc0 == 64)
-                    }
+                    std::net::IpAddr::V4(v) => !(v.is_private()
+                        || v.is_loopback()
+                        || v.is_link_local()
+                        || v.is_unspecified()
+                        || v.is_multicast()
+                        || (v.octets()[0] == 100 && v.octets()[1] & 0xc0 == 64)),
                     std::net::IpAddr::V6(v) => v.segments()[0] & 0xe000 == 0x2000,
                 })
     });
@@ -159,9 +160,13 @@ pub(super) fn install(doc: &mut Value, resolver: LanDns, cgnat: bool) {
                 if server == LOCAL && matches!(resolver, LanDns::HostsOnly) {
                     continue;
                 }
-                checks.push(json!({"type":"logical","mode":"and","rules":[
+                let mut eval = json!({"type":"logical","mode":"and","rules":[
                     {"clash_mode":"global"},{"query_type":["A","AAAA"]},candidate,zone
-                ],"action":"evaluate","server":server,"timeout":"2s"}));
+                ],"action":"evaluate","server":server});
+                if server == LOCAL {
+                    eval["timeout"] = json!("2s");
+                }
+                checks.push(eval);
                 checks.push(private_only.clone());
             }
             split_checks.push((pos, checks));

@@ -3,6 +3,7 @@
 use super::*;
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::net::IpAddr;
 
 const SET: &str = "nr-protected-dns";
@@ -25,30 +26,146 @@ fn unavailable() -> RouteError {
     )
 }
 
-fn public(s: &Value) -> bool {
+fn eligible_transport(s: &Value) -> bool {
     matches!(
         s["type"].as_str(),
         Some("https" | "tls" | "tcp" | "udp" | "h3" | "quic")
-    ) && s["server"]
+    ) && !s["tag"].as_str().is_some_and(|t| {
+        t.starts_with("nodalroute-internal-dns")
+            || t == "tailscale-magic-dns"
+            || t == "nr-lan-system"
+    })
+}
+
+fn public_ip(s: &Value) -> bool {
+    eligible_transport(s)
+        && s["server"]
+            .as_str()
+            .and_then(|ip| ip.parse::<IpAddr>().ok())
+            .is_some_and(|ip| !net_probe::is_bogon_ip(ip.to_canonical()))
+}
+
+fn resolver_tag(s: &Value) -> Option<&str> {
+    s["domain_resolver"]
         .as_str()
-        .and_then(|ip| ip.parse::<IpAddr>().ok())
-        .is_some_and(|ip| !net_probe::is_bogon_ip(ip.to_canonical()))
-        && !s["tag"].as_str().is_some_and(|t| {
-            t.starts_with("nodalroute-internal-dns")
-                || t == "tailscale-magic-dns"
-                || t == "nr-lan-system"
+        .or_else(|| s["domain_resolver"]["server"].as_str())
+}
+
+fn public_domain(s: &Value, public_ips: &HashSet<&str>) -> bool {
+    if !eligible_transport(s) {
+        return false;
+    }
+    let Some(host) = s["server"].as_str() else {
+        return false;
+    };
+    if host.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    let trimmed = host.trim_end_matches('.').to_ascii_lowercase();
+    if trimmed.is_empty()
+        || !trimmed.contains('.')
+        || trimmed == "localhost"
+        || trimmed.ends_with(".localhost")
+        || trimmed.ends_with(".local")
+        || trimmed.ends_with(".lan")
+        || trimmed.ends_with(".internal")
+        || trimmed.ends_with(".home.arpa")
+        || trimmed.ends_with(".ts.net")
+    {
+        return false;
+    }
+    resolver_tag(s).is_some_and(|tag| public_ips.contains(tag))
+}
+
+fn needs_guard(servers: &[Value], global: &str) -> bool {
+    let public_ips: HashSet<&str> = servers
+        .iter()
+        .filter(|s| public_ip(s))
+        .filter_map(|s| s["tag"].as_str())
+        .collect();
+    let guarded_ips: HashSet<&str> = servers
+        .iter()
+        .filter(|s| public_ip(s) && s["detour"] != global)
+        .filter_map(|s| s["tag"].as_str())
+        .collect();
+    !guarded_ips.is_empty()
+        || servers.iter().any(|s| {
+            public_domain(s, &public_ips)
+                && (s["detour"] != global
+                    || resolver_tag(s).is_some_and(|tag| guarded_ips.contains(tag)))
         })
+}
+
+fn clone_guarded_server(
+    server: &Value,
+    tag: &str,
+    global: &str,
+    targets: &HashMap<String, String>,
+) -> Value {
+    let mut via = server.clone();
+    // Keep subscription zones on the same resolver. A standard DNS
+    // endpoint can use TCP even with a TCP-only protected transport.
+    if server["type"] == "udp" && server["server_port"].as_u64().unwrap_or(53) == 53 {
+        // The built-in AliDNS endpoint also serves DoH on the same
+        // address. Avoid plaintext DNS interception at the proxy exit.
+        if server["server"] == "223.5.5.5" {
+            via["type"] = json!("https");
+            via["server_port"] = json!(443);
+            via["path"] = json!("/dns-query");
+        } else {
+            via["type"] = json!("tcp");
+        }
+    }
+    via["detour"] = json!(global);
+    via["tag"] = json!(tag);
+    // Remap domain_resolver onto the guarded bootstrap server so resolving a
+    // domain-named DoH/DoT server never emits direct packets under PF.
+    if let Some(resolver) = via.get_mut("domain_resolver") {
+        if let Some(name) = resolver.as_str() {
+            if let Some(mapped) = targets.get(name) {
+                *resolver = json!(mapped);
+            }
+        } else if let Some(name) = resolver["server"].as_str()
+            && let Some(mapped) = targets.get(name)
+        {
+            resolver["server"] = json!(mapped);
+        }
+    }
+    // Direct dialer options are incompatible with a detour.
+    via.as_object_mut().unwrap().retain(|k, _| {
+        matches!(
+            k.as_str(),
+            "tag"
+                | "type"
+                | "server"
+                | "server_port"
+                | "detour"
+                | "domain_resolver"
+                | "tls"
+                | "path"
+                | "headers"
+                | "method"
+                | "client_subnet"
+        )
+    });
+    via
 }
 
 // Keep each rule at its existing priority. An earlier reject, hosts response,
 // MagicDNS or private split zone must never fall through to public DNS.
-fn guarded(rule: &Value, tag: &str) -> Value {
+fn wrap_rule(rule: &Value, guard: Value, server_override: Option<&str>) -> Value {
     let mut test = rule.clone();
     let fields = test.as_object_mut().unwrap();
-    let mut action = json!({"server":tag});
-    fields.remove("server");
+    let mut action = json!({});
+    if let Some(tag) = server_override {
+        fields.remove("server");
+        action["server"] = json!(tag);
+    } else if let Some(server) = fields.remove("server") {
+        action["server"] = server;
+    }
     for key in [
         "action",
+        "tag",
         "strategy",
         "disable_cache",
         "rewrite_ttl",
@@ -59,7 +176,7 @@ fn guarded(rule: &Value, tag: &str) -> Value {
             action[key] = v;
         }
     }
-    let mut checks = vec![json!({"rule_set":SET})];
+    let mut checks = vec![guard];
     if !fields.is_empty() {
         checks.push(test);
     }
@@ -79,9 +196,15 @@ pub(super) fn install(doc: &mut Value, file: &Path) -> RouteResult<bool> {
     let default = doc["dns"]["final"]
         .as_str()
         .or_else(|| servers.first()?["tag"].as_str());
+    let public_ips: HashSet<&str> = servers
+        .iter()
+        .filter(|s| public_ip(s))
+        .filter_map(|s| s["tag"].as_str())
+        .collect();
     let mut extra = vec![];
     let mut targets = HashMap::new();
-    for server in servers.iter().filter(|s| public(s)) {
+    // Pass 1: IP-literal public resolvers (including bootstrap resolvers).
+    for server in servers.iter().filter(|s| public_ip(s)) {
         let Some(name) = server["tag"].as_str() else {
             continue;
         };
@@ -92,39 +215,23 @@ pub(super) fn install(doc: &mut Value, file: &Path) -> RouteResult<bool> {
         if servers.iter().any(|s| s["tag"] == tag) {
             return Err(unavailable());
         }
-        let mut via = server.clone();
-        // Keep subscription zones on the same resolver. A standard DNS
-        // endpoint can use TCP even with a TCP-only protected transport.
-        if server["type"] == "udp" && server["server_port"].as_u64().unwrap_or(53) == 53 {
-            // The built-in AliDNS endpoint also serves DoH on the same
-            // address. Avoid plaintext DNS interception at the proxy exit.
-            if server["server"] == "223.5.5.5" {
-                via["type"] = json!("https");
-                via["server_port"] = json!(443);
-                via["path"] = json!("/dns-query");
-            } else {
-                via["type"] = json!("tcp");
-            }
+        extra.push(clone_guarded_server(server, &tag, &global, &targets));
+        targets.insert(name.to_owned(), tag);
+    }
+    // Pass 2: domain-named public resolvers backed by a public IP bootstrap.
+    for server in servers.iter().filter(|s| public_domain(s, &public_ips)) {
+        let Some(name) = server["tag"].as_str() else {
+            continue;
+        };
+        let needs_bootstrap_remap = resolver_tag(server).is_some_and(|r| targets.contains_key(r));
+        if server["detour"] == global && !needs_bootstrap_remap {
+            continue;
         }
-        via["detour"] = json!(global);
-        via["tag"] = json!(tag);
-        // Direct dialer options are incompatible with a detour.
-        via.as_object_mut().unwrap().retain(|k, _| {
-            matches!(
-                k.as_str(),
-                "tag"
-                    | "type"
-                    | "server"
-                    | "server_port"
-                    | "detour"
-                    | "tls"
-                    | "path"
-                    | "headers"
-                    | "method"
-                    | "client_subnet"
-            )
-        });
-        extra.push(via);
+        let tag = format!("{SET}-{}", extra.len());
+        if servers.iter().any(|s| s["tag"] == tag) {
+            return Err(unavailable());
+        }
+        extra.push(clone_guarded_server(server, &tag, &global, &targets));
         targets.insert(name.to_owned(), tag);
     }
     if targets.is_empty() {
@@ -141,10 +248,22 @@ pub(super) fn install(doc: &mut Value, file: &Path) -> RouteResult<bool> {
         out.push(test);
     }
     for rule in doc["dns"]["rules"].as_array().into_iter().flatten() {
-        if matches!(rule["action"].as_str(), None | Some("route"))
+        let action = rule["action"].as_str();
+        if matches!(action, None | Some("route" | "evaluate"))
             && let Some(tag) = rule["server"].as_str().and_then(|name| targets.get(name))
         {
-            out.push(guarded(rule, tag));
+            out.push(wrap_rule(rule, json!({"rule_set": SET}), Some(tag)));
+            if action == Some("evaluate") {
+                // Evaluate is non-terminal: gate the original rule on the
+                // inverse of SET so protected sessions never double-evaluate
+                // or dial the unguarded upstream.
+                out.push(wrap_rule(
+                    rule,
+                    json!({"rule_set": SET, "invert": true}),
+                    None,
+                ));
+                continue;
+            }
         }
         out.push(rule.clone());
     }
@@ -189,7 +308,7 @@ pub(super) fn check_stage(doc: &Value, file: &Path, global: &str) -> RouteResult
     let needed = tun_provider::dns::supports_default_dns(doc)
         && doc["dns"]["servers"]
             .as_array()
-            .is_some_and(|list| list.iter().any(|s| public(s) && s["detour"] != global));
+            .is_some_and(|list| needs_guard(list, global));
     if !doc.is_object() || (needed && (!file.is_file() || !registered(doc, file))) {
         return Err(unavailable());
     }
@@ -326,6 +445,96 @@ mod tests {
         assert_eq!(guarded["type"], "tcp");
         assert_eq!(guarded["server"], "9.9.9.9");
         assert_eq!(guarded["detour"], "GLOBAL");
+    }
+
+    #[test]
+    fn evaluate_rules_from_lan_dns_are_guarded_and_mutually_exclusive() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = path(dir.path(), "lan");
+        let mut doc = profile();
+        doc["dns"]["servers"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"tag":"nr-lan-system","type":"udp","server":"192.168.1.1","server_port":53}));
+        doc["dns"]["rules"].as_array_mut().unwrap().push(json!({
+            "type": "logical",
+            "mode": "and",
+            "rules": [{"clash_mode": "global"}, {"query_type": ["A", "AAAA"]}],
+            "action": "evaluate",
+            "server": "remote-dns",
+            "tag": "nr-lan-upstream"
+        }));
+        assert!(install(&mut doc, &file).unwrap());
+        let rules = doc["dns"]["rules"].as_array().unwrap();
+        let evals: Vec<_> = rules
+            .iter()
+            .filter(|r| r["action"] == "evaluate" && r["tag"] == "nr-lan-upstream")
+            .collect();
+        assert_eq!(evals.len(), 2);
+        // First evaluate routes through the guarded GLOBAL server when SET is active.
+        assert_eq!(evals[0]["server"], "nr-protected-dns-1");
+        assert_eq!(evals[0]["rules"][0], json!({"rule_set": SET}));
+        assert!(evals[0]["rules"][1].get("tag").is_none());
+        // Second evaluate gates the original server on !SET so it never double-evaluates.
+        assert_eq!(evals[1]["server"], "remote-dns");
+        assert_eq!(
+            evals[1]["rules"][0],
+            json!({"rule_set": SET, "invert": true})
+        );
+        assert!(evals[1]["rules"][1].get("tag").is_none());
+    }
+
+    #[test]
+    fn domain_named_public_resolvers_remap_bootstrap_and_keep_default_dns_support() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = path(dir.path(), "doh");
+        let mut doc = json!({
+            "inbounds": [{"type":"tun","tag":"tun-in","auto_route":true,
+                "address":[core_model::profile::TUN_IPV4]}],
+            "outbounds": [
+                {"type":"selector","tag":"GLOBAL","outbounds":["proxy"]},
+                {"type":"socks","tag":"proxy","server":"127.0.0.1","server_port":1}
+            ],
+            "route": {"rules": [{"action":"hijack-dns"}, {"clash_mode":"global","outbound":"GLOBAL"}]},
+            "dns": {
+                "servers": [
+                    {"tag":"bootstrap-dns","type":"udp","server":"223.5.5.5"},
+                    {"tag":"local-dns","type":"https","server":"dns.alidns.com","path":"/dns-query","domain_resolver":"bootstrap-dns"},
+                    {"tag":"remote-dns","type":"https","server":"dns.google","path":"/dns-query","domain_resolver":"bootstrap-dns","detour":"proxy"},
+                    {"tag":"office-bootstrap","type":"udp","server":"10.1.1.1"},
+                    {"tag":"office-doh","type":"https","server":"doh.corp.example","domain_resolver":"office-bootstrap"}
+                ],
+                "rules": [
+                    {"domain_suffix":"corp.example","server":"office-doh"},
+                    {"domain_suffix":"cn","server":"local-dns"}
+                ],
+                "final": "remote-dns"
+            }
+        });
+        assert!(tun_provider::dns::supports_default_dns(&doc));
+        assert!(check_stage(&doc, &file, "GLOBAL").is_err());
+        assert!(install(&mut doc, &file).unwrap());
+        assert!(tun_provider::dns::supports_default_dns(&doc));
+        check_stage(&doc, &file, "GLOBAL").unwrap();
+        let servers = doc["dns"]["servers"].as_array().unwrap();
+        // bootstrap-dns -> nr-protected-dns-0 (223.5.5.5 DoH via GLOBAL)
+        // local-dns -> nr-protected-dns-1 (dns.alidns.com via GLOBAL, domain_resolver: nr-protected-dns-0)
+        // remote-dns -> nr-protected-dns-2 (dns.google via GLOBAL, domain_resolver: nr-protected-dns-0)
+        // office-doh must NOT be cloned because its bootstrap is private (10.1.1.1).
+        assert_eq!(servers.len(), 8);
+        assert_eq!(servers[5]["tag"], "nr-protected-dns-0");
+        assert_eq!(servers[5]["server"], "223.5.5.5");
+        assert_eq!(servers[5]["detour"], "GLOBAL");
+        assert_eq!(servers[6]["tag"], "nr-protected-dns-1");
+        assert_eq!(servers[6]["server"], "dns.alidns.com");
+        assert_eq!(servers[6]["detour"], "GLOBAL");
+        assert_eq!(servers[6]["domain_resolver"], "nr-protected-dns-0");
+        assert_eq!(servers[7]["tag"], "nr-protected-dns-2");
+        assert_eq!(servers[7]["server"], "dns.google");
+        assert_eq!(servers[7]["detour"], "GLOBAL");
+        assert_eq!(servers[7]["domain_resolver"], "nr-protected-dns-0");
+        let rules = doc["dns"]["rules"].as_array().unwrap();
+        assert_eq!(rules.last().unwrap(), &json!({"rule_set": SET, "server": "nr-protected-dns-2"}));
     }
 
     #[test]

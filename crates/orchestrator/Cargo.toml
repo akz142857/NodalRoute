@@ -23,6 +23,8 @@ sync-backup = { path = "../sync-backup" }
 chrono.workspace = true
 dirs.workspace = true
 hex.workspace = true
+hyper = { version = "1", features = ["http1", "server"] }
+http-body-util = "0.1"
 hyper-util = { version = "0.1", features = ["client-legacy"] }
 reqwest.workspace = true
 serde.workspace = true
@@ -36,8 +38,10 @@ uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 nix.workspace = true
+libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp"] }
 winreg = "0.56"
 
 [dev-dependencies]

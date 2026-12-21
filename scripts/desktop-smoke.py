@@ -100,6 +100,7 @@ window.__TAURI_INTERNALS__ = {
   async invoke(cmd, arg) {
     window.calls.push(cmd);
     switch(cmd) {
+      case "local_ai_access": return {disabled:false, clients:[], sessions:[], pending:[], recent:[], executable:"/mock/NodalRoute"};
       case "set_interface_preferences": window.nativeUI = arg; return;
       case "plugin:event|listen": listeners[arg.event] = callbacks[arg.handler]; return arg.handler;
       case "plugin:event|unlisten": return;
@@ -142,7 +143,26 @@ window.__TAURI_INTERNALS__ = {
       case "set_webdav_password": return;
       case "get_eval_state": return window.latestEval || {running:false, interval_mins:0};
       case "probe_ai_readiness": throw {stage:"NetProbe", message:"模拟请求中断"};
-      case "probe_service_statuses": return {degraded_count:0, services:[]};
+      case "open_service_status": window.openedService = arg.id; return;
+      case "probe_service_statuses":
+        window.modelsOnly = arg.modelsOnly;
+        if (window.deferStatus) {
+          window.deferStatus=false;
+          await new Promise(resolve=>window.finishStatus=resolve);
+          throw {message:"旧路由结果"};
+        }
+        if (window.statusFailure) throw {message:"模拟状态查询失败"};
+        return {degraded_count:1, via_proxy:false, generated_at:new Date().toISOString(),
+          services:[
+            {id:"openai",name:"OpenAI / ChatGPT",indicator:"minor",description:"Degraded performance",
+              status_url:"https://status.openai.com",affected_components:["Responses"],
+              active_incidents:[{name:"Elevated errors",status:"investigating"}]},
+            {id:"claude",name:"Anthropic / Claude",indicator:"unknown",description:"HTTP 503"},
+            {id:"gemini",name:"Gemini · Workspace",indicator:"none",description:"暂无进行中的官方事件"},
+            {id:"vertex-gemini",name:"Gemini API · Vertex AI",indicator:"none",description:"暂无进行中的官方事件"},
+            {id:"antigravity",name:"Antigravity · Enterprise",indicator:"maintenance",description:"Under maintenance"},
+            {id:"github",name:"GitHub",category:"开发",indicator:"none",description:"All Systems Operational"}
+          ].map(item=>({category:"AI", latency_ms:240, active_incidents:[], affected_components:[], ...item}))};
       case "get_eval_history": return window.historyFixture || {points:[], node_stats:[], guard_events:[]};
       case "list_profiles": return snap.active_profile_id ? [...profiles] : [];
       case "preview_import":
@@ -199,6 +219,58 @@ window.__TAURI_INTERNALS__ = {
       }
       case "get_connection_count": return snap.tun_proxy_ready ? 12 : 0;
       case "get_connections": return {connections:[], upload_total:0, download_total:0};
+      case "get_traffic_stats": {
+        const range = arg?.range || "today";
+        if (!["today", "last_3d", "last_7d", "last_14d", "last_30d", "all"].includes(range)) {
+          throw {stage:"SchemaGuard", message:`invalid range: ${range}`};
+        }
+        if (window.trafficCleared) {
+          return {
+            range, lifetime:{upload:0,download:0}, session:{upload:0,download:0},
+            today_date:"2026-12-18", today:{upload:0,download:0},
+            last_3d:{upload:0,download:0}, last_7d:{upload:0,download:0}, last_14d:{upload:0,download:0}, last_30d:{upload:0,download:0},
+            first_recorded_at:null, updated_at:null,
+            daily_30d:Array.from({length:30}, (_,i)=>({key:`2026-11-${String(i+1).padStart(2,"0")}`,upload:0,download:0})),
+            monthly:[], apps:[]
+          };
+        }
+        return {
+          range,
+          lifetime:{upload:5_000_000, download:20_000_000},
+          session:{upload:500_000, download:2_000_000},
+          today_date:"2026-12-18",
+          today:{upload:1_000_000, download:4_000_000},
+          last_3d:{upload:1_800_000, download:7_200_000},
+          last_7d:{upload:2_500_000, download:10_000_000},
+          last_14d:{upload:3_200_000, download:13_000_000},
+          last_30d:{upload:4_000_000, download:16_000_000},
+          first_recorded_at:"2026-12-01T00:00:00Z",
+          updated_at:"2026-12-18T00:00:00Z",
+          daily_30d:Array.from({length:30}, (_,i)=>({
+            key:`2026-12-${String(i+1).padStart(2,"0")}`,
+            upload:i===29?1_000_000:100_000, download:i===29?4_000_000:400_000
+          })),
+          monthly:[{key:"2026-12", upload:5_000_000, download:20_000_000}],
+          apps:[
+            {kind:{kind:"app",name:"Safari"}, upload:700_000, download:3_000_000, proxy_bytes:3_200_000, direct_bytes:500_000, connections:12},
+            {kind:{kind:"app",name:"curl"}, upload:200_000, download:800_000, proxy_bytes:1_000_000, direct_bytes:0, connections:3},
+            {kind:{kind:"unknown"}, upload:50_000, download:100_000, proxy_bytes:150_000, direct_bytes:0, connections:1},
+            {kind:{kind:"unattributed"}, upload:50_000, download:100_000, proxy_bytes:0, direct_bytes:0, connections:0}
+          ]
+        };
+      }
+      case "reset_traffic_stats":
+        window.trafficCleared = true;
+        return {
+          range:arg?.range || "today",
+          lifetime:{upload:0,download:0}, session:{upload:0,download:0},
+          today_date:"2026-12-18", today:{upload:0,download:0},
+          last_3d:{upload:0,download:0}, last_7d:{upload:0,download:0}, last_14d:{upload:0,download:0}, last_30d:{upload:0,download:0},
+          first_recorded_at:null, updated_at:null,
+          daily_30d:Array.from({length:30}, (_,i)=>({key:`2026-11-${String(i+1).padStart(2,"0")}`,upload:0,download:0})),
+          monthly:[], apps:[]
+        };
+      case "get_app_icons": return {};
       case "get_proxies":
         if (window.planLost) throw {stage:"ApiProbe",message:"出口保护状态未确认，请重新启动 TUN 后再切换节点。"};
         return structuredClone(window.proxyData ?? {groups:[], nodes:{}});
@@ -559,11 +631,18 @@ def check_overview_signal(page, capture):
     page.emulate_media(color_scheme="light", reduced_motion="no-preference")
     page.evaluate("quality(244,6)")
     page.wait_for_function("""() => document.querySelector(".signal-icon")
-      .getAnimations({subtree:true}).some(a=>a.animationName==='signal-reveal')""")
-    # The glass settles even if traffic continues. Repeated samples still displace old peaks.
+      .getAnimations({subtree:true}).some(a=>a.animationName==='signal-tide-front')""")
+    # Two finite waves. All five lamps share one opacity animation, even after fresh samples.
     crystal = signal.locator(".signal-icon")
-    assert crystal.evaluate("""el => el.getAnimations({subtree:true})
-        .every(a=>a.effect.getComputedTiming().endTime <= 2800)""")
+    assert crystal.evaluate("""el => {
+        const animations = el.getAnimations({subtree:true});
+        const loops = animations.filter(a=>a.effect.getTiming().iterations === Infinity);
+        const tides = animations.filter(a=>a.animationName?.startsWith('signal-tide-'));
+        return loops.length === 1 && loops[0].animationName === 'signal-breathe'
+          && loops[0].effect.target === el.querySelector('.signal-lamps')
+          && loops[0].effect.getKeyframes().every(f=>f.opacity != null && !f.transform)
+          && tides.length === 2 && tides.every(a=>a.effect.getComputedTiming().endTime <= 2800);
+    }""")
     page.evaluate("""() => {
       window.sameRate = () => publish('telemetry',{kind:'traffic',down:51200,up:10240});
       for(let i=0;i<47;i++) sameRate();
@@ -572,7 +651,10 @@ def check_overview_signal(page, capture):
     old_line = path.get_attribute("d")
     page.evaluate("sameRate()")
     expect(path).not_to_have_attribute("d", old_line)
-    page.wait_for_function("""() => !document.querySelector(".overview-hero").getAnimations({subtree:true}).length""")
+    page.wait_for_function("""() => {
+      const active = document.querySelector(".overview-hero").getAnimations({subtree:true});
+      return active.length === 1 && active[0].animationName === "signal-breathe";
+    }""")
     page.evaluate("""async () => {
       for(let i=0;i<60;i++) { sameRate(); await Promise.resolve(); }
       publish('telemetry',{kind:'memory',inuse:7684321});
@@ -582,7 +664,7 @@ def check_overview_signal(page, capture):
     expect(page.locator(".traffic-values")).to_contain_text("64.0 KB/s")
     page.evaluate("quality(460,15)")
     page.wait_for_function("""() => document.querySelector(".signal-icon")
-      .getAnimations({subtree:true}).some(a=>a.animationName==='signal-reveal')""")
+      .getAnimations({subtree:true}).some(a=>a.animationName==='signal-tide-front')""")
     page.keyboard.press("Meta+2")
     expect(page.locator(".traffic-wave")).to_have_count(0)
     expect(signal).not_to_have_attribute("data-visible", "true")
@@ -837,6 +919,33 @@ def check_exit_guard(page, capture):
     expect(page.get_by_role("button", name="提示", exact=True)).to_have_attribute("aria-pressed", "true")
     expect(page.get_by_role("switch")).to_have_count(4)
     capture("exit-idle")
+    health = page.get_by_role("region", name="服务健康")
+    assert page.evaluate('!calls.includes("probe_service_statuses")')
+    toggle = health.get_by_role("button", name=re.compile("^服务健康"))
+    toggle.click()
+    expect(health).to_contain_text("正常 2 · 异常 1 · 维护 1 · 未知 1")
+    assert page.evaluate("window.modelsOnly")
+    expect(health).not_to_contain_text("GitHub")
+    expect(health).to_contain_text("Antigravity · Enterprise")
+    expect(health).to_contain_text("Gemini · Workspace")
+    health.get_by_role("button", name="Gemini API · AI Studio").click()
+    assert page.evaluate("window.openedService") == "ai-studio"
+    expect(health).to_contain_text("Elevated errors")
+    expect(health).to_contain_text("Responses")
+    expect(health).to_contain_text("状态未知")
+    health.get_by_role("button", name="打开 OpenAI / ChatGPT 官方状态页").click()
+    assert page.evaluate("window.openedService") == "openai"
+    capture("service-health")
+    health.get_by_role("combobox").select_option("0")
+    page.evaluate("window.statusFailure=true")
+    health.get_by_role("button", name="刷新服务健康").click()
+    expect(health).to_contain_text("刷新失败，仍显示上次检测结果")
+    expect(health).to_contain_text("模拟状态查询失败")
+    page.evaluate("window.statusFailure=false")
+    health.get_by_role("button", name="刷新服务健康").click()
+    expect(health).not_to_contain_text("模拟状态查询失败")
+    toggle.click()
+    assert page.evaluate('calls.filter(cmd => cmd==="probe_service_statuses").length') == 3
     page.evaluate("""snap = {...snap, revision:2, kernel_ready:true, traffic_routed:true,
         kernel:{status:"running", pid:42, mixed_port:7890, kernel_version:"v1", started_at:"now"},
         routing_mode:"direct",system_proxy:{status:"active",services:["Wi-Fi"],mixed_port:7890}};
@@ -866,7 +975,20 @@ def check_exit_guard(page, capture):
     expect(page.get_by_text("检测到出口 IP 变化", exact=False)).to_have_count(0)
     page.evaluate('exitSample("203.0.113.9", 13)')
     expect(page.get_by_text("出口发生变化", exact=True)).to_be_visible()
+    toggle.click()
+    expect(health.get_by_role("combobox")).to_have_value("0")
+    expect(health).not_to_contain_text("Elevated errors")
+    health.get_by_role("combobox").select_option("5")
+    expect(health).to_contain_text("Elevated errors")
+    page.evaluate("window.deferStatus=true")
+    health.get_by_role("button", name="刷新服务健康").click()
+    page.wait_for_function("typeof window.finishStatus === 'function'")
     page.evaluate('exitSample("203.0.113.10", 14, 3)')
+    expect(health.get_by_role("button", name="刷新服务健康")).to_be_enabled()
+    expect(health).to_contain_text("Elevated errors")
+    page.evaluate("finishStatus()")
+    expect(health).not_to_contain_text("旧路由结果")
+    toggle.click()
     expect(page.get_by_text("出口发生变化", exact=True)).to_have_count(0)
     expect(observed).to_have_count(0)
     page.evaluate('snap={...snap,revision:3}; publish("snapshot",snap)')
@@ -1156,7 +1278,7 @@ def check_app_updates(page, capture):
     expect(panel.get_by_role("button", name="前往全局概览")).to_be_visible()
     page.evaluate("publish('snapshot',{...snap,revision:5})")
     expect(install).to_be_enabled()
-    panel.get_by_role("switch", name="启动时检查应用更新").click()
+    panel.get_by_role("switch", name="自动检查应用更新").click()
     expect(install).to_be_disabled()
     panel.get_by_role("button", name="保存设置").click()
     expect(install).to_be_enabled()
@@ -1209,10 +1331,10 @@ def check_app_updates(page, capture):
     page.evaluate("localStorage.removeItem('nodalroute.language')")
 
 
-def check_proxy_switching(page, capture):
+def open_proxy_fixture(page, protocol="Trojan"):
     page.goto("https://app.test/")
     expect(page.get_by_text("NodalRoute 待机中", exact=True)).to_be_visible()
-    page.evaluate("""() => {
+    page.evaluate("""protocol => {
       window.selections = [];
       const tags = ["SG-02","SG-Edison-01","US-Residential"];
       window.proxyData = {
@@ -1222,13 +1344,109 @@ def check_proxy_switching(page, capture):
           {name:"Auto",type:"URLTest",all:tags.slice(0,2),now:tags[0]},
           {name:"GLOBAL",type:"Fallback",all:["AI-Exit",...tags,"Manual-Exit"],now:"AI-Exit"},
           {name:"Manual-Exit",type:"Selector",all:tags.slice(0,2),now:tags[1]}
-        ],nodes:Object.fromEntries(tags.map(name => [name,{name,type:"Trojan"}]))
+        ],nodes:Object.fromEntries(tags.map(name => [name,{name,type:protocol}]))
       };
       snap = {...snap, revision:2, routing_mode:"global", tun_proxy_ready:true,
         tun:{status:"active",pid:42,interface_name:"utunX",mixed_port:7891}};
       publish("snapshot",snap)
-    }""")
+    }""", protocol)
     page.keyboard.press("Meta+2")
+
+
+def check_self_hosted(page):
+    open_proxy_fixture(page, "Hysteria2")
+    page.evaluate("""() => {
+      const native = window.__TAURI_INTERNALS__;
+      const invoke = native.invoke.bind(native);
+      const endpoint = {protocol:"hysteria2",server:"192.0.2.5",server_port:24443,sni:null};
+      const audit = {audited_at:new Date().toISOString(),findings:[],deployment:{},version:{},
+        audit_id:"audit1",binding_id:"b1",isolation:{latest_backup_restored:false,
+          latest_backup_id:"nr_20261219000102_new"},firewall:{},listeners:{},auth:{},tls:{},permissions:[]};
+      let binding, policy = {enabled:false,interval_mins:60};
+      window.serverCalls = [];
+      native.invoke = async (cmd, arg) => {
+        if (!cmd.includes("self_hosted")) return invoke(cmd,arg);
+        serverCalls.push(cmd);
+        if (cmd === "monitor_self_hosted_node" || cmd === "diagnose_self_hosted_llm")
+          return new Promise((_, reject) => { window.failProbe = () => reject("Mock probe stopped"); });
+        if (cmd === "connect_self_hosted_node") binding = {
+          id:"b1",profile_id:arg.profileId,last_node_tag:arg.nodeTag,endpoint,ssh:arg.ssh,last_backup_id:"old"
+        };
+        if (cmd === "connect_self_hosted_node" || cmd === "get_self_hosted_node_status")
+          return {endpoint,binding,cached_audit:binding ? audit : null,protocol_supported_for_audit:true,tls_pin_supported:true};
+        if (cmd === "list_self_hosted_nodes") return binding ? [binding] : [];
+        if (cmd === "set_self_hosted_patrol_policy") {
+          policy = {enabled:arg.enabled,interval_mins:arg.intervalMins};
+          return {};
+        }
+        if (cmd === "get_self_hosted_fleet_overview") return {items:binding ? [{
+          binding,profile_name:"test",is_active_profile:true,current_node_tag:"SG-02",
+          endpoint_present_in_profile:true,protocol_supported_for_audit:true,patrol_policy:policy,
+          patrol_state:{health:"healthy",active_anomalies:[],history:[],alert_state:{}}
+        }] : []};
+        if (cmd === "preview_self_hosted_hardening") return {audit_id:"audit1",binding_id:"b1",
+          expires_at:new Date(Date.now()+120000).toISOString(),plan_id:"p",rollback_window_secs:90,
+          eligible:true,actions:[],explicit_exclusions:[]};
+        throw "Mock service unavailable";
+      };
+    }""")
+    page.get_by_text("自建服务器", exact=True).first.click()
+    sheet = page.get_by_role("dialog").last
+    def hit(label):
+        sheet.get_by_text(label, exact=True).last.click()
+    hit("添加服务器")
+    hit("SG-02")
+    expect(sheet.get_by_role("tab")).to_have_count(0)
+    direct = sheet.get_by_role("checkbox", name="仅 SSH 直连此节点")
+    if direct.count():
+        expect(direct).not_to_be_checked()
+        direct.check()
+    hit("连接并进行安全体检")
+    toggle = sheet.get_by_role("checkbox", name="定期只读安全巡检")
+    toggle.check()
+    expect(toggle).to_be_checked()
+    hit("实时监控")
+    assert not page.evaluate("serverCalls.includes('monitor_self_hosted_node')")
+    hit("手动刷新")
+    expect(sheet.get_by_text("采集中", exact=True)).to_be_visible()
+    expect(sheet).not_to_contain_text("尚未开始采集")
+    expect(sheet).not_to_contain_text("已停止采集")
+    page.evaluate("window.failProbe()")
+    expect(sheet).to_contain_text("Mock probe stopped")
+    hit("连接诊断")
+    assert not page.evaluate("serverCalls.includes('diagnose_self_hosted_llm')")
+    hit("执行联合诊断")
+    expect(sheet.get_by_text("联合诊断中…", exact=True)).to_be_visible()
+    expect(sheet).not_to_contain_text("尚未执行诊断")
+    page.evaluate("window.failProbe()")
+    expect(sheet).to_contain_text("Mock probe stopped")
+    hit("维护")
+    hit("预览加固方案")
+    sheet.get_by_role("checkbox").last.check()
+    sheet.locator("summary").filter(has_text="自动回滚窗口").click()
+    sheet.locator('input[inputmode="numeric"]').last.fill("120")
+    expect(sheet.get_by_text("确认加固并复测")).to_have_count(0)
+    hit("设置")
+    if direct.count():
+        expect(direct).to_be_checked()
+    sheet.get_by_label("SSH 主机").fill("192.0.2.77")
+    expect(direct).to_have_count(0)
+    expect(sheet.get_by_text("手动恢复此备份")).to_have_count(0)
+    hit("返回")
+    hit("放弃修改")
+    hit("手动恢复此备份")
+    expect(sheet).to_contain_text("nr_20261219000102_new")
+    hit("取消")
+    assert page.evaluate("serverCalls.filter(c => /^(rollback|apply|monitor|diagnose)_/.test(c))") == [
+        "monitor_self_hosted_node", "diagnose_self_hosted_llm"
+    ]
+    sheet.get_by_label("关闭窗口").click()
+    expect(sheet.get_by_role("checkbox", name="定期只读安全巡检")).to_be_checked()
+    sheet.get_by_label("关闭窗口").click()
+
+
+def check_proxy_switching(page, capture):
+    open_proxy_fixture(page)
     manual = page.get_by_role("region", name="Manual-Exit", exact=True)
     auto = page.get_by_role("region", name="Auto", exact=True)
     inventory = page.get_by_role("region", name="全部节点", exact=True)
@@ -1458,6 +1676,7 @@ def smoke(page):
     def nav(key):
         page.keyboard.press("Meta+" + key)
 
+    check_self_hosted(page)
     check_proxy_switching(page, capture)
     check_proxy_info_mode(page)
     check_workspace_layout(page)
@@ -2158,6 +2377,63 @@ def smoke(page):
     expect(footer).to_be_in_viewport(ratio=1)
 
 
+def check_traffic_page(page):
+    page.set_viewport_size({"width": 880, "height": 600})
+    page.goto("https://app.test/index.html")
+    page.get_by_role("button", name="流量统计").click()
+    kpis = page.locator(".tstats-kpi")
+    expect(kpis).to_have_count(5)
+    assert kpis.first.evaluate("el => el.tagName") == "DIV"
+    # Bar chart must stay strictly inside its card and above the toolbar (no CSS collision).
+    card_box = page.locator(".tstats-card").bounding_box()
+    bars_box = page.locator(".tstats-bars").bounding_box()
+    tools_box = page.locator(".tstats-tools").bounding_box()
+    assert card_box and bars_box and tools_box
+    assert bars_box["y"] + bars_box["height"] <= card_box["y"] + card_box["height"] + 1
+    assert card_box["y"] + card_box["height"] <= tools_box["y"] + 1
+    expect(page.locator(".tstats-app-table")).to_contain_text("Safari")
+    # `unknown` and `unattributed` merge into a single "系统" row in the UI,
+    # preserving known proxy/direct bytes alongside unattributed bytes.
+    expect(page.locator(".tstats-app-table tbody tr")).to_have_count(3)
+    system_row = page.locator(".tstats-app-table tbody tr", has_text="系统")
+    expect(system_row).to_have_count(1)
+    expect(system_row.locator(".tstats-route-col")).to_contain_text("代理")
+    expect(system_row.locator(".tstats-route-col")).to_contain_text("未归属")
+    # Table headers must not overflow their fixed-layout cells.
+    assert page.locator(".tstats-app-table th").evaluate_all(
+        "ths => ths.every(th => th.scrollWidth <= th.clientWidth + 1)"
+    )
+    # Trend chart switches cleanly between 7d / 14d / 30d.
+    chart_seg = page.locator(".tstats-card .tstats-seg")
+    chart_seg.get_by_role("button", name="近 7 天", exact=True).click()
+    expect(page.locator(".tstats-bar-col")).to_have_count(7)
+    chart_seg.get_by_role("button", name="近 30 天", exact=True).click()
+    expect(page.locator(".tstats-bar-col")).to_have_count(30)
+    chart_seg.get_by_role("button", name="近 14 天", exact=True).click()
+    # Roving tabindex: exactly one bar button is in the default Tab order.
+    expect(page.locator('.tstats-bar-col[tabindex="0"]')).to_have_count(1)
+    page.locator('.tstats-bar-col[tabindex="0"]').focus()
+    page.keyboard.press("ArrowLeft")
+    expect(page.locator('.tstats-bar-col[tabindex="0"]')).to_have_count(1)
+    # Cmd+F focuses search field and filters apps.
+    page.keyboard.press("Meta+f")
+    search = page.get_by_role("textbox", name="搜索应用或进程")
+    expect(search).to_be_focused()
+    search.fill("Safari")
+    expect(page.locator(".tstats-app-table tbody tr")).to_have_count(1)
+    search.press("Escape")
+    # Range switch queries backend across the remaining ranges, and reset clears stats after confirmation.
+    tools = page.locator(".tstats-tools")
+    for label in ("近 3 天", "近 7 天", "近 14 天", "近 30 天"):
+        tools.get_by_role("button", name=label, exact=True).click()
+    tools.get_by_role("button", name="刷新", exact=True).click()
+    tools.get_by_role("button", name="清零统计…").click()
+    dialog = page.get_by_role("dialog", name="清零全部流量统计？")
+    expect(dialog).to_be_visible()
+    dialog.get_by_role("button", name="清零统计", exact=True).click()
+    expect(page.get_by_text("暂无流量统计记录")).to_be_visible()
+
+
 if __name__ == "__main__":
     assert (DIST / "index.html").is_file()
     if len(sys.argv) > 1:
@@ -2173,6 +2449,7 @@ if __name__ == "__main__":
         page.add_init_script(MOCK + ACTIVITY)
         try:
             smoke(page)
+            check_traffic_page(page)
             check_tailscale_guard(page)
             check_tun_controls(page)
             check_smooth_traffic(page)

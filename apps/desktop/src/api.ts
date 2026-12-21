@@ -1,6 +1,6 @@
 import type { ChainChange, ChainOutcome, ChainPreview } from "./chain";
 import { statusLabel, tr } from "./interface";
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AiReadinessReport,
@@ -31,6 +31,8 @@ import type {
   PathTarget,
   TargetPath,
   LeakDiagnosticsReport,
+  PrivacyRoutes,
+  BrowserReport,
   LocalNetworkSnapshot,
   LogEntry,
   NetworkCommandResult,
@@ -39,6 +41,7 @@ import type {
   NetworkToolchainReport,
   OverrideLayer,
   ProfileMeta,
+  PortInspection,
   ProxiesSnapshot,
   ProvenanceOrigin,
   RdapLookupReport,
@@ -56,8 +59,26 @@ import type {
   StealthAuditReport,
   TailscalePingResult,
   TailscaleStatusReport,
+  CertPinApplyResult,
+  CertPinVerification,
+  HardeningApplyResult,
+  HardeningPreview,
+  HardeningRollbackResult,
+  RemoteUpgradeAssessment,
+  SelfHostedAuditReport,
+  SelfHostedFleetNodeItem,
+  SelfHostedFleetOverview,
+  SelfHostedLlmDiagnosisReport,
+  SelfHostedMonitorSample,
+  SelfHostedNodeRecord,
+  SelfHostedNodeStatus,
+  SelfHostedPatrolAlertEvent,
+  SelfHostedPatrolAllReport,
+  SshTargetConfig,
   TlsInspectReport,
   TracerouteReport,
+  TrafficRange,
+  TrafficStatsSnapshot,
   TunComponentStatus,
 } from "./types";
 
@@ -165,6 +186,8 @@ export const api = {
   panicReset: () => invoke<RuntimeSnapshot>("panic_reset"),
   listNetworkServices: () => invoke<NetworkServiceProxy[]>("list_network_services"),
 
+  killSwitchSession: () => invoke<boolean>("kill_switch_session"),
+  killSwitch: (action: "arm" | "verify" | "release") => invoke<void>("kill_switch", { action }),
   tunStatus: () => invoke<TunComponentStatus>("tun_status"),
   enableTun: (allowUnverified = false) => invoke<RuntimeSnapshot>("enable_tun", { allowUnverified }),
   disableTun: () => invoke<RuntimeSnapshot>("disable_tun"),
@@ -181,6 +204,12 @@ export const api = {
 
   getConnectionCount: () => invoke<number>("get_connection_count"),
   getConnections: () => invoke<ConnectionsSnapshot>("get_connections"),
+  getTrafficStats: (range: TrafficRange = "today") =>
+    invoke<TrafficStatsSnapshot>("get_traffic_stats", { range }),
+  resetTrafficStats: (range: TrafficRange = "today") =>
+    invoke<TrafficStatsSnapshot>("reset_traffic_stats", { range }),
+  getAppIcons: (apps: string[]) =>
+    invoke<Record<string, string>>("get_app_icons", { apps }),
   closeConnection: (id: string) => invoke<void>("close_connection", { id }),
   closeAllConnections: () => invoke<void>("close_all_connections"),
   setRoutingMode: (mode: RoutingMode) =>
@@ -262,8 +291,17 @@ export const api = {
   setAdsTelemetryShield: (enabled: boolean) =>
     invoke<RuntimeSnapshot>("set_ads_telemetry_shield", { enabled }),
   applyAiAppsProxyPreset: () => invoke<RuntimeSnapshot>("apply_ai_apps_proxy_preset"),
-  probeServiceStatuses: () =>
-    invoke<ServiceStatusBoardReport>("probe_service_statuses"),
+  openServiceStatus: (id: string) => invoke<void>("open_service_status", { id }),
+  probeServiceStatuses: (modelsOnly: boolean) =>
+    invoke<ServiceStatusBoardReport>("probe_service_statuses", { modelsOnly }),
+  privacyZone: () => invoke<string>("privacy_zone"),
+  checkBrowser: (id: string, onLink: (url: string) => void) => {
+    const link = new Channel<string>();
+    link.onmessage = onLink;
+    return invoke<BrowserReport>("check_browser", { id, link });
+  },
+  cancelBrowserCheck: (id: string) => invoke<void>("cancel_browser_check", { id }),
+  privacyRoutes: () => invoke<PrivacyRoutes>("privacy_routes"),
   probeLeaks: () => invoke<LeakDiagnosticsReport>("probe_leaks"),
   probeIpIntel: (query: string | null) =>
     invoke<IpIntelReport>("probe_ip_intel", { query }),
@@ -278,6 +316,10 @@ export const api = {
     }>("get_local_overview_bundle"),
   inspectLocalNetwork: (force = false) =>
     invoke<LocalNetworkSnapshot>("inspect_local_network", { force }),
+  inspectPortConflict: (request: string) =>
+    invoke<PortInspection>("inspect_port_conflict", { request }),
+  releasePortConflict: (request: string, ticket: string, force: boolean) =>
+    invoke<PortInspection>("release_port_conflict", { request, ticket, force }),
   inspectLocalSockets: (force = false) =>
     invoke<SocketsSnapshot>("inspect_local_sockets", { force }),
   killLocalProcess: (pid: number) => invoke<void>("kill_local_process", { pid }),
@@ -316,6 +358,118 @@ export const api = {
     invoke<NetworkCommandResult>("flush_system_dns_cache"),
   applyNetworkInitPreset: (preset: NetworkInitPreset) =>
     invoke<RuntimeSnapshot>("apply_network_init_preset", { preset }),
+  // Self-hosted sing-box node audit, cert pinning & reversible hardening (main window only)
+  listSelfHostedNodes: (profileId: string) =>
+    invoke<SelfHostedNodeRecord[]>("list_self_hosted_nodes", { profileId }),
+  getSelfHostedNodeStatus: (profileId: string, nodeTag: string) =>
+    invoke<SelfHostedNodeStatus>("get_self_hosted_node_status", { profileId, nodeTag }),
+  connectSelfHostedNode: (profileId: string, nodeTag: string, ssh: SshTargetConfig, endpoint: NonNullable<SelfHostedNodeStatus["endpoint"]>) =>
+    invoke<SelfHostedNodeStatus>("connect_self_hosted_node", { profileId, nodeTag, ssh, endpoint }),
+  markSelfHostedNode: (profileId: string, nodeTag: string, ssh: SshTargetConfig | null) =>
+    invoke<SelfHostedNodeStatus>("mark_self_hosted_node", { profileId, nodeTag, ssh }),
+  forgetMissingSelfHostedNode: (bindingId: string) =>
+    invoke<void>("forget_missing_self_hosted_node", { bindingId }),
+  unbindSelfHostedNode: (profileId: string, nodeTag: string) =>
+    invoke<void>("unbind_self_hosted_node", { profileId, nodeTag }),
+  auditSelfHostedNode: (profileId: string, nodeTag: string) =>
+    invoke<SelfHostedAuditReport>("audit_self_hosted_node", { profileId, nodeTag }),
+  verifySelfHostedCertPin: (profileId: string, nodeTag: string) =>
+    invoke<CertPinVerification>("verify_self_hosted_cert_pin", { profileId, nodeTag }),
+  applySelfHostedCertPin: (
+    verificationToken: string,
+    confirm: boolean,
+    reloadIfActive = true,
+  ) =>
+    invoke<CertPinApplyResult>("apply_self_hosted_cert_pin", {
+      verificationToken,
+      confirm,
+      reloadIfActive,
+    }),
+  revokeSelfHostedCertPin: (profileId: string, nodeTag: string, reloadIfActive = true) =>
+    invoke<SelfHostedNodeStatus>("revoke_self_hosted_cert_pin", {
+      profileId,
+      nodeTag,
+      reloadIfActive,
+    }),
+  previewSelfHostedHardening: (
+    profileId: string,
+    nodeTag: string,
+    rollbackWindowSecs?: number | null,
+  ) =>
+    invoke<HardeningPreview>("preview_self_hosted_hardening", {
+      profileId,
+      nodeTag,
+      rollbackWindowSecs: rollbackWindowSecs ?? null,
+    }),
+  applySelfHostedHardening: (planId: string, confirm: boolean, onProgress: (step: string) => void) => {
+    const progress = new Channel<string>();
+    progress.onmessage = onProgress;
+    return invoke<HardeningApplyResult>("apply_self_hosted_hardening", { planId, confirm, progress });
+  },
+  rollbackSelfHostedHardening: (
+    profileId: string,
+    nodeTag: string,
+    backupId: string,
+    auditId: string,
+  ) =>
+    invoke<HardeningRollbackResult>("rollback_self_hosted_hardening", {
+      profileId,
+      nodeTag,
+      backupId,
+      auditId,
+    }),
+  monitorSelfHostedNode: (
+    profileId: string,
+    nodeTag: string,
+    resetBaseline = false,
+  ) =>
+    invoke<SelfHostedMonitorSample>("monitor_self_hosted_node", {
+      profileId,
+      nodeTag,
+      resetBaseline,
+    }),
+  diagnoseSelfHostedLlm: (profileId: string, nodeTag: string) =>
+    invoke<SelfHostedLlmDiagnosisReport>("diagnose_self_hosted_llm", {
+      profileId,
+      nodeTag,
+    }),
+  getSelfHostedFleetOverview: () =>
+    invoke<SelfHostedFleetOverview>("get_self_hosted_fleet_overview"),
+  setSelfHostedPatrolPolicy: (
+    bindingId: string,
+    enabled: boolean,
+    intervalMins: number,
+  ) =>
+    invoke<SelfHostedFleetNodeItem>("set_self_hosted_patrol_policy", {
+      bindingId,
+      enabled,
+      intervalMins,
+    }),
+  patrolSelfHostedNode: (bindingId: string) =>
+    invoke<SelfHostedFleetNodeItem>("patrol_self_hosted_node", { bindingId }),
+  patrolAllSelfHostedNodes: () =>
+    invoke<SelfHostedPatrolAllReport>("patrol_all_self_hosted_nodes"),
+  assessSelfHostedUpgrade: (
+    profileId: string,
+    nodeTag: string,
+    refreshAudit = false,
+  ) =>
+    invoke<RemoteUpgradeAssessment>("assess_self_hosted_upgrade", {
+      profileId,
+      nodeTag,
+      refreshAudit,
+    }),
+  onSelfHostedPatrolAlert: (cb: (event: SelfHostedPatrolAlertEvent) => void) =>
+    listen<SelfHostedPatrolAlertEvent>(
+      "nodalroute://self-hosted-patrol-alert",
+      (e) => cb(e.payload),
+      { target: "main" },
+    ),
+  onSelfHostedPatrolUpdated: (cb: () => void) =>
+    listen<void>("nodalroute://self-hosted-patrol-updated", () => cb(), {
+      target: "main",
+    }),
+
   showMainWindow: (tab?: string | null) =>
     invoke<void>("show_main_window", { tab: tab ?? null }),
   hideTrayPopover: () => invoke<void>("hide_tray_popover"),
@@ -363,10 +517,19 @@ function translatePreflightMessage(message: string): string {
 export function formatError(err: unknown): string {
   if (typeof err === "object" && err !== null && "message" in err) {
     const e = err as { stage?: string; message: string; detail?: string; rolled_back?: boolean };
+    if (e.message?.startsWith("全机断线保护需要全局模式")) return statusLabel(e.message);
     if (e.stage === "SelectorRejected" || e.stage === "selector_rejected") {
       return e.message === "此策略组不支持手动切换，请在手动选择组中切换节点。"
         ? tr("此策略组不支持手动切换，请在手动选择组中切换节点。")
         : tr("节点切换被拒绝，请刷新策略组后重新选择。");
+    }
+    if (e.message?.startsWith("请先在虚拟网卡 TUN 设置中解除") || e.message?.startsWith("请先开启 TUN 和全局模式") || e.message?.startsWith("无法确认隧道或节点地址")) {
+      return statusLabel(e.message);
+    }
+    if (e.detail?.includes("NodalRoute PF:")) {
+      if (e.detail.includes("existing PF states") || e.detail.includes("unsupported PF root"))
+        return tr("现有防火墙规则或连接状态与保护冲突。未清除其他规则，请检查 VPN 或防火墙。");
+      return tr("无法验证防火墙状态。请检查 TUN 和系统规则，必要时在此解除本次保护。");
     }
     if ((e.stage === "TunStart" || e.stage === "tun_start") &&
         typeof e.message === "string" && e.message.includes("Tailscale")) {

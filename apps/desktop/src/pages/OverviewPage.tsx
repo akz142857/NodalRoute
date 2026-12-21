@@ -174,6 +174,7 @@ interface Props {
   onToggleTun: () => void;
   onModeChange: (m: RoutingMode) => void;
   onPanicReset: () => void;
+  onPortConflict: () => void;
   onDownloadKernel: () => void;
   onGoProfiles: () => void;
   onGoDoctor: () => void;
@@ -203,6 +204,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
   onToggleTun,
   onModeChange,
   onPanicReset,
+  onPortConflict,
   onDownloadKernel,
   onGoProfiles,
   onGoDoctor,
@@ -212,6 +214,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
   stealthSummary,
   onGoLocalNetwork,
 }) => {
+  const waitingForPort = snapshot.kernel.status === "waiting_for_port";
   const visible = active && windowVisible;
   useLanguage();
   const { detailed } = useExperience();
@@ -298,7 +301,12 @@ export const OverviewPage: React.FC<Props> = React.memo(({
                 {tr("导入配置")}
               </button>
             )}
-            {tunNeedsStop ? (
+            {waitingForPort ? (
+              <span role="status" className="flex items-center gap-2 text-[13px] text-[var(--ds-text-secondary)]">
+                <LoaderCircle aria-hidden className="size-4 motion-safe:animate-spin" />
+                {tr("正在恢复连接…")}
+              </span>
+            ) : tunNeedsStop ? (
               <button type="button" disabled={busy} onClick={onToggleTun}
                 className="flex items-center gap-2 rounded-full bg-[var(--ds-red)]/15 px-5 py-2 text-[13px] font-medium text-[var(--ds-red)] transition hover:bg-[var(--ds-red)]/25 disabled:opacity-50">
                 <Square className="h-3.5 w-3.5 fill-current" />
@@ -393,16 +401,20 @@ export const OverviewPage: React.FC<Props> = React.memo(({
         <div className="rounded-xl border border-[var(--ds-amber)]/40 bg-[var(--ds-amber)]/10 p-4 text-[13px]">
           <div className="flex items-center justify-between">
             <span className="font-medium">
-              [{snapshot.last_error.stage}] {statusLabel(snapshot.last_error.message)}
+              {!snapshot.last_error.port_conflict && `[${snapshot.last_error.stage}] `}{statusLabel(snapshot.last_error.message)}
               {snapshot.last_error.rolled_back && tr("（已自动回滚至上一可用版）")}
             </span>
-            <button
+            {snapshot.last_error.port_conflict?.profile_id ? (
+              <button className="hig-bezel ml-3 shrink-0 rounded-lg px-3 py-1.5 text-xs" onClick={onPortConflict}>
+                {tr("处理冲突")}
+              </button>
+            ) : <button
               onClick={onPanicReset}
               className="flex items-center gap-1 rounded-md border hig-hairline px-2.5 py-1 text-xs"
             >
               <RotateCcw className="h-3 w-3" />
               Panic Reset
-            </button>
+            </button>}
           </div>
           {snapshot.last_error.detail && (
             <pre className="mono mt-2 max-h-28 overflow-auto rounded-lg bg-black/10 p-2.5 text-[11px] dark:bg-black/30">

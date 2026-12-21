@@ -5,6 +5,7 @@ pub mod observability;
 pub mod probe;
 pub mod profile;
 pub mod redaction;
+pub mod self_hosted;
 pub mod state;
 
 pub use error::{FailureStage, RouteError, RouteResult};
@@ -20,9 +21,10 @@ pub use network::{
     NetworkServiceProxy, ProxyConflict, RecoveryLedger, RecoveryReport, ServiceRecoveryRecord,
 };
 pub use observability::{
-    CheckStatus, ConnectionRecord, ConnectionsSnapshot, DoctorCheckItem, DoctorReport, LogEntry,
-    ProxiesSnapshot, ProxyGroupInfo, ProxyNodeInfo, RuleLabInput, RuleLabTrace, RuleSetStatus,
-    TrafficSnapshot,
+    AppTrafficBucket, CheckStatus, ConnectionRecord, ConnectionsSnapshot, DoctorCheckItem,
+    DoctorReport, LogEntry, ProxiesSnapshot, ProxyGroupInfo, ProxyNodeInfo, RuleLabInput,
+    RuleLabTrace, RuleSetStatus, TrafficAppKind, TrafficChartPoint, TrafficRange, TrafficSnapshot,
+    TrafficStatsSnapshot, TrafficTotals,
 };
 pub use probe::{
     AiEndpointProbe, AiReadinessReport, AiServiceDetailReport, AiServiceReadiness, AutoGuardConfig,
@@ -30,7 +32,7 @@ pub use probe::{
     CloudflareTierTrace, ConnectivityGroupSummary, ConnectivityMatrixReport,
     DnsResolverObservation, DnsblEntry, EnvConsistencyCheck, EvalHistoryPoint, EvalHistorySnapshot,
     EvalStateSnapshot, EvidenceItem, ExitSummaryReport, ExternalServiceStatus, GeoSourcePoint,
-    IpGeoSummary, IpIntelReport, LatencyTier, LeakDiagnosticsReport, NodeEvalStats,
+    IpGeoSummary, IpIntelReport, LatencyTier, LeakCoverage, LeakDiagnosticsReport, NodeEvalStats,
     PolicyEndpointDef, RdapLookupReport, RuleLabLiveProbe, ScoreBreakdown, ScoringPolicy,
     ScoringPolicyDocument, ScoringProfileMode, ServiceExitTrace, ServiceIncidentItem,
     ServicePolicyDef, ServiceStatusBoardReport, SiteProbeResult, SpeedTestResult, SplitExitEntry,
@@ -43,5 +45,28 @@ pub use profile::{
     OverrideLayer, OverrideScope, ProfileMeta, ProvenanceOrigin, RuleProvenance, SniffSettings,
     SourceKind, SubscriptionUserInfo, TailscaleCoexistenceSettings, TunSettings,
     default_system_proxy_bypass, default_tun_exclude_cidrs,
+};
+pub use self_hosted::{
+    ALLOWED_PATROL_INTERVAL_MINS, AuditFinding, AuditSeverity, AuthAuditSummary,
+    CertPinApplyResult, CertPinVerification, CoHostedInboundSummary, DEFAULT_PATROL_INTERVAL_MINS,
+    DEFAULT_ROLLBACK_WINDOW_SECS, DEFAULT_SSH_PORT, DeploymentSummary, DiagnosisConfidence,
+    DiagnosisLocalContext, DiagnosisServerSummary, DiagnosisVerdict, DropInAuditSummary,
+    EndpointProbeObservation, FilePermissionSummary, FirewallSummary, HardeningActionPreview,
+    HardeningApplyResult, HardeningOutcomeStatus, HardeningPreview, HardeningRollbackResult,
+    IsolationSummary, ListenersSummary, ListeningPortSummary, LlmJointServiceDiagnosis,
+    LlmServiceId, LocalProbeAttribution, LocalServiceProbeSnapshot, LocalTrustedCertPin,
+    MAX_PATROL_HISTORY_PER_NODE, MAX_ROLLBACK_WINDOW_SECS, MIN_ROLLBACK_WINDOW_SECS,
+    MatchedInboundSummary, MonitorSamplingState, OfficialServiceSnapshot,
+    PROJECT_LOCKED_SINGBOX_VERSION, PatrolAlertState, PatrolAnomalyKind, PatrolAnomalySummary,
+    PatrolBatchItemOutcome, PatrolHealthStatus, PatrolHistoryEntry, PatrolTriggerKind,
+    ProbeEndpointOutcome, RemoteUpgradeAssessment, RemoteVersionComparison, SelfHostedAuditReport,
+    SelfHostedEndpoint, SelfHostedFleetNodeItem, SelfHostedFleetOverview,
+    SelfHostedLlmDiagnosisReport, SelfHostedMonitorSample, SelfHostedNodeRecord,
+    SelfHostedNodeStatus, SelfHostedPatrolAlertEvent, SelfHostedPatrolAlertKind,
+    SelfHostedPatrolAllItemResult, SelfHostedPatrolAllReport, SelfHostedPatrolNodeState,
+    SelfHostedPatrolPolicy, SelfHostedProtocol, ServerConnectionMetrics, ServerNetworkMetrics,
+    ServerProcessStatus, ServerResourceMetrics, ServerServiceProbeSnapshot, SshTargetConfig,
+    TlsAuditSummary, TrustedCertPin, UpgradeImpactScope, UpgradePlanReadiness, VersionSummary,
+    normalize_sha256_hex, validate_backup_id, validate_ssh_host, validate_ssh_user,
 };
 pub use state::{KernelState, RoutingMode, RuntimeSnapshot, SystemProxyState, TunIssue, TunState};

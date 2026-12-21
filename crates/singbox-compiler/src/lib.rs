@@ -233,6 +233,9 @@ pub fn compile_profile(
             "Overrides cannot change pinned Hysteria2 or AnyTLS security settings",
         ));
     }
+    // Apply locally verified trusted leaf SHA-256 pins for self-hosted Hysteria2 nodes
+    // strictly after untrusted JSON and override guards have passed (fail-closed).
+    apply_local_trusted_cert_pins(&mut doc, profile_id, settings)?;
     if let Some(local) = settings.profile_chains.get(profile_id) {
         for (landing, entry) in local {
             if let Some(rule) = entry.rule.as_ref().filter(|r| r.enabled) {
@@ -290,6 +293,143 @@ pub fn compile_profile(
         diff_from_previous,
         warnings,
     })
+}
+
+fn apply_local_trusted_cert_pins(
+    doc: &mut Value,
+    profile_id: &str,
+    settings: &AppSettings,
+) -> RouteResult<()> {
+    let Some(pins) = settings.local_trusted_cert_pins.get(profile_id) else {
+        return Ok(());
+    };
+    if pins.is_empty() {
+        return Ok(());
+    }
+    // Fail closed if any stored Hysteria2 pin is malformed.
+    for pin in pins {
+        if pin.protocol == core_model::SelfHostedProtocol::Hysteria2
+            && source::certificate_pin(&pin.leaf_sha256, false, pin.pin_only).is_err()
+        {
+            return Err(RouteError::new(
+                FailureStage::SchemaGuard,
+                "本地已绑定的可信证书指纹格式无效，已拒绝编译。",
+            ));
+        }
+    }
+    let Some(outbounds) = doc.get_mut("outbounds").and_then(Value::as_array_mut) else {
+        return Ok(());
+    };
+    for ob in outbounds {
+        let Some(ty) = ob.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        // Never apply TLS or certificate pins to Shadowsocks or any non-Hysteria2 protocol.
+        if ty != "hysteria2" {
+            continue;
+        }
+        let Some(server) = ob.get("server").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(port) = ob
+            .get("server_port")
+            .and_then(Value::as_u64)
+            .and_then(|v| u16::try_from(v).ok())
+            .filter(|&p| p > 0)
+        else {
+            continue;
+        };
+        let Some(pin) = pins.iter().find(|p| p.matches_outbound(ty, server, port)) else {
+            continue;
+        };
+        let tag = ob
+            .get("tag")
+            .and_then(Value::as_str)
+            .unwrap_or("hysteria2")
+            .to_string();
+        if ob.get("detour").is_some() {
+            return Err(RouteError::new(
+                FailureStage::SchemaGuard,
+                format!(
+                    "节点「{tag}」已绑定本地可信证书指纹，但包含不兼容的 detour 代理链，已拒绝编译。"
+                ),
+            ));
+        }
+        if ob["tls"]["enabled"] == false
+            || ob["tls"]["disable_sni"] == true
+            || [
+                "certificate_path",
+                "certificate_public_key_sha256",
+                "utls",
+                "reality",
+            ]
+            .iter()
+            .any(|k| ob["tls"].get(*k).is_some())
+        {
+            return Err(RouteError::new(
+                FailureStage::SchemaGuard,
+                format!(
+                    "节点「{tag}」已绑定本地可信证书指纹，但 TLS 配置存在不兼容参数，已拒绝编译。"
+                ),
+            ));
+        }
+        let mut effective_pin_only = pin.pin_only;
+        if let Some(existing_pin) = source::pending_pin(ob) {
+            let (existing_mode, existing_hex) = existing_pin.split_once(':').ok_or_else(|| {
+                RouteError::new(
+                    FailureStage::SchemaGuard,
+                    format!("节点「{tag}」包含无效的订阅证书指纹，已拒绝编译。"),
+                )
+            })?;
+            let normalized_local = core_model::normalize_sha256_hex(&pin.leaf_sha256)?;
+            if !existing_hex.eq_ignore_ascii_case(&normalized_local) {
+                return Err(RouteError::new(
+                    FailureStage::SchemaGuard,
+                    format!(
+                        "节点「{tag}」的订阅证书指纹与本地已绑定可信指纹冲突，已拒绝自动替换，请核对后手动处理。"
+                    ),
+                ));
+            }
+            if !existing_mode.ends_with("-spki") {
+                effective_pin_only = false;
+            }
+        } else if ob["tls"]
+            .get("certificate")
+            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+        {
+            return Err(RouteError::new(
+                FailureStage::SchemaGuard,
+                format!(
+                    "节点「{tag}」已绑定本地可信证书指纹，但配置中存在冲突的自定义证书字段，已拒绝编译。"
+                ),
+            ));
+        }
+        let marker = source::certificate_pin(&pin.leaf_sha256, false, effective_pin_only)
+            .map_err(|_| {
+                RouteError::new(
+                    FailureStage::SchemaGuard,
+                    format!("节点「{tag}」的本地可信证书指纹格式无效，已拒绝编译。"),
+                )
+            })?;
+        let tls = ob
+            .as_object_mut()
+            .and_then(|map| {
+                map.entry("tls".to_string())
+                    .or_insert_with(|| json!({}))
+                    .as_object_mut()
+            })
+            .ok_or_else(|| {
+                RouteError::new(
+                    FailureStage::SchemaGuard,
+                    format!("节点「{tag}」的 TLS 配置对象无效，已拒绝编译。"),
+                )
+            })?;
+        tls.insert("enabled".to_string(), Value::Bool(true));
+        tls.remove("insecure");
+        tls.remove("certificate_public_key_sha256");
+        tls.insert("certificate".to_string(), Value::String(marker));
+    }
+    Ok(())
 }
 
 fn record_override_rule_signatures(
@@ -1233,7 +1373,10 @@ fn inject_runtime_settings(
                 tls.remove("acme");
             }
             // Invariant I21: When allow_lan == false, clamp ALL listening inbounds to loopback.
-            if !rt.allow_lan && inbound.contains_key("listen") {
+            if !rt.allow_lan
+                && (inbound.contains_key("listen")
+                    || matches!(inbound.get("type").and_then(Value::as_str), Some("http" | "socks" | "mixed")))
+            {
                 let loopback = inbound
                     .get("listen")
                     .and_then(Value::as_str)
@@ -2002,6 +2145,7 @@ rules:
             json!({"inbounds":[
                 {"type":"mixed","listen":"::","set_system_proxy":true},
                 {"type":"http","listen":"0.0.0.0","set_system_proxy":true},
+                {"type":"socks"},
                 {"type":"socks","listen":"192.168.0.1"},
                 {"type":"mixed","listen":"::"}
             ]}),
@@ -2009,7 +2153,7 @@ rules:
         )
         .unwrap();
         let listeners = result.compiled_json["inbounds"].as_array().unwrap();
-        assert_eq!(listeners.len(), 4);
+        assert_eq!(listeners.len(), 5);
         for item in listeners {
             assert_eq!(item["listen"], "127.0.0.1");
             assert!(item.get("set_system_proxy").is_none());
@@ -2488,6 +2632,18 @@ rules:
         let excludes = tun_inbound["route_exclude_address"].as_array().unwrap();
         assert!(excludes.iter().any(|v| v == "100.64.0.0/10"));
 
+        settings.enable_ipv6 = true;
+        let dual = compile_profile("p-dual", &yaml_for_check, SourceKind::ClashYaml, &[], &settings,
+            Some(&rt), None).expect("dual stack TUN");
+        let tun = dual.compiled_json["inbounds"].as_array().unwrap().iter()
+            .find(|i| i["type"] == "tun").unwrap();
+        assert_eq!(tun["address"], json!([TUN_IPV4, TUN_IPV6]));
+        assert_eq!(tun["auto_route"], true);
+        assert!(tun["route_exclude_address"].as_array().unwrap().iter()
+            .any(|v| v == "fd7a:115c:a1e0::/48"));
+        assert_eq!(dual.compiled_json["dns"]["strategy"], "prefer_ipv4");
+        assert_eq!(tun_inbound["address"], json!([TUN_IPV4]));
+
         // If the real bundled sing-box binary is present, validate the compiled JSON with `sing-box check -c`!
         let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let singbox_bin = std::env::var_os("NODAL_ROUTE_TEST_SING_BOX")
@@ -2497,30 +2653,32 @@ rules:
             });
         if singbox_bin.exists() || std::env::var_os("NODAL_ROUTE_TEST_SING_BOX").is_some() {
             let dir = tempfile::tempdir().unwrap();
-            let tmp_cfg = dir.path().join("check.json");
-            std::fs::write(
-                &tmp_cfg,
-                serde_json::to_string_pretty(&out.compiled_json).unwrap(),
-            )
-            .unwrap();
-            let check = std::process::Command::new(&singbox_bin)
-                .args(["check", "-c"])
-                .arg(&tmp_cfg)
-                .output()
-                .expect("failed to execute sing-box check");
+            for out in [&out, &dual] {
+                let tmp_cfg = dir.path().join("check.json");
+                std::fs::write(
+                    &tmp_cfg,
+                    serde_json::to_string_pretty(&out.compiled_json).unwrap(),
+                )
+                .unwrap();
+                let check = std::process::Command::new(&singbox_bin)
+                    .args(["check", "-c"])
+                    .arg(&tmp_cfg)
+                    .output()
+                    .expect("failed to execute sing-box check");
 
-            assert!(
-                check.status.success(),
-                "real sing-box check -c failed!\nstdout: {}\nstderr: {}\nconfig:\n{}",
-                String::from_utf8_lossy(&check.stdout),
-                String::from_utf8_lossy(&check.stderr),
-                serde_json::to_string_pretty(&out.compiled_json).unwrap()
-            );
-            assert!(
-                !String::from_utf8_lossy(&check.stderr).contains("deprecated"),
-                "sing-box check emitted deprecation warnings: {}",
-                String::from_utf8_lossy(&check.stderr)
-            );
+                assert!(
+                    check.status.success(),
+                    "real sing-box check -c failed!\nstdout: {}\nstderr: {}\nconfig:\n{}",
+                    String::from_utf8_lossy(&check.stdout),
+                    String::from_utf8_lossy(&check.stderr),
+                    serde_json::to_string_pretty(&out.compiled_json).unwrap()
+                );
+                assert!(
+                    !String::from_utf8_lossy(&check.stderr).contains("deprecated"),
+                    "sing-box check emitted deprecation warnings: {}",
+                    String::from_utf8_lossy(&check.stderr)
+                );
+            }
         }
     }
 
@@ -2836,5 +2994,252 @@ rules:
         let ss = obs.iter().find(|o| o["tag"] == "SS").unwrap();
         assert_eq!(ss["server"], "198.51.100.3");
         assert_eq!(ss["password"], "p@ss");
+    }
+
+    #[test]
+    fn local_trusted_cert_pins_apply_only_to_matching_hysteria2_and_never_to_ss() {
+        let raw = json!({
+            "outbounds": [
+                {
+                    "type": "selector",
+                    "tag": "Proxy",
+                    "outbounds": ["My-HY2", "My-SS", "Other-HY2"]
+                },
+                {
+                    "type": "hysteria2",
+                    "tag": "My-HY2",
+                    "server": "198.51.100.10",
+                    "server_port": 443,
+                    "password": "secret-hy2-password",
+                    "obfs": {"type": "salamander", "password": "obfs-password"},
+                    "tls": {"enabled": true, "server_name": "cdn.example.com", "insecure": true}
+                },
+                {
+                    "type": "hysteria2",
+                    "tag": "Other-HY2",
+                    "server": "198.51.100.10",
+                    "server_port": 8443,
+                    "password": "secret-hy2-password",
+                    "tls": {"enabled": true, "server_name": "cdn.example.com"}
+                },
+                {
+                    "type": "shadowsocks",
+                    "tag": "My-SS",
+                    "server": "198.51.100.10",
+                    "server_port": 443,
+                    "method": "2022-blake3-aes-128-gcm",
+                    "password": "dGVzdC1rZXktMTIzNDU2Nw=="
+                },
+                {"type": "direct", "tag": "direct"}
+            ],
+            "route": {"final": "Proxy"}
+        });
+        let fp = "a".repeat(64);
+        let mut settings = AppSettings::default();
+        settings.local_trusted_cert_pins.insert(
+            "prof-local".into(),
+            vec![
+                core_model::LocalTrustedCertPin {
+                    protocol: core_model::SelfHostedProtocol::Hysteria2,
+                    server: "198.51.100.10".into(),
+                    server_port: 443,
+                    leaf_sha256: fp.clone(),
+                    pin_only: true,
+                },
+                // Bogus SS entry must still never apply TLS to Shadowsocks.
+                core_model::LocalTrustedCertPin {
+                    protocol: core_model::SelfHostedProtocol::Shadowsocks,
+                    server: "198.51.100.10".into(),
+                    server_port: 443,
+                    leaf_sha256: fp.clone(),
+                    pin_only: false,
+                },
+            ],
+        );
+
+        let out = compile_profile(
+            "prof-local",
+            &raw.to_string(),
+            SourceKind::SingBoxJson,
+            &[],
+            &settings,
+            None,
+            None,
+        )
+        .unwrap();
+        let obs = out.compiled_json["outbounds"].as_array().unwrap();
+        let hy2 = obs.iter().find(|o| o["tag"] == "My-HY2").unwrap();
+        assert_eq!(source::pending_pin(hy2), Some(format!("leaf-spki:{fp}").as_str()));
+        assert!(hy2["tls"].get("insecure").is_none());
+        assert_eq!(hy2["tls"]["enabled"], true);
+
+        // Different port must not inherit the pin.
+        let other = obs.iter().find(|o| o["tag"] == "Other-HY2").unwrap();
+        assert_eq!(source::pending_pin(other), None);
+
+        // Shadowsocks must NEVER get a tls block.
+        let ss = obs.iter().find(|o| o["tag"] == "My-SS").unwrap();
+        assert!(ss.get("tls").is_none());
+
+        // Another profile must not inherit prof-local's pin.
+        let other_prof = compile_profile(
+            "prof-other",
+            &raw.to_string(),
+            SourceKind::SingBoxJson,
+            &[],
+            &settings,
+            None,
+            None,
+        )
+        .unwrap();
+        let other_hy2 = other_prof.compiled_json["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == "My-HY2")
+            .unwrap();
+        assert_eq!(source::pending_pin(other_hy2), None);
+    }
+
+    #[test]
+    fn local_trusted_cert_pins_fail_closed_on_conflicts_and_invalid_inputs() {
+        let fp = "a".repeat(64);
+        let fp_other = "b".repeat(64);
+        let mut settings = AppSettings::default();
+        settings.local_trusted_cert_pins.insert(
+            "prof-fc".into(),
+            vec![core_model::LocalTrustedCertPin {
+                protocol: core_model::SelfHostedProtocol::Hysteria2,
+                server: "198.51.100.10".into(),
+                server_port: 24443,
+                leaf_sha256: fp.clone(),
+                pin_only: true,
+            }],
+        );
+
+        // 1) Detour conflict must fail closed.
+        let with_detour = json!({
+            "outbounds": [
+                {"type": "selector", "tag": "Proxy", "outbounds": ["My-HY2", "Relay"]},
+                {
+                    "type": "hysteria2",
+                    "tag": "My-HY2",
+                    "server": "198.51.100.10",
+                    "server_port": 24443,
+                    "password": "secret-hy2-password",
+                    "detour": "Relay",
+                    "tls": {"enabled": true, "server_name": "cdn.example.com"}
+                },
+                {"type": "http", "tag": "Relay", "server": "198.51.100.11", "server_port": 8080},
+                {"type": "direct", "tag": "direct"}
+            ],
+            "route": {"final": "Proxy"}
+        });
+        assert!(
+            compile_profile(
+                "prof-fc",
+                &with_detour.to_string(),
+                SourceKind::SingBoxJson,
+                &[],
+                &settings,
+                None,
+                None,
+            )
+            .is_err()
+        );
+
+        // 2) Incompatible TLS (disable_sni / utls / certificate_path) must fail closed.
+        let with_disable_sni = json!({
+            "outbounds": [
+                {"type": "selector", "tag": "Proxy", "outbounds": ["My-HY2"]},
+                {
+                    "type": "hysteria2",
+                    "tag": "My-HY2",
+                    "server": "198.51.100.10",
+                    "server_port": 24443,
+                    "password": "secret-hy2-password",
+                    "tls": {"enabled": true, "disable_sni": true}
+                },
+                {"type": "direct", "tag": "direct"}
+            ],
+            "route": {"final": "Proxy"}
+        });
+        assert!(
+            compile_profile(
+                "prof-fc",
+                &with_disable_sni.to_string(),
+                SourceKind::SingBoxJson,
+                &[],
+                &settings,
+                None,
+                None,
+            )
+            .is_err()
+        );
+
+        // 3) Subscription pin conflict (different pinSHA256 in URI) must fail closed.
+        let conflict_uri = format!(
+            "hy2://secret-pw@198.51.100.10:24443?sni=cdn.example.com&obfs=salamander&obfs-password=obfs-pw&pinSHA256={fp_other}#My-HY2"
+        );
+        assert!(
+            compile_profile(
+                "prof-fc",
+                &conflict_uri,
+                SourceKind::UriList,
+                &[],
+                &settings,
+                None,
+                None,
+            )
+            .is_err()
+        );
+
+        // 4) Matching subscription pin without insecure upgrades to strict leaf mode and keeps Salamander.
+        let matching_uri = format!(
+            "hy2://secret-pw@198.51.100.10:24443?sni=cdn.example.com&obfs=salamander&obfs-password=obfs-pw&pinSHA256={fp}#My-HY2"
+        );
+        let ok = compile_profile(
+            "prof-fc",
+            &matching_uri,
+            SourceKind::UriList,
+            &[],
+            &settings,
+            None,
+            None,
+        )
+        .unwrap();
+        let hy2 = ok.compiled_json["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == "My-HY2")
+            .unwrap();
+        assert_eq!(source::pending_pin(hy2), Some(format!("leaf:{fp}").as_str()));
+        assert_eq!(hy2["obfs"]["type"], "salamander");
+
+        // 5) Invalid local pin must fail closed.
+        let mut bad_settings = AppSettings::default();
+        bad_settings.local_trusted_cert_pins.insert(
+            "prof-fc".into(),
+            vec![core_model::LocalTrustedCertPin {
+                protocol: core_model::SelfHostedProtocol::Hysteria2,
+                server: "198.51.100.10".into(),
+                server_port: 24443,
+                leaf_sha256: "not-a-valid-sha256".into(),
+                pin_only: false,
+            }],
+        );
+        assert!(
+            compile_profile(
+                "prof-fc",
+                &matching_uri,
+                SourceKind::UriList,
+                &[],
+                &bad_settings,
+                None,
+                None,
+            )
+            .is_err()
+        );
     }
 }

@@ -17,6 +17,8 @@ use tokio::sync::oneshot;
 
 use crate::{AppState, tray};
 
+pub const CHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Phase {
@@ -67,6 +69,7 @@ struct Session {
     verified: Option<Arc<Vec<u8>>>,
     cancel: Option<oneshot::Sender<()>>,
     exit_guard: Option<orchestrator::AppUpdateGuard>,
+    background_checking: bool,
 }
 
 impl Session {
@@ -106,6 +109,59 @@ impl Session {
         }
     }
 
+    /// Starts a silent periodic background check without flickering the UI into `Checking`
+    /// or clearing an already-discovered `Available` update.
+    fn begin_background_check(&mut self) -> Option<u64> {
+        if self.background_checking
+            || !matches!(
+                self.status.phase,
+                Phase::Idle | Phase::Current | Phase::Available
+            )
+        {
+            return None;
+        }
+        self.background_checking = true;
+        Some(self.status.revision)
+    }
+
+    /// Applies the result of a periodic background check only if no manual transition
+    /// occurred while the fetch was in flight. Transient errors are ignored silently so
+    /// offline/sleep periods never wipe an available update or flash an error banner.
+    fn finish_background_check(
+        &mut self,
+        start_revision: u64,
+        result: Result<Option<Update>, Failure>,
+    ) -> bool {
+        self.background_checking = false;
+        if self.status.revision != start_revision
+            || !matches!(
+                self.status.phase,
+                Phase::Idle | Phase::Current | Phase::Available
+            )
+        {
+            return false;
+        }
+        match result {
+            Ok(Some(update)) => {
+                self.status.checked_at = Some(chrono::Utc::now().to_rfc3339());
+                self.status.version = Some(update.version.clone());
+                self.status.notes = update.body.clone();
+                self.update = Some(update);
+                self.transition(Phase::Available, None);
+                true
+            }
+            Ok(None) => {
+                self.status.checked_at = Some(chrono::Utc::now().to_rfc3339());
+                self.update = None;
+                self.status.version = None;
+                self.status.notes = None;
+                self.transition(Phase::Current, None);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     fn finish_download(&mut self, result: Option<Result<Vec<u8>, Failure>>) -> Option<Vec<u8>> {
         // Cancellation can race the last HTTP chunk. An accepted cancel always wins.
         match (self.cancel.take(), result) {
@@ -128,6 +184,12 @@ impl Session {
 
 #[derive(Default)]
 pub struct Updates(Mutex<Session>);
+
+pub enum ExitAction {
+    Cancel,
+    Prepared,
+    Prepare,
+}
 
 impl Updates {
     pub fn new(version: String) -> Self {
@@ -153,15 +215,23 @@ impl Updates {
         Ok(value)
     }
 
-    pub fn handle_exit(&self, api: &tauri::ExitRequestApi) -> bool {
+    #[cfg(target_os = "macos")]
+    pub fn hold_handoff(&self, guard: orchestrator::AppUpdateGuard) {
+        self.0.lock().expect("update state").exit_guard = Some(guard);
+    }
+
+    pub fn exit_action(&self) -> ExitAction {
         let session = self.0.lock().expect("update state");
         if session.status.phase == Phase::Installing {
-            api.prevent_exit();
-            return true;
+            return ExitAction::Cancel;
         }
         tray::mark_quitting();
         // A successful install already owns the operation lock on a stopped route.
-        session.exit_guard.is_some()
+        if session.exit_guard.is_some() {
+            ExitAction::Prepared
+        } else {
+            ExitAction::Prepare
+        }
     }
 }
 
@@ -185,6 +255,48 @@ pub async fn check(app: &AppHandle, startup: bool) -> Result<(), &'static str> {
     updates.change(app, |session| {
         session.finish_check(result);
         Ok(())
+    })
+}
+
+pub async fn check_background(app: &AppHandle) {
+    let updates = app.state::<Updates>();
+    let start_rev = {
+        let mut session = updates.0.lock().expect("update state");
+        session.begin_background_check()
+    };
+    let Some(start_rev) = start_rev else {
+        return;
+    };
+    let result = source::check(app).await;
+    let emit = {
+        let mut session = updates.0.lock().expect("update state");
+        if session.finish_background_check(start_rev, result) {
+            session.status.revision += 1;
+            Some(session.status.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(status) = emit {
+        let _ = app.emit_to("main", "nodalroute://app-update", status);
+    }
+}
+
+pub fn spawn_periodic_checker(
+    app: AppHandle,
+    orch: orchestrator::Orchestrator,
+) -> tauri::async_runtime::JoinHandle<()> {
+    tauri::async_runtime::spawn(async move {
+        let start = tokio::time::Instant::now() + CHECK_INTERVAL;
+        let mut ticker = tokio::time::interval_at(start, CHECK_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            if !orch.get_settings().await.check_app_updates_on_startup {
+                continue;
+            }
+            check_background(&app).await;
+        }
     })
 }
 
@@ -286,6 +398,7 @@ pub async fn install_app_update(window: WebviewWindow) -> Result<(), &'static st
         // Check that replacement is possible before interrupting a working route.
         let exe = std::env::current_exe().map_err(|_| Failure::Location)?;
         let bundle = package::installed_bundle(&exe)?;
+        app.state::<orchestrator::local_ai::Access>().prepare_exit().await;
         let guard = app
             .state::<AppState>()
             .orch
@@ -327,16 +440,5 @@ pub async fn install_app_update(window: WebviewWindow) -> Result<(), &'static st
 #[tauri::command]
 pub async fn open_app_releases(window: WebviewWindow) -> Result<(), &'static str> {
     main_window(&window)?;
-    #[cfg(windows)]
-    let opener =
-        std::path::PathBuf::from(std::env::var_os("SystemRoot").ok_or("missing Windows folder")?)
-            .join("explorer.exe");
-    #[cfg(not(windows))]
-    let opener = "/usr/bin/open";
-    let status = tokio::process::Command::new(opener)
-        .arg(source::RELEASES)
-        .status()
-        .await
-        .map_err(|_| "open failed")?;
-    status.success().then_some(()).ok_or("open failed")
+    crate::open_public_page(source::RELEASES).await
 }

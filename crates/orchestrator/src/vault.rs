@@ -18,14 +18,22 @@ pub struct VaultPaths {
     pub overrides_index: PathBuf,
     pub kernels_index: PathBuf,
     pub settings_file: PathBuf,
+    pub self_hosted_nodes: PathBuf,
+    pub self_hosted_patrol: PathBuf,
     pub recovery_ledger: PathBuf,
     pub scoring_policy_file: PathBuf,
     pub eval_history_file: PathBuf,
+    pub traffic_stats_file: PathBuf,
     pub cache_db: PathBuf,
 }
 
 impl VaultPaths {
     pub fn resolve() -> RouteResult<Self> {
+        Self::from_root(Self::locate()?)
+    }
+
+    /// Compute the IPC address without creating or chmod-ing the vault in an adapter.
+    pub(crate) fn locate() -> RouteResult<PathBuf> {
         let root = if let Ok(custom) = std::env::var("NODAL_ROUTE_HOME") {
             PathBuf::from(custom)
         } else {
@@ -42,7 +50,7 @@ impl VaultPaths {
                     "NodalRoute"
                 })
         };
-        Self::from_root(root)
+        Ok(root)
     }
 
     pub fn from_root(root: PathBuf) -> RouteResult<Self> {
@@ -59,9 +67,12 @@ impl VaultPaths {
             overrides_index: root.join("overrides.json"),
             kernels_index: root.join("kernels.json"),
             settings_file: root.join("settings.json"),
+            self_hosted_nodes: root.join("self-hosted-nodes.json"),
+            self_hosted_patrol: root.join("self-hosted-patrol.json"),
             recovery_ledger: root.join("recovery_ledger.json"),
             scoring_policy_file: root.join("scoring-policy.json"),
             eval_history_file: root.join("eval-history.json"),
+            traffic_stats_file: root.join("traffic-stats.json"),
             cache_db: run_dir.join("cache.db"),
             root,
             profiles_dir,
@@ -100,6 +111,8 @@ impl VaultPaths {
 
     // User-mode and launchd lifetimes are independent.
     pub(crate) fn purge_kernel_configs(&self) {
+        #[cfg(target_os = "macos")]
+        super::kernel_handoff::forget(self);
         self.purge_configs(".runtime.json", None);
     }
 
@@ -163,7 +176,7 @@ pub(crate) fn unsafe_link(meta: &fs::Metadata) -> bool {
     meta.is_symlink()
 }
 
-fn reject_symlink(path: &Path) -> RouteResult<()> {
+pub(crate) fn reject_symlink(path: &Path) -> RouteResult<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if unsafe_link(&meta) => Err(RouteError::new(
             FailureStage::StorageIo,
@@ -247,6 +260,14 @@ pub fn load_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> Route
 
 pub fn save_json_atomic<T: Serialize>(path: &Path, val: &T) -> RouteResult<()> {
     let data = serde_json::to_vec_pretty(val).map_err(|e| {
+        RouteError::new(FailureStage::StorageIo, "Failed serializing vault JSON")
+            .with_detail(e.to_string())
+    })?;
+    write_bytes_atomic(path, &data)
+}
+
+pub fn save_json_compact_atomic<T: Serialize>(path: &Path, val: &T) -> RouteResult<()> {
+    let data = serde_json::to_vec(val).map_err(|e| {
         RouteError::new(FailureStage::StorageIo, "Failed serializing vault JSON")
             .with_detail(e.to_string())
     })?;

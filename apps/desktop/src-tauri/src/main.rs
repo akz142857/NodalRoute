@@ -1,12 +1,20 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod app_icons;
+#[cfg(target_os = "macos")]
+mod instance;
 mod managed_rules;
 #[cfg(test)]
 mod offline_ipc;
+mod self_hosted;
 #[cfg(target_os = "macos")]
 mod titlebar;
 mod tray;
 mod updates;
+#[cfg(target_os = "macos")]
+mod wake;
+#[cfg(target_os = "macos")]
+mod recovery;
 
 use std::sync::Arc;
 
@@ -21,7 +29,7 @@ use core_model::{
     RdapLookupReport, RecoveryReport, RoutingMode, RuleLabInput, RuleLabLiveProbe, RuleSetStatus,
     RuntimeSnapshot, ScoringPolicyDocument, ScoringProfileMode, ServiceStatusBoardReport,
     SocketsSnapshot, SpeedTestResult, StealthAuditReport, TailscalePingResult,
-    TailscaleStatusReport, TlsInspectReport, TracerouteReport,
+    TailscaleStatusReport, TlsInspectReport, TracerouteReport, TrafficRange, TrafficStatsSnapshot,
 };
 use orchestrator::exit_protection::{Policy as ExitPolicy, Service as ExitService, Status as ExitStatus};
 use orchestrator::{DiagnosticBundle, LocalOverviewBundle, Orchestrator};
@@ -32,6 +40,7 @@ use tun_provider::TunComponentStatus;
 struct AppState {
     orch: Orchestrator,
     tray_reg: Arc<tray::TrayMenuRegistry>,
+    app_icons: Arc<app_icons::AppIconCache>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -54,6 +63,52 @@ impl From<core_model::RouteError> for ApiError {
 }
 
 type CmdResult<T> = Result<T, ApiError>;
+
+/// Commands the tray popover may call. Every command is available to `main`;
+/// any other webview label is denied. Keep in sync with `TrayPopover.tsx` and
+/// the parts of `evalStore.ts` it uses.
+const TRAY_COMMANDS: &[&str] = &[
+    "get_snapshot",
+    "list_profiles",
+    "get_settings",
+    "get_eval_state",
+    "probe_ai_readiness",
+    "start_profile",
+    "stop_kernel",
+    "set_routing_mode",
+    "enable_system_proxy",
+    "disable_system_proxy",
+    "enable_tun",
+    "disable_tun",
+    "copy_proxy_env_vars",
+    "open_data_dir",
+    "show_main_window",
+    "hide_tray_popover",
+];
+
+/// Central IPC authorization (I64). Previously only a handful of commands checked
+/// the caller's label, so the popover could reach process kills, kernel
+/// registration and TUN uninstall.
+fn may_invoke(window: &str, command: &str) -> bool {
+    window == "main" || (window == tray::TRAY_POPOVER_LABEL && TRAY_COMMANDS.contains(&command))
+}
+
+fn guarded<R: tauri::Runtime>(
+    handler: impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static,
+) -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
+    move |invoke| {
+        if !may_invoke(invoke.message.webview_ref().label(), invoke.message.command()) {
+            invoke.resolver.reject(ApiError {
+                stage: "Permission".into(),
+                message: "This window cannot use this command".into(),
+                detail: None,
+                rolled_back: false,
+            });
+            return true;
+        }
+        handler(invoke)
+    }
+}
 
 #[tauri::command]
 async fn get_snapshot(state: State<'_, AppState>) -> CmdResult<RuntimeSnapshot> {
@@ -372,6 +427,27 @@ async fn list_network_services(state: State<'_, AppState>) -> CmdResult<Vec<Netw
 }
 
 #[tauri::command]
+fn kill_switch_session() -> bool {
+    #[cfg(target_os = "macos")]
+    { tun_provider::kill_switch::installed() }
+    #[cfg(not(target_os = "macos"))]
+    { false }
+}
+
+#[tauri::command]
+async fn kill_switch(window: tauri::WebviewWindow, state: State<'_, AppState>, action: String) -> CmdResult<()> {
+    #[cfg(target_os = "macos")]
+    if window.label() == "main" {
+        let result = state.orch.kill_switch(action).await.map_err(Into::into);
+        recovery::sync();
+        return result;
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (window, state, action);
+    Err(core_model::RouteError::new(core_model::FailureStage::TunStart, "Kill Switch requires the macOS main window").into())
+}
+
+#[tauri::command]
 async fn tun_status(state: State<'_, AppState>) -> CmdResult<TunComponentStatus> {
     Ok(state.orch.tun_status().await)
 }
@@ -466,6 +542,38 @@ async fn test_proxies_batch(
 #[tauri::command]
 async fn get_connection_count(state: State<'_, AppState>) -> CmdResult<usize> {
     state.orch.get_connection_count().await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn get_traffic_stats(
+    state: State<'_, AppState>,
+    range: Option<TrafficRange>,
+) -> CmdResult<TrafficStatsSnapshot> {
+    Ok(state
+        .orch
+        .get_traffic_stats(range.unwrap_or_default())
+        .await)
+}
+
+#[tauri::command]
+async fn reset_traffic_stats(
+    state: State<'_, AppState>,
+    range: Option<TrafficRange>,
+) -> CmdResult<TrafficStatsSnapshot> {
+    state
+        .orch
+        .reset_traffic_stats(range.unwrap_or_default())
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn get_app_icons(
+    state: State<'_, AppState>,
+    apps: Vec<String>,
+) -> CmdResult<std::collections::HashMap<String, String>> {
+    let trusted_bundles = state.orch.traffic_bundle_paths(&apps);
+    Ok(state.app_icons.resolve_batch(apps, trusted_bundles).await)
 }
 
 #[tauri::command]
@@ -596,7 +704,7 @@ async fn update_settings(
 ) -> CmdResult<AppSettings> {
     state
         .orch
-        .update_settings(settings)
+        .update_preferences(settings)
         .await
         .map_err(Into::into)
 }
@@ -958,15 +1066,65 @@ async fn apply_ai_apps_proxy_preset(state: State<'_, AppState>) -> CmdResult<Run
         .map_err(Into::into)
 }
 
+async fn open_public_page(url: &'static str) -> Result<(), &'static str> {
+    #[cfg(windows)]
+    let opener =
+        std::path::PathBuf::from(std::env::var_os("SystemRoot").ok_or("missing Windows folder")?)
+            .join("explorer.exe");
+    #[cfg(not(windows))]
+    let opener = "/usr/bin/open";
+    let status = tokio::process::Command::new(opener)
+        .arg(url)
+        .status()
+        .await
+        .map_err(|_| "open failed")?;
+    status.success().then_some(()).ok_or("open failed")
+}
+
+#[tauri::command]
+async fn open_service_status(window: tauri::WebviewWindow, id: String) -> Result<(), &'static str> {
+    if window.label() != "main" {
+        return Err("main window required");
+    }
+    let url = orchestrator::service_status_url(&id).ok_or("unknown service")?;
+    open_public_page(url).await
+}
+
 #[tauri::command]
 async fn probe_service_statuses(
     state: State<'_, AppState>,
+    models_only: Option<bool>,
 ) -> CmdResult<ServiceStatusBoardReport> {
     state
         .orch
-        .probe_service_statuses()
+        .probe_service_statuses(models_only.unwrap_or(false))
         .await
         .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn check_browser(
+    state: State<'_, AppState>,
+    id: String,
+    link: tauri::ipc::Channel<String>,
+) -> CmdResult<orchestrator::BrowserReport> {
+    state.orch.check_browser(id, move |url| link.send(url).is_ok()).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn cancel_browser_check(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    state.orch.cancel_browser_check(&id).await;
+    Ok(())
+}
+
+#[tauri::command]
+fn privacy_zone() -> &'static str {
+    orchestrator::privacy_zone()
+}
+
+#[tauri::command]
+async fn privacy_routes(state: State<'_, AppState>) -> CmdResult<orchestrator::PrivacyRoutes> {
+    Ok(state.orch.privacy_routes().await)
 }
 
 #[tauri::command]
@@ -1018,6 +1176,32 @@ async fn inspect_local_sockets(
         .inspect_local_sockets(force.unwrap_or(false))
         .await
         .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn inspect_port_conflict(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    request: String,
+) -> CmdResult<orchestrator::port_conflict::Inspection> {
+    if window.label() != "main" {
+        return Err(core_model::RouteError::new(core_model::FailureStage::NetProbe, "Main window required").into());
+    }
+    state.orch.inspect_port_conflict(request).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn release_port_conflict(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    request: String,
+    ticket: String,
+    force: bool,
+) -> CmdResult<orchestrator::port_conflict::Inspection> {
+    if window.label() != "main" {
+        return Err(core_model::RouteError::new(core_model::FailureStage::NetProbe, "Main window required").into());
+    }
+    state.orch.release_port_conflict(request, ticket, force).await.map_err(Into::into)
 }
 
 #[tauri::command]
@@ -1272,11 +1456,13 @@ async fn open_data_dir(state: State<'_, AppState>) -> CmdResult<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn update_dock_icon(app: &AppHandle, event: &tauri::RunEvent) {
-    use objc2::{AllocAnyThread, MainThreadMarker};
-    use objc2_app_kit::{NSApplication, NSImage};
-    use objc2_foundation::NSData;
+pub(crate) fn sync_dock_icon(app: &AppHandle) {
+    let theme = app.get_webview_window("main").and_then(|w| w.theme().ok());
+    apply_dock_icon_for_theme(app, theme);
+}
 
+#[cfg(target_os = "macos")]
+fn update_dock_icon(app: &AppHandle, event: &tauri::RunEvent) {
     // Tauri installs its development ICNS just before delivering Ready.
     let theme = match event {
         tauri::RunEvent::Ready => app.get_webview_window("main").and_then(|w| w.theme().ok()),
@@ -1290,6 +1476,14 @@ fn update_dock_icon(app: &AppHandle, event: &tauri::RunEvent) {
         }
         _ => return,
     };
+    apply_dock_icon_for_theme(app, theme);
+}
+
+#[cfg(target_os = "macos")]
+fn apply_dock_icon_for_theme(app: &AppHandle, theme: Option<tauri::Theme>) {
+    use objc2::{AllocAnyThread, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
 
     // A packaged app on macOS 26+ should respect the user's separate icon style.
     if !tauri::is_dev()
@@ -1317,7 +1511,29 @@ fn update_dock_icon(app: &AppHandle, event: &tauri::RunEvent) {
     }
 }
 
+#[tauri::command]
+async fn local_ai_access(
+    window: tauri::WebviewWindow, state: State<'_, orchestrator::local_ai::Access>,
+    action: String, item: String, checks: bool, proposals: bool,
+) -> Result<serde_json::Value, &'static str> {
+    if window.label() != "main" { return Err("forbidden"); }
+    state.desktop(&action, &item, checks, proposals).await
+}
+
 fn main() {
+    #[cfg(target_os = "macos")]
+    if orchestrator::self_hosted::maintenance_helper(recovery::relaunch) { return; }
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("--mcp")) {
+        if let Some(client) = args.next().and_then(|a| a.into_string().ok())
+            && let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build()
+        {
+            rt.block_on(orchestrator::local_ai::stdio(client));
+        }
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if recovery::helper() { return; }
     // A second Windows launch must not reconcile the first instance's live proxy ledger.
     #[cfg(windows)]
     let (_instance_lock, orch) = {
@@ -1332,17 +1548,27 @@ fn main() {
         }
         (guard, Orchestrator::open_with_paths(paths).expect("Failed initializing NodalRoute orchestrator"))
     };
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let (instance, orch) = {
+        let paths = orchestrator::vault::VaultPaths::resolve().expect("Cannot resolve user vault");
+        let Some(instance) = instance::acquire(&paths.root) else { return };
+        (instance, Orchestrator::open_with_paths(paths).expect("Failed initializing NodalRoute orchestrator"))
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
     let orch = Orchestrator::open().expect("Failed initializing NodalRoute orchestrator");
     let tray_reg = Arc::new(tray::TrayMenuRegistry::default());
     let orch_setup = orch.clone();
-    let orch_exit = orch.clone();
     let tray_reg_setup = tray_reg.clone();
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(AppState { orch, tray_reg })
-        .invoke_handler(tauri::generate_handler![
+        .manage(AppState {
+            orch,
+            tray_reg,
+            app_icons: Arc::new(app_icons::AppIconCache::default()),
+        })
+        .invoke_handler(guarded(tauri::generate_handler![
+            local_ai_access,
             updates::app_update_status,
             updates::check_app_update,
             updates::download_app_update,
@@ -1382,6 +1608,8 @@ fn main() {
             abandon_system_proxy_conflict,
             panic_reset,
             list_network_services,
+            kill_switch_session,
+            kill_switch,
             tun_status,
             enable_tun,
             disable_tun,
@@ -1394,6 +1622,9 @@ fn main() {
             test_proxies_batch,
             get_connection_count,
             get_connections,
+            get_traffic_stats,
+            reset_traffic_stats,
+            get_app_icons,
             close_connection,
             close_all_connections,
             set_routing_mode,
@@ -1403,6 +1634,26 @@ fn main() {
             managed_rules::stage_managed_rule,
             managed_rules::apply_managed_rule,
             managed_rules::remove_managed_rule,
+            self_hosted::list_self_hosted_nodes,
+            self_hosted::get_self_hosted_node_status,
+            self_hosted::connect_self_hosted_node,
+            self_hosted::mark_self_hosted_node,
+            self_hosted::forget_missing_self_hosted_node,
+            self_hosted::unbind_self_hosted_node,
+            self_hosted::audit_self_hosted_node,
+            self_hosted::verify_self_hosted_cert_pin,
+            self_hosted::apply_self_hosted_cert_pin,
+            self_hosted::revoke_self_hosted_cert_pin,
+            self_hosted::preview_self_hosted_hardening,
+            self_hosted::apply_self_hosted_hardening,
+            self_hosted::rollback_self_hosted_hardening,
+            self_hosted::monitor_self_hosted_node,
+            self_hosted::diagnose_self_hosted_llm,
+            self_hosted::get_self_hosted_fleet_overview,
+            self_hosted::set_self_hosted_patrol_policy,
+            self_hosted::patrol_self_hosted_node,
+            self_hosted::patrol_all_self_hosted_nodes,
+            self_hosted::assess_self_hosted_upgrade,
             simulate_rule_lab,
             run_doctor,
             apply_doctor_repair,
@@ -1443,12 +1694,19 @@ fn main() {
             change_chain,
             apply_network_hardening,
             probe_service_statuses,
+            open_service_status,
+            check_browser,
+            cancel_browser_check,
+            privacy_zone,
+            privacy_routes,
             probe_leaks,
             probe_ip_intel,
             probe_rdap,
             get_local_overview_bundle,
             inspect_local_network,
             inspect_local_sockets,
+            inspect_port_conflict,
+            release_port_conflict,
             kill_local_process,
             scan_lan_devices,
             inspect_tailscale,
@@ -1476,23 +1734,42 @@ fn main() {
             hide_tray_popover,
             copy_proxy_env_vars,
             open_data_dir,
-        ])
+        ]))
         .setup(move |app| {
             app.manage(updates::Updates::new(app.package_info().version.to_string()));
             let app_handle = app.handle().clone();
+            let ai_handle = app_handle.clone();
+            let ai = orchestrator::local_ai::Access::new(
+                orch_setup.clone(), orchestrator::vault::VaultPaths::resolve()?,
+                move || { let _ = ai_handle.emit_to("main", "nodalroute://ai-access", ()); },
+            );
+            app.manage(ai.clone());
+            tauri::async_runtime::spawn(async move { ai.resume().await; });
             let o1 = orch_setup.clone();
+            // Fresh installs open at login by default. Dev builds never register their binary.
+            if orch_setup.is_first_run() && !cfg!(debug_assertions)
+                && let Err(err) = orch_setup.set_launch_at_login(true)
+            {
+                tracing::warn!("Failed enabling launch at login on first run: {}", err.message);
+            }
             tray::setup_tray(&app_handle, orch_setup.clone(), tray_reg_setup.clone())?;
 
             // Intercept red close button on "main" so closing hides to tray instead of
-            // permanently destroying the main window (Invariant I29).
+            // permanently destroying the main window (Invariant I29). On macOS, switch to
+            // Accessory activation policy so the Dock shows the app as closed and Cmd+Tab
+            // hides it while the menu bar icon and proxy keep running.
             if let Some(main_win) = app.get_webview_window("main") {
                 let win_clone = main_win.clone();
+                #[cfg(target_os = "macos")]
+                let close_app = app_handle.clone();
                 main_win.on_window_event(move |evt| {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = evt
                         && !tray::is_quitting()
                     {
                         api.prevent_close();
                         let _ = win_clone.hide();
+                        #[cfg(target_os = "macos")]
+                        let _ = close_app.set_activation_policy(tauri::ActivationPolicy::Accessory);
                     }
                 });
             }
@@ -1502,8 +1779,15 @@ fn main() {
             let emit_handle = app_handle.clone();
             let reg_tray_sync = tray_reg_setup.clone();
             tauri::async_runtime::spawn(async move {
+                let mut last_conflict = None;
                 while rx.changed().await.is_ok() {
                     let snap = rx.borrow_and_update().clone();
+                    let conflict = snap.last_error.as_ref().and_then(|e| e.port_conflict.as_ref())
+                        .filter(|c| c.profile_id.is_some()).map(|c| c.id.clone());
+                    if conflict.is_some() && conflict != last_conflict {
+                        tray::show_main_window(&emit_handle, None);
+                    }
+                    last_conflict = conflict;
                     let _ = emit_handle.emit("nodalroute://snapshot", snap);
                     reg_tray_sync.request_rebuild();
                 }
@@ -1568,12 +1852,50 @@ fn main() {
                 }
             });
 
+            // Forward self-hosted periodic patrol alerts & state updates strictly to main window
+            let mut sh_alerts = o1.subscribe_self_hosted_patrol_alerts();
+            let sh_alert_handle = app_handle.clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    match sh_alerts.recv().await {
+                        Ok(evt) => {
+                            let _ = sh_alert_handle.emit_to(
+                                "main",
+                                "nodalroute://self-hosted-patrol-alert",
+                                evt,
+                            );
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+            let mut sh_updates = o1.subscribe_self_hosted_patrol_updates();
+            let sh_update_handle = app_handle.clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    match sh_updates.recv().await {
+                        Ok(()) => {
+                            let _ = sh_update_handle.emit_to(
+                                "main",
+                                "nodalroute://self-hosted-patrol-updated",
+                                (),
+                            );
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+
             // Startup self-healing, subscription scheduler, kernel updater, & continuous AI readiness monitor
             let o_init = o1.clone();
             let reg_init = tray_reg_setup.clone();
             let update_app = app_handle.clone();
             tauri::async_runtime::spawn(async move {
                 let _ = o_init.initialize_and_reconcile().await;
+                #[cfg(target_os = "macos")]
+                recovery::sync();
                 reg_init.request_rebuild();
                 // These helpers call tokio::spawn. Tauri's synchronous setup
                 // callback runs on the AppKit thread, outside the Tokio runtime.
@@ -1583,8 +1905,13 @@ fn main() {
                 let _eval = o_init.spawn_ai_readiness_monitor();
                 let _link = o_init.spawn_link_monitor();
                 let _global_auto = o_init.spawn_global_auto();
-                if !cfg!(debug_assertions) && o_init.get_settings().await.check_app_updates_on_startup {
-                    let _ = updates::check(&update_app, true).await;
+                let _sh_patrol = o_init.spawn_self_hosted_patrol_scheduler();
+                let _traffic = o_init.spawn_traffic_monitor();
+                if !cfg!(debug_assertions) {
+                    if o_init.get_settings().await.check_app_updates_on_startup {
+                        let _ = updates::check(&update_app, true).await;
+                    }
+                    let _app_upd = updates::spawn_periodic_checker(update_app, o_init.clone());
                 }
             });
 
@@ -1640,18 +1967,44 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("Failed building NodalRoute Tauri application");
 
-    let shutdown_once = std::sync::atomic::AtomicBool::new(false);
+    let shutdown = Arc::new(Shutdown {
+        #[cfg(target_os = "macos")]
+        instance,
+        finished: std::sync::Mutex::new(false),
+    });
     #[cfg(target_os = "macos")]
     let mut titlebar = None;
+    #[cfg(target_os = "macos")]
+    let mut wake = None;
+    #[cfg(target_os = "macos")]
+    let mut handoff = None;
     app.run(move |app_handle, event| {
         #[cfg(target_os = "macos")]
         match &event {
             tauri::RunEvent::Ready => {
+                let handle = app_handle.clone();
+                let quit = shutdown.clone();
+                instance::install_native_quit(move || quit.request(&handle, false));
+                let handle = app_handle.clone();
+                let quit = shutdown.clone();
+                handoff = instance::HandoffObserver::install(move || {
+                    if quit.request(&handle, true) {
+                        handle.exit(0);
+                    }
+                });
+                wake = Some(wake::Observer::install(app_handle.state::<AppState>().orch.clone()));
                 titlebar = app_handle
                     .get_webview_window("main")
                     .and_then(|w| titlebar::Observers::install(&w));
+                if recovery::is_relaunch() {
+                    tray::show_main_window(app_handle, None);
+                }
             }
-            tauri::RunEvent::Exit => drop(titlebar.take()),
+            tauri::RunEvent::Exit => {
+                drop(handoff.take());
+                drop(wake.take());
+                drop(titlebar.take());
+            }
             _ => {}
         }
 
@@ -1663,20 +2016,79 @@ fn main() {
             tray::show_main_window(app_handle, None);
         }
 
-        if let tauri::RunEvent::ExitRequested { api, .. } = event {
-            if app_handle.state::<updates::Updates>().handle_exit(&api) {
-                return;
-            }
-            if !shutdown_once.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                let o = orch_exit.clone();
-                tauri::async_runtime::block_on(async move {
-                    let _ = tokio::time::timeout(
-                        std::time::Duration::from_secs(4),
-                        o.shutdown_on_exit(),
-                    )
-                    .await;
-                });
-            }
+        if let tauri::RunEvent::ExitRequested { api, .. } = event
+            && !shutdown.request(app_handle, false)
+        {
+            api.prevent_exit();
         }
     });
+}
+
+struct Shutdown {
+    #[cfg(target_os = "macos")]
+    instance: instance::Instance,
+    finished: std::sync::Mutex<bool>,
+}
+
+impl Shutdown {
+    // Both Tauri and AppKit can initiate termination. An authorization
+    // prompt may re-enter the main loop while a handoff is in progress.
+    fn request(&self, app: &AppHandle, handoff_only: bool) -> bool {
+        let Ok(mut finished) = self.finished.try_lock() else {
+            return false;
+        };
+        #[cfg(target_os = "macos")]
+        let version = self.instance.replacement_version();
+        #[cfg(target_os = "macos")]
+        if handoff_only && version.is_none() {
+            return false;
+        }
+        #[cfg(not(target_os = "macos"))]
+        debug_assert!(!handoff_only);
+        if *finished {
+            return true;
+        }
+        let updates = app.state::<updates::Updates>();
+        match updates.exit_action() {
+            updates::ExitAction::Cancel => return false,
+            updates::ExitAction::Prepared => return true,
+            updates::ExitAction::Prepare => {}
+        }
+        #[cfg(target_os = "macos")]
+        recovery::stop();
+        let o = &app.state::<AppState>().orch;
+        let ai = app.state::<orchestrator::local_ai::Access>();
+        #[cfg(target_os = "macos")]
+        if let Some(version) = version {
+            let guard = tauri::async_runtime::block_on(async {
+                ai.prepare_exit().await;
+                o.reserve_app_update(&version).await
+            });
+            if let Some(guard) = guard {
+                // A permission prompt can outlast the waiting replacement.
+                if self.instance.replacement_version().as_ref() == Some(&version) {
+                    updates.hold_handoff(guard);
+                    *finished = true;
+                    return true;
+                }
+                tauri::async_runtime::block_on(guard.rollback());
+            }
+            tray::cancel_quitting();
+            recovery::sync();
+            return false;
+        }
+        let clean = tauri::async_runtime::block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(4), async {
+                ai.prepare_exit().await;
+                o.shutdown_on_exit().await;
+            })
+            .await
+            .is_ok()
+        });
+        if !clean {
+            o.kill_kernel_now();
+        }
+        *finished = true;
+        true
+    }
 }

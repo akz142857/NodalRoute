@@ -504,6 +504,8 @@ fn attribution_rejects_ambiguous_future_and_wrong_port_connections() {
     path.targets.insert(host.into(), format!("https://{host}"));
     let mut c = core_model::ConnectionRecord {
         host: host.into(),
+        source_ip: String::new(),
+        source_port: String::new(),
         destination_port: "443".into(),
         network: "tcp".into(),
         id: "same".into(),

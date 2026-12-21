@@ -1,3 +1,6 @@
+import { ServiceHealth, useServiceHealth } from "./ServiceHealth";
+import { dimensions } from "../privacyAssessment";
+import { PrivacyCheck } from "./PrivacyCheck";
 import { measuredExit, missingExitReason } from "../serviceExit";
 import { ChainEditor } from "./ChainEditor";
 import { statusLabel, tr, useExperience, useLanguage } from "../interface";
@@ -44,7 +47,6 @@ import type {
   LeakDiagnosticsReport,
   RdapLookupReport,
   RuntimeSnapshot,
-  ServiceStatusBoardReport,
   SpeedTestResult,
 } from "../types";
 
@@ -108,11 +110,12 @@ export const NetworkProbePanel: React.FC<Props> = ({
   } = useEvalState();
 
   const aiReport = currentReport ?? previousReport;
+  const scores = aiReport && dimensions(aiReport);
 
   // Cached probe results (stay alive across section switches)
   const [exitReport, setExitReport] = useState<ExitSummaryReport | null>(null);
   const [matrixReport, setMatrixReport] = useState<ConnectivityMatrixReport | null>(null);
-  const [statusBoard, setStatusBoard] = useState<ServiceStatusBoardReport | null>(null);
+  const health = useServiceHealth();
   const [cfReport, setCfReport] = useState<CloudflareDiagnosticsReport | null>(null);
   const [speedResult, setSpeedResult] = useState<SpeedTestResult | null>(null);
   const [speedPresetMb, setSpeedPresetMb] = useState<number>(10);
@@ -176,8 +179,6 @@ export const NetworkProbePanel: React.FC<Props> = ({
 
   const runExit = () => runTask("exit", () => api.probeExitSummary(), setExitReport);
   const runMatrix = () => runTask("matrix", () => api.probeConnectivityMatrix(), setMatrixReport);
-  const runStatusBoard = () =>
-    runTask("status", () => api.probeServiceStatuses(), setStatusBoard);
   const runCf = () => runTask("cf", () => api.probeCloudflareDiagnostics(), setCfReport);
   const runSpeed = () =>
     runTask(
@@ -185,7 +186,22 @@ export const NetworkProbePanel: React.FC<Props> = ({
       () => api.runCloudflareSpeedtest(speedPresetMb, Math.max(2, Math.round(speedPresetMb / 5))),
       setSpeedResult,
     );
-  const runLeaks = () => runTask("leaks", () => api.probeLeaks(), setLeakReport);
+  const runLeaks = () => {
+    setLeakReport(null);
+    void runTask("leaks", api.probeLeaks, setLeakReport);
+  };
+  useEffect(() => {
+    const expire = () => {
+      if (requests.current.delete("leaks")) setLoading(prev => ({...prev, leaks: false}));
+      setLeakReport(null);
+    };
+    const timeout = leakReport ? window.setTimeout(expire, 5 * 60_000) : undefined;
+    window.addEventListener("offline", expire);
+    return () => {
+      window.clearTimeout(timeout);
+      window.removeEventListener("offline", expire);
+    };
+  }, [leakReport]);
   const runIpIntel = (q?: string) => {
     const target = (q ?? intelQuery).trim();
     setIntelMode("ip");
@@ -225,21 +241,12 @@ export const NetworkProbePanel: React.FC<Props> = ({
     setLoading({});
     setExitReport(null);
     setMatrixReport(null);
-    setStatusBoard(null);
     setCfReport(null);
     setSpeedResult(null);
     setLeakReport(null);
     setIntelReport(null);
     setRdapReport(null);
   }, [routeKey]);
-
-  // Auto-load Statuspage board once AI report is populated
-  useEffect(() => {
-    if (visible && section === "ai" && !selectedAiService && currentReport && !statusBoard && !autoProbedRef.current.has("status")) {
-      autoProbedRef.current.add("status");
-      runTask("status", () => api.probeServiceStatuses(), setStatusBoard);
-    }
-  }, [currentReport, statusBoard, visible, section, selectedAiService]);
 
   // Auto-probe lightweight diagnostic tabs on first visit instead of showing empty boxes
   useEffect(() => {
@@ -253,9 +260,6 @@ export const NetworkProbePanel: React.FC<Props> = ({
     } else if (section === "cloudflare" && !cfReport && !loading.cf) {
       autoProbedRef.current.add("cloudflare");
       runCf();
-    } else if (section === "leaks" && !leakReport && !loading.leaks) {
-      autoProbedRef.current.add("leaks");
-      runLeaks();
     }
   }, [section, visible, routeKey]);
 
@@ -650,6 +654,12 @@ export const NetworkProbePanel: React.FC<Props> = ({
         </div>
       )}
 
+      <div className="mb-4" hidden={section !== "leaks" && (section !== "ai" || !!selectedAiService)}>
+        <PrivacyCheck key={routeKey} visible={visible && (section === "leaks" || (section === "ai" && !selectedAiService))}
+          compact={section !== "leaks"} onOpen={() => setSection("leaks")} native={leakReport} exit={currentReport}
+          hideIp={hideIp} onNotify={onNotify} />
+      </div>
+
       {/* SECTION 3: AI Readiness & Official Service Status (or Dedicated Service Detail Drill-Down) */}
       {section === "ai" && selectedAiService && (
         <Suspense fallback={<div className="hig-card rounded-2xl p-8 text-center text-[12px] text-[var(--ds-text-secondary)]">{tr("正在检查…")}</div>}>
@@ -685,8 +695,8 @@ export const NetworkProbePanel: React.FC<Props> = ({
         <div className="space-y-6">
           <EvalControlBar
             variant="full"
-            extraBusy={loading.status}
-            onRefreshExtra={runStatusBoard}
+            extraBusy={health.busy}
+            onRefreshExtra={health.refresh}
           />
 
           {!aiReport && (
@@ -704,80 +714,36 @@ export const NetworkProbePanel: React.FC<Props> = ({
             <>
               {/* 2-Tier Apple Bento Score Card: Full-Width Network Exit Anchor + 2x2 Core AI Matrix (Zero Truncation) */}
               <article className="hig-card overflow-hidden rounded-2xl">
-                <div className="flex flex-wrap items-center justify-between gap-4 px-5 py-4">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
-                      <span className="text-[12px] font-semibold text-[var(--ds-text-secondary)]">
-                        {tr("出口网络综合评估")}
-                      </span>
-                      <span
-                        className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                          aiReport.network_score >= 85
-                            ? "bg-[var(--ds-green)]/14 text-[var(--ds-green)]"
-                            : aiReport.network_score >= 70
-                              ? "bg-[var(--ds-accent)]/14 text-[var(--ds-accent)]"
-                              : aiReport.network_score >= 50
-                                ? "bg-[var(--ds-amber)]/15 text-[var(--ds-amber)]"
-                                : "bg-[var(--ds-red)]/14 text-[var(--ds-red)]"
-                        }`}
-                      >
-                        {statusLabel(aiReport.network_label)}
-                      </span>
-                    </div>
-                    <div className="mt-1 flex flex-wrap items-baseline gap-2.5">
-                      <span className={`mono text-3xl font-bold tracking-tight ${scoreTone(aiReport.network_score)}`}>
-                        {aiReport.network_score}
-                      </span>
-                      <span className="text-[12px] text-[var(--ds-text-secondary)]">/ 100</span>
-                      <span className="mono text-[12px] text-[var(--ds-text-primary)]/90">
-                        {aiReport.exit_geo
-                          ? `${maskIp(aiReport.exit_geo.ip, hideIp)} · ${aiReport.exit_geo.country_code ?? "-"}${aiReport.cloudflare_colo ? ` · CF ${aiReport.cloudflare_colo}` : ""}`
-                          : tr("未探测到公网出口")}
-                      </span>
-                    </div>
-                    <div className="mt-1.5 text-[11.5px] text-[var(--ds-text-secondary)]">
-                      {statusLabel(aiReport.network_reasons[0] ?? aiReport.network_label)}
-                    </div>
-                    {aiReport.network_breakdown && (
-                      <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[10.5px]">
-                        <span className="mono rounded-md bg-black/5 px-2 py-0.5 text-[var(--ds-text-secondary)] dark:bg-white/8">
-                          {tr("IP 纯净")}{" "}
-                          <strong className={scoreTone(aiReport.network_breakdown.ip_purity_score)}>
-                            {aiReport.network_breakdown.ip_purity_score}
-                          </strong>
-                        </span>
-                        <span className="mono rounded-md bg-black/5 px-2 py-0.5 text-[var(--ds-text-secondary)] dark:bg-white/8">
-                          {tr("路由门禁")}{" "}
-                          <strong className={scoreTone(aiReport.network_breakdown.gate_waf_score)}>
-                            {aiReport.network_breakdown.gate_waf_score}
-                          </strong>
-                        </span>
-                        <span className="mono rounded-md bg-black/5 px-2 py-0.5 text-[var(--ds-text-secondary)] dark:bg-white/8">
-                          {tr("链路质量")}{" "}
-                          <strong className={scoreTone(aiReport.network_breakdown.link_quality_score)}>
-                            {aiReport.network_breakdown.link_quality_score}
-                          </strong>
-                        </span>
+                <div className="flex flex-wrap items-center gap-x-8 gap-y-3 px-5 py-4">
+                  {([ [tr("网络质量"), scores?.quality], [tr("出口信誉"), scores?.reputation] ] as const).map(([label, score]) => (
+                    <div key={label} className="min-w-28 flex-1">
+                      <div className="text-[12px] font-semibold text-[var(--ds-text-secondary)]">{label}</div>
+                      <div className="mt-1 flex items-baseline gap-1.5">
+                        {score == null ? <span>{tr("样本不足")}</span> : <>
+                          <strong className={`mono text-2xl ${scoreTone(score)}`}>{score}</strong>
+                          <span className="text-[11px] text-[var(--ds-text-secondary)]">/ 100</span>
+                        </>}
                       </div>
-                    )}
-                  </div>
-                  <div className="w-full max-w-[200px] space-y-1.5">
-                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-black/8 dark:bg-white/10">
-                      <div
-                        className={`h-full rounded-full transition-all duration-300 ${scoreBarTone(aiReport.network_score)}`}
-                        style={{ width: `${aiReport.network_score}%` }}
-                      />
+                      {score != null && <div className="mt-1 h-1 rounded-full bg-black/5 dark:bg-white/10">
+                        <div className={`h-full rounded-full ${scoreBarTone(score)}`} style={{width: score+"%"}} />
+                      </div>}
                     </div>
-                    <div className="mono flex justify-between text-[10.5px] text-[var(--ds-text-secondary)]">
-                      <span>
-                        {aiReport.avg_latency_ms != null
-                          ? `${aiReport.avg_latency_ms} ms${aiReport.jitter_ms != null ? tr(" · 波动 {0} ms", aiReport.jitter_ms) : ""}`
-                          : "--"}
-                      </span>
-                      <span>
-                        {aiReport.proxycheck_risk != null ? `Risk ${aiReport.proxycheck_risk}` : ""}
-                      </span>
+                  ))}
+                  <div className="min-w-0 flex-[2_1_240px] space-y-1 break-words text-[12px]">
+                    <strong>{!currentReport && tr("上次检测")} {aiReport.exit_geo ?
+                      [maskIp(aiReport.exit_geo.ip,hideIp),aiReport.exit_geo.country_code,aiReport.exit_geo.asn].filter(Boolean).join(" · ")
+                      : tr("未探测到公网出口")}</strong>
+                    <div className="text-[var(--ds-text-secondary)]">
+                      {[aiReport.exit_geo?.is_hosting && tr("数据中心"),aiReport.exit_geo?.is_proxy && tr("代理标记"),
+                        aiReport.proxycheck_type, aiReport.proxycheck_risk != null && "Risk "+aiReport.proxycheck_risk,
+                        aiReport.avg_latency_ms != null && aiReport.avg_latency_ms+" ms",
+                        aiReport.jitter_ms != null && tr("波动 {0} ms",aiReport.jitter_ms),
+                        aiReport.cloudflare_colo && "CF "+aiReport.cloudflare_colo].filter(Boolean).join(" · ")}
                     </div>
+                    <details><summary className="cursor-pointer">{tr("出口网络综合评估")} · {scores?.quality != null && scores.reputation != null ? aiReport.network_score : "—"}</summary>
+                      {aiReport.network_breakdown && <div>{tr("路由门禁")} · {aiReport.network_breakdown.gate_waf_score}</div>}
+                      {aiReport.network_reasons.map((reason,i) => <div key={i}>{statusLabel(reason)}</div>)}
+                    </details>
                   </div>
                 </div>
 
@@ -1070,7 +1036,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
                                   : "text-[var(--ds-amber)]"
                               }
                             >
-                              {svc.official_status}
+                              {svc.official_indicator === "unknown" ? tr("状态未知") : statusLabel(svc.official_status)}
                             </span>
                           </div>
                         )}
@@ -1190,9 +1156,9 @@ export const NetworkProbePanel: React.FC<Props> = ({
                         <ShieldCheck className="h-4 w-4" />
                       </div>
                       <div className="min-w-0">
-                        <div className="text-[13px] font-medium">{tr("托管 DNS 防泄漏 + 关闭 IPv6 侧漏")}</div>
+                        <div className="text-[13px] font-medium">{tr("托管 DNS 与 IPv4 解析")}</div>
                         <div className="mt-0.5 text-[11.5px] text-[var(--ds-text-secondary)]">
-                          {tr("强制海外域名走代理 DoH 解析，消除国内 DNS 与 IPv6 泄露")}
+                          {tr("仅调整应用 DNS 和 TUN 地址，系统 IPv6 仍可能直连。")}
                         </div>
                       </div>
                     </div>
@@ -1202,7 +1168,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
                       onClick={() =>
                         applyHardeningAction(
                           { enableDnsOverride: true, disableIpv6: true },
-                          tr("已开启托管 DNS 防泄漏并关闭 IPv6，内核已热重载"),
+                          tr("已更新应用 DNS 和 IPv6 设置，请复核实际路由。"),
                         )
                       }
                       className={`shrink-0 rounded-full px-3.5 py-1 text-[11.5px] font-medium disabled:opacity-50 ${
@@ -1258,62 +1224,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
               onApplied={onSnapshotUpdate} />}
           </div>
 
-          {statusBoard && (
-            <section>
-              <div className="mb-2 flex items-center justify-between px-1">
-                <h2 className="hig-section-header">{tr("主流 AI 与开发服务官方状态 (Statuspage)")}</h2>
-                <span className="text-[11px] text-[var(--ds-text-secondary)]">
-                  {statusBoard.degraded_count === 0
-                    ? tr("全部监测服务运行正常")
-                    : tr("{0} 项服务存在异常或降级", statusBoard.degraded_count)}
-                </span>
-              </div>
-              <div className="hig-card overflow-hidden rounded-2xl">
-                <div className="hig-ai-grid gap-px bg-[var(--ds-separator)]">
-                  {statusBoard.services.map((svc) => {
-                    const ok = svc.indicator === "none";
-                    const warn = svc.indicator === "minor" || svc.indicator === "unknown";
-                    return (
-                      <div key={svc.id} className="hig-grid-cell p-3.5 text-[12px]">
-                        <div className="flex items-center justify-between">
-                          <div className="flex items-center gap-2">
-                            <span
-                              className={`h-2 w-2 rounded-full ${
-                                ok
-                                  ? "bg-[var(--ds-green)]"
-                                  : warn
-                                    ? "bg-[var(--ds-amber)]"
-                                    : "bg-[var(--ds-red)]"
-                              }`}
-                            />
-                            <span className="font-semibold">{svc.name}</span>
-                            <span className="rounded-full bg-black/6 px-1.5 py-0.5 text-[10px] text-[var(--ds-text-secondary)] dark:bg-white/10">
-                              {statusLabel(svc.category)}
-                            </span>
-                          </div>
-                          <span className="mono text-[11px] text-[var(--ds-text-secondary)]">
-                            {svc.latency_ms !== null ? `${svc.latency_ms} ms` : "-"}
-                          </span>
-                        </div>
-                        <div className="mt-1 text-[11.5px] text-[var(--ds-text-secondary)]">
-                          {svc.description}
-                        </div>
-                        {svc.active_incidents.length > 0 && (
-                          <div className="mt-2 space-y-1 border-t border-[var(--ds-separator)] pt-2 text-[11px] text-[var(--ds-amber)]">
-                            {svc.active_incidents.map((inc, idx) => (
-                              <div key={idx}>
-                                [{inc.status}] {inc.name}
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            </section>
-          )}
+          <ServiceHealth visible={visible && !!currentReport} />
         </div>
       )}
 
@@ -1476,10 +1387,10 @@ export const NetworkProbePanel: React.FC<Props> = ({
 
       {/* SECTION 5: Active DNS Leak & UDP/STUN Leak Probe */}
       {section === "leaks" && (
-        <div className="space-y-5">
+        <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
             <div className="text-[12px] text-[var(--ds-text-secondary)]">
-              {tr("检查 DNS 解析器出口和 UDP 地址映射。")}
+              {tr("系统与代理路径对照")}
             </div>
             <button
               type="button"
@@ -1492,13 +1403,15 @@ export const NetworkProbePanel: React.FC<Props> = ({
             </button>
           </div>
 
-          {!leakReport && !loading.leaks && (
-            <div className="hig-card rounded-2xl p-10 text-center text-[12px] text-[var(--ds-text-secondary)]">
-              {tr("点击右上角按钮，通过随机泛解析域名与 RFC 5389 STUN 探测实际 DNS 出口及节点 SOCKS5 UDP 转发能力。")}
-            </div>
-          )}
-
-          {leakReport && (
+          <p className="text-[12px] text-[var(--ds-text-secondary)]">
+            {tr("主动检测会向 IP 查询服务、ip-api.com、Cloudflare 和 Google 发送请求，可能暴露公网 IP。DNS 使用明文 HTTP，仅供参考。")}
+          </p>
+          {leakReport && !leakReport.coverage && <p role="status">{tr("缺少路径来源，请重新检测。")}</p>}
+          {leakReport?.coverage && <p className="text-[12px] text-[var(--ds-text-secondary)]">
+            {new Date(leakReport.generated_at).toLocaleTimeString()} · STUN {leakReport.coverage.address_families.join(" / ") || tr("待确认")}
+            {!leakReport.coverage.local_public_available && tr(" · 未取得独立公网地址对照")}
+          </p>}
+          {leakReport?.coverage && (
             <div className="hig-ai-grid gap-4">
               {/* DNS Card */}
               <div className="hig-card space-y-3 rounded-2xl p-4 text-[12px]">
@@ -1507,7 +1420,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
                   {renderStatusIcon(leakReport.dns_verdict)}
                 </div>
                 <div className="rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-surface)]/75 p-3 text-[12px]">
-                  {leakReport.dns_summary}
+                  {statusLabel(leakReport.dns_summary)}
                 </div>
                 <div className="space-y-1.5">
                   <div className="text-[11px] font-medium text-[var(--ds-text-secondary)]">
@@ -1526,7 +1439,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
                             </div>
                           </div>
                           <span className="rounded-full bg-black/6 px-2 py-0.5 text-[10.5px] dark:bg-white/10">
-                            {obs.path === "proxy" ? "Proxy" : "Direct"}
+                            {obs.path === "proxy" ? tr("经代理") : tr("系统默认路径")}
                           </span>
                         </div>
                       ))}
@@ -1543,11 +1456,11 @@ export const NetworkProbePanel: React.FC<Props> = ({
               {/* UDP / STUN Card */}
               <div className="hig-card space-y-3 rounded-2xl p-4 text-[12px]">
                 <div className="flex items-center justify-between">
-                  <span className="text-[13.5px] font-semibold">{tr("UDP / STUN (WebRTC) 检测")}</span>
+                  <span className="text-[13.5px] font-semibold">{tr("原生 UDP / STUN 检测")}</span>
                   {renderStatusIcon(leakReport.udp_verdict)}
                 </div>
                 <div className="rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-surface)]/75 p-3 text-[12px]">
-                  {leakReport.udp_summary}
+                  {statusLabel(leakReport.udp_summary)}
                 </div>
                 <div className="space-y-1.5">
                   <div className="text-[11px] font-medium text-[var(--ds-text-secondary)]">
@@ -1555,26 +1468,26 @@ export const NetworkProbePanel: React.FC<Props> = ({
                   </div>
                   <div className="divide-y divide-[var(--ds-separator)] overflow-hidden rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-surface)]/75">
                     {leakReport.stun_observations.map((st, idx) => (
-                      <div key={idx} className="flex items-center justify-between px-3 py-2">
-                        <div>
+                      <div key={idx} className="flex flex-wrap items-center justify-between gap-1 px-3 py-2">
+                        <div className="min-w-0 break-all">
                           <div className="font-medium">
-                            {st.path === "proxy_socks5_udp" ? tr("代理 SOCKS5 UDP") : tr("本机直连 UDP")}
+                            {st.path === "proxy_socks5_udp" ? tr("代理 SOCKS5 UDP") : tr("系统默认路径")}
                           </div>
                           <div className="mono text-[11px] text-[var(--ds-text-secondary)]">
                             {st.ok
                               ? `${maskIp(st.mapped_ip, hideIp)}:${st.mapped_port ?? ""}`
-                              : st.error ?? tr("失败")}
+                              : st.error ? statusLabel(st.error) : tr("失败")}
                           </div>
                         </div>
                         <span className="mono text-[11px] text-[var(--ds-text-secondary)]">
-                          {st.latency_ms !== null ? `${st.latency_ms} ms` : "-"}
+                          {st.server} · {st.latency_ms !== null ? `${st.latency_ms} ms` : "-"}
                         </span>
                       </div>
                     ))}
                   </div>
                 </div>
                 <div className="mono border-t border-[var(--ds-separator)] pt-2.5 text-[11px] text-[var(--ds-text-secondary)]">
-                  {tr("代理 HTTP：")}{maskIp(leakReport.proxy_exit_ip, hideIp)}{tr(" · 直连：")}
+                  {tr("代理 HTTP：")}{maskIp(leakReport.proxy_exit_ip, hideIp)}{tr(" · 系统默认路径：")}
                   {maskIp(leakReport.direct_exit_ip, hideIp)}
                 </div>
               </div>

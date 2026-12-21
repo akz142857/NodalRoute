@@ -20,16 +20,29 @@ import {
   Play,
   RefreshCw,
   Search,
+  Server,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   X,
 } from "lucide-react";
-import type { ProxiesSnapshot, ProxyGroupInfo, ProxyNodeInfo, RoutingMode } from "../types";
+import type {
+  ProxiesSnapshot,
+  ProxyGroupInfo,
+  ProxyNodeInfo,
+  RoutingMode,
+  SelfHostedNodeRecord,
+} from "../types";
 import { useRouteKey } from "../evalStore";
 import { isInventory, isProxyNode, isSelector, previewGroups, proxyGroups } from "../proxyGroups";
+import { indexSelfHostedByTag } from "../selfHosted";
+import { refreshSelfHostedFleet, useSelfHostedFleet } from "../selfHostedPatrolStore";
 import { api, formatError, hasAiLabel } from "../api";
 import { copyTextToClipboard } from "../utils/clipboard";
+import { ConfirmSheet } from "../components/ConfirmSheet";
 import { ContextMenu, type ContextMenuItem } from "../components/ContextMenu";
+import { SelfHostedFleetSheet } from "../components/SelfHostedFleetSheet";
+import { SelfHostedNodeSheet, type SelfHostedSheetTab } from "../components/SelfHostedNodeSheet";
 
 type ProxySortMode = "default" | "delay" | "name";
 type ProxyInfoMode = "compact" | "detailed";
@@ -90,6 +103,7 @@ interface Props {
   visible: boolean;
   session: string | null;
   kernelReady: boolean;
+  waitingPort: number | null;
   routingMode: RoutingMode;
   activeProfileId: string | null;
   hasKernel: boolean;
@@ -167,6 +181,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
   visible: pageVisible,
   session,
   kernelReady,
+  waitingPort,
   routingMode,
   activeProfileId,
   hasKernel,
@@ -193,6 +208,19 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
   const [timedOutNodes, setTimedOutNodes] = useState<Record<string, boolean>>({});
   const [testingGroup, setTestingGroup] = useState<string | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; items: ContextMenuItem[] } | null>(null);
+  const [selfHostedNodes, setSelfHostedNodes] = useState<SelfHostedNodeRecord[]>([]);
+  const [selfHostedSheetTarget, setSelfHostedSheetTarget] = useState<{
+    profileId: string;
+    profileName?: string;
+    nodeTag: string;
+    tab: SelfHostedSheetTab;
+  } | null>(null);
+  const [pendingUnbind, setPendingUnbind] = useState<{
+    profileId: string;
+    nodeTag: string;
+  } | null>(null);
+  const [fleetOpen, setFleetOpen] = useState(false);
+  const { overview: fleetOverview, summary: fleetSummary } = useSelfHostedFleet();
   const [viewPrefs, setViewPrefs] = useState<ProxyViewPrefs>(loadViewPrefs);
   const [viewMenuOpen, setViewMenuOpen] = useState(false);
 
@@ -365,6 +393,20 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
     }
   };
 
+  const loadSelfHostedNodes = async (profileId = activeProfileId) => {
+    const version = loadVersion.current;
+    if (!profileId) {
+      setSelfHostedNodes([]);
+      return;
+    }
+    try {
+      const list = await api.listSelfHostedNodes(profileId);
+      if (version === loadVersion.current) setSelfHostedNodes(list);
+    } catch {
+      if (version === loadVersion.current) setSelfHostedNodes([]);
+    }
+  };
+
   useEffect(() => {
     setData(null);
     setLoadFailed(false);
@@ -372,10 +414,13 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
     setPreviewData(null);
     setTimedOutNodes({});
     setMenu(null);
+    setSelfHostedSheetTarget(null);
     setTestingGroup(null);
     selecting.current = null;
     setSwitching(null);
     if (!session) void loadPreview();
+    void loadSelfHostedNodes(activeProfileId);
+    void refreshSelfHostedFleet();
     return () => { loadVersion.current++; };
   }, [session, activeProfileId]);
 
@@ -394,6 +439,11 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
     }, 30_000);
     return () => window.clearInterval(timer);
   }, [pageVisible, session, trackingAuto]);
+
+  const selfHostedByTag = useMemo(
+    () => indexSelfHostedByTag(selfHostedNodes),
+    [selfHostedNodes],
+  );
 
   const effectiveData = kernelReady ? data : previewData;
   const { visibleGroups, primary, policyCount, hiddenGroupCount, manualGroups, hiddenMembers } = useMemo(
@@ -517,6 +567,25 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
     });
   };
 
+  const locateSelfHostedNode = (profileId: string, nodeTag: string) => {
+    if (profileId !== activeProfileId) {
+      onNotify(tr("该自建节点属于其他订阅配置，切换至该配置后即可定位。"));
+      return;
+    }
+    const targetGroup =
+      visibleGroups.find((g) => g.all.includes(nodeTag)) ??
+      effectiveData?.groups.find((g) => g.all.includes(nodeTag));
+    if (!targetGroup) {
+      onNotify(tr("当前可见策略组中未找到节点「{0}」（可尝试开启显示隐藏代理组）。", nodeTag));
+      return;
+    }
+    setFleetOpen(false);
+    if (!visibleGroups.some((g) => g.name === targetGroup.name)) {
+      updateViewPrefs({ showHiddenGroups: true });
+    }
+    window.setTimeout(() => revealNode(targetGroup.name, nodeTag), 60);
+  };
+
   if (!kernelReady && !activeProfileId) {
     return (
       <div className="py-10">
@@ -559,6 +628,39 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
         </div>
 
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setFleetOpen(true)}
+            className={`hig-bezel relative inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-[11.5px] font-medium ${
+              fleetSummary.attention
+                ? "border-[var(--ds-red)]/45 text-[var(--ds-red)]"
+                : "text-[var(--ds-text-primary)]"
+            }`}
+            title={tr("打开多服务器自建节点集中管理与定期巡检")}
+          >
+            <Server
+              className={`h-3.5 w-3.5 ${
+                fleetSummary.attention ? "text-[var(--ds-red)]" : "text-[var(--ds-accent)]"
+              }`}
+            />
+            <span>{tr("自建服务器")}</span>
+            {fleetSummary.totalNodes > 0 && (
+              <span className="mono rounded-full bg-[var(--ds-control-bg)] px-1.5 py-0.5 text-[10px]">
+                {fleetSummary.totalNodes}
+              </span>
+            )}
+            {(fleetSummary.inProgressCount > 0 || fleetOverview.patrol_all_in_progress) && (
+              <RefreshCw className="h-3 w-3 animate-spin text-[var(--ds-accent)]" />
+            )}
+            {fleetSummary.attention && (
+              <span
+                role="img"
+                aria-label={tr("自建服务器存在异常")}
+                className="h-1.5 w-1.5 rounded-full bg-[var(--ds-red)]"
+              />
+            )}
+          </button>
+
           {visibleGroups.length > 1 && (
             <button
               type="button"
@@ -766,7 +868,14 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
       </div>
 
       {/* Calm Apple Status Banner when Kernel is Idle */}
-      {!kernelReady && (
+      {waitingPort !== null ? (
+        <div role="status" className="hig-card rounded-2xl px-4 py-3.5">
+          <div className="text-[13px] font-semibold">{tr("正在等待端口 {0} 释放", waitingPort)}</div>
+          <p className="mt-0.5 text-[11.5px] text-[var(--ds-text-secondary)]">
+            {tr("端口可用后会自动重试，无需修改设置。")}
+          </p>
+        </div>
+      ) : !kernelReady && (
         <div className="hig-card flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-3.5">
           <div className="flex min-w-0 items-center gap-3.5">
             <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[9px] bg-[var(--ds-accent)]/14 text-[var(--ds-accent)]">
@@ -1070,6 +1179,9 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                           : hiddenOnly ? tr("可在显示选项中开启「显示隐藏代理组」。") : tr("未加入手动组");
                         const testing = testingNodes.has(nodeName);
                         const unavailable = isNodeUnavailable(nodeName);
+                        const shBinding = selfHostedByTag.get(nodeName);
+                        const canManageSelfHosted =
+                          !strategy && Boolean(activeProfileId) && isProxyNode(info?.type);
                         const delay = unavailable ? null : info?.delay_ms;
                         const hasDelay = delay != null && delay > 0;
                         const dotClass = unavailable
@@ -1119,10 +1231,66 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                                     label: tr("测试节点延迟"),
                                     onSelect: () => handleTestSingle(nodeName),
                                   }] : []),
+                                  ...(canManageSelfHosted && activeProfileId ? [{
+                                    id: "self-hosted-manage",
+                                    label: shBinding
+                                      ? tr("管理自建服务器")
+                                      : tr("连接自建服务器"),
+                                    separatorBefore: true,
+                                    onSelect: () => {
+                                      setSelfHostedSheetTarget({
+                                        profileId: activeProfileId,
+                                        nodeTag: nodeName,
+                                        tab: "security",
+                                      });
+                                    },
+                                  }] : []),
+                                  ...(canManageSelfHosted && shBinding?.ssh && activeProfileId ? [{
+                                    id: "self-hosted-monitor",
+                                    label: tr("服务器监控（只读）"),
+                                    onSelect: () => {
+                                      setSelfHostedSheetTarget({
+                                        profileId: activeProfileId,
+                                        nodeTag: nodeName,
+                                        tab: "monitor",
+                                      });
+                                    },
+                                  }, {
+                                    id: "self-hosted-diagnose",
+                                    label: tr("大模型联合诊断（只读）"),
+                                    onSelect: () => {
+                                      setSelfHostedSheetTarget({
+                                        profileId: activeProfileId,
+                                        nodeTag: nodeName,
+                                        tab: "diagnose",
+                                      });
+                                    },
+                                  }, {
+                                    id: "self-hosted-upgrade",
+                                    label: tr("升级与回滚评估（只读）"),
+                                    onSelect: () => {
+                                      setSelfHostedSheetTarget({
+                                        profileId: activeProfileId,
+                                        nodeTag: nodeName,
+                                        tab: "upgrade",
+                                      });
+                                    },
+                                  }] : []),
+                                  ...(canManageSelfHosted && shBinding && activeProfileId ? [{
+                                    id: "self-hosted-unbind",
+                                    label: tr("解绑自建节点"),
+                                    danger: true,
+                                    onSelect: () => {
+                                      setPendingUnbind({
+                                        profileId: activeProfileId,
+                                        nodeTag: nodeName,
+                                      });
+                                    },
+                                  }] : []),
                                   {
                                     id: "copy",
                                     label: tr("复制节点名称"),
-                                    separatorBefore: kernelReady,
+                                    separatorBefore: kernelReady || canManageSelfHosted,
                                     onSelect: () => {
                                       void copyTextToClipboard(
                                         nodeName,
@@ -1167,9 +1335,24 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                                 </span>
                               )}
                               <div className="min-w-0">
-                                <div className={`truncate text-[13px] tracking-[-0.01em] ${selected
-                                  ? "font-semibold text-[var(--ds-text-primary)]" : "font-medium"}`}>
-                                  {displayName}
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <div className={`truncate text-[13px] tracking-[-0.01em] ${selected
+                                    ? "font-semibold text-[var(--ds-text-primary)]" : "font-medium"}`}>
+                                    {displayName}
+                                  </div>
+                                  {shBinding && (
+                                    <span
+                                      className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-[var(--ds-accent)]/12 px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--ds-accent)]"
+                                      title={
+                                        shBinding.trusted_cert_pin
+                                          ? tr("自建节点 · 已绑定可信叶证书指纹")
+                                          : tr("自建节点")
+                                      }
+                                    >
+                                      <ShieldCheck className="h-2.5 w-2.5" />
+                                      {!isCompact && (shBinding.trusted_cert_pin ? tr("已钉证") : tr("自建"))}
+                                    </span>
+                                  )}
                                 </div>
                               </div>
                               {pending && (
@@ -1192,18 +1375,45 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                                   )}
                                 </div>
                               )}
-                              {kernelReady && (
-                                <button
-                                  type="button"
-                                  disabled={testing}
-                                  onClick={() => handleTestSingle(nodeName)}
-                                  className={`relative mono ml-auto inline-flex shrink-0 items-center gap-1.5 rounded-md px-1.5 py-0.5 text-right font-medium tabular-nums transition hover:bg-black/6 dark:hover:bg-white/10 ${isCompact ? "text-[12px]" : "text-[11.5px]"} ${readOnly && !hasDelay && !unavailable ? "text-[var(--ds-accent)]" : delayTextClass}`}
-                                  aria-label={tr("测试「{0}」的延迟", nodeName)}
-                                  title={tr("点击单独测速")}
-                                >
-                                  {!isCompact && <span className={`h-1.5 w-1.5 rounded-full ${dotClass}`} />}
-                                  {testing ? tr("测速中") : unavailable ? tr("超时") : hasDelay ? `${delay} ms` : tr("测速")}
-                                </button>
+                              {(kernelReady || (canManageSelfHosted && activeProfileId)) && (
+                                <div className="ml-auto flex shrink-0 items-center gap-1">
+                                  {kernelReady && (
+                                    <button
+                                      type="button"
+                                      disabled={testing}
+                                      onClick={() => handleTestSingle(nodeName)}
+                                      className={`relative mono inline-flex shrink-0 items-center gap-1.5 rounded-md px-1.5 py-0.5 text-right font-medium tabular-nums transition hover:bg-black/6 dark:hover:bg-white/10 ${isCompact ? "text-[12px]" : "text-[11.5px]"} ${readOnly && !hasDelay && !unavailable ? "text-[var(--ds-accent)]" : delayTextClass}`}
+                                      aria-label={tr("测试「{0}」的延迟", nodeName)}
+                                      title={tr("点击单独测速")}
+                                    >
+                                      {!isCompact && <span className={`h-1.5 w-1.5 rounded-full ${dotClass}`} />}
+                                      {testing ? tr("测速中") : unavailable ? tr("超时") : hasDelay ? `${delay} ms` : tr("测速")}
+                                    </button>
+                                  )}
+                                  {canManageSelfHosted && activeProfileId && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setSelfHostedSheetTarget({
+                                          profileId: activeProfileId,
+                                          nodeTag: nodeName,
+                                          tab: "security",
+                                        });
+                                      }}
+                                      className={`relative inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 font-medium transition hover:bg-black/6 dark:hover:bg-white/10 ${isCompact ? "text-[11px]" : "text-[11px]"} ${
+                                        shBinding
+                                          ? "text-[var(--ds-accent)]"
+                                          : "text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
+                                      }`}
+                                      aria-label={shBinding ? tr("管理自建服务器「{0}」", nodeName) : tr("连接自建服务器「{0}」", nodeName)}
+                                      title={shBinding ? tr("管理自建服务器") : tr("连接自建服务器")}
+                                    >
+                                      <ShieldCheck className="h-3 w-3 shrink-0" />
+                                      {!isCompact && <span>{shBinding ? tr("管理") : tr("自建")}</span>}
+                                    </button>
+                                  )}
+                                </div>
                               )}
                             </div>}
                           </div>
@@ -1232,6 +1442,81 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
       )}
 
       {menu && <ContextMenu x={menu.x} y={menu.y} items={menu.items} onClose={() => setMenu(null)} />}
+
+      {fleetOpen && (
+        <SelfHostedFleetSheet
+          open={fleetOpen}
+          activeProfileId={activeProfileId ?? null}
+          candidates={activeProfileId ? Object.entries(effectiveData?.nodes ?? {})
+            .filter(([name, n]) => /^(shadowsocks|ss|hy2|hysteria2)$/i.test(n.type) &&
+              !fleetOverview.items.some(i => i.binding.profile_id === activeProfileId && i.current_node_tag === name && i.endpoint_present_in_profile))
+            .map(([name]) => name) : []}
+          onRemoved={() => void loadSelfHostedNodes(activeProfileId)}
+          onClose={() => setFleetOpen(false)}
+          onLocateNode={locateSelfHostedNode}
+          onOpenNodeManage={(pid, tag, tab = "security") => {
+            const matchedItem = fleetOverview.items.find(
+              (i) => i.binding.profile_id === pid && (i.current_node_tag ?? i.binding.last_node_tag) === tag,
+            );
+            setSelfHostedSheetTarget({
+              profileId: pid,
+              profileName: matchedItem && !matchedItem.is_active_profile ? matchedItem.profile_name : undefined,
+              nodeTag: tag,
+              tab,
+            });
+          }}
+          onNotify={onNotify}
+        />
+      )}
+
+      {selfHostedSheetTarget && (
+        <SelfHostedNodeSheet
+          key={`${selfHostedSheetTarget.profileId}:${selfHostedSheetTarget.nodeTag}`}
+          profileId={selfHostedSheetTarget.profileId}
+          profileName={selfHostedSheetTarget.profileName}
+          nodeTag={selfHostedSheetTarget.nodeTag}
+          kernelReady={kernelReady && selfHostedSheetTarget.profileId === activeProfileId}
+          pageVisible={pageVisible}
+          initialTab={selfHostedSheetTarget.tab}
+          onClose={() => {
+            setSelfHostedSheetTarget(null);
+          }}
+          onChanged={() => {
+            void loadSelfHostedNodes(activeProfileId);
+            void refreshSelfHostedFleet();
+            if (kernelReady) void loadLive();
+            else void loadPreview();
+          }}
+          onNotify={onNotify}
+        />
+      )}
+
+      {pendingUnbind && (
+        <ConfirmSheet
+          title={tr("解绑自建节点")}
+          message={tr(
+            "确定解除节点「{0}」的自建绑定吗？将同时清除 SSH 配置、本地可信证书指纹与定期巡检策略（不会修改远端服务器）。",
+            pendingUnbind.nodeTag,
+          )}
+          action={tr("确认解绑")}
+          onCancel={() => setPendingUnbind(null)}
+          onConfirm={async () => {
+            const target = pendingUnbind;
+            try {
+              await api.unbindSelfHostedNode(target.profileId, target.nodeTag);
+              if (target.profileId === activeProfileId) {
+                void loadSelfHostedNodes(activeProfileId);
+              }
+              void refreshSelfHostedFleet();
+              onNotify(tr("已解除自建节点绑定并清理本地可信指纹。"));
+            } catch (err) {
+              onNotify(formatError(err));
+            } finally {
+              setPendingUnbind(null);
+            }
+          }}
+        />
+      )}
     </div>
   );
 });

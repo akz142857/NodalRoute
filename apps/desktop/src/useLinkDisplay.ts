@@ -89,6 +89,7 @@ export function useLinkDisplay(snapshot: RuntimeSnapshot, visible = true) {
     sample.variation_ms != null && tr("响应波动 {0} ms", sample.variation_ms), time].filter(Boolean).join(" · ") : "";
   let summary = "";
   if (fault) summary = fault;
+  else if (snapshot.kernel.status === "waiting_for_port") summary = tr("端口可用后会自动重试，无需修改设置。");
   else if (state === "checking") summary = tr("正在确认当前线路…");
   else if (noMeasurement) summary = route;
   else if (state === "direct_only") summary = tr("仅确认直连，尚未核实代理线路");
@@ -105,5 +106,5 @@ export function useLinkDisplay(snapshot: RuntimeSnapshot, visible = true) {
   const comparison = expires && state !== "unknown" && !tun && !direct ? linkCheck : null;
   return { grade, tone: policy.tones[grade], label, summary, details, comparison, state,
     fault: !!fault, showQuality: state !== "standby" && !noMeasurement,
-    sample: policy.detailed && sample ? health?.checked_at : undefined };
+    sample: sample ? health?.checked_at : undefined };
 }

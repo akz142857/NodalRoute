@@ -7,14 +7,16 @@ import type { RuntimeSnapshot } from "../types";
 const Crystal = React.memo(function Crystal({ grade, sample }: { grade: number; sample?: string }) {
   return (
     <>
-      <span key={sample} className="signal-orb" aria-hidden="true">
-        <span className="signal-glass" />
+      <span className="signal-lamps" aria-hidden="true">
+        <svg viewBox="0 0 48 48">
+          {[0, 1, 2, 3, 4].map(i => <circle key={i} cx="24" cy="24" r="19"
+            className={i < grade ? "lit" : undefined}
+            transform={`rotate(${i * 72 - 85} 24 24)`} />)}
+        </svg>
       </span>
-      <svg viewBox="0 0 48 48" aria-hidden="true">
-        {[0, 1, 2, 3, 4].map(i => <circle key={i} cx="24" cy="24" r="19"
-          className={i < grade ? "lit" : undefined}
-          transform={`rotate(${i * 72 - 85} 24 24)`} />)}
-      </svg>
+      <span className="signal-glass" aria-hidden="true">
+        <span key={sample} className="signal-tide" />
+      </span>
     </>
   );
 });

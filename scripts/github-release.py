@@ -43,6 +43,14 @@ def version_check():
     require(plugin["requireSignedVersion"] and plugin["pubkey"] and
             plugin["endpoints"] == [f"https://github.com/{REPO}/releases/latest/download/latest.json"],
             "Unexpected updater configuration")
+    win = json.loads(Path("apps/desktop/src-tauri/tauri.windows.conf.json").read_text())
+    require(win["plugins"]["updater"]["endpoints"] ==
+            [f"https://github.com/{REPO}/releases/latest/download/latest-windows.json"],
+            "Unexpected Windows updater configuration")
+    for suffix in ("", "-windows"):
+        path = ROOT / "docs/releases" / f"{version}{suffix}.md"
+        require(path.is_file() and path.read_text(encoding="utf-8").strip(),
+                f"Missing release notes: {path.name}")
     return version
 
 
@@ -121,16 +129,38 @@ def validate_draft(release_id, digest):
     draft = api(f"releases/{release_id}")
     require(draft["draft"] and not draft["prerelease"] and draft["tag_name"] == tag
             and draft["target_commitish"] == revision, "Draft does not match the commit")
-    assets = draft["assets"]
+    return validate_assets(draft, digest)
+
+
+def validate_assets(release, digest):
+    assets = release["assets"]
     require(len(assets) == len(payloads) + 1 and {a["name"] for a in assets} == {*payloads, "SHA256SUMS"}
             and all(a["state"] == "uploaded" and re.fullmatch(r"sha256:[0-9a-f]{64}", a.get("digest") or "")
                     for a in assets), "Unexpected release assets")
     digests = {a["name"]: a["digest"].split(":")[1] for a in assets}
     require(hashlib.sha256(checksums(digests, payloads)).hexdigest() == digests["SHA256SUMS"] == digest,
-            "Draft assets changed")
-    require((draft["body"] or "").replace("\r\n", "\n").strip() == release_body(),
-            "Draft release notes changed")
+            "Release assets changed")
+    require((release["body"] or "").replace("\r\n", "\n").strip() == release_body(),
+            "Release notes changed")
     return {a["name"]: a["id"] for a in assets}
+
+
+def published():
+    """Read-only. Check GitHub's Latest selection and the URLs used by installed apps."""
+    release = api("releases/latest")
+    require(not release["draft"] and not release["prerelease"] and release["tag_name"] == tag
+            and release["target_commitish"] == revision
+            and api(f"git/ref/tags/{tag}")["object"]["sha"] == revision,
+            "Latest release or tag does not match HEAD")
+    validate_assets(release, check_files(out, payloads))
+    for name in (updater.MANIFEST, "latest-windows.json", "SHA256SUMS"):
+        url = f"https://github.com/{REPO}/releases/latest/download/{name}"
+        data = subprocess.check_output(["curl", "-q", "-fsSL", "--proto", "=https",
+                                        "--max-time", "60", "--retry", "3",
+                                        "--max-filesize", "262144", url])
+        require(data == (out / name).read_bytes(), f"Latest download mismatch: {name}")
+        print(f"{name} OK")
+    print(f"Verified {tag} at {revision} with {len(release['assets'])} assets")
 
 
 def stage(run_id):
@@ -212,6 +242,9 @@ if __name__ == "__main__":
         require(args == [revision], "Release commit changed")
         check_files(out, mac if (out / "SHA256SUMS").read_bytes() == local_checksums(out, mac) else payloads)
         clean_release(revision)
+        sys.exit(0)
+    if mode == "published":
+        published()
         sys.exit(0)
     run_id = gate()
     if mode == "windows":

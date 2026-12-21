@@ -1,6 +1,6 @@
 use core_model::{AiReadinessReport, ScoreBreakdown, ScoringPolicy, ScoringProfileMode};
 
-pub const SCORING_ENGINE_VERSION: &str = "v3.0";
+pub const SCORING_ENGINE_VERSION: &str = "v3.1";
 
 /// Validates a loaded or user-edited `ScoringPolicy` to prevent invalid/corrupted remote JSON
 /// from breaking evaluation math or probing arbitrary non-HTTPS URLs.
@@ -246,7 +246,7 @@ impl ScoringEngine {
 
         if !input.via_proxy {
             total -= p.proxy_disabled_penalty;
-            link_quality -= p.proxy_disabled_penalty;
+            gate_waf -= p.proxy_disabled_penalty;
             reasons.push("sing-box 代理未启动，当前仅检测本机直连网络".to_string());
             deductions.push(format!("未启动代理 -{}", p.proxy_disabled_penalty));
         }
@@ -363,7 +363,7 @@ impl ScoringEngine {
         }
 
         if reasons.is_empty() {
-            reasons.push("多源情报与黑名单零命中、链路低延迟且出口纯净".to_string());
+            reasons.push("当前样本未发现额外风险，未采集项不参与判定".to_string());
         }
 
         let score = total.clamp(0, 100) as u8;
@@ -693,6 +693,39 @@ mod tests {
             dev_out.breakdown.link_quality_score < risk_out.breakdown.link_quality_score,
             "LowLatencyDev should penalize 1500ms latency more strictly than AiRiskFirst"
         );
+    }
+
+    #[test]
+    fn network_dimensions_do_not_trade_reputation_for_latency() {
+        let engine = ScoringEngine::default();
+        let mut input = NetworkScoreInput {
+            via_proxy: false,
+            proxycheck_risk: None,
+            proxycheck_type: None,
+            proxycheck_subnet_devices: 0,
+            geo_is_proxy: false,
+            geo_is_hosting: true,
+            geo_org_hint: None,
+            dnsbl_hits: 0,
+            tor_exit: false,
+            ipapi_abuser: false,
+            abuseipdb_confidence: None,
+            avg_latency_ms: Some(100),
+            jitter_ms: Some(0),
+            same_cn_direct_exit: false,
+            cf_trace_ok: true,
+            failed_endpoints: 0,
+            total_endpoints: 1,
+        };
+        let direct = engine.score_network(&input).breakdown;
+        assert_eq!(direct.link_quality_score, 100);
+        assert_eq!(direct.ip_purity_score, 86);
+        assert!(direct.gate_waf_score < 100);
+        input.via_proxy = true;
+        input.avg_latency_ms = Some(3000);
+        let slow = engine.score_network(&input).breakdown;
+        assert_eq!(slow.ip_purity_score, direct.ip_purity_score);
+        assert!(slow.link_quality_score < direct.link_quality_score);
     }
 
     #[test]

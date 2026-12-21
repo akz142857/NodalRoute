@@ -11,7 +11,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTUP_TOOLCHAIN: 1.95.0
+  RUSTUP_TOOLCHAIN: 1.100.1
 
 jobs:
   verify-macos:
@@ -42,6 +42,7 @@ jobs:
           bash -n scripts/release-macos.sh
           bash -n scripts/verify-macos.sh
           python3 -B scripts/github-release.py check
+          python3 -B scripts/test_github_release.py
           python3 -B scripts/test_clean_build.py
       - name: Build bundled cores and reproduce them from the offline source kit
         run: python3 -B scripts/test_bundle_core.py
@@ -49,6 +50,7 @@ jobs:
         run: |
           pnpm --dir apps/desktop install --frozen-lockfile
           pnpm --dir apps/desktop build
+          pnpm --dir apps/desktop test
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Run workspace tests including loopback integration

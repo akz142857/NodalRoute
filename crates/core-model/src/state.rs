@@ -19,6 +19,9 @@ pub enum RoutingMode {
 pub enum KernelState {
     #[default]
     Stopped,
+    WaitingForPort {
+        port: u16,
+    },
     Validating {
         profile_id: String,
     },

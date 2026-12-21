@@ -495,6 +495,72 @@ pub async fn resolve(output: CompilationOutput) -> RouteResult<CompilationOutput
         .map(|r| r.output)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LeafHandshakeVerification {
+    pub name_matched: bool,
+    pub pin_only: bool,
+}
+
+/// Verifies a self-hosted Hysteria2 outbound against an SSH-fetched 64-char hex leaf SHA-256
+/// using the existing QUIC (+ Salamander) TLS 1.3 verifier. Never sends proxy credentials.
+pub(crate) async fn verify_leaf_handshake(
+    node: &Value,
+    expected_sha256_hex: &str,
+) -> RouteResult<LeafHandshakeVerification> {
+    if node["type"] != "hysteria2" {
+        return Err(error("仅支持对 Hysteria2 节点进行叶证书指纹握手核验。"));
+    }
+    if node.get("detour").is_some()
+        || node["tls"]["enabled"] == false
+        || node["tls"]["disable_sni"] == true
+        || [
+            "certificate_path",
+            "certificate_public_key_sha256",
+            "utls",
+            "reality",
+        ]
+        .iter()
+        .any(|k| node["tls"].get(*k).is_some())
+    {
+        return Err(error(INVALID));
+    }
+    let mut clean = node.clone();
+    if let Some(map) = clean.as_object_mut()
+        && map.get("obfs").is_some_and(Value::is_null)
+    {
+        map.remove("obfs");
+    }
+    if let Some(tls) = clean.as_object_mut().and_then(|map| {
+        map.entry("tls".to_string())
+            .or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
+    }) {
+        tls.insert("enabled".to_string(), Value::Bool(true));
+        tls.remove("insecure");
+        tls.remove("certificate");
+        tls.remove("certificate_public_key_sha256");
+    }
+    let strict_pin = format!("leaf:{expected_sha256_hex}");
+    match tokio::time::timeout(Duration::from_secs(6), probe(&clean, &strict_pin)).await {
+        Ok(Ok(_pem)) => Ok(LeafHandshakeVerification {
+            name_matched: true,
+            pin_only: false,
+        }),
+        Ok(Err(e)) if e.message == NAME => {
+            let spki_pin = format!("leaf-spki:{expected_sha256_hex}");
+            tokio::time::timeout(Duration::from_secs(6), probe(&clean, &spki_pin))
+                .await
+                .map_err(|_| error(TIMEOUT))??;
+            Ok(LeafHandshakeVerification {
+                name_matched: false,
+                pin_only: true,
+            })
+        }
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(error(TIMEOUT)),
+    }
+}
+
 /// A valid digest on an older runtime file proves integrity, not that
 /// the old translator honoured the subscription's pins. Require the same
 /// endpoint, TLS settings and a single canonical certificate for each pin.

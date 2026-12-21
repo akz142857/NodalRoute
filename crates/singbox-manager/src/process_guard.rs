@@ -35,27 +35,42 @@ pub fn allocate_loopback_port() -> RouteResult<u16> {
     Ok(port)
 }
 
-/// Adaptively chooses the mixed proxy port: prefers `preferred`, and if occupied
-/// (e.g. by Clash Party or another tool), automatically steps through `preferred+1..preferred+30`
-/// or falls back to a free ephemeral port so startup never fails on port conflicts.
-pub fn resolve_adaptive_mixed_port(preferred: u16, allow_lan: bool) -> RouteResult<u16> {
-    let bind_host = if allow_lan { "0.0.0.0" } else { "127.0.0.1" };
-    for candidate in preferred..=preferred.saturating_add(30) {
-        if let Ok(listener) = TcpListener::bind((bind_host, candidate))
-            && std::net::UdpSocket::bind((bind_host, candidate)).is_ok()
-        {
-            return listener
-                .local_addr()
-                .map(|addr| addr.port())
-                .map_err(|error| RouteError::new(FailureStage::KernelSpawn, error.to_string()));
-        }
+/// Check exactly the configured mixed port. A different port would silently
+/// disconnect clients that use a fixed HTTP_PROXY or SOCKS endpoint.
+pub fn check_mixed_port(port: u16, allow_lan: bool) -> RouteResult<()> {
+    if port == 0 {
+        return Err(RouteError::new(
+            FailureStage::SchemaGuard,
+            "混合代理端口必须在 1–65535 之间",
+        ));
     }
-    let listener = TcpListener::bind((bind_host, 0))
-        .map_err(|error| RouteError::new(FailureStage::KernelSpawn, error.to_string()))?;
-    listener
-        .local_addr()
-        .map(|addr| addr.port())
-        .map_err(|error| RouteError::new(FailureStage::KernelSpawn, error.to_string()))
+    let addr = (if allow_lan { "0.0.0.0" } else { "127.0.0.1" }, port);
+    let failure = |protocol: &str, err: std::io::Error| {
+        if err.kind() == std::io::ErrorKind::AddrInUse {
+            let mut error = RouteError::new(
+                FailureStage::MixedPortInUse,
+                format!("混合代理端口 {port}（{protocol}）已被占用。请关闭占用该端口的程序后重试，或在连接选项中手动更改端口。"),
+            );
+            error.port_conflict = Some(Box::new(core_model::error::PortConflict {
+                id: uuid::Uuid::new_v4().to_string(),
+                port,
+                tcp: protocol == "TCP",
+                allow_lan,
+                profile_id: None,
+                tun: false,
+            }));
+            error
+        } else {
+            RouteError::new(
+                FailureStage::KernelPreflight,
+                format!("无法绑定混合代理端口 {port}（{protocol}）。"),
+            )
+            .with_detail(err.to_string())
+        }
+    };
+    let _tcp = TcpListener::bind(addr).map_err(|e| failure("TCP", e))?;
+    let _udp = std::net::UdpSocket::bind(addr).map_err(|e| failure("UDP", e))?;
+    Ok(())
 }
 
 /// Generates a per-session 256-bit random Bearer secret for Clash API authentication.
@@ -152,7 +167,14 @@ impl ManagedKernelProcess {
         secret: String,
         mixed_port: u16,
     ) -> RouteResult<Self> {
-        let mut child = kernel_command(&binary_path)
+        let mut command = kernel_command(&binary_path);
+        // A SIGKILL skips Drop. Only the foreground child gets this pipe,
+        // never the privileged launchd service or preflight commands.
+        #[cfg(target_os = "macos")]
+        command
+            .stdin(Stdio::piped())
+            .env("NODALROUTE_PARENT_PIPE", "1");
+        let mut child = command
             .args(["run", "--disable-color", "-c"])
             .arg(&config_path)
             .arg("-D")
@@ -281,6 +303,10 @@ impl ManagedKernelProcess {
         let Some(mut child) = self.child.take() else {
             return Ok(());
         };
+        // wait() normally closes stdin. Keep the lifetime pipe open through
+        // graceful shutdown so the child receives just one termination signal.
+        #[cfg(target_os = "macos")]
+        let _parent_pipe = child.stdin.take();
         #[cfg(windows)]
         child
             .start_kill()
@@ -438,4 +464,43 @@ async fn drains_long_and_invalid_lines_without_losing_next_record() {
     }
     drain_logs(&b"hello\n".repeat(700)[..], "info", ring.clone()).await;
     assert_eq!(ring.read().unwrap().len(), 500);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "requires the bundled macOS NODAL_ROUTE_TEST_SING_BOX"]
+async fn idle_kernel_exits_when_the_desktop_pipe_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mixed = allocate_loopback_port().unwrap();
+    let api = allocate_loopback_port().unwrap();
+    let addr = format!("127.0.0.1:{api}");
+    let config = dir.path().join("test.json");
+    let secret = uuid::Uuid::new_v4().to_string();
+    let doc = serde_json::json!({
+        "log": {"disabled": true},
+        "inbounds": [{"type":"mixed","listen":"127.0.0.1","listen_port":mixed}],
+        "outbounds": [{"type":"direct"}],
+        "experimental": {"clash_api":{"external_controller":addr,"secret":secret}}
+    });
+    std::fs::write(&config, doc.to_string()).unwrap();
+    let mut core = ManagedKernelProcess::spawn_and_probe(
+        "test".into(),
+        std::env::var("NODAL_ROUTE_TEST_SING_BOX").unwrap().into(),
+        config,
+        dir.path().into(),
+        addr,
+        secret,
+        mixed,
+    )
+    .await
+    .unwrap();
+    // No log writes or new traffic to make an orphan notice a broken pipe.
+    let child = core.child.as_mut().unwrap();
+    assert!(child.try_wait().unwrap().is_none());
+    drop(child.stdin.take().unwrap());
+    tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("orphaned foreground kernel")
+        .unwrap();
+    check_mixed_port(mixed, false).unwrap();
 }

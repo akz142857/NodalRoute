@@ -447,8 +447,12 @@ fn rule_matches(
     }
     if matched && let Some(v) = map.get("protocol") {
         has_condition = true;
+        let is_tcp = input.network.eq_ignore_ascii_case("tcp");
         let has_dns = str_values(v).any(|p| p.eq_ignore_ascii_case("dns"));
-        let has_other = str_values(v).any(|p| !p.eq_ignore_ascii_case("dns"));
+        // QUIC runs exclusively over UDP (RFC 9000) and can never match a TCP flow.
+        let has_other = str_values(v).any(|p| {
+            !(p.eq_ignore_ascii_case("dns") || (is_tcp && p.eq_ignore_ascii_case("quic")))
+        });
         if has_dns && input.port == Some(53) {
             matched = true;
         } else if (has_dns && input.port.is_none()) || has_other {
@@ -912,5 +916,25 @@ mod prepared_tests {
         assert_eq!(t3.final_outbound, "direct");
         let t4 = lab.simulate(&query("100.64.0.5"), RoutingMode::Rule);
         assert_eq!(t4.final_outbound, "direct");
+    }
+
+    #[test]
+    fn quic_protocol_rule_never_matches_tcp_but_stays_uncertain_for_udp() {
+        let doc = json!({
+            "route": {
+                "rules": [
+                    {"protocol": "quic", "action": "reject"},
+                    {"domain": ["api.openai.com"], "outbound": "proxy"}
+                ],
+                "final": "direct"
+            }
+        });
+        let tcp_trace = simulate_rule_lab(&doc, &[], &query("api.openai.com"));
+        assert_eq!(tcp_trace.final_outbound, "proxy");
+
+        let mut udp_query = query("api.openai.com");
+        udp_query.network = "udp".into();
+        let udp_trace = simulate_rule_lab(&doc, &[], &udp_query);
+        assert_eq!(udp_trace.final_outbound, "unknown");
     }
 }

@@ -143,7 +143,7 @@ export function AppUpdates({ settings, change, update, dirty, snapshot, appBusy,
       <div className="select-text px-4 py-3 leading-relaxed whitespace-pre-wrap wrap-anywhere">{status.notes.trim()}</div>
     </Group>}
     <Group title={tr("更新设置")}>
-      <Toggle title={tr("启动时检查应用更新")} hint={tr("仅检查正式版，由你决定何时更新。")}
+      <Toggle title={tr("自动检查应用更新")} hint={tr("启动时及每 5 分钟检查正式版，由你决定何时更新。")}
         value={settings.check_app_updates_on_startup}
         onChange={check_app_updates_on_startup => change({ check_app_updates_on_startup })} />
       <Row title="GitHub Releases">

@@ -231,6 +231,8 @@ pub(super) struct State {
     pub user: Option<Plan>,
     pub tun: Option<Plan>,
     pub tun_client: Option<ClashApiClient>,
+    // Set only after our launch or an authenticated controller handshake.
+    pub owned_tun_pid: Option<u32>,
     pub tun_observer: Option<tokio::task::JoinHandle<()>>,
     pub tun_unverified: bool,
     pub lease: Option<Lease>,

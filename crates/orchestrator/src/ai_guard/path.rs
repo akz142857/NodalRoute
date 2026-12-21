@@ -255,6 +255,8 @@ impl GuardPath {
 
 impl Orchestrator {
     pub(crate) async fn guard_path(&self, route: u64) -> Option<GuardPath> {
+        #[cfg(target_os = "macos")]
+        if tun_provider::kill_switch::installed() { return None; }
         let (config_path, profile, client, port, epoch) = {
             let data = self.data.read().await;
             if data.eval_route != route

@@ -180,6 +180,11 @@ impl Orchestrator {
         Ok(guard)
     }
 
+    /// True only for the launch that created this vault (no settings, no profiles).
+    pub fn is_first_run(&self) -> bool {
+        self.first_run
+    }
+
     #[cfg(windows)]
     pub fn get_launch_at_login(&self) -> bool {
         use winreg::{RegKey, enums::HKEY_CURRENT_USER};

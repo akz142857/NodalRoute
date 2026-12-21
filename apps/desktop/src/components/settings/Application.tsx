@@ -1,29 +1,21 @@
+import { AccessSettings, ReportPreview } from "../LocalAI";
 import { experiences } from "../../experience";
 import { isWindows } from "../../platform";
 import { setExperience, useExperience, setAppearance, setLanguage, tr, useAppearance, useLanguage } from "../../interface";
 import { useState } from "react";
-import { Check, ChevronRight, Clipboard, Download, RefreshCw, Undo2 } from "lucide-react";
+import { Check, ChevronRight, Download, RefreshCw, Undo2 } from "lucide-react";
 import { api, formatError } from "../../api";
-import type { IntelApiKeysStatus, KernelUpdateInfo, KernelVersionRecord } from "../../types";
+import type { RuntimeSnapshot, IntelApiKeysStatus, KernelUpdateInfo, KernelVersionRecord } from "../../types";
 import { ConfirmAction, Group, Row, Toggle, type SettingsEditor } from "./Controls";
 
 type Feedback = { onNotify: (message: string) => void };
 
-export function GeneralSettings({ settings, change, login, setLogin, onNotify }: SettingsEditor & Feedback & {
-  login: boolean | null; setLogin: (value: boolean) => void;
+export function GeneralSettings({ settings, change, login, setLogin, onNotify, snapshot, revealAccess }: SettingsEditor & Feedback & {
+  snapshot: RuntimeSnapshot; revealAccess: boolean; login: boolean | null; setLogin: (value: boolean) => void;
 }) {
   const experience = useExperience();
   const appearance = useAppearance();
   const language = useLanguage();
-  async function copyReport() {
-    try {
-      const bundle = await api.exportDiagnostics();
-      await navigator.clipboard.writeText(JSON.stringify(bundle, null, 2));
-      onNotify(tr("已复制脱敏诊断报告"));
-    } catch (error) {
-      onNotify(formatError(error));
-    }
-  }
   return <>
     <Group title={tr("外观与体验")} note={tr("更改立即生效，仅保存在此设备上。")}>
       <Row title={tr("外观")}>
@@ -56,7 +48,8 @@ export function GeneralSettings({ settings, change, login, setLogin, onNotify }:
     </Group>
     <Group title={tr("启动与退出")}>
       <Toggle title={tr("登录时打开 NodalRoute")} value={login ?? false} disabled={login === null}
-        hint={login === null ? tr("暂时无法读取登录项状态。") : tr("登录 macOS 后自动打开应用。")} onChange={setLogin} />
+        hint={login === null ? tr("暂时无法读取登录项状态。")
+          : isWindows ? tr("登录 Windows 后自动打开应用。") : tr("登录 macOS 后自动打开应用。")} onChange={setLogin} />
       <Toggle title={tr("启动时自动运行内核")} hint={tr("使用上次选中的订阅配置。")}
         value={settings.auto_start_kernel}
         onChange={auto_start_kernel => change(auto_start_kernel ? { auto_start_kernel } : { auto_start_kernel, resume_traffic_on_launch: false })} />
@@ -81,9 +74,10 @@ export function GeneralSettings({ settings, change, login, setLogin, onNotify }:
         </select>
       </Row>
       <Row title={tr("诊断报告")} hint={tr("将脱敏后的运行信息复制到剪贴板，便于排查问题。")}>
-        <button className="pref-button" onClick={copyReport}><Clipboard className="size-3.5" aria-hidden />{tr("复制报告")}</button>
+        <ReportPreview onNotify={onNotify}/>
       </Row>
     </Group>
+    <AccessSettings snapshot={snapshot} reveal={revealAccess}/>
   </>;
 }
 

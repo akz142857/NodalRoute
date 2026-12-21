@@ -81,17 +81,13 @@ fn reserve(cache: &mut DetailCache, key: &DetailKey, force: bool) -> Option<Entr
     // Replacing an existing completed key on force=true must never evict a different entry (I44).
     cache.remove(key);
     if cache.len() >= MAX_KEYS {
-        if let Some(oldest) = cache
+        // All slots are busy. Never evict someone else's pending result.
+        let oldest = cache
             .iter()
             .filter_map(|(k, cell)| Some((k, cell.get()?.0)))
             .min_by_key(|(_, at)| *at)
-            .map(|(k, _)| k.clone())
-        {
-            cache.remove(&oldest);
-        } else {
-            // All slots are busy. Never evict someone else's pending result.
-            return None;
-        }
+            .map(|(k, _)| k.clone())?;
+        cache.remove(&oldest);
     }
     let entry = Entry::default();
     cache.insert(key.clone(), entry.clone());
@@ -112,7 +108,7 @@ impl Orchestrator {
                 key.country.as_deref(),
                 key.colo.as_deref(),
                 key.port,
-                true,
+                force,
             )
             .await
         })

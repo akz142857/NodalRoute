@@ -439,7 +439,21 @@ async fn e2e_kernel_forwarding_cjk_api_rollback_and_crash_watchdog() {
         .await
         .unwrap();
 
+    // A different proxy owns our configured port. Never start on a substitute.
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = busy.local_addr().unwrap().port();
+    let mut settings = orch.get_settings().await;
+    settings.mixed_port = port;
+    orch.update_settings(settings).await.unwrap();
+    let err = orch.start_or_reload_profile(&p_good.id).await.unwrap_err();
+    assert!(err.message.contains(&format!("{port}（TCP）已被占用")));
+    let failed = orch.get_snapshot().await;
+    assert!(!failed.kernel_ready);
+    assert_eq!(failed.last_error.unwrap().message, err.message);
+    assert!(!paths.profile_runtime_path(&p_good.id).exists());
+    drop(busy);
     let snap = orch.start_or_reload_profile(&p_good.id).await.unwrap();
+    assert_eq!(orch.effective_mixed_port().await, port);
     assert!(snap.kernel_ready);
     let live_identity = snap.kernel.clone();
     assert!(orch.delete_profile(&p_good.id).await.is_err());
@@ -481,8 +495,18 @@ async fn e2e_kernel_forwarding_cjk_api_rollback_and_crash_watchdog() {
     let conns = orch.get_connections().await.unwrap();
     assert_eq!(conns.connections.len(), 1);
     let before = orch.get_snapshot().await;
-    let unchanged = orch.set_routing_mode(before.routing_mode).await.unwrap();
-    assert_eq!(unchanged.revision, before.revision);
+    // The host PF guard takes precedence even over a same-mode request.
+    #[cfg(target_os = "macos")]
+    let guarded = tun_provider::kill_switch::installed();
+    #[cfg(not(target_os = "macos"))]
+    let guarded = false;
+    let result = orch.set_routing_mode(before.routing_mode).await;
+    if guarded && before.routing_mode != core_model::RoutingMode::Global {
+        assert_eq!(result.unwrap_err().stage, FailureStage::TunStart);
+    } else {
+        assert_eq!(result.unwrap().revision, before.revision);
+    }
+    assert_eq!(orch.get_snapshot().await.revision, before.revision);
     assert_eq!(orch.get_connections().await.unwrap().connections.len(), 1);
     assert_eq!(orch.get_connection_count().await.unwrap(), 1);
     let choices = orch.get_proxies().await.unwrap();
@@ -500,9 +524,13 @@ async fn e2e_kernel_forwarding_cjk_api_rollback_and_crash_watchdog() {
         assert_eq!(error.stage, core_model::FailureStage::SelectorRejected);
         assert_eq!(orch.get_snapshot().await.revision, before);
     }
-    orch.select_proxy("🚀 节点选择", "🇭🇰 香港 / 01")
-        .await
-        .unwrap();
+    let selection = orch.select_proxy("🚀 节点选择", "🇭🇰 香港 / 01").await;
+    if guarded {
+        // The mock kernel has no protected TUN session.
+        assert_eq!(selection.unwrap_err().stage, FailureStage::SelectorRejected);
+    } else {
+        selection.unwrap();
+    }
     let delay = orch.test_proxy_delay("🇭🇰 香港 / 01").await.unwrap();
     assert_eq!(delay, 37);
     let batch = orch
@@ -684,6 +712,7 @@ async fn failed_index_commit_preserves_profile_and_reorder_is_atomic() {
     let original = &orch.list_profiles().await[0];
     assert_eq!(original.name, meta.name);
     assert_eq!(original.update_interval_secs, meta.update_interval_secs);
+    let _ = std::fs::remove_file(&paths.settings_file);
     std::fs::create_dir(&paths.settings_file).unwrap();
     let original = orch.get_settings().await.block_ads_telemetry;
     assert!(orch.set_ads_telemetry_shield(!original).await.is_err());

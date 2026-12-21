@@ -20,6 +20,7 @@ pub struct AppUpdateGuard {
     app: Orchestrator,
     path: PathBuf,
     session: UpdateSession,
+    cancel: watch::Receiver<()>,
 }
 
 impl AppUpdateGuard {
@@ -28,7 +29,7 @@ impl AppUpdateGuard {
         if let Err(err) = std::fs::remove_file(&self.path) {
             tracing::warn!("Could not clear update session: {err}");
         }
-        self.app.resume_update_locked(self.session).await;
+        self.app.resume_update_locked(self.session, self.cancel).await;
     }
 }
 
@@ -82,8 +83,8 @@ fn capture(data: &OrchestratorData, version: &str) -> Option<UpdateSession> {
 
 impl Orchestrator {
     pub async fn reserve_app_update(&self, version: &str) -> Option<AppUpdateGuard> {
-        self.prepare_update_with(version, || {
-            LaunchdTunProvider.stop()?;
+        self.prepare_update_with(version, |pid| {
+            LaunchdTunProvider.stop_owned(pid)?;
             for _ in 0..30 {
                 let status = LaunchdTunProvider.status();
                 if status.running_pid.is_none() && status.active_utun.is_empty() {
@@ -99,8 +100,9 @@ impl Orchestrator {
     pub(super) async fn prepare_update_with(
         &self,
         version: &str,
-        stop: impl FnOnce() -> RouteResult<()> + Send + 'static,
+        stop: impl FnOnce(u32) -> RouteResult<()> + Send + 'static,
     ) -> Option<AppUpdateGuard> {
+        let cancel = self.cancel_launch.subscribe();
         let operation = self.op_lock.clone().try_lock_owned().ok()?;
         let (session, path) = {
             let data = self.data.read().await;
@@ -114,7 +116,12 @@ impl Orchestrator {
         }
         // Windows NSIS can terminate the process inside install(), so commit first.
         if let Err(error) = vault::save_json_atomic(&path, &session) {
-            self.resume_update_locked(session).await;
+            let restored = self.resume_update_locked(session, cancel).await;
+            if restored.last_error.as_ref().is_some_and(launch::port_in_use) {
+                // Keep the actionable retry ticket when rollback itself is blocked.
+                tracing::warn!("Could not save update session: {error}");
+                return None;
+            }
             let mut data = self.data.write().await;
             data.snapshot.last_error = Some(error);
             self.publish_locked(&mut data);
@@ -125,13 +132,14 @@ impl Orchestrator {
             app: self.clone(),
             path,
             session,
+            cancel,
         })
     }
 
     async fn stop_for_update(
         &self,
         session: &UpdateSession,
-        stop: impl FnOnce() -> RouteResult<()> + Send + 'static,
+        stop: impl FnOnce(u32) -> RouteResult<()> + Send + 'static,
     ) -> RouteResult<()> {
         let unsafe_route = || {
             RouteError::new(
@@ -159,7 +167,18 @@ impl Orchestrator {
             }
             if route.tun {
                 // Unlike the Overview toggle, don't start a replacement user-mode core.
-                self.stop_tun_locked(false, stop).await?;
+                let pid = self
+                    .data
+                    .read()
+                    .await
+                    .automatic_tun_stop_pid()
+                    .ok_or_else(|| {
+                        RouteError::new(
+                            FailureStage::TunStop,
+                            "无法确认当前 TUN 进程的归属，已取消安装。请检查 TUN 状态。",
+                        )
+                    })?;
+                self.stop_tun_locked(false, move || stop(pid)).await?;
             } else {
                 if !route.service_ids.is_empty() {
                     let report = self.restore_proxy_locked().await?;
@@ -185,7 +204,11 @@ impl Orchestrator {
         Ok(())
     }
 
-    pub(super) async fn resume_update_locked(&self, session: UpdateSession) -> RuntimeSnapshot {
+    pub(super) async fn resume_update_locked(
+        &self,
+        session: UpdateSession,
+        cancel: watch::Receiver<()>,
+    ) -> RuntimeSnapshot {
         let Some(route) = session.route else {
             return self.get_snapshot().await;
         };
@@ -212,19 +235,8 @@ impl Orchestrator {
             data.mode_initialized = true;
             data.snapshot.routing_mode = session.mode;
         }
-        match self.start_profile_locked(&route.profile_id).await {
-            Ok(snap)
-                if snap.kernel_ready && matches!(snap.system_proxy, SystemProxyState::Disabled) =>
-            {
-                self.resume_traffic_locked(route).await
-            }
-            Ok(snap) => snap,
-            Err(error) => {
-                let mut data = self.data.write().await;
-                data.snapshot.last_error = Some(error);
-                self.publish_locked(&mut data)
-            }
-        }
+        let profile_id = route.profile_id.clone();
+        self.start_on_launch_locked(&profile_id, Some(route), cancel).await
     }
 }
 
@@ -304,7 +316,7 @@ mod tests {
                 "内置内核缺失或未通过校验，请重新安装应用或选择其他内核",
             ));
         }
-        let snap = app.resume_update_locked(session).await;
+        let snap = app.resume_update_locked(session, app.cancel_launch.subscribe()).await;
         assert_eq!(
             snap.last_error.as_ref().map(|e| e.message.as_str()),
             Some("内置内核缺失或未通过校验，请重新安装应用或选择其他内核")

@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
 use crate::probe::{AutoGuardConfig, ScoringProfileMode};
+use crate::self_hosted::LocalTrustedCertPin;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -452,13 +453,13 @@ pub struct AppSettings {
     #[serde(default = "default_true")]
     pub store_fakeip: bool,
     /// Blocks UDP/443 QUIC traffic so browsers fall back to reliable HTTP/2 over TLS/TCP.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub block_quic: bool,
     /// Enables TCP Fast Open on direct and proxy outbounds where supported.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub tcp_fast_open: bool,
     /// Blocks common ad & background telemetry tracker domains via native sing-box reject rules.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub block_ads_telemetry: bool,
     /// First-class core AI stability guard: pins Anthropic/Claude, OpenAI/GPT, Google Gemini,
     /// and Google Antigravity domains to the primary AI/Proxy group & remote DoH DNS.
@@ -469,6 +470,10 @@ pub struct AppSettings {
     pub chain_proxies: Vec<ChainProxyRule>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub profile_chains: std::collections::BTreeMap<String, std::collections::BTreeMap<String, ScopedChain>>,
+    /// Local-only trusted Hysteria2 leaf SHA-256 certificate pins keyed by local profile ID.
+    /// Never exported in backups and never accepted from untrusted settings updates.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub local_trusted_cert_pins: std::collections::BTreeMap<String, Vec<LocalTrustedCertPin>>,
     /// Per-process outbound routing & firewall rules (`process_name` -> Proxy / Direct / Block).
     #[serde(default)]
     pub app_route_rules: Vec<AppRouteRule>,
@@ -502,8 +507,8 @@ impl Default for AppSettings {
             allow_lan: false,
             default_test_url: "https://www.gstatic.com/generate_204".to_string(),
             test_timeout_ms: 5000,
-            auto_start_kernel: false,
-            resume_traffic_on_launch: false,
+            auto_start_kernel: true,
+            resume_traffic_on_launch: true,
             auto_restore_on_exit: true,
             check_app_updates_on_startup: true,
             auto_update_kernel: true,
@@ -515,12 +520,13 @@ impl Default for AppSettings {
             enable_ipv6: false,
             log_level: default_log_level(),
             store_fakeip: true,
-            block_quic: false,
-            tcp_fast_open: false,
-            block_ads_telemetry: false,
+            block_quic: true,
+            tcp_fast_open: true,
+            block_ads_telemetry: true,
             ai_core_stability: true,
             chain_proxies: Vec::new(),
             profile_chains: Default::default(),
+            local_trusted_cert_pins: Default::default(),
             app_route_rules: Vec::new(),
             tailscale: TailscaleCoexistenceSettings::default(),
             auto_eval_interval_mins: default_auto_eval_interval_mins(),

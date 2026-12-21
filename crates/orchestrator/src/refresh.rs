@@ -881,6 +881,7 @@ impl Orchestrator {
         .await;
         if let Err(mut e) = commit {
             let mut g = self.data.write().await;
+            g.config_revision += 1;
             g.state.profiles = previous;
             g.compile_cache.clear();
             let restart =
@@ -897,6 +898,7 @@ impl Orchestrator {
             if restart {
                 vault::restore_refresh(paths).map_err(|_| fail(RECOVERY))?;
                 let mut g = self.data.write().await;
+                g.config_revision += 1;
                 g.state.profiles = vault::load_json_or_default(&paths.profiles_index)
                     .map_err(|_| fail(RECOVERY))?;
                 self.publish_locked(&mut g);
@@ -905,6 +907,8 @@ impl Orchestrator {
             e.rolled_back = true;
             return Err(e);
         }
+        self.reconcile_self_hosted_profile_change(id, &candidate.output.compiled_json)
+            .await;
         Ok(candidate.output)
     }
 }

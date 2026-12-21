@@ -3,6 +3,33 @@ use serde_json::json;
 use std::sync::Mutex as StdMutex;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
+#[tokio::test]
+async fn automatic_shutdown_requires_ownership_of_current_tun() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = VaultPaths::from_root(dir.path().into()).unwrap();
+    let app = Orchestrator::open_with_paths(paths).unwrap();
+    let mut data = app.data.write().await;
+    data.snapshot.tun = TunState::Active {
+        interface_name: "utun9".into(),
+        stack: "system".into(),
+        provider: "launchd-singbox-tun".into(),
+        pid: Some(42),
+        mixed_port: Some(7890),
+        profile_id: Some("profile".into()),
+    };
+    assert_eq!(data.automatic_tun_stop_pid(), None);
+    data.exit.owned_tun_pid = Some(43);
+    assert_eq!(data.automatic_tun_stop_pid(), None);
+    data.exit.owned_tun_pid = Some(42);
+    assert_eq!(data.automatic_tun_stop_pid(), Some(42));
+    data.snapshot.tun = TunState::ResidualDetected {
+        detail: "replaced".into(),
+    };
+    assert_eq!(data.automatic_tun_stop_pid(), None);
+    app.publish_locked(&mut data);
+    assert_eq!(data.exit.owned_tun_pid, None);
+}
+
 #[derive(Default)]
 struct Services(StdMutex<NetworkServiceProxy>);
 
@@ -460,7 +487,7 @@ async fn real_tun_proxy_modes_dns_and_handoff() {
         let (snap, daemon, dns_port) = start(&app, true).await;
         let port = app.effective_mixed_port().await;
         assert_eq!(snap.routing_mode, RoutingMode::Direct);
-        assert_ne!(port, prior);
+        assert_eq!(port, prior);
         assert_eq!(
             [live().http_port, live().https_port, live().socks_port],
             [Some(port); 3]
@@ -981,7 +1008,27 @@ async fn app_update_round_trip_and_rollback() {
 
     drop(app.reserve_app_update(version).await.unwrap());
     let reopened = open();
+    // The old process has stopped, but the same address cannot be rebound yet.
+    // No intermediate error should reach the desktop and open the conflict sheet.
+    let port = app.effective_mixed_port().await;
+    let lingering = tokio::net::TcpSocket::new_v4().unwrap();
+    lingering.bind(([127, 0, 0, 1], port).into()).unwrap();
+    let mut events = reopened.subscribe_snapshots();
+    let mut progress = reopened.watch_snapshots();
+    let release = tokio::spawn(async move {
+        progress
+            .wait_for(|s| matches!(s.kernel, KernelState::WaitingForPort { port: p } if p == port))
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(300)).await;
+        drop(lingering);
+    });
     let snap = reopened.initialize_with_tun(inspect).await.unwrap();
+    assert!(snap.kernel_ready, "{:?}", snap.last_error);
+    release.await.unwrap();
+    while let Ok(event) = events.try_recv() {
+        assert!(event.last_error.as_ref().is_none_or(|e| !launch::port_in_use(e)));
+    }
     assert!(
         snap.kernel_ready && snap.traffic_routed,
         "{:?}",
@@ -996,6 +1043,67 @@ async fn app_update_round_trip_and_rollback() {
         Some(reopened.effective_mixed_port().await)
     );
 
+    // A real listener survives the bounded wait. Retrying the same profile
+    // after release must still restore only the saved service, exactly once.
+    drop(reopened.reserve_app_update(version).await.unwrap());
+    let busy = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let reopened = open();
+    tokio::time::pause();
+    let failed = reopened.initialize_with_tun(inspect).await.unwrap();
+    tokio::time::resume();
+    let conflict = failed.last_error.unwrap().port_conflict.unwrap();
+    assert_eq!(conflict.port, port);
+    assert_eq!(conflict.profile_id.as_deref(), Some(profile.id.as_str()));
+    assert_eq!(live(), original);
+    assert!(!marker.exists());
+    let err = reopened.start_or_reload_profile(&profile.id).await.unwrap_err();
+    assert!(launch::port_in_use(&err));
+    drop(busy);
+    let retried = reopened.start_or_reload_profile(&profile.id).await.unwrap();
+    assert!(retried.kernel_ready && retried.traffic_routed);
+    assert_eq!(retried.routing_mode, RoutingMode::Direct);
+    assert_eq!(live().http_port, Some(port));
+    assert!(reopened.data.read().await.pending_resume.is_none());
+
+    // Stop must cancel a pending automatic restart without waiting for the
+    // socket deadline or replaying the saved takeover on a later manual start.
+    drop(reopened.reserve_app_update(version).await.unwrap());
+    let busy = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let cancelled = open();
+    let mut snapshots = cancelled.watch_snapshots();
+    let stop = async {
+        snapshots.wait_for(|s| matches!(s.kernel, KernelState::WaitingForPort { .. })).await.unwrap();
+        cancelled.stop_kernel().await.unwrap()
+    };
+    let (startup, stopped) = timeout(Duration::from_secs(5), async {
+        tokio::join!(cancelled.initialize_with_tun(inspect), stop)
+    }).await.unwrap();
+    assert!(matches!(startup.unwrap().kernel, KernelState::Stopped));
+    assert!(stopped.last_error.is_none() && !marker.exists());
+    assert_eq!(live(), original);
+    drop(busy);
+    let manual = cancelled.start_or_reload_profile(&profile.id).await.unwrap();
+    assert!(manual.kernel_ready && !manual.traffic_routed);
+    cancelled.enable_system_proxy(vec!["Wi-Fi".into()]).await.unwrap();
+
+    // Stop queued while discovery holds op_lock must also interrupt startup,
+    // even before the first WaitingForPort snapshot has been published.
+    drop(cancelled.reserve_app_update(version).await.unwrap());
+    let busy = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let reopened = open();
+    let (startup, stopped) = timeout(Duration::from_secs(5), async {
+        tokio::join!(biased; reopened.initialize_with_tun(inspect), reopened.stop_kernel())
+    })
+    .await
+    .expect("stop during discovery must not wait for the port deadline");
+    assert!(matches!(startup.unwrap().kernel, KernelState::Stopped));
+    assert!(stopped.unwrap().last_error.is_none() && !marker.exists());
+    assert_eq!(live(), original);
+    drop(busy);
+    let manual = reopened.start_or_reload_profile(&profile.id).await.unwrap();
+    assert!(manual.kernel_ready && !manual.traffic_routed);
+    reopened.enable_system_proxy(vec!["Wi-Fi".into()]).await.unwrap();
+
     // The privileged inbound is a real sing-box loopback fixture. No system changes.
     let (_, daemon, _) = start(&reopened, false).await;
     let before = live();
@@ -1003,7 +1111,7 @@ async fn app_update_round_trip_and_rollback() {
     *services.0.lock().unwrap() = external.clone();
     assert!(
         reopened
-            .prepare_update_with(version, || panic!("must not stop TUN"))
+            .prepare_update_with(version, |_| panic!("must not stop TUN"))
             .await
             .is_none()
     );
@@ -1022,7 +1130,7 @@ async fn app_update_round_trip_and_rollback() {
         .unwrap();
     assert!(
         reopened
-            .prepare_update_with(version, || {
+            .prepare_update_with(version, |_| {
                 Err(RouteError::new(FailureStage::TunStop, "cancelled"))
             })
             .await
@@ -1032,7 +1140,8 @@ async fn app_update_round_trip_and_rollback() {
     assert_eq!(live(), before);
     assert!(!marker.exists());
     let guard = reopened
-        .prepare_update_with(version, move || {
+        .prepare_update_with(version, move |pid| {
+            assert_eq!(pid, daemon.0.id());
             drop(daemon);
             Ok(())
         })

@@ -137,6 +137,8 @@ fn classify(direct: Probe, proxy: Probe) -> Option<LinkStatus> {
 /// Rule mode may legitimately select a site-specific exit. Global mode must
 /// actually traverse the applied global outbound before we can grade it.
 pub(super) struct LinkPaths {
+    peers: HashMap<String, tun_provider::kill_switch::Peer>,
+    transport: HashMap<String, net_probe::privacy::Transport>,
     kinds: HashMap<String, PathKind>,
     groups: HashSet<String>,
     detours: HashMap<String, String>,
@@ -145,7 +147,50 @@ pub(super) struct LinkPaths {
     pub(super) layout: singbox_compiler::selection::Layout,
 }
 
+fn fixed_peer(out: &serde_json::Value) -> Option<tun_provider::kill_switch::Peer> {
+    let ip = out["server"].as_str()?.parse::<IpAddr>().ok()?.to_canonical();
+    let port = u16::try_from(out["server_port"].as_u64()?).ok()?;
+    if net_probe::is_bogon_ip(ip) || port == 0 || !out["server_ports"].is_null() {
+        return None;
+    }
+    let udp = match out["type"].as_str()? {
+        "hysteria2" | "tuic" | "hysteria" => true,
+        "vmess" | "vless" | "trojan" | "anytls" | "http" => out["transport"]["type"] == "quic",
+        _ => return None,
+    };
+    Some(tun_provider::kill_switch::Peer { address: SocketAddr::new(ip, port), udp })
+}
+
 impl LinkPaths {
+    // Follow the same live selector chain as the Kill Switch. This describes
+    // policy, not a certificate handshake or a specific rule-mode destination.
+    pub(super) fn transport(&self, snapshot: core_model::ProxiesSnapshot) -> Vec<net_probe::privacy::Transport> {
+        let selected = snapshot.groups.into_iter().filter_map(|g| {
+            let target = g.now.filter(|n| g.all.contains(n))?;
+            Some((g.name, target))
+        }).collect();
+        self.selection(RoutingMode::Global, &selected).unwrap_or_default()
+            .into_iter().filter(|s| s.kind != LinkStepKind::Group)
+            .map(|s| self.transport.get(&s.tag).copied().unwrap_or(net_probe::privacy::Transport::Unknown))
+            .collect()
+    }
+
+    pub(super) fn standalone_peer(&self, tag: &str) -> Option<tun_provider::kill_switch::Peer> {
+        if self.groups.contains(tag) || self.detours.contains_key(tag) { return None; }
+        self.peers.get(tag).copied()
+    }
+
+    pub(super) fn global_peer(&self, snapshot: core_model::ProxiesSnapshot) -> Option<tun_provider::kill_switch::Peer> {
+        let selected = snapshot.groups.into_iter().filter_map(|g| {
+            let target = g.now.filter(|n| g.all.contains(n))?;
+            Some((g.name, target))
+        }).collect();
+        let path = self.selection(RoutingMode::Global, &selected)?;
+        let entry = path.iter().find(|s| s.kind != LinkStepKind::Group)?;
+        if entry.kind != LinkStepKind::Proxy { return None; }
+        self.peers.get(&entry.tag).copied()
+    }
+
     pub(super) fn from_config(doc: &serde_json::Value) -> Self {
         let rule = doc["route"]["final"]
             .as_str()
@@ -168,6 +213,8 @@ impl LinkPaths {
         });
         let mut groups = HashSet::new();
         let mut detours = HashMap::new();
+        let mut peers = HashMap::new();
+        let mut transport = HashMap::new();
         for out in doc["outbounds"].as_array().into_iter().flatten() {
             let Some(tag) = out["tag"].as_str() else {
                 continue;
@@ -175,11 +222,28 @@ impl LinkPaths {
             if matches!(out["type"].as_str(), Some("selector" | "urltest")) {
                 groups.insert(tag.to_owned());
             }
+            use net_probe::privacy::Transport;
+            let tls = &out["tls"];
+            let status = if tls["enabled"] == true && tls["insecure"] == true {
+                Transport::UnverifiedTls
+            } else if tls["enabled"] == true {
+                Transport::TlsConfigured
+            } else if matches!(out["type"].as_str(), Some("http" | "socks")) {
+                Transport::PlainProxy
+            } else {
+                Transport::Unknown
+            };
+            transport.insert(tag.to_owned(), status);
+            if let Some(peer) = fixed_peer(out) {
+                peers.insert(tag.to_owned(), peer);
+            }
             if let Some(via) = out["detour"].as_str() {
                 detours.insert(tag.to_owned(), via.to_owned());
             }
         }
         Self {
+            peers,
+            transport,
             kinds: singbox_compiler::exit_protection::concrete_paths(doc),
             groups,
             detours,
@@ -1019,6 +1083,65 @@ mod tests {
                 "destinationPort":443,"host":GOOGLE.host,"destinationIP":"192.0.2.1"},
             "chains":[node, "selector"]
         })).unwrap()
+    }
+
+    #[test]
+    fn kill_switch_only_allows_fixed_proxy_peers() {
+        let mut peer = json!({"type":"hysteria2","server":"1.1.1.1","server_port":443});
+        assert!(fixed_peer(&peer).unwrap().udp);
+        for (key,value) in [("server",json!("resolver.example")),("server",json!("127.0.0.1")),
+            ("server_port",json!(0)),("server_port",json!(65536)),("type",json!("direct")),
+            ("server_ports",json!(["3000:5000"]))] {
+            let mut bad = peer.clone();
+            bad[key]=value;
+            assert!(fixed_peer(&bad).is_none());
+        }
+        peer["type"] = json!("vless");
+        assert!(!fixed_peer(&peer).unwrap().udp);
+    }
+
+    #[test]
+    fn transport_requires_live_selection_and_includes_detours() {
+        use net_probe::privacy::Transport::*;
+        let paths = LinkPaths::from_config(&json!({
+            "route":{"rules":[{"clash_mode":"global","outbound":"choose"}]},
+            "outbounds":[
+                {"type":"selector","tag":"choose","outbounds":["exit","other"]},
+                {"type":"http","tag":"other"},
+                {"type":"http","tag":"exit","tls":{"enabled":true,"insecure":true},"detour":"entry"},
+                {"type":"hysteria2","tag":"entry","tls":{"enabled":true}}
+            ]
+        }));
+        let snapshot = |now: &str| serde_json::from_value(json!({
+            "groups":[{"name":"choose","type":"Selector","now":now,"all":["exit","other"]}],
+            "nodes":{}
+        })).unwrap();
+        assert_eq!(paths.transport(snapshot("exit")), [TlsConfigured,UnverifiedTls]);
+        assert_eq!(paths.transport(snapshot("other")), [PlainProxy]);
+        assert!(paths.transport(snapshot("missing")).is_empty());
+    }
+
+    #[test]
+    fn kill_switch_requires_live_selection_and_only_opens_the_entry_peer() {
+        let paths = LinkPaths::from_config(&json!({
+            "route":{"rules":[{"clash_mode":"global","outbound":"choose"}]},
+            "outbounds":[
+                {"type":"selector","tag":"choose","outbounds":["exit","direct"]},
+                {"type":"direct","tag":"direct"},
+                {"type":"vless","tag":"exit","server":"8.8.8.8","server_port":8443,"detour":"entry"},
+                {"type":"hysteria2","tag":"entry","server":"1.1.1.1","server_port":443}
+            ]
+        }));
+        let snapshot = |now: Option<&str>| serde_json::from_value(json!({
+            "groups":[{"name":"choose","type":"Selector","now":now,"all":["exit","direct"]}],
+            "nodes":{}
+        })).unwrap();
+        for selected in [None, Some("direct"), Some("entry")] {
+            assert!(paths.global_peer(snapshot(selected)).is_none());
+        }
+        let peer = paths.global_peer(snapshot(Some("exit"))).unwrap();
+        assert_eq!(peer.address, "1.1.1.1:443".parse().unwrap());
+        assert!(peer.udp);
     }
 
     #[test]

@@ -1,3 +1,5 @@
+pub use net_probe::ai::service_status_url;
+pub use net_probe::{browser::{BrowserReport, zone as privacy_zone}, privacy::Routes as PrivacyRoutes};
 mod ai_guard;
 mod app_update;
 pub use app_update::AppUpdateGuard;
@@ -9,21 +11,28 @@ pub mod eval_engine;
 mod evaluation;
 mod global_auto;
 pub mod imports;
+#[cfg(target_os = "macos")]
+mod kernel_handoff;
 mod kernels;
 mod launch;
 mod lifecycle;
 mod link_monitor;
+pub mod local_ai;
 pub mod local_ops;
 pub mod managed_rules;
 #[cfg(test)]
 mod migration_tests;
 pub mod pinning;
+pub mod port_conflict;
 mod refresh;
 mod retention;
+pub mod self_hosted;
 mod service_detail;
+mod privacy;
 pub mod subscription;
 #[cfg(test)]
 mod test_https;
+mod traffic_stats;
 mod tun_session;
 pub mod vault;
 
@@ -50,8 +59,8 @@ use sha2::{Digest, Sha256};
 use singbox_compiler::{RuntimeInjection, rule_lab::RuleLabPreview};
 use singbox_manager::{
     ClashApiClient, ManagedKernelProcess, TelemetryEvent, allocate_loopback_port,
-    check_latest_singbox_release, download_and_install_singbox, generate_session_secret,
-    inspect_kernel_binary, preflight_check_config, resolve_adaptive_mixed_port,
+    check_latest_singbox_release, check_mixed_port, download_and_install_singbox,
+    generate_session_secret, inspect_kernel_binary, preflight_check_config,
 };
 use tokio::sync::{Mutex, Notify, RwLock, broadcast, watch};
 use tun_provider::{LaunchdTunProvider, TunComponentStatus, TunProvider};
@@ -112,6 +121,8 @@ struct OrchestratorData {
     link_epoch: u64,
     link_epoch_tx: watch::Sender<u64>,
     eval_completed_at: Option<(tokio::time::Instant, RouteResult<()>)>,
+    // Settings edits may leave eval_route unchanged, including ABA changes.
+    config_revision: u64,
     // A node switch can change the exit without changing the kernel PID or port.
     eval_route: u64,
     route_changed_at: chrono::DateTime<Utc>,
@@ -126,7 +137,16 @@ struct OrchestratorData {
     last_guard_event: Option<core_model::AutoGuardEvent>,
     service_detail_cache: service_detail::DetailCache,
     local_cache: LocalTelemetryCache,
+    port_ticket: Option<port_conflict::Ticket>,
+    /// Last quit's takeover intent, kept when the launch start lost the port race.
+    pending_resume: Option<launch::Session>,
+    /// Set once startup consumed last quit's session; cleared after shutdown saves it.
+    launch_session_live: bool,
+    /// What launch-session.json was last synced to (None until the first sync).
+    launch_session_saved: Option<Option<launch::Session>>,
     last_applied_ssid: Option<String>,
+    self_hosted_records: Vec<core_model::SelfHostedNodeRecord>,
+    self_hosted_patrol: self_hosted::patrol::SelfHostedPatrolStore,
 }
 
 impl OrchestratorData {
@@ -181,6 +201,7 @@ impl OrchestratorData {
         vault::save_json_atomic(&self.paths.kernels_index, &kernels)?;
         let active = kernels.first().map(|item| item.id.clone());
         if self.state.active_kernel_id != active {
+            self.pending_resume = None;
             self.state.previous_kernel_id = self.state.active_kernel_id.take();
         }
         self.state.previous_kernel_id = self
@@ -188,6 +209,7 @@ impl OrchestratorData {
             .previous_kernel_id
             .take()
             .filter(|id| kernels.iter().any(|k| k.id == *id));
+        self.config_revision += 1;
         self.state.kernels = kernels;
         self.state.active_kernel_id = active.clone();
         self.snapshot.active_kernel_id = active;
@@ -214,6 +236,12 @@ impl OrchestratorData {
             singbox_compiler::validate_dns_settings(&settings)?;
         }
         vault::save_json_atomic(&self.paths.settings_file, &settings)?;
+        if settings.mixed_port != self.state.settings.mixed_port
+            || settings.allow_lan != self.state.settings.allow_lan
+        {
+            self.pending_resume = None;
+        }
+        self.config_revision += 1;
         self.state.settings = settings;
         self.compile_cache.clear();
         self.local_cache.invalidate();
@@ -234,12 +262,14 @@ impl OrchestratorData {
         edit(entry);
         let updated = entry.clone();
         vault::save_json_atomic(&self.paths.profiles_index, &profiles)?;
+        self.config_revision += 1;
         self.state.profiles = profiles;
         Ok(updated)
     }
 
     fn save_overrides(&mut self, layers: Vec<OverrideLayer>) -> RouteResult<()> {
         vault::save_json_atomic(&self.paths.overrides_index, &layers)?;
+        self.config_revision += 1;
         self.state.overrides = layers;
         self.compile_cache.clear();
         Ok(())
@@ -254,6 +284,7 @@ impl OrchestratorData {
 pub struct Orchestrator {
     proxy_backend: Arc<dyn SystemProxyBackend>,
     op_lock: Arc<Mutex<()>>,
+    cancel_launch: watch::Sender<()>,
     chain_lock: Arc<Mutex<()>>,
     audit_lock: Arc<Mutex<()>>,
     imports: Arc<Mutex<Option<imports::Pending>>>,
@@ -275,6 +306,10 @@ pub struct Orchestrator {
     runtime_dns_cache: Arc<local_ops::RuntimeDnsCache>,
     eval_inflight: Arc<Mutex<()>>,
     eval_trigger: Arc<Notify>,
+    browser_check: privacy::PendingCheck,
+    traffic: Arc<traffic_stats::TrafficTracker>,
+    first_run: bool,
+    self_hosted: Arc<self_hosted::SelfHostedRuntime>,
 }
 
 impl Orchestrator {
@@ -305,12 +340,46 @@ impl Orchestrator {
         }
         let overrides: Vec<OverrideLayer> = vault::load_json_or_default(&paths.overrides_index)?;
         let kernels: Vec<KernelVersionRecord> = vault::load_json_or_default(&paths.kernels_index)?;
+        let settings_missing = !paths.settings_file.try_exists().unwrap_or(true);
+        let first_run = settings_missing && profiles.is_empty();
         let mut settings: AppSettings = vault::load_json_or_default(&paths.settings_file)?;
+        if first_run {
+            // Persist fresh-install defaults so later launches never repeat first-run setup.
+            vault::save_json_atomic(&paths.settings_file, &settings)?;
+        } else if settings_missing {
+            // Vaults from before launch defaults were on keep their previous opt-out.
+            settings.auto_start_kernel = false;
+            settings.resume_traffic_on_launch = false;
+        }
         settings
             .link_monitor_enabled
             .get_or_insert(settings.auto_eval_interval_mins > 0);
+        let self_hosted_records: Vec<core_model::SelfHostedNodeRecord> =
+            vault::load_json_or_default(&paths.self_hosted_nodes)?;
+        vault::reject_symlink(&paths.self_hosted_patrol)?;
+        let mut self_hosted_patrol: self_hosted::patrol::SelfHostedPatrolStore =
+            match vault::load_json_or_default(&paths.self_hosted_patrol) {
+                Ok(store) => store,
+                Err(err) => {
+                    tracing::warn!(
+                        "Failed loading self-hosted patrol store (resetting to defaults): {}",
+                        err
+                    );
+                    self_hosted::patrol::SelfHostedPatrolStore::default()
+                }
+            };
+        if self_hosted::patrol::normalize_store_on_load(
+            &mut self_hosted_patrol,
+            &self_hosted_records,
+            Utc::now(),
+        ) {
+            let _ = vault::save_json_compact_atomic(&paths.self_hosted_patrol, &self_hosted_patrol);
+        }
+        settings.local_trusted_cert_pins =
+            self_hosted::build_local_trusted_pin_map(&self_hosted_records);
         let scoring_policy = eval_engine::load_policy_document(&paths.scoring_policy_file);
         let eval_history = eval_engine::load_eval_history(&paths.eval_history_file);
+        let traffic = traffic_stats::TrafficTracker::open(paths.traffic_stats_file.clone());
         let last_guard_event = eval_history.guard_events.last().cloned();
 
         let active_profile_id = profiles.first().map(|p| p.id.clone());
@@ -355,6 +424,7 @@ impl Orchestrator {
             link_epoch: 0,
             link_epoch_tx: link_epoch_tx.clone(),
             eval_completed_at: None,
+            config_revision: 0,
             eval_route: 0,
             route_changed_at: Utc::now(),
             pending_repair: None,
@@ -367,13 +437,20 @@ impl Orchestrator {
             last_guard_event,
             service_detail_cache: Default::default(),
             local_cache: LocalTelemetryCache::default(),
+            port_ticket: None,
+            pending_resume: None,
+            launch_session_live: false,
+            launch_session_saved: None,
             last_applied_ssid: None,
+            self_hosted_records,
+            self_hosted_patrol,
         };
         let (latest_eval, _) = watch::channel(Arc::new(Self::build_eval_state_locked(&data, 0)));
 
         Ok(Self {
             proxy_backend: Arc::new(NativeSystemProxyBackend),
             op_lock: Arc::new(Mutex::new(())),
+            cancel_launch: watch::Sender::new(()),
             chain_lock: Default::default(),
             audit_lock: Arc::new(Mutex::new(())),
             imports: Default::default(),
@@ -395,7 +472,20 @@ impl Orchestrator {
             eval_state_tx,
             eval_inflight: Arc::new(Mutex::new(())),
             eval_trigger: Arc::new(Notify::new()),
+            browser_check: Default::default(),
+            traffic,
+            first_run,
+            self_hosted: Arc::new(self_hosted::SelfHostedRuntime::default()),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_self_hosted_runtime(
+        mut self,
+        runtime: self_hosted::SelfHostedRuntime,
+    ) -> Self {
+        self.self_hosted = Arc::new(runtime);
+        self
     }
 
     pub fn subscribe_snapshots(&self) -> broadcast::Receiver<RuntimeSnapshot> {
@@ -623,6 +713,8 @@ impl Orchestrator {
         &self,
         inspect: impl Fn() -> TunComponentStatus + Clone + Send + Sync + 'static,
     ) -> RouteResult<RuntimeSnapshot> {
+        // Stop can arrive during discovery, before the first port check.
+        let cancel = self.cancel_launch.subscribe();
         let _op = self.op_lock.lock().await;
         let (ledger_path, cores_dir, kernels, tun_stack) = {
             let guard = self.data.read().await;
@@ -710,8 +802,18 @@ impl Orchestrator {
             // recovery prevents startup. Never defer it to a later launch.
             let resume = launch::take_session(&guard);
             let update = app_update::take_session(&guard);
+            if local_ai::reconcile(&mut guard).is_err() {
+                guard.launch_session_live = false;
+                guard.snapshot.last_error = Some(RouteError::new(
+                    FailureStage::KernelPreflight,
+                    "AI 修复未确认，已暂停自动启动。请在通用设置中检查恢复记录。",
+                ));
+                return Ok(self.publish_locked(&mut guard));
+            }
             let recovery = chain::recovery_profile(&guard.paths);
             let pending_chain = !matches!(recovery, Ok(None));
+            // An interrupted chain change must not be replayed by a recreated session.
+            guard.launch_session_live = !pending_chain;
             if pending_chain {
                 // Expose the owning profile for inspection without starting it.
                 if let Ok(Some(id)) = recovery
@@ -747,20 +849,11 @@ impl Orchestrator {
 
         // A verified update carries its own one-shot intent, including staying stopped.
         if let Some(update) = update {
-            return Ok(self.resume_update_locked(update).await);
+            return Ok(self.resume_update_locked(update, cancel).await);
         }
 
         if let Some(pid) = maybe_auto_profile {
-            if let Ok(started) = self.start_profile_locked(&pid).await {
-                if let Some(session) = resume
-                    && matches!(started.system_proxy, SystemProxyState::Disabled)
-                    && started.kernel_ready
-                {
-                    return Ok(self.resume_traffic_locked(session).await);
-                }
-                return Ok(started);
-            }
-            return Ok(self.get_snapshot().await);
+            return Ok(self.start_on_launch_locked(&pid, resume, cancel).await);
         }
 
         Ok(snap)
@@ -783,7 +876,17 @@ impl Orchestrator {
         self.data.read().await.state.settings.clone()
     }
 
-    pub async fn update_settings(&self, mut settings: AppSettings) -> RouteResult<AppSettings> {
+    pub async fn update_settings(&self, settings: AppSettings) -> RouteResult<AppSettings> {
+        self.update_settings_inner(settings, false).await
+    }
+
+    /// The preferences form doesn't own process rules. Don't undo a repair
+    /// (or a concurrent rule editor) when an old form saves another field.
+    pub async fn update_preferences(&self, settings: AppSettings) -> RouteResult<AppSettings> {
+        self.update_settings_inner(settings, true).await
+    }
+
+    async fn update_settings_inner(&self, mut settings: AppSettings, from_preferences: bool) -> RouteResult<AppSettings> {
         let _op = self.op_lock.lock().await;
         // This form has no guard approval. A stale settings view must not re-arm
         // an automation paused by a manual choice or overwrite a newer decision.
@@ -794,9 +897,14 @@ impl Orchestrator {
             {
                 return Err(chain::stale());
             }
+            if from_preferences {
+                settings.app_route_rules.clone_from(&data.state.settings.app_route_rules);
+            }
             settings.ai_guard = data.state.settings.ai_guard.clone();
             settings.scoring_profile_mode = data.state.settings.scoring_profile_mode;
             settings.scoring_policy_url = data.state.settings.scoring_policy_url.clone();
+            settings.local_trusted_cert_pins =
+                data.state.settings.local_trusted_cert_pins.clone();
         }
         self.update_settings_locked(settings).await
     }
@@ -833,6 +941,7 @@ impl Orchestrator {
             let scoring = old.scoring_profile_mode != settings.scoring_profile_mode;
             let guard = old.ai_guard != settings.ai_guard;
             data.edit_settings(|current| current.clone_from(&settings))?;
+            launch::sync_session(&mut data);
             // The settings commit is durable even if applying the bypass later fails.
             if monitor {
                 data.reset_link();
@@ -1061,6 +1170,7 @@ impl Orchestrator {
             let _ = std::fs::remove_dir_all(paths.profile_dir(&id));
             return Err(e);
         }
+        guard.config_revision += 1;
         guard.state.profiles = profiles;
         if guard.state.active_profile_id.is_none() {
             guard.state.active_profile_id = Some(id.clone());
@@ -1374,7 +1484,10 @@ impl Orchestrator {
         Ok(arc.output().clone())
     }
 
-    async fn preview_compile_cached(&self, profile_id: &str) -> RouteResult<Arc<RuleLabPreview>> {
+    pub(crate) async fn preview_compile_cached(
+        &self,
+        profile_id: &str,
+    ) -> RouteResult<Arc<RuleLabPreview>> {
         let (source_kind, raw, prev_path, overrides, settings) = {
             let guard = self.data.read().await;
             let profile = guard.profile(profile_id)?;
@@ -1522,6 +1635,9 @@ impl Orchestrator {
             p.rule_count = compiled.provenance.len();
         })?;
         self.publish_locked(&mut guard);
+        drop(guard);
+        self.reconcile_self_hosted_profile_change(profile_id, &compiled.compiled_json)
+            .await;
         Ok(saved)
     }
 
@@ -1577,12 +1693,21 @@ impl Orchestrator {
         if name.contains("://") && name != profile.name {
             return Err(imports::invalid("Use a name without links"));
         }
+        let had_remote_url = guard
+            .profile(profile_id)
+            .map(|p| p.has_remote_url)
+            .unwrap_or(false);
         let previous = if let Some(url) = changed.filter(|url| !url.is_empty()) {
             let old = sync_backup::load_secret(&root, &account)?;
             sync_backup::store_secret(&root, &account, url)?;
             Some(old)
         } else {
             None
+        };
+        let url_actually_changed = match changed {
+            None => false,
+            Some("") => had_remote_url,
+            Some(new_url) => previous.as_ref().and_then(|o| o.as_deref()) != Some(new_url),
         };
         let saved = guard.edit_profile(profile_id, |p| {
             if !name.trim().is_empty() {
@@ -1626,6 +1751,14 @@ impl Orchestrator {
         }
         if saved.is_ok() {
             self.publish_locked(&mut guard);
+            drop(guard);
+            if url_actually_changed {
+                self.disable_self_hosted_patrol_for_profile(
+                    profile_id,
+                    "subscription_source_changed",
+                )
+                .await;
+            }
         }
         saved
     }
@@ -1660,11 +1793,17 @@ impl Orchestrator {
         profiles.retain(|p| p.id != profile_id);
         // Never destroy backing files before committing a new index.
         vault::save_json_atomic(&guard.paths.profiles_index, &profiles)?;
+        guard.config_revision += 1;
         guard.state.profiles = profiles;
         guard.compile_cache.clear();
         let cleanup = if guard.state.settings.profile_chains.contains_key(profile_id) {
             guard.edit_settings(|s| { s.profile_chains.remove(profile_id); }).map(|_| ())
         } else { Ok(()) };
+        let sh_cleanup = self_hosted::cleanup_profile_records_locked(&mut guard, profile_id);
+        let removed_sh_ids = match &sh_cleanup {
+            Ok(ids) => ids.clone(),
+            Err(_) => Vec::new(),
+        };
         if guard.state.active_profile_id.as_deref() == Some(profile_id) {
             let next_id = guard.state.profiles.first().map(|p| p.id.clone());
             guard.state.active_profile_id = next_id.clone();
@@ -1673,6 +1812,7 @@ impl Orchestrator {
         self.publish_locked(&mut guard);
         let paths = guard.paths.clone();
         drop(guard);
+        self.clear_self_hosted_runtime_for(&removed_sh_ids).await;
         sync_backup::delete_secret(&paths.root, &format!("sub-url-{profile_id}"));
         if let Err(error) = std::fs::remove_dir_all(paths.profile_dir(profile_id))
             && error.kind() != std::io::ErrorKind::NotFound
@@ -1683,18 +1823,22 @@ impl Orchestrator {
             )
             .with_detail(error.to_string()));
         }
-        cleanup
+        cleanup.and(sh_cleanup.map(|_| ()))
     }
 
     /// Graceful application-exit cleanup honoring `AppSettings.auto_restore_on_exit`
     /// and stopping active TUN / user-mode kernel instances.
     pub async fn shutdown_on_exit(&self) {
+        self.cancel_launch.send_replace(());
+        self.flush_traffic_on_exit().await;
         let auto_restore = {
             let _op = self.op_lock.lock().await;
-            let data = self.data.read().await;
+            let mut data = self.data.write().await;
             if let Err(error) = launch::save_session(&data) {
                 tracing::warn!("Could not save launch session: {error}");
             }
+            // The exit teardown below must not overwrite what the user left on.
+            data.launch_session_live = false;
             data.state.settings.auto_restore_on_exit
         };
         if auto_restore {
@@ -1710,16 +1854,21 @@ impl Orchestrator {
             }
             self.data.read().await.paths.purge_kernel_configs();
         }
-        let tun_needs_stop = {
-            let _op = self.op_lock.lock().await;
-            let guard = self.data.read().await;
-            !matches!(guard.snapshot.tun, TunState::Disabled)
-        };
-        if tun_needs_stop {
-            let _op = self.op_lock.lock().await;
+        let _op = self.op_lock.lock().await;
+        let owned = self.data.read().await.automatic_tun_stop_pid();
+        if let Some(pid) = owned {
             let _ = self
-                .stop_tun_locked(false, || LaunchdTunProvider.stop())
+                .stop_tun_locked(false, move || LaunchdTunProvider.stop_owned(pid))
                 .await;
+        }
+    }
+
+    /// Last resort after `shutdown_on_exit` timed out: the process is about to exit
+    /// without running destructors, which would leave the user kernel holding the port.
+    pub fn kill_kernel_now(&self) {
+        if let Ok(mut data) = self.data.try_write() {
+            // Dropping the handle kills the child (`kill_on_drop`).
+            drop(data.detach_kernel());
         }
     }
 
@@ -1855,8 +2004,13 @@ impl Orchestrator {
     }
 
     pub async fn panic_reset(&self) -> RouteResult<RuntimeSnapshot> {
+        self.cancel_launch.send_replace(());
         let _op = self.op_lock.lock().await;
-        let ledger_path = self.data.read().await.paths.recovery_ledger.clone();
+        let ledger_path = {
+            let mut data = self.data.write().await;
+            data.pending_resume = None;
+            data.paths.recovery_ledger.clone()
+        };
         let tun_active = !matches!(self.snapshot_rx.borrow().tun, TunState::Disabled);
         // Invariant I24: Always attempt TUN teardown even if system proxy reset fails,
         // so an emergency reset never leaves a root TUN hijacking OS traffic.
@@ -1962,6 +2116,18 @@ impl Orchestrator {
                     let error =
                         RouteError::new(FailureStage::TunStart, "TUN 未就绪，请检查虚拟网卡状态。");
                     guard.snapshot.tun = tun;
+                    if guard.active_kernel.is_none()
+                        && matches!(guard.snapshot.system_proxy, SystemProxyState::Active { .. })
+                    {
+                        drop(guard);
+                        let restore = self.restore_proxy_locked().await;
+                        guard = self.data.write().await;
+                        if let Err(cause) = restore {
+                            guard.snapshot.last_error = Some(cause.clone());
+                            self.publish_locked(&mut guard);
+                            return Err(cause);
+                        }
+                    }
                     guard.snapshot.last_error = Some(error.clone());
                     self.publish_locked(&mut guard);
                     return Err(error);
@@ -1969,7 +2135,7 @@ impl Orchestrator {
                 guard.snapshot.tun = tun;
                 guard.snapshot.last_error = None;
                 drop(guard);
-                // Only retire the old path once the authorized daemon is ready.
+                // Retire any remaining user kernel on a different configured port.
                 // On a cleanup error keep the live TUN visible and stoppable.
                 let cleanup = self.retire_kernel_for_tun().await;
                 let mut guard = self.data.write().await;
@@ -1980,7 +2146,11 @@ impl Orchestrator {
                 }
                 Ok(self.publish_locked(&mut guard))
             }
-            Err(err) => {
+            Err(mut err) => {
+                if let Some(conflict) = &mut err.port_conflict {
+                    conflict.tun = true;
+                    conflict.profile_id = guard.state.active_profile_id.clone();
+                }
                 guard.snapshot.tun = TunState::Error {
                     message: err.to_string(),
                 };
@@ -2056,12 +2226,17 @@ impl Orchestrator {
         .await
         .map_err(|e| RouteError::new(FailureStage::TunStart, e.to_string()))??;
 
-        let mixed_port = resolve_adaptive_mixed_port(settings.mixed_port, settings.allow_lan)?;
-        let api_port = lifecycle::separate_api_port(mixed_port)?;
-        let (current_mode, initialized) = {
+        let mixed_port = settings.mixed_port;
+        let allow_lan = settings.allow_lan;
+        let (current_mode, initialized, handoff) = {
             let data = self.data.read().await;
-            (data.snapshot.routing_mode, data.mode_initialized)
+            let handoff = data.active_kernel.as_ref().is_some_and(|k| k.mixed_port == mixed_port);
+            (data.snapshot.routing_mode, data.mode_initialized, handoff)
         };
+        if !handoff {
+            self.check_or_recover_port(mixed_port, allow_lan).await?;
+        }
+        let api_port = lifecycle::separate_api_port(mixed_port)?;
         let rt_inj = RuntimeInjection {
             mixed_port,
             allow_lan: settings.allow_lan,
@@ -2119,18 +2294,46 @@ impl Orchestrator {
         vault::commit_file(candidate, &tun_cfg_path)?;
         let run_dir = paths.run_dir.clone();
         let live_path = plan.live_path.clone();
-        let mut tun = tokio::task::spawn_blocking(move || {
-            let result = launch(&bin_path, &tun_cfg_path, &run_dir);
-            if result.is_err() {
+        // Finish compilation and preflight before releasing our own listener.
+        // Keep the proxy ledger intact while ownership moves to the daemon.
+        let launch_path = tun_cfg_path.clone();
+        let mut previous = if handoff {
+            let mut data = self.data.write().await;
+            let warnings = std::mem::take(&mut data.snapshot.isolated_nodes);
+            let old = data.detach_kernel();
+            data.snapshot.kernel = KernelState::Stopped;
+            self.publish_locked(&mut data);
+            old.map(|kernel| (kernel, warnings))
+        } else {
+            None
+        };
+        let launch_result = async {
+            if let Some((old, _)) = &mut previous {
+                old.shutdown().await?;
+                paths.purge_kernel_configs();
+            }
+            check_mixed_port(mixed_port, allow_lan)?;
+            tokio::task::spawn_blocking(move || launch(&bin_path, &launch_path, &run_dir))
+                .await
+                .map_err(|e| RouteError::new(FailureStage::TunStart, e.to_string()))?
+        }
+        .await;
+        let mut tun = match launch_result {
+            Ok(tun) => tun,
+            Err(mut err) => {
                 let _ = std::fs::remove_file(&tun_cfg_path);
                 if let Some(file) = live_path {
                     let _ = std::fs::remove_file(file);
                 }
+                if let Some((old, warnings)) = previous {
+                    let previous = (old.profile_id.clone(), old.binary_path.clone(), old.mixed_port);
+                    err = self
+                        .restore_previous_kernel(&paths, previous, current_mode, warnings, err)
+                        .await;
+                }
+                return Err(err);
             }
-            result
-        })
-        .await
-        .map_err(|e| RouteError::new(FailureStage::TunStart, e.to_string()))??;
+        };
         if let TunState::Active {
             mixed_port: port,
             profile_id: tun_profile_id,
@@ -2148,6 +2351,10 @@ impl Orchestrator {
             .await;
             let guard_verified = live_mode.is_some() && plan.verify_live(&tun_client, mixed_port).await;
             let mut data = self.data.write().await;
+            if let TunState::Active { pid, .. } = &tun {
+                // Even if readiness times out, this is the daemon we launched.
+                data.exit.owned_tun_pid = *pid;
+            }
             data.snapshot.tun = tun.clone();
             data.snapshot.tun_isolated_nodes = resolved.isolated;
             if let Some(mode) = live_mode {
@@ -2181,6 +2388,10 @@ impl Orchestrator {
 
     pub async fn uninstall_tun(&self) -> RouteResult<RuntimeSnapshot> {
         let _op = self.op_lock.lock().await;
+        #[cfg(target_os = "macos")]
+        if tun_provider::kill_switch::installed() {
+            return Err(RouteError::new(FailureStage::TunUninstall, "请先在虚拟网卡 TUN 设置中解除全机断线保护。"));
+        }
         self.stop_tun_locked(false, || LaunchdTunProvider.uninstall())
             .await
     }
@@ -2244,6 +2455,13 @@ impl Orchestrator {
         self.revoke_exit_locked().await?;
         let client = self.active_api_client().await?;
         self.pause_manual_group(group).await?;
+        #[cfg(target_os = "macos")]
+        let selected = if tun_provider::kill_switch::installed() {
+            self.protected_selection(&client, group, node).await
+        } else {
+            client.select_proxy(group, node).await
+        };
+        #[cfg(not(target_os = "macos"))]
         let selected = client.select_proxy(group, node).await;
         let mut guard = self.data.write().await;
         self.invalidate_eval_route(&mut guard);
@@ -2320,7 +2538,9 @@ impl Orchestrator {
 
     pub async fn get_connections(&self) -> RouteResult<ConnectionsSnapshot> {
         let client = self.active_api_client().await?;
-        client.get_connections().await
+        let mut snap = client.get_connections().await?;
+        self.enrich_connections_processes(&mut snap, true).await;
+        Ok(snap)
     }
 
     pub async fn close_connection(&self, id: &str) -> RouteResult<()> {
@@ -2400,10 +2620,13 @@ impl Orchestrator {
                 }));
             }
 
+            let mut export_settings = guard.state.settings.clone();
+            // Never export machine-local trusted self-hosted cert pins in WebDAV backups.
+            export_settings.local_trusted_cert_pins.clear();
             let bundle = sync_backup::BackupBundle {
                 version: 1,
                 exported_at: Utc::now().to_rfc3339(),
-                settings: serde_json::to_value(&guard.state.settings).unwrap_or_default(),
+                settings: serde_json::to_value(&export_settings).unwrap_or_default(),
                 overrides: serde_json::to_value(&guard.state.overrides).unwrap_or_default(),
                 profiles: Value::Array(profiles_payload),
             };
@@ -2452,6 +2675,10 @@ impl Orchestrator {
     }
 
     async fn set_routing_mode_locked(&self, mode: RoutingMode) -> RouteResult<RuntimeSnapshot> {
+        #[cfg(target_os = "macos")]
+        if mode != RoutingMode::Global && tun_provider::kill_switch::installed() {
+            return Err(RouteError::new(FailureStage::TunStart, "请先在虚拟网卡 TUN 设置中解除全机断线保护。"));
+        }
         // All entry points (including tray and Wi-Fi rules) share this lock.
         // A second click must not revoke a lease or close live connections.
         {
@@ -2679,8 +2906,9 @@ impl Orchestrator {
 
     pub async fn probe_service_statuses(
         &self,
+        models_only: bool,
     ) -> RouteResult<core_model::ServiceStatusBoardReport> {
-        self.run_diagnostic(true, net_probe::ai::probe_service_statuses)
+        self.run_diagnostic(true, |port| net_probe::ai::probe_status_board(port, models_only))
             .await
     }
 
@@ -2992,6 +3220,7 @@ impl Orchestrator {
             guard.exit.tun = None;
             guard.exit.tun_unverified = false;
             guard.exit.tun_client = None;
+            guard.exit.owned_tun_pid = None;
             for task in guard.tun_tasks.drain(..) {
                 task.abort();
             }
@@ -3038,6 +3267,7 @@ impl Orchestrator {
             guard.reset_link();
             self.publish_eval_locked(guard);
         }
+        launch::sync_session(guard);
         guard.snapshot.updated_at = Utc::now();
         let snap = guard.snapshot.clone();
         self.snapshot_tx.send_replace(snap.clone());

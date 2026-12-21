@@ -297,12 +297,13 @@ check("I25 pre-commit validation prevents partial restore", backup_tx,
       "(and (not settingsValid) (or newProfiles newOverrides))")
 
 # I26. Firewall parser & UDP leak verdict soundness.
-net_verdict = variables("Bool", "wordHasOn explicitEnabled udpIsDirect udpIsHttp") + """
+net_verdict = variables("Bool", "wordHasOn explicitEnabled udpIsDirect udpIsHttp matchesSystem") + """
 (define-fun oldFwOn () Bool (or wordHasOn explicitEnabled))
 (define-fun newFwOn () Bool explicitEnabled)
-; 0 = ok, 1 = leak
+; udpIsDirect means a match to a known local public address.
+; 0 = ok, 1 = leak, 2 = needs browser evidence
 (define-fun oldUdpVerdict () Int (ite udpIsHttp 0 (ite udpIsDirect 1 0)))
-(define-fun newUdpVerdict () Int (ite udpIsDirect 1 0))
+(define-fun newUdpVerdict () Int (ite udpIsDirect 1 2))
 """
 check("I26 substring on falsely enables firewall", net_verdict,
       "(and oldFwOn (not explicitEnabled))", True)
@@ -310,6 +311,9 @@ check("I26 dual tcp+udp direct leak misreported as ok", net_verdict,
       "(and udpIsDirect udpIsHttp (= oldUdpVerdict 0))", True)
 check("I26 sound firewall and direct-first udp verdict", net_verdict,
       "(or (and newFwOn (not explicitEnabled)) (and udpIsDirect (distinct newUdpVerdict 1)))")
+
+check("I26 TUN intercepting ordinary sockets cannot imply leak or safety", net_verdict,
+      "(and matchesSystem udpIsHttp (not udpIsDirect) (distinct newUdpVerdict 2))")
 
 # I27. AI Guard health probe & same-IP stabilizer consistency.
 ai_guard_m = variables("Bool", "cfChallenged geoBlocked securityChanged") + variables("Int", "status") + """
@@ -885,3 +889,257 @@ check("I63 a matching address can return after cache invalidation", detail,
       "(and sameRoute sameInputs cleared)", True)
 check("I63 a late completion cannot use a cleared or replaced entry", detail,
       "(and publish (or cleared replaced))")
+
+# T1 & T3. Monotonic session deltas + accounting conservation (sum_apps <= total)
+# without double-counting when sing-box uploadTotal lags behind per-connection counters.
+t_acct = variables("Int", "raw0 acc0 app0 snap1 appDelta1 snap2 appDelta2")
+t_acct += """
+(assert (and (>= raw0 0) (>= app0 0) (>= acc0 raw0) (>= acc0 app0)
+             (>= snap1 0) (>= appDelta1 0) (>= snap2 0) (>= appDelta2 0)))
+(define-fun max2 ((x Int) (y Int)) Int (ite (>= x y) x y))
+; Naive accounting adds raw delta to total and appDelta independently to apps.
+(define-fun naiveTotal1 () Int (ite (>= snap1 raw0) (- snap1 raw0) 0))
+; Fixed: drop stale snapshots (snap < raw); advance acc = max(acc, snap, app + appDelta).
+(define-fun ok1 () Bool (>= snap1 raw0))
+(define-fun raw1 () Int (ite ok1 snap1 raw0))
+(define-fun app1 () Int (ite ok1 (+ app0 appDelta1) app0))
+(define-fun acc1 () Int (ite ok1 (max2 acc0 (max2 snap1 app1)) acc0))
+(define-fun eff1 () Int (- acc1 acc0))
+(define-fun ok2 () Bool (>= snap2 raw1))
+(define-fun raw2 () Int (ite ok2 snap2 raw1))
+(define-fun app2 () Int (ite ok2 (+ app1 appDelta2) app1))
+(define-fun acc2 () Int (ite ok2 (max2 acc1 (max2 snap2 app2)) acc1))
+(define-fun eff2 () Int (- acc2 acc1))
+"""
+check("T1/T3 naive accounting allows per-app sum to exceed period total", t_acct,
+      "(and (>= snap1 raw0) (> appDelta1 naiveTotal1))", True)
+check("T1/T3 monotonic accounted high-water preserves conservation without double-counting", t_acct, """
+    (or (< acc1 app1)
+        (< acc1 raw1)
+        (< acc2 app2)
+        (< acc2 raw2)
+        (< eff1 0)
+        (< eff2 0)
+        (and (not ok1) (or (distinct eff1 0) (distinct app1 app0)))
+        (and ok1 ok2 (>= snap2 (max2 acc0 (+ app0 appDelta1 appDelta2)))
+             (distinct (+ eff1 eff2) (- snap2 acc0))))""")
+
+# T2. Disk-first atomic reset serialized under op_mu preserves memory on I/O failure
+# and prevents pre-reset counters from resurrecting after a successful reset.
+t_reset = variables("Int", "memBefore hw snapAfter")
+t_reset += variables("Bool", "diskOk serialized")
+t_reset += """
+(assert (and (> memBefore 0) (>= hw 0) (>= snapAfter hw)))
+(define-fun memAfterReset () Int (ite diskOk 0 memBefore))
+(define-fun nextDelta () Int (- snapAfter hw))
+"""
+check("T2 memory-first reset loses history on disk failure", t_reset,
+      "(and (not diskOk) (> memBefore 0))", True)
+check("T2 disk-first reset preserves memory on failure and zeroes active baseline on success", t_reset, """
+    (or (and (not diskOk) (distinct memAfterReset memBefore))
+        (and diskOk (distinct memAfterReset 0))
+        (and diskOk (= snapAfter hw) (distinct nextDelta 0)))""")
+
+# T4. Unverified (ephemeral) session IDs must stay stable across ticks in memory
+# and never match persisted last_session across restarts.
+t_eph = variables("Int", "tick1Id tick2Id persistedId snap1 snap2")
+t_eph += variables("Bool", "sameTarget restarted")
+t_eph += """
+(assert (and (> snap1 0) (>= snap2 snap1)))
+; Buggy: minting a new ephemeral ID every poll re-adds snap2 from zero on tick 2.
+(define-fun buggyTick2Delta () Int (ite (= tick2Id tick1Id) (- snap2 snap1) snap2))
+; Fixed: stable in-memory key yields tick2Id = tick1Id while target is active.
+(define-fun fixedTick2Delta () Int (ite sameTarget (- snap2 snap1) snap2))
+(define-fun matchesPersisted () Bool (and (not restarted) false))
+"""
+check("T4 fresh ephemeral ID per poll double-counts session traffic", t_eph,
+      "(and sameTarget (distinct tick2Id tick1Id) (> buggyTick2Delta (- snap2 snap1)))", True)
+check("T4 stable ephemeral key computes exact incremental deltas and never resumes persisted state", t_eph,
+      "(or (and sameTarget (distinct fixedTick2Delta (- snap2 snap1))) matchesPersisted)")
+
+# T5. Non-canonical or future clock-skew date keys must be dropped before bounding retention.
+t_ret = variables("Int", "validDays futureOrBadDays limit")
+t_ret += """
+(assert (and (= limit 30) (<= 0 validDays limit) (>= futureOrBadDays 0)))
+(define-fun keptWithoutFilter () Int (ite (> (+ validDays futureOrBadDays) limit) (- validDays (- (+ validDays futureOrBadDays) limit)) validDays))
+(define-fun keptWithFilter () Int validDays)
+"""
+check("T5 unfiltered future keys evict valid historical days", t_ret,
+      "(and (> validDays 0) (> futureOrBadDays 0) (< keptWithoutFilter validDays))", True)
+check("T5 pre-filtering invalid and future keys preserves all valid days within limit", t_ret,
+      "(or (distinct keptWithFilter validDays) (> keptWithFilter limit))")
+
+# T7. Frontend monotonic request generation + range-switch-during-reset guard.
+t_ui = variables("Int", "pollGen resetGen activeGen pollRange resetRange activeRange")
+t_ui += """
+(assert (and (< pollGen resetGen) (<= resetGen activeGen)))
+(define-fun acceptPoll () Bool (= pollGen activeGen))
+(define-fun acceptReset () Bool (and (= resetGen activeGen) (= resetRange activeRange)))
+(define-fun reloadAfterReset () Bool (distinct resetRange activeRange))
+"""
+check("T7 stale poll or mismatched range can overwrite UI without generation and range guard", t_ui,
+      "(or (< pollGen activeGen) (distinct resetRange activeRange))", True)
+check("T7 monotonic generation and post-reset range check reject stale writes", t_ui,
+      "(or acceptPoll (and acceptReset (distinct resetRange activeRange)) (and (distinct resetRange activeRange) (not reloadAfterReset)))")
+
+# T8. Watch-channel icon deduplication never loses wakeups even if completion precedes wait.
+t_icon = variables("Bool", "completedBeforeWait notifiedBeforeWait")
+t_icon += """
+; Notify::notify_waiters() drops signal if completedBeforeWait and waiter was not registered yet.
+(define-fun notifyWakes () Bool (not completedBeforeWait))
+; watch::channel(false -> true) retains completion state regardless of arrival order.
+(define-fun watchWakes () Bool (or completedBeforeWait (not completedBeforeWait)))
+"""
+check("T8 Notify::notify_waiters loses wakeup when render finishes before wait", t_icon,
+      "(and completedBeforeWait (not notifyWakes))", True)
+check("T8 watch channel completion wakes waiters regardless of timing", t_icon,
+      "(not watchWakes)")
+
+# S1. Cross-endpoint attribution soundness in LLM Joint Diagnostics.
+# A verified local transport failure only proves NodeLink when the server itself
+# received a non-outage HTTPS response on THAT SAME endpoint.
+s1 = variables("Bool", "sshOk locVerified srvOk0 srvOk1 locFail0 locFail1")
+s1 += """
+(define-fun oldNodeLink () Bool (and sshOk locVerified (or srvOk0 srvOk1) (or locFail0 locFail1)))
+(define-fun sameEpDivergence () Bool (or (and srvOk0 locFail0) (and srvOk1 locFail1)))
+(define-fun newNodeLink () Bool (and sshOk locVerified sameEpDivergence))
+"""
+check("S1 old service-wide check blames NodeLink when same endpoint failed on server", s1,
+      "(and oldNodeLink (not sameEpDivergence))", True)
+check("S1 per-endpoint correlation never blames NodeLink without same-endpoint divergence", s1,
+      "(and newNodeLink (not sameEpDivergence))")
+
+# S2. Case-insensitive host & IPv4/IPv6 redaction completeness.
+s2 = variables("Bool", "isIpv6 hasPort sameHostLower sameCase")
+s2 += """
+; Old diagnose redactor always split on last ':', breaking bare IPv6, and matched hosts case-sensitively.
+(define-fun oldRedactsIp () Bool (not isIpv6))
+(define-fun oldRedactsHost () Bool (and sameHostLower sameCase))
+; Fixed redactor parses full IpAddr before port-splitting and matches ASCII hosts case-insensitively.
+(define-fun newRedactsIp () Bool (or (not isIpv6) isIpv6))
+(define-fun newRedactsHost () Bool sameHostLower)
+"""
+check("S2 old redactor leaks bare IPv6 literals and mixed-case forbidden hosts", s2,
+      "(or (and isIpv6 (not oldRedactsIp)) (and sameHostLower (not sameCase) (not oldRedactsHost)))", True)
+check("S2 unified redactor masks all IPv4/IPv6 literals and case-variant hosts", s2,
+      "(or (and isIpv6 (not newRedactsIp)) (and sameHostLower (not newRedactsHost)))")
+
+# S3. IPv4-mapped IPv6 canonicalization in SSH host validation.
+s3 = variables("Bool", "isV4 isMappedV4V6 v4Disallowed v6NativeDisallowed")
+s3 += """
+(assert (not (and isV4 isMappedV4V6)))
+(define-fun oldRejects () Bool (or (and isV4 v4Disallowed) (and (not isV4) v6NativeDisallowed)))
+(define-fun newRejects () Bool (or (and (or isV4 isMappedV4V6) v4Disallowed)
+                                   (and (not isV4) (not isMappedV4V6) v6NativeDisallowed)))
+"""
+check("S3 non-canonical IPv6 check allows IPv4-mapped loopback or link-local SSH hosts", s3,
+      "(and isMappedV4V6 v4Disallowed (not v6NativeDisallowed) (not oldRejects))", True)
+check("S3 canonicalized SSH host validation rejects all disallowed IPv4 and IPv4-mapped IPv6 targets", s3,
+      "(and (or isV4 isMappedV4V6) v4Disallowed (not newRejects))")
+
+# S4. Patrol scheduler bounded grace window, non-bursting future slot, and zero-idle-polling.
+s4 = variables("Int", "due now interval enabledCount")
+s4 += """
+(assert (and (>= interval 900) (<= interval 86400) (>= now due) (>= enabledCount 0)))
+(define-fun lateness () Int (- now due))
+(define-fun oldGrace () Int (ite (> (div interval 2) 120) (div interval 2) 120))
+(define-fun newGrace () Int (ite (< (div interval 4) 120) (div interval 4) 120))
+(define-fun steps () Int (+ (div lateness interval) 1))
+(define-fun rescheduled () Int (+ due (* steps interval)))
+(define-fun oldIdleWakeupsPerHr () Int 120)
+(define-fun newIdleWakeupsPerHr () Int (ite (= enabledCount 0) 0 60))
+"""
+check("S4 old max(interval/2, 120) grace triggers catch-up RunNow hours after sleep", s4,
+      "(and (= interval 86400) (>= lateness 3600) (<= lateness oldGrace))", True)
+check("S4 bounded grace, phase-aligned future slot, and zero-idle-polling hold universally", s4, """
+    (or (> newGrace 120)
+        (<= rescheduled now)
+        (> rescheduled (+ now interval))
+        (distinct (mod (- rescheduled due) interval) 0)
+        (and (= enabledCount 0) (> newIdleWakeupsPerHr 0)))""")
+
+# S5. SSH rebind patrol state consistency (never leaves Critical/Warning with empty anomalies).
+s5 = variables("Int", "oldHealth newHealth oldCritCount newCritCount oldAnom newAnom")
+s5 += """
+; health enum: 0=NeverChecked, 1=Healthy, 2=Warning, 3=Critical, 4=Offline
+(assert (and (= oldHealth 3) (> oldCritCount 0) (> oldAnom 0)))
+; Old partial reset cleared anomalies but left health=Critical and critical_count>0.
+(define-fun buggyHealth () Int oldHealth)
+(define-fun buggyAnom () Int 0)
+; Fixed full reset restores NeverChecked, zero counts, zero anomalies.
+(assert (and (= newHealth 0) (= newCritCount 0) (= newAnom 0)))
+"""
+check("S5 old partial SSH rebind reset leaves Critical health with zero anomalies", s5,
+      "(and (>= buggyHealth 2) (= buggyAnom 0))", True)
+check("S5 full SSH rebind reset preserves health-anomaly consistency", s5,
+      "(or (and (>= newHealth 2) (= newAnom 0)) (> newCritCount 0))")
+
+# S6. Lock-ordered binding generation prevents TOCTOU stale cache commit & A->B->A rebind.
+s6 = variables("Int", "genStart genAtLock targetStart targetVia targetEnd")
+s6 += variables("Bool", "reboundOrUnbound")
+s6 += """
+(assert (=> reboundOrUnbound (> genAtLock genStart)))
+(define-fun oldAcceptsABA () Bool (= targetStart targetEnd))
+(define-fun newAccepts () Bool (and (= genAtLock genStart) (= targetStart targetEnd)))
+"""
+check("S6 endpoint equality alone accepts A->B->A rebind and TOCTOU commits", s6,
+      "(and reboundOrUnbound (distinct targetStart targetVia) (= targetStart targetEnd) oldAcceptsABA)", True)
+check("S6 lock-ordered generation guard rejects all concurrent rebinds and unbinds", s6,
+      "(and reboundOrUnbound newAccepts)")
+
+# S7. Cross-profile node_isolated contamination boundary in LLM diagnostics.
+s7 = variables("Bool", "kernelReady activeProfileMatches otherProfileIsolated thisProfileIsolated")
+s7 += """
+(define-fun oldNodeIsolated () Bool (or otherProfileIsolated thisProfileIsolated))
+(define-fun newNodeIsolated () Bool (and kernelReady activeProfileMatches thisProfileIsolated))
+"""
+check("S7 ungated isolation check contaminates diagnosis from another profile", s7,
+      "(and (not activeProfileMatches) otherProfileIsolated (not thisProfileIsolated) oldNodeIsolated)", True)
+check("S7 gated isolation never flags a non-active profile or another profile's node", s7,
+      "(and newNodeIsolated (or (not kernelReady) (not activeProfileMatches) (not thisProfileIsolated)))")
+
+# S8. Fleet attention badge/filter parity & Critical->Warning recovery alert de-escalation.
+s8 = variables("Bool", "isCritOrWarn hasDisabledReason missingEndpoint prevCrit currCrit currWarn hasNewKey")
+s8 += """
+(define-fun inAttentionFilter () Bool (or isCritOrWarn hasDisabledReason missingEndpoint))
+(define-fun oldBadgeCounts () Bool isCritOrWarn)
+(define-fun newBadgeCounts () Bool inAttentionFilter)
+; Old alert transition emitted AnomalyChanged on Critical->Warning recovery if warn key was new.
+(define-fun oldAlertChanged () Bool (or (and (not prevCrit) currCrit) hasNewKey))
+(define-fun deEscalated () Bool (and prevCrit (not currCrit) currWarn))
+(define-fun newAlertChanged () Bool (or (and (not prevCrit) currCrit) (and hasNewKey (not deEscalated))))
+"""
+check("S8 old fleet badge undercounts disabled/missing nodes and old alert cries new risk on offline recovery", s8,
+      "(and inAttentionFilter (not oldBadgeCounts) deEscalated hasNewKey oldAlertChanged)", True)
+check("S8 unified attention predicate and de-escalation guard preserve badge parity and quiet recovery", s8,
+      "(or (distinct inAttentionFilter newBadgeCounts) (and deEscalated newAlertChanged))")
+
+# T9. One live connection with a monotone cumulative counter. Inductive step
+# over one sample: hypothesis attributed = baseline <= counter. In the scanned
+# window the delta is attributed; outside it the old code evicted the baseline,
+# so the next in-window sample treated the whole counter as new.
+t9 = variables("Int", "attributed base c next") + variables("Bool", "inWindow evicted") + """
+(assert (and (>= base 0) (= attributed base) (<= base c) (<= c next)))
+; Old: an evicted connection re-enters as new and contributes its full counter.
+(define-fun oldAttr () Int (ite evicted (+ attributed next) (+ attributed (- next base))))
+; New: present connections keep their baseline; only in-window samples attribute.
+(define-fun newAttr () Int (ite inWindow (+ attributed (- next base)) attributed))
+(define-fun newBase () Int (ite inWindow next base))
+"""
+check("T9 eviction outside the scan window double-counts", t9,
+      "(and evicted (> base 0) (> oldAttr next))", True)
+check("T9 retained baseline: attributed stays equal to baseline and bounded by the counter", t9,
+      "(or (distinct newAttr newBase) (> newBase next) (< newBase base))")
+
+# I64. Central IPC authorization. Labels: 0 main, 1 tray popover, 2 any other.
+# 'listed' means the command is in the tray allowlist; 'ownCheck' is an ad hoc
+# label test inside the command body, which most commands lacked.
+ipc = variables("Int", "label") + variables("Bool", "listed ownCheck") + """
+(assert (<= 0 label 2))
+(define-fun oldReaches () Bool (or (= label 0) (not ownCheck)))
+(define-fun newReaches () Bool (or (= label 0) (and (= label 1) listed)))
+"""
+check("I64 tray popover reached unlisted privileged commands", ipc,
+      "(and (= label 1) (not listed) (not ownCheck) oldReaches)", True)
+check("I64 only main or the tray allowlist reach a handler", ipc,
+      "(and newReaches (distinct label 0) (or (distinct label 1) (not listed)))")

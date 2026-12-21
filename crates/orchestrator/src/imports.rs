@@ -139,6 +139,7 @@ impl Orchestrator {
         }
         if updated {
             let _ = vault::save_json_atomic(&g.paths.profiles_index, &next);
+            g.config_revision += 1;
             g.state.profiles = next;
         }
     }

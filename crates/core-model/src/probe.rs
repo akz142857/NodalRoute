@@ -311,7 +311,7 @@ impl Default for ScoringPolicy {
 impl ScoringPolicy {
     pub fn builtin_v3() -> Self {
         Self {
-            version: "v3.0".to_string(),
+            version: "v3.1".to_string(),
             restricted_ai_countries: vec![
                 "CN", "HK", "MO", "RU", "BY", "KP", "IR", "SY", "CU", "VE", "AF",
             ]
@@ -797,11 +797,13 @@ pub struct ExternalServiceStatus {
     pub id: String,
     pub name: String,
     pub category: String,
-    pub indicator: String, // "none" | "minor" | "major" | "critical" | "unknown"
+    pub indicator: String, // "none" | "minor" | "major" | "critical" | "maintenance" | "unknown"
     pub description: String,
     pub status_url: String,
     pub latency_ms: Option<u64>,
     pub active_incidents: Vec<ServiceIncidentItem>,
+    #[serde(default)]
+    pub affected_components: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -832,7 +834,18 @@ pub struct StunObservation {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeakCoverage {
+    pub system_path: String,
+    pub dns_target: String,
+    pub local_public_available: bool,
+    pub address_families: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LeakDiagnosticsReport {
+    /// Missing on legacy reports. "direct" fields refer to ordinary OS sockets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<LeakCoverage>,
     pub proxy_running: bool,
     pub proxy_exit_ip: Option<String>,
     pub proxy_exit_country: Option<String>,

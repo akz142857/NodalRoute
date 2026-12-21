@@ -2,6 +2,17 @@ use super::*;
 use Indicator::{Idle, Local, Routed};
 
 #[test]
+fn waiting_for_port_is_neither_standby_nor_connected() {
+    let snap = RuntimeSnapshot {
+        kernel: KernelState::WaitingForPort { port: 7890 },
+        ..Default::default()
+    };
+    assert_eq!(Indicator::from_snapshot(&snap), Idle);
+    assert_eq!(status_text(&snap, false), "正在等待端口 7890 释放");
+    assert_eq!(status_text(&snap, true), "Waiting for port 7890 to be released");
+}
+
+#[test]
 fn only_routed_traffic_connects_the_two_nodes() {
     let mut snap = RuntimeSnapshot::default();
     assert_eq!(Indicator::from_snapshot(&snap), Idle);

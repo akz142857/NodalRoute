@@ -586,7 +586,8 @@ dialog.hig-sheet::backdrop {
 }
 .signal-icon:disabled, .traffic-chart:disabled { cursor: default; }
 .signal-icon:focus-visible { outline: 2px solid var(--ds-accent); outline-offset: 2px; }
-.signal-icon svg { position: absolute; inset: 0; width: 100%; height: 100%; fill: none; }
+.signal-lamps { position: absolute; inset: 0; }
+.signal-lamps svg { display: block; width: 100%; height: 100%; fill: none; }
 .signal-icon circle {
   stroke: color-mix(in srgb, var(--gem) 15%, var(--ds-separator));
   stroke-width: 2.4;
@@ -606,35 +607,47 @@ dialog.hig-sheet::backdrop {
   background: color-mix(in srgb, var(--gem) 13%, var(--ds-card-bg));
 }
 .dark .signal-label { color: color-mix(in srgb, var(--gem) 70%, var(--ds-text-primary)); }
-.signal-orb { position: absolute; inset: 0; display: grid; place-items: center; }
+/* One composited layer for the five lamps and their shared glow. */
+.signal-icon:enabled .signal-lamps {
+  background: radial-gradient(circle, color-mix(in srgb, var(--gem) 46%, transparent) 8%, transparent 72%);
+}
 .signal-glass {
   position: relative;
   overflow: hidden;
   width: 28px;
   height: 28px;
   border-radius: 50%;
-  background-color: var(--gem);
-  transition: background-color .5s, box-shadow .5s;
+  background: var(--gem);
+}
+.signal-icon:enabled .signal-glass {
+  background:
+    radial-gradient(ellipse at 55% 84%, var(--shine), transparent 57%),
+    radial-gradient(circle at 40% 58%, var(--gem) 28%, color-mix(in srgb, var(--gem) 65%, #00212b));
   box-shadow: 0 2px 5px color-mix(in srgb, var(--gem) 42%, transparent);
 }
-.signal-icon:disabled .signal-glass { opacity: .55; box-shadow: none; }
-.signal-icon:enabled .signal-orb::before {
+.signal-icon:disabled .signal-glass { opacity: .48; }
+.signal-icon:disabled .signal-tide { display: none; }
+.signal-tide { position: absolute; inset: 0; }
+/* Only the lower edge of each rounded square shows through the glass.
+   A quarter turn finishes at the same contour, with no jump to idle. */
+.signal-tide::before, .signal-tide::after {
   content: "";
   position: absolute;
-  inset: -9px;
-  border-radius: 50%;
-  background: radial-gradient(circle, var(--gem), transparent 68%);
-  opacity: .32;
+  width: 48px;
+  height: 48px;
+  left: -10px;
+  top: -34px;
+  border-radius: 41%;
+  background: #00324933;
+  box-shadow: 0 0 0 .6px #ffffffb3, 0 0 3px var(--shine);
 }
-.signal-icon:enabled .signal-glass::before {
-  content: "";
-  position: absolute;
-  inset: -4px;
-  border-radius: 50%;
-  background:
-    radial-gradient(ellipse at 25% 57%, transparent 35%, #ffffff52 41%, transparent 50%),
-    radial-gradient(ellipse at 53% 106%, var(--shine) 18%, transparent 52%),
-    conic-gradient(from 32deg, var(--gem), var(--shine) 21%, var(--gem) 34%, #0015197a 57%, var(--gem) 72%, var(--shine) 87%, var(--gem));
+.signal-tide::after {
+  top: -31px;
+  left: -8px;
+  border-radius: 43%;
+  background: color-mix(in srgb, var(--shine) 22%, transparent);
+  box-shadow: 0 0 0 .6px #ffffff75, 0 0 2px var(--shine);
+  transform: rotate(20deg);
 }
 .signal-glass::after {
   content: "";
@@ -647,19 +660,28 @@ dialog.hig-sheet::backdrop {
     radial-gradient(circle at 52% 42%, transparent 35%, #00222b46 55%, #ffffff5e 68%, #0000002e);
   box-shadow: inset 0 1px 1px #ffffffbd, inset 0 -1px 2px #06102430;
 }
-@keyframes signal-reveal { from { transform: rotate(-.35turn); } to { transform: rotate(0); } }
-@keyframes signal-light { to { transform: rotate(1turn); } }
-@keyframes signal-halo { 50% { opacity: .52; transform: scale(1.06); } }
-.overview-signal[data-state="checking"] .signal-icon circle:first-child { stroke: var(--ds-accent); }
+@keyframes signal-breathe { 0%, 100% { opacity: .66; } 46% { opacity: 1; } }
+@keyframes signal-tide-front { from { transform: rotate(-90deg); } to { transform: rotate(0); } }
+@keyframes signal-tide-back { from { transform: rotate(110deg); } to { transform: rotate(20deg); } }
+.overview-signal[data-state="checking"] .signal-icon circle { stroke: var(--ds-accent); }
 @media (prefers-reduced-motion: no-preference) {
-  .overview-signal[data-visible][data-state="checking"] .signal-icon svg {
-    animation: signal-light 1.8s linear infinite;
+  .overview-signal[data-visible][data-state="healthy"] .signal-icon:enabled .signal-lamps {
+    animation: signal-breathe 5.2s ease-in-out infinite;
   }
-  /* A fresh result or an interaction plays once, even if the pointer stays here. */
-  .overview-signal[data-visible] .signal-icon:enabled .signal-glass::before { animation: signal-reveal 2.8s ease-out; }
-  .overview-signal[data-visible] .signal-icon:enabled .signal-orb::before { animation: signal-halo 2.8s ease-in-out; }
-  .overview-signal[data-visible] .signal-icon:enabled:is(:hover, :focus-visible) .signal-glass::before {
-    animation: signal-light 8s ease-in-out;
+  .overview-signal[data-visible][data-state="checking"] .signal-lamps {
+    animation: signal-breathe 1.8s ease-in-out infinite;
+  }
+  .overview-signal[data-visible][data-state="healthy"] .signal-tide::before {
+    animation: signal-tide-front 2.8s ease-in-out;
+  }
+  .overview-signal[data-visible][data-state="healthy"] .signal-tide::after {
+    animation: signal-tide-back 2.4s ease-in-out;
+  }
+  .overview-signal[data-visible][data-state="healthy"] .signal-tide {
+    transition: transform .65s ease-in-out;
+  }
+  .overview-signal[data-visible][data-state="healthy"] .signal-icon:is(:hover, :focus-visible) .signal-tide {
+    transform: translateY(-2px);
   }
 }
 .traffic-chart {

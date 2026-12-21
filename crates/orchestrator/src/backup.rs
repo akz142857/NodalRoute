@@ -49,9 +49,11 @@ impl Orchestrator {
                 return Err(invalid());
             }
         }
-        // An imported policy cannot consent to changing a local selector.
+        // An imported policy cannot consent to changing a local selector
+        // or injecting local self-hosted trusted certificate pins.
         settings.ai_guard.auto_switch = false;
         settings.ai_guard.approve_advice = None;
+        settings.local_trusted_cert_pins.clear();
         // Older bundles have no profile IDs. Never bind by name or position.
         for rule in &mut settings.context_rules {
             if let ContextAction::SwitchProfile { profile_id } = &mut rule.action {
@@ -96,6 +98,7 @@ impl Orchestrator {
             settings
                 .profile_chains
                 .extend(g.state.settings.profile_chains.clone());
+            settings.local_trusted_cert_pins = g.state.settings.local_trusted_cert_pins.clone();
             (
                 g.paths.clone(),
                 g.state.profiles.clone(),
@@ -123,6 +126,7 @@ impl Orchestrator {
         {
             let mut g = self.data.write().await;
             vault::save_json_atomic(&paths.profiles_index, &index)?;
+            g.config_revision += 1;
             g.state.profiles = index;
             if g.state.active_profile_id.is_none() {
                 let active = g.state.profiles.first().map(|p| p.id.clone());
@@ -163,6 +167,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = VaultPaths::from_root(dir.path().to_owned()).unwrap();
         let app = Orchestrator::open_with_paths(paths.clone()).unwrap();
+        let mut opted_out = app.get_settings().await;
+        opted_out.auto_start_kernel = false;
+        opted_out.resume_traffic_on_launch = false;
+        app.update_settings(opted_out).await.unwrap();
         let mut imported = bundle();
         imported.settings["auto_start_kernel"] = json!(true);
         imported.settings["resume_traffic_on_launch"] = json!(true);

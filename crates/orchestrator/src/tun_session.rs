@@ -7,6 +7,17 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::{Duration, sleep, timeout};
 
 impl OrchestratorData {
+    pub(super) fn automatic_tun_stop_pid(&self) -> Option<u32> {
+        match self.snapshot.tun {
+            TunState::Active {
+                pid: Some(pid),
+                profile_id: Some(_),
+                ..
+            } if self.exit.owned_tun_pid == Some(pid) && pid > 1 => Some(pid),
+            _ => None,
+        }
+    }
+
     pub(super) fn proxy_port(&self) -> Option<u16> {
         if let TunState::Active { mixed_port, .. } = self.snapshot.tun {
             return mixed_port.filter(|&p| {
@@ -339,6 +350,52 @@ impl Orchestrator {
         }
     }
 
+    // Only adopt a replacement attested by the current root-owned PF session.
+    // The controller credential, previous plan, route mode and fixed peer must
+    // still agree. Never revoke the proxy lease while recovery is in progress.
+    #[cfg(target_os = "macos")]
+    async fn adopt_protected_tun(&self, old: &TunState, client: &ClashApiClient, port: u16) -> bool {
+        let _op = self.op_lock.lock().await;
+        let paths = {
+            let data = self.data.read().await;
+            if data.snapshot.tun != *old || data.exit.tun_unverified {
+                return false;
+            }
+            let Some(plan) = data.exit.tun.as_ref() else { return false };
+            plan.link_paths.clone()
+        };
+        let status = self.tun_status().await;
+        let (Some(pid), [iface]) = (status.running_pid, status.active_utun.as_slice()) else {
+            return false;
+        };
+        if probe(client, port).await != Some(RoutingMode::Global) {
+            return false;
+        }
+        let Ok(proxies) = client.get_proxies().await else { return false };
+        let Some(peer) = paths.global_peer(proxies) else { return false };
+        if !privacy::binding_matches(iface, pid, peer) {
+            return false;
+        }
+        let Ok(fresh) = ClashApiClient::new(client.base_url().trim_start_matches("http://"), client.secret()) else {
+            return false;
+        };
+        let mut data = self.data.write().await;
+        if data.snapshot.tun != *old { return false; }
+        if let TunState::Active { interface_name, pid: current, .. } = &mut data.snapshot.tun {
+            interface_name.clone_from(iface);
+            *current = Some(pid);
+        }
+        data.snapshot.tun_dns_ready = None;
+        if let Some(plan) = data.exit.tun.take() {
+            self.attach_tun_protection(&mut data, &fresh, plan);
+        }
+        // attach_tun_controller replaces this monitor. No await after this point.
+        self.attach_tun_controller(&mut data, fresh, RoutingMode::Global);
+        self.invalidate_eval_network(&mut data);
+        self.publish_locked(&mut data);
+        true
+    }
+
     pub(super) fn attach_tun_controller(
         &self,
         data: &mut OrchestratorData,
@@ -348,6 +405,9 @@ impl Orchestrator {
         data.mode_initialized = true;
         data.snapshot.routing_mode = mode;
         data.snapshot.tun_issue = None;
+        if let TunState::Active { pid, .. } = data.snapshot.tun {
+            data.exit.owned_tun_pid = pid;
+        }
         data.exit.tun_client = Some(client.clone());
         for task in data.tun_tasks.drain(..) {
             task.abort();
@@ -389,6 +449,16 @@ impl Orchestrator {
                         continue;
                     }
                     result = second;
+                }
+                #[cfg(target_os = "macos")]
+                if matches!(result, Health::Gone | Health::Degraded(TunIssue::Identity))
+                    && tun_provider::kill_switch::installed()
+                {
+                    if app.adopt_protected_tun(&session, &client, port).await {
+                        return;
+                    }
+                    app.publish_tun_health(&session, Health::Degraded(TunIssue::Identity)).await;
+                    continue;
                 }
                 (identity, result) = escalate(identity, result);
                 app.publish_tun_health(&session, result).await;
@@ -433,6 +503,7 @@ impl Orchestrator {
         resume_proxy: bool,
         stop: impl FnOnce() -> RouteResult<()> + Send + 'static,
     ) -> RouteResult<RuntimeSnapshot> {
+        self.capture_final_traffic_fast().await;
         // A cancelled authorization must leave the existing route and ledger intact.
         tokio::task::spawn_blocking(stop).await.map_err(|e| {
             RouteError::new(

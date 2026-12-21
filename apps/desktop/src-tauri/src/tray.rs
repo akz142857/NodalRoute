@@ -29,6 +29,11 @@ pub fn mark_quitting() {
     QUITTING.store(true, Ordering::SeqCst);
 }
 
+#[cfg(target_os = "macos")]
+pub fn cancel_quitting() {
+    QUITTING.store(false, Ordering::SeqCst);
+}
+
 pub fn is_quitting() -> bool {
     QUITTING.load(Ordering::SeqCst)
 }
@@ -263,16 +268,33 @@ pub fn open_directory_in_os(path: &Path) -> Result<(), String> {
 }
 
 pub fn show_main_window(app: &AppHandle, tab: Option<&str>) {
-    if let Some(pop) = app.get_webview_window(TRAY_POPOVER_LABEL) {
-        let _ = pop.hide();
-    }
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.unminimize();
-        let _ = win.show();
-        let _ = win.set_focus();
-    }
-    if let Some(target_tab) = tab {
-        let _ = app.emit_to("main", "nodalroute://navigate", target_tab.to_string());
+    let handle = app.clone();
+    let target_tab = tab.map(ToOwned::to_owned);
+    let reveal = move || {
+        if let Some(pop) = handle.get_webview_window(TRAY_POPOVER_LABEL) {
+            let _ = pop.hide();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = handle.set_activation_policy(tauri::ActivationPolicy::Regular);
+            crate::sync_dock_icon(&handle);
+        }
+        if let Some(win) = handle.get_webview_window("main") {
+            let _ = win.unminimize();
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(mtm) = objc2::MainThreadMarker::new() {
+            #[allow(deprecated)]
+            objc2_app_kit::NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+        }
+        if let Some(target_tab) = target_tab {
+            let _ = handle.emit_to("main", "nodalroute://navigate", target_tab);
+        }
+    };
+    if app.run_on_main_thread(reveal).is_err() {
+        tracing::warn!("Failed dispatching main window reveal onto main thread");
     }
 }
 
@@ -517,6 +539,7 @@ pub async fn rebuild_tray_menu(
         let _ = menu.append(&item);
     }
 
+    let waiting = matches!(snap.kernel, KernelState::WaitingForPort { .. });
     let tun_active = matches!(
         snap.tun,
         TunState::Active { .. } | TunState::ResidualDetected { .. }
@@ -531,7 +554,7 @@ pub async fn rebuild_tray_menu(
             app,
             id,
             label,
-            !tun_active || snap.tun_proxy_ready,
+            !waiting && (!tun_active || snap.tun_proxy_ready),
             snap.routing_mode == mode,
             None::<&str>,
         ) {
@@ -548,7 +571,7 @@ pub async fn rebuild_tray_menu(
     let proxy_changed = matches!(snap.system_proxy, SystemProxyState::Conflict { .. });
     let sys_enabled = snap.kernel_ready || snap.tun_proxy_ready || sys_active;
     #[cfg(not(windows))]
-    let tun_enabled = snap.active_profile_id.is_some() || tun_active;
+    let tun_enabled = !waiting && snap.active_profile_id.is_some() || tun_active;
 
     if proxy_changed {
         if let Ok(item) = MenuItem::with_id(app, "proxy_options", label("系统代理选项…", "System Proxy Options…"), true, None::<&str>) {
@@ -651,7 +674,7 @@ pub async fn rebuild_tray_menu(
         if let Ok(sep) = PredefinedMenuItem::separator(app) {
             let _ = menu.append(&sep);
         }
-        if let Ok(sub) = Submenu::new(app, label("订阅配置", "Profiles"), !tun_active) {
+        if let Ok(sub) = Submenu::new(app, label("订阅配置", "Profiles"), !tun_active && !waiting) {
             for (i, prof) in profiles.iter().take(20).enumerate() {
                 let id = format!("prof_{i}");
                 let checked = snap.active_profile_id.as_deref() == Some(prof.id.as_str());

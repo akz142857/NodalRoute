@@ -1,5 +1,5 @@
 import { tr, useLanguage } from "../../interface";
-import { useMemo, useState } from "react";
+import { memo, useMemo, useRef, useState } from "react";
 import { Activity, FlaskConical, Search, X } from "lucide-react";
 import { api, formatBytes, formatError, maskIp } from "../../api";
 import { AppleSheet } from "../../components/AppleSheet";
@@ -24,6 +24,62 @@ function address(c: ConnectionRecord, hidden: boolean) {
 function rawRule(c: ConnectionRecord) {
   return [c.rule, c.rule_payload].filter(Boolean).join(" ");
 }
+
+interface RowActions {
+  context: (e: React.MouseEvent, c: ConnectionRecord) => void;
+  detail: (c: ConnectionRecord) => void;
+  inspect: (c: ConnectionRecord) => void;
+  intel: (target: string) => void;
+  close: (c: ConnectionRecord) => void;
+}
+
+const sameChains = (a: string[], b: string[]) => a.length === b.length && a.every((v, i) => v === b[i]);
+
+// Each poll delivers fresh objects. Compare only what a row displays so idle
+// connections skip reconciliation; the click handlers read the latest record.
+const sameRow = (a: RowProps, b: RowProps) => a.hideIp === b.hideIp && a.language === b.language &&
+  a.actions === b.actions && a.c.id === b.c.id && a.c.host === b.c.host &&
+  a.c.destination_ip === b.c.destination_ip && a.c.destination_port === b.c.destination_port &&
+  a.c.network === b.c.network && a.c.process === b.c.process && a.c.rule === b.c.rule &&
+  a.c.rule_payload === b.c.rule_payload && a.c.upload === b.c.upload &&
+  a.c.download === b.c.download && sameChains(a.c.chains, b.c.chains);
+
+interface RowProps { c: ConnectionRecord; hideIp: boolean; language: string; actions: RowActions }
+
+const ConnectionRow = memo(function ConnectionRow({ c, hideIp, actions }: RowProps) {
+  const target = address(c, hideIp);
+  const chain = c.chains.join(" → ") || "—";
+  const rule = rawRule(c);
+  return <tr onContextMenu={e => actions.context(e, c)}>
+    <td>
+      <button className="act-target" title={target} aria-haspopup="dialog" onClick={() => actions.detail(c)}>
+        <span className="block truncate font-medium">{target}</span>
+        <span className="act-muted block truncate text-[11px]">
+          {c.network?.toUpperCase() || "—"}<span className="act-combined">{c.process && " · " + c.process}</span>
+        </span>
+      </button>
+    </td>
+    <td className="act-process truncate" title={c.process || undefined}>{c.process || "—"}</td>
+    <td><button className="act-target truncate" title={rule} onClick={() => actions.detail(c)}>{connectionRule(rule)}</button></td>
+    <td title={chain}>
+      <div className="truncate">{c.chains[0] || "—"}<span className="act-wide-chain">
+        {c.chains.length > 1 && " → " + c.chains.slice(1).join(" → ")}
+      </span></div>
+      {c.chains.length > 1 && <span className="act-compact-chain hidden truncate">→ {c.chains.slice(1).join(" → ")}</span>}
+    </td>
+    <td className="act-traffic mono">
+      <div title={tr("上传 ") + formatBytes(c.upload)}>↑ {formatBytes(c.upload)}</div>
+      <div title={tr("下载 ") + formatBytes(c.download)}>↓ {formatBytes(c.download)}</div>
+    </td>
+    <td>
+      <div className="act-actions">
+        <button title={tr("在分流推演中调试")} aria-label={tr("在分流推演中调试")} onClick={() => actions.inspect(c)}><FlaskConical /></button>
+        <button title={tr("查询目标 IP 情报")} aria-label={tr("查询目标 IP 情报")} onClick={() => actions.intel(c.destination_ip || c.host)}><Search /></button>
+        <button title={tr("断开此连接")} aria-label={tr("断开此连接")} onClick={() => actions.close(c)}><X /></button>
+      </div>
+    </td>
+  </tr>;
+}, sameRow);
 
 export function Connections({ records, running, query, change, hideIp, onRefresh, onNotify, onInspect, onIntel }: Props) {
   const [menu, setMenu] = useState<{ x: number; y: number; items: ContextMenuItem[] } | null>(null);
@@ -66,6 +122,16 @@ export function Connections({ records, running, query, change, hideIp, onRefresh
     ] });
   }
 
+  const latest = useRef<RowActions>(null!);
+  latest.current = { context, detail: setDetail, inspect, intel: onIntel, close: c => void close(c) };
+  const actions = useMemo<RowActions>(() => ({
+    context: (e, c) => latest.current.context(e, c),
+    detail: c => latest.current.detail(c),
+    inspect: c => latest.current.inspect(c),
+    intel: target => latest.current.intel(target),
+    close: c => latest.current.close(c),
+  }), []);
+
   return <>
     <div className="act-tools">
       <Count shown={shown.length} total={records.length} unit={tr("个连接")} />
@@ -79,40 +145,7 @@ export function Connections({ records, running, query, change, hideIp, onRefresh
           <th className="act-process">{tr("进程")}</th><th>{tr("命中规则")}</th><th>{tr("策略链")}</th><th>{tr("流量")}</th><th>{tr("操作")}</th>
         </tr></thead>
         <tbody>
-          {shown.map(c => {
-            const target = address(c, hideIp);
-            const chain = c.chains.join(" → ") || "—";
-            const rule = rawRule(c);
-            return <tr key={c.id} onContextMenu={e => context(e, c)}>
-              <td>
-                <button className="act-target" title={target} aria-haspopup="dialog" onClick={() => setDetail(c)}>
-                  <span className="block truncate font-medium">{target}</span>
-                  <span className="act-muted block truncate text-[11px]">
-                    {c.network?.toUpperCase() || "—"}<span className="act-combined">{c.process && " · " + c.process}</span>
-                  </span>
-                </button>
-              </td>
-              <td className="act-process truncate" title={c.process || undefined}>{c.process || "—"}</td>
-              <td><button className="act-target truncate" title={rule} onClick={() => setDetail(c)}>{connectionRule(rule)}</button></td>
-              <td title={chain}>
-                <div className="truncate">{c.chains[0] || "—"}<span className="act-wide-chain">
-                  {c.chains.length > 1 && " → " + c.chains.slice(1).join(" → ")}
-                </span></div>
-                {c.chains.length > 1 && <span className="act-compact-chain hidden truncate">→ {c.chains.slice(1).join(" → ")}</span>}
-              </td>
-              <td className="act-traffic mono">
-                <div title={tr("上传 ") + formatBytes(c.upload)}>↑ {formatBytes(c.upload)}</div>
-                <div title={tr("下载 ") + formatBytes(c.download)}>↓ {formatBytes(c.download)}</div>
-              </td>
-              <td>
-                <div className="act-actions">
-                  <button title={tr("在分流推演中调试")} aria-label={tr("在分流推演中调试")} onClick={() => inspect(c)}><FlaskConical /></button>
-                  <button title={tr("查询目标 IP 情报")} aria-label={tr("查询目标 IP 情报")} onClick={() => onIntel(c.destination_ip || c.host)}><Search /></button>
-                  <button title={tr("断开此连接")} aria-label={tr("断开此连接")} onClick={() => void close(c)}><X /></button>
-                </div>
-              </td>
-            </tr>;
-          })}
+          {shown.map(c => <ConnectionRow key={c.id} c={c} hideIp={hideIp} language={language} actions={actions} />)}
         </tbody>
       </table>
       {!shown.length && (records.length

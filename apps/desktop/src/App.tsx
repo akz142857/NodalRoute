@@ -1,3 +1,4 @@
+import { AccessPrompts } from "./components/LocalAI";
 import { isWindows, modifier, primaryKey, shortcut } from "./platform";
 import { ConfirmSheet } from "./components/ConfirmSheet";
 import { tr, useLanguage } from "./interface";
@@ -6,6 +7,7 @@ import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useStat
 import {
   Activity,
   ArrowDownCircle,
+  BarChart3,
   Eye,
   EyeOff,
   FileText,
@@ -40,7 +42,7 @@ import { DesktopLayout } from "./components/DesktopLayout";
 import { SidebarLogo } from "./components/SidebarLogo";
 import { SidebarVersion } from "./components/SidebarVersion";
 import type { ActivitySubtab } from "./pages/ActivityPage";
-import type { SettingsEntry } from "./pages/SettingsPage";
+import SettingsPage, { type SettingsEntry } from "./pages/SettingsPage";
 import type { LocalNetTab } from "./pages/LocalNetworkPage";
 import type { ProbeSection } from "./components/NetworkProbePanel";
 import type { AiServiceId } from "./components/AiServiceDetailView";
@@ -50,6 +52,11 @@ import { recentLogs } from "./logRetention";
 import { pushToast } from "./toastStore";
 import { disposeEvalStore, initEvalStore, refreshEvalStateFromBackend } from "./evalStore";
 import {
+  disposeSelfHostedPatrolStore,
+  initSelfHostedPatrolStore,
+  useSelfHostedFleet,
+} from "./selfHostedPatrolStore";
+import {
   pushMemorySample,
   pushTrafficSample,
   resetTelemetryStore,
@@ -57,6 +64,7 @@ import {
 } from "./telemetryStore";
 
 import { AppleSheet } from "./components/AppleSheet";
+import { PortConflictSheet } from "./components/PortConflictSheet";
 import { ProxyOptionsSheet } from "./components/ProxyOptionsSheet";
 
 const pageScrollClass = "h-full min-w-0 overflow-x-hidden overflow-y-auto overscroll-x-none workspace-scroll pb-6 pt-2";
@@ -79,7 +87,9 @@ const LocalNetworkPage = lazy(() =>
 const ActivityPage = lazy(() =>
   import("./pages/ActivityPage").then((m) => ({ default: m.ActivityPage })),
 );
-const SettingsPage = lazy(() => import("./pages/SettingsPage"));
+const TrafficPage = lazy(() =>
+  import("./pages/TrafficPage").then((m) => ({ default: m.TrafficPage })),
+);
 const ExitProtectionPage = lazy(() => import("./pages/ExitProtectionPage"));
 const BuddiesPage = lazy(() => import("./pages/BuddiesPage"));
 const BuddyIcon = lazy(() => import("./components/BuddyIcon"));
@@ -109,6 +119,7 @@ const mainNavItems = ([
   { key: "diagnostics", label: "网络检测", kbd: "⌘5", icon: <ShieldCheck className="h-4 w-4" /> },
   { key: "local", label: "本地网络", kbd: "⌘6", icon: <Radar className="h-4 w-4" /> },
   { key: "activity", label: "网络活动", kbd: "⌘7", icon: <Activity className="h-4 w-4" /> },
+  { key: "traffic", label: "流量统计", kbd: "⌘0", icon: <BarChart3 className="h-4 w-4" /> },
   { key: "exit", label: "出口保护", kbd: "⌘9", icon: <ShieldHalf className="h-4 w-4" /> },
 ] as const).filter(item => !isWindows || item.key !== "local");
 
@@ -140,6 +151,7 @@ export default function App() {
     diagnostics: false,
     local: false,
     activity: false,
+    traffic: false,
     exit: false,
     buddies: false,
   });
@@ -148,7 +160,12 @@ export default function App() {
     setVisitedTabs((prev) => (prev[next] ? prev : { ...prev, [next]: true }));
   }, []);
   const [snapshot, setSnapshot] = useRuntimeSnapshot();
+  const portConflict = snapshot.last_error?.port_conflict;
+  const [dismissedPort, dismissPort] = useState<string | null>(null);
+  const [retryWithProxy, setRetryWithProxy] = useState<string | null>(null);
   const protection = useExitProtection(snapshot, nav === "exit");
+  const { summary: selfHostedSummary } = useSelfHostedFleet();
+  const selfHostedAttention = selfHostedSummary.attention;
   const [profiles, setProfiles] = useState<ProfileMeta[]>([]);
   const [overrides, setOverrides] = useState<OverrideLayer[]>([]);
   const [kernels, setKernels] = useState<KernelVersionRecord[]>([]);
@@ -169,7 +186,9 @@ export default function App() {
   const historyLoaded = useRef(false);
   const [logs, setLogs] = useState<LogEntry[]>([]);
 
-  const [busy, setBusy] = useState(false);
+  const [actionBusy, setBusy] = useState(false);
+  const waitingPort = snapshot.kernel.status === "waiting_for_port" ? snapshot.kernel.port : null;
+  const busy = actionBusy || waitingPort !== null;
   const busyRef = useRef(false);
   busyRef.current = busy;
   const [downloadingKernel, setDownloadingKernel] = useState(false);
@@ -222,6 +241,7 @@ export default function App() {
 
   const handleTunError = useCallback((error: unknown) => {
     const e = error as { stage?: string; message?: string };
+    if (e?.stage === "MixedPortInUse") return;
     if (e?.stage === "TunStart" && e.message === "重试后仍无法确认 Tailscale 出口状态，TUN 未启动。") {
       setTunConfirmation(formatError(error));
     } else {
@@ -323,6 +343,7 @@ export default function App() {
 
   useEffect(() => {
     initEvalStore({ enableGuardToasts: true });
+    initSelfHostedPatrolStore();
     let disposed = false;
     let unSnap: (() => void) | undefined;
     let unTel: (() => void) | undefined;
@@ -510,6 +531,7 @@ export default function App() {
       unNav?.();
       unTunStartError?.();
       disposeEvalStore();
+      disposeSelfHostedPatrolStore();
       clearKeycaps();
       document.removeEventListener("visibilitychange", onVisChange);
       window.removeEventListener("keydown", onKeyDown);
@@ -629,7 +651,14 @@ export default function App() {
           ? tr("内核已启动。要切换系统代理，请在「流量接管」中打开「代理选项」。")
           : tr("内核已启动，请检查系统代理状态"));
       } catch (e) {
-        notify(formatError(e));
+        if ((e as { stage?: string })?.stage === "MixedPortInUse") {
+          const failed = await api.getSnapshot();
+          const conflict = failed.last_error?.port_conflict;
+          if (enableProxy && conflict?.profile_id === id) setRetryWithProxy(conflict.id);
+          setSnapshot(failed);
+        } else {
+          notify(formatError(e));
+        }
         await refreshData();
       } finally {
         busyRef.current = false;
@@ -664,7 +693,7 @@ export default function App() {
       await refreshData();
       notify(tr("sing-box 内核已重启并重新编译最新设置"));
     } catch (e) {
-      notify(formatError(e));
+      if ((e as { stage?: string })?.stage !== "MixedPortInUse") notify(formatError(e));
       await refreshData();
     } finally {
       busyRef.current = false;
@@ -820,6 +849,9 @@ export default function App() {
                   <span className="flex items-center gap-2.5">
                     {item.icon}
                     {tr(item.label)}
+                    {item.key === "proxies" && selfHostedAttention && (
+                      <span role="img" aria-label={tr("自建服务器存在异常")} className="size-1.5 rounded-full bg-[var(--ds-red)]" />
+                    )}
                     {item.key === "exit" && protection.attention && (
                       <span aria-label={tr("出口需要关注")} className="size-1.5 rounded-full bg-[var(--ds-amber)]" />
                     )}
@@ -1006,6 +1038,7 @@ export default function App() {
               onToggleTun={handleToggleTun}
               onModeChange={handleMode}
               onPanicReset={confirmPanicReset}
+              onPortConflict={() => dismissPort(null)}
               onDownloadKernel={handleDownloadKernel}
               onGoProfiles={goSubscriptions}
               onGoDiagnostics={openDiagnostics}
@@ -1022,6 +1055,7 @@ export default function App() {
               <div className={nav === "proxies" ? pageScrollClass : "hidden"}>
                 <ProxiesPage
                   visible={nav === "proxies" && windowVisible && !settingsOpen}
+                  waitingPort={waitingPort}
                   kernelReady={!!connectionSession}
                   session={connectionSession}
                   routingMode={snapshot.routing_mode}
@@ -1102,7 +1136,7 @@ export default function App() {
 
             {nav === "exit" && (
               <div className={pageScrollClass}>
-                <ExitProtectionPage protection={protection} snapshot={snapshot}
+                <ExitProtectionPage visible={windowVisible && !settingsOpen} protection={protection} snapshot={snapshot}
                   onRules={() => handleMode("rule")} onProxies={() => goTab("proxies")}
                   onOverview={() => goTab("overview")} />
               </div>
@@ -1138,30 +1172,38 @@ export default function App() {
                 />
               </div>
             )}
+
+            {visitedTabs.traffic && (
+              <div className={nav === "traffic" ? pageScrollClass : "hidden"}>
+                <TrafficPage
+                  visible={nav === "traffic" && windowVisible && !settingsOpen}
+                  running={!!connectionSession}
+                  onNotify={notify}
+                />
+              </div>
+            )}
           </Suspense>
         </main>
       </div>
 
       {settingsEntry && (
-        <Suspense fallback={<PageLoadingFallback />}>
-          <SettingsPage
-            hideIp={hideIp}
-            entry={settingsEntry}
-            update={update}
-            snapshot={snapshot}
-            onProxyOptions={() => setProxyOptionsOpen(true)}
-            onOverview={() => { closeSettings(); goTab("overview"); }}
-            appBusy={busy || downloadingKernel || resettingNetwork}
-            kernels={kernels}
-            profiles={profiles}
-            activeKernelId={snapshot.active_kernel_id}
-            downloadingKernel={downloadingKernel}
-            onDownloadKernel={handleDownloadKernel}
-            onClose={closeSettings}
-            onRefreshData={refreshData}
-            onNotify={notify}
-          />
-        </Suspense>
+        <SettingsPage
+          hideIp={hideIp}
+          entry={settingsEntry}
+          update={update}
+          snapshot={snapshot}
+          onProxyOptions={() => setProxyOptionsOpen(true)}
+          onOverview={() => { closeSettings(); goTab("overview"); }}
+          appBusy={busy || downloadingKernel || resettingNetwork}
+          kernels={kernels}
+          profiles={profiles}
+          activeKernelId={snapshot.active_kernel_id}
+          downloadingKernel={downloadingKernel}
+          onDownloadKernel={handleDownloadKernel}
+          onClose={closeSettings}
+          onRefreshData={refreshData}
+          onNotify={notify}
+        />
       )}
 
       <CommandPalette
@@ -1352,6 +1394,18 @@ export default function App() {
         )}
       />
 
+      {portConflict?.profile_id && portConflict.id !== dismissedPort && !busy && !tunConfirmation && (
+        <PortConflictSheet key={portConflict.id} conflict={portConflict}
+          onClose={() => dismissPort(portConflict.id)}
+          onEdit={() => { dismissPort(portConflict.id); showSettings("connection"); }}
+          onRetry={() => {
+            dismissPort(portConflict.id);
+            if (portConflict.tun) void handleToggleTun();
+            else if (portConflict.profile_id) void handleStartProfile(portConflict.profile_id, retryWithProxy === portConflict.id);
+          }}
+        />
+      )}
+
       {tunConfirmation && (
         <ConfirmSheet
           title={tr("仍要启动 TUN？")}
@@ -1415,6 +1469,7 @@ export default function App() {
         {resetError && <p role="alert" className="mt-3 text-[13px] text-[var(--ds-red)]">{resetError}</p>}
       </AppleSheet>
 
+      <AccessPrompts />
       <ToastViewport />
     </DesktopLayout>
   );

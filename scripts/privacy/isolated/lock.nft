@@ -1,0 +1,8 @@
+# Fail on name collision. No flush, no established-state shortcut.
+create table inet nodalroute
+add chain inet nodalroute egress { type filter hook output priority 10; policy drop; }
+add rule inet nodalroute egress oifname "lo" accept
+add rule inet nodalroute egress oifname "wg0" ip saddr 172.19.0.1 accept
+add rule inet nodalroute egress oifname "wg0" ip6 saddr fd00::1 accept
+add rule inet nodalroute egress oifname "eth0" ip daddr 192.0.2.20 udp dport 51820 meta mark 51820 accept
+add rule inet nodalroute egress counter drop

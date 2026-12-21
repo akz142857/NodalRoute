@@ -33,7 +33,7 @@ fn fingerprint(route: &Value, dns: Option<&Value>) -> Option<String> {
     )))
 }
 
-fn unique_connection<'a>(
+pub(super) fn unique_connection<'a>(
     input: &RuleLabInput,
     connections: &'a [ConnectionRecord],
     boundary: DateTime<Utc>,
@@ -672,6 +672,8 @@ mod tests {
         };
         let mut c = ConnectionRecord {
             host: "example.org".into(),
+            source_ip: "".into(),
+            source_port: "".into(),
             network: "tcp".into(),
             destination_port: "443".into(),
             start: now.to_rfc3339(),

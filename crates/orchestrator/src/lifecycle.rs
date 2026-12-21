@@ -29,12 +29,37 @@ impl OrchestratorData {
 }
 
 impl Orchestrator {
+    #[cfg(not(target_os = "macos"))]
+    pub(super) async fn check_or_recover_port(&self, port: u16, lan: bool) -> RouteResult<()> {
+        check_mixed_port(port, lan)
+    }
+
     /// Compiles candidate config, runs `sing-box check`, spawns runtime with ephemeral loopback
     /// clash_api + random secret, rolls back on failure, and reconciles active system proxy port.
     pub async fn start_or_reload_profile(&self, profile_id: &str) -> RouteResult<RuntimeSnapshot> {
         let _op = self.op_lock.lock().await;
-
-        self.start_profile_locked(profile_id).await
+        let pending = {
+            let mut data = self.data.write().await;
+            data.pending_resume.take().filter(|session| {
+                session.profile_id == profile_id
+                    && data.active_kernel.is_none()
+                    && matches!(data.snapshot.tun, TunState::Disabled)
+                    && matches!(data.snapshot.system_proxy, SystemProxyState::Disabled)
+                    && data.snapshot.last_error.as_ref().is_some_and(launch::port_in_use)
+            })
+        };
+        let result = self.start_profile_locked(profile_id).await;
+        match (result, pending) {
+            // Retrying after a launch-time port conflict finishes that launch.
+            (Ok(started), Some(session)) => {
+                Ok(self.resume_after_start(started, session).await)
+            }
+            (Err(err), Some(session)) if launch::port_in_use(&err) => {
+                self.data.write().await.pending_resume = Some(session);
+                Err(err)
+            }
+            (result, _) => result,
+        }
     }
 
     pub(super) async fn start_profile_locked(
@@ -49,19 +74,31 @@ impl Orchestrator {
         profile_id: &str,
         proposed: Option<&managed_rules::Record>,
     ) -> RouteResult<RuntimeSnapshot> {
-        let result = self.switch_profile_locked(profile_id, proposed, None).await;
-        if let Err(err) = &result {
+        let mut result = self.switch_profile_locked(profile_id, proposed, None).await;
+        if let Err(err) = &mut result {
             let mut guard = self.data.write().await;
-            if guard.active_kernel.is_none() {
-                guard.snapshot.kernel = KernelState::Error {
-                    stage: format!("{:?}", err.stage),
-                    message: err.to_string(),
-                };
-            }
-            guard.snapshot.last_error = Some(err.clone());
-            self.publish_locked(&mut guard);
+            self.publish_start_error(&mut guard, profile_id, err);
         }
         result
+    }
+
+    pub(super) fn publish_start_error(
+        &self,
+        data: &mut OrchestratorData,
+        profile_id: &str,
+        err: &mut RouteError,
+    ) -> RuntimeSnapshot {
+        if let Some(conflict) = &mut err.port_conflict {
+            conflict.profile_id = Some(profile_id.to_owned());
+        }
+        if data.active_kernel.is_none() {
+            data.snapshot.kernel = KernelState::Error {
+                stage: format!("{:?}", err.stage),
+                message: err.to_string(),
+            };
+        }
+        data.snapshot.last_error = Some(err.clone());
+        self.publish_locked(data)
     }
 
     pub(super) async fn switch_profile_locked(
@@ -79,6 +116,17 @@ impl Orchestrator {
         proposed: Option<&managed_rules::Record>,
         candidate_raw: Option<(String, pinning::Verified)>,
         chain: Option<&chain::Reload<'_>>,
+    ) -> RouteResult<RuntimeSnapshot> {
+        self.switch_staged_locked(profile_id, proposed, candidate_raw, chain, None).await
+    }
+
+    pub(super) async fn switch_staged_locked(
+        &self,
+        profile_id: &str,
+        proposed: Option<&managed_rules::Record>,
+        candidate_raw: Option<(String, pinning::Verified)>,
+        chain: Option<&chain::Reload<'_>>,
+        app_rule: Option<&local_ai::AppReload>,
     ) -> RouteResult<RuntimeSnapshot> {
         let (candidate_raw, verified) = candidate_raw
             .map(|(raw, pins)| (Some(raw), Some(pins)))
@@ -147,11 +195,10 @@ impl Orchestrator {
 
         // Invariant I24: If our own outgoing kernel holds `settings.mixed_port`, retain it
         // (freed before spawning the new kernel) instead of ping-ponging 7890 <-> 7891.
-        let active_mixed_port = if own_mixed_port == Some(settings.mixed_port) {
-            settings.mixed_port
-        } else {
-            resolve_adaptive_mixed_port(settings.mixed_port, settings.allow_lan)?
-        };
+        let active_mixed_port = settings.mixed_port;
+        if own_mixed_port != Some(active_mixed_port) {
+            self.check_or_recover_port(active_mixed_port, settings.allow_lan).await?;
+        }
         let api_port = separate_api_port(active_mixed_port)?;
         let api_addr = format!("127.0.0.1:{api_port}");
         let secret = generate_session_secret();
@@ -172,6 +219,9 @@ impl Orchestrator {
         if let Some(change) = chain {
             change.stage(&mut settings_clone);
         }
+        if let Some(change) = app_rule {
+            change.stage(&mut settings_clone)?;
+        }
         let compiled = tokio::task::spawn_blocking(move || {
             singbox_compiler::compile_profile(
                 &pid_owned,
@@ -187,6 +237,9 @@ impl Orchestrator {
         .map_err(|e| RouteError::new(FailureStage::CompileOverride, e.to_string()))??;
 
         let compiled = managed_rules::resolve(&paths, profile_id, compiled, proposed)?;
+        if app_rule.is_some() && pinning::required(&compiled.compiled_json) {
+            return Err(chain::stale());
+        }
         let pins = match verified {
             Some(pins) => pins,
             None => pinning::Verified::prepare(&compiled.compiled_json).await?,
@@ -206,9 +259,13 @@ impl Orchestrator {
         if let Some(change) = chain {
             change.commit(self, candidate.path()).await?;
         }
+        if let Some(change) = app_rule {
+            change.commit(self, candidate.path()).await?;
+        }
         let runtime_path = paths.profile_runtime_path(profile_id);
         // Commit exactly the bytes checked, before taking down the previous instance.
         vault::commit_file(candidate, &runtime_path)?;
+        self.capture_final_traffic_fast().await;
 
         let (previous, previous_warnings) = {
             let mut guard = self.data.write().await;
@@ -256,7 +313,7 @@ impl Orchestrator {
             }
             Err(mut err) => {
                 let _ = std::fs::remove_file(runtime_path);
-                if let Some((prev_id, bin, port)) = rollback {
+                if let Some(previous) = rollback {
                     {
                         let mut guard = self.data.write().await;
                         guard.snapshot.kernel = KernelState::RollingBack {
@@ -265,27 +322,15 @@ impl Orchestrator {
                         };
                         self.publish_locked(&mut guard);
                     }
-                    match self
-                        .rollback_process(&paths, &prev_id, bin, port, current_mode)
-                        .await
-                    {
-                        Ok((handle, previous_plan)) => {
-                            err.rolled_back = true;
-                            if let Err(proxy_error) = self
-                                .adopt_kernel(
-                                    handle,
-                                    previous_plan,
-                                    Some(err.clone()),
-                                    previous_warnings,
-                                )
-                                .await
-                            {
-                                err = append_failure(err, proxy_error);
-                            }
-                            return Err(err);
-                        }
-                        Err(rollback_error) => err = append_failure(err, rollback_error),
-                    }
+                    return Err(self
+                        .restore_previous_kernel(
+                            &paths,
+                            previous,
+                            current_mode,
+                            previous_warnings,
+                            err,
+                        )
+                        .await);
                 }
                 if let Err(restore_error) = self.restore_proxy_locked().await {
                     err = append_failure(err, restore_error);
@@ -293,6 +338,37 @@ impl Orchestrator {
                 Err(err)
             }
         }
+    }
+
+    pub(super) async fn restore_previous_kernel(
+        &self,
+        paths: &VaultPaths,
+        (prev_id, bin, port): (String, PathBuf, u16),
+        mode: RoutingMode,
+        warnings: Vec<String>,
+        mut err: RouteError,
+    ) -> RouteError {
+        match self
+            .rollback_process(paths, &prev_id, bin, port, mode)
+            .await
+        {
+            Ok((handle, plan)) => {
+                err.rolled_back = true;
+                if let Err(proxy_error) = self
+                    .adopt_kernel(handle, plan, Some(err.clone()), warnings)
+                    .await
+                {
+                    err = append_failure(err, proxy_error);
+                }
+            }
+            Err(rollback_error) => {
+                err = append_failure(err, rollback_error);
+                if let Err(restore_error) = self.restore_proxy_locked().await {
+                    err = append_failure(err, restore_error);
+                }
+            }
+        }
+        err
     }
 
     async fn save_last_good(
@@ -380,7 +456,7 @@ impl Orchestrator {
             .as_array()
             .and_then(|items| items.iter().find(|item| item["type"] == "mixed"))
             .is_some_and(|item| item["listen"] == "0.0.0.0");
-        let port = resolve_adaptive_mixed_port(port, allow_lan)?;
+        check_mixed_port(port, allow_lan)?;
         let api_addr = format!("127.0.0.1:{}", separate_api_port(port)?);
         let secret = generate_session_secret();
         let api = doc
@@ -428,6 +504,8 @@ impl Orchestrator {
         error: Option<RouteError>,
         isolated: Vec<String>,
     ) -> RouteResult<RuntimeSnapshot> {
+        #[cfg(target_os = "macos")]
+        kernel_handoff::remember(&handle);
         let port = handle.mixed_port;
         // The TUN and child caches can contain different modes.
         let requested = {
@@ -489,7 +567,9 @@ impl Orchestrator {
     }
 
     pub async fn stop_kernel(&self) -> RouteResult<RuntimeSnapshot> {
+        self.cancel_launch.send_replace(());
         let _op = self.op_lock.lock().await;
+        self.data.write().await.pending_resume = None;
         let restore = self.restore_proxy_locked().await.map(|_| ());
         self.finish_kernel_stop_locked(restore).await
     }
@@ -498,6 +578,7 @@ impl Orchestrator {
         &self,
         restore: RouteResult<()>,
     ) -> RouteResult<RuntimeSnapshot> {
+        self.capture_final_traffic_fast().await;
         let handle = self.data.write().await.detach_kernel();
         if let Some(mut handle) = handle {
             handle.shutdown().await?;
@@ -590,7 +671,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires NODAL_ROUTE_TEST_SING_BOX and loopback sockets"]
-    async fn cancelled_tun_handoff_keeps_the_old_listener_and_uses_a_free_port() {
+    async fn cancelled_tun_handoff_restores_the_same_port() {
         let dir = tempfile::tempdir().unwrap();
         let paths = VaultPaths::from_root(dir.path().to_owned()).unwrap();
         let app = Orchestrator::open_with_paths(paths.clone()).unwrap();
@@ -608,15 +689,31 @@ mod tests {
             .unwrap();
         app.start_or_reload_profile(&profile.id).await.unwrap();
         let port = app.effective_mixed_port().await;
+        assert_eq!(port, settings.mixed_port);
+
+        // An external listener must block both paths before the old kernel
+        // is detached and before TUN asks for administrator authorization.
+        let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        settings.mixed_port = busy.local_addr().unwrap().port();
+        app.update_settings(settings.clone()).await.unwrap();
+        let err = app
+            .enable_tun_with(|_, _, _| panic!("unexpected launch"))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains(&settings.mixed_port.to_string()));
+        assert!(app.get_snapshot().await.kernel_ready);
+        assert_eq!(app.effective_mixed_port().await, port);
+        let reload = app.start_or_reload_profile(&profile.id).await.unwrap_err();
+        assert_eq!(reload.message, err.message);
+        assert_eq!(app.effective_mixed_port().await, port);
+        drop(busy);
+
         settings.mixed_port = port;
         app.update_settings(settings).await.unwrap();
-        let mut connection = tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .unwrap();
         let err = app
-            .enable_tun_with(|_, path, _| {
+            .enable_tun_with(move |_, path, _| {
                 let compiled: Value = vault::load_json_or_default(path)?;
-                let port = compiled["inbounds"][0]["listen_port"].as_u64().unwrap() as u16;
+                assert_eq!(compiled["inbounds"][0]["listen_port"], port);
                 let _free = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
                 Err(RouteError::new(
                     FailureStage::TunStart,
@@ -634,7 +731,10 @@ mod tests {
                 .join(format!("{}.tun.json", profile.id))
                 .exists()
         );
-        // Complete a SOCKS5 greeting over the same pre-existing connection.
+        assert!(err.rolled_back);
+        let mut connection = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         connection.write_all(&[5, 1, 0]).await.unwrap();
         let mut greeting = [0; 2];

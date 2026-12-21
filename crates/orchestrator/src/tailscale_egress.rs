@@ -10,8 +10,16 @@ pub(super) struct Egress {
     names: HashSet<String>,
 }
 
+const MAGIC_DNS_TAG: &str = "tailscale-magic-dns";
+const MAGIC_DNS_IP: &str = "100.100.100.100";
+
 fn tailnet_ip(s: &str) -> Option<IpAddr> {
-    let ip = s.parse::<IpAddr>().ok()?;
+    let ip = s
+        .trim()
+        .trim_matches(['[', ']'])
+        .parse::<IpAddr>()
+        .ok()?
+        .to_canonical();
     match ip {
         IpAddr::V4(v4) if matches!(v4.octets(), [100, 64..=127, ..]) => Some(ip),
         IpAddr::V6(v6) if matches!(v6.segments(), [0xfd7a, 0x115c, 0xa1e0, ..]) => Some(ip),
@@ -19,9 +27,17 @@ fn tailnet_ip(s: &str) -> Option<IpAddr> {
     }
 }
 
-fn server(node: &Value) -> Option<&str> {
-    // A detour dials through its upstream. Never override an explicit dialer.
-    if [
+fn field_set(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        _ => true,
+    }
+}
+
+fn has_explicit_dialer(entry: &Value) -> bool {
+    [
         "detour",
         "bind_interface",
         "inet4_bind_address",
@@ -31,15 +47,53 @@ fn server(node: &Value) -> Option<&str> {
         "fallback_network_type",
     ]
     .iter()
-    .any(|k| node.get(*k).is_some())
-    {
+    .any(|k| entry.get(*k).is_some_and(field_set))
+}
+
+fn server(node: &Value) -> Option<&str> {
+    if matches!(
+        node.get("type").and_then(Value::as_str),
+        Some("selector" | "urltest" | "direct" | "block" | "dns")
+    ) {
+        return None;
+    }
+    // A detour dials through its upstream. Never override an explicit dialer.
+    if has_explicit_dialer(node) {
         return None;
     }
     node.get("server")?.as_str()
 }
 
 fn automatic(doc: &Value) -> bool {
-    doc["route"]["auto_detect_interface"] == true && doc["route"].get("default_interface").is_none()
+    doc["route"]["auto_detect_interface"] == true
+        && doc["route"]
+            .get("default_interface")
+            .is_none_or(|v| !field_set(v))
+}
+
+fn is_valid_utun(name: &str) -> bool {
+    name.strip_prefix("utun")
+        .is_some_and(|n| !n.is_empty() && n.len() <= 6 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn has_suffix(host: &str, suffix: &str) -> bool {
+    host == suffix
+        || host
+            .strip_suffix(suffix)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+fn is_candidate_magic_dns_host(host: &str, custom_suffix: Option<&str>) -> bool {
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    has_suffix(&lower, "ts.net")
+        || has_suffix(&lower, "beta.tailscale.net")
+        || custom_suffix
+            .map(|s| s.trim().trim_matches('.').to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .is_some_and(|suffix| has_suffix(&lower, &suffix))
 }
 
 impl Egress {
@@ -67,9 +121,7 @@ impl Egress {
             .collect();
         let mut owners = interfaces.iter().filter(|i| {
             matches!(i.status.as_str(), "active" | "up")
-                && i.name
-                    .strip_prefix("utun")
-                    .is_some_and(|n| n.parse::<u32>().is_ok())
+                && is_valid_utun(&i.name)
                 && i.ipv4
                     .iter()
                     .chain(&i.ipv6)
@@ -99,15 +151,44 @@ impl Egress {
         if !automatic(doc) {
             return;
         }
+        // Bind MagicDNS (100.100.100.100) to the active Tailscale utun as well,
+        // otherwise macOS auto_detect_interface can bind UDP DNS queries to en0.
+        let mut has_magic_dns = false;
+        if let Some(servers) = doc
+            .pointer_mut("/dns/servers")
+            .and_then(Value::as_array_mut)
+        {
+            for dns_server in servers {
+                if dns_server["tag"] == MAGIC_DNS_TAG {
+                    has_magic_dns = true;
+                }
+                if matches!(dns_server["type"].as_str(), Some("udp" | "tcp"))
+                    && dns_server["server"] == MAGIC_DNS_IP
+                    && !has_explicit_dialer(dns_server)
+                {
+                    dns_server["bind_interface"] = Value::String(self.interface.clone());
+                }
+            }
+        }
         if let Some(nodes) = doc.get_mut("outbounds").and_then(Value::as_array_mut) {
             for node in nodes {
                 let Some(host) = server(node) else { continue };
-                if tailnet_ip(host).is_some_and(|ip| self.peers.contains(&ip))
-                    || self
+                let by_ip = tailnet_ip(host).is_some_and(|ip| self.peers.contains(&ip));
+                let by_name = !by_ip
+                    && self
                         .names
-                        .contains(&host.trim_end_matches('.').to_ascii_lowercase())
-                {
+                        .contains(&host.trim().trim_end_matches('.').to_ascii_lowercase());
+                if by_ip || by_name {
                     node["bind_interface"] = Value::String(self.interface.clone());
+                    // Outbound server resolution uses domain_resolver / default_domain_resolver,
+                    // bypassing dns.rules. Pin verified MagicDNS peer names to MagicDNS unless
+                    // the user already configured an explicit domain_resolver.
+                    if by_name
+                        && has_magic_dns
+                        && node.get("domain_resolver").is_none_or(|v| !field_set(v))
+                    {
+                        node["domain_resolver"] = Value::String(MAGIC_DNS_TAG.into());
+                    }
                 }
             }
         }
@@ -118,31 +199,34 @@ impl Orchestrator {
     // TUN already performs a fresh inspection before startup. Ordinary
     // kernels need one only if an outbound could be a tailnet peer.
     pub(super) async fn user_egress(&self, doc: &Value) -> Option<Egress> {
-        if !cfg!(target_os = "macos")
-            || !automatic(doc)
-            || !doc["outbounds"]
-                .as_array()?
-                .iter()
-                .filter_map(server)
-                .any(|host| {
-                    tailnet_ip(host).is_some()
-                        || host
-                            .trim_end_matches('.')
-                            .to_ascii_lowercase()
-                            .ends_with(".ts.net")
-                })
-        {
+        if !cfg!(target_os = "macos") || !automatic(doc) {
             return None;
         }
-        let enabled = {
+        let (enabled, route_magic_dns, custom_suffix) = {
             let data = self.data.read().await;
             let ts = &data.state.settings.tailscale;
-            ts.enabled && ts.bypass_cgnat
+            (
+                ts.enabled && ts.bypass_cgnat,
+                ts.route_magic_dns,
+                ts.magic_dns_suffix.clone(),
+            )
         };
         if !enabled {
             return None;
         }
-        self.fresh_tailscale().await.ok()?.1
+        let has_candidate = doc["outbounds"]
+            .as_array()?
+            .iter()
+            .filter_map(server)
+            .any(|host| {
+                tailnet_ip(host).is_some()
+                    || (route_magic_dns
+                        && is_candidate_magic_dns_host(host, custom_suffix.as_deref()))
+            });
+        if !has_candidate {
+            return None;
+        }
+        self.probe_tailscale_egress().await
     }
 }
 
@@ -234,6 +318,13 @@ rules: [ "MATCH,public" ]
                 Some(json!(interface))
             );
             assert_eq!(nodes, compiled.compiled_json["outbounds"]);
+            let magic = staged["dns"]["servers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["tag"] == MAGIC_DNS_TAG)
+                .unwrap();
+            assert_eq!(magic["bind_interface"], interface);
             assert!(!compiled.compiled_pretty.contains("bind_interface"));
             if let Some(bin) = std::env::var_os("NODAL_ROUTE_TEST_SING_BOX") {
                 let result = std::process::Command::new(bin)
@@ -307,5 +398,55 @@ rules: [ "MATCH,public" ]
         assert!(Egress::discover(&settings, &report, &interfaces).is_none());
         interfaces.retain(|i| !i.name.starts_with("utun1"));
         assert!(Egress::discover(&settings, &report, &interfaces).is_none());
+    }
+
+    #[test]
+    fn binds_magic_dns_server_and_pins_peer_domain_resolver() {
+        let (report, interfaces) = snapshot();
+        let binding = Egress::discover(&AppSettings::default(), &report, &interfaces).unwrap();
+        let mut doc = json!({
+            "route": {"auto_detect_interface": true, "default_interface": ""},
+            "dns": {
+                "servers": [
+                    {"tag": "local-dns", "type": "udp", "server": "223.5.5.5"},
+                    {"tag": "tailscale-magic-dns", "type": "udp", "server": "100.100.100.100", "server_port": 53},
+                    {"tag": "pinned-magic", "type": "udp", "server": "100.100.100.100", "bind_interface": "utun99"}
+                ]
+            },
+            "outbounds": [
+                {"type": "socks", "tag": "by-name", "server": "HOME.example.ts.net.", "detour": ""},
+                {"type": "socks", "tag": "custom-resolver", "server": "home.example.ts.net", "domain_resolver": "local-dns"},
+                {"type": "socks", "tag": "bracketed-v6", "server": "[fd7a:115c:a1e0::3]", "bind_interface": null},
+                {"type": "socks", "tag": "mapped-v4", "server": "::ffff:100.80.1.3", "network_type": []}
+            ]
+        });
+        binding.apply(&mut doc);
+        assert!(doc["dns"]["servers"][0].get("bind_interface").is_none());
+        assert_eq!(doc["dns"]["servers"][1]["bind_interface"], "utun17");
+        assert_eq!(doc["dns"]["servers"][2]["bind_interface"], "utun99");
+        assert_eq!(doc["outbounds"][0]["bind_interface"], "utun17");
+        assert_eq!(doc["outbounds"][0]["domain_resolver"], MAGIC_DNS_TAG);
+        assert_eq!(doc["outbounds"][1]["bind_interface"], "utun17");
+        assert_eq!(doc["outbounds"][1]["domain_resolver"], "local-dns");
+        assert_eq!(doc["outbounds"][2]["bind_interface"], "utun17");
+        assert!(doc["outbounds"][2].get("domain_resolver").is_none());
+        assert_eq!(doc["outbounds"][3]["bind_interface"], "utun17");
+    }
+
+    #[test]
+    fn rejects_non_digit_utun_names_and_checks_candidate_suffixes() {
+        let (report, mut interfaces) = snapshot();
+        interfaces
+            .iter_mut()
+            .find(|i| i.name == "utun17")
+            .unwrap()
+            .name = "utun+1".into();
+        assert!(Egress::discover(&AppSettings::default(), &report, &interfaces).is_none());
+
+        assert!(is_candidate_magic_dns_host("home.example.ts.net.", None));
+        assert!(is_candidate_magic_dns_host("node.tail.beta.tailscale.net", None));
+        assert!(!is_candidate_magic_dns_host("evilts.net", None));
+        assert!(is_candidate_magic_dns_host("box.corp.internal", Some(".corp.internal.")));
+        assert!(!is_candidate_magic_dns_host("box.notcorp.internal", Some("corp.internal")));
     }
 }

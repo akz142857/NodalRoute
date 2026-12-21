@@ -1438,7 +1438,10 @@ fn rule_allows_https_443(
 /// tracing a domain name without `target_ip`, yet could match a public official HTTPS endpoint
 /// at runtime after DNS resolution.
 fn rule_has_public_runtime_ip_match(rule: &Value, routing_mode: RoutingMode) -> bool {
-    if singbox_compiler::is_global_lan_rule(rule) {
+    if singbox_compiler::is_global_lan_rule(rule)
+        || singbox_compiler::is_global_lan_predicate(rule)
+        || singbox_compiler::is_stale_fakeip_guard(rule)
+    {
         return false;
     }
     let Some(map) = rule.as_object() else {

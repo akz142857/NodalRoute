@@ -1,4 +1,5 @@
 //! Local evidence only. Browsing the lab or the doctor never contacts a destination.
+mod network;
 use super::*;
 use chrono::DateTime;
 use core_model::{ConnectionRecord, RecoveryLedger};
@@ -380,19 +381,58 @@ impl Orchestrator {
     }
 
     pub(super) async fn diagnose(&self, offer: bool) -> RouteResult<Diagnosis> {
-        let (snap, epoch, paths) = {
+        let (snap, epoch, paths, mut evidence) = {
             let g = self.data.read().await;
-            (g.snapshot.clone(), g.eval_route, g.paths.clone())
+            let tun = matches!(g.snapshot.tun, TunState::Active { .. });
+            let (runtime, since) = match (&g.snapshot.tun, &g.snapshot.kernel) {
+                (
+                    TunState::Active {
+                        profile_id: Some(id),
+                        ..
+                    },
+                    _,
+                ) => (
+                    Some(g.paths.run_dir.join(format!("{id}.tun.json"))),
+                    g.route_changed_at,
+                ),
+                (_, KernelState::Running { started_at, .. }) if !tun => (
+                    g.active_kernel.as_ref().map(|k| k.config_path.clone()),
+                    g.route_changed_at.max(*started_at),
+                ),
+                _ => (None, g.route_changed_at),
+            };
+            let evidence = network::Evidence {
+                runtime,
+                tun,
+                since,
+                ring: if tun {
+                    vec![]
+                } else {
+                    g.active_kernel
+                        .as_ref()
+                        .map(|k| k.recent_logs())
+                        .unwrap_or_default()
+                },
+                owners: vec![],
+            };
+            (g.snapshot.clone(), g.eval_route, g.paths.clone(), evidence)
         };
+        evidence.owners = self.traffic.recent_owners();
         let revision = snap.revision;
         let (mut report, material) = tokio::task::spawn_blocking(move || {
-            let Ok((live, ledger)) = NativeSystemProxyBackend
+            let system = NativeSystemProxyBackend
                 .list_services()
-                .and_then(|l| ledger::load_ledger(&paths.recovery_ledger).map(|r| (l, r)))
-            else {
-                return (doctor::inspect(&snap, None, None), None);
+                .and_then(|l| ledger::load_ledger(&paths.recovery_ledger).map(|r| (l, r)));
+            let mut report = match &system {
+                Ok((live, ledger)) => doctor::inspect(&snap, Some(live), ledger.as_ref()),
+                Err(_) => doctor::inspect(&snap, None, None),
             };
-            let mut report = doctor::inspect(&snap, Some(&live), ledger.as_ref());
+            // Only the interactive doctor receives local hostnames and process
+            // names. CLI exports and the AI tools get counts without identifiers.
+            evidence.check(&paths.run_dir, &mut report, offer);
+            let Ok((live, ledger)) = system else {
+                return (report, None);
+            };
             if let KernelState::Running { profile_id, .. } = &snap.kernel
                 && vault::load_json_or_default::<Option<Value>>(
                     &paths.profile_runtime_path(profile_id),

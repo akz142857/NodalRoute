@@ -2,9 +2,9 @@
 
 状态为开发基准方案。技术栈采用 **Tauri 2 + Rust + `sing-box`**，首个目标平台为 Apple Silicon macOS。
 
-后续开发与验收安排见[智能分流、网络可靠性与私有组网开发方案](docs/NETWORK-INTELLIGENCE-PLAN.md)。
+后续开发与验收安排见[智能分流、网络可靠性与私有组网开发方案](NETWORK-INTELLIGENCE-PLAN.md)。
 
-[网络工作空间设计与分阶段实施方案](docs/NETWORK-WORKSPACES.md)是独立提案，讨论如何让两个终端访问同一目标时分别使用不同节点，并单独核对和撤销每个会话的代理访问。
+[网络工作空间设计与分阶段实施方案](NETWORK-WORKSPACES.md)是独立提案，讨论如何让两个终端访问同一目标时分别使用不同节点，并单独核对和撤销每个会话的代理访问。
 
 ## 要解决的问题
 

@@ -383,7 +383,12 @@ impl ProcLookupCache {
     }
 }
 
+/// A short-lived TCP ownership observation for joining a core timeout to
+/// the source socket that was open during that connection. Never persisted.
+pub(crate) type OwnerSample = (std::net::SocketAddr, i64, String);
+
 struct TrackerInner {
+    recent_owners: VecDeque<OwnerSample>,
     ledger: PersistedTrafficLedger,
     session: TrafficTotals,
     seen_conns: HashMap<String, SeenConnection>,
@@ -427,6 +432,7 @@ impl TrafficTracker {
             inner: StdMutex::new(TrackerInner {
                 ledger,
                 session: TrafficTotals::default(),
+                recent_owners: VecDeque::new(),
                 seen_conns: HashMap::new(),
                 seen_gen: 0,
                 active_session: None,
@@ -475,9 +481,15 @@ impl TrafficTracker {
         ingest_at(&mut inner, session_id, snap, probed, today, now)
     }
 
+    pub(crate) fn recent_owners(&self) -> Vec<OwnerSample> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.recent_owners.iter().cloned().collect()
+    }
+
     fn mark_idle(&self) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.seen_conns.clear();
+        inner.recent_owners.clear();
         inner.active_session = None;
         inner.ephemeral_session = None;
         inner.dirty
@@ -789,6 +801,20 @@ fn ingest_at(
         inner.last_compacted_day = Some(today);
     }
 
+    if inner
+        .active_session
+        .as_ref()
+        .is_none_or(|s| s.id != *session_id)
+    {
+        inner.recent_owners.clear();
+    }
+    while inner
+        .recent_owners
+        .front()
+        .is_some_and(|(_, t, _)| *t < now.timestamp() - 300)
+    {
+        inner.recent_owners.pop_front();
+    }
     inner.seen_gen = inner.seen_gen.wrapping_add(1);
     let epoch = inner.seen_gen;
     let today_key = today.format("%Y-%m-%d").to_string();
@@ -798,7 +824,29 @@ fn ingest_at(
     // In-place update avoids HashMap reallocation and String clones for live connections.
     for conn in snap.connections.iter().take(MAX_SEEN_CONNS) {
         let incoming_proc = conn.process.as_deref().filter(|s| !s.is_empty());
-        if let Some(seen) = inner.seen_conns.get_mut(&conn.id) {
+        let previous = inner.seen_conns.get_mut(&conn.id);
+        if let Some(process) = incoming_proc
+            && conn.is_tcp == Some(true)
+            && conn.source_port != 0
+            && previous
+                .as_ref()
+                .is_none_or(|c| c.resolved_process.as_deref() != Some(process))
+            && let Ok(ip) = conn.source_ip.parse()
+            && let Some(name) = process.rsplit(['/', '\\']).next().filter(|s| !s.is_empty())
+        {
+            let label = sanitize_label(name);
+            if !label.is_empty() {
+                if inner.recent_owners.len() >= 2048 {
+                    inner.recent_owners.pop_front();
+                }
+                inner.recent_owners.push_back((
+                    std::net::SocketAddr::new(ip, conn.source_port),
+                    now.timestamp(),
+                    label,
+                ));
+            }
+        }
+        if let Some(seen) = previous {
             seen.epoch = epoch;
             if let Some(p) = incoming_proc
                 && seen.resolved_process.as_deref() != Some(p)
@@ -1902,6 +1950,7 @@ mod tests {
                 ..Default::default()
             },
             session: TrafficTotals::default(),
+            recent_owners: VecDeque::new(),
             seen_conns: HashMap::new(),
             seen_gen: 0,
             active_session: None,
@@ -1915,6 +1964,34 @@ mod tests {
             #[cfg(target_os = "macos")]
             proc_cache: ProcLookupCache::default(),
         }
+    }
+
+    #[test]
+    fn doctor_owners_expire_and_never_cross_sessions() {
+        let mut inner = fresh_inner();
+        let now = Utc::now();
+        let day = now.date_naive();
+        let first = SessionId::Verified("kernel:1:1".into());
+        let next = SessionId::Verified("kernel:1:2".into());
+        let mut snap = TrafficConnectionsSample {
+            upload_total: 0,
+            download_total: 0,
+            connections: vec![make_conn("a", Some("/usr/bin/client"), false, 0, 0)],
+        };
+        for _ in 0..2 {
+            ingest_at(&mut inner, &first, &snap, true, day, now);
+        }
+        assert_eq!(inner.recent_owners.len(), 1);
+        assert_eq!(inner.recent_owners[0].2, "client");
+        snap.connections.clear();
+        ingest_at(&mut inner, &next, &snap, true, day, now);
+        assert!(inner.recent_owners.is_empty());
+        snap.connections.push(make_conn("b", Some("other"), false, 0, 0));
+        ingest_at(&mut inner, &next, &snap, true, day, now);
+        assert_eq!(inner.recent_owners.len(), 1);
+        let later = now + chrono::Duration::seconds(301);
+        ingest_at(&mut inner, &next, &snap, true, day, later);
+        assert!(inner.recent_owners.is_empty());
     }
 
     #[test]

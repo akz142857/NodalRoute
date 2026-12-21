@@ -26,7 +26,11 @@ fn global(
         .as_array()?
         .iter()
         .enumerate()
-        .filter(|(_, r)| r["clash_mode"] == "global" && r["action"] != "resolve");
+        .filter(|(_, r)| {
+            r["clash_mode"] == "global"
+                && r["action"] != "resolve"
+                && !crate::is_stale_fakeip_guard(r)
+        });
     let (index, rule) = rules.next()?;
     let default = rule["outbound"].as_str()?;
     if rules.next().is_some() || rule != &json!({"clash_mode":"global", "outbound":default}) {

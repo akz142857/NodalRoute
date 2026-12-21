@@ -105,13 +105,8 @@ impl RuntimeProtectedDns {
         }
         let parsed: RuntimeDnsOnly = serde_json::from_slice(bytes).ok()?;
         let mut out = Self::default();
-        if let Some(rules) = parsed
-            .dns
-            .as_ref()
-            .and_then(|d| d.get("rules"))
-            .and_then(Value::as_array)
-        {
-            out.collect_rules(rules);
+        if let Some(dns) = parsed.dns {
+            out.collect_rules(&dns);
         }
         Some(out)
     }
@@ -121,19 +116,26 @@ impl RuntimeProtectedDns {
             return None;
         }
         let mut out = Self::default();
-        if let Some(rules) = doc.pointer("/dns/rules").and_then(Value::as_array) {
-            out.collect_rules(rules);
-        }
+        out.collect_rules(&doc["dns"]);
         Some(out)
     }
 
-    fn collect_rules(&mut self, rules: &[Value]) {
-        for rule in rules {
+    fn collect_rules(&mut self, dns: &Value) {
+        // Public comparison probes must not disclose split-horizon zones.
+        let local: HashSet<_> = dns["servers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|s| super::split_dns::local_resolver(s) && s["tag"] != "remote-dns")
+            .filter_map(|s| s["tag"].as_str())
+            .collect();
+        for rule in dns["rules"].as_array().into_iter().flatten() {
             let server = rule["server"].as_str().unwrap_or_default();
             if server != "hosts-dns"
                 && server != "tailscale-magic-dns"
                 && !server.starts_with(TAG)
                 && rule["action"] != "reject"
+                && (!local.contains(server) || rule["invert"] == true)
             {
                 continue;
             }
@@ -146,9 +148,14 @@ impl RuntimeProtectedDns {
                     .as_array()
                     .map_or(std::slice::from_ref(value), Vec::as_slice);
                 for raw in list.iter().filter_map(Value::as_str) {
-                    let name = raw.trim_start_matches('.');
-                    if !name.is_empty() {
-                        target.insert(name.to_ascii_lowercase());
+                    let trimmed = raw.trim().trim_start_matches('.');
+                    if let Some(name) = normalize(trimmed) {
+                        target.insert(name);
+                    } else {
+                        let fallback = trimmed.trim_end_matches('.');
+                        if !fallback.is_empty() {
+                            target.insert(fallback.to_ascii_lowercase());
+                        }
                     }
                 }
             }

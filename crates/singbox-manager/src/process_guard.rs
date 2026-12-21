@@ -425,7 +425,7 @@ fn record(bytes: &[u8], default_level: &str, ring: &RwLock<VecDeque<LogEntry>>) 
     }
 }
 
-fn strip_ansi_codes(input: &str) -> String {
+pub fn strip_ansi_codes(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {

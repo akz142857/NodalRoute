@@ -193,6 +193,7 @@ pub(super) fn safe_target(doc: &Value, host: &str, process: Option<&str>) -> Opt
             continue;
         }
         if singbox_compiler::is_global_lan_rule(r)
+            || singbox_compiler::is_stale_fakeip_guard(r)
             || r["ip_is_private"] == true
             || r["ip_cidr"] == json!(["100.64.0.0/10", "fd7a:115c:a1e0::/48"])
         {

@@ -185,6 +185,53 @@ fn maintain(dir: &Path, name: &str, now: SystemTime, prepare: bool) -> io::Resul
     Ok(())
 }
 
+/// Only inspect the current managed stream. Reuse the rotation checks so a
+/// substituted file, link or device cannot be read through the doctor.
+pub(crate) fn recent_stream(dir: &Path, tun: bool) -> io::Result<String> {
+    let meta = fs::symlink_metadata(dir)?;
+    if !meta.is_dir() || vault::unsafe_link(&meta) {
+        return Err(io::Error::other("Invalid run directory"));
+    }
+    let path = dir.join(if tun { "tun.stderr.log" } else { CORE });
+    #[cfg(unix)]
+    let mut file = {
+        let Some(meta) = inspect(&path)? else {
+            return Ok(String::new());
+        };
+        open(&path, &meta, false)?
+    };
+    #[cfg(windows)]
+    let mut file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(0x00200000)
+            .open(&path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
+            Err(e) => return Err(e),
+        };
+        let meta = file.metadata()?;
+        if !meta.is_file() || vault::unsafe_link(&meta) {
+            return Err(io::Error::other("Invalid log file"));
+        }
+        file
+    };
+    const MAX: u64 = 1024 * 1024;
+    let offset = file.metadata()?.len().saturating_sub(MAX);
+    file.seek(SeekFrom::Start(offset))?;
+    let mut tail = Vec::new();
+    file.take(MAX).read_to_end(&mut tail)?;
+    let text = String::from_utf8_lossy(&tail);
+    Ok(if offset == 0 {
+        text.into_owned()
+    } else {
+        text.split_once('\n')
+            .map_or_else(String::new, |(_, rest)| rest.to_owned())
+    })
+}
+
 pub(crate) fn prepare(dir: &Path) -> RouteResult<()> {
     for name in STREAMS {
         maintain(dir, name, SystemTime::now(), true).map_err(|e| {

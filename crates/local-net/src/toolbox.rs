@@ -323,7 +323,7 @@ pub async fn compare_dns_resolvers(domain_raw: &str) -> RouteResult<DnsCompareRe
         let has_bogon = sys
             .ips
             .iter()
-            .any(|ip| ip.starts_with("198.18.") || ip.starts_with("127.") || ip == "0.0.0.0");
+            .any(|ip| ip.starts_with("198.18.") || ip.starts_with("198.19.") || ip.starts_with("127.") || ip == "0.0.0.0");
         if has_bogon {
             (
                 false,

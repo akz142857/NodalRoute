@@ -3,9 +3,10 @@ pub use chain::{chain_consumers, chain_references};
 pub mod clash_translator;
 pub mod diff_and_guard;
 mod global_lan;
-pub use global_lan::is_global_lan_rule;
+pub use global_lan::{is_global_lan_predicate, is_global_lan_rule, is_stale_fakeip_guard};
 mod internal_dns;
 mod managed_dns;
+mod split_dns;
 pub use internal_dns::{
     RuntimeProtectedDns, is_private_dns_name, is_protected_dns_name, protected_in_runtime,
     validate_internal_dns,
@@ -169,6 +170,23 @@ pub fn compile_profile(
                 doc = js_sandbox::run_js_override(&layer.content, &doc)?;
             }
         }
+    }
+
+    // If a user override enabled FakeIP after structured settings ran, drop
+    // our runtime-injected stale-FakeIP reject rule so FakeIP traffic works.
+    if doc["dns"]["servers"]
+        .as_array()
+        .is_some_and(|servers| servers.iter().any(|s| s["type"] == "fakeip"))
+        && let Some(rules) = doc
+            .pointer_mut("/route/rules")
+            .and_then(Value::as_array_mut)
+    {
+        rules.retain(|r| {
+            !(is_stale_fakeip_guard(r)
+                && injected_rules
+                    .iter()
+                    .any(|(sig, orig)| *orig == ProvenanceOrigin::RuntimeInjected && sig == &r.to_string()))
+        });
     }
 
     // Apply runtime safety & local inbound/API constraints
@@ -653,6 +671,7 @@ fn apply_ai_core_stability(
                     let srv = r.get("server").and_then(|v| v.as_str());
                     if matches!(srv, Some("hosts-dns" | "tailscale-magic-dns"))
                         || r.get("clash_mode").is_some()
+                        || r.pointer("/rules/0/clash_mode").is_some()
                     {
                         idx += 1;
                     } else {
@@ -1022,6 +1041,7 @@ fn ensure_clash_mode_rules(doc: &mut Value, injected_rules: &mut Vec<(String, Pr
             has_tag("remote-dns").then_some("remote-dns".to_string()),
         )
     };
+    let global_dns = remote_dns_tag.and_then(|tag| split_dns::fallback(&doc["dns"], &tag));
     if let Some(dns_obj) = doc.get_mut("dns").and_then(|v| v.as_object_mut()) {
         let dns_rules = dns_obj
             .entry("rules".to_string())
@@ -1034,10 +1054,8 @@ fn ensure_clash_mode_rules(doc: &mut Value, injected_rules: &mut Vec<(String, Pr
             {
                 idx += 1;
             }
-            if let Some(remote) = remote_dns_tag
-                && !arr.iter().any(|r| r["clash_mode"] == "global")
-            {
-                arr.insert(idx, json!({ "clash_mode": "global", "server": remote }));
+            if let Some(remote) = global_dns {
+                arr.insert(idx, remote);
             }
             if let Some(local) = local_dns_tag
                 && !arr.iter().any(|r| r["clash_mode"] == "direct")
@@ -2393,11 +2411,14 @@ rules:
                 let lan = route.iter().position(is_global_lan_rule).unwrap();
                 assert_eq!(route[lan - 1], json!({"clash_mode":"global","action":"resolve"}));
                 assert_eq!(route[lan]["outbound"], "direct");
-                assert_eq!(route[lan + 1], json!({"clash_mode":"global","outbound":"node"}));
+                let guarded = override_mode != Some(DnsMode::FakeIp);
+                assert_eq!(is_stale_fakeip_guard(&route[lan + 1]), guarded);
+                assert_eq!(route[lan + 1 + usize::from(guarded)], json!({"clash_mode":"global","outbound":"node"}));
                 for mode in ["direct", "global"] {
                     for rules in [route, dns] {
                         let terminals = rules.iter().filter(|r| {
-                            r["clash_mode"] == mode && r["action"] != "resolve"
+                            (r["clash_mode"] == mode || r["rules"][0]["clash_mode"] == mode && r["server"].is_string())
+                                && (r["outbound"].is_string() || r["server"].is_string())
                         });
                         assert_eq!(terminals.count(), 1);
                     }
@@ -2578,7 +2599,10 @@ rules:
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|r| r["clash_mode"] == "global" && r["server"] == "remote-dns")
+                .any(|r| {
+                    (r["clash_mode"] == "global" || r["rules"][0]["clash_mode"] == "global")
+                        && r["server"] == "remote-dns"
+                })
         );
         assert!(
             out.compiled_json["route"]["rules"]

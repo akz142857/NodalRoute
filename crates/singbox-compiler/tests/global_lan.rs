@@ -38,13 +38,17 @@ fn global_connect_uses_dns_before_fallback() {
         "log":{"level":"warn"},
         "dns":{"servers":[{"type":"hosts","tag":"remote-dns","predefined":{
             "lan.invalid":"127.0.0.1",
+            "split.office.invalid":"192.0.2.11",
+            "stale.invalid":"198.19.0.7",
             "public.invalid":"192.0.2.10",
             "mixed.invalid":["127.0.0.1","192.0.2.10"],
             "api.openai.com":"127.0.0.1"
-        }}],"final":"remote-dns"},
+        }},{"type":"hosts","tag":"local-dns","predefined":{"split.office.invalid":"127.0.0.1"}}],
+            "rules":[{"domain_suffix":"office.invalid","server":"local-dns"}],
+            "final":"remote-dns"},
         "outbounds":[{"type":"direct","tag":"local"},
             {"type":"http","tag":"proxy","server":"127.0.0.1","server_port":port(&proxy)}],
-        "route":{"rules":[{"ip_is_private":true,"outbound":"local"}],"final":"proxy"}
+        "route":{"default_domain_resolver":"local-dns","rules":[{"ip_is_private":true,"outbound":"local"}],"final":"proxy"}
     });
     let mut settings = AppSettings::default();
     settings.tailscale.enabled = false;
@@ -90,6 +94,7 @@ fn global_connect_uses_dns_before_fallback() {
         let wait = Duration::from_secs(3);
         for (host, direct) in [
             ("lan.invalid", mode == RoutingMode::Global),
+            ("split.office.invalid", mode == RoutingMode::Global),
             ("public.invalid", false),
             ("mixed.invalid", false),
             ("127.0.0.1", true),
@@ -140,12 +145,16 @@ fn global_connect_uses_dns_before_fallback() {
             receiver.read_exact(&mut payload).unwrap();
             assert_eq!(&payload, b"payload");
         }
-        if mode == RoutingMode::Global {
+        for host in ["api.openai.com", "198.18.4.6", "stale.invalid"] {
+            if mode != RoutingMode::Global {
+                continue;
+            }
             // A protected domain that resolves to loopback must still hit the
-            // exit guard between resolve and the direct route.
+            // exit guard between resolve and the direct route. Stale benchmark
+            // addresses must reach neither receiver, even after a DNS lookup.
             let mut client = TcpStream::connect(("127.0.0.1", runtime.mixed_port)).unwrap();
             client.set_read_timeout(Some(wait)).unwrap();
-            let target = format!("api.openai.com:{}", port(&lan));
+            let target = format!("{host}:{}", port(&lan));
             write!(
                 client,
                 "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n"

@@ -1806,6 +1806,61 @@ fn p1_per_endpoint_routing_running_config_check_and_strict_attribution() {
         );
     }
 
+    // 2c) Compiled global_lan + stale_fakeip rules under Exit Protection Block and Confirm modes
+    //     must never be misclassified as public runtime-IP rules in either Rule or Global mode.
+    let compiled_input = serde_json::json!({
+        "dns": {"servers": [{"type": "local", "tag": "local-dns"}]},
+        "outbounds": [
+            {"type": "selector", "tag": "Proxy", "outbounds": ["Self-HY2"]},
+            {
+                "type": "hysteria2",
+                "tag": "Self-HY2",
+                "server": "198.51.100.20",
+                "server_port": 24443,
+                "password": "fixture-password"
+            },
+            {"type": "direct", "tag": "direct"}
+        ],
+        "route": {
+            "rules": [{"ip_is_private": true, "outbound": "direct"}],
+            "final": "Proxy"
+        }
+    });
+    let compiled = singbox_compiler::compile_profile(
+        "self-hosted-diag",
+        &compiled_input.to_string(),
+        core_model::SourceKind::SingBoxJson,
+        &[],
+        &core_model::AppSettings::default(),
+        None,
+        None,
+    )
+    .unwrap();
+    for (ep_mode, nonce) in [
+        (singbox_compiler::exit_protection::Mode::Block, None),
+        (singbox_compiler::exit_protection::Mode::Confirm, Some("diagnonce")),
+    ] {
+        let mut guarded_doc = compiled.compiled_json.clone();
+        let policy = singbox_compiler::exit_protection::Policy {
+            mode: ep_mode,
+            ..Default::default()
+        };
+        singbox_compiler::exit_protection::install(&mut guarded_doc, &policy, nonce).unwrap();
+        for routing_mode in [RoutingMode::Rule, RoutingMode::Global] {
+            let plan = plan_endpoint_routes(&guarded_doc, routing_mode, &now_map, "Self-HY2", &[]);
+            for ep in super::diagnose::FIXED_LLM_ENDPOINTS {
+                assert_eq!(
+                    plan.get(ep.endpoint_id),
+                    Some(&PlannedEndpointRoute::TargetNode {
+                        chain: vec!["Proxy".into(), "Self-HY2".into()]
+                    }),
+                    "exit_protection {ep_mode:?} in {routing_mode:?} must preserve {}",
+                    ep.endpoint_id
+                );
+            }
+        }
+    }
+
     let mk_obs = |id: &str, host: &str, is_api: bool, status: Option<u16>, outcome: ProbeEndpointOutcome| {
         EndpointProbeObservation {
             endpoint_id: id.into(),

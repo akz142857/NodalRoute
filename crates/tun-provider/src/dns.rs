@@ -221,28 +221,32 @@ store() {
     fn renews_lost_key_and_releases_unusable_dns_without_fighting_other_resolvers() {
         // Simulate, in turn, a missing key, interface down, wrong DNS response,
         // and another resolver with priority. Each lease ends only through EOF.
+        // Count one-second sleeps, including the retry after a failed check.
         let stdout = simulate(
             r#"
 round=0
 tick=0
 delay() {
   case "$1" in
-    10) tick=$((tick+1));;
+    1) tick=$((tick+1));;
     3) round=$((round+1)); [ "$round" -lt 4 ] || exit 0;;
   esac
 }
 interfaces() {
-  [ "$round:$tick" != 1:1 ] || return
+  case "$round:$tick" in 1:10|1:11) return;; esac
   printf 'utun7: flags=8051<UP,POINTOPOINT>\n  inet 172.19.0.1\n'
 }
 lookup() {
-  if [ "$round:$tick" = 2:1 ]; then echo 192.0.2.99; else echo 192.0.2.1; fi
+  case "$round:$tick" in
+    2:10|2:11) echo 192.0.2.99;;
+    *) echo 192.0.2.1;;
+  esac
 }
 store() {
   if [ "$1" = --dns ]; then echo 'nameserver[0] : 192.0.2.54'; return; fi
   while read -r line; do
     case "$line" in
-      show*) [ "$round" != 0 ] && [ "$tick" -lt 3 ] && echo '0 : 172.19.0.2'; return;;
+      show*) [ "$round" != 0 ] && [ "$tick" -lt 30 ] && echo '0 : 172.19.0.2'; return;;
       *) echo "$line";;
     esac
   done

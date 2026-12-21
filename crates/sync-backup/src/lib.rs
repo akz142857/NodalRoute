@@ -804,9 +804,19 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(a, c);
         assert_ne!(b, c);
-        save_fallback_secret(dir.path(), "profile:a_b", "secret-1").unwrap();
-        save_fallback_secret(dir.path(), "profile_a:b", "secret-2").unwrap();
-        assert_eq!(std::fs::read_to_string(&a).unwrap(), "secret-1");
-        assert_eq!(std::fs::read_to_string(&b).unwrap(), "secret-2");
+        #[cfg(unix)]
+        {
+            save_fallback_secret(dir.path(), "profile:a_b", "secret-1").unwrap();
+            save_fallback_secret(dir.path(), "profile_a:b", "secret-2").unwrap();
+            assert_eq!(std::fs::read_to_string(&a).unwrap(), "secret-1");
+            assert_eq!(std::fs::read_to_string(&b).unwrap(), "secret-2");
+        }
+        #[cfg(windows)]
+        {
+            store_secret(dir.path(), "profile:a_b", "secret-1").unwrap();
+            store_secret(dir.path(), "profile_a:b", "secret-2").unwrap();
+            assert_eq!(load_secret(dir.path(), "profile:a_b").unwrap().as_deref(), Some("secret-1"));
+            assert_eq!(load_secret(dir.path(), "profile_a:b").unwrap().as_deref(), Some("secret-2"));
+        }
     }
 }

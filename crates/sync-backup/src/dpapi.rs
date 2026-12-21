@@ -50,6 +50,7 @@ fn transform(bytes: &[u8], protect: bool) -> RouteResult<Vec<u8>> {
 
 pub fn store_secret(vault: &Path, account: &str, secret: &str) -> RouteResult<()> {
     let path = fallback_path(vault, account)?;
+    let legacy = legacy_fallback_path(vault, account)?;
     let dir = vault.join(".secrets");
     std::fs::create_dir_all(&dir).map_err(secret_error)?;
     let mut file = tempfile::NamedTempFile::new_in(dir).map_err(secret_error)?;
@@ -57,13 +58,18 @@ pub fn store_secret(vault: &Path, account: &str, secret: &str) -> RouteResult<()
         .map_err(secret_error)?;
     file.as_file().sync_all().map_err(secret_error)?;
     file.persist(path).map_err(|e| secret_error(e.error))?;
+    let _ = std::fs::remove_file(legacy);
     Ok(())
 }
 
 pub fn load_secret(vault: &Path, account: &str) -> RouteResult<Option<String>> {
-    let path = fallback_path(vault, account)?;
+    let mut path = fallback_path(vault, account)?;
     if !path.try_exists().map_err(secret_error)? {
-        return Ok(None);
+        // Upgrades from 1.2.7 and earlier still have DPAPI blobs under the old names.
+        path = legacy_fallback_path(vault, account)?;
+        if !path.try_exists().map_err(secret_error)? {
+            return Ok(None);
+        }
     }
     let data = transform(&std::fs::read(path).map_err(secret_error)?, false)?;
     String::from_utf8(data)
@@ -75,6 +81,27 @@ pub fn delete_secret(vault: &Path, account: &str) {
     if let Ok(path) = fallback_path(vault, account) {
         let _ = std::fs::remove_file(path);
     }
+    if let Ok(legacy) = legacy_fallback_path(vault, account) {
+        let _ = std::fs::remove_file(legacy);
+    }
+}
+
+#[test]
+fn windows_upgrade_preserves_legacy_dpapi_and_prefers_current_secret() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let account = "webdav-password";
+    std::fs::create_dir(dir.join(".secrets")).unwrap();
+    let old = legacy_fallback_path(dir, account).unwrap();
+    let blob = transform(b"previous", true).unwrap();
+    std::fs::write(&old, &blob).unwrap();
+    assert_eq!(load_secret(dir, account).unwrap().as_deref(), Some("previous"));
+    store_secret(dir, account, "updated").unwrap();
+    assert!(!old.exists());
+    std::fs::write(&old, blob).unwrap();
+    assert_eq!(load_secret(dir, account).unwrap().as_deref(), Some("updated"));
+    delete_secret(dir, account);
+    assert!(load_secret(dir, account).unwrap().is_none());
 }
 
 #[test]

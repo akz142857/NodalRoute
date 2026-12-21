@@ -286,7 +286,7 @@ impl Drop for TestDaemon {
 async fn start(app: &Orchestrator, dns: bool) -> (RuntimeSnapshot, TestDaemon, u16) {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let snap = app
-        .enable_tun_with(move |bin, config, run| {
+        .enable_tun_with(None, move |bin, config, run| {
             let mut doc: Value = vault::load_json_or_default(config)?;
             let tun = doc["inbounds"]
                 .as_array_mut()

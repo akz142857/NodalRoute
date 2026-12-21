@@ -295,16 +295,20 @@ pub(super) fn stage(
     compiled: &CompilationOutput,
     sink: Sink,
     plan: Option<&mut super::exit_protection::Plan>,
+    egress: Option<&super::tailscale_egress::Egress>,
 ) -> RouteResult<tempfile::NamedTempFile> {
     let tun = matches!(sink, Sink::Inherit) && plan.is_some();
     let overlay = plan.filter(|p| {
         p.live_path.is_some() || p.policy.mode != super::exit_protection::Mode::Notify
             || super::exit_protection::Plan::needs_mode_registration(&compiled.compiled_json)
     });
-    if !tun && overlay.is_none() && !has_output(&compiled.compiled_json) {
+    if !tun && overlay.is_none() && egress.is_none() && !has_output(&compiled.compiled_json) {
         return vault::stage_json(dir, compiled.compiled_pretty.as_bytes());
     }
     let mut doc = compiled.compiled_json.clone();
+    if let Some(egress) = egress {
+        egress.apply(&mut doc);
+    }
     if tun {
         tun_provider::dns::install_probe(&mut doc);
     }

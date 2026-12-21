@@ -498,7 +498,7 @@ impl Access {
         let paths = self.0.paths.clone();
         let settings = settings.clone();
         let profile = profile.to_string();
-        let tmp = tokio::task::spawn_blocking(move || {
+        let compiled = tokio::task::spawn_blocking(move || {
             let raw = std::fs::read_to_string(paths.profile_raw_path(&profile))
                 .map_err(|_| "unreadable")?;
             let inj = RuntimeInjection {
@@ -530,17 +530,20 @@ impl Access {
             if pinning::required(&compiled.compiled_json) {
                 return Err("pin_verification_required");
             }
-            let mut plan = exit_protection::Plan::prepare(&compiled.compiled_json, policy, false);
-            retention::stage(
-                &paths.run_dir,
-                &compiled,
-                retention::Sink::UserKernel,
-                Some(&mut plan),
-            )
-            .map_err(|_| "storage")
+            Ok(compiled)
         })
         .await
         .map_err(|_| "compile_failed")??;
+        let egress = self.0.orch.user_egress(&compiled.compiled_json).await;
+        let mut plan = exit_protection::Plan::prepare(&compiled.compiled_json, policy, false);
+        let tmp = retention::stage(
+            &self.0.paths.run_dir,
+            &compiled,
+            retention::Sink::UserKernel,
+            Some(&mut plan),
+            egress.as_ref(),
+        )
+        .map_err(|_| "storage")?;
         if fingerprint(doc(tmp.path())?) != fingerprint(expected.clone()) {
             return Err("unexpected_diff");
         }

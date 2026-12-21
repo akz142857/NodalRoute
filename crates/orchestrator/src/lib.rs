@@ -37,6 +37,7 @@ pub mod protection;
 pub mod subscription;
 #[cfg(test)]
 mod test_https;
+mod tailscale_egress;
 mod traffic_stats;
 mod tun_session;
 pub mod vault;
@@ -2134,9 +2135,9 @@ impl Orchestrator {
         }
         // A cached report may predate an exit-node change in the external client.
         // Reject before creating a snapshot, prompting for privileges or touching routes.
-        let report = self.inspect_tailscale(true).await?;
+        let (report, egress) = self.fresh_tailscale().await?;
         local_net::tailscale::check_tun_start(&report, allow_unverified)?;
-        self.enable_tun_with(|bin, config, run| {
+        self.enable_tun_with(egress, |bin, config, run| {
             retention::prepare(run)?;
             LaunchdTunProvider.start(bin, config, run)
         })
@@ -2145,6 +2146,7 @@ impl Orchestrator {
 
     async fn enable_tun_with(
         &self,
+        egress: Option<tailscale_egress::Egress>,
         launch: impl FnOnce(&Path, &Path, &Path) -> RouteResult<TunState> + Send + 'static,
     ) -> RouteResult<RuntimeSnapshot> {
         #[cfg(target_os = "macos")]
@@ -2152,7 +2154,7 @@ impl Orchestrator {
             return Err(RouteError::new(FailureStage::TunStart, "当前保护策略不允许此操作。请先在概览解除保护。"));
         }
         self.revoke_exit_locked().await?;
-        let result = self.start_tun_locked(launch).await;
+        let result = self.start_tun_locked(egress, launch).await;
         let mut guard = self.data.write().await;
         match result {
             Ok(mut tun) => {
@@ -2215,6 +2217,7 @@ impl Orchestrator {
 
     async fn start_tun_locked(
         &self,
+        egress: Option<tailscale_egress::Egress>,
         launch: impl FnOnce(&Path, &Path, &Path) -> RouteResult<TunState> + Send + 'static,
     ) -> RouteResult<TunState> {
         let (profile_id, kernel_rec, raw, source_kind, overrides, settings, paths) = {
@@ -2352,6 +2355,7 @@ impl Orchestrator {
             &compiled,
             retention::Sink::Inherit,
             Some(&mut plan),
+            egress.as_ref(),
         )
         .map_err(discard)?;
         preflight_check_config(&bin_path, candidate.path())

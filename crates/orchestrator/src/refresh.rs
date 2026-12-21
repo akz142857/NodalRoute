@@ -796,6 +796,7 @@ impl Orchestrator {
             &output,
             retention::Sink::Inherit,
             Some(&mut plan),
+            None, // Offline validation only. Discover the interface on activation.
         )?;
         preflight_check_config(bin, staged.path())
             .await

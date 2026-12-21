@@ -2,6 +2,8 @@ mod chain;
 pub use chain::{chain_consumers, chain_references};
 pub mod clash_translator;
 pub mod diff_and_guard;
+mod global_lan;
+pub use global_lan::is_global_lan_rule;
 mod internal_dns;
 mod managed_dns;
 pub use internal_dns::{
@@ -511,6 +513,11 @@ fn apply_structured_settings(
     if settings.block_ads_telemetry {
         apply_ads_telemetry_shield(doc, injected_rules);
     }
+    global_lan::install(
+        doc,
+        settings.tailscale.enabled && settings.tailscale.bypass_cgnat,
+        injected_rules,
+    );
     Ok(())
 }
 
@@ -2300,7 +2307,9 @@ rules:
             let rules = doc["route"]["rules"].as_array().unwrap();
             let servers = doc["dns"]["servers"].as_array().unwrap();
             assert_eq!(
-                rules.iter().find(|r| r["clash_mode"] == "global").unwrap()["outbound"],
+                rules.iter()
+                    .find(|r| r["clash_mode"] == "global" && r["outbound"].is_string())
+                    .unwrap()["outbound"],
                 "GLOBAL"
             );
             assert_eq!(
@@ -2344,6 +2353,7 @@ rules:
         };
         let native = compile(&input, &settings, true);
         let rules = native["route"]["rules"].as_array().unwrap();
+        assert!(!rules.iter().any(|r| r["action"] == "resolve"));
         // TUN answers port 53 even without profile DNS. A user-mode kernel
         // without servers leaves DNS to the profile.
         assert_eq!(rules[0]["inbound"], "tun-in");
@@ -2380,9 +2390,16 @@ rules:
                 let doc = compile(&input, &settings, tun);
                 let route = doc["route"]["rules"].as_array().unwrap();
                 let dns = doc["dns"]["rules"].as_array().unwrap();
+                let lan = route.iter().position(is_global_lan_rule).unwrap();
+                assert_eq!(route[lan - 1], json!({"clash_mode":"global","action":"resolve"}));
+                assert_eq!(route[lan]["outbound"], "direct");
+                assert_eq!(route[lan + 1], json!({"clash_mode":"global","outbound":"node"}));
                 for mode in ["direct", "global"] {
                     for rules in [route, dns] {
-                        assert_eq!(rules.iter().filter(|r| r["clash_mode"] == mode).count(), 1);
+                        let terminals = rules.iter().filter(|r| {
+                            r["clash_mode"] == mode && r["action"] != "resolve"
+                        });
+                        assert_eq!(terminals.count(), 1);
                     }
                 }
                 assert_eq!(
@@ -2441,7 +2458,9 @@ rules:
                 index(|r| r["ip_is_private"] == true),
                 index(|r| r["clash_mode"] == "direct"),
                 index(|r| r["process_name"][0] == "app0"),
-                index(|r| r["clash_mode"] == "global"),
+                index(|r| r["clash_mode"] == "global" && r["action"] == "resolve"),
+                index(is_global_lan_rule),
+                index(|r| r["clash_mode"] == "global" && r["outbound"].is_string()),
                 index(|r| {
                     r["domain_suffix"]
                         .as_array()

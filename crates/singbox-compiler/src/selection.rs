@@ -26,7 +26,7 @@ fn global(
         .as_array()?
         .iter()
         .enumerate()
-        .filter(|(_, r)| r["clash_mode"] == "global");
+        .filter(|(_, r)| r["clash_mode"] == "global" && r["action"] != "resolve");
     let (index, rule) = rules.next()?;
     let default = rule["outbound"].as_str()?;
     if rules.next().is_some() || rule != &json!({"clash_mode":"global", "outbound":default}) {
@@ -348,7 +348,7 @@ rules:
             .iter()
             .zip(original["route"]["rules"].as_array().unwrap())
         {
-            if a["clash_mode"] == "global" {
+            if a["clash_mode"] == "global" && a["outbound"].is_string() {
                 assert_eq!(a["outbound"], "GLOBAL");
                 assert_eq!(b["outbound"], "Manual-Exit");
             } else {

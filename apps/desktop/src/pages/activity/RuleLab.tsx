@@ -70,6 +70,7 @@ function Trace({ trace, hideIp }: { trace: RuleLabTrace; hideIp: boolean }) {
     {trace.evidence && <Evidence data={trace.evidence} hideIp={hideIp} />}
     {trace.notes.filter(note => note !== skipped).map((note, i) => <p key={i} className="act-muted mt-2">
       {note === "DNS match requires runtime evidence." ? tr("DNS 规则需要运行时验证") :
+        note === "Global mode routes private-only DNS answers directly." ? tr("推演不查询 DNS。全局代理下，若域名只解析到内网地址，实际连接会直连。") :
         note.startsWith("Rule #") ? tr("规则 {0} 需要运行时验证", note.split(" ")[1]) : note}
     </p>)}
   </section>;

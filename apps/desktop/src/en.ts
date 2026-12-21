@@ -2355,6 +2355,7 @@ export const english = {
   "托管规则": "Managed rule set",
   "需运行时验证": "Requires runtime verification",
   "DNS 规则需要运行时验证": "The DNS match needs runtime evidence",
+  "推演不查询 DNS。全局代理下，若域名只解析到内网地址，实际连接会直连。": "The simulation skips DNS lookups. In Global mode, connections go directly to domains that resolve only to private addresses.",
   "规则 {0} 需要运行时验证": "Rule {0} needs runtime evidence",
   "确认实测": "Send Requests",
   "将向 {0} 的端口 {1} 发送 HEAD 请求。": "Send HEAD requests to {0} on port {1}.",

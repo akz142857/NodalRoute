@@ -284,6 +284,9 @@ fn simulate(
 
     if let Some(route_rules) = compiled.pointer("/route/rules").and_then(|v| v.as_array()) {
         for (idx, rule) in route_rules.iter().enumerate() {
+            if mode == RoutingMode::Global && target_ip.is_none() && crate::is_global_lan_rule(rule) {
+                notes.push("Global mode routes private-only DNS answers directly.".into());
+            }
             // Both sniff and resolve continue to the next rule, e.g. a private direct route.
             if matches!(
                 rule.get("action").and_then(Value::as_str),

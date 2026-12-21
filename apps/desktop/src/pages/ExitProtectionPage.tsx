@@ -108,12 +108,12 @@ export default function ExitProtectionPage({ visible, protection, snapshot, onRu
 
   return (
     <div className="space-y-5 pb-3 text-[13px]">
-      <section className="hig-card rounded-2xl p-4" aria-live="polite">
+      <section className="hig-card rounded-2xl p-4">
         <div className="flex flex-wrap items-center gap-3">
           <div className="grid size-11 shrink-0 place-items-center rounded-[13px]" style={{ color, background: "color-mix(in srgb, currentColor 12%, transparent)" }}>
             <Icon size={24} aria-hidden />
           </div>
-          <div className="min-w-0 flex-1 basis-64">
+          <div className="min-w-0 flex-1 basis-64" aria-live="polite" aria-atomic="true">
             <h1 className="text-[16px] font-semibold tracking-tight">{title}</h1>
             <p className={detail}>{reason}</p>
           </div>
@@ -127,7 +127,7 @@ export default function ExitProtectionPage({ visible, protection, snapshot, onRu
           </div>
         </div>
         {running && <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 border-t border-[var(--ds-separator)] pt-2.5 text-[11.5px] text-[var(--ds-text-secondary)]">
-          <span>{tr(routingModes.find(m => m[0] === status.routing_mode)![1])}</span>
+          <span>{tr(routingModes.find(m => m[0] === status.routing_mode)?.[1] ?? "规则分流")}</span>
           <span>{snapshot.tun_issue ? runtimeTitle(snapshot) : tun ? snapshot.system_proxy.status === "active" ? tr("系统代理 + TUN 双重接管中") : tr("TUN 已激活")
             : snapshot.traffic_routed ? tr("系统代理已接管") : tr("仅代理端口 · 系统流量未接管")}</span>
           <span className="ml-auto">{tr("已选 {0} 项服务", applied.services.length)}</span>
@@ -137,7 +137,7 @@ export default function ExitProtectionPage({ visible, protection, snapshot, onRu
       <ServiceHealth visible={visible} modelsOnly />
       <section>
         <h2 className={heading}>{tr("遇到直连或无法保证只走代理时")}</h2>
-        <div className="grid grid-cols-3 gap-2" role="group" aria-label={tr("保护方式")}>
+        <div className="grid grid-cols-1 gap-2 @min-[520px]:grid-cols-3" role="group" aria-label={tr("保护方式")}>
           {options.map(([key, Symbol, text]) => {
             const selected = policy.mode === key;
             return <button type="button" key={key} aria-pressed={selected} aria-label={tr(modes[key])}

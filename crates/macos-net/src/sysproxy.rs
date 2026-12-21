@@ -63,18 +63,28 @@ pub fn build_managed_proxy_target(
     target.socks_host = Some("127.0.0.1".to_string());
     target.socks_port = Some(mixed_port);
     target.pac_enabled = false;
-    let cleaned: Vec<String> = custom_bypass
-        .iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let sanitize = |items: &[String]| -> Vec<String> {
+        items
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| {
+                !s.is_empty()
+                    && !s.starts_with('-')
+                    && !s.eq_ignore_ascii_case("Empty")
+            })
+            .collect()
+    };
+    let cleaned = sanitize(custom_bypass);
     if !cleaned.is_empty() {
         target.bypass_domains = cleaned;
-    } else if target.bypass_domains.is_empty() {
-        target.bypass_domains = DEFAULT_BYPASS_DOMAINS
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+    } else {
+        target.bypass_domains = sanitize(&target.bypass_domains);
+        if target.bypass_domains.is_empty() {
+            target.bypass_domains = DEFAULT_BYPASS_DOMAINS
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+        }
     }
     #[cfg(windows)]
     if original.wininet.is_some() {

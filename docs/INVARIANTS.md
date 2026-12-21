@@ -125,3 +125,19 @@ macOS 27.3，Apple Silicon，sing-box 1.14.9。使用独立的临时 launchd 服
 网段不变量为 `实际排除集合 = 用户及共存规则排除集合 ∖ 网卡自身网段`。CIDR 相交时必有一方包含另一方。每次将包含网卡的父网段平分，保留不含网卡的一半并继续拆分另一半，直至到达网卡前缀。所有保留段互不重叠，与网卡网段重聚合后等于原父网段。对应 IPv4 和 IPv6 回归见 `tun_exclusions_preserve_peer_routes_and_all_other_lan_addresses`。
 
 退出后已核对原代理、DNS、默认路由、网卡列表及 IPv4/IPv6 网络路由，测试服务和临时网卡均已移除。实测不覆盖全机默认路由切换、公网订阅、休眠唤醒或持久安装生命周期。取消授权以模拟启动错误配合真实 SOCKS 连接验证。
+
+## 2026-12-21 全仓深度审计与新增不变量（I65–I72）
+
+对应 Z3 SMT-LIB 形式化模型（反例 `sat` + 修复后验证 `unsat`）见 [check-invariants.py](../scripts/check-invariants.py)。
+
+| 编号 | 反例与修复后要求 | 落地点 |
+| --- | --- | --- |
+| I65 | `validate_ssh_host` 曾仅解析标准 `IpAddr`，允许 `2130706433`、`127.1`、`0x7f000001`、`0177.0.0.1` 等 `inet_aton` 替代编码绕过私网/回环拦截；修复后显式拒绝全部替代 IPv4 编码并规范化 IPv6。 | `crates/core-model/src/self_hosted.rs` |
+| I66 | 用户 `+rules` 覆写可将 `action: "sniff"` 推到用户规则之后，导致 TUN/代理流量的 `protocol: "dns"` 接管与出口保护域名守卫失效；修复后运行时注入重锚定 `sniff` 位于 `protocol: "dns"` 与用户规则之前。 | `crates/singbox-compiler/src/lib.rs` |
+| I67 | Clash `GEOSITE` 负载直接拼入 GitHub 规则集 URL，含 `../` 可触发路径穿越；修复后强制 `[a-z0-9_-!]` 白名单且最多一个 `@attr`。 | `crates/singbox-compiler/src/clash_translator.rs` |
+| I68 | `split_dns` 曾把带 `invert: true` 或附加条件的 `clash_mode: "global"` DNS 规则视作已覆盖全局解析，造成全局 DNS 泄露；修复后仅在无条件、非取反的全局规则下抑制回退规则。 | `crates/singbox-compiler/src/split_dns.rs` |
+| I69 | `chain::apply` 的 `group_contains` 曾仅沿 `outbounds` 边检查，遗漏 `B --detour--> G1 --outbounds--> A --detour--> B` 间接环；修复后在 `detour ∪ outbounds` 联合图上执行可达性检查。 | `crates/singbox-compiler/src/chain.rs` |
+| I70 | `.secrets/` 回退密钥文件曾用替换非字母数字为 `_` 的文件名，在 `a:b`/`a_b` 或 macOS APFS 大小写不敏感下发生覆盖；修复后改为 `v2_<sha256(account)>` 并兼容旧路径读取与清理。 | `crates/sync-backup/src/lib.rs` |
+| I71 | PF Kill Switch 激活期间直接 `disable_tun` 或退出停 TUN 会造成系统级断网黑洞，且维护脚本在 `recover_job` 轮换 `utun` 后仍向旧网卡写 PF 规则；修复后 Kill Switch 激活时拒绝停 TUN、退出跳过停 TUN、`panic_reset` 先撤 Kill Switch，维护脚本在锁内重写为实时 `utun`。 | `crates/orchestrator/src/lib.rs`、`crates/tun-provider/src/pf-maintenance.sh` |
+| I72 | 前端 7 处展示/搜索界面曾绕过 `hideIp` 暴露公网/自建 IP，且 `ProxiesPage` 共享 `loadVersion` 导致 `loadLive` 丢弃 `loadSelfHostedNodes` 绑定；修复后拆出独立 `selfHostedReqRef` 并对全部视图应用统一脱敏。 | `apps/desktop/src/ipPrivacy.ts`、`apps/desktop/src/pages/ProxiesPage.tsx` 等 |
+

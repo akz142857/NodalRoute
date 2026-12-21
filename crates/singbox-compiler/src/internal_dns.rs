@@ -131,31 +131,44 @@ impl RuntimeProtectedDns {
             .collect();
         for rule in dns["rules"].as_array().into_iter().flatten() {
             let server = rule["server"].as_str().unwrap_or_default();
-            if server != "hosts-dns"
-                && server != "tailscale-magic-dns"
-                && !server.starts_with(TAG)
-                && rule["action"] != "reject"
-                && (!local.contains(server) || rule["invert"] == true)
-            {
+            let protected_action = server == "hosts-dns"
+                || server == "tailscale-magic-dns"
+                || server.starts_with(TAG)
+                || rule["action"] == "reject"
+                || (local.contains(server) && rule["invert"] != true);
+            if !protected_action {
                 continue;
             }
-            for (field, target) in [
-                ("domain", &mut self.domains),
-                ("domain_suffix", &mut self.suffixes),
-            ] {
-                let value = &rule[field];
-                let list = value
-                    .as_array()
-                    .map_or(std::slice::from_ref(value), Vec::as_slice);
-                for raw in list.iter().filter_map(Value::as_str) {
-                    let trimmed = raw.trim().trim_start_matches('.');
-                    if let Some(name) = normalize(trimmed) {
-                        target.insert(name);
-                    } else {
-                        let fallback = trimmed.trim_end_matches('.');
-                        if !fallback.is_empty() {
-                            target.insert(fallback.to_ascii_lowercase());
-                        }
+            self.collect_rule_names(rule, rule["invert"] == true);
+        }
+    }
+
+    fn collect_rule_names(&mut self, rule: &Value, inherited_invert: bool) {
+        if inherited_invert || rule["invert"] == true {
+            return;
+        }
+        if let Some(nested) = rule["rules"].as_array() {
+            for sub in nested {
+                self.collect_rule_names(sub, false);
+            }
+            return;
+        }
+        for (field, target) in [
+            ("domain", &mut self.domains),
+            ("domain_suffix", &mut self.suffixes),
+        ] {
+            let value = &rule[field];
+            let list = value
+                .as_array()
+                .map_or(std::slice::from_ref(value), Vec::as_slice);
+            for raw in list.iter().filter_map(Value::as_str) {
+                let trimmed = raw.trim().trim_start_matches('.');
+                if let Some(name) = normalize(trimmed) {
+                    target.insert(name);
+                } else {
+                    let fallback = trimmed.trim_end_matches('.');
+                    if !fallback.is_empty() {
+                        target.insert(fallback.to_ascii_lowercase());
                     }
                 }
             }
@@ -402,15 +415,31 @@ pub(super) fn apply(
         rules.splice(pos..pos, route_rules);
     }
     // Namespace the kernel's persistent FakeIP state, never flush the OS cache.
-    let fingerprint = format!("{}:{}", settings.name.trim(), doc["dns"]);
-    if let Some(cache) = doc
-        .pointer_mut("/experimental/cache_file")
-        .and_then(Value::as_object_mut)
+    if doc
+        .pointer("/experimental/cache_file")
+        .is_some_and(Value::is_object)
     {
-        cache.insert(
-            "cache_id".into(),
-            json!(hex::encode(Sha256::digest(fingerprint))),
-        );
+        struct HashWriter(Sha256);
+        impl std::io::Write for HashWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.update(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut w = HashWriter(Sha256::new());
+        w.0.update(settings.name.trim().as_bytes());
+        w.0.update(b":");
+        let _ = serde_json::to_writer(&mut w, &doc["dns"]);
+        let digest = hex::encode(w.0.finalize());
+        if let Some(cache) = doc
+            .pointer_mut("/experimental/cache_file")
+            .and_then(Value::as_object_mut)
+        {
+            cache.insert("cache_id".into(), json!(digest));
+        }
     }
     Ok(())
 }

@@ -1855,6 +1855,12 @@ impl Orchestrator {
             self.data.read().await.paths.purge_kernel_configs();
         }
         let _op = self.op_lock.lock().await;
+        #[cfg(target_os = "macos")]
+        if tun_provider::kill_switch::installed() {
+            // Keep TUN running while PF Kill Switch is armed so quitting the desktop
+            // window does not leave the host with a drop-all PF anchor and no daemon.
+            return;
+        }
         let owned = self.data.read().await.automatic_tun_stop_pid();
         if let Some(pid) = owned {
             let _ = self
@@ -2017,11 +2023,21 @@ impl Orchestrator {
         let (proxy_result, tun_result) = tokio::task::spawn_blocking(move || {
             let proxy_res =
                 SystemProxyController::new(NativeSystemProxyBackend).panic_reset(&ledger_path);
-            let tun_res = if tun_active || LaunchdTunProvider.status().installed {
-                LaunchdTunProvider.stop()
+            #[cfg(target_os = "macos")]
+            let ks_res = if tun_provider::kill_switch::installed() {
+                tun_provider::kill_switch::apply("release", None)
             } else {
                 Ok(())
             };
+            #[cfg(not(target_os = "macos"))]
+            let ks_res: RouteResult<()> = Ok(());
+            let tun_res = ks_res.and_then(|()| {
+                if tun_active || LaunchdTunProvider.status().installed {
+                    LaunchdTunProvider.stop()
+                } else {
+                    Ok(())
+                }
+            });
             (proxy_res, tun_res)
         })
         .await
@@ -2382,6 +2398,13 @@ impl Orchestrator {
 
     pub async fn disable_tun(&self) -> RouteResult<RuntimeSnapshot> {
         let _op = self.op_lock.lock().await;
+        #[cfg(target_os = "macos")]
+        if tun_provider::kill_switch::installed() {
+            return Err(RouteError::new(
+                FailureStage::TunStop,
+                "请先在虚拟网卡 TUN 设置中解除全机断线保护。",
+            ));
+        }
         self.stop_tun_locked(true, || LaunchdTunProvider.stop())
             .await
     }
@@ -3152,6 +3175,8 @@ impl Orchestrator {
                     for action in actions {
                         self.apply_wifi_action(action).await;
                     }
+                } else {
+                    self.data.write().await.last_applied_ssid = None;
                 }
             }
         }

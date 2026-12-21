@@ -232,12 +232,15 @@ fn expand_mode(rule: &mut Value, nonce: &str, policy: &Policy) -> RouteResult<()
             expand_mode(item, nonce, policy)?;
         }
     }
-    let Some(mode) = rule.get("clash_mode").and_then(Value::as_str) else {
+    let Some(mode_raw) = rule.get("clash_mode").and_then(Value::as_str) else {
         return Ok(());
     };
-    if !matches!(mode, "rule" | "direct" | "global") {
-        return Ok(());
-    }
+    let mode = match mode_raw.to_ascii_lowercase().as_str() {
+        "rule" => "rule",
+        "direct" => "direct",
+        "global" => "global",
+        _ => return Ok(()),
+    };
     let mut modes = vec![json!({"clash_mode":mode})];
     modes.extend(
         policy
@@ -279,15 +282,25 @@ const ACTION_KEYS: &[&str] = &[
     "override_address",
     "override_port",
     "network_strategy",
+    "network_type",
+    "fallback_network_type",
     "fallback_delay",
     "udp_disable_domain_unmapping",
     "udp_connect",
     "udp_timeout",
+    "udp_fragment",
     "tls_fragment",
     "tls_fragment_fallback_delay",
     "tls_record_fragment",
     "tls_spoof",
     "tls_spoof_method",
+    "sniffer",
+    "timeout",
+    "rcode",
+    "answer",
+    "ns",
+    "extra",
+    "domain_resolver",
 ];
 
 // HTTP CONNECT can carry an explicitly rooted DNS name. Match it at a
@@ -426,9 +439,25 @@ fn install_guard(doc: &mut Value, guard: Value) -> RouteResult<Vec<usize>> {
                 fields.remove(*k);
             }
             if fields.is_empty() {
-                return Err(invalid());
+                // An unconditional non-proxy rule terminates all remaining traffic;
+                // flush any preceding predicates and emit an unconditional guard.
+                if !predicates.is_empty() {
+                    let condition = if predicates.len() == 1 {
+                        predicates.pop().unwrap()
+                    } else {
+                        json!({"type":"logical","mode":"or","rules":predicates})
+                    };
+                    indexes.push(built.len());
+                    built.push(reject(Some(condition)));
+                    predicates.clear();
+                }
+                indexes.push(built.len());
+                built.push(reject(None));
+                built.extend_from_slice(&rules[first..=index]);
+                first = index + 1;
+            } else {
+                predicates.push(predicate);
             }
-            predicates.push(predicate);
         } else {
             if !predicates.is_empty() {
                 let condition = if predicates.len() == 1 {

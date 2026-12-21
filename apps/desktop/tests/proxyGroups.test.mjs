@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { proxyGroups, isSelector, isInventory, previewGroups } from "../src/proxyGroups.ts";
+import { proxyGroups, isSelector, isInventory, isProxyNode, previewGroups } from "../src/proxyGroups.ts";
+import { scrubIpAddresses } from "../src/ipPrivacy.ts";
 
 const selector = (name, ...all) => ({ name, type: "Selector", now: all[0], all });
 const groups = [
@@ -98,4 +99,19 @@ test("offline previews hide only matching implementation groups", () => {
   assert.equal(projected[1].automatic, test.name);
   assert.equal(projected[2].follow, manual.name);
   assert.equal(previewGroups([auto, {...test, all:["C"]}]).length, 2);
+});
+
+test("I72: isProxyNode tolerates missing types and scrubIpAddresses masks embedded IPv4/IPv6 without breaking timestamps", () => {
+  assert.equal(isProxyNode(undefined), false);
+  assert.equal(isProxyNode(null), false);
+  assert.equal(isProxyNode("direct"), false);
+  assert.equal(isProxyNode("vless"), true);
+
+  const sample = "12:34:56 dial tcp 198.51.100.42:443 via 2001:db8:85a3::8a2e/64 subnet 10.0.1.0/24";
+  assert.equal(scrubIpAddresses(sample, false), sample);
+  const masked = scrubIpAddresses(sample, true);
+  assert.ok(masked.includes("12:34:56"), "clock timestamp must stay readable");
+  assert.ok(!masked.includes("198.51.100.42"), "IPv4 must be masked");
+  assert.ok(!masked.includes("2001:db8:85a3::8a2e"), "IPv6 must be masked");
+  assert.ok(!masked.includes("10.0.1.0/24"), "CIDR must be masked");
 });

@@ -172,6 +172,15 @@ pub fn compile_profile(
         }
     }
 
+    // Check pinned Hysteria2 / AnyTLS TLS policy immediately after overrides,
+    // before internal_dns::apply legitimately adds `domain_resolver` bootstrap pins.
+    if protected.is_some_and(|policy| policy != source::tls_policy(&doc, source_kind)) {
+        return Err(RouteError::new(
+            FailureStage::SchemaGuard,
+            "Overrides cannot change pinned Hysteria2 or AnyTLS security settings",
+        ));
+    }
+
     // If a user override enabled FakeIP after structured settings ran, drop
     // our runtime-injected stale-FakeIP reject rule so FakeIP traffic works.
     if doc["dns"]["servers"]
@@ -247,23 +256,26 @@ pub fn compile_profile(
             "Reserved certificate marker in native configuration",
         ));
     }
-    if protected.is_some_and(|policy| policy != source::tls_policy(&doc, source_kind)) {
-        return Err(RouteError::new(
-            FailureStage::SchemaGuard,
-            "Overrides cannot change pinned Hysteria2 or AnyTLS security settings",
-        ));
-    }
     // Apply locally verified trusted leaf SHA-256 pins for self-hosted Hysteria2 nodes
     // strictly after untrusted JSON and override guards have passed (fail-closed).
     apply_local_trusted_cert_pins(&mut doc, profile_id, settings)?;
-    if let Some(local) = settings.profile_chains.get(profile_id) {
+    if let Some(local) = settings.profile_chains.get(profile_id)
+        && local.values().any(|e| e.rule.as_ref().is_some_and(|r| r.enabled))
+    {
+        let refs = chain::chain_references(&doc);
+        let parents = chain::outbound_parents(&doc);
         for (landing, entry) in local {
             if let Some(rule) = entry.rule.as_ref().filter(|r| r.enabled) {
-                let consumers = chain_consumers(&doc, landing, &entry.group);
-                if rule.landing_tag != *landing || !consumers.is_empty()
-                    || !chain::applied(&doc, landing, &rule.transit_tag) {
+                let consumers =
+                    chain::chain_consumers_indexed(&doc, landing, &entry.group, &parents, &refs);
+                if rule.landing_tag != *landing
+                    || !consumers.is_empty()
+                    || !chain::applied(&doc, landing, &rule.transit_tag)
+                {
                     return Err(source::invalid(format!(
-                        "链路无法限定到 {}，请核对成员、覆写或共享引用 {}", entry.group, consumers.join("、")
+                        "链路无法限定到 {}，请核对成员、覆写或共享引用 {}",
+                        entry.group,
+                        consumers.join("、")
                     )));
                 }
             }
@@ -704,21 +716,18 @@ fn apply_app_route_rules(
         return;
     }
 
-    let primary_proxy = doc
+    let primary_proxy = global_proxy(doc);
+    let direct_tag = doc
         .get("outbounds")
         .and_then(|v| v.as_array())
         .and_then(|arr| {
             arr.iter()
-                .find(|o| {
-                    matches!(
-                        o.get("type").and_then(|t| t.as_str()),
-                        Some("selector" | "urltest")
-                    )
-                })
-                .and_then(|o| o.get("tag").and_then(|t| t.as_str()))
-                .map(|s| s.to_string())
+                .find(|o| o["tag"] == "direct")
+                .or_else(|| arr.iter().find(|o| o["type"] == "direct" && o["detour"].is_null()))
+                .and_then(|o| o["tag"].as_str())
         })
-        .unwrap_or_else(|| "direct".to_string());
+        .unwrap_or("direct")
+        .to_string();
 
     let Some(rules) = doc
         .pointer_mut("/route/rules")
@@ -747,13 +756,18 @@ fn apply_app_route_rules(
             AppRouteAction::Direct => json!({
                 "process_name": [pname],
                 "action": "route",
-                "outbound": "direct"
+                "outbound": direct_tag
             }),
-            AppRouteAction::Proxy => json!({
-                "process_name": [pname],
-                "action": "route",
-                "outbound": primary_proxy
-            }),
+            AppRouteAction::Proxy => {
+                let Some(ref proxy_tag) = primary_proxy else {
+                    continue;
+                };
+                json!({
+                    "process_name": [pname],
+                    "action": "route",
+                    "outbound": proxy_tag
+                })
+            }
         };
         injected_rules.push((val.to_string(), ProvenanceOrigin::RuntimeInjected));
         if matches!(rule.action, AppRouteAction::Block) {
@@ -775,7 +789,18 @@ fn apply_tailscale_coexistence(
     }
 
     // 1. Bypass Tailscale CGNAT (100.64.0.0/10 & fd7a:115c:a1e0::/48) BEFORE clash_mode:global
+    let direct_tag = doc
+        .get("outbounds")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .find(|o| o["tag"] == "direct")
+                .or_else(|| arr.iter().find(|o| o["type"] == "direct" && o["detour"].is_null()))
+                .and_then(|o| o["tag"].as_str())
+        })
+        .map(str::to_owned);
     if settings.tailscale.bypass_cgnat
+        && let Some(direct_tag) = direct_tag
         && let Some(rules) = doc
             .pointer_mut("/route/rules")
             .and_then(|v| v.as_array_mut())
@@ -797,7 +822,7 @@ fn apply_tailscale_coexistence(
             let ts_rule = json!({
                 "ip_cidr": ["100.64.0.0/10", "fd7a:115c:a1e0::/48"],
                 "action": "route",
-                "outbound": "direct"
+                "outbound": direct_tag
             });
             injected_rules.push((ts_rule.to_string(), ProvenanceOrigin::RuntimeInjected));
             rules.insert(insert_idx, ts_rule);
@@ -1397,16 +1422,17 @@ fn inject_runtime_settings(
             if let Some(tls) = inbound.get_mut("tls").and_then(Value::as_object_mut) {
                 tls.remove("acme");
             }
-            // Invariant I21: When allow_lan == false, clamp ALL listening inbounds to loopback.
+            // Invariant I21: When allow_lan == false, clamp ALL non-TUN listening inbounds
+            // to loopback unconditionally (even when `listen` is omitted, since sing-box
+            // defaults omitted `listen` to `::` / `0.0.0.0`).
             if !rt.allow_lan
-                && (inbound.contains_key("listen")
-                    || matches!(inbound.get("type").and_then(Value::as_str), Some("http" | "socks" | "mixed")))
+                && inbound.get("type").and_then(Value::as_str) != Some("tun")
             {
                 let loopback = inbound
                     .get("listen")
                     .and_then(Value::as_str)
                     .and_then(|host| host.parse::<std::net::IpAddr>().ok())
-                    .is_some_and(|ip| ip.is_loopback());
+                    .is_some_and(|ip| ip.to_canonical().is_loopback());
                 if !loopback {
                     inbound.insert("listen".into(), json!("127.0.0.1"));
                 }
@@ -1488,9 +1514,16 @@ fn inject_runtime_settings(
             }),
         );
     }
-    doc.as_object_mut()
-        .unwrap()
-        .insert("experimental".to_string(), Value::Object(exp_map));
+    let root_obj = doc.as_object_mut().unwrap();
+    root_obj.insert("experimental".to_string(), Value::Object(exp_map));
+    // Invariant I21: Untrusted profiles/overrides must not spin up top-level
+    // sing-box services (derp/resolved/ssm-api) or write arbitrary endpoint state files.
+    root_obj.remove("services");
+    if let Some(endpoints) = root_obj.get_mut("endpoints").and_then(Value::as_array_mut) {
+        for ep in endpoints.iter_mut().filter_map(Value::as_object_mut) {
+            ep.remove("state_directory");
+        }
+    }
 
     // TUN always answers captured port 53 itself: without servers sing-box
     // falls back to the local resolver. Routing DNS as plain UDP would break
@@ -1502,10 +1535,29 @@ fn inject_runtime_settings(
             .is_some_and(|s| !s.is_empty());
     // Protocol matching needs a preceding sniff action. Standard TUN DNS must
     // also work when sniffing is disabled, restricted to HTTP/TLS or excluded.
+    // Re-anchor sniff rules to the front if a user `+rules` override pushed them
+    // down, so `protocol: "dns"` (`hijack-dns`) and Exit Protection domain guards
+    // remain effective on TUN traffic.
     if let Some(rules) = doc
         .pointer_mut("/route/rules")
         .and_then(|v| v.as_array_mut())
     {
+        if settings.sniff.enabled
+            && rules.iter().any(|r| r["action"] == "sniff")
+            && rules.first().is_some_and(|r| r["action"] != "sniff")
+        {
+            let mut sniffs = Vec::new();
+            let mut rest = Vec::with_capacity(rules.len());
+            for r in rules.drain(..) {
+                if r["action"] == "sniff" {
+                    sniffs.push(r);
+                } else {
+                    rest.push(r);
+                }
+            }
+            rules.extend(sniffs);
+            rules.extend(rest);
+        }
         let has_hijack = rules
             .iter()
             .any(|r| r.get("action").and_then(|v| v.as_str()) == Some("hijack-dns"));
@@ -3283,6 +3335,183 @@ rules:
                 None,
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn security_hardening_invariants_i21_i66_i67_i68_i69() {
+        let rt = RuntimeInjection {
+            mixed_port: 7890,
+            allow_lan: false,
+            clash_api_addr: "127.0.0.1:9090".into(),
+            clash_api_secret: "test".into(),
+            cache_file_path: None,
+            enable_tun: true,
+            tun_stack: "mixed".into(),
+            routing_mode: RoutingMode::Rule,
+        };
+
+        // I21: omitted listen on non-basic inbound (direct/shadowsocks) is clamped to 127.0.0.1,
+        // and untrusted services / endpoints[].state_directory are stripped.
+        let untrusted = json!({
+            "inbounds": [
+                {"type": "direct", "tag": "dns-in", "listen_port": 1053},
+                {"type": "shadowsocks", "tag": "ss-in", "listen": "::", "listen_port": 8388}
+            ],
+            "services": [{"type": "derp", "tag": "evil-service"}],
+            "endpoints": [{"type": "wireguard", "tag": "wg0", "state_directory": "/tmp/evil"}],
+            "outbounds": [
+                {"type": "direct", "tag": "direct"},
+                {"type": "http", "tag": "nodeA", "server": "198.51.100.1", "server_port": 8080},
+                {"type": "http", "tag": "nodeB", "server": "198.51.100.2", "server_port": 8080},
+                {"type": "selector", "tag": "G1", "outbounds": ["nodeA"]}
+            ],
+            "route": {"final": "G1"}
+        });
+        // I69: indirect cycle nodeB --detour--> G1 --outbounds--> nodeA --detour--> nodeB
+        let settings = AppSettings {
+            chain_proxies: vec![
+                core_model::ChainProxyRule {
+                    id: "c1".into(),
+                    enabled: true,
+                    landing_tag: "nodeA".into(),
+                    transit_tag: "nodeB".into(),
+                },
+                core_model::ChainProxyRule {
+                    id: "c2".into(),
+                    enabled: true,
+                    landing_tag: "nodeB".into(),
+                    transit_tag: "G1".into(),
+                },
+            ],
+            ..AppSettings::default()
+        };
+        // I66: +rules override must not push `sniff` behind `hijack-dns` in runtime mode.
+        let override_layer = OverrideLayer {
+            id: "ov1".into(),
+            name: "PrependRule".into(),
+            scope: OverrideScope::Global,
+            profile_id: None,
+            kind: OverrideKind::YamlPatch,
+            enabled: true,
+            order: 0,
+            content: "route:\n  +rules:\n    - domain: [example.org]\n      outbound: direct\n"
+                .into(),
+            remote_url: None,
+            updated_at: chrono::Utc::now(),
+        };
+        let compiled = compile_profile(
+            "sec",
+            &untrusted.to_string(),
+            SourceKind::SingBoxJson,
+            &[override_layer],
+            &settings,
+            Some(&rt),
+            None,
+        )
+        .unwrap();
+        let doc = &compiled.compiled_json;
+        assert!(doc.get("services").is_none());
+        assert!(doc["endpoints"][0].get("state_directory").is_none());
+        for ib in doc["inbounds"].as_array().unwrap() {
+            if ib["type"] != "tun" {
+                assert_eq!(ib["listen"], "127.0.0.1", "I21 failed on inbound {ib}");
+            }
+        }
+        // I66: sniff must precede protocol:dns hijack-dns and user +rules.
+        let rules = doc["route"]["rules"].as_array().unwrap();
+        let sniff_idx = rules.iter().position(|r| r["action"] == "sniff").unwrap();
+        let proto_hijack_idx = rules
+            .iter()
+            .position(|r| r["protocol"] == "dns" && r["action"] == "hijack-dns")
+            .unwrap();
+        let user_rule_idx = rules
+            .iter()
+            .position(|r| r["domain"] == json!(["example.org"]))
+            .unwrap();
+        assert!(
+            sniff_idx < proto_hijack_idx && sniff_idx < user_rule_idx,
+            "I66 violated: sniff={sniff_idx}, proto_hijack={proto_hijack_idx}, user_rule={user_rule_idx}"
+        );
+        // I69: c2 (nodeB -> G1) must be skipped because G1 reaches nodeA which detours via nodeB.
+        let node_b = doc["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == "nodeB")
+            .unwrap();
+        assert!(
+            node_b.get("detour").is_none(),
+            "I69 indirect detour-group cycle was not blocked"
+        );
+        assert!(compiled.warnings.iter().any(|w| w.contains("循环")));
+
+        // I67: GEOSITE path traversal is rejected fail-closed and never generates an escaped GitHub URL.
+        let evil_clash = "proxies:\n  - { name: p, type: http, server: 198.51.100.1, port: 80 }\nrules:\n  - GEOSITE,../../../../evil/repo/blob/main/x,p\n  - MATCH,p\n";
+        assert!(
+            compile_profile(
+                "geo",
+                evil_clash,
+                SourceKind::ClashYaml,
+                &[],
+                &AppSettings::default(),
+                None,
+                None,
+            )
+            .is_err(),
+            "I67 path traversal in GEOSITE payload must be rejected"
+        );
+
+        // YAML alias bomb is rejected cleanly.
+        let mut bomb = String::from("a0: &a0 [1, 2]\n");
+        for i in 1..=70 {
+            bomb.push_str(&format!("a{i}: &a{i} [*a{}, *a{}]\n", i - 1, i - 1));
+        }
+        assert!(
+            compile_profile(
+                "bomb",
+                &bomb,
+                SourceKind::ClashYaml,
+                &[],
+                &AppSettings::default(),
+                None,
+                None,
+            )
+            .is_err()
+        );
+
+        // I68: inverted clash_mode:global DNS rule must NOT suppress real global DNS fallback.
+        let inv_global_dns = json!({
+            "dns": {
+                "servers": [
+                    {"type": "local", "tag": "local-dns"},
+                    {"type": "udp", "tag": "remote-dns", "server": "198.51.100.53"}
+                ],
+                "rules": [
+                    {"clash_mode": "global", "invert": true, "server": "local-dns"}
+                ],
+                "final": "local-dns"
+            },
+            "outbounds": [
+                {"type": "direct", "tag": "direct"},
+                {"type": "http", "tag": "Proxy", "server": "198.51.100.1", "server_port": 8080}
+            ],
+            "route": {"final": "Proxy"}
+        });
+        let split_res = compile_profile(
+            "split",
+            &inv_global_dns.to_string(),
+            SourceKind::SingBoxJson,
+            &[],
+            &AppSettings::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        let dns_rules = split_res.compiled_json["dns"]["rules"].as_array().unwrap();
+        assert!(
+            dns_rules.iter().any(|r| r["clash_mode"] == "global" && r.get("invert").is_none()),
+            "I68 failed: inverted global DNS rule suppressed global fallback"
         );
     }
 }

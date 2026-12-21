@@ -646,18 +646,25 @@ pub fn parse_release_info(
     })
 }
 
-/// Compares dotted numeric semantic versions (`1.12.4` vs `1.13.14`).
+/// Compares semantic versions (`1.12.4` vs `1.13.14`, respecting prerelease precedence:
+/// `1.13.0-beta.1 < 1.13.0-rc.1 < 1.13.0`).
 pub fn is_newer_version(current: &str, latest: &str) -> bool {
-    let parse_parts = |s: &str| -> Vec<u64> {
-        s.trim()
-            .trim_start_matches('v')
-            .split(|c: char| !c.is_ascii_digit())
+    let split_ver = |raw: &str| -> (Vec<u64>, Option<String>) {
+        let s = raw.trim().trim_start_matches('v').trim_start_matches('V');
+        let s = s.split('+').next().unwrap_or(s);
+        let (core, pre) = match s.split_once('-') {
+            Some((c, p)) => (c, Some(p.to_ascii_lowercase())),
+            None => (s, None),
+        };
+        let nums = core
+            .split('.')
             .filter(|p| !p.is_empty())
             .filter_map(|p| p.parse::<u64>().ok())
-            .collect()
+            .collect();
+        (nums, pre)
     };
-    let c = parse_parts(current);
-    let l = parse_parts(latest);
+    let (c, c_pre) = split_ver(current);
+    let (l, l_pre) = split_ver(latest);
     let max_len = c.len().max(l.len());
     for i in 0..max_len {
         let cv = *c.get(i).unwrap_or(&0);
@@ -666,7 +673,23 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
             return lv > cv;
         }
     }
-    false
+    match (c_pre, l_pre) {
+        // Stable is newer than prerelease of same core version.
+        (Some(_), None) => true,
+        (None, Some(_)) | (None, None) => false,
+        (Some(cp), Some(lp)) => {
+            for (a, b) in cp.split('.').zip(lp.split('.')) {
+                if a == b {
+                    continue;
+                }
+                return match (a.parse::<u64>(), b.parse::<u64>()) {
+                    (Ok(an), Ok(bn)) => bn > an,
+                    _ => b > a,
+                };
+            }
+            lp.split('.').count() > cp.split('.').count()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -709,6 +732,10 @@ mod tests {
         assert!(!is_newer_version("1.13.14", "1.13.14"));
         assert!(!is_newer_version("1.13.14", "1.12.9"));
         assert!(is_newer_version("v1.11.0", "v1.12.1"));
+        assert!(!is_newer_version("1.13.0", "1.13.0-beta.1"));
+        assert!(is_newer_version("1.13.0-beta.1", "1.13.0-rc.1"));
+        assert!(is_newer_version("1.13.0-rc.1", "1.13.0"));
+        assert!(!is_newer_version("1.13.0-rc.2", "1.13.0-rc.1"));
     }
 
     #[test]

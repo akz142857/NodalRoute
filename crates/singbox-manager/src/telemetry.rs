@@ -123,13 +123,6 @@ fn parse_metric(stream: Stream, bytes: &[u8]) -> Option<TelemetryEvent> {
 /// memory behind logs. The orchestrator aborts these tasks on kernel detach.
 pub type LogObserver = Box<dyn FnMut(&str) + Send>;
 
-pub fn spawn_ws_telemetry(
-    client: &ClashApiClient,
-    tx: broadcast::Sender<TelemetryEvent>,
-) -> Vec<tokio::task::JoinHandle<()>> {
-    spawn_observed_telemetry(client, tx, None)
-}
-
 /// A privileged session has a separate lifetime. Its logs stay private.
 pub fn observe_only(
     client: &ClashApiClient,

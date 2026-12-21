@@ -61,8 +61,15 @@ process.stdout.write(outJson);
 
     let node_bin = resolve_node_binary()?;
 
-    let mut child = Command::new(node_bin)
-        .env_clear()
+    let mut cmd = Command::new(node_bin);
+    cmd.env_clear();
+    #[cfg(windows)]
+    for key in ["SystemRoot", "WINDIR"] {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    let mut child = cmd
         .args(["--permission", "--max-old-space-size=256", "-e", runner])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -170,14 +177,16 @@ fn io_error(message: &str, error: std::io::Error) -> RouteError {
 fn resolve_node_binary() -> RouteResult<PathBuf> {
     static NODE_BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
     let cached = NODE_BIN.get_or_init(|| {
+        let exe = if cfg!(windows) { "node.exe" } else { "node" };
         if let Some(paths) = std::env::var_os("PATH") {
             for dir in std::env::split_paths(&paths) {
-                let cand = dir.join("node");
+                let cand = dir.join(exe);
                 if cand.is_file() {
                     return Some(cand);
                 }
             }
         }
+        #[cfg(not(windows))]
         for fixed in [
             "/opt/homebrew/bin/node",
             "/usr/local/bin/node",

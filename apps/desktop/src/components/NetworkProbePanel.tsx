@@ -26,6 +26,7 @@ import {
   Zap,
 } from "lucide-react";
 import { api, formatBytes, formatError, maskIp, maskNodeName } from "../api";
+import { scrubIpAddresses } from "../ipPrivacy";
 import { useEvalState } from "../evalStore";
 import { EvalControlBar } from "./EvalControlBar";
 import type { AiServiceId } from "./AiServiceDetailView";
@@ -222,7 +223,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
 
   const jumpToIpIntel = (ip: string) => {
     setSection("intel");
-    setIntelQuery(ip);
+    setIntelQuery(hideIp ? maskIp(ip, true) : ip);
     setIntelMode("ip");
     runIpIntel(ip);
   };
@@ -880,7 +881,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
                   </div>
                   <ul className="mt-3 space-y-1 text-[11.5px] text-[var(--ds-text-secondary)]">
                     {aiReport.network_reasons.map((r, i) => (
-                      <li key={i}>• {r}</li>
+                      <li key={i}>• {statusLabel(r)}</li>
                     ))}
                   </ul>
                 </div>
@@ -1081,7 +1082,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
                       {svc.score_reasons.length > 0 && (
                         <div className="mt-2.5 space-y-0.5 border-t border-[var(--ds-separator)] pt-2 text-[10.5px] text-[var(--ds-text-secondary)]">
                           {svc.score_reasons.map((r, i) => (
-                            <div key={i}>• {r}</div>
+                            <div key={i}>• {statusLabel(r)}</div>
                           ))}
                         </div>
                       )}
@@ -1741,7 +1742,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
                     RDAP · {rdapReport.kind}
                   </span>
                   <span className="mono text-[14px] font-semibold">
-                    {rdapReport.name ?? rdapReport.query}
+                    {scrubIpAddresses(rdapReport.name ?? rdapReport.query, hideIp)}
                   </span>
                 </div>
                 <div className="flex gap-2">
@@ -1770,7 +1771,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
                 <div className="rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-surface)]/75 p-2.5">
                   <div className="text-[10.5px] text-[var(--ds-text-secondary)]">Handle / CIDR</div>
                   <div className="mono mt-0.5 font-medium">
-                    {rdapReport.cidr ?? rdapReport.handle ?? "-"}
+                    {scrubIpAddresses(rdapReport.cidr ?? rdapReport.handle ?? "-", hideIp)}
                   </div>
                 </div>
                 <div className="rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-surface)]/75 p-2.5">
@@ -1827,7 +1828,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
 
               {showRawRdap && (
                 <pre className="mono max-h-80 overflow-auto rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-surface)] p-3 text-[11px]">
-                  {rdapReport.raw_json}
+                  {scrubIpAddresses(rdapReport.raw_json, hideIp)}
                 </pre>
               )}
             </div>

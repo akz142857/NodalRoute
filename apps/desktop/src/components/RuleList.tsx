@@ -1,17 +1,25 @@
 import { tr, useLanguage } from "../interface";
-import { memo, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { RuleProvenance } from "../types";
 import { formatOrigin } from "../api";
 
 const PAGE_SIZE = 100;
 
-export const RuleList = memo(function RuleList({ rules, loading = false, renderRow }: {
+export const RuleList = memo(function RuleList({ rules, loading = false, renderRow, resetKey }: {
   rules: RuleProvenance[];
   loading?: boolean;
   renderRow?: (rule: RuleProvenance) => React.ReactNode;
+  resetKey?: string;
 }) {
   useLanguage();
   const [page, setPage] = useState(0);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    setPage(0);
+  }, [resetKey]);
+  useLayoutEffect(() => {
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+  }, [resetKey, page]);
   const last = Math.max(0, Math.ceil(rules.length / PAGE_SIZE) - 1);
   const current = Math.min(page, last);
   const start = current * PAGE_SIZE;
@@ -27,7 +35,7 @@ export const RuleList = memo(function RuleList({ rules, loading = false, renderR
             onClick={() => setPage(current + 1)}>{tr("下一页")}</button>
         </div>
       )}
-      <div key={current} className={renderRow ? "act-scroll" : "max-h-[32rem] divide-y divide-[var(--ds-separator)] overflow-auto"}>
+      <div ref={scrollRef} className={renderRow ? "act-scroll" : "max-h-[32rem] divide-y divide-[var(--ds-separator)] overflow-auto"}>
         {rules.slice(start, end).map(r => renderRow ? renderRow(r) : (
           <div key={r.index} className="flex items-center justify-between gap-3 px-3.5 py-2 hover:bg-[var(--ds-row-hover)]">
             <div className="mono min-w-0 flex-1 truncate">

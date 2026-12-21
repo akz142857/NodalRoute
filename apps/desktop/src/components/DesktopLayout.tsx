@@ -43,7 +43,7 @@ export function DesktopLayout({ children }: { children: ReactNode }) {
       style={{ "--sidebar-width": width + "px" } as CSSProperties}>
       <div role="separator" aria-orientation="vertical" tabIndex={0}
         aria-label={tr("调整侧栏宽度")} title={tr("拖动调整侧栏宽度，双击恢复默认宽度")}
-        aria-valuenow={width} aria-valuemin={min} aria-valuemax={max}
+        aria-valuenow={width} aria-valuemin={min} aria-valuemax={Math.max(min, max)}
         className="sidebar-resizer"
         onPointerDown={e => {
           if (!e.isPrimary || e.button !== 0) return;

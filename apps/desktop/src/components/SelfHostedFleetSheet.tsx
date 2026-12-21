@@ -38,9 +38,11 @@ import { ConfirmSheet } from "./ConfirmSheet";
 import { AppleSheet } from "./AppleSheet";
 import type { SelfHostedSheetTab } from "./SelfHostedNodeSheet";
 import { InlineBanner, StatusPill, type BadgeTone } from "./SelfHostedUi";
+import { maskIp, maskNodeName, scrubIpAddresses } from "../ipPrivacy";
 
 interface Props {
   open: boolean;
+  hideIp?: boolean;
   candidates: string[];
   activeProfileId: string | null;
   onRemoved: () => void;
@@ -88,6 +90,7 @@ function versionPillClass(cmp: RemoteVersionComparison): string {
 
 export const SelfHostedFleetSheet: React.FC<Props> = ({
   open,
+  hideIp = false,
   candidates, activeProfileId, onRemoved,
   onClose,
   onLocateNode,
@@ -457,8 +460,8 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
                     <Server className="h-4 w-4 shrink-0 text-[var(--ds-accent)]" />
                     <span className="mono truncate text-[12.5px] font-semibold">
                       {group.hasSsh
-                        ? `SSH ${group.sshLabel}`
-                        : tr("未绑定 SSH · {0}", group.items[0]?.binding.endpoint.server ?? "")}
+                        ? `SSH ${scrubIpAddresses(group.sshLabel ?? "", hideIp)}`
+                        : tr("未绑定 SSH · {0}", maskNodeName(group.items[0]?.binding.endpoint.server ?? "", hideIp))}
                     </span>
                     <StatusPill tone={gHealth.tone}>{gHealth.label}</StatusPill>
                     {group.versions.map((ver) => (
@@ -508,7 +511,7 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
                           <div className="min-w-0 flex-1 space-y-1">
                             <div className="flex flex-wrap items-center gap-1.5">
                               <span className="truncate text-[13px] font-semibold">
-                                {displayTag}
+                                {maskNodeName(displayTag, hideIp)}
                               </span>
                               <StatusPill tone={hMeta.tone}>
                                 {rowBusy ? tr("巡检中…") : hMeta.label}
@@ -528,7 +531,7 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
                               </span>
                               <span className="mono rounded-md bg-[var(--ds-control-bg)] px-1.5 py-0.5 text-[10px] text-[var(--ds-text-secondary)]">
                                 {item.binding.endpoint.protocol.toUpperCase()} ·{" "}
-                                {item.binding.endpoint.server}:{item.binding.endpoint.server_port}
+                                {maskIp(item.binding.endpoint.server, hideIp)}:{item.binding.endpoint.server_port}
                               </span>
                               {item.installed_version && (
                                 <span
@@ -809,7 +812,7 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
             onClick={() => { if (activeProfileId) { setAdding(false); onOpenNodeManage(activeProfileId, n); } }}>{n}</button>)}
       </AppleSheet>}
       {forget && <ConfirmSheet title={tr("移除本地绑定")} action={tr("移除本地绑定")} onCancel={() => setForget(null)}
-        message={tr("将移除 {0} 的 SSH 配置、证书指纹和巡检记录，不修改服务器。", forget.profile_name + " · " + forget.binding.last_node_tag + " · " + forget.binding.endpoint.server)}
+        message={tr("将移除 {0} 的 SSH 配置、证书指纹和巡检记录，不修改服务器。", forget.profile_name + " · " + maskNodeName(forget.binding.last_node_tag, hideIp) + " · " + maskIp(forget.binding.endpoint.server, hideIp))}
         onConfirm={async () => {
           await api.forgetMissingSelfHostedNode(forget.binding.id);
           await refreshSelfHostedFleet();

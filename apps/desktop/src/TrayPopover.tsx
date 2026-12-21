@@ -387,22 +387,12 @@ export const TrayPopover: React.FC = () => {
 
         {/* Core 5-Pillar Live Score Bento (Network + Claude / GPT / Gemini / Antigravity) */}
         <div className="hig-card overflow-hidden rounded-2xl">
-          <div
-            role="button"
-            tabIndex={0}
-            onClick={() => api.showMainWindow("diagnostics")}
-            onKeyDown={(e) => {
-              if (e.target !== e.currentTarget || e.nativeEvent.isComposing || e.keyCode === 229) {
-                return;
-              }
-              if (e.key === "Enter" || e.key === " ") {
-                e.preventDefault();
-                api.showMainWindow("diagnostics");
-              }
-            }}
-            className="hig-row-btn flex items-center justify-between gap-2 px-3.5 py-2.5"
-          >
-            <div className="min-w-0">
+          <div className="hig-row-btn flex items-center justify-between gap-2 px-3.5 py-2.5">
+            <button
+              type="button"
+              onClick={() => api.showMainWindow("diagnostics")}
+              className="min-w-0 flex-1 text-left"
+            >
               <div className="flex items-center gap-2 text-[12px] font-semibold">
                 <span className="truncate">{tr("出口网络综合")}</span>
                 <span
@@ -423,7 +413,7 @@ export const TrayPopover: React.FC = () => {
                     ? tr("实测双出口与 AI 就绪度...")
                     : tr("点击刷新核心网络评分")}
               </div>
-            </div>
+            </button>
             <button
               type="button"
               onClick={handleRefreshAi}
@@ -486,14 +476,16 @@ export const TrayPopover: React.FC = () => {
 
         <div className="flex items-center justify-between px-0.5 text-[11px] text-[var(--ds-text-secondary)]">
           <div className="flex items-center gap-3">
-            <button
-              type="button"
-              onClick={() => api.showMainWindow("local")}
-              className="inline-flex items-center gap-1 hover:text-[var(--ds-text-primary)]"
-            >
-              <Radar className="h-3 w-3" />
-              {tr("本地网络")}
-            </button>
+            {!isWindows && (
+              <button
+                type="button"
+                onClick={() => api.showMainWindow("local")}
+                className="inline-flex items-center gap-1 hover:text-[var(--ds-text-primary)]"
+              >
+                <Radar className="h-3 w-3" />
+                {tr("本地网络")}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => api.openDataDir().catch(() => {})}

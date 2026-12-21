@@ -1819,10 +1819,18 @@ fn main() {
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     };
+                    let main_visible = tel_handle
+                        .get_webview_window("main")
+                        .and_then(|w| w.is_visible().ok())
+                        .unwrap_or(false);
                     if evt.is_log_batch() {
-                        let _ = tel_handle.emit_to("main", "nodalroute://core-logs", evt);
+                        if main_visible {
+                            let _ = tel_handle.emit_to("main", "nodalroute://core-logs", evt);
+                        }
                     } else {
-                        let _ = tel_handle.emit_to("main", "nodalroute://telemetry", &evt);
+                        if main_visible {
+                            let _ = tel_handle.emit_to("main", "nodalroute://telemetry", &evt);
+                        }
                         if tel_reg.is_popover_visible() {
                             let _ = tel_handle.emit_to(
                                 tray::TRAY_POPOVER_LABEL,

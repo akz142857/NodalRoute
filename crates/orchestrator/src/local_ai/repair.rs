@@ -51,6 +51,20 @@ pub(super) fn require_review(paths: &VaultPaths) {
 fn clear(paths: &VaultPaths) -> Result<()> {
     std::fs::remove_file(journal(paths)).map_err(|_| "recovery_pending")
 }
+/// Normalize disk-loaded settings identically to `Orchestrator::open_with_paths`
+/// so upgraded or pin-synced vaults never spuriously fail digest checks.
+fn load_normalized_settings(
+    paths: &VaultPaths,
+    mem: &AppSettings,
+) -> Result<AppSettings> {
+    let mut disk: AppSettings =
+        vault::load_json_or_default(&paths.settings_file).map_err(|_| "storage")?;
+    disk.link_monitor_enabled
+        .get_or_insert(disk.auto_eval_interval_mins > 0);
+    disk.local_trusted_cert_pins = mem.local_trusted_cert_pins.clone();
+    Ok(disk)
+}
+
 // No previous controller survives a process restart with provable ownership.
 // Restore only our exact settings image. Never blindly replay selector PUTs.
 pub(crate) fn reconcile(d: &mut OrchestratorData) -> Result<()> {
@@ -70,8 +84,7 @@ pub(crate) fn reconcile(d: &mut OrchestratorData) -> Result<()> {
     {
         return Err("recovery_pending");
     }
-    let disk: AppSettings =
-        vault::load_json_or_default(&d.paths.settings_file).map_err(|_| "storage")?;
+    let disk = load_normalized_settings(&d.paths, &d.state.settings)?;
     if digest(&disk) == r.old {
         return clear(&d.paths);
     }
@@ -82,8 +95,7 @@ pub(crate) fn reconcile(d: &mut OrchestratorData) -> Result<()> {
     clear(&d.paths)
 }
 fn restore_setting(d: &mut OrchestratorData, rule: &str, new: &str, old: &str) -> Result<()> {
-    let disk: AppSettings =
-        vault::load_json_or_default(&d.paths.settings_file).map_err(|_| "storage")?;
+    let disk = load_normalized_settings(&d.paths, &d.state.settings)?;
     if digest(&disk) != new || digest(&d.state.settings) != new {
         return Err("stale");
     }
@@ -99,8 +111,7 @@ fn restore_setting(d: &mut OrchestratorData, rule: &str, new: &str, old: &str) -
     }
     d.edit_settings(move |s| *s = restored)
         .map_err(|_| "storage")?;
-    let disk: AppSettings =
-        vault::load_json_or_default(&d.paths.settings_file).map_err(|_| "storage")?;
+    let disk = load_normalized_settings(&d.paths, &d.state.settings)?;
     if digest(&disk) != old {
         return Err("storage");
     }
@@ -322,9 +333,10 @@ impl AppReload {
             || d.config_revision != self.revision
             || fingerprint(doc(&k.config_path).map_err(|_| chain::stale())?) != self.before
             || fingerprint(doc(path).map_err(|_| chain::stale())?) != self.after
-            || digest(vault::load_json_or_default::<AppSettings>(
-                &d.paths.settings_file,
-            )?) != self.old
+            || digest(
+                load_normalized_settings(&d.paths, &d.state.settings)
+                    .map_err(|_| chain::stale())?,
+            ) != self.old
         {
             return Err(chain::stale());
         }

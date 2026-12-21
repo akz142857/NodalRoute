@@ -10,8 +10,8 @@ export function isInventory(group: ProxyGroupInfo) {
   return group.name === "GLOBAL" && group.type.toLowerCase() === "fallback";
 }
 
-export function isProxyNode(type: string) {
-  return !["direct", "reject", "block", "dns"].includes(type.toLowerCase());
+export function isProxyNode(type?: string | null) {
+  return typeof type === "string" && !["direct", "reject", "block", "dns"].includes(type.toLowerCase());
 }
 
 // Offline previews have no controller. Fold only generated parent/child

@@ -51,33 +51,33 @@ impl Detours {
     }
 }
 
-fn group_contains(
+fn reaches_node(
     outbounds: &[Value],
     by_tag: &HashMap<String, usize>,
-    group_idx: usize,
-    target: &str,
+    start_idx: usize,
+    target_idx: usize,
 ) -> bool {
-    let mut stack = vec![group_idx];
+    let mut stack = vec![start_idx];
     let mut visited = vec![false; outbounds.len()];
     while let Some(cur) = stack.pop() {
+        if cur == target_idx {
+            return true;
+        }
         if visited[cur] {
             continue;
         }
         visited[cur] = true;
         if let Some(members) = outbounds[cur].get("outbounds").and_then(Value::as_array) {
             for m in members.iter().filter_map(Value::as_str) {
-                if m == target {
-                    return true;
-                }
-                if let Some(&idx) = by_tag.get(m)
-                    && matches!(
-                        outbounds[idx].get("type").and_then(Value::as_str),
-                        Some("selector" | "urltest")
-                    )
-                {
+                if let Some(&idx) = by_tag.get(m) {
                     stack.push(idx);
                 }
             }
+        }
+        if let Some(detour) = outbounds[cur].get("detour").and_then(Value::as_str)
+            && let Some(&idx) = by_tag.get(detour)
+        {
+            stack.push(idx);
         }
     }
     false
@@ -113,7 +113,7 @@ pub(super) fn apply(outbounds: &mut [Value], rules: &[ChainProxyRule]) {
             continue;
         }
         if matches!(transit_ty, Some("selector" | "urltest"))
-            && group_contains(outbounds, &by_tag, to, landing)
+            && reaches_node(outbounds, &by_tag, to, from)
         {
             continue;
         }
@@ -192,8 +192,16 @@ pub fn chain_references(doc: &Value) -> ChainReferences<'_> {
     {
         refs.entry(tag).or_default().insert(ROUTE_REF);
     }
-    collect(&doc["route"], ROUTE_REF, &mut refs);
-    collect(&doc["route"]["rule_set"], "rule_set", &mut refs);
+    if let Some(route) = doc["route"].as_object() {
+        for (key, value) in route {
+            let label = if key == "rule_set" {
+                "rule_set"
+            } else {
+                ROUTE_REF
+            };
+            collect(value, label, &mut refs);
+        }
+    }
     for key in [
         "dns",
         "endpoints",
@@ -239,19 +247,12 @@ pub(super) fn applied(doc: &Value, landing: &str, transit: &str) -> bool {
 /// other dialers and nested groups, even for members not selected right now.
 /// An empty landing checks the selector alone (unchanged native detour).
 pub fn chain_consumers(doc: &Value, landing: &str, group: &str) -> Vec<String> {
-    use std::collections::{BTreeSet, HashSet};
-    let mut conflicts = BTreeSet::new();
-    if group.is_empty()
-        || node(doc, group).is_none_or(|n| {
-            n["type"] != "selector"
-                || (!landing.is_empty()
-                    && !n["outbounds"]
-                        .as_array()
-                        .is_some_and(|a| a.iter().any(|v| v == landing)))
-        })
-    {
-        conflicts.insert("目标组不包含该落地".to_owned());
-    }
+    let refs = chain_references(doc);
+    let parents = outbound_parents(doc);
+    chain_consumers_indexed(doc, landing, group, &parents, &refs)
+}
+
+pub(super) fn outbound_parents(doc: &Value) -> HashMap<&str, Vec<&str>> {
     let mut parents: HashMap<&str, Vec<&str>> = HashMap::new();
     for ob in doc["outbounds"].as_array().into_iter().flatten() {
         for edge in ob["outbounds"]
@@ -268,7 +269,29 @@ pub fn chain_consumers(doc: &Value, landing: &str, group: &str) -> Vec<String> {
             }
         }
     }
-    let refs = chain_references(doc);
+    parents
+}
+
+pub(super) fn chain_consumers_indexed(
+    doc: &Value,
+    landing: &str,
+    group: &str,
+    parents: &HashMap<&str, Vec<&str>>,
+    refs: &ChainReferences<'_>,
+) -> Vec<String> {
+    use std::collections::{BTreeSet, HashSet};
+    let mut conflicts = BTreeSet::new();
+    if group.is_empty()
+        || node(doc, group).is_none_or(|n| {
+            n["type"] != "selector"
+                || (!landing.is_empty()
+                    && !n["outbounds"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|v| v == landing)))
+        })
+    {
+        conflicts.insert("目标组不包含该落地".to_owned());
+    }
     let mut pending = vec![group];
     if !landing.is_empty() {
         pending.push(landing);

@@ -445,27 +445,44 @@ impl Orchestrator {
         self.data.write().await.exit.lease = Some(lease);
         let app = self.clone();
         tokio::spawn(async move {
+            let mut backoff_secs = 1u64;
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
                 {
                     let data = app.data.read().await;
                     if data.exit.lease != Some(lease) {
+                        break;
+                    }
+                    if data.active_kernel.is_none()
+                        && matches!(data.snapshot.tun, TunState::Disabled)
+                    {
                         break;
                     }
                     if Utc::now() < until
                         && start.elapsed().as_secs() < LEASE_SECONDS as u64
                         && !data.exit.uncertain
                     {
+                        backoff_secs = 1;
                         continue;
                     }
                 }
                 let _op = app.op_lock.lock().await;
-                if app.data.read().await.exit.lease != Some(lease) {
-                    break;
+                {
+                    let mut data = app.data.write().await;
+                    if data.exit.lease != Some(lease) {
+                        break;
+                    }
+                    if data.active_kernel.is_none()
+                        && matches!(data.snapshot.tun, TunState::Disabled)
+                    {
+                        data.exit.lease = None;
+                        break;
+                    }
                 }
                 if app.revoke_exit_locked().await.is_ok() {
                     break;
                 }
+                backoff_secs = (backoff_secs * 2).min(15);
             }
         });
         if client.set_named_mode(&alias).await.is_err() {

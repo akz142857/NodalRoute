@@ -73,8 +73,15 @@ export function connectionRule(raw: string) {
   return label ? tr(label) + (action?.startsWith("route(") ? " · " + action.slice(6, -1) : "") : raw || "—";
 }
 
+const ruleDescCache = new Map<string, string>();
+const MAX_RULE_DESC_CACHE = 2000;
+
 export function describeRule(raw: string) {
   if (!raw.trimStart().startsWith("{")) return raw;
+  const cacheKey = `${tr("路由")}\0${raw}`;
+  const cached = ruleDescCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+  let described = raw;
   try {
     const rule = JSON.parse(raw);
     const action = rule.outbound || rule.server || rule.action;
@@ -93,10 +100,16 @@ export function describeRule(raw: string) {
       return [typeof value === "object" ? label : label + " " + value];
     });
     const condition = (rule.invert ? tr("取反 · ") : "") + tests.join(" · ");
-    return [condition, result].filter(Boolean).join(" → ") || raw;
+    described = [condition, result].filter(Boolean).join(" → ") || raw;
   } catch {
-    return raw;
+    described = raw;
   }
+  if (ruleDescCache.size >= MAX_RULE_DESC_CACHE) {
+    const oldest = ruleDescCache.keys().next().value;
+    if (oldest !== undefined) ruleDescCache.delete(oldest);
+  }
+  ruleDescCache.set(cacheKey, described);
+  return described;
 }
 
 export function RawRule({ value }: { value: string }) {

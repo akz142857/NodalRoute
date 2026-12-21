@@ -13,7 +13,9 @@ let experience = resolveExperience(null);
 const appearanceKey = "nodalroute.appearance";
 const languageKey = "nodalroute.language";
 const system = window.matchMedia("(prefers-color-scheme: dark)");
-const listeners = new Set<() => void>();
+const languageListeners = new Set<() => void>();
+const appearanceListeners = new Set<() => void>();
+const experienceListeners = new Set<() => void>();
 let nativeDark: boolean | undefined;
 let appearance: Appearance = "system";
 let language: Language = "zh-CN";
@@ -21,17 +23,26 @@ let englishDict: EnglishDict | null = null;
 let englishLoadPromise: Promise<void> | null = null;
 let langVersion = 0;
 
-function notifyAll() {
-  langVersion++;
-  for (const notify of listeners) notify();
+function emitSet(set: Set<() => void>) {
+  for (const notify of set) notify();
 }
 
-function ensureEnglishLoaded() {
-  if (englishDict || englishLoadPromise) return;
+function notifyLanguage() {
+  langVersion++;
+  emitSet(languageListeners);
+}
+
+export function getEnglishDict(): EnglishDict | null {
+  return englishDict;
+}
+
+export function ensureEnglishLoaded(): Promise<void> {
+  if (englishDict) return Promise.resolve();
+  if (englishLoadPromise) return englishLoadPromise;
   englishLoadPromise = import("./en")
     .then(mod => {
       englishDict = mod.english;
-      if (language === "en") notifyAll();
+      if (language === "en") notifyLanguage();
     })
     .catch(err => {
       console.warn("Unable to load English locale bundle", err);
@@ -39,26 +50,33 @@ function ensureEnglishLoaded() {
     .finally(() => {
       englishLoadPromise = null;
     });
+  return englishLoadPromise;
 }
 
-function subscribe(notify: () => void) {
-  listeners.add(notify);
-  return () => { listeners.delete(notify); };
+function makeSubscribe(set: Set<() => void>) {
+  return (notify: () => void) => {
+    set.add(notify);
+    return () => { set.delete(notify); };
+  };
 }
+
+const subscribeLanguage = makeSubscribe(languageListeners);
+const subscribeAppearance = makeSubscribe(appearanceListeners);
+const subscribeExperience = makeSubscribe(experienceListeners);
 
 export function useLanguage() {
-  useSyncExternalStore(subscribe, () => langVersion);
+  useSyncExternalStore(subscribeLanguage, () => langVersion);
   return language;
 }
 
 export function getExperience() { return experience; }
 
 export function useExperience() {
-  return useSyncExternalStore(subscribe, getExperience);
+  return useSyncExternalStore(subscribeExperience, getExperience);
 }
 
 export function useAppearance() {
-  return useSyncExternalStore(subscribe, () => appearance);
+  return useSyncExternalStore(subscribeAppearance, () => appearance);
 }
 
 // Only authored UI strings enter this catalog. Interpolate values after lookup
@@ -94,30 +112,36 @@ function applyTheme() {
   document.documentElement.classList.toggle("dark", dark);
 }
 
-function apply(theme: string | null, locale: string | null, mode: string | null, initial = false) {
+function apply(theme: string | null, locale: string | null, mode: string | null, initial = false): Promise<void> | void {
   const nextTheme = theme === "dark" || theme === "light" ? theme : "system";
   const nextLocale = locale === "en" ? "en" : "zh-CN";
-  if (nextLocale === "en") ensureEnglishLoaded();
+  const loadPromise = nextLocale === "en" ? ensureEnglishLoaded() : undefined;
   const nextExperience = resolveExperience(mode);
-  const nativeChanged = initial || appearance !== nextTheme || language !== nextLocale;
-  if (!nativeChanged && experience === nextExperience) return;
+  const themeChanged = appearance !== nextTheme;
+  const localeChanged = language !== nextLocale;
+  const expChanged = experience !== nextExperience;
+  const nativeChanged = initial || themeChanged || localeChanged;
+  if (!nativeChanged && !expChanged) return loadPromise;
   experience = nextExperience;
   appearance = nextTheme;
   language = nextLocale;
   document.documentElement.lang = language;
   applyTheme();
-  notifyAll();
+  if (localeChanged || initial) notifyLanguage();
+  if (themeChanged || initial) emitSet(appearanceListeners);
+  if (expChanged || initial) emitSet(experienceListeners);
   if (nativeChanged && isTauri() && new URLSearchParams(location.search).get("window") !== "tray") {
     void invoke("set_interface_preferences", { appearance, english: language === "en" })
       .catch(error => console.warn("Unable to update native appearance", error));
   }
+  return loadPromise;
 }
 
-function restore(initial = false) {
+function restore(initial = false): Promise<void> | void {
   try {
-    apply(localStorage.getItem(appearanceKey), localStorage.getItem(languageKey), localStorage.getItem(experienceKey), initial);
+    return apply(localStorage.getItem(appearanceKey), localStorage.getItem(languageKey), localStorage.getItem(experienceKey), initial);
   } catch {
-    if (initial) apply(null, null, null, true);
+    if (initial) return apply(null, null, null, true);
   }
 }
 
@@ -135,18 +159,19 @@ export function setExperience(value: string) { update(experienceKey, resolveExpe
 export function setAppearance(value: string) { update(appearanceKey, value); }
 export function setLanguage(value: string) { update(languageKey, value); }
 
-export function initializeInterface() {
+export function initializeInterface(): Promise<void> {
   if (isTauri()) {
     void listen<boolean>("nodalroute://system-dark", ({ payload }) => {
       nativeDark = payload;
       applyTheme();
     }).catch(error => console.warn("Using WebView color scheme", error));
   }
-  restore(true);
+  const pending = restore(true);
   system.addEventListener("change", applyTheme);
   window.addEventListener("storage", event => {
-    if (event.key === null || event.key === appearanceKey || event.key === languageKey || event.key === experienceKey) restore();
+    if (event.key === null || event.key === appearanceKey || event.key === languageKey || event.key === experienceKey) void restore();
   });
+  return pending ?? Promise.resolve();
 }
 
 export function formatCompilationWarning(entry: string): string {

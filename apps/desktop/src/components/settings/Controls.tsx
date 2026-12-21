@@ -61,7 +61,7 @@ export function ConfirmAction({ label, message, onConfirm, disabled }: {
   return (
     <>
       <button className="pref-button pref-danger" disabled={disabled} onClick={() => setOpen(true)}>{label}…</button>
-      {open && <ConfirmSheet title={label + "？"} message={message} action={label}
+      {open && <ConfirmSheet title={tr("{0}？", label)} message={message} action={label}
         onCancel={() => setOpen(false)} onConfirm={onConfirm} />}
     </>
   );

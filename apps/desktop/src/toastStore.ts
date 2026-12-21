@@ -255,3 +255,7 @@ function getSnapshot(): ToastState {
 export function useToastStore(): ToastState {
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
+
+export function useToastHistory(): ToastHistoryItem[] {
+  return useSyncExternalStore(subscribe, () => state.history, () => state.history);
+}

@@ -293,6 +293,26 @@ export function disposeEvalStore() {
   initialized = false;
 }
 
+let exitInputsSnapshot = {
+  report: state.report,
+  routeKey: state.routeKey,
+  lastError: state.lastError,
+};
+
+function syncExitInputs() {
+  if (
+    exitInputsSnapshot.report !== state.report ||
+    exitInputsSnapshot.routeKey !== state.routeKey ||
+    exitInputsSnapshot.lastError !== state.lastError
+  ) {
+    exitInputsSnapshot = {
+      report: state.report,
+      routeKey: state.routeKey,
+      lastError: state.lastError,
+    };
+  }
+}
+
 function subscribe(cb: () => void) {
   listeners.add(cb);
   return () => {
@@ -306,6 +326,13 @@ function getSnapshot(): GlobalEvalState {
 
 export function useEvalState(): GlobalEvalState {
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+export function useEvalExitInputs() {
+  return useSyncExternalStore(subscribe, () => {
+    syncExitInputs();
+    return exitInputsSnapshot;
+  });
 }
 
 // A large proxy grid only needs to refresh when the route changes.

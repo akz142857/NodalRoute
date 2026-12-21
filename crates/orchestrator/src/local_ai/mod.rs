@@ -108,6 +108,7 @@ struct State {
     last_check: Option<Instant>,
     last_compile: Option<Instant>,
     rate: Option<(Instant, u32)>,
+    unauth_rate: Option<(Instant, u32)>,
     failure: Option<&'static str>,
 }
 impl State {
@@ -215,6 +216,17 @@ impl State {
     }
     fn rate(&mut self) -> Result<()> {
         let r = self.rate.get_or_insert((Instant::now(), 0));
+        if r.0.elapsed() >= Duration::from_secs(10) {
+            *r = (Instant::now(), 0)
+        }
+        r.1 += 1;
+        if r.1 > 60 {
+            return Err("rate_limited");
+        }
+        Ok(())
+    }
+    fn unauth_rate(&mut self) -> Result<()> {
+        let r = self.unauth_rate.get_or_insert((Instant::now(), 0));
         if r.0.elapsed() >= Duration::from_secs(10) {
             *r = (Instant::now(), 0)
         }

@@ -301,7 +301,7 @@ export const OverridesPage: React.FC<Props> = React.memo(({
   const [visualScope, setVisualScope] = useState<"global" | "profile">("global");
 
   // Advanced Code / Script Editor state
-  const [ovName, setOvName] = useState(tr("自定义高级规则"));
+  const [ovName, setOvName] = useState("");
   const [ovScope, setOvScope] = useState<"global" | "profile">("global");
   const [ovKind, setOvKind] = useState<"yaml_patch" | "json_patch" | "js_script">("yaml_patch");
   const [ovContent, setOvContent] = useState(
@@ -1397,7 +1397,7 @@ export const OverridesPage: React.FC<Props> = React.memo(({
         <div className="space-y-3">
           <div className="flex items-center gap-2">
             <input
-              autoFocus
+              data-initial-focus=""
               value={remoteUrl}
               onChange={(e) => setRemoteUrl(e.target.value)}
               onKeyDown={(e) => {
@@ -1464,7 +1464,7 @@ export const OverridesPage: React.FC<Props> = React.memo(({
         <label className="block space-y-1.5 text-[12px]">
           <span className="font-medium text-[var(--ds-text-secondary)]">{tr("Clash Party 数据目录路径")}</span>
           <input
-            autoFocus
+            data-initial-focus=""
             value={cpDir}
             onChange={(e) => setCpDir(e.target.value)}
             onKeyDown={(e) => {

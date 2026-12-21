@@ -28,7 +28,8 @@ import type {
   StealthAuditReport,
   TailscaleStatusReport,
 } from "../types";
-import { formatBytes, maskIp } from "../api";
+import { formatBytes, maskIp, maskNodeName } from "../api";
+import { useActivityConnectionCount } from "../activityStore";
 import { proxyChangeSummary, routingModes, runningSession, runtimeTitle, serviceStatus, tailscaleStateLabel, telemetrySession, tunWarning } from "../runtime";
 import { summarizeLink, timingAdvice } from "../quality";
 import { useMemoryBytes } from "../telemetryStore";
@@ -92,6 +93,11 @@ const OverviewMemoryTag: React.FC = React.memo(() => {
   const memoryBytes = useMemoryBytes();
   if (memoryBytes <= 0) return null;
   return <>{tr(" · 内存 ")}{formatBytes(memoryBytes)}</>;
+});
+
+const OverviewTrafficSlot: React.FC<{ visible: boolean }> = React.memo(({ visible }) => {
+  const connCount = useActivityConnectionCount();
+  return <OverviewTraffic visible={visible} connections={connCount} />;
 });
 
 const ScoreRing: React.FC<{ score: number | null; size?: number; strokeWidth?: number }> = ({
@@ -162,7 +168,6 @@ interface Props {
   windowVisible: boolean;
   snapshot: RuntimeSnapshot;
   profiles: ProfileMeta[];
-  connCount: number;
   busy: boolean;
   downloadingKernel: boolean;
   hideIp: boolean;
@@ -193,7 +198,6 @@ export const OverviewPage: React.FC<Props> = React.memo(({
   windowVisible,
   snapshot,
   profiles,
-  connCount,
   busy,
   downloadingKernel,
   hideIp,
@@ -377,7 +381,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
             ))}
           </div>
 
-          <OverviewTraffic visible={animate && snapshot.tun_issue !== "identity"} connections={connCount} key={telemetrySession(snapshot)} />
+          <OverviewTrafficSlot visible={animate && snapshot.tun_issue !== "identity"} key={telemetrySession(snapshot)} />
         </div>
       </article>
 
@@ -389,7 +393,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
           <summary className="cursor-pointer font-medium">{title}</summary>
           <ul className="mt-2 max-h-36 space-y-1 overflow-auto">
             {issues.map((issue, idx) => (
-              <li key={`${idx}:${issue}`}>{issue.replace(/ · (.+)$/, (_, reason) => " · " + statusLabel(reason))}</li>
+              <li key={`${idx}:${issue}`}>{maskNodeName(issue.replace(/ · (.+)$/, (_, reason) => " · " + statusLabel(reason)), hideIp)}</li>
             ))}
           </ul>
           <p className="mt-2 text-[12px] text-[var(--ds-text-secondary)]">{retry}</p>

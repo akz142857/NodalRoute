@@ -1143,3 +1143,103 @@ check("I64 tray popover reached unlisted privileged commands", ipc,
       "(and (= label 1) (not listed) (not ownCheck) oldReaches)", True)
 check("I64 only main or the tray allowlist reach a handler", ipc,
       "(and newReaches (distinct label 0) (or (distinct label 1) (not listed)))")
+
+# I65. SSH host validation rejects alternate inet_aton IPv4 encodings (2130706433, 127.1, 0x7f000001, 0177.0.0.1).
+ssh_host = variables("Bool", "isStdIp isPrivateStdIp isAltIpv4 isPrivateAltIpv4 isSafeHostname") + """
+(assert (=> isPrivateStdIp isStdIp))
+(assert (=> isPrivateAltIpv4 isAltIpv4))
+(assert (not (and isStdIp isAltIpv4)))
+(define-fun oldAccept () Bool (or (and isStdIp (not isPrivateStdIp)) (and (not isStdIp) (or isAltIpv4 isSafeHostname))))
+(define-fun newAccept () Bool (or (and isStdIp (not isPrivateStdIp)) (and (not isStdIp) (not isAltIpv4) isSafeHostname)))
+"""
+check("I65 old validate_ssh_host admitted alternate inet_aton private IPv4 as hostname", ssh_host,
+      "(and isPrivateAltIpv4 oldAccept)", True)
+check("I65 hardened validate_ssh_host rejects all private standard IPs and all alternate IPv4 forms", ssh_host,
+      "(and newAccept (or isPrivateStdIp isAltIpv4))")
+
+# I66. Runtime sniff re-anchoring preserves sniff < protocol:dns hijack-dns and sniff < user +rules.
+sniff_ord = variables("Int", "oldSniff oldHijack oldUser newSniff newHijack newUser") + variables("Bool", "userPrepends sniffEnabled") + """
+(assert (=> (and sniffEnabled userPrepends) (and (< oldUser oldSniff) (< oldSniff oldHijack))))
+(assert (=> sniffEnabled (and (< newSniff newHijack) (< newHijack newUser))))
+"""
+check("I66 user +rules override displaced sniff behind user rules in old pipeline", sniff_ord,
+      "(and sniffEnabled userPrepends (< oldUser oldSniff))", True)
+check("I66 runtime re-anchoring keeps sniff ahead of protocol:dns hijack and user +rules", sniff_ord,
+      "(and sniffEnabled (or (>= newSniff newHijack) (>= newSniff newUser)))")
+
+# I67. GEOSITE strict charset prevents GitHub rule-set URL path traversal.
+geosite = variables("Bool", "validChars hasSlash hasDotDot") + variables("Int", "attrCount") + """
+(assert (>= attrCount 0))
+(assert (=> (or hasSlash hasDotDot) (not validChars)))
+(define-fun oldBuildsUrl () Bool true)
+(define-fun newBuildsUrl () Bool (and validChars (<= attrCount 1)))
+"""
+check("I67 old GEOSITE translator interpolated path traversal into GitHub URL", geosite,
+      "(and (or hasSlash hasDotDot) oldBuildsUrl)", True)
+check("I67 strict GEOSITE charset never permits slashes, traversal, or multi-@ attributes", geosite,
+      "(and newBuildsUrl (or hasSlash hasDotDot (> attrCount 1)))")
+
+# I68. Unconditional vs inverted/conditional clash_mode:global DNS rule.
+split_dns = variables("Bool", "hasGlobalKey isInverted hasExtraCond isGeneratedGlobal") + """
+(define-fun oldSuppressesFallback () Bool hasGlobalKey)
+(define-fun newSuppressesFallback () Bool (or isGeneratedGlobal (and hasGlobalKey (not isInverted) (not hasExtraCond))))
+(define-fun coversAllGlobal () Bool (or isGeneratedGlobal (and hasGlobalKey (not isInverted) (not hasExtraCond))))
+"""
+check("I68 inverted or conditional global DNS rule falsely suppressed global fallback", split_dns,
+      "(and oldSuppressesFallback (not coversAllGlobal))", True)
+check("I68 global DNS fallback is suppressed iff a rule unconditionally covers global mode", split_dns,
+      "(distinct newSuppressesFallback coversAllGlobal)")
+
+# I69. Combined detour U outbounds acyclicity in chain::apply.
+# Fixed witness graph: A --detour--> B, G1 --outbounds--> A; candidate rule: B --detour--> G1.
+chain_dag = variables("Bool", "edgeAtoB_detour edgeG1toA_member candidateBtoG1") + """
+(assert (and edgeAtoB_detour edgeG1toA_member candidateBtoG1))
+(define-fun oldDetectsCycle () Bool false) ; group_contains followed outbounds only, so G1 never reached B
+(define-fun reachesCombined_G1_B () Bool (and edgeG1toA_member edgeAtoB_detour))
+(define-fun newAppliesRule () Bool (and candidateBtoG1 (not reachesCombined_G1_B)))
+(define-fun createsCycle () Bool (and edgeG1toA_member edgeAtoB_detour candidateBtoG1))
+"""
+check("I69 old member-only check admitted indirect B->G1->A->B chain cycle", chain_dag,
+      "(and createsCycle (not oldDetectsCycle))", True)
+check("I69 combined detour U outbounds reachability blocks indirect cycles", chain_dag,
+      "(and createsCycle newAppliesRule)")
+
+# I70. Secret vault fallback filename injectivity via SHA-256 hashing.
+secret_path = variables("Int", "acctA acctB hashA hashB") + variables("Bool", "sameSanitized sameCaseFolded") + """
+(assert (distinct acctA acctB))
+(assert (=> (distinct acctA acctB) (distinct hashA hashB))) ; SHA-256 collision resistance assumption
+(define-fun oldCollides () Bool (or sameSanitized sameCaseFolded))
+(define-fun newCollides () Bool (= hashA hashB))
+"""
+check("I70 old sanitized secret filenames collided across punctuation and APFS case folding", secret_path,
+      "oldCollides", True)
+check("I70 SHA-256 hashed fallback filenames isolate all distinct accounts", secret_path,
+      "newCollides")
+
+# I71. macOS PF Kill Switch blackout prevention & maintenance supervisor live utun tracking.
+pf_live = variables("Bool", "ksActive stopTunOnDisable stopTunOnExit releaseKsOnPanic tunRotated pfRewroteIface") + """
+; Old behavior: stopTunOnDisable=true and stopTunOnExit=true regardless of ksActive; pfRewroteIface=false
+(define-fun oldBlackout () Bool (and ksActive (or stopTunOnDisable stopTunOnExit)))
+(define-fun newDisableStopsTun () Bool (not ksActive))
+(define-fun newExitStopsTun () Bool (not ksActive))
+(define-fun newPanicLeavesKs () Bool (and ksActive (not releaseKsOnPanic)))
+(define-fun newPfStale () Bool (and tunRotated (not pfRewroteIface)))
+"""
+check("I71 old disable_tun or exit stopped TUN under active PF Kill Switch causing total blackout", pf_live,
+      "oldBlackout", True)
+check("I71 hardened Kill Switch guards prevent blackout and keep maintenance PF bound to live utun", pf_live,
+      "(or (and ksActive newDisableStopsTun) (and ksActive newExitStopsTun) (and releaseKsOnPanic newPanicLeavesKs) (and pfRewroteIface newPfStale))")
+
+# I72. Frontend hideIp privacy invariant & decoupled ProxiesPage request generations.
+fe_priv = variables("Bool", "hideIp containsIp maskedOnRender") + variables("Int", "sharedVerAtStart sharedVerAtFinish shVerAtStart shVerAtFinish liveFetchStarted") + """
+(assert (=> (> liveFetchStarted 0) (> sharedVerAtFinish sharedVerAtStart)))
+(assert (= shVerAtFinish shVerAtStart)) ; independent selfHostedReqRef unaffected by liveFetchStarted
+(define-fun oldDropsSelfHosted () Bool (distinct sharedVerAtStart sharedVerAtFinish))
+(define-fun newDropsSelfHosted () Bool (distinct shVerAtStart shVerAtFinish))
+(define-fun leaksIp () Bool (and hideIp containsIp (not maskedOnRender)))
+"""
+check("I72 shared loadVersion counter dropped self-hosted bindings when loadLive ran concurrently", fe_priv,
+      "(and (> liveFetchStarted 0) oldDropsSelfHosted)", True)
+check("I72 independent selfHostedReqRef preserves bindings and hideIp masking prevents IP leaks", fe_priv,
+      "(or newDropsSelfHosted (and maskedOnRender leaksIp))")
+

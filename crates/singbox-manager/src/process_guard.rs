@@ -429,12 +429,37 @@ pub fn strip_ansi_codes(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\x1b' && chars.peek() == Some(&'[') {
-            chars.next();
-            for next in chars.by_ref() {
-                if next.is_ascii_alphabetic() {
-                    break;
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    // CSI parameter/intermediate bytes are 0x20..=0x3F; final byte is 0x40..=0x7E.
+                    // Stop safely on unexpected bytes instead of swallowing the rest of the line.
+                    while let Some(&next) = chars.peek() {
+                        let b = next as u32;
+                        if (0x40..=0x7E).contains(&b) {
+                            chars.next();
+                            break;
+                        } else if (0x20..=0x3F).contains(&b) {
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
                 }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
             }
         } else {
             out.push(c);

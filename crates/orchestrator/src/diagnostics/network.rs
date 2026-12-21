@@ -128,8 +128,18 @@ fn dial_peer(body: &str) -> Option<SocketAddr> {
     remote.parse().ok()
 }
 
+type OwnerIndex<'a> = HashMap<SocketAddr, Vec<(i64, &'a str)>>;
+
+fn index_owners(owners: &[OwnerSample]) -> OwnerIndex<'_> {
+    let mut map: OwnerIndex<'_> = HashMap::new();
+    for (addr, t, proc_name) in owners {
+        map.entry(*addr).or_default().push((*t, proc_name.as_str()));
+    }
+    map
+}
+
 impl Observations {
-    fn consume(&mut self, at: i64, text: &str, fixed: &Hosts, owners: &[OwnerSample]) {
+    fn consume(&mut self, at: i64, text: &str, fixed: &Hosts, owners: &OwnerIndex<'_>) {
         let Some((prefix, body)) = text.split_once("] ") else {
             return;
         };
@@ -232,16 +242,18 @@ impl Observations {
                 };
             let peer = dial_peer(body).or(flow.target);
             let Some(peer) = peer else { return };
-            let mut matches = owners
-                .iter()
-                .filter(|(addr, t, _)| Some(*addr) == flow.source && *t >= flow.start && *t <= at);
-            let owner = matches
-                .next()
-                .filter(|(_, _, p)| matches.all(|(_, _, other)| other == p));
+            let owner = flow.source.and_then(|src| {
+                let mut matches = owners
+                    .get(&src)?
+                    .iter()
+                    .filter(|(t, _)| *t >= flow.start && *t <= at);
+                let first = matches.next()?;
+                matches.all(|(_, other)| *other == first.1).then_some(first.1)
+            });
             let process = flow
                 .process
                 .clone()
-                .or_else(|| owner.map(|(_, _, p)| p.clone()))
+                .or_else(|| owner.map(str::to_owned))
                 .unwrap_or_default();
             *self.failures.entry((process, peer, reason)).or_default() += 1;
             self.pending.remove(&id);
@@ -381,6 +393,7 @@ impl Evidence {
                     .as_str()
                     .is_some_and(|p| !matches!(p, "" | "/dev/null"))
             });
+        let owner_index = index_owners(&self.owners);
         if disk {
             if let Ok(text) = retention::recent_stream(dir, self.tun) {
                 for raw in text.lines().filter(|line| line.len() <= 8192) {
@@ -394,7 +407,7 @@ impl Evidence {
                         continue;
                     };
                     if (start..=now).contains(&t.timestamp()) {
-                        found.consume(t.timestamp(), &line, &fixed, &self.owners);
+                        found.consume(t.timestamp(), &line, &fixed, &owner_index);
                     }
                 }
             }
@@ -403,7 +416,7 @@ impl Evidence {
                 if let Ok(t) = DateTime::parse_from_rfc3339(&line.timestamp)
                     && (start..=now).contains(&t.timestamp())
                 {
-                    found.consume(t.timestamp(), &line.message, &fixed, &self.owners);
+                    found.consume(t.timestamp(), &line.message, &fixed, &owner_index);
                 }
             }
         }
@@ -436,6 +449,7 @@ mod tests {
             &addresses("::1 10.0.0.2").unwrap()
         ));
         let mut obs = Observations::default();
+        let no_owners = OwnerIndex::new();
         for line in [
             "INFO[0001] [1 1ms] dns: lookup succeed for site.test: 192.168.10.96",
             "INFO [2 1ms] dns: lookup succeed for shared.test: 10.0.0.1 10.0.0.2",
@@ -446,7 +460,7 @@ mod tests {
             "INFO [4 1ms] outbound/http[node]: outbound connection to mixed.test:443",
             "INFO [5 1ms] inbound/tun[tun-in]: inbound connection to 198.18.0.191:443",
         ] {
-            obs.consume(100, line, &fixed, &[]);
+            obs.consume(100, line, &fixed, &no_owners);
         }
         let mut report = empty();
         obs.report(&mut report, &fixed, Some(false), true);
@@ -473,11 +487,12 @@ mod tests {
             if id == 3 {
                 owners.push((src, 103, "ambiguous".into()));
             }
+            let idx = index_owners(&owners);
             obs.consume(
                 100,
                 &format!("INFO [{id} 0ms] inbound/tun[tun-in]: inbound connection from {src}"),
                 &fixed,
-                &owners,
+                &idx,
             );
             obs.consume(
                 105,
@@ -485,7 +500,7 @@ mod tests {
                     "ERROR [{id} 5s] connection: remote error: dial tcp 192.0.2.8:7000: i/o timeout"
                 ),
                 &fixed,
-                &owners,
+                &idx,
             );
             if id == 1 {
                 let mut report = empty();
@@ -540,6 +555,7 @@ mod tests {
     fn parses_tcp4_tcp6_bound_dials_dual_stack_and_ansi_timestamps() {
         let mut obs = Observations::default();
         let fixed = Hosts::new();
+        let no_owners = OwnerIndex::new();
         // Dual-stack split lookup: public AAAA followed by private A must not report private-proxy.
         for line in [
             "INFO [10 1ms] dns: lookup succeed for dual.test: 2001:db8::1",
@@ -551,7 +567,7 @@ mod tests {
             // UDP packet connection to stale FakeIP.
             "INFO [12 1ms] inbound/tun[tun-in]: inbound packet connection to 198.19.0.12:443",
         ] {
-            obs.consume(100, line, &fixed, &[]);
+            obs.consume(100, line, &fixed, &no_owners);
         }
         // Bound dial tcp4, dial tcp6, and Windows refusal wording.
         for id in 20..23 {
@@ -559,7 +575,7 @@ mod tests {
                 105,
                 &format!("ERROR [{id} 5s] connection: open connection to app.test:443: dial tcp4 192.168.1.5:51234->192.0.2.9:443: i/o timeout"),
                 &fixed,
-                &[],
+                &no_owners,
             );
         }
         for id in 30..33 {
@@ -567,7 +583,7 @@ mod tests {
                 105,
                 &format!("ERROR [{id} 5s] connection: dial tcp6 [fe80::1]:51234->[2001:db8::9]:8443: connectex: No connection could be made because the target machine actively refused it."),
                 &fixed,
-                &[],
+                &no_owners,
             );
         }
         let mut report = empty();

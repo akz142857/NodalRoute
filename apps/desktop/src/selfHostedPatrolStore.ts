@@ -236,6 +236,14 @@ function getSnapshot(): SelfHostedFleetStoreState {
   return state;
 }
 
+function getAttentionSnapshot(): boolean {
+  return state.summary.attention;
+}
+
 export function useSelfHostedFleet(): SelfHostedFleetStoreState {
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+export function useSelfHostedAttention(): boolean {
+  return useSyncExternalStore(subscribe, getAttentionSnapshot, getAttentionSnapshot);
 }

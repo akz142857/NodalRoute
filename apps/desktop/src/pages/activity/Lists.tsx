@@ -2,6 +2,7 @@ import { tr, useLanguage } from "../../interface";
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ChevronRight, Pause, Play, RefreshCw, ScrollText, Search, Trash2 } from "lucide-react";
 import { api, formatError, formatOrigin } from "../../api";
+import { scrubIpAddresses } from "../../ipPrivacy";
 import { RuleList } from "../../components/RuleList";
 import { recentLogs } from "../../logRetention";
 import type { LogEntry, RuleProvenance } from "../../types";
@@ -62,38 +63,41 @@ export function Rules({ visible, profileId, query, change }: Filter & { visible:
     {!profileId || loading || error || !rules.length ?
       <Empty>{!profileId ? tr("请先导入配置") : loading ? tr("正在编译配置…") : error || tr("此配置没有路由规则")}</Empty>
       : !shown.length ? <Empty icon={<Search />} hint={tr("请尝试其他关键词或清除搜索。")}>{tr("没有匹配的规则")}</Empty>
-      : <RuleList key={term} rules={shown} renderRow={row} />}
+      : <RuleList resetKey={term} rules={shown} renderRow={row} />}
   </>;
 }
 
 const time = new Intl.DateTimeFormat([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
-const LogLine = memo(function LogLine({ entry }: { entry: LogEntry }) {
+const LogLine = memo(function LogLine({ entry, hideIp }: { entry: LogEntry; hideIp: boolean }) {
   const timestamp = Date.parse(entry.timestamp);
   return <div className="act-log">
     <time title={entry.timestamp} dateTime={entry.timestamp}>{Number.isFinite(timestamp) ? time.format(timestamp) : "—"}</time>
     <span data-level={entry.level.toLowerCase()}>{entry.level}</span>
-    <span>{entry.message}</span>
+    <span>{scrubIpAddresses(entry.message, hideIp)}</span>
   </div>;
 });
 
 interface LogProps extends Filter {
   logs: LogEntry[];
+  hideIp: boolean;
   level: string;
   setLevel: (level: string) => void;
   onClear: () => void;
 }
 
 const searchableLogs = new WeakMap<LogEntry, string>();
-function matchesLog(entry: LogEntry, term: string) {
-  let folded = searchableLogs.get(entry);
+const searchableMaskedLogs = new WeakMap<LogEntry, string>();
+function matchesLog(entry: LogEntry, term: string, hideIp: boolean) {
+  const cache = hideIp ? searchableMaskedLogs : searchableLogs;
+  let folded = cache.get(entry);
   if (folded === undefined) {
-    folded = entry.message.toLowerCase();
-    searchableLogs.set(entry, folded);
+    folded = (hideIp ? scrubIpAddresses(entry.message, true) : entry.message).toLowerCase();
+    cache.set(entry, folded);
   }
   return folded.includes(term);
 }
 
-export function Logs({ logs, level, setLevel, query, change, onClear }: LogProps) {
+export function Logs({ logs, hideIp, level, setLevel, query, change, onClear }: LogProps) {
   const [paused, setPaused] = useState<LogEntry[] | null>(null);
   useEffect(() => {
     if (!paused) return;
@@ -103,8 +107,8 @@ export function Logs({ logs, level, setLevel, query, change, onClear }: LogProps
   const source = paused ?? logs;
   const term = query.trim().toLowerCase();
   const shown = useMemo(() => source.filter(l =>
-    (level === "all" || l.level.toLowerCase() === level) && (!term || matchesLog(l, term))),
-    [source, level, term]);
+    (level === "all" || l.level.toLowerCase() === level) && (!term || matchesLog(l, term, hideIp))),
+    [source, level, term, hideIp]);
   const list = useRef<HTMLDivElement>(null);
   // The log buffer rolls over at 400 lines. Keep keys stable when the head is evicted.
   const lines = useMemo(() => {
@@ -112,9 +116,9 @@ export function Logs({ logs, level, setLevel, query, change, onClear }: LogProps
     return shown.map(entry => {
       const n = occurrences.get(entry.timestamp) ?? 0;
       occurrences.set(entry.timestamp, n + 1);
-      return <LogLine key={entry.timestamp + "-" + n} entry={entry} />;
+      return <LogLine key={entry.timestamp + "-" + n} entry={entry} hideIp={hideIp} />;
     });
-  }, [shown]);
+  }, [shown, hideIp]);
   useLayoutEffect(() => {
     if (list.current && !paused) list.current.scrollTop = list.current.scrollHeight;
   }, [shown, paused]);

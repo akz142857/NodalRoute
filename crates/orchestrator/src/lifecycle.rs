@@ -279,7 +279,11 @@ impl Orchestrator {
         };
         let mut rollback = None;
         if let Some(mut old) = previous {
-            old.shutdown().await?;
+            if let Err(err) = old.shutdown().await {
+                let _ = self.restore_proxy_locked().await;
+                self.data.read().await.paths.purge_kernel_configs();
+                return Err(err);
+            }
             if old.config_path != runtime_path {
                 let _ = std::fs::remove_file(&old.config_path);
             }
@@ -580,15 +584,21 @@ impl Orchestrator {
     ) -> RouteResult<RuntimeSnapshot> {
         self.capture_final_traffic_fast().await;
         let handle = self.data.write().await.detach_kernel();
-        if let Some(mut handle) = handle {
-            handle.shutdown().await?;
-        }
+        let shutdown_err = if let Some(mut handle) = handle {
+            handle.shutdown().await.err()
+        } else {
+            None
+        };
         let mut guard = self.data.write().await;
         guard.paths.purge_kernel_configs();
         guard.snapshot.kernel = KernelState::Stopped;
-        guard.snapshot.last_error = restore.as_ref().err().cloned();
+        let combined = match (shutdown_err, restore) {
+            (Some(err), _) => Err(err),
+            (None, res) => res,
+        };
+        guard.snapshot.last_error = combined.as_ref().err().cloned();
         let snap = self.publish_locked(&mut guard);
-        restore.map(|_| snap)
+        combined.map(|_| snap)
     }
 
     pub(super) async fn restore_proxy_locked(&self) -> RouteResult<RecoveryReport> {

@@ -489,6 +489,7 @@ fn is_direct_leaf(leaf: &str) -> bool {
         || leaf.eq_ignore_ascii_case("reject")
         || leaf.eq_ignore_ascii_case("dns")
         || leaf.eq_ignore_ascii_case("dns-out")
+        || (leaf.starts_with("nodalroute-internal-dns") && leaf.ends_with("-direct"))
 }
 
 /// Evaluates direct vs. proxy from `chains[0]` without allocating a `Vec<String>`.
@@ -987,56 +988,59 @@ impl ClashApiClient {
             .with_detail(text));
         }
 
-        let val: Value = read_json(resp, 64 * 1024 * 1024, "Invalid /proxies response").await?;
+        #[derive(Default, serde::Deserialize)]
+        #[serde(default)]
+        struct RawHistoryEntry {
+            delay: Option<u64>,
+        }
+        #[derive(Default, serde::Deserialize)]
+        #[serde(default)]
+        struct RawProxyEntry {
+            #[serde(rename = "type")]
+            proxy_type: Option<String>,
+            all: Option<Vec<String>>,
+            now: Option<String>,
+            udp: Option<bool>,
+            alive: Option<bool>,
+            history: Vec<RawHistoryEntry>,
+        }
+        #[derive(Default, serde::Deserialize)]
+        #[serde(default)]
+        struct RawProxiesEnvelope {
+            proxies: HashMap<String, RawProxyEntry>,
+        }
+
+        let parsed: RawProxiesEnvelope =
+            read_json(resp, 64 * 1024 * 1024, "Invalid /proxies response").await?;
 
         let mut groups = Vec::new();
-        let mut nodes = HashMap::new();
+        let mut nodes = HashMap::with_capacity(parsed.proxies.len());
 
-        if let Some(map) = val.get("proxies").and_then(|v| v.as_object()) {
-            for (name, info) in map {
-                let p_type = info
-                    .get("type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown")
-                    .to_string();
+        for (name, info) in parsed.proxies {
+            let p_type = info.proxy_type.unwrap_or_else(|| "unknown".to_string());
+            let delay_ms = info.history.last().and_then(|e| e.delay);
 
-                let delay_ms = info
-                    .get("history")
-                    .and_then(|v| v.as_array())
-                    .and_then(|arr| arr.last())
-                    .and_then(|entry| entry.get("delay"))
-                    .and_then(|v| v.as_u64());
-
-                if let Some(all_arr) = info.get("all").and_then(|v| v.as_array()) {
-                    let all = all_arr
-                        .iter()
-                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                        .collect();
-                    let now = info
-                        .get("now")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string());
-                    groups.push(ProxyGroupInfo {
-                        name: name.clone(),
-                        group_type: p_type,
-                        now,
-                        all,
-                        automatic: None,
-                        effective: None,
-                        follow: None,
-                    });
-                } else {
-                    nodes.insert(
-                        name.clone(),
-                        ProxyNodeInfo {
-                            name: name.clone(),
-                            node_type: p_type,
-                            udp: info.get("udp").and_then(|v| v.as_bool()),
-                            delay_ms,
-                            alive: info.get("alive").and_then(|v| v.as_bool()),
-                        },
-                    );
-                }
+            if let Some(all) = info.all {
+                groups.push(ProxyGroupInfo {
+                    name,
+                    group_type: p_type,
+                    now: info.now,
+                    all,
+                    automatic: None,
+                    effective: None,
+                    follow: None,
+                });
+            } else {
+                nodes.insert(
+                    name.clone(),
+                    ProxyNodeInfo {
+                        name,
+                        node_type: p_type,
+                        udp: info.udp,
+                        delay_ms,
+                        alive: info.alive,
+                    },
+                );
             }
         }
 

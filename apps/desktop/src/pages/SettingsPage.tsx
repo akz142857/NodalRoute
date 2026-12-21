@@ -1,8 +1,7 @@
 import { ChainEditor } from "../components/ChainEditor";
 import { isWindows, modifier, primaryKey, shortcut } from "../platform";
 import { experiences } from "../experience";
-import { english } from "../en";
-import { tr, useLanguage } from "../interface";
+import { ensureEnglishLoaded, getEnglishDict, tr, useLanguage } from "../interface";
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Activity, ArrowDownCircle, ArrowLeft, Cloud, Cpu, Globe, Layers, LoaderCircle, Network, Radar,
@@ -43,11 +42,17 @@ const categories = ([
 type Category = typeof categories[number]["id"];
 const groups = [...new Set(categories.map(item => item.group))];
 const accessKeywords = "AI 接入 本地接入 本地AI AI接入 复制给 AI HTTP MCP 客户端 配对 登记 授权 撤销 Codex Claude Code Antigravity local access pair client register revoke assistant".toLowerCase();
-// Keep the active search valid when the language changes.
-const searchText = new Map(categories.map(c => [
-  c.id, [c.title, c.group, c.keywords, ...(c.id === "general" ? ["体验模式" as const, ...experiences.map(p => p.label)] : [])]
-    .flatMap(key => [key, english[key]]).join(" ").toLowerCase() + (c.id === "general" ? " " + accessKeywords : ""),
-]));
+// Keep the active search valid when the language changes without statically bundling en.ts into the initial chunk.
+function buildSearchText() {
+  const dict = getEnglishDict();
+  return new Map(categories.map(c => [
+    c.id,
+    [c.title, c.group, c.keywords, ...(c.id === "general" ? ["体验模式" as const, ...experiences.map(p => p.label)] : [])]
+      .flatMap(key => dict ? [key, dict[key]] : [key])
+      .join(" ")
+      .toLowerCase() + (c.id === "general" ? " " + accessKeywords : ""),
+  ]));
+}
 
 function validate(s: AppSettings): { page: Category; message: string } | null {
   if (!Number.isInteger(s.mixed_port) || s.mixed_port < 1 || s.mixed_port > 65535)
@@ -92,6 +97,14 @@ function SettingsPage({ hideIp, entry, onClose, profiles, snapshot, update, onPr
   const title = useRef<HTMLHeadingElement>(null);
   const busy = saving || syncBusy || update.status?.phase === "installing";
 
+  const [dictLoaded, setDictLoaded] = useState(() => getEnglishDict() !== null);
+  useEffect(() => {
+    if (dictLoaded) return;
+    let alive = true;
+    void ensureEnglishLoaded().then(() => { if (alive) setDictLoaded(true); });
+    return () => { alive = false; };
+  }, [dictLoaded]);
+  const searchText = useMemo(() => buildSearchText(), [dictLoaded]);
   const terms = query.trim().toLowerCase().split(/\s+/);
   const matches = categories.filter(c => terms.every(term => searchText.get(c.id)?.includes(term)));
   const current = matches.find(item => item.id === tab) ?? matches[0];

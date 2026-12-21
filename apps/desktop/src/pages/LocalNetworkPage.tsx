@@ -23,6 +23,7 @@ import {
   Zap,
 } from "lucide-react";
 import { api, formatBytes, maskIp } from "../api";
+import { scrubIpAddresses } from "../ipPrivacy";
 import { tailscaleStateLabel } from "../runtime";
 import { useAsyncTasks } from "../hooks/useAsyncTasks";
 import { maskMacAddress } from "../utils/clipboard";
@@ -398,7 +399,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                 <div className="min-w-0 flex-1">
                   <div className="text-[13px] font-semibold">{tr("网关 ARP 防中间人 (MITM) 校验")}</div>
                   <div className="mt-0.5 text-[11.5px] text-[var(--ds-text-secondary)]">
-                    {localSnap.mitm_check.summary}
+                    {scrubIpAddresses(localSnap.mitm_check.summary, hideIp)}
                   </div>
                 </div>
               </div>
@@ -1062,7 +1063,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
         <div className="space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
             <span className="text-[12px] text-[var(--ds-text-secondary)]">
-              {tr("扫描当前子网 ")}{radarReport?.subnet_cidr ?? ""}{tr(" 活跃设备、识别硬件厂商、发现 Bonjour 服务并标记新设备")}
+              {tr("扫描当前子网 ")}{scrubIpAddresses(radarReport?.subnet_cidr ?? "", hideIp)}{tr(" 活跃设备、识别硬件厂商、发现 Bonjour 服务并标记新设备")}
             </span>
             <button
               type="button"

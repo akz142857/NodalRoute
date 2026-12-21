@@ -1,9 +1,10 @@
 import React, { Suspense } from "react";
 import ReactDOM from "react-dom/client";
 import "./styles.css";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { initializeInterface } from "./interface";
 
-initializeInterface();
+const interfaceReady = initializeInterface();
 
 // Suppress the WebView page menu in both windows. Keep native text editing
 // and let React's node, subscription and connection menus handle their events.
@@ -27,10 +28,15 @@ const RootView = isTrayWindow
   ? React.lazy(() => import("./TrayPopover"))
   : React.lazy(() => import("./App"));
 
-ReactDOM.createRoot(document.getElementById("root")!).render(
-  <React.StrictMode>
-    <Suspense fallback={null}>
-      <RootView />
-    </Suspense>
-  </React.StrictMode>,
-);
+const rootEl = document.getElementById("root")!;
+void interfaceReady.finally(() => {
+  ReactDOM.createRoot(rootEl).render(
+    <React.StrictMode>
+      <ErrorBoundary scope={isTrayWindow ? "tray" : "app"}>
+        <Suspense fallback={null}>
+          <RootView />
+        </Suspense>
+      </ErrorBoundary>
+    </React.StrictMode>,
+  );
+});

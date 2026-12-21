@@ -10,9 +10,16 @@ import { useLinkClock } from "../useLinkDisplay";
 import type { LinkHealth, LinkStep, PathTarget, RuntimeSnapshot, TargetPath } from "../types";
 import "./overviewPath.css";
 
+const regionDisplayCache = new Map<string, Intl.DisplayNames>();
+
 function regionName(code: string | null | undefined, locale: string) {
   if (!code || !/^[A-Z]{2}$/.test(code)) return null;
-  return new Intl.DisplayNames(locale, { type: "region" }).of(code) ?? code;
+  let formatter = regionDisplayCache.get(locale);
+  if (!formatter) {
+    formatter = new Intl.DisplayNames(locale, { type: "region" });
+    regionDisplayCache.set(locale, formatter);
+  }
+  return formatter.of(code) ?? code;
 }
 
 function useSelection(key: string, visible: boolean, sample?: string) {

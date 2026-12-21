@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { observeExit, type ExitBaseline } from "./serviceExit";
 import { api } from "./api";
-import { useEvalState } from "./evalStore";
+import { useEvalExitInputs } from "./evalStore";
 import { tr } from "./interface";
 import { pushToast } from "./toastStore";
 import type { ExitPolicy, ExitService, ExitStatus, RuntimeSnapshot } from "./types";
@@ -40,7 +40,7 @@ export function describe(note: Note) {
 // Observe actual backend transitions even when the page isn't open. Never
 // sample the network here or count predictions as intercepted requests.
 export function useExitProtection(snapshot: RuntimeSnapshot, viewing: boolean) {
-  const { report: latest, routeKey, lastError } = useEvalState();
+  const { report: latest, routeKey, lastError } = useEvalExitInputs();
   const [status, setStatus] = useState<ExitStatus | null>(null);
   const [failed, setFailed] = useState(false);
   const [history, setHistory] = useState<Note[]>([]);
@@ -88,8 +88,16 @@ export function useExitProtection(snapshot: RuntimeSnapshot, viewing: boolean) {
   }, [record]);
 
   const active = status?.applied;
-  const risks = status?.paths.filter(p => active?.services.includes(p.service) && p.service !== status.lease?.service &&
-    (p.path === "direct" || p.path === "mixed")) ?? [];
+  const risks = useMemo(
+    () =>
+      status?.paths.filter(
+        p =>
+          active?.services.includes(p.service) &&
+          p.service !== status.lease?.service &&
+          (p.path === "direct" || p.path === "mixed"),
+      ) ?? [],
+    [status, active],
+  );
   const key = status?.uncertain ? "uncertain" : status?.lease ? "lease" :
     risks.length ? risks.map(p => p.service + p.path).join() + active?.mode : "";
   useEffect(() => {
@@ -112,15 +120,24 @@ export function useExitProtection(snapshot: RuntimeSnapshot, viewing: boolean) {
   const scope = JSON.stringify([routeKey, active?.mode, active?.services]);
   useEffect(() => { prior.current.clear(); }, [scope]);
   useEffect(() => {
-    if (!active || !report?.via_proxy) { setChanges([]); return; }
+    if (!active || !report?.via_proxy) {
+      setChanges(prev => (prev.length ? [] : prev));
+      return;
+    }
     const changed = active.services.filter(service => {
       const sample = report.services?.find(s => s.id === service);
       return sample && observeExit(prior.current, sample);
     });
-    setChanges(changed);
+    setChanges(prev =>
+      prev.length === changed.length && prev.every((v, i) => v === changed[i]) ? prev : changed,
+    );
     if (changed.length) record({at: Date.now(), type:"changed", affected: changed, mode: active.mode});
   }, [report?.generated_at, scope, record]);
 
-  return { status, accept, refresh, failed, history, changes, risks, report,
-    attention: Boolean(unread || key || changes.length), clear: () => setHistory([]) };
+  const clear = useCallback(() => setHistory([]), []);
+  const attention = Boolean(unread || key || changes.length);
+  return useMemo(
+    () => ({ status, accept, refresh, failed, history, changes, risks, report, attention, clear }),
+    [status, accept, refresh, failed, history, changes, risks, report, attention, clear],
+  );
 }

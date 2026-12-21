@@ -131,19 +131,6 @@ fn summarize(v: &Value) -> String {
     }
 }
 
-/// Checks Invariant I1 (referential integrity), sing-box 1.11–1.14 schema hazards,
-/// control-plane security (Invariant I2), and `.srs` `download_detour` proxy loops.
-pub fn run_schema_guards(doc: &Value) -> Vec<String> {
-    let mut warnings = Vec::new();
-
-    if let Err(violations) = verify_referential_integrity(doc) {
-        warnings.extend(violations);
-    }
-
-    warnings.extend(schema_warnings(doc));
-    warnings
-}
-
 pub(super) fn schema_warnings(doc: &Value) -> Vec<String> {
     let mut warnings = Vec::new();
     if let Some(ctrl) = doc

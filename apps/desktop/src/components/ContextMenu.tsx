@@ -26,7 +26,7 @@ export const ContextMenu: React.FC<Props> = ({ x, y, items, onClose }) => {
     const previous = document.activeElement;
     menu.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus({ preventScroll: true });
     return () => {
-      if (menu.contains(document.activeElement) && previous instanceof HTMLElement) {
+      if (menu.contains(document.activeElement) && previous instanceof HTMLElement && previous.isConnected) {
         previous.focus({ preventScroll: true });
       }
     };
@@ -51,8 +51,22 @@ export const ContextMenu: React.FC<Props> = ({ x, y, items, onClose }) => {
         onClose();
       }
     };
+    const onScroll = (e: Event) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        onClose();
+      }
+    };
+    const onBlur = () => onClose();
     window.addEventListener("mousedown", onDown, true);
-    return () => window.removeEventListener("mousedown", onDown, true);
+    window.addEventListener("contextmenu", onDown, true);
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("mousedown", onDown, true);
+      window.removeEventListener("contextmenu", onDown, true);
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("blur", onBlur);
+    };
   }, [onClose]);
 
   return (

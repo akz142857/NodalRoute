@@ -15,6 +15,11 @@ pub struct RuleLabPreview {
     index: OnceLock<CompiledRuleIndex>,
 }
 
+enum CompiledRuleNode {
+    Leaf(CompiledRuleMeta),
+    Logical(Vec<Option<CompiledRuleNode>>),
+}
+
 struct CompiledRuleMeta {
     domains: Option<HashSet<String>>,
     suffixes: Option<HashSet<String>>,
@@ -24,7 +29,7 @@ struct CompiledRuleMeta {
 }
 
 struct CompiledRuleIndex {
-    rules: HashMap<(bool, usize), CompiledRuleMeta>,
+    rules: HashMap<(bool, usize), CompiledRuleNode>,
     outbounds: HashMap<String, usize>,
 }
 
@@ -48,13 +53,136 @@ impl RuleLabPreview {
 }
 
 fn normalize_rule_domain(raw: &str) -> String {
-    let trimmed = raw.trim_start_matches('.');
+    let trimmed = raw.trim().trim_matches('.');
     if !trimmed.is_ascii()
         && let Some(norm) = crate::internal_dns::normalize(trimmed)
     {
         return norm;
     }
     trimmed.to_ascii_lowercase()
+}
+
+fn compile_rule_node(
+    rule: &Value,
+    left: &mut usize,
+    remaining_bytes: &mut usize,
+    depth: u8,
+) -> Option<CompiledRuleNode> {
+    if depth > 16 {
+        return None;
+    }
+    let map = rule.as_object()?;
+    if map.get("type").and_then(Value::as_str) == Some("logical") {
+        let sub_rules = map.get("rules").and_then(Value::as_array)?;
+        let children: Vec<Option<CompiledRuleNode>> = sub_rules
+            .iter()
+            .map(|sub| compile_rule_node(sub, left, remaining_bytes, depth + 1))
+            .collect();
+        return children
+            .iter()
+            .any(Option::is_some)
+            .then_some(CompiledRuleNode::Logical(children));
+    }
+
+    let domains = map.get("domain").and_then(Value::as_array).and_then(|arr| {
+        if !(8..=*left).contains(&arr.len())
+            || !arr
+                .iter()
+                .all(|v| v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 253))
+        {
+            return None;
+        }
+        let size: usize = arr.iter().filter_map(Value::as_str).map(str::len).sum();
+        if size > *remaining_bytes {
+            return None;
+        }
+        *remaining_bytes -= size;
+        *left -= arr.len();
+        Some(
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(normalize_rule_domain)
+                .collect(),
+        )
+    });
+
+    let suffixes = map
+        .get("domain_suffix")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            if !(16..=*left).contains(&arr.len())
+                || !arr
+                    .iter()
+                    .all(|v| v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 253))
+            {
+                return None;
+            }
+            let size: usize = arr.iter().filter_map(Value::as_str).map(str::len).sum();
+            if size > *remaining_bytes {
+                return None;
+            }
+            *remaining_bytes -= size;
+            *left -= arr.len();
+            Some(
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(normalize_rule_domain)
+                    .collect(),
+            )
+        });
+
+    let keywords = map.get("domain_keyword").map(|v| {
+        str_values(v)
+            .map(|k| {
+                if !k.is_ascii()
+                    && let Some(norm) = crate::internal_dns::normalize(k)
+                {
+                    norm
+                } else {
+                    k.to_ascii_lowercase()
+                }
+            })
+            .collect::<Vec<_>>()
+    });
+
+    let regexes = map.get("domain_regex").map(|v| {
+        let mut compiled = Vec::new();
+        let mut invalid = false;
+        for pat in str_values(v) {
+            match Regex::new(pat) {
+                Ok(re) => compiled.push(re),
+                Err(_) => invalid = true,
+            }
+        }
+        (compiled, invalid)
+    });
+
+    let cidrs = map.get("ip_cidr").map(|v| {
+        str_values(v)
+            .filter_map(|c| {
+                c.parse::<ipnet::IpNet>()
+                    .ok()
+                    .or_else(|| c.parse::<IpAddr>().ok().map(ipnet::IpNet::from))
+            })
+            .collect::<Vec<_>>()
+    });
+
+    if domains.is_some()
+        || suffixes.is_some()
+        || keywords.is_some()
+        || regexes.is_some()
+        || cidrs.is_some()
+    {
+        Some(CompiledRuleNode::Leaf(CompiledRuleMeta {
+            domains,
+            suffixes,
+            keywords,
+            regexes,
+            cidrs,
+        }))
+    } else {
+        None
+    }
 }
 
 fn compile_rule_index(doc: &Value) -> CompiledRuleIndex {
@@ -68,108 +196,8 @@ fn compile_rule_index(doc: &Value) -> CompiledRuleIndex {
             continue;
         };
         for (idx, rule) in section_rules.iter().enumerate() {
-            let Some(map) = rule.as_object() else {
-                continue;
-            };
-            let domains = map.get("domain").and_then(Value::as_array).and_then(|arr| {
-                if !(8..=left).contains(&arr.len())
-                    || !arr
-                        .iter()
-                        .all(|v| v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 253))
-                {
-                    return None;
-                }
-                let size: usize = arr.iter().filter_map(Value::as_str).map(str::len).sum();
-                if size > remaining_bytes {
-                    return None;
-                }
-                remaining_bytes -= size;
-                left -= arr.len();
-                Some(
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(normalize_rule_domain)
-                        .collect(),
-                )
-            });
-
-            let suffixes = map
-                .get("domain_suffix")
-                .and_then(Value::as_array)
-                .and_then(|arr| {
-                    if !(128..=left).contains(&arr.len())
-                        || !arr
-                            .iter()
-                            .all(|v| v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 253))
-                    {
-                        return None;
-                    }
-                    let size: usize = arr.iter().filter_map(Value::as_str).map(str::len).sum();
-                    if size > remaining_bytes {
-                        return None;
-                    }
-                    remaining_bytes -= size;
-                    left -= arr.len();
-                    Some(
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(normalize_rule_domain)
-                            .collect(),
-                    )
-                });
-
-            let keywords = map.get("domain_keyword").map(|v| {
-                str_values(v)
-                    .map(|k| {
-                        if !k.is_ascii()
-                            && let Some(norm) = crate::internal_dns::normalize(k)
-                        {
-                            norm
-                        } else {
-                            k.to_ascii_lowercase()
-                        }
-                    })
-                    .collect::<Vec<_>>()
-            });
-
-            let regexes = map.get("domain_regex").map(|v| {
-                let mut compiled = Vec::new();
-                let mut invalid = false;
-                for pat in str_values(v) {
-                    match Regex::new(pat) {
-                        Ok(re) => compiled.push(re),
-                        Err(_) => invalid = true,
-                    }
-                }
-                (compiled, invalid)
-            });
-
-            let cidrs = map.get("ip_cidr").map(|v| {
-                str_values(v)
-                    .filter_map(|c| {
-                        c.parse::<ipnet::IpNet>()
-                            .ok()
-                            .or_else(|| c.parse::<IpAddr>().ok().map(ipnet::IpNet::from))
-                    })
-                    .collect::<Vec<_>>()
-            });
-
-            if domains.is_some()
-                || suffixes.is_some()
-                || keywords.is_some()
-                || regexes.is_some()
-                || cidrs.is_some()
-            {
-                rules.insert(
-                    (dns, idx),
-                    CompiledRuleMeta {
-                        domains,
-                        suffixes,
-                        keywords,
-                        regexes,
-                        cidrs,
-                    },
-                );
+            if let Some(node) = compile_rule_node(rule, &mut left, &mut remaining_bytes, 0) {
+                rules.insert((dns, idx), node);
             }
         }
     }
@@ -287,10 +315,10 @@ fn simulate(
             if mode == RoutingMode::Global && target_ip.is_none() && crate::is_global_lan_rule(rule) {
                 notes.push("Global mode routes private-only DNS answers directly.".into());
             }
-            // Both sniff and resolve continue to the next rule, e.g. a private direct route.
+            // Sniff, resolve and route-options modify metadata and continue to the next rule.
             if matches!(
                 rule.get("action").and_then(Value::as_str),
-                Some("sniff" | "resolve")
+                Some("sniff" | "resolve" | "route-options")
             ) && rule.get("outbound").is_none()
             {
                 continue;
@@ -402,7 +430,7 @@ fn rule_matches(
     target_ip: Option<IpAddr>,
     input: &RuleLabInput,
     mode: RoutingMode,
-    indexed: Option<&CompiledRuleMeta>,
+    indexed: Option<&CompiledRuleNode>,
 ) -> Option<bool> {
     let map = rule.as_object()?;
     let inverted = map.get("invert").and_then(Value::as_bool) == Some(true);
@@ -416,9 +444,14 @@ fn rule_matches(
         if rules.len() == 0 {
             return None;
         }
+        let child_nodes = match indexed {
+            Some(CompiledRuleNode::Logical(children)) => Some(children.as_slice()),
+            _ => None,
+        };
         let mut result = Some(and);
-        for r in rules {
-            match rule_matches(r, target, target_ip, input, mode, None) {
+        for (i, r) in rules.enumerate() {
+            let sub_idx = child_nodes.and_then(|c| c.get(i)).and_then(Option::as_ref);
+            match rule_matches(r, target, target_ip, input, mode, sub_idx) {
                 Some(v) if v != and => return Some(v != inverted),
                 None => result = None,
                 _ => {}
@@ -426,6 +459,10 @@ fn rule_matches(
         }
         return result.map(|v| v != inverted);
     }
+    let indexed = match indexed {
+        Some(CompiledRuleNode::Leaf(meta)) => Some(meta),
+        _ => None,
+    };
 
     let mut has_condition = false;
     let mut matched = true;
@@ -546,14 +583,18 @@ fn rule_matches(
         has_condition = true;
         uncertain |= input.process_name.is_none();
         matched &= input.process_name.as_deref().is_none_or(|qp| {
-            let base = qp.rsplit('/').next().unwrap_or(qp);
+            let base = qp.rsplit(['/', '\\']).next().unwrap_or(qp);
             str_values(v).any(|p| p.eq_ignore_ascii_case(qp) || p.eq_ignore_ascii_case(base))
         });
     }
 
     if matched && let Some(v) = map.get("process_path") {
         has_condition = true;
-        if let Some(path) = input.process_name.as_deref().filter(|p| p.starts_with('/')) {
+        if let Some(path) = input
+            .process_name
+            .as_deref()
+            .filter(|p| p.starts_with('/') || p.contains('\\'))
+        {
             matched &= str_values(v).any(|p| p.eq_ignore_ascii_case(path));
         } else {
             uncertain = true;
@@ -625,7 +666,7 @@ fn port_in_range(range: &str, port: u16) -> bool {
 }
 
 fn is_private_ip(ip: IpAddr) -> bool {
-    match ip {
+    match ip.to_canonical() {
         IpAddr::V4(v4) => {
             let o = v4.octets();
             v4.is_private()

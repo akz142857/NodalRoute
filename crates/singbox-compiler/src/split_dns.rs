@@ -41,11 +41,32 @@ fn is_generated_global(rule: &Value) -> bool {
         })
 }
 
+fn is_unconditional_global_dns_rule(rule: &Value) -> bool {
+    rule["clash_mode"]
+        .as_str()
+        .is_some_and(|m| m.eq_ignore_ascii_case("global"))
+        && rule["invert"] != true
+        && rule.as_object().is_some_and(|obj| {
+            obj.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "clash_mode"
+                        | "server"
+                        | "action"
+                        | "disable_cache"
+                        | "rewrite_ttl"
+                        | "strategy"
+                        | "client_subnet"
+                )
+            })
+        })
+}
+
 pub(super) fn fallback(dns: &Value, remote: &str) -> Option<Value> {
     let rules = dns["rules"].as_array().map_or(&[][..], Vec::as_slice);
     if rules
         .iter()
-        .any(|r| r["clash_mode"] == "global" || is_generated_global(r))
+        .any(|r| is_unconditional_global_dns_rule(r) || is_generated_global(r))
     {
         return None;
     }

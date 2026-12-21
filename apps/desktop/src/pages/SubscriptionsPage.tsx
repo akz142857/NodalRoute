@@ -828,7 +828,7 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
           <label className="block space-y-1.5 text-[12px]">
             <span className="font-medium text-[var(--ds-text-secondary)]">{tr("配置名称")}</span>
             <input
-              autoFocus
+              data-initial-focus=""
               value={newName}
               onChange={(e) => setNewName(e.target.value)}
               placeholder={tr("例如：公司专线 / 备用节点")}
@@ -938,7 +938,7 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
           <label className="block space-y-1.5 text-[12px]">
             <span className="font-medium text-[var(--ds-text-secondary)]">{tr("名称")}</span>
             <input
-              autoFocus
+              data-initial-focus=""
               value={editName}
               onChange={(e) => setEditName(e.target.value)}
               className="hig-input h-9 w-full rounded-xl px-3 text-[12.5px]"

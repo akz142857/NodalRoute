@@ -137,8 +137,8 @@ const TrendChart: React.FC<{
     vals.map((v, i) => `${i === 0 ? "M" : "L"}${toX(i).toFixed(1)},${toY(v).toFixed(1)}`).join(" ");
 
   const threshY = toY(threshold);
-  const clock = new Intl.DateTimeFormat([], { hour: "2-digit", minute: "2-digit", hour12: false });
-  const labels = times.map(time => clock.format(time));
+const evalClockFmt = new Intl.DateTimeFormat([], { hour: "2-digit", minute: "2-digit", hour12: false });
+  const labels = times.map(time => evalClockFmt.format(time));
   const sampleTitle = (i: number) => {
     const sample = recent[i];
     const node = sample.active_ai_node;

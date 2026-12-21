@@ -60,8 +60,8 @@ impl Access {
             return Err("json_required");
         }
         let path = req.uri().path().to_owned();
-        self.0.state.lock().await.rate()?;
         if !post && path == "/v1/ai" {
+            self.0.state.lock().await.unauth_rate()?;
             return Ok(tools::discovery());
         }
         let auth = h
@@ -89,6 +89,7 @@ impl Access {
             return Err("disabled");
         }
         if post && path == "/v1/pair" {
+            s.unauth_rate()?;
             if s.pair_until.is_none_or(|t| t <= Instant::now()) {
                 return Err("pairing_closed");
             }
@@ -110,6 +111,7 @@ impl Access {
             return Ok(reply);
         }
         if post && path == "/v1/session" {
+            s.unauth_rate()?;
             let p = s
                 .pair
                 .as_ref()
@@ -126,7 +128,17 @@ impl Access {
             self.notify();
             return Ok(json!({"access_token":token,"expires_in":900,"client":handle}));
         }
-        let g = s.grants.get(&auth).ok_or("unauthorized")?.clone();
+        let g = match s.grants.get(&auth) {
+            Some(grant) => {
+                let grant = grant.clone();
+                s.rate()?;
+                grant
+            }
+            None => {
+                s.unauth_rate()?;
+                return Err("unauthorized");
+            }
+        };
         drop(s);
         let tool = match (post, path.as_str()) {
             (false, "/v1/capabilities") => "get_capabilities",
@@ -134,15 +146,16 @@ impl Access {
             (true, "/v1/inspect") => "inspect_path",
             (true, "/v1/checks") => "run_check",
             (true, "/v1/proposals") => "propose_change",
-            (true, p) if p.starts_with("/v1/proposals/") && p.ends_with("/review") => {
-                args["job_id"] = json!(
-                    p.trim_start_matches("/v1/proposals/")
-                        .trim_end_matches("/review")
-                );
+            (true, p)
+                if let Some(job_id) = p
+                    .strip_prefix("/v1/proposals/")
+                    .and_then(|s| s.strip_suffix("/review")) =>
+            {
+                args["job_id"] = json!(job_id);
                 "request_review"
             }
-            (false, p) if p.starts_with("/v1/jobs/") => {
-                args["job_id"] = json!(p.trim_start_matches("/v1/jobs/"));
+            (false, p) if let Some(job_id) = p.strip_prefix("/v1/jobs/") => {
+                args["job_id"] = json!(job_id);
                 "get_result"
             }
             _ => return Err("not_found"),

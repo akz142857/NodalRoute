@@ -68,7 +68,7 @@ export const CommandPalette: React.FC<Props> = React.memo(({ open, items, onClos
       <div className="flex items-center gap-2 border-b hig-hairline px-3 py-2">
         <Search className="h-4 w-4 shrink-0 text-[var(--ds-text-secondary)]" />
         <input
-          autoFocus
+          data-initial-focus=""
           aria-label={tr("搜索命令")}
           role="combobox"
           aria-expanded={true}

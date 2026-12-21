@@ -2948,5 +2948,8 @@ export const english = {
   "所属本地订阅配置": "Local subscription profile",
   "已更新 {0} 的巡检周期为 {1}（当前未开启）。": "Updated patrol interval for {0} to {1} (currently off).",
   "当前筛选条件下暂无匹配的自建节点。": "No self-hosted nodes match the current filter.",
-  "确定解除节点「{0}」的自建绑定吗？将同时清除 SSH 配置、本地可信证书指纹与定期巡检策略（不会修改远端服务器）。": "Unbind self-hosted node “{0}”? This clears its local SSH binding, trusted certificate pin, and periodic patrol policy without touching the remote server."
+  "确定解除节点「{0}」的自建绑定吗？将同时清除 SSH 配置、本地可信证书指纹与定期巡检策略（不会修改远端服务器）。": "Unbind self-hosted node “{0}”? This clears its local SSH binding, trusted certificate pin, and periodic patrol policy without touching the remote server.",
+  "页面渲染异常": "View rendering error",
+  "重试渲染": "Retry",
+  "{0}？": "{0}?"
 } as const;

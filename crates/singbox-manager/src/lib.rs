@@ -11,7 +11,7 @@ pub use process_guard::{
     ManagedKernelProcess, allocate_loopback_port, check_mixed_port, generate_session_secret,
     preflight_check_config,
 };
-pub use telemetry::{TelemetryEvent, spawn_ws_telemetry};
+pub use telemetry::TelemetryEvent;
 
 #[cfg(test)]
 mod tests {

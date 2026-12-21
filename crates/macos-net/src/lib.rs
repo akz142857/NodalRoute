@@ -885,6 +885,32 @@ mod tests {
     }
 
     #[test]
+    fn managed_proxy_target_filters_invalid_bypass_entries_consistently() {
+        let dir = TempDir::new().unwrap();
+        let ledger_path = dir.path().join("recovery_ledger.json");
+        let backend = MockBackend {
+            services: Arc::new(Mutex::new(vec![sample_wifi_with_pac()])),
+            drop_socks_on_write: false,
+        };
+        let ctrl = SystemProxyController::new(backend.clone());
+        let noisy = vec![
+            "-flag.local".into(),
+            "Empty".into(),
+            "empty".into(),
+            "   ".into(),
+            "*.safe.local".into(),
+        ];
+        let enabled = ctrl
+            .enable_system_proxy_with_bypass(&ledger_path, &["Wi-Fi".into()], 7890, &noisy)
+            .unwrap();
+        assert_eq!(enabled, vec!["Wi-Fi".to_string()]);
+        assert_eq!(
+            backend.list_services().unwrap()[0].bypass_domains,
+            vec!["*.safe.local"]
+        );
+    }
+
+    #[test]
     fn explicit_reenable_supersedes_stale_ledger_after_external_proxy_switch() {
         let dir = TempDir::new().unwrap();
         let ledger_path = dir.path().join("recovery_ledger.json");

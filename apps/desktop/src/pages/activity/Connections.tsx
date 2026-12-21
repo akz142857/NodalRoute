@@ -1,7 +1,8 @@
 import { tr, useLanguage } from "../../interface";
-import { memo, useMemo, useRef, useState } from "react";
+import { memo, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Activity, FlaskConical, Search, X } from "lucide-react";
-import { api, formatBytes, formatError, maskIp } from "../../api";
+import { api, formatBytes, formatError, maskIp, maskNodeName } from "../../api";
+import { scrubIpAddresses } from "../../ipPrivacy";
 import { AppleSheet } from "../../components/AppleSheet";
 import { ConfirmSheet } from "../../components/ConfirmSheet";
 import { ContextMenu, type ContextMenuItem } from "../../components/ContextMenu";
@@ -48,8 +49,9 @@ interface RowProps { c: ConnectionRecord; hideIp: boolean; language: string; act
 
 const ConnectionRow = memo(function ConnectionRow({ c, hideIp, actions }: RowProps) {
   const target = address(c, hideIp);
-  const chain = c.chains.join(" → ") || "—";
-  const rule = rawRule(c);
+  const displayChains = hideIp ? c.chains.map(ch => maskNodeName(ch, true)) : c.chains;
+  const chain = displayChains.join(" → ") || "—";
+  const rule = scrubIpAddresses(rawRule(c), hideIp);
   return <tr onContextMenu={e => actions.context(e, c)}>
     <td>
       <button className="act-target" title={target} aria-haspopup="dialog" onClick={() => actions.detail(c)}>
@@ -60,12 +62,12 @@ const ConnectionRow = memo(function ConnectionRow({ c, hideIp, actions }: RowPro
       </button>
     </td>
     <td className="act-process truncate" title={c.process || undefined}>{c.process || "—"}</td>
-    <td><button className="act-target truncate" title={rule} onClick={() => actions.detail(c)}>{connectionRule(rule)}</button></td>
+    <td><button className="act-target truncate" title={rule} onClick={() => actions.detail(c)}>{scrubIpAddresses(connectionRule(rawRule(c)), hideIp)}</button></td>
     <td title={chain}>
-      <div className="truncate">{c.chains[0] || "—"}<span className="act-wide-chain">
-        {c.chains.length > 1 && " → " + c.chains.slice(1).join(" → ")}
+      <div className="truncate">{displayChains[0] || "—"}<span className="act-wide-chain">
+        {displayChains.length > 1 && " → " + displayChains.slice(1).join(" → ")}
       </span></div>
-      {c.chains.length > 1 && <span className="act-compact-chain hidden truncate">→ {c.chains.slice(1).join(" → ")}</span>}
+      {displayChains.length > 1 && <span className="act-compact-chain hidden truncate">→ {displayChains.slice(1).join(" → ")}</span>}
     </td>
     <td className="act-traffic mono">
       <div title={tr("上传 ") + formatBytes(c.upload)}>↑ {formatBytes(c.upload)}</div>
@@ -90,10 +92,15 @@ export function Connections({ records, running, query, change, hideIp, onRefresh
   // Keep the search index local to this snapshot. Never reuse unmasked
   // values after changing privacy mode or language. Skip it for an empty query.
   const searching = Boolean(term);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+  }, [term]);
   const fields = useMemo(() => searching ? records.map(c => {
-    const rule = rawRule(c);
+    const rule = scrubIpAddresses(rawRule(c), hideIp);
+    const chains = hideIp ? c.chains.map(ch => maskNodeName(ch, true)) : c.chains;
     return [address(c, hideIp), maskIp(c.destination_ip, hideIp), c.network, c.process, rule,
-      connectionRule(rule), ...c.chains].map(value => value?.toLowerCase());
+      scrubIpAddresses(connectionRule(rawRule(c)), hideIp), ...chains].map(value => value?.toLowerCase());
   }) : null, [records, searching, hideIp, language]);
   const shown = useMemo(() => fields
     ? records.filter((_, i) => fields[i].some(value => value?.includes(term)))
@@ -138,7 +145,7 @@ export function Connections({ records, running, query, change, hideIp, onRefresh
       <FilterField query={query} change={change} label={tr("搜索目标、进程或规则")} />
       <button className="act-button hig-bezel act-danger" disabled={!records.length} onClick={() => setConfirm(true)}>{tr("全部断开…")}</button>
     </div>
-    <div className={"act-scroll act-list hig-card" + (!shown.length ? " act-empty-table" : "")} key={term}>
+    <div ref={scrollRef} className={"act-scroll act-list hig-card" + (!shown.length ? " act-empty-table" : "")}>
       <table className="act-connections" aria-label={tr("实时连接")}>
         <thead><tr>
           <th>{tr("目标")}<span className="act-combined">{tr(" / 进程")}</span></th>
@@ -158,8 +165,8 @@ export function Connections({ records, running, query, change, hideIp, onRefresh
       footer={<button className="act-button hig-bezel" onClick={() => void copy(detail)}>{tr("复制目标地址")}</button>}>
       <dl className="act-facts">
         {[[tr("目标"), address(detail, hideIp)], [tr("目标 IP"), maskIp(detail.destination_ip, hideIp)],
-          [tr("协议"), detail.network.toUpperCase()], [tr("进程"), detail.process], [tr("命中规则"), rawRule(detail)],
-          [tr("策略链"), detail.chains.join(" → ")], [tr("上传 / 下载"), formatBytes(detail.upload) + " / " + formatBytes(detail.download)],
+          [tr("协议"), detail.network.toUpperCase()], [tr("进程"), detail.process], [tr("命中规则"), scrubIpAddresses(rawRule(detail), hideIp)],
+          [tr("策略链"), detail.chains.map(ch => maskNodeName(ch, hideIp)).join(" → ")], [tr("上传 / 下载"), formatBytes(detail.upload) + " / " + formatBytes(detail.download)],
           [tr("开始时间"), detail.start]].map(([label, value]) =>
           <div key={label}><dt>{label}</dt><dd>{value || "—"}</dd></div>)}
       </dl>

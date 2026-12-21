@@ -16,6 +16,7 @@ pub struct ClashTranslationReport {
 /// Translates a Clash / Mihomo YAML document into modern `sing-box` 1.12/1.13+ JSON
 /// while enforcing referential integrity (every outbound and rule_set reference resolves).
 pub fn translate_clash_yaml(yaml_text: &str) -> RouteResult<(Value, ClashTranslationReport)> {
+    crate::override_engine::check_yaml_alias_budget(yaml_text)?;
     let root: YamlValue = serde_yaml_ng::from_str(yaml_text).map_err(|e| {
         RouteError::new(FailureStage::ParseSource, "Failed to parse Clash YAML")
             .with_detail(format!("Line {}", e.location().map_or(0, |v| v.line())))
@@ -220,7 +221,10 @@ pub fn translate_clash_yaml(yaml_text: &str) -> RouteResult<(Value, ClashTransla
             report.rule_count += 1;
             match translate_rule(rule_str, &default_proxy_tag, &mut rule_sets) {
                 RuleTranslation::Rule(val) => route_rules.push(val),
-                RuleTranslation::Final(target) => final_outbound = target,
+                RuleTranslation::Final(target) => {
+                    final_outbound = target;
+                    break;
+                }
                 RuleTranslation::Skip(warn) => {
                     if warn.is_some() {
                         if rule_str
@@ -676,13 +680,6 @@ fn build_tls_force(p: &serde_yaml_ng::Mapping, enabled: bool) -> Option<Value> {
         && !ca_str.trim().is_empty()
     {
         tls.insert("certificate".to_string(), Value::String(ca_str.to_owned()));
-    } else if let Some(ca_path) = get_str_ref(p, "ca")
-        && !ca_path.trim().is_empty()
-    {
-        tls.insert(
-            "certificate_path".to_string(),
-            Value::String(ca_path.to_owned()),
-        );
     }
     if get_bool(p, "skip-cert-verify").unwrap_or(false) {
         tls.insert("insecure".to_string(), Value::Bool(true));
@@ -1069,6 +1066,18 @@ fn translate_rule(
         }
         "GEOSITE" => {
             let site = payload.to_lowercase();
+            let valid_part = |s: &str| {
+                !s.is_empty()
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'!'))
+            };
+            let valid_site = match site.split_once('@') {
+                Some((base, attr)) => !attr.contains('@') && valid_part(base) && valid_part(attr),
+                None => valid_part(&site),
+            };
+            if !valid_site {
+                return RuleTranslation::Skip(Some("Invalid GeoSite code".into()));
+            }
             let tag = format!("geosite-{site}");
             rule_sets.entry(tag.clone()).or_insert_with(|| {
                 let mut rs = json!({
@@ -1216,7 +1225,7 @@ fn is_local_dns_policy_value(v: &YamlValue) -> bool {
         // Explicit non-direct detour fragment like `#Proxy` or `#AI-Exit`
         return false;
     }
-    lower == "system"
+    if lower == "system"
         || lower.starts_with("dhcp://")
         || lower.contains("223.5.5.5")
         || lower.contains("223.6.6.6")
@@ -1227,10 +1236,34 @@ fn is_local_dns_policy_value(v: &YamlValue) -> bool {
         || lower.contains("dnspod")
         || lower.contains("doh.pub")
         || lower.contains("360.cn")
-        || lower.starts_with("10.")
-        || lower.starts_with("192.168.")
-        || lower.starts_with("127.")
-        || lower.starts_with("100.100.100.100")
+    {
+        return true;
+    }
+    let stripped = lower
+        .split_once("://")
+        .map_or(lower.as_str(), |(_, rest)| rest)
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    let host = if let Some(rest) = stripped.strip_prefix('[') {
+        rest.split(']').next().unwrap_or_default()
+    } else if stripped.matches(':').count() == 1 {
+        stripped.split(':').next().unwrap_or_default()
+    } else {
+        stripped
+    };
+    host.parse::<std::net::IpAddr>().is_ok_and(|ip| match ip.to_canonical() {
+        std::net::IpAddr::V4(v) => {
+            let o = v.octets();
+            v.is_private()
+                || v.is_loopback()
+                || v.is_link_local()
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        }
+        std::net::IpAddr::V6(v) => {
+            v.is_unique_local() || v.is_loopback() || v.is_unicast_link_local()
+        }
+    })
 }
 
 fn extract_plain_ip(raw: &str) -> Option<String> {
@@ -1238,12 +1271,14 @@ fn extract_plain_ip(raw: &str) -> Option<String> {
     if trimmed.contains("://") {
         return None;
     }
-    let host = trimmed.split(':').next()?;
-    if host.parse::<std::net::IpAddr>().is_ok() {
-        Some(host.to_string())
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split(']').next()?
+    } else if trimmed.matches(':').count() == 1 {
+        trimmed.split(':').next()?
     } else {
-        None
-    }
+        trimmed
+    };
+    host.parse::<std::net::IpAddr>().ok().map(|ip| ip.to_string())
 }
 
 fn map_target(raw: &str) -> String {
@@ -1276,8 +1311,17 @@ fn get_u16(m: &serde_yaml_ng::Mapping, k: &str) -> Option<u16> {
 
 fn get_u64_mbps(m: &serde_yaml_ng::Mapping, k: &str) -> Option<u64> {
     let s = get_str(m, k)?;
-    let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse::<u64>().ok()
+    let trimmed = s.trim();
+    let digit_len = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    let val = trimmed[..digit_len].parse::<u64>().ok()?;
+    let unit = trimmed[digit_len..].trim().to_ascii_lowercase();
+    if unit.starts_with("gbps") || unit == "g" {
+        val.checked_mul(1000)
+    } else if unit.starts_with("kbps") || unit == "k" {
+        Some((val / 1000).max(u64::from(val > 0)))
+    } else {
+        Some(val)
+    }
 }
 
 fn get_bool(m: &serde_yaml_ng::Mapping, k: &str) -> Option<bool> {

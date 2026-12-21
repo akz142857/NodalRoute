@@ -39,6 +39,9 @@ pub fn store_secret(vault_dir: &Path, account: &str, secret: &str) -> RouteResul
         if let Ok(path) = fallback_path(vault_dir, account) {
             let _ = std::fs::remove_file(path);
         }
+        if let Ok(legacy) = legacy_fallback_path(vault_dir, account) {
+            let _ = std::fs::remove_file(legacy);
+        }
         return Ok(());
     }
 
@@ -75,15 +78,9 @@ fn secret_error(error: std::io::Error) -> RouteError {
         .with_detail(error.to_string())
 }
 
-fn fallback_path(vault: &Path, account: &str) -> RouteResult<std::path::PathBuf> {
-    if account.trim().is_empty() {
-        return Err(RouteError::new(
-            FailureStage::KeychainIo,
-            "Refusing empty secret account identifier",
-        ));
-    }
+fn checked_secret_path(vault: &Path, filename: String) -> RouteResult<std::path::PathBuf> {
     let dir = vault.join(".secrets");
-    let path = dir.join(sanitize_filename(account));
+    let path = dir.join(filename);
     for node in [&dir, &path] {
         match std::fs::symlink_metadata(node) {
             Ok(meta) if unsafe_link(&meta) => {
@@ -101,11 +98,43 @@ fn fallback_path(vault: &Path, account: &str) -> RouteResult<std::path::PathBuf>
     Ok(path)
 }
 
+fn hashed_account_filename(account: &str) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, account.as_bytes());
+    let mut out = String::with_capacity(68);
+    out.push_str("v2_");
+    for b in digest.as_ref() {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn fallback_path(vault: &Path, account: &str) -> RouteResult<std::path::PathBuf> {
+    if account.trim().is_empty() {
+        return Err(RouteError::new(
+            FailureStage::KeychainIo,
+            "Refusing empty secret account identifier",
+        ));
+    }
+    checked_secret_path(vault, hashed_account_filename(account))
+}
+
+fn legacy_fallback_path(vault: &Path, account: &str) -> RouteResult<std::path::PathBuf> {
+    if account.trim().is_empty() {
+        return Err(RouteError::new(
+            FailureStage::KeychainIo,
+            "Refusing empty secret account identifier",
+        ));
+    }
+    checked_secret_path(vault, sanitize_filename(account))
+}
+
 #[cfg(unix)]
 fn save_fallback_secret(vault: &Path, account: &str, secret: &str) -> RouteResult<()> {
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let path = fallback_path(vault, account)?;
+    let legacy = legacy_fallback_path(vault, account)?;
     let dir = vault.join(".secrets");
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -117,6 +146,7 @@ fn save_fallback_secret(vault: &Path, account: &str, secret: &str) -> RouteResul
     file.write_all(secret.as_bytes()).map_err(secret_error)?;
     file.as_file().sync_all().map_err(secret_error)?;
     file.persist(path).map_err(|err| secret_error(err.error))?;
+    let _ = std::fs::remove_file(legacy);
     if let Ok(d) = std::fs::File::open(&dir) {
         let _ = d.sync_all();
     }
@@ -146,10 +176,18 @@ pub fn load_secret(vault_dir: &Path, account: &str) -> RouteResult<Option<String
     }
 
     let path = fallback_path(vault_dir, account)?;
-    if !path.try_exists().map_err(secret_error)? {
+    if path.try_exists().map_err(secret_error)? {
+        let s = std::fs::read_to_string(&path).map_err(|e| {
+            RouteError::new(FailureStage::KeychainIo, "Failed reading fallback secret")
+                .with_detail(e.to_string())
+        })?;
+        return Ok(Some(s));
+    }
+    let legacy = legacy_fallback_path(vault_dir, account)?;
+    if !legacy.try_exists().map_err(secret_error)? {
         return Ok(None);
     }
-    let s = std::fs::read_to_string(&path).map_err(|e| {
+    let s = std::fs::read_to_string(&legacy).map_err(|e| {
         RouteError::new(FailureStage::KeychainIo, "Failed reading fallback secret")
             .with_detail(e.to_string())
     })?;
@@ -163,6 +201,9 @@ pub fn delete_secret(vault_dir: &Path, account: &str) {
         security_framework::passwords::delete_generic_password(LEGACY_KEYCHAIN_SERVICE, account);
     if let Ok(path) = fallback_path(vault_dir, account) {
         let _ = std::fs::remove_file(path);
+    }
+    if let Ok(legacy) = legacy_fallback_path(vault_dir, account) {
+        let _ = std::fs::remove_file(legacy);
     }
 }
 
@@ -441,23 +482,38 @@ fn dav_request(
     user: &str,
     password: &str,
 ) -> RouteResult<reqwest::RequestBuilder> {
-    let url = format!("{}/{name}", base.trim_end_matches('/'));
-    let parsed = reqwest::Url::parse(&url).map_err(|_| {
+    let mut parsed = reqwest::Url::parse(base.trim()).map_err(|_| {
         RouteError::new(FailureStage::BackupSync, "WebDAV 地址格式无效")
     })?;
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(RouteError::new(
+            FailureStage::BackupSync,
+            "WebDAV 地址不支持查询参数或片段",
+        ));
+    }
+    {
+        let mut segs = parsed.path_segments_mut().map_err(|_| {
+            RouteError::new(FailureStage::BackupSync, "WebDAV 地址格式无效")
+        })?;
+        segs.pop_if_empty();
+        segs.push(name);
+    }
     if !credentials_may_travel(&parsed) {
         return Err(RouteError::new(
             FailureStage::BackupSync,
             "WebDAV 公网地址必须使用 https://，以免明文发送账号密码",
         ));
     }
-    let client = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         // Basic auth must never follow a redirect to another origin or scheme.
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(dav_error)?;
-    Ok(client.request(method, url).basic_auth(user, Some(password)))
+        .redirect(reqwest::redirect::Policy::none());
+    // Plain-HTTP local NAS targets must never route Basic Auth through a system HTTP proxy.
+    if parsed.scheme() == "http" {
+        builder = builder.no_proxy();
+    }
+    let client = builder.build().map_err(dav_error)?;
+    Ok(client.request(method, parsed).basic_auth(user, Some(password)))
 }
 
 /// Basic auth sends the password in every request. Plain HTTP is accepted only
@@ -542,7 +598,14 @@ pub async fn upload_webdav_encrypted_backup(
         username,
         password,
     )?;
-    upload(request, &encrypt_backup_bundle(bundle, passphrase)?).await
+    let bundle_owned = bundle.clone();
+    let pass_owned = passphrase.to_owned();
+    let envelope = tokio::task::spawn_blocking(move || {
+        encrypt_backup_bundle(&bundle_owned, &pass_owned)
+    })
+    .await
+    .map_err(|_| RouteError::new(FailureStage::BackupSync, "备份加密任务异常中断"))??;
+    upload(request, &envelope).await
 }
 
 pub async fn download_webdav_encrypted_backup(
@@ -558,8 +621,11 @@ pub async fn download_webdav_encrypted_backup(
         username,
         password,
     )?;
-    let envelope = download(request).await?;
-    decrypt_backup_bundle(&envelope, passphrase)
+    let envelope: EncryptedBackupEnvelope = download(request).await?;
+    let pass_owned = passphrase.to_owned();
+    tokio::task::spawn_blocking(move || decrypt_backup_bundle(&envelope, &pass_owned))
+        .await
+        .map_err(|_| RouteError::new(FailureStage::BackupSync, "备份解密任务异常中断"))?
 }
 
 #[cfg(test)]
@@ -727,5 +793,20 @@ mod tests {
             env.iterations = iterations;
             assert!(decrypt_backup_bundle(&env, "pw").is_err(), "{iterations}");
         }
+    }
+
+    #[test]
+    fn fallback_secret_store_isolates_similar_account_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = fallback_path(dir.path(), "profile:a_b").unwrap();
+        let b = fallback_path(dir.path(), "profile_a:b").unwrap();
+        let c = fallback_path(dir.path(), "Profile:a_b").unwrap();
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(b, c);
+        save_fallback_secret(dir.path(), "profile:a_b", "secret-1").unwrap();
+        save_fallback_secret(dir.path(), "profile_a:b", "secret-2").unwrap();
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "secret-1");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "secret-2");
     }
 }

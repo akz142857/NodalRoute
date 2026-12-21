@@ -87,13 +87,14 @@ body,
   overscroll-behavior-x: none;
 }
 
-/* Shared by the main window and tray WebViews, including nested scroll areas. */
+/* Shared by the main window and tray WebViews, scoped to actual scroll areas
+   so hovering non-scrollable nodes never invalidates styles across the whole DOM. */
 @media not (forced-colors: active) {
-  :where(*) {
+  :where(.workspace-scroll, .act-scroll, .overflow-auto, .overflow-y-auto, .overflow-x-auto, textarea) {
     --ds-scrollbar-current: var(--ds-scrollbar-thumb);
   }
 
-  :where(*):hover {
+  :where(.workspace-scroll, .act-scroll, .overflow-auto, .overflow-y-auto, .overflow-x-auto, textarea):hover {
     --ds-scrollbar-current: var(--ds-scrollbar-thumb-in-area);
   }
 

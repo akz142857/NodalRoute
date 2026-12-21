@@ -26,3 +26,19 @@ export function maskNodeName(name: string, hidden: boolean): string {
   const masked = name.replace(/(?:\d{1,3}\.){3}\d{1,3}/g, ip => maskIp(ip, true));
   return containsAddress(masked) ? "***" : masked;
 }
+
+const IPV4_CIDR_RE = /(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(\/\d{1,2})?(?![\d.])/g;
+const IPV6_CIDR_RE = /(?<![:\da-fA-F])(?:[\da-fA-F]{0,4}:){2,7}[\da-fA-F]{0,4}(\/\d{1,3})?(?![:\da-fA-F])/g;
+
+/** Scrub embedded IPv4/IPv6 addresses (and CIDRs) inside free-form prose, logs, or JSON. */
+export function scrubIpAddresses(text: string, hidden: boolean): string {
+  if (!hidden || !text || !containsAddress(text)) return text;
+  return text
+    .replace(IPV4_CIDR_RE, (_, ip: string, cidr?: string) => `${maskIp(ip, true)}${cidr ? "/**" : ""}`)
+    .replace(IPV6_CIDR_RE, (match, cidr?: string) => {
+      // Avoid scrubbing pure HH:MM:SS timestamps like 12:34:56
+      if (/^\d{1,2}:\d{2}:\d{2}$/.test(match)) return match;
+      const bare = cidr ? match.slice(0, -cidr.length) : match;
+      return `${maskIp(bare, true)}${cidr ? "/**" : ""}`;
+    });
+}

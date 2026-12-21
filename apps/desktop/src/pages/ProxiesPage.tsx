@@ -37,7 +37,7 @@ import { useRouteKey } from "../evalStore";
 import { isInventory, isProxyNode, isSelector, previewGroups, proxyGroups } from "../proxyGroups";
 import { indexSelfHostedByTag } from "../selfHosted";
 import { refreshSelfHostedFleet, useSelfHostedFleet } from "../selfHostedPatrolStore";
-import { api, formatError, hasAiLabel } from "../api";
+import { api, formatError, hasAiLabel, maskNodeName } from "../api";
 import { copyTextToClipboard } from "../utils/clipboard";
 import { ConfirmSheet } from "../components/ConfirmSheet";
 import { ContextMenu, type ContextMenuItem } from "../components/ContextMenu";
@@ -109,6 +109,7 @@ interface Props {
   hasKernel: boolean;
   busy: boolean;
   downloadingKernel: boolean;
+  hideIp: boolean;
   onStartProfile: (id: string) => void;
   onDownloadKernel: () => void;
   onOpenSettings: () => void;
@@ -187,6 +188,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
   hasKernel,
   busy,
   downloadingKernel,
+  hideIp,
   onStartProfile,
   onDownloadKernel,
   onOpenSettings,
@@ -353,6 +355,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
   };
 
   const loadVersion = useRef(0);
+  const selfHostedReqRef = useRef(0);
   const currentSession = useRef(session);
   currentSession.current = session;
   const loadLive = async () => {
@@ -394,16 +397,16 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
   };
 
   const loadSelfHostedNodes = async (profileId = activeProfileId) => {
-    const version = loadVersion.current;
+    const reqId = ++selfHostedReqRef.current;
     if (!profileId) {
       setSelfHostedNodes([]);
       return;
     }
     try {
       const list = await api.listSelfHostedNodes(profileId);
-      if (version === loadVersion.current) setSelfHostedNodes(list);
+      if (reqId === selfHostedReqRef.current) setSelfHostedNodes(list);
     } catch {
-      if (version === loadVersion.current) setSelfHostedNodes([]);
+      if (reqId === selfHostedReqRef.current) setSelfHostedNodes([]);
     }
   };
 
@@ -421,7 +424,10 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
     if (!session) void loadPreview();
     void loadSelfHostedNodes(activeProfileId);
     void refreshSelfHostedFleet();
-    return () => { loadVersion.current++; };
+    return () => {
+      loadVersion.current++;
+      selfHostedReqRef.current++;
+    };
   }, [session, activeProfileId]);
 
   // A retained tab must also reflect tray changes, automatic switches and rollbacks.
@@ -622,7 +628,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
             {" · "}
             {modeLabel(routingMode)}
             {kernelReady && routingMode === "global" && data?.global_outbound && !primary &&
-              <> · {tr("全局出口 · {0}", data.global_outbound)}</>}
+              <> · {tr("全局出口 · {0}", maskNodeName(data.global_outbound, hideIp))}</>}
             {!kernelReady && tr(" · 静态预览")}
           </p>
         </div>
@@ -1046,7 +1052,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                         {kernelReady && current ? (
                           <span className="inline-flex max-w-[180px] items-center gap-1.5 truncate rounded-full bg-[var(--ds-accent)]/12 px-2 py-0.5 text-[11px] font-medium text-[var(--ds-accent)]">
                             <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--ds-accent)]" />
-                            <span className="truncate">{current}</span>
+                            <span className="truncate">{maskNodeName(current, hideIp)}</span>
                           </span>
                         ) : !kernelReady && (
                           <span className="rounded-full bg-black/5 px-2 py-0.5 text-[10.5px] text-[var(--ds-text-secondary)] dark:bg-white/8">
@@ -1168,7 +1174,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                     <div className={`hig-node-grid ${readOnly ? "gap-x-6! gap-y-0!" : ""}`} role="list">
                       {visible.map((nodeName) => {
                         const strategy = strategies.includes(nodeName);
-                        const displayName = choiceLabel(nodeName);
+                        const displayName = strategy ? choiceLabel(nodeName) : maskNodeName(choiceLabel(nodeName), hideIp);
                         const info = effectiveData.nodes[nodeName];
                         const selected = kernelReady && group.now === nodeName;
                         const pending = switching?.group === group.name && switching.node === nodeName;
@@ -1208,7 +1214,8 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
                             role="listitem"
                             id={JSON.stringify([group.name, nodeName])}
                             key={nodeName}
-                            title={readOnly ? `${nodeName} · ${hint}` : undefined}
+                            title={readOnly ? `${displayName} · ${hint}` : undefined}
+                            style={{ contentVisibility: "auto", containIntrinsicSize: isCompact ? "auto 42px" : "auto 60px" }}
                             onContextMenu={(e) => {
                               e.preventDefault();
                               if (strategy) return;
@@ -1446,6 +1453,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
       {fleetOpen && (
         <SelfHostedFleetSheet
           open={fleetOpen}
+          hideIp={hideIp}
           activeProfileId={activeProfileId ?? null}
           candidates={activeProfileId ? Object.entries(effectiveData?.nodes ?? {})
             .filter(([name, n]) => /^(shadowsocks|ss|hy2|hysteria2)$/i.test(n.type) &&
@@ -1475,6 +1483,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
           profileId={selfHostedSheetTarget.profileId}
           profileName={selfHostedSheetTarget.profileName}
           nodeTag={selfHostedSheetTarget.nodeTag}
+          hideIp={hideIp}
           kernelReady={kernelReady && selfHostedSheetTarget.profileId === activeProfileId}
           pageVisible={pageVisible}
           initialTab={selfHostedSheetTarget.tab}
@@ -1496,7 +1505,7 @@ export const ProxiesPage: React.FC<Props> = React.memo(({
           title={tr("解绑自建节点")}
           message={tr(
             "确定解除节点「{0}」的自建绑定吗？将同时清除 SSH 配置、本地可信证书指纹与定期巡检策略（不会修改远端服务器）。",
-            pendingUnbind.nodeTag,
+            maskNodeName(pendingUnbind.nodeTag, hideIp),
           )}
           action={tr("确认解绑")}
           onCancel={() => setPendingUnbind(null)}

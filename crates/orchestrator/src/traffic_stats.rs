@@ -1451,6 +1451,9 @@ impl Orchestrator {
             .await
             .ok();
             if let Some(owners) = owners {
+                // Deduplicate PID lookups per scan: 1 mutex + 1 sysctl per unique PID
+                // instead of per connection (up to 100x reduction under browser bursts).
+                let mut resolved_pids: HashMap<u32, String> = HashMap::new();
                 for conn in items.iter_mut().take(MAX_SEEN_CONNS) {
                     if conn.process_mut().is_some() {
                         continue;
@@ -1461,9 +1464,11 @@ impl Orchestrator {
                         && let Some(ip) = macos_proc::parse_ip(conn.source_ip())
                         && let Some(pid) = owners.resolve(is_tcp, ip, port)
                     {
-                        let path = self.traffic.resolve_and_cache_pid(pid);
+                        let path = resolved_pids
+                            .entry(pid)
+                            .or_insert_with(|| self.traffic.resolve_and_cache_pid(pid));
                         if !path.is_empty() {
-                            *conn.process_mut() = Some(path);
+                            *conn.process_mut() = Some(path.clone());
                         }
                     }
                 }

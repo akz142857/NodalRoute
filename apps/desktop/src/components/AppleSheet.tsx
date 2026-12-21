@@ -126,9 +126,9 @@ export const AppleSheet: React.FC<AppleSheetProps> = ({
       <div className={`flex max-h-[calc(100vh-2.5rem)] flex-col overflow-hidden rounded-2xl ${heightClass ?? ""}`}>
         <div className="flex items-start justify-between gap-4 border-b border-[var(--ds-separator)] px-5 py-4">
           <div className="min-w-0 flex-1">
-            <h1 id={titleId} className="truncate text-[15px] font-semibold tracking-[-0.01em]">
+            <h2 id={titleId} className="truncate text-[15px] font-semibold tracking-[-0.01em]">
               {title}
-            </h1>
+            </h2>
             {subtitle && (
               <p className="mt-0.5 text-[11.5px] text-[var(--ds-text-secondary)]">{subtitle}</p>
             )}

@@ -6,6 +6,7 @@ import {
   dismissToast,
   pauseToast,
   resumeToast,
+  useToastHistory,
   useToastStore,
   type ToastTone,
 } from "../toastStore";
@@ -172,10 +173,11 @@ export const ToastViewport: React.FC = () => {
  * can always review recently dismissed notifications without cluttering pages.
  */
 export const NotificationHistoryButton: React.FC = () => {
-  const { history } = useToastStore();
+  const history = useToastHistory();
   const [open, setOpen] = useState(false);
   const [lastSeenAt, setLastSeenAt] = useState(0);
   const containerRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
 
   const unreadCount = history.filter((h) => h.createdAt > lastSeenAt).length;
   const hasUnreadError = history.some((h) => h.createdAt > lastSeenAt && h.tone === "error");
@@ -192,6 +194,7 @@ export const NotificationHistoryButton: React.FC = () => {
       if (e.key === "Escape") {
         e.stopPropagation();
         setOpen(false);
+        triggerRef.current?.focus({ preventScroll: true });
       }
     };
     document.addEventListener("mousedown", onDocDown);
@@ -213,9 +216,11 @@ export const NotificationHistoryButton: React.FC = () => {
   return (
     <div ref={containerRef} className="relative">
       <button
+        ref={triggerRef}
         type="button"
         onClick={toggle}
         aria-expanded={open}
+        aria-haspopup="dialog"
         aria-label={tr("通知记录")}
         title={tr("查看近期通知记录")}
         className="hig-toolbar-btn relative"
@@ -232,7 +237,11 @@ export const NotificationHistoryButton: React.FC = () => {
       </button>
 
       {open && (
-        <div className="hig-glass absolute right-0 top-full z-50 mt-2 w-80 overflow-hidden rounded-2xl border border-[var(--ds-separator)] shadow-2xl">
+        <div
+          role="dialog"
+          aria-label={tr("通知记录")}
+          className="hig-glass absolute right-0 top-full z-50 mt-2 w-80 overflow-hidden rounded-2xl border border-[var(--ds-separator)] shadow-2xl"
+        >
           <div className="flex items-center justify-between border-b border-[var(--ds-separator)] px-3.5 py-2.5">
             <span className="text-[12px] font-semibold">{tr("近期通知 (")}{history.length})</span>
             {history.length > 0 && (

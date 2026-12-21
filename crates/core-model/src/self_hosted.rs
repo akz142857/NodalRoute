@@ -61,7 +61,11 @@ impl SelfHostedEndpoint {
             .strip_prefix('[')
             .and_then(|s| s.strip_suffix(']'))
             .unwrap_or(trimmed);
-        unbracketed.trim_end_matches('.').to_ascii_lowercase()
+        let cleaned = unbracketed.trim_end_matches('.');
+        if let Ok(ip) = cleaned.parse::<IpAddr>() {
+            return ip.to_canonical().to_string();
+        }
+        cleaned.to_ascii_lowercase()
     }
 
     pub fn new(
@@ -206,6 +210,23 @@ pub fn validate_ssh_host(host: &str) -> RouteResult<()> {
         return Err(RouteError::new(
             FailureStage::SchemaGuard,
             "SSH 主机名包含非法字符或格式不正确。",
+        ));
+    }
+    // Reject alternate IPv4 inet_aton representations (e.g. "2130706433", "127.1",
+    // "0x7f000001", "0177.0.0.1") that bypass IpAddr::parse yet resolve to loopback
+    // or link-local via libc getaddrinfo. RFC 1123 / WHATWG forbid all-numeric TLDs
+    // and numeric/hex/octal dotted-number hosts.
+    let is_inet_aton_part = |s: &str| {
+        s.bytes().all(|b| b.is_ascii_digit())
+            || s.strip_prefix("0x")
+                .or_else(|| s.strip_prefix("0X"))
+                .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    let last_label = labels.last().copied().unwrap_or_default();
+    if is_inet_aton_part(last_label) || (labels.len() <= 4 && labels.iter().all(|l| is_inet_aton_part(l))) {
+        return Err(RouteError::new(
+            FailureStage::SchemaGuard,
+            "SSH 主机地址无效，请使用标准点分 IPv4、IPv6 或合法域名。",
         ));
     }
     Ok(())
@@ -1432,4 +1453,39 @@ pub struct RemoteUpgradeAssessment {
     pub verification_steps: Vec<String>,
     #[serde(default)]
     pub unverified_items: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssh_host_rejects_alternate_ipv4_encodings_and_canonicalizes_ipv6() {
+        for bad in [
+            "2130706433",
+            "127.1",
+            "0x7f000001",
+            "0x7f.0.0.1",
+            "0177.0.0.1",
+            "::ffff:127.0.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "localhost",
+        ] {
+            assert!(
+                validate_ssh_host(bad).is_err(),
+                "expected validate_ssh_host to reject {bad:?}"
+            );
+        }
+        assert!(validate_ssh_host("198.51.100.10").is_ok());
+        assert!(validate_ssh_host("node1.example.com").is_ok());
+        assert_eq!(
+            SelfHostedEndpoint::normalize_server("2001:0db8:0000::0001"),
+            "2001:db8::1"
+        );
+        assert_eq!(
+            SelfHostedEndpoint::normalize_server("::ffff:198.51.100.10"),
+            "198.51.100.10"
+        );
+    }
 }

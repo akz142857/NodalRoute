@@ -34,7 +34,10 @@ pub fn supports_default_dns(doc: &Value) -> bool {
                             && !ip.is_unspecified()
                             && !matches!(host, PEER | "fd00::2")
                     }
-                    Err(_) => s["domain_resolver"].is_string() && host != "localhost",
+                    Err(_) => {
+                        s["domain_resolver"].is_string()
+                            && !host.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+                    }
                 }
             }
             _ => false,
@@ -90,9 +93,15 @@ pub(super) const LAUNCH: &str = r#"owner=$$
   hold() {
     printf '%s\n' 'd.init' 'd.add ServerAddresses * 172.19.0.2' 'd.add SupplementalMatchDomains * ""' 'd.add SupplementalMatchDomainsNoSearch # 1' 'd.add SearchOrder # 10000' "add $key temporary"
     notified=0
+    ticks=0
     while alive; do
-      /bin/sleep 10
+      /bin/sleep 1
       alive || return
+      ticks=$((ticks+1))
+      if [ "$ticks" -lt 10 ]; then
+        continue
+      fi
+      ticks=0
       ready || { /bin/sleep 1; alive && ready || return; }
       printf 'show %s\n' "$key" | /usr/sbin/scutil | /usr/bin/grep -q '172\.19\.0\.2$' || return
       if /usr/sbin/scutil --dns | /usr/bin/awk '/nameserver\[0\]/ {found=($NF=="172.19.0.2"); exit} END {exit !found}'; then

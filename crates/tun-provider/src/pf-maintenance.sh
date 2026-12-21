@@ -34,10 +34,22 @@ while [ "$(date +%s)" -lt "$end" ]; do
     elif [ -d "$box/in/backup" ]; then final=$backup
     else sleep 1; continue
     fi
+    # If recover_job restarted TUN during maintenance, the session generation
+    # is unchanged while pid/tun moved forward. Follow the live pair and
+    # rewrite the utun name in the expected/final rules to avoid locking the
+    # user permanently in PF.
+    cur_iface=$(cat "$base/tun")
+    cur_pid=$(cat "$base/pid")
+    cur_dual=$dual
+    cur_final=$final
+    if [ "$cur_iface" != "$iface" ]; then
+        cur_dual=$(printf '%s\n' "$dual" | sed "s/ on $iface / on $cur_iface /g")
+        cur_final=$(printf '%s\n' "$final" | sed "s/ on $iface / on $cur_iface /g")
+    fi
     if [ "$prior" = 1 ]; then
-        locked retarget "$iface" "$pid" "$final" '' "$dual" "$generation"
+        locked retarget "$cur_iface" "$cur_pid" "$cur_final" '' "$cur_dual" "$generation"
     else
-        locked release "$iface" "$pid" '' '' "$dual" "$generation"
+        locked release "$cur_iface" "$cur_pid" '' '' "$cur_dual" "$generation"
     fi
     exit 0
 done

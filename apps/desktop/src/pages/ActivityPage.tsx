@@ -1,8 +1,9 @@
 import { primaryKey } from "../platform";
 import { tr, useLanguage } from "../interface";
 import { memo, useEffect, useRef, useState } from "react";
+import { useActivityConnections, useActivityLogs } from "../activityStore";
 import type {
-  ConnectionsSnapshot, LogEntry, ProfileMeta, RuleLabInput, RuntimeSnapshot,
+  ProfileMeta, RuleLabInput, RuntimeSnapshot,
 } from "../types";
 import { NetworkProbePanel, type ProbeSection } from "../components/NetworkProbePanel";
 import { Connections } from "./activity/Connections";
@@ -23,8 +24,6 @@ interface Props {
   onTabChange: (tab: ActivitySubtab) => void;
   session: string | null;
   routingMode: RuntimeSnapshot['routing_mode'];
-  conns: ConnectionsSnapshot;
-  logs: LogEntry[];
   profiles: ProfileMeta[];
   activeProfileId: string | null;
   hideIp: boolean;
@@ -39,8 +38,18 @@ interface Props {
   onSnapshotUpdate: (snap: RuntimeSnapshot) => void;
 }
 
+const ConnectionsSlot = memo(function ConnectionsSlot(props: Omit<React.ComponentProps<typeof Connections>, "records">) {
+  const conns = useActivityConnections();
+  return <Connections {...props} records={conns.connections} />;
+});
+
+const LogsSlot = memo(function LogsSlot(props: Omit<React.ComponentProps<typeof Logs>, "logs">) {
+  const logs = useActivityLogs();
+  return <Logs {...props} logs={logs} />;
+});
+
 export const ActivityPage = memo(function ActivityPage({
-  active, visible, onTabChange, session, routingMode, conns, logs, profiles, activeProfileId, hideIp, onToggleHideIp, onSnapshotUpdate,
+  active, visible, onTabChange, session, routingMode, profiles, activeProfileId, hideIp, onToggleHideIp, onSnapshotUpdate,
   requestedSubtab, requestedProbeSection, navNonce, onRefresh, onClearLogs, onPanicReset, onNotify,
 }: Props) {
   useLanguage();
@@ -106,7 +115,7 @@ export const ActivityPage = memo(function ActivityPage({
         ))}
       </div>
       {tab === "connections" && (
-        <Connections key={session} running={!!session} records={conns.connections} hideIp={hideIp} {...filterProps(tab)}
+        <ConnectionsSlot key={session} running={!!session} hideIp={hideIp} {...filterProps(tab)}
           onRefresh={onRefresh} onNotify={onNotify} onIntel={ip => openProbe("intel", ip)}
           onInspect={input => {
             setInspection(prev => ({ input, nonce: prev.nonce + 1 }));
@@ -117,7 +126,7 @@ export const ActivityPage = memo(function ActivityPage({
         <Rules key={pid} visible={visible} profileId={pid} {...filterProps(tab)} />
       )}
       {tab === "logs" && (
-        <Logs key={session} logs={logs} level={level} setLevel={setLevel} onClear={onClearLogs} {...filterProps(tab)} />
+        <LogsSlot key={session} hideIp={hideIp} level={level} setLevel={setLevel} onClear={onClearLogs} {...filterProps(tab)} />
       )}
       <div className={tab === "rulelab" ? "act-scroll" : "hidden"} key={inspection.nonce}>
         <RuleLab context={JSON.stringify([session,routingMode,pid])} visible={visible && tab === "rulelab"} profiles={profiles} defaultProfile={pid} initial={inspection.input} hideIp={hideIp} />

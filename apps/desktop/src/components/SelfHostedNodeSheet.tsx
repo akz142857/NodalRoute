@@ -38,6 +38,7 @@ import type {
 import { PatrolSummary } from "./SelfHostedPatrol";
 import { ConfirmSheet } from "./ConfirmSheet";
 import { isWindows } from "../platform";
+import { maskIp, maskNodeName } from "../ipPrivacy";
 import { AppleSheet } from "./AppleSheet";
 import { SelfHostedLlmDiagnosisPanel, SelfHostedMonitorPanel } from "./SelfHostedP1Panels";
 import { SelfHostedUpgradePanel } from "./SelfHostedUpgradePanel";
@@ -48,6 +49,7 @@ interface Props {
   profileId: string;
   profileName?: string;
   nodeTag: string;
+  hideIp?: boolean;
   kernelReady: boolean;
   pageVisible?: boolean;
   initialTab?: SelfHostedSheetTab;
@@ -73,6 +75,7 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
   profileId,
   profileName,
   nodeTag,
+  hideIp = false,
   kernelReady,
   pageVisible = true,
   initialTab = "security",
@@ -184,10 +187,12 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
       sshUser !== (ssh?.user ?? "root") ||
       sshHost !== (ssh?.host ?? status.endpoint?.server ?? "") ||
       sshPort !== String(ssh?.port ?? 22));
+  const maskedNodeTag = maskNodeName(nodeTag, hideIp);
+  const maskedSshHost = ssh ? maskNodeName(ssh.host, hideIp) : "";
   const target = ssh
-    ? `${ssh.user}@${ssh.host} · ${ssh.port}${ssh.direct_management ? " · " + tr("SSH 直连") : ""}`
-    : nodeTag;
-  const maintenanceTarget = ssh ? `${ssh.user}@${ssh.host} · ${ssh.port}` : nodeTag;
+    ? `${ssh.user}@${maskedSshHost} · ${ssh.port}${ssh.direct_management ? " · " + tr("SSH 直连") : ""}`
+    : maskedNodeTag;
+  const maintenanceTarget = ssh ? `${ssh.user}@${maskedSshHost} · ${ssh.port}` : maskedNodeTag;
   const resetForm = () => {
     setDirectManagement(!!ssh?.direct_management);
     setSshUser(ssh?.user ?? "root");
@@ -208,11 +213,25 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
     fresh && audit?.isolation.latest_backup_restored === false ? audit.isolation.latest_backup_id : null;
 
   useEffect(() => {
-    if (!audit && !checkAt && !pinVerification) return;
-    setNow(Date.now());
-    const timer = window.setInterval(() => setNow(Date.now()), checkAt ? 1000 : 5000);
-    return () => window.clearInterval(timer);
-  }, [audit, checkAt, pinVerification]);
+    if (!pageVisible || (!audit && !checkAt && !pinVerification)) return;
+    let timer: number | undefined;
+    const sync = () => {
+      if (timer !== undefined) {
+        window.clearInterval(timer);
+        timer = undefined;
+      }
+      if (!document.hidden) {
+        setNow(Date.now());
+        timer = window.setInterval(() => setNow(Date.now()), checkAt ? 1000 : 5000);
+      }
+    };
+    sync();
+    document.addEventListener("visibilitychange", sync);
+    return () => {
+      if (timer !== undefined) window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", sync);
+    };
+  }, [pageVisible, audit, checkAt, pinVerification]);
 
   useEffect(() => {
     if (dirty) {
@@ -493,8 +512,8 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
   };
 
   const subtitleParts = [
-    profileName ? `${profileName} / ${nodeTag}` : nodeTag,
-    endpoint ? `${endpoint.protocol}://${endpoint.server}:${endpoint.server_port}` : null,
+    profileName ? `${profileName} / ${maskedNodeTag}` : maskedNodeTag,
+    endpoint ? `${endpoint.protocol}://${maskIp(endpoint.server, hideIp)}:${endpoint.server_port}` : null,
   ].filter(Boolean);
 
   // Segmented control (HIG): equal-width segments, short labels, one line.

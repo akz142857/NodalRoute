@@ -61,7 +61,7 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
   const [query, setQuery] = useState("");
   const [refreshing, setRefreshing] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
-  const [, bumpIcons] = useState(0);
+  const [iconBatchSeq, bumpIcons] = useState(0);
 
   // Monotonic generation counter guards against stale async responses overwriting
   // newer range selections or a freshly cleared state (Invariant T7 / I8 / I30).
@@ -96,9 +96,19 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
 
   useEffect(() => {
     if (!visible) return;
-    void load(range, false);
-    const id = window.setInterval(() => void load(range, false), running ? 3000 : 15000);
-    return () => window.clearInterval(id);
+    let cancelled = false;
+    let timerId: number | undefined;
+    const poll = async () => {
+      await load(range, false);
+      if (!cancelled) {
+        timerId = window.setTimeout(() => void poll(), running ? 3000 : 15000);
+      }
+    };
+    void poll();
+    return () => {
+      cancelled = true;
+      if (timerId !== undefined) window.clearTimeout(timerId);
+    };
   }, [visible, running, range, load]);
 
   // Wire Cmd/Ctrl+F to focus search, guarded by open modals/menus and IME composition (I8).
@@ -256,7 +266,7 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
     }).catch(() => {}).finally(() => {
       for (const app of missing) inFlightIcons.delete(app);
     });
-  }, [visible, rows]);
+  }, [visible, rows, iconBatchSeq]);
 
   const periodTotals = useMemo<TrafficTotals>(() => {
     if (!stats) return { upload: 0, download: 0 };

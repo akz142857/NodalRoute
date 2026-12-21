@@ -23,7 +23,6 @@ import {
 } from "lucide-react";
 import { api, formatBytes, formatError } from "./api";
 import type {
-  ConnectionsSnapshot,
   KernelVersionRecord,
   LocalNetworkSnapshot,
   LogEntry,
@@ -34,15 +33,25 @@ import type {
   StealthAuditReport,
   TailscaleStatusReport,
 } from "./types";
+import {
+  appendActivityLogs,
+  clearActivityLogs,
+  resetActivitySession,
+  seedActivityLogs,
+  setActivityConnectionCount,
+  setActivityConnections,
+  sweepActivityLogs,
+} from "./activityStore";
 import { OverviewPage } from "./pages/OverviewPage";
 import { useExitProtection } from "./exitProtection";
 import { useAppUpdate } from "./hooks/useAppUpdate";
 import { useRouteBuddy } from "./buddies";
 import { DesktopLayout } from "./components/DesktopLayout";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { SidebarLogo } from "./components/SidebarLogo";
 import { SidebarVersion } from "./components/SidebarVersion";
 import type { ActivitySubtab } from "./pages/ActivityPage";
-import SettingsPage, { type SettingsEntry } from "./pages/SettingsPage";
+import type { SettingsEntry } from "./pages/SettingsPage";
 import type { LocalNetTab } from "./pages/LocalNetworkPage";
 import type { ProbeSection } from "./components/NetworkProbePanel";
 import type { AiServiceId } from "./components/AiServiceDetailView";
@@ -54,7 +63,7 @@ import { disposeEvalStore, initEvalStore, refreshEvalStateFromBackend } from "./
 import {
   disposeSelfHostedPatrolStore,
   initSelfHostedPatrolStore,
-  useSelfHostedFleet,
+  useSelfHostedAttention,
 } from "./selfHostedPatrolStore";
 import {
   pushMemorySample,
@@ -93,6 +102,7 @@ const TrafficPage = lazy(() =>
 const ExitProtectionPage = lazy(() => import("./pages/ExitProtectionPage"));
 const BuddiesPage = lazy(() => import("./pages/BuddiesPage"));
 const BuddyIcon = lazy(() => import("./components/BuddyIcon"));
+const SettingsPage = lazy(() => import("./pages/SettingsPage"));
 
 const HeaderTelemetryPill: React.FC = React.memo(() => {
   useLanguage();
@@ -164,19 +174,12 @@ export default function App() {
   const [dismissedPort, dismissPort] = useState<string | null>(null);
   const [retryWithProxy, setRetryWithProxy] = useState<string | null>(null);
   const protection = useExitProtection(snapshot, nav === "exit");
-  const { summary: selfHostedSummary } = useSelfHostedFleet();
-  const selfHostedAttention = selfHostedSummary.attention;
+  const selfHostedAttention = useSelfHostedAttention();
   const [profiles, setProfiles] = useState<ProfileMeta[]>([]);
   const [overrides, setOverrides] = useState<OverrideLayer[]>([]);
   const [kernels, setKernels] = useState<KernelVersionRecord[]>([]);
   const [inspectTarget, setInspectTarget] = useState<{ id: string } | null>(null);
 
-  const [connectionCount, setConnectionCount] = useState(0);
-  const [conns, setConns] = useState<ConnectionsSnapshot>({
-    download_total: 0,
-    upload_total: 0,
-    connections: [],
-  });
   const [activityTab, setActivityTab] = useState<ActivitySubtab>("connections");
   const firstLiveLog = useRef<number | null>(null);
   const clearedThrough = useRef(0);
@@ -184,7 +187,6 @@ export default function App() {
   const logQueue = useRef<LogEntry[]>([]);
   const logGeneration = useRef(0);
   const historyLoaded = useRef(false);
-  const [logs, setLogs] = useState<LogEntry[]>([]);
 
   const [actionBusy, setBusy] = useState(false);
   const waitingPort = snapshot.kernel.status === "waiting_for_port" ? snapshot.kernel.port : null;
@@ -293,12 +295,17 @@ export default function App() {
     if (snapshot.system_proxy.status !== "conflict") setProxyOptionsOpen(false);
   }, [snapshot.system_proxy.status]);
   const goSubscriptions = useCallback(() => goTab("subscriptions"), [goTab]);
+  const goOverview = useCallback(() => goTab("overview"), [goTab]);
+  const goProxies = useCallback(() => goTab("proxies"), [goTab]);
+  const clearDismissedPort = useCallback(() => dismissPort(null), []);
+  const openProxyOptions = useCallback(() => setProxyOptionsOpen(true), []);
+  const closeSettingsAndGoOverview = useCallback(() => { closeSettings(); goTab("overview"); }, [closeSettings, goTab]);
   const clearLogs = useCallback(() => {
     logGeneration.current++;
     clearedThrough.current = Date.now();
     historyLoaded.current = true;
     logQueue.current = [];
-    setLogs([]);
+    clearActivityLogs();
   }, []);
   const inspectProfile = useCallback(
     (id: string) => {
@@ -462,7 +469,7 @@ export default function App() {
         if (!batch.length) return;
         firstLiveLog.current ??= Date.parse(batch[0].timestamp);
         if (logsVisible.current) {
-          setLogs(prev => [...prev, ...batch].slice(-MAX_LOGS));
+          appendActivityLogs(batch);
         } else {
           const queue = logQueue.current;
           queue.push(...batch);
@@ -551,10 +558,9 @@ export default function App() {
       .then((result) => {
         if (connectionSessionRef.current !== session || pendingConnections.current?.task !== task) return;
         if (typeof result === "number") {
-          setConnectionCount(result);
+          setActivityConnectionCount(result);
         } else {
-          setConns(result);
-          setConnectionCount(result.connections.length);
+          setActivityConnections(result);
         }
       })
       .catch(() => {})
@@ -570,9 +576,8 @@ export default function App() {
     clearedThrough.current = 0;
     firstLiveLog.current = null;
     historyLoaded.current = false;
-    setConnectionCount(0);
-    setConns({ download_total: 0, upload_total: 0, connections: [] });
-  }, [connectionSession]);
+    resetActivitySession();
+  }, [connectionSession, clearLogs]);
 
   useEffect(() => resetTelemetryStore(), [telemetryKey]);
 
@@ -580,7 +585,7 @@ export default function App() {
     if (!connectionSession) return;
     const sweep = () => {
       logQueue.current = recentLogs(logQueue.current);
-      setLogs(prev => recentLogs(prev));
+      sweepActivityLogs();
     };
     const id = window.setInterval(sweep, 60_000);
     return () => window.clearInterval(id);
@@ -604,14 +609,14 @@ export default function App() {
     const generation = logGeneration.current;
     const batch = recentLogs(logQueue.current);
     logQueue.current = [];
-    if (batch.length) setLogs(prev => [...prev, ...batch].slice(-MAX_LOGS));
+    if (batch.length) appendActivityLogs(batch);
     if (!historyLoaded.current) api.getRecentLogs().then((entries) => {
       if (cancelled || generation !== logGeneration.current || connectionSessionRef.current !== connectionSession) return;
       historyLoaded.current = true;
       // The pipe and WebSocket overlap. Only seed the part before live delivery.
       const first = firstLiveLog.current;
       const seed = recentLogs(first === null ? entries : entries.filter(entry => Date.parse(entry.timestamp) < first));
-      setLogs(prev => [...seed, ...prev].slice(-MAX_LOGS));
+      seedActivityLogs(seed);
     }).catch(() => {});
     return () => {
       cancelled = true;
@@ -757,6 +762,7 @@ export default function App() {
     },
     [notify],
   );
+  const handleRuleMode = useCallback(() => handleMode("rule"), [handleMode]);
 
   const handlePanic = async () => {
     if (resettingNetwork) return;
@@ -1021,165 +1027,183 @@ export default function App() {
         {/* Keep-Alive Workspaces */}
         <main className="@container min-h-0 flex-1 overflow-hidden select-text">
           <div className={nav === "overview" ? `overview-scroll ${pageScrollClass}` : "hidden"}>
-            <OverviewPage
-              active={nav === "overview" && !settingsOpen}
-              windowVisible={windowVisible}
-              snapshot={snapshot}
-              profiles={profiles}
-              connCount={connectionCount}
-              busy={busy}
-              downloadingKernel={downloadingKernel}
-              hideIp={hideIp}
-              onToggleHideIp={toggleHideIp}
-              onStartProfile={handleStartProfile}
-              onStopKernel={handleStopKernel}
-              onRestartKernel={handleRestartKernel}
-              onToggleSystemProxy={handleToggleSystemProxy}
-              onToggleTun={handleToggleTun}
-              onModeChange={handleMode}
-              onPanicReset={confirmPanicReset}
-              onPortConflict={() => dismissPort(null)}
-              onDownloadKernel={handleDownloadKernel}
-              onGoProfiles={goSubscriptions}
-              onGoDiagnostics={openDiagnostics}
-              onGoDoctor={openDoctor}
-              localNetSummary={localNetSummary}
-              tailscaleSummary={tailscaleSummary}
-              stealthSummary={stealthSummary}
-              onGoLocalNetwork={isWindows ? undefined : openLocalNetwork}
-            />
+            <ErrorBoundary scope="overview">
+              <OverviewPage
+                active={nav === "overview" && !settingsOpen}
+                windowVisible={windowVisible}
+                snapshot={snapshot}
+                profiles={profiles}
+                busy={busy}
+                downloadingKernel={downloadingKernel}
+                hideIp={hideIp}
+                onToggleHideIp={toggleHideIp}
+                onStartProfile={handleStartProfile}
+                onStopKernel={handleStopKernel}
+                onRestartKernel={handleRestartKernel}
+                onToggleSystemProxy={handleToggleSystemProxy}
+                onToggleTun={handleToggleTun}
+                onModeChange={handleMode}
+                onPanicReset={confirmPanicReset}
+                onPortConflict={clearDismissedPort}
+                onDownloadKernel={handleDownloadKernel}
+                onGoProfiles={goSubscriptions}
+                onGoDiagnostics={openDiagnostics}
+                onGoDoctor={openDoctor}
+                localNetSummary={localNetSummary}
+                tailscaleSummary={tailscaleSummary}
+                stealthSummary={stealthSummary}
+                onGoLocalNetwork={isWindows ? undefined : openLocalNetwork}
+              />
+            </ErrorBoundary>
           </div>
 
           <Suspense fallback={<PageLoadingFallback />}>
             {visitedTabs.proxies && (
               <div className={nav === "proxies" ? pageScrollClass : "hidden"}>
-                <ProxiesPage
-                  visible={nav === "proxies" && windowVisible && !settingsOpen}
-                  waitingPort={waitingPort}
-                  kernelReady={!!connectionSession}
-                  session={connectionSession}
-                  routingMode={snapshot.routing_mode}
-                  activeProfileId={snapshot.active_profile_id ?? profiles[0]?.id ?? null}
-                  hasKernel={kernels.length > 0}
-                  busy={busy}
-                  downloadingKernel={downloadingKernel}
-                  onStartProfile={handleStartProfile}
-                  onDownloadKernel={handleDownloadKernel}
-                  onOpenSettings={openManualKernel}
-                  onGoSubscriptions={goSubscriptions}
-                  onNotify={notify}
-                />
+                <ErrorBoundary scope="proxies">
+                  <ProxiesPage
+                    visible={nav === "proxies" && windowVisible && !settingsOpen}
+                    waitingPort={waitingPort}
+                    kernelReady={!!connectionSession}
+                    session={connectionSession}
+                    routingMode={snapshot.routing_mode}
+                    activeProfileId={snapshot.active_profile_id ?? profiles[0]?.id ?? null}
+                    hasKernel={kernels.length > 0}
+                    busy={busy}
+                    downloadingKernel={downloadingKernel}
+                    hideIp={hideIp}
+                    onStartProfile={handleStartProfile}
+                    onDownloadKernel={handleDownloadKernel}
+                    onOpenSettings={openManualKernel}
+                    onGoSubscriptions={goSubscriptions}
+                    onNotify={notify}
+                  />
+                </ErrorBoundary>
               </div>
             )}
 
             {visitedTabs.subscriptions && (
               <div className={nav === "subscriptions" ? pageScrollClass : "hidden"}>
-                <SubscriptionsPage
-                  hasKernel={kernels.some(k => k.id === snapshot.active_kernel_id)}
-                  offerProxy={snapshot.system_proxy.status === "disabled" && !snapshot.traffic_routed}
-                  busy={busy}
-                  inUse={snapshot.kernel_ready || snapshot.tun.status === "active"}
-                  profiles={profiles}
-                  activeProfileId={snapshot.active_profile_id}
-                  onRefreshData={refreshData}
-                  onStartProfile={handleStartProfile}
-                  onInspectProfile={inspectProfile}
-                  onNotify={notify}
-                />
+                <ErrorBoundary scope="subscriptions">
+                  <SubscriptionsPage
+                    hasKernel={kernels.some(k => k.id === snapshot.active_kernel_id)}
+                    offerProxy={snapshot.system_proxy.status === "disabled" && !snapshot.traffic_routed}
+                    busy={busy}
+                    inUse={snapshot.kernel_ready || snapshot.tun.status === "active"}
+                    profiles={profiles}
+                    activeProfileId={snapshot.active_profile_id}
+                    onRefreshData={refreshData}
+                    onStartProfile={handleStartProfile}
+                    onInspectProfile={inspectProfile}
+                    onNotify={notify}
+                  />
+                </ErrorBoundary>
               </div>
             )}
 
             {visitedTabs.overrides && (
               <div className={nav === "overrides" ? pageScrollClass : "hidden"}>
-                <OverridesPage
-                  visible={nav === "overrides" && windowVisible}
-                  profiles={profiles}
-                  activeProfileId={snapshot.active_profile_id}
-                  inspectTarget={inspectTarget}
-                  overrides={overrides}
-                  onRefreshData={refreshData}
-                  onNotify={notify}
-                />
+                <ErrorBoundary scope="overrides">
+                  <OverridesPage
+                    visible={nav === "overrides" && windowVisible && !settingsOpen}
+                    profiles={profiles}
+                    activeProfileId={snapshot.active_profile_id}
+                    inspectTarget={inspectTarget}
+                    overrides={overrides}
+                    onRefreshData={refreshData}
+                    onNotify={notify}
+                  />
+                </ErrorBoundary>
               </div>
             )}
 
             {visitedTabs.diagnostics && (
               <div className={nav === "diagnostics" ? pageScrollClass : "hidden"}>
-                <DiagnosticsPage
-                  active={nav === "diagnostics" && !settingsOpen}
-                  visible={nav === "diagnostics" && windowVisible && !settingsOpen}
-                  hideIp={hideIp}
-                  onToggleHideIp={toggleHideIp}
-                  activeProfileId={snapshot.active_profile_id ?? profiles[0]?.id ?? null}
-                  initialSection={probeSectionReq}
-                  initialServiceId={probeServiceReq}
-                  navNonce={activityNavNonce}
-                  onSnapshotUpdate={setSnapshot}
-                  onNotify={notify}
-                />
+                <ErrorBoundary scope="diagnostics">
+                  <DiagnosticsPage
+                    active={nav === "diagnostics" && !settingsOpen}
+                    visible={nav === "diagnostics" && windowVisible && !settingsOpen}
+                    hideIp={hideIp}
+                    onToggleHideIp={toggleHideIp}
+                    activeProfileId={snapshot.active_profile_id ?? profiles[0]?.id ?? null}
+                    initialSection={probeSectionReq}
+                    initialServiceId={probeServiceReq}
+                    navNonce={activityNavNonce}
+                    onSnapshotUpdate={setSnapshot}
+                    onNotify={notify}
+                  />
+                </ErrorBoundary>
               </div>
             )}
 
             {visitedTabs.local && (
               <div className={nav === "local" ? pageScrollClass : "hidden"}>
-                <LocalNetworkPage
-                  onFlushDns={requestDnsFlush}
-                  tunActive={snapshot.tun.status !== "disabled"}
-                  hideIp={hideIp}
-                  initialTab={localTabReq}
-                  navNonce={localNavNonce}
-                  onSnapshotUpdate={setSnapshot}
-                  onNotify={notify}
-                />
+                <ErrorBoundary scope="local">
+                  <LocalNetworkPage
+                    onFlushDns={requestDnsFlush}
+                    tunActive={snapshot.tun.status !== "disabled"}
+                    hideIp={hideIp}
+                    initialTab={localTabReq}
+                    navNonce={localNavNonce}
+                    onSnapshotUpdate={setSnapshot}
+                    onNotify={notify}
+                  />
+                </ErrorBoundary>
               </div>
             )}
 
             {nav === "exit" && (
               <div className={pageScrollClass}>
-                <ExitProtectionPage visible={windowVisible && !settingsOpen} protection={protection} snapshot={snapshot}
-                  onRules={() => handleMode("rule")} onProxies={() => goTab("proxies")}
-                  onOverview={() => goTab("overview")} />
+                <ErrorBoundary scope="exit">
+                  <ExitProtectionPage visible={windowVisible && !settingsOpen} protection={protection} snapshot={snapshot}
+                    onRules={handleRuleMode} onProxies={goProxies}
+                    onOverview={goOverview} />
+                </ErrorBoundary>
               </div>
             )}
 
             {visitedTabs.buddies && buddy && (
               <div className={nav === "buddies" ? pageScrollClass : "hidden"}>
-                <BuddiesPage buddy={buddy.id} pats={buddy.pats} onChoose={choose} />
+                <ErrorBoundary scope="buddies">
+                  <BuddiesPage buddy={buddy.id} pats={buddy.pats} onChoose={choose} />
+                </ErrorBoundary>
               </div>
             )}
 
             {visitedTabs.activity && (
               <div className={nav === "activity" ? "h-full min-w-0 px-6 pt-2 pb-4" : "hidden"}>
-                <ActivityPage
-                  routingMode={snapshot.routing_mode}
-                  active={nav === "activity" && !settingsOpen}
-                  visible={nav === "activity" && windowVisible && !settingsOpen}
-                  session={connectionSession}
-                  onSnapshotUpdate={setSnapshot}
-                  conns={conns}
-                  logs={logs}
-                  profiles={profiles}
-                  activeProfileId={snapshot.active_profile_id}
-                  hideIp={hideIp}
-                  onToggleHideIp={toggleHideIp}
-                  onRefresh={pollConnections}
-                  onTabChange={setActivityTab}
-                  requestedSubtab={doctorRequest ? "doctor" : undefined}
-                  navNonce={doctorRequest}
-                  onClearLogs={clearLogs}
-                  onPanicReset={requestPanicReset}
-                  onNotify={notify}
-                />
+                <ErrorBoundary scope="activity">
+                  <ActivityPage
+                    routingMode={snapshot.routing_mode}
+                    active={nav === "activity" && !settingsOpen}
+                    visible={nav === "activity" && windowVisible && !settingsOpen}
+                    session={connectionSession}
+                    onSnapshotUpdate={setSnapshot}
+                    profiles={profiles}
+                    activeProfileId={snapshot.active_profile_id}
+                    hideIp={hideIp}
+                    onToggleHideIp={toggleHideIp}
+                    onRefresh={pollConnections}
+                    onTabChange={setActivityTab}
+                    requestedSubtab={doctorRequest ? "doctor" : undefined}
+                    navNonce={doctorRequest}
+                    onClearLogs={clearLogs}
+                    onPanicReset={requestPanicReset}
+                    onNotify={notify}
+                  />
+                </ErrorBoundary>
               </div>
             )}
 
             {visitedTabs.traffic && (
               <div className={nav === "traffic" ? pageScrollClass : "hidden"}>
-                <TrafficPage
-                  visible={nav === "traffic" && windowVisible && !settingsOpen}
-                  running={!!connectionSession}
-                  onNotify={notify}
-                />
+                <ErrorBoundary scope="traffic">
+                  <TrafficPage
+                    visible={nav === "traffic" && windowVisible && !settingsOpen}
+                    running={!!connectionSession}
+                    onNotify={notify}
+                  />
+                </ErrorBoundary>
               </div>
             )}
           </Suspense>
@@ -1187,23 +1211,27 @@ export default function App() {
       </div>
 
       {settingsEntry && (
-        <SettingsPage
-          hideIp={hideIp}
-          entry={settingsEntry}
-          update={update}
-          snapshot={snapshot}
-          onProxyOptions={() => setProxyOptionsOpen(true)}
-          onOverview={() => { closeSettings(); goTab("overview"); }}
-          appBusy={busy || downloadingKernel || resettingNetwork}
-          kernels={kernels}
-          profiles={profiles}
-          activeKernelId={snapshot.active_kernel_id}
-          downloadingKernel={downloadingKernel}
-          onDownloadKernel={handleDownloadKernel}
-          onClose={closeSettings}
-          onRefreshData={refreshData}
-          onNotify={notify}
-        />
+        <ErrorBoundary scope="settings">
+          <Suspense fallback={<PageLoadingFallback />}>
+            <SettingsPage
+              hideIp={hideIp}
+              entry={settingsEntry}
+              update={update}
+              snapshot={snapshot}
+              onProxyOptions={openProxyOptions}
+              onOverview={closeSettingsAndGoOverview}
+              appBusy={busy || downloadingKernel || resettingNetwork}
+              kernels={kernels}
+              profiles={profiles}
+              activeKernelId={snapshot.active_kernel_id}
+              downloadingKernel={downloadingKernel}
+              onDownloadKernel={handleDownloadKernel}
+              onClose={closeSettings}
+              onRefreshData={refreshData}
+              onNotify={notify}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
 
       <CommandPalette

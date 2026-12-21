@@ -21,6 +21,7 @@ import {
   Zap,
 } from "lucide-react";
 import { api, formatError, formatRelativeTime, maskIp, maskNodeName } from "../api";
+import { scrubIpAddresses } from "../ipPrivacy";
 import { triggerGlobalEval, useEvalState } from "../evalStore";
 import type {
   AiServiceDetailReport,
@@ -194,7 +195,7 @@ function collectLocalClientEnv() {
 }
 
 /** Lightweight Apple-styled SVG BGP Upstream Topology Graph (real RIPEstat RIS data). */
-const BgpTopologyGraph: React.FC<{ topology: BgpTopologyReport }> = React.memo(({ topology }) => {
+const BgpTopologyGraph: React.FC<{ topology: BgpTopologyReport; hideIp: boolean }> = React.memo(({ topology, hideIp }) => {
   useLanguage();
   const upstreams = topology.upstreams.slice(0, 6);
   const rowH = 44;
@@ -216,7 +217,7 @@ const BgpTopologyGraph: React.FC<{ topology: BgpTopologyReport }> = React.memo((
           <span className="font-semibold">{tr("BGP 上游路由拓扑")}</span>
           {topology.prefix && (
             <span className="mono rounded-md bg-black/6 px-2 py-0.5 text-[10.5px] text-[var(--ds-text-secondary)] dark:bg-white/10">
-              {topology.prefix}
+              {scrubIpAddresses(topology.prefix, hideIp)}
             </span>
           )}
           <span className="mono text-[10.5px] text-[var(--ds-text-secondary)]">
@@ -397,7 +398,23 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
     const [dnsblFilter, setDnsblFilter] = useState<string>("all");
     const [history, setHistory] = useState<EvalHistorySnapshot | null>(null);
 
-    const clientEnv = useMemo(() => collectLocalClientEnv(), []);
+    const [clientEnv, setClientEnv] = useState(() => cachedClientEnv ?? {
+      languages: typeof navigator !== "undefined" ? (navigator.languages?.join(", ") || navigator.language || "-") : "-",
+      cookieEnabled: typeof navigator !== "undefined" ? navigator.cookieEnabled : true,
+      platform: typeof navigator !== "undefined" ? (navigator.platform || "macOS") : "macOS",
+      webglRenderer: null as string | null,
+      canvasHash: null as string | null,
+      webglHash: null as string | null,
+    });
+    useEffect(() => {
+      if (cachedClientEnv) return;
+      const id = window.setTimeout(() => {
+        setClientEnv(collectLocalClientEnv());
+      }, 0);
+      return () => window.clearTimeout(id);
+    }, []);
+    const routeKeyRef = React.useRef(routeKey);
+    routeKeyRef.current = routeKey;
     const meta = SERVICE_META[serviceId];
     const svc = aiReport?.services.find((s) => s.id === serviceId) ?? null;
 
@@ -467,11 +484,12 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
     }, [loadDetail, visible, hydrated, cacheTag, !!previousReport, evalRunning]);
 
     const handleRefreshAll = async () => {
+      if (refreshingAllRef.current) return;
       refreshingAllRef.current = true;
       try {
         const report = await triggerGlobalEval();
         if (mountedRef.current && report) {
-          loadedForReportRef.current = `${routeKey}:${serviceId}:${report.generated_at}`;
+          loadedForReportRef.current = `${routeKeyRef.current}:${serviceId}:${report.generated_at}`;
           await loadDetail(true, loadedForReportRef.current);
         }
       } finally {
@@ -1321,7 +1339,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
         {/* ⑤ Deep Protocol Intel: BGP Upstream Topology + 13-Source DNSBL Matrix + Multi-Source Geo */}
         {detail?.bgp_topology && (
           <div className="hig-card rounded-2xl p-4">
-            <BgpTopologyGraph topology={detail.bgp_topology} />
+            <BgpTopologyGraph topology={detail.bgp_topology} hideIp={hideIp} />
           </div>
         )}
 

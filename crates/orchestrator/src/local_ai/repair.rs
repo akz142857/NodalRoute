@@ -485,13 +485,14 @@ impl Access {
         expected: &Value,
         bin: &Path,
     ) -> Result<()> {
-        let (kind, layers, policy) = {
+        let (kind, layers, policy, discovery) = {
             let d = self.0.orch.data.read().await;
             eligible(&d, "set_app_proxy")?;
             (
                 d.profile(profile).map_err(|_| "stale")?.source_kind,
                 d.state.overrides.clone(),
                 d.exit.policy.clone(),
+                lan_dns::supported_path(&d, bin),
             )
         };
         let paths = self.0.paths.clone();
@@ -510,6 +511,7 @@ impl Access {
                 clash_api_secret: generate_session_secret(),
                 cache_file_path: Some(paths.cache_db.to_string_lossy().to_string()),
                 enable_tun: false,
+                lan_dns: discovery.then(|| lan_dns::resolver(false)),
                 tun_stack: settings.tun_stack.clone(),
                 routing_mode: RoutingMode::Rule,
             };

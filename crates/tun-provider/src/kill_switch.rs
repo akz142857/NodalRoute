@@ -26,6 +26,10 @@ impl Peer {
             }
             rules.push_str(&second.peer_rule()?);
         }
+        Self::render(interface, &rules)
+    }
+
+    pub(super) fn render(interface: &str, rules: &str) -> RouteResult<String> {
         let valid = interface.strip_prefix("utun").is_some_and(|n| {
             !n.is_empty() && n.len() <= 6 && n.bytes().all(|c| c.is_ascii_digit())
         });
@@ -43,7 +47,7 @@ impl Peer {
         ))
     }
 
-    fn peer_rule(self) -> RouteResult<String> {
+    pub(super) fn peer_rule(self) -> RouteResult<String> {
         let ip = self.address.ip();
         if ip.is_unspecified()
             || ip.is_loopback()
@@ -60,7 +64,7 @@ impl Peer {
     }
 }
 
-fn invalid() -> RouteError {
+pub(super) fn invalid() -> RouteError {
     RouteError::new(
         FailureStage::TunStart,
         "无法确认隧道或节点地址，请检查 TUN 和全局节点。",
@@ -86,7 +90,7 @@ pub fn apply_scoped(
     backup: Option<Peer>,
     expected: Option<&str>,
 ) -> RouteResult<()> {
-    use super::{LaunchdTunProvider, TunProvider, shell_single_quote};
+    use super::{LaunchdTunProvider, TunProvider};
     let (rules, iface, pid) = match (action, session) {
         ("arm" | "retarget", Some((iface, pid, peer))) => {
             let live = LaunchdTunProvider.status();
@@ -98,16 +102,67 @@ pub fn apply_scoped(
         ("release" | "verify", None) => (String::new(), String::new(), 0),
         _ => return Err(invalid()),
     };
+    invoke(action, &iface, pid, &rules, expected, None)
+}
+
+#[cfg(target_os = "macos")]
+pub fn arm_policy(
+    iface: &str,
+    pid: u32,
+    peers: &[Peer],
+    scopes: &[String],
+    policy: &super::protection::Policy,
+) -> RouteResult<()> {
+    use super::{LaunchdTunProvider, TunProvider};
+    let live = LaunchdTunProvider.status();
+    if live.running_pid != Some(pid)
+        || live.active_utun != [iface]
+        || peers.len() != policy.members.len()
+    {
+        return Err(invalid());
+    }
+    let rules = super::protection::rules(iface, peers, scopes)?;
+    invoke("arm", iface, pid, &rules, None, Some(policy))
+}
+
+#[cfg(target_os = "macos")]
+fn invoke(
+    action: &str,
+    iface: &str,
+    pid: u32,
+    rules: &str,
+    expected: Option<&str>,
+    policy: Option<&super::protection::Policy>,
+) -> RouteResult<()> {
+    use super::{LaunchdTunProvider, shell_single_quote};
+    let record = policy
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|_| invalid())?
+        .unwrap_or_default();
+    let pause = policy.is_some_and(|p| p.pause_recovery);
+    let region_uid = if policy.is_some_and(|p| p.region.is_some()) {
+        let uid = unsafe { libc::getuid() };
+        if uid == 0 {
+            return Err(invalid());
+        }
+        uid
+    } else {
+        0
+    };
     const SCRIPT: &str = include_str!("pf-session.sh");
     let command = format!(
-        "/usr/bin/lockf -k -t 5 /private/var/run/com.claycosmos.nodalroute.pf.lock /bin/sh -c {} nr {} {} {} {} {} {}",
+        "/usr/bin/lockf -k -t 5 /private/var/run/com.claycosmos.nodalroute.pf.lock /bin/sh -c {} nr {} {} {} {} {} {} '' {} {} {}",
         shell_single_quote(SCRIPT),
         action,
-        shell_single_quote(&iface),
+        shell_single_quote(iface),
         pid,
         shell_single_quote(rules.trim_end()),
         shell_single_quote(if action == "arm" { SCRIPT } else { "" }),
-        shell_single_quote(expected.unwrap_or("").trim_end())
+        shell_single_quote(expected.unwrap_or("").trim_end()),
+        shell_single_quote(&record),
+        u8::from(pause),
+        region_uid,
     );
     let result = LaunchdTunProvider::run_privileged_shell(&command, FailureStage::TunStart)?;
     if result.trim() != "ok" {
@@ -187,12 +242,14 @@ mod tests {
             process::{Command, Stdio},
         };
         for (addr, udp) in [("192.0.2.1:443", true), ("[2001:db8::1]:8443", false)] {
-            let rules = Peer {
-                address: addr.parse().unwrap(),
-                udp,
-            }
-            .pf("utun10")
-            .unwrap();
+            let rules = super::super::protection::rules(
+                "utun10",
+                &[
+                    Peer { address: addr.parse().unwrap(), udp },
+                    Peer { address: "192.0.2.2:8443".parse().unwrap(), udp: false },
+                ],
+                &["10.4.0.0/16".into(), "fd00:1::/64".into()],
+            ).unwrap();
             let mut p = Command::new("/sbin/pfctl")
                 .args(["-n", "-a", "com.apple/000.nodalroute", "-f", "-"])
                 .stdin(Stdio::piped())

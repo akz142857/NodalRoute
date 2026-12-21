@@ -24,11 +24,21 @@ with sync_playwright() as pw:
     page.on("pageerror", lambda e: errors.append(str(e)))
     page.route("**/*", desktop.serve)
     page.add_init_script(desktop.MOCK.replace("switch(cmd) {", """
-      if (cmd === "get_snapshot") return {...window.snap, tun:{status:"active",interface_name:"utun7"},
+      if (cmd === "get_snapshot") return {...window.snap, routing_mode:"global",tun:{status:"active",pid:7,mixed_port:7890,interface_name:"utun7",stack:"mixed"},
         tun_proxy_ready:true, tun_dns_ready:true};
       if (cmd === "kill_switch_session") return !!window.pfSession;
+      if (cmd === "protection_status") return window.pfSession
+        ? {state:window.guardState || "verified",mode:window.guardOptions.mode,node:"SG-02",region:"SG",count:1,
+           lan_count:window.guardOptions.trusted_lan.length,pause_recovery:window.guardOptions.pause_recovery}
+        : {state:"off",mode:null,node:null,region:null,count:0,lan_count:0,pause_recovery:false};
+      if (cmd === "overview_selection") return [{kind:"proxy",tag:"SG-02"}];
+      if (cmd === "protection_preview") return {node:"SG-02",count:1,region:arg.options.mode==="region"?"SG":null,stamp:"preview"};
       if (cmd === "kill_switch") {
-        if (arg.action === "arm") window.pfSession = true;
+        if (arg.action === "arm" && arg.stamp !== "preview") throw new Error("missing preview");
+        if (arg.action === "arm") {
+          window.guardOptions = arg.options;
+          window.pfSession = true;
+        }
         if (arg.action === "release") window.pfSession = false;
         return;
       }
@@ -55,7 +65,35 @@ with sync_playwright() as pw:
     page.add_init_script("""Object.defineProperty(navigator, 'clipboard', {
         value: {writeText: async text => { window.copied = text; }}
     })""")
+    (desktop.ROOT / "target/privacy-lab").mkdir(parents=True,exist_ok=True)
     page.goto("https://app.test/")
+    switch = page.get_by_role("switch",name="断线与防漂移保护")
+    expect(switch).to_be_enabled()
+    expect(page.get_by_text("遵循订阅策略",exact=True)).to_be_visible()
+    page.get_by_role("combobox",name="保护方式").select_option("region")
+    switch.click()
+    expect(page.get_by_text("限定地区 SG",exact=False)).to_be_visible()
+    page.get_by_role("button",name="取消",exact=True).last.click()
+    assert page.evaluate("!calls.includes('kill_switch')")
+    page.get_by_role("combobox",name="保护方式").select_option("node")
+    switch.click()
+    page.get_by_role("button",name="启用保护",exact=True).last.click()
+    expect(switch).to_be_checked()
+    expect(page.get_by_text("已锁定 SG-02",exact=True)).to_be_visible()
+    expect(page.get_by_role("button",name="关闭 TUN",exact=True)).to_be_disabled()
+    expect(page.get_by_role("button",name="规则分流",exact=True)).to_be_disabled()
+    page.screenshot(animations="disabled", path=str(desktop.ROOT / "target/privacy-lab/overview-guard.png"))
+    for value, title in [("unknown", "保护状态待核实"), ("outside", "当前节点不在允许范围内"),
+                         ("recovering", "正在恢复隧道"), ("blocked", "地区变化或核验超时，已阻断")]:
+        page.evaluate("v=>{window.guardState=v;window.dispatchEvent(new Event('focus'))}",value)
+        expect(page.get_by_text(title,exact=True).first).to_be_visible()
+        expect(page.get_by_text("已锁定 SG-02",exact=True)).to_have_count(0)
+    switch.click()
+    page.get_by_role("button",name="解除保护",exact=True).last.click()
+    expect(switch).not_to_be_checked()
+    expect(page.get_by_role("button",name="规则分流",exact=True)).to_be_enabled()
+    page.evaluate("window.guardState=null;window.calls.length=0")
+
     page.locator('aside nav button[aria-keyshortcuts="Meta+5"]').click()
     privacy_card = page.get_by_role("button", name="查看隐私暴露面").locator("..")
     check_toolbar_gap(privacy_card, page.get_by_role("combobox", name="全局自动评估周期"))
@@ -98,12 +136,21 @@ with sync_playwright() as pw:
     section.get_by_role("button", name="启用保护…").click()
     page.get_by_role("button", name="取消", exact=True).last.click()
     assert page.evaluate("!calls.includes('kill_switch')")
+    section.get_by_role("combobox", name="保护方式").select_option("proxy")
+    section.get_by_role("textbox", name="可信内网例外").fill("192.168.10.0/24，fd00::/64")
+    recovery = section.get_by_role("switch", name="自动恢复客户端和隧道")
+    recovery.click()
     for label in ("启用保护", "核验规则", "解除保护"):
         section.get_by_role("button", name=label + "…").click()
         page.get_by_role("button", name=label, exact=True).last.click()
         if label == "启用保护":
             expect(section.get_by_text("上次规则核验通过", exact=False)).to_be_visible()
-            section.screenshot(path=str(desktop.ROOT / "target/privacy-lab/guard.png"))
+            assert page.evaluate("window.guardOptions") == {
+                "mode": "proxy", "trusted_lan": ["192.168.10.0/24", "fd00::/64"], "pause_recovery": True,
+            }
+            expect(recovery).to_be_disabled()
+            expect(recovery).not_to_be_checked()
+            section.screenshot(animations="disabled", path=str(desktop.ROOT / "target/privacy-lab/guard.png"))
     expect(section.get_by_role("button", name="启用保护…")).to_be_visible()
     assert page.evaluate("calls.filter(c=>c==='kill_switch').length===3")
     page.evaluate("localStorage.setItem('nodalroute.language', 'en')")

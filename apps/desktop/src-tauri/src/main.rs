@@ -435,15 +435,34 @@ fn kill_switch_session() -> bool {
 }
 
 #[tauri::command]
-async fn kill_switch(window: tauri::WebviewWindow, state: State<'_, AppState>, action: String) -> CmdResult<()> {
+async fn protection_status(state: State<'_, AppState>) -> CmdResult<serde_json::Value> {
+    #[cfg(target_os = "macos")]
+    { Ok(serde_json::json!(state.orch.protection_status().await)) }
+    #[cfg(not(target_os = "macos"))]
+    { let _ = state; Ok(serde_json::Value::Null) }
+}
+
+#[tauri::command]
+async fn protection_preview(state: State<'_, AppState>, options: tun_provider::protection::Options) -> CmdResult<serde_json::Value> {
+    #[cfg(target_os = "macos")]
+    { Ok(serde_json::json!(state.orch.protection_preview(options).await?)) }
+    #[cfg(not(target_os = "macos"))]
+    { let _ = (state, options); Ok(serde_json::Value::Null) }
+}
+
+#[tauri::command]
+async fn kill_switch(
+    window: tauri::WebviewWindow, state: State<'_, AppState>, action: String,
+    options: Option<tun_provider::protection::Options>, stamp: Option<String>,
+) -> CmdResult<()> {
     #[cfg(target_os = "macos")]
     if window.label() == "main" {
-        let result = state.orch.kill_switch(action).await.map_err(Into::into);
+        let result = state.orch.change_protection(action, options, stamp).await.map_err(Into::into);
         recovery::sync();
         return result;
     }
     #[cfg(not(target_os = "macos"))]
-    let _ = (window, state, action);
+    let _ = (window, state, action, options, stamp);
     Err(core_model::RouteError::new(core_model::FailureStage::TunStart, "Kill Switch requires the macOS main window").into())
 }
 
@@ -1608,6 +1627,8 @@ fn main() {
             abandon_system_proxy_conflict,
             panic_reset,
             list_network_services,
+            protection_status,
+            protection_preview,
             kill_switch_session,
             kill_switch,
             tun_status,

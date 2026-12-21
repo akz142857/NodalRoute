@@ -138,6 +138,8 @@ fn classify(direct: Probe, proxy: Probe) -> Option<LinkStatus> {
 /// actually traverse the applied global outbound before we can grade it.
 pub(super) struct LinkPaths {
     peers: HashMap<String, tun_provider::kill_switch::Peer>,
+    #[cfg(target_os = "macos")]
+    ambiguous: HashSet<(SocketAddr, bool)>,
     transport: HashMap<String, net_probe::privacy::Transport>,
     kinds: HashMap<String, PathKind>,
     groups: HashSet<String>,
@@ -178,6 +180,16 @@ impl LinkPaths {
     pub(super) fn standalone_peer(&self, tag: &str) -> Option<tun_provider::kill_switch::Peer> {
         if self.groups.contains(tag) || self.detours.contains_key(tag) { return None; }
         self.peers.get(tag).copied()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn guard_peer(&self, tag: &str) -> Option<tun_provider::kill_switch::Peer> {
+        let peer = self.standalone_peer(tag)?;
+        // PF cannot distinguish two different subscriptions using the same
+        // address, port and transport. Do not claim to lock either of them.
+        (self.kinds.get(tag) == Some(&PathKind::Proxy)
+            && !self.ambiguous.contains(&(peer.address, peer.udp)))
+            .then_some(peer)
     }
 
     pub(super) fn global_peer(&self, snapshot: core_model::ProxiesSnapshot) -> Option<tun_provider::kill_switch::Peer> {
@@ -241,7 +253,22 @@ impl LinkPaths {
                 detours.insert(tag.to_owned(), via.to_owned());
             }
         }
+        #[cfg(target_os = "macos")]
+        let ambiguous = {
+            let mut seen = HashSet::new();
+            let mut ambiguous = HashSet::new();
+            let relays: HashSet<_> = detours.values().collect();
+            for (tag, peer) in &peers {
+                let key = (peer.address, peer.udp);
+                if !seen.insert(key) || relays.contains(tag) {
+                    ambiguous.insert(key);
+                }
+            }
+            ambiguous
+        };
         Self {
+            #[cfg(target_os = "macos")]
+            ambiguous,
             peers,
             transport,
             kinds: singbox_compiler::exit_protection::concrete_paths(doc),
@@ -965,6 +992,10 @@ impl Orchestrator {
         let mut data = self.data.write().await;
         if data.link_epoch != epoch || data.link_port().is_none() {
             return;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(sample) = &result && let Some(observed) = &sample.observed {
+            super::protection::observe(&mut data, observed, sample.checked_at);
         }
         let Some(health) = data.link_health.as_mut() else {
             return;

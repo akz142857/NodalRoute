@@ -27,7 +27,7 @@ pub(super) fn local_resolver(server: &Value) -> bool {
             })
 }
 
-fn is_generated_global(rule: &Value) -> bool {
+pub(super) fn is_generated_global(rule: &Value) -> bool {
     rule["type"] == "logical"
         && rule["mode"] == "and"
         && rule["server"].is_string()

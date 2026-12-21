@@ -11,6 +11,10 @@ use std::sync::LazyLock;
 static LAN: LazyLock<Value> = LazyLock::new(|| conditions(false));
 static LAN_AND_CGNAT: LazyLock<Value> = LazyLock::new(|| conditions(true));
 
+pub(super) fn address_conditions(bypass_cgnat: bool) -> &'static Value {
+    if bypass_cgnat { &LAN_AND_CGNAT } else { &LAN }
+}
+
 fn conditions(bypass_cgnat: bool) -> Value {
     let mut ranges = vec![
         "10.0.0.0/8",
@@ -154,7 +158,7 @@ pub(super) fn install(
     }
     // No server override: use the effective DNS policy (including Hosts,
     // split DNS and the Global remote resolver). Literal IPs skip resolve.
-    let conditions = if bypass_cgnat { &*LAN_AND_CGNAT } else { &*LAN };
+    let conditions = address_conditions(bypass_cgnat);
     let mut additions = vec![
         json!({"clash_mode":"global","action":"resolve"}),
         json!({"type":"logical","mode":"and","rules":conditions,"outbound":direct}),

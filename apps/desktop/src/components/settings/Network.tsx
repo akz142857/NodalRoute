@@ -1,3 +1,4 @@
+import { GuardSettings } from "../Protection";
 import { PrivateDns } from "./PrivateDns";
 import { tr } from "../../interface";
 import { useEffect, useState } from "react";
@@ -75,48 +76,7 @@ export function ConnectionSettings({ settings: s, change }: SettingsEditor) {
   </>;
 }
 
-function KillSwitch({ active }: { active: boolean }) {
-  const [session, setSession] = useState<boolean | null>(null);
-  const [checked, setChecked] = useState("");
-  const [failed, setFailed] = useState(false);
-  const refresh = async () => {
-    try {
-      setSession(await api.killSwitchSession());
-      setFailed(false);
-    } catch { setFailed(true); }
-  };
-  useEffect(() => {
-    setChecked("");
-    void refresh();
-    const focus = () => { void refresh(); };
-    window.addEventListener("focus", focus);
-    return () => window.removeEventListener("focus", focus);
-  }, [active]);
-  const run = async (action: "arm" | "verify" | "release") => {
-    setChecked("");
-    try {
-      await api.killSwitch(action);
-      if (action !== "release") setChecked(new Date().toLocaleTimeString());
-    } finally { await refresh(); }
-  };
-  const hint = failed ? tr("无法读取本次保护记录，请重新打开设置。")
-    : session === null ? tr("正在检查…")
-    : session ? (checked ? tr("上次规则核验通过 · {0}", checked) : tr("存在本次开机的保护记录，请核验系统规则。"))
-    : tr("需要全局模式、运行中的 TUN 和固定 IP 节点。");
-  return <Group title={tr("全机断线保护（实验性）")}
-    note={tr("本次开机有效。代理或客户端崩溃时会尝试重启。切换物理网卡后会重建隧道。手动退出后仍阻断直连。切换节点需授权，卸载前请先解除。")}>
-    <Row title="Kill Switch" hint={hint}>
-      {session && <ConfirmAction label={tr("核验规则")} message={tr("将请求管理员授权，只读检查 PF 规则和当前 TUN。")}
-        onConfirm={() => run("verify")} />}
-      {session || failed ? <ConfirmAction label={tr("解除保护")} message={tr("移除 NodalRoute 本次设置的 PF 规则后，应用可能恢复直连。")}
-        onConfirm={() => run("release")} /> : session === false &&
-        <ConfirmAction label={tr("启用保护")} message={tr("此操作需要管理员授权。除本机回环、TUN 和当前节点外，所有应用的出站流量都将被阻断，包括局域网和远程管理。请在本机操作。")}
-          onConfirm={() => run("arm")} />}
-    </Row>
-  </Group>;
-}
-
-export function TunSettings({ settings: { tun }, change, active }: SettingsEditor & { active: boolean }) {
+export function TunSettings({ settings: { tun }, change, active, hideIp }: SettingsEditor & { active: boolean; hideIp: boolean }) {
   const [status, setStatus] = useState<TunComponentStatus | null>(null);
   const [failed, setFailed] = useState(false);
   useEffect(() => {
@@ -152,7 +112,7 @@ export function TunSettings({ settings: { tun }, change, active }: SettingsEdito
       : tr("开启自动设置路由后，排除网段才会影响自动添加的路由。")}
       placeholder={tr("输入 CIDR，例如 172.20.0.0/16")} items={tun.route_exclude_address}
       defaults={DEFAULT_TUN_EXCLUDES} onChange={route_exclude_address => update({ route_exclude_address })} />
-    {!isWindows && <KillSwitch active={active} />}
+    {!isWindows && <GuardSettings hideIp={hideIp} />}
     <Group title={tr("系统组件")}>
       <Row title={tr("TUN 辅助程序")} hint={failed ? tr("无法读取安装状态") : !status ? tr("正在检查…") : status.installed ? tr("已安装") : tr("未安装")}>
         <ConfirmAction label={tr("卸载 TUN 组件")} disabled={!status?.installed} message={tr("将移除系统辅助程序，正在使用 TUN 的连接可能中断。")}

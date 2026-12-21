@@ -897,7 +897,7 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
 
                     {!isWindows && (hardeningPreview?.eligible || latestBackupId) && (
                       <p className="text-xs leading-relaxed text-[var(--ds-text-secondary)]">
-                        {tr("维护时会临时启用全机断线保护，通过另一台服务器上网和连接 SSH。开始时仅需一次 macOS 授权。原节点验证通过后自动切回并恢复保护设置。")}
+                        {tr("如已开启断线与防漂移保护，请先在概览解除。维护时需一次 macOS 授权，将临时启用全机断线保护，通过另一台服务器上网和连接 SSH。原节点验证通过后自动切回。")}
                       </p>
                     )}
                     {hardeningPreview?.eligible && !planCurrent && (

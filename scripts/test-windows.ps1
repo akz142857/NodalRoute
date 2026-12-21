@@ -27,6 +27,10 @@ $coreVersion = python -B -c 'from scripts.bundle_core import VERSION; print(VERS
 if ($LASTEXITCODE -or (& $kernel version | Select-Object -First 1) -ne "sing-box version $coreVersion") {
     throw 'Unexpected bundled sing-box version'
 }
+# Validate the actual bundled core with isolated DNS and proxy listeners.
+$env:NODAL_ROUTE_TEST_SING_BOX = $kernel
+cargo test --locked --release -p singbox-compiler --test lan_dns -- --include-ignored --test-threads=1
+if ($LASTEXITCODE) { throw 'Private DNS routing checks failed' }
 if ($exe.VersionInfo.ProductVersion -notlike "$version*") { throw "Wrong installed version" }
 # Bundling changes the Tauri bundle type from UNK to NSS. Allow only that difference.
 @'

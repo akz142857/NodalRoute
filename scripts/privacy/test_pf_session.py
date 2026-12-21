@@ -1,4 +1,5 @@
 """Exercise the embedded PF session script with local stubs. Never invoke PF."""
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -42,6 +43,8 @@ class Session(unittest.TestCase):
         self.script = self.script.replace("/private/var/run/com.claycosmos.nodalroute.pf.lock", "lock")
         self.script = self.script.replace("/bin/launchctl", "test_launch").replace("/sbin/ifconfig", "interfaces")
         self.script = self.script.replace('case "$1" in\narm)', r"""
+chown() { :; }
+stat() { [ "$1" = -f ] && [ "$2" = %m ] && python3 -c 'import os,sys; print(int(os.stat(sys.argv[1]).st_mtime))' "$3"; }
 fingerprint() { if [ -f changed ]; then echo altered; else echo pinned; fi; }
 start_watch() { echo fixture > session/session; }
 watching() { return 0; }
@@ -60,13 +63,54 @@ arm)""")
         self.assertNotIn("/sbin/pfctl", self.script)
         self.assertNotIn("/private/var", self.script)
 
-    def invoke(self, action, ok=True, iface="utun1", pid="12", extra=""):
+    def invoke(self, action, ok=True, iface="utun1", pid="12", extra="", policy="", paused=False, region=False):
         p = subprocess.run(["/bin/sh", "-c", self.script, "test", action, iface, pid,
-                            extra if action == "recover" else extra + 'block drop out quick all label "nodalroute-lock"'],
+                            extra if action == "recover" else extra + 'block drop out quick all label "nodalroute-lock"',
+                            "", "", "", policy, "1" if paused else "0", "501" if region else "0"],
                            cwd=self.root, capture_output=True, text=True, timeout=5)
         self.assertEqual(p.returncode == 0, ok, p.stderr)
         if ok:
             self.assertEqual(p.stdout.strip(), "ok")
+
+    def test_policy_survives_tun_loss_and_rejects_retarget(self):
+        self.invoke("arm", policy='{"mode":"node"}', paused=True)
+        session = self.root / "session"
+        self.assertTrue((session / "paused").exists())
+        self.invoke("retarget", False, extra="pass out on utun1 all\n")
+        self.invoke("pulse", False, iface="stale")
+        self.invoke("pulse", iface="fixture")
+        self.assertEqual((session / "verified").read_bytes(), (session / "live").read_bytes())
+        (self.root / "lost").touch()
+        self.invoke("pulse", False, iface="fixture")
+        self.assertFalse((session / "verified").exists())
+        self.assertTrue((self.root / "active").exists())
+        self.invoke("release")
+        self.assertFalse(session.exists())
+
+    def test_region_revokes_peers_and_lan_until_release(self):
+        for fault in ("drift", "expired"):
+            with self.subTest(fault=fault):
+                self.invoke("arm", policy='{"mode":"region"}', region=True,
+                            extra="pass out on lo0 all\npass out on utun1 all\n"
+                                  "pass out inet proto udp to 1.1.1.1\npass out inet to 10.0.0.0/8\n")
+                session = self.root / "session"
+                drift = session / "drift"
+                active = self.root / "active"
+                self.invoke("pulse", iface="fixture")
+                self.assertIn("1.1.1.1", active.read_text())
+                if fault == "drift":
+                    drift.write_text("1")
+                else:
+                    os.utime(drift, (1, 1))
+                self.invoke("pulse", iface="fixture")
+                self.assertTrue((session / "blocked").exists())
+                self.assertEqual(active.read_text().splitlines(), [
+                    "pass out on lo0 all", "pass out on utun1 all",
+                    'block drop out quick all label "nodalroute-lock"'])
+                drift.write_text("")
+                self.invoke("pulse", iface="fixture")
+                self.assertNotIn("1.1.1.1", active.read_text())
+                self.invoke("release")
 
     def test_restart_rebinds_changed_interface_and_updates_pid(self):
         self.invoke("arm", extra="pass out on utun1 all\n")

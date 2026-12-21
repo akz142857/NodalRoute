@@ -5,6 +5,8 @@ pub mod diff_and_guard;
 mod global_lan;
 pub use global_lan::{is_global_lan_predicate, is_global_lan_rule, is_stale_fakeip_guard};
 mod internal_dns;
+mod lan_dns;
+pub use lan_dns::LanDns;
 mod managed_dns;
 mod split_dns;
 pub use internal_dns::{
@@ -36,6 +38,7 @@ pub struct RuntimeInjection {
     pub clash_api_secret: String,
     pub cache_file_path: Option<String>,
     pub enable_tun: bool,
+    pub lan_dns: Option<LanDns>,
     pub tun_stack: String,
     pub routing_mode: RoutingMode,
 }
@@ -220,6 +223,17 @@ pub fn compile_profile(
             ));
         }
         inject_runtime_settings(&mut doc, rt, settings, &mut injected_rules);
+        if let Some(resolver) = rt.lan_dns {
+            let resolver = match (rt.enable_tun, resolver) {
+                (true, LanDns::System) => LanDns::HostsOnly,
+                _ => resolver,
+            };
+            lan_dns::install(
+                &mut doc,
+                resolver,
+                settings.tailscale.enabled && settings.tailscale.bypass_cgnat,
+            );
+        }
     } else {
         // Still apply configured mixed_port safely when previewing
         inject_preview_ports(&mut doc, settings);
@@ -2172,6 +2186,7 @@ rules:
             clash_api_secret: "test".into(),
             cache_file_path: None,
             enable_tun: false,
+            lan_dns: None,
             tun_stack: "mixed".into(),
             routing_mode: RoutingMode::Rule,
         };
@@ -2281,6 +2296,7 @@ rules:
                 clash_api_secret: "test".into(),
                 cache_file_path: None,
                 enable_tun: tun,
+                lan_dns: None,
                 tun_stack: "mixed".into(),
                 routing_mode: RoutingMode::Rule,
             };
@@ -2406,6 +2422,7 @@ rules:
                 clash_api_secret: "test".into(),
                 cache_file_path: None,
                 enable_tun: tun,
+                lan_dns: None,
                 tun_stack: "mixed".into(),
                 routing_mode: RoutingMode::Rule,
             };
@@ -2593,6 +2610,7 @@ rules:
             clash_api_addr: "127.0.0.1:9090".into(),
             clash_api_secret: "test-secret".into(),
             enable_tun: true,
+            lan_dns: None,
             tun_stack: "mixed".into(),
             cache_file_path: Some("/tmp/nodalroute-test-cache.db".into()),
             routing_mode: RoutingMode::Global,
@@ -2989,6 +3007,7 @@ rules:
             clash_api_secret: "secret123".into(),
             cache_file_path: None,
             enable_tun: false,
+            lan_dns: None,
             tun_stack: "mixed".into(),
             routing_mode: RoutingMode::Rule,
         };
@@ -3347,6 +3366,7 @@ rules:
             clash_api_secret: "test".into(),
             cache_file_path: None,
             enable_tun: true,
+            lan_dns: None,
             tun_stack: "mixed".into(),
             routing_mode: RoutingMode::Rule,
         };

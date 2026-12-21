@@ -25,7 +25,15 @@ impl OrchestratorData {
         epoch: u64,
     ) -> Option<(ClashApiClient, Arc<link_monitor::LinkPaths>)> {
         #[cfg(target_os = "macos")]
-        if tun_provider::kill_switch::installed() { return None; }
+        if tun_provider::kill_switch::installed() {
+            use tun_provider::protection as pf;
+            let TunState::Active { interface_name, pid: Some(pid), .. } = &self.snapshot.tun else {
+                return None;
+            };
+            if pf::policy()?.mode == pf::Mode::Node || pf::blocked() || !pf::verified(interface_name, *pid) {
+                return None;
+            }
+        }
         if self.snapshot.routing_mode != RoutingMode::Global
             || self.eval_route != epoch
             || self.exit.uncertain
@@ -74,9 +82,12 @@ impl Orchestrator {
         // Dropping the JoinSet cancels outstanding requests on a manual switch,
         // mode change or controller replacement. Never hold op_lock over probes.
         let mut events = self.watch_eval_state();
+        let members = before.members.clone();
+        #[cfg(target_os = "macos")]
+        let members = protection::restrict_auto(&paths, members);
         let delays = tokio::select! {
             _ = events.wait_for(|s| s.route != epoch) => return None,
-            results = Self::test_batch(&client, url, timeout, before.members.clone()) => results.ok()?,
+            results = Self::test_batch(&client, url, timeout, members) => results.ok()?,
         };
         self.apply_global_auto(epoch, &client, &before, &delays)
             .await
@@ -98,6 +109,8 @@ impl Orchestrator {
         if &auto_state(client, &paths.layout).await? != before {
             return None;
         }
+        #[cfg(target_os = "macos")]
+        if !protection::automatic_allowed(&paths, next) { return None; }
         // A lost acknowledgement may still have changed the route. Read back
         // once, invalidate stale evidence, and never replay an ambiguous PUT.
         let _ack = client.select_proxy(&before.tag, next).await;

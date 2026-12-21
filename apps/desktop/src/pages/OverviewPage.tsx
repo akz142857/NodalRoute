@@ -1,3 +1,4 @@
+import { useProtection, GuardRow, GuardBadge } from "../components/Protection";
 import { measuredExit } from "../serviceExit";
 import { isWindows } from "../platform";
 import { statusLabel, tr, useExperience, useLanguage } from "../interface";
@@ -245,6 +246,8 @@ export const OverviewPage: React.FC<Props> = React.memo(({
   const tunActive = snapshot.tun.status === "active";
   const tunNeedsStop = tunActive || snapshot.tun.status === "residual_detected";
   const session = runningSession(snapshot);
+  const guard = useProtection(visible, hideIp, session ?? undefined);
+  const locked = guard.busy || guard.armed;
   // A background installation publishes the selected ID before the lists refresh.
   const showSetup = !!snapshot.updated_at && !snapshot.kernel_ready && !tunNeedsStop;
   const needsKernel = showSetup && !snapshot.active_kernel_id;
@@ -311,7 +314,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
                 {tr("正在恢复连接…")}
               </span>
             ) : tunNeedsStop ? (
-              <button type="button" disabled={busy} onClick={onToggleTun}
+              <button type="button" disabled={busy || locked} onClick={onToggleTun}
                 className="flex items-center gap-2 rounded-full bg-[var(--ds-red)]/15 px-5 py-2 text-[13px] font-medium text-[var(--ds-red)] transition hover:bg-[var(--ds-red)]/25 disabled:opacity-50">
                 <Square className="h-3.5 w-3.5 fill-current" />
                 {tr("关闭 TUN")}
@@ -360,6 +363,9 @@ export const OverviewPage: React.FC<Props> = React.memo(({
           </div>
         </div>
 
+        {guard.armed && guard.tone !== "green" && <div role="status" className="mt-2 flex items-center gap-2 rounded-lg bg-black/5 px-3 py-1.5 text-xs dark:bg-white/5" style={{color: guard.color}}>
+          <guard.Icon className="size-4" />{guard.summary}
+        </div>}
         {/* Apple Segmented Mode Control */}
         <div className="overview-modes flex items-center justify-between gap-4 border-t hig-hairline">
           <div className="inline-flex rounded-lg bg-black/6 p-0.5 text-[12px] dark:bg-white/8">
@@ -368,7 +374,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
                 key={m}
                 title={tr(hint)}
                 aria-pressed={snapshot.routing_mode === m}
-                disabled={busy || (tunNeedsStop && !session)}
+                disabled={busy || locked || (tunNeedsStop && !session)}
                 onClick={() => onModeChange(m)}
                 className={`rounded-md px-3.5 py-1 font-medium transition ${
                   snapshot.routing_mode === m
@@ -429,7 +435,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
       )}
 
       {session && !snapshot.tun_issue && (
-        <OverviewPath snapshot={snapshot} session={session} active={active} visible={visible} hideIp={hideIp} />
+        <OverviewPath protection={!isWindows && <GuardBadge guard={guard} />} snapshot={snapshot} session={session} active={active} visible={visible} hideIp={hideIp} />
       )}
 
       {/* Section 1: Apple System Settings Grouped Takeover Controls */}
@@ -561,13 +567,14 @@ export const OverviewPage: React.FC<Props> = React.memo(({
               role="switch"
               aria-checked={tunNeedsStop}
               aria-label={tr("TUN 虚拟网卡增强")}
-              disabled={busy || (!activeProfile && !tunNeedsStop)}
+              disabled={busy || locked || (!activeProfile && !tunNeedsStop)}
               onClick={onToggleTun}
               className="hig-switch"
             >
               <span className="hig-switch-thumb" />
             </button>
           </div>
+          <GuardRow guard={guard} busy={busy} eligible={tunActive && !!snapshot.tun_proxy_ready && !snapshot.tun_issue && snapshot.routing_mode === "global"} />
           </>}
         </div>
       </section>

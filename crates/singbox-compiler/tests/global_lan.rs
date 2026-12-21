@@ -64,6 +64,7 @@ fn global_connect_uses_dns_before_fallback() {
             clash_api_secret: "test".into(),
             cache_file_path: None,
             enable_tun: false,
+            lan_dns: None,
             tun_stack: "mixed".into(),
         };
         let output = compile_profile(

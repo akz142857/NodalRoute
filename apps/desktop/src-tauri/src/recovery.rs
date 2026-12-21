@@ -81,7 +81,9 @@ pub fn helper() -> bool {
 }
 
 pub fn sync() {
-    if !tun_provider::kill_switch::installed() {
+    if !tun_provider::kill_switch::installed()
+        || tun_provider::protection::policy().is_some_and(|p| p.pause_recovery)
+    {
         stop();
         return;
     }

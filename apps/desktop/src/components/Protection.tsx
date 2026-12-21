@@ -1,0 +1,185 @@
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { LockKeyhole, LockKeyholeOpen, ShieldAlert } from "lucide-react";
+import { api, formatError, maskNodeName } from "../api";
+import { tr, useLanguage } from "../interface";
+import { guardModes, guardTone, type GuardMode, type GuardOptions, type GuardStatus } from "../protection";
+import { isWindows } from "../platform";
+import { ConfirmSheet } from "./ConfirmSheet";
+import { Group, Row, Toggle } from "./settings/Controls";
+
+const names = { node: "严格节点锁定", region: "区域锁定", proxy: "仅防直连" } as const;
+const help = {
+  node: "只允许当前节点，失联时禁止换点和直连。",
+  region: "仅允许本次 TUN 中近 10 分钟实测同地区的固定节点。检测到地区变化时阻断。",
+  proxy: "允许在全局策略组的受支持固定节点间切换，禁止公网直连。",
+} as const;
+const colors = {
+  red: "var(--ds-red)", green: "var(--ds-green)", amber: "var(--ds-amber)", neutral: "var(--ds-text-secondary)",
+};
+
+// Keep exception drafts local to this desktop process. Never import or sync them.
+let draft = { mode: "node" as GuardMode, lan: "", recover: true };
+const changes = new Set<() => void>();
+function edit(patch: Partial<typeof draft>) {
+  draft = { ...draft, ...patch };
+  changes.forEach(f => f());
+}
+function subscribe(refresh: () => void) {
+  changes.add(refresh);
+  return () => { changes.delete(refresh); };
+}
+const updated = "nodalroute:protection-updated";
+type Confirmation = { action: "arm" | "release" | "verify"; message: string; options?: GuardOptions; stamp?: string };
+const labels = { arm: "启用保护", release: "解除保护", verify: "核验规则" } as const;
+
+export function useProtection(visible: boolean, hideIp: boolean, session?: string) {
+  useLanguage();
+  const prefs = useSyncExternalStore(subscribe, () => draft);
+  const [status, setStatus] = useState<GuardStatus>();
+  const [failed, setFailed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [confirm, setConfirm] = useState<Confirmation>();
+  const [error, setError] = useState("");
+  const seq = useRef(0);
+  const refresh = useCallback(async () => {
+    const id = ++seq.current;
+    try {
+      const next = await api.protectionStatus();
+      if (!next) throw new Error();
+      if (id === seq.current) { setStatus(next); setFailed(false); }
+    } catch {
+      if (id === seq.current) { setStatus(undefined); setFailed(true); }
+    }
+  }, []);
+  useEffect(() => {
+    if (isWindows || !visible) return;
+    const reload = () => {
+      setStatus(previous => previous && previous.state !== "off" ? { ...previous, state: "unknown" } : undefined);
+      void refresh();
+    };
+    reload();
+    const interval = window.setInterval(refresh, 8000);
+    window.addEventListener("focus", reload);
+    window.addEventListener(updated, reload);
+    return () => {
+      ++seq.current;
+      window.clearInterval(interval);
+      window.removeEventListener("focus", reload);
+      window.removeEventListener(updated, reload);
+    };
+  }, [visible, session, refresh]);
+  const armed = !!status && status.state !== "off";
+  const mode = status?.mode ?? prefs.mode;
+  const tone = guardTone(status);
+  const node = maskNodeName(status?.node ?? "", hideIp);
+  const summary = !status ? tr(failed ? "无法读取保护策略" : "正在检查…")
+    : !armed ? tr("遵循订阅策略")
+    : status.state === "blocked" ? tr("地区变化或核验超时，已阻断")
+    : status.state === "outside" ? tr("当前节点不在允许范围内")
+    : status.state === "recovering" ? tr("正在恢复隧道")
+    : tone !== "green" ? tr("保护状态待核实")
+    : mode === "node" ? tr("已锁定 {0}", node)
+    : mode === "region" ? tr("已锁定区域 {0} · {1} 个节点", status.region, status.count)
+    : tr("防直连 · {0} 个节点", status.count);
+  const hint = !armed ? tr(help[mode]) : tone === "green"
+    ? tr("上次规则核验通过 · {0}", summary) + (status?.lan_count ? tr(" · {0} 条内网例外", status.lan_count) : "")
+    : summary;
+  async function request(action: Confirmation["action"]) {
+    setError("");
+    if (action !== "arm") {
+      setConfirm({ action, message: action === "verify" ? tr("将请求管理员授权，只读检查 PF 规则和当前 TUN。")
+        : tr("移除 NodalRoute 本次设置的 PF 规则后，应用可能恢复直连。") });
+      return;
+    }
+    const options = { mode, pause_recovery: !prefs.recover, trusted_lan: prefs.lan.split(/[\s,，]+/).filter(Boolean) };
+    setBusy(true);
+    try {
+      const plan = await api.protectionPreview(options);
+      const scope = tr("当前节点 {0}，允许 {1} 个固定节点。", maskNodeName(plan.node, hideIp), plan.count)
+        + (plan.region ? tr("限定地区 {0}。实测地区变化或 3 分钟未验证将阻断，需解除后重新启用。无法保证上游 IP 不变。", plan.region) : "");
+      const lan = options.trusted_lan.length
+        ? hideIp ? tr("将允许 {0} 条内网例外。", options.trusted_lan.length)
+          : tr("允许直连的内网范围为 {0}。", options.trusted_lan.join(", "))
+        : "";
+      setConfirm({ action, options, stamp: plan.stamp, message: tr(names[mode]) + " · " + scope + lan
+        + (options.pause_recovery ? tr("已暂停自动恢复。") : "")
+        + tr("需管理员授权。本次开机有效，退出后仍会阻断。局域网、远程管理和其他 VPN 可能中断，请在本机操作。") });
+    } catch (e) { setError(formatError(e)); }
+    finally { setBusy(false); }
+  }
+  const sheet = confirm && <ConfirmSheet title={tr("{0}？", tr(labels[confirm.action]))} action={tr(labels[confirm.action])}
+    message={confirm.message} onCancel={() => setConfirm(undefined)}
+    onConfirm={async () => {
+      setBusy(true);
+      try { await api.killSwitch(confirm.action, confirm.options, confirm.stamp); }
+      finally { setBusy(false); window.dispatchEvent(new Event(updated)); }
+    }} />;
+  const select = armed ? <span className="text-[11.5px] text-[var(--ds-text-secondary)]">{status?.mode ? tr(names[mode]) : tr("保护状态待核实")}</span>
+    : <select aria-label={tr("保护方式")} disabled={busy || !status} value={mode}
+      className="hig-bezel max-w-full rounded-md px-1.5 py-0.5 text-[11.5px] font-medium text-[var(--ds-accent)]"
+      onChange={e => { setError(""); edit({ mode: e.target.value as GuardMode }); }}>
+      {guardModes.map(key => <option key={key} value={key}>{tr(names[key])}</option>)}
+    </select>;
+  const Icon = tone === "red" || tone === "amber" ? ShieldAlert : armed ? LockKeyhole : LockKeyholeOpen;
+  return { armed, busy, status, failed, summary, hint, color: colors[tone], tone, select, Icon, prefs, error, request, sheet, refresh };
+}
+
+type Guard = ReturnType<typeof useProtection>;
+
+export function GuardBadge({ guard }: { guard: Guard }) {
+  const { Icon, summary, color } = guard;
+  return <span className="min-w-0 overflow-hidden pl-1 text-[11.5px]" style={{ color }} title={summary}>
+    <Icon className="size-3.5 shrink-0" /><span className="truncate">{summary}</span>
+  </span>;
+}
+
+export function GuardRow({ guard: g, eligible, busy }: { guard: Guard; eligible: boolean; busy: boolean }) {
+  const { Icon } = g;
+  const hint = !g.status ? g.summary : !g.armed && !eligible ? tr("需要全局模式、运行中的 TUN 和固定 IP 节点。") : g.hint;
+  return <>
+    <div className="ml-[58px] h-px bg-[var(--ds-separator)]" />
+    <div className="overview-row flex items-center justify-between gap-3 px-4 hover:bg-[var(--ds-row-hover)]">
+      <div className="flex min-w-0 flex-1 items-center gap-3.5">
+        <div className="flex size-7 shrink-0 items-center justify-center rounded-[8px] bg-[var(--ds-accent)]/12"
+          style={{ color: g.armed ? g.color : "var(--ds-accent)" }}><Icon className="size-4" /></div>
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] font-medium">
+            {tr("断线与防漂移保护")}{g.select}
+          </div>
+          <p className="mt-0.5 text-[11.5px]" style={{ color: g.color }} role="status">{hint}</p>
+          {g.error && <p role="alert" className="text-xs text-[var(--ds-red)]">{g.error}</p>}
+        </div>
+      </div>
+      {g.failed ? <button type="button" className="hig-bezel px-2 text-xs" onClick={g.refresh}>{tr("刷新")}</button> :
+        <button type="button" role="switch" aria-label={tr("断线与防漂移保护")} aria-checked={g.armed}
+          disabled={busy || g.busy || !g.status || (!g.armed && !eligible)} className="hig-switch"
+          style={g.armed ? {backgroundColor: g.color} : undefined}
+          onClick={() => void g.request(g.armed ? "release" : "arm")}><span className="hig-switch-thumb" /></button>}
+    </div>
+    {g.sheet}
+  </>;
+}
+
+export function GuardSettings({ hideIp }: { hideIp: boolean }) {
+  const g = useProtection(true, hideIp);
+  const locked = !g.status || g.armed || g.busy;
+  return <Group title={tr("全机断线保护（实验性）")}
+    note={tr("保护范围在启用时固定，修改前需先解除。高级选项只在本次客户端运行期间保留，卸载前请先解除保护。")}>
+    <Row title={tr("断线与防漂移保护")} hint={g.status ? g.hint : g.summary}>
+      {g.armed && <button className="pref-button" disabled={g.busy} onClick={() => void g.request("verify")}>{tr("核验规则")}…</button>}
+      <button className="pref-button pref-danger" disabled={g.busy || (!g.status && !g.failed)}
+        onClick={() => void g.request(g.armed || g.failed ? "release" : "arm")}>{tr(g.armed || g.failed ? "解除保护" : "启用保护")}…</button>
+    </Row>
+    {g.error && <p role="alert" className="px-4 text-xs text-[var(--ds-red)]">{g.error}</p>}
+    <Row title={tr("保护方式")} hint={tr(help[g.status?.mode ?? g.prefs.mode])}>{g.select}</Row>
+    <Toggle title={tr("自动恢复客户端和隧道")} disabled={locked}
+      hint={tr("关闭后仍保留阻断规则，崩溃或切换网卡后需手动恢复。")}
+      value={g.armed ? !g.status?.pause_recovery : g.prefs.recover} onChange={recover => edit({recover})} />
+    <Row title={tr("可信内网例外")} hint={tr("仅限 RFC 1918 和 IPv6 ULA 网段。用逗号分隔，留空时阻断局域网直连。")}>
+      {g.armed ? <span>{tr("{0} 条例外", g.status?.lan_count)}</span> :
+        <input className="pref-field w-[42%] font-mono" disabled={locked} aria-label={tr("可信内网例外")}
+          value={g.prefs.lan} placeholder="192.168.10.0/24" onChange={e => edit({lan:e.target.value})} />}
+    </Row>
+    {g.sheet}
+  </Group>;
+}

@@ -259,6 +259,10 @@ impl Orchestrator {
         }
         #[cfg(target_os = "macos")]
         let locked = tun_provider::kill_switch::installed();
+        #[cfg(target_os = "macos")]
+        if locked {
+            return Err(schema_err("当前保护策略不允许此操作。请先在概览解除保护。"));
+        }
         #[cfg(not(target_os = "macos"))]
         let locked = false;
         let choices = candidates(&paths, group, primary_peer, &isolated);

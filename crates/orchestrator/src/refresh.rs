@@ -743,7 +743,8 @@ impl Orchestrator {
         let mixed = g.proxy_port().unwrap_or(g.state.settings.mixed_port);
         let settings = g.state.settings.clone();
         let policy = g.exit.policy.clone();
-        let rt = RuntimeInjection {
+        let discovery = lan_dns::supported_path(&g, bin);
+        let mut rt = RuntimeInjection {
             mixed_port: mixed,
             allow_lan: settings.allow_lan,
             clash_api_addr: format!("127.0.0.1:{}", lifecycle::separate_api_port(mixed)?),
@@ -758,6 +759,7 @@ impl Orchestrator {
                 .into_owned(),
             ),
             enable_tun: tun,
+            lan_dns: None,
             tun_stack: settings.tun_stack.clone(),
             routing_mode: g.snapshot.routing_mode,
         };
@@ -768,6 +770,7 @@ impl Orchestrator {
         let raw = candidate.raw.clone();
         let pid = id.to_owned();
         let output = tokio::task::spawn_blocking(move || {
+            rt.lan_dns = discovery.then(|| lan_dns::resolver(tun));
             singbox_compiler::compile_profile(
                 &pid,
                 &raw,

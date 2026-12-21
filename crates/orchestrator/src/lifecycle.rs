@@ -128,6 +128,10 @@ impl Orchestrator {
         chain: Option<&chain::Reload<'_>>,
         app_rule: Option<&local_ai::AppReload>,
     ) -> RouteResult<RuntimeSnapshot> {
+        #[cfg(target_os = "macos")]
+        if tun_provider::kill_switch::installed() {
+            return Err(RouteError::new(FailureStage::KernelSpawn, "当前保护策略不允许此操作。请先在概览解除保护。"));
+        }
         let (candidate_raw, verified) = candidate_raw
             .map(|(raw, pins)| (Some(raw), Some(pins)))
             .unwrap_or_default();
@@ -210,6 +214,7 @@ impl Orchestrator {
             clash_api_secret: secret.clone(),
             cache_file_path: Some(paths.cache_db.to_string_lossy().to_string()),
             enable_tun: false,
+            lan_dns: lan_dns::supported(&kernel_rec.version).then(|| lan_dns::resolver(false)),
             tun_stack: settings.tun_stack.clone(),
             routing_mode: current_mode,
         };

@@ -1,5 +1,6 @@
 pub mod dns;
 pub mod kill_switch;
+pub mod protection;
 use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;

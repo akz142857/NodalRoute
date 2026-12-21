@@ -52,6 +52,7 @@ release() {
     fi
     rm -f "$dir/session" "$dir/watcher" "$dir/started" "$dir/helper" "$dir/check" "$dir/pinned" "$dir/source" "$dir/live" "$dir/input" "$dir/normalized" "$dir/next"
     rm -f "$dir/token" "$dir/rules" "$dir/tun" "$dir/pid" "$dir/next-pid"
+    rm -f "$dir/policy" "$dir/verified" "$dir/pulse" "$dir/paused" "$dir/drift" "$dir/blocked"
     rmdir "$dir"
 }
 job=system/com.claycosmos.nodalroute.tun
@@ -164,6 +165,19 @@ verify() {
     owned && watching || return 1
     live_tun "$(cat "$dir/tun")" "$(cat "$dir/pid")"
 }
+# Publish a fresh observation only after checking this anchor, the process
+# and the interface under the same session lock as recovery and release.
+region_expired() {
+    [ -f "$dir/drift" ] || return 1
+    [ ! -s "$dir/drift" ] || return 0
+    last=$(stat -f %m "$dir/drift") || return 0
+    age=$(($(date +%s)-last))
+    [ "$age" -lt 0 ] || [ "$age" -ge 180 ]
+}
+attest() {
+    verify || { rm -f "$dir/verified"; return 1; }
+    cat "$dir/live" > "$dir/pulse" && chmod 644 "$dir/pulse" && mv -f "$dir/pulse" "$dir/verified"
+}
 if [ -n "${7:-}" ]; then
     same_session "$7" && verify && [ "$2" = "$(cat "$dir/tun")" ] && [ "$3" = "$(cat "$dir/pid")" ] || fail "lease identity changed"
 fi
@@ -196,8 +210,17 @@ arm)
     [ -z "$current" ] || fail "anchor changed during activation"
     printf '%s\n' "$4" | "$pf" -a "$anchor" -f -
     publish "$2" "$3"
+    if [ -n "${8:-}" ]; then
+        printf '%s\n' "$8" > "$dir/policy"
+        chmod 644 "$dir/policy"
+        if [ "${9:-0}" = 1 ]; then touch "$dir/paused"; fi
+        if [ "${10:-0}" -gt 0 ]; then
+            touch "$dir/drift"
+            chown "${10}" "$dir/drift"
+        fi
+    fi
     start_watch "${5:-}"
-    verify || fail "postcondition failed"
+    attest || fail "postcondition failed"
     trap - EXIT
     ;;
 watch)
@@ -222,12 +245,20 @@ watch)
     bound=$(uplink)
     pending=""
     touch "$dir/started"
-    tries=0; since=0; switches=0; window=0
+    tries=0; since=0; switches=0; window=0; ticks=0
     while same_session "$2" && read -r previous < "$dir/pid"; do
+        if [ -s "$dir/policy" ]; then
+            ticks=$((ticks+1))
+            if [ "$ticks" -ge 5 ] || { [ -s "$dir/drift" ] && [ ! -e "$dir/blocked" ]; }; then
+                ticks=0
+                /usr/bin/lockf -k -t 4 "$lock" /bin/sh "$dir/helper" pulse "$2" || :
+            fi
+            if [ -e "$dir/paused" ]; then sleep 2; continue; fi
+        fi
         if ! kill -0 "$previous" 2>/dev/null; then
             now=$(date +%s)
             if [ "$((now-since))" -ge 60 ]; then tries=0; since=$now; fi
-            [ "$tries" -lt 3 ] || exit 1
+            if [ "$tries" -ge 3 ]; then sleep 2; continue; fi
             tries=$((tries+1))
             if /usr/bin/lockf -k -t 4 "$lock" /bin/sh "$dir/helper" recover "$2" "$previous"; then
                 bound=$(uplink)
@@ -237,7 +268,7 @@ watch)
             fi
         elif [ -n "$pending" ] || ! kill -0 "$listener" 2>/dev/null; then
             if ! kill -0 "$listener" 2>/dev/null; then
-                wait "$listener" || exit 1
+                wait "$listener" || :
                 listen
             fi
             current=$(uplink)
@@ -262,11 +293,22 @@ watch)
         sleep 2
     done
     exit 0;;
+pulse)
+    same_session "$2" || exit 1
+    if region_expired && [ ! -e "$dir/blocked" ]; then
+        rm -f "$dir/verified"
+        # The desktop can only revoke. Never read any user data as rules.
+        denied=$(awk '/^pass out on / || /^block drop out quick /' "$dir/source")
+        replace_rules "$(cat "$dir/tun")" "$(cat "$dir/pid")" "$denied"
+        touch "$dir/blocked"
+    fi
+    attest || exit 1;;
 recover) recover_job "$2" "$3" "${4:-}";;
 retarget)
+    [ ! -e "$dir/policy" ] || fail "release the active policy first"
     verify && [ "$2" = "$(cat "$dir/tun")" ] && [ "$3" = "$(cat "$dir/pid")" ] || fail "session changed"
     replace_rules "$2" "$3" "$4";;
-verify) verify || fail "rules, interface or session changed";;
+verify) attest || fail "rules, interface or session changed";;
 release) release || fail "ownership conflict or incomplete release";;
 *) fail "invalid operation";;
 esac

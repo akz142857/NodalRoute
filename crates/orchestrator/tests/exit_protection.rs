@@ -262,6 +262,7 @@ async fn check_tun_and_user_configs_with_dns_and_sniffing() {
     for enable_tun in [true, false] {
         let rt = singbox_compiler::RuntimeInjection {
             enable_tun,
+            lan_dns: None,
             allow_lan: false,
             mixed_port: 19002,
             clash_api_addr: "127.0.0.1:19003".into(),

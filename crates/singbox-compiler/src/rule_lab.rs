@@ -272,6 +272,13 @@ fn simulate(
     if target_ip.is_none() {
         if let Some(dns_rules) = compiled.pointer("/dns/rules").and_then(|v| v.as_array()) {
             for (idx, rule) in dns_rules.iter().enumerate() {
+                // A matching evaluate requires a live response and stops
+                // this simulation. Before that, no response is available.
+                if rule["action"] == "respond"
+                    || (rule["action"] == "evaluate" && rule["server"] == crate::lan_dns::LOCAL)
+                {
+                    continue;
+                }
                 let hit = rule_matches(
                     rule,
                     &target,
@@ -280,7 +287,7 @@ fn simulate(
                     mode,
                     index.and_then(|i| i.rules.get(&(true, idx))),
                 );
-                if hit.is_none() {
+                if hit.is_none() || (hit == Some(true) && rule["action"] == "evaluate") {
                     dns_server = None;
                     notes.push("DNS match requires runtime evidence.".into());
                     break;

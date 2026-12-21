@@ -41,7 +41,8 @@ function useSelection(key: string, visible: boolean, sample?: string) {
   return selection?.key === key ? selection.steps : undefined;
 }
 
-export function OverviewPath({ snapshot, session, active, visible, hideIp }: {
+export function OverviewPath({ snapshot, session, active, visible, hideIp, protection }: {
+  protection?: React.ReactNode;
   snapshot: RuntimeSnapshot; session: string; active: boolean; visible: boolean; hideIp: boolean;
 }) {
   const locale = useLanguage();
@@ -70,7 +71,7 @@ export function OverviewPath({ snapshot, session, active, visible, hideIp }: {
   const exit = region ?? (linkEnabled === false ? tr("监测已关闭") : tr("待确认"));
   const exitLabel = historical && region ? tr("上次出口") : open ? tr("出口") : tr("探测出口");
 
-  return <PathPanel key={scope.key} scope={scope}
+  return <PathPanel protection={protection} key={scope.key} scope={scope}
     open={open && active} onToggle={() => setOpen(value => !value)}
     defaults={{ heading, node, exitLabel, exit }} snapshot={snapshot} current={current} selected={selected}
     disabled={linkEnabled === false} hideIp={hideIp} />;
@@ -93,7 +94,8 @@ function hops(steps: LinkStep[], hidden: boolean) {
   return nodes;
 }
 
-function PathPanel({ scope, open, onToggle, defaults, snapshot, current, selected, disabled, hideIp }: {
+function PathPanel({ protection, scope, open, onToggle, defaults, snapshot, current, selected, disabled, hideIp }: {
+  protection?: React.ReactNode;
   scope: ReturnType<typeof pathScope>;
   open: boolean; onToggle: () => void; defaults: Summary;
   snapshot: RuntimeSnapshot; current: LinkHealth | null; selected?: LinkStep[]; disabled: boolean; hideIp: boolean;
@@ -237,6 +239,7 @@ function PathPanel({ scope, open, onToggle, defaults, snapshot, current, selecte
           <b title={summary.node}>{summary.node}</b>
         </span>
         <span className="path-exit"><span>{summary.exitLabel}</span><b>{summary.exit}</b></span>
+        {protection}
         <span className="path-toggle">{open ? tr("收起链路") : tr("查看链路")}<ChevronDown className="size-4" /></span>
       </button>
       <div id="path-detail" hidden={!open}>{details}</div>

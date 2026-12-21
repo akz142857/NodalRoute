@@ -339,19 +339,20 @@ async fn start(app: &Orchestrator, dns: bool) -> (RuntimeSnapshot, TestDaemon, u
     (snap, daemon, port)
 }
 
-async fn query_dns(port: u16, id: u8) -> (TcpStream, Vec<u8>) {
+async fn query_dns(port: u16, id: u8, zone: &[u8; 7]) -> (TcpStream, Vec<u8>) {
     let mut dns = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let mut query =
         b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x05probe\x07invalid\x00\x00\x01\x00\x01"
             .to_vec();
     query[13] = id;
+    query[19..26].copy_from_slice(zone);
     dns.write_u16(query.len() as u16).await.unwrap();
     dns.write_all(&query).await.unwrap();
     (dns, query)
 }
 
-async fn check_dns(port: u16, local: &UdpSocket, remote: &UdpSocket, expected_local: bool, id: u8) {
-    let (mut dns, query) = query_dns(port, id).await;
+async fn check_dns(port: u16, local: &UdpSocket, remote: &UdpSocket, expected_local: bool, id: u8, zone: &[u8; 7]) {
+    let (mut dns, query) = query_dns(port, id, zone).await;
     let (mut a, mut b) = ([0u8; 1024], [0u8; 1024]);
     let (packet, peer, socket, tag) = tokio::select! {
         Ok((_,peer)) = local.recv_from(&mut a) => (a,peer,local,41),
@@ -573,14 +574,10 @@ async fn real_tun_proxy_modes_dns_and_handoff() {
                 assert!(snap.traffic_routed && snap.tun_proxy_ready);
                 assert_eq!(live().http_enabled, system);
                 check_route(&app, &sinks, None, i).await;
-                check_dns(
-                    dns_port,
-                    &local,
-                    &remote,
-                    mode != RoutingMode::Global,
-                    b'a' + i as u8 + 3 * u8::from(system),
-                )
-                .await;
+                let id = b'a' + i as u8 + 3 * u8::from(system);
+                // The explicit split zone takes precedence even in Global.
+                check_dns(dns_port, &local, &remote, true, id, b"invalid").await;
+                check_dns(dns_port, &local, &remote, mode == RoutingMode::Direct, id, b"example").await;
             }
         }
         while !matches!(events.recv().await.unwrap(), TelemetryEvent::Traffic { .. }) {}
@@ -692,18 +689,18 @@ async fn real_tun_proxy_managed_dns_and_fake_ip() {
                 let mut reply = vec![0; health.read_u16().await.unwrap() as usize];
                 health.read_exact(&mut reply).await.unwrap();
                 assert!(reply.ends_with(&[192, 0, 2, 1]), "{reply:?}");
-                let (mut hosts, _) = query_dns(port, b'p').await;
+                let (mut hosts, _) = query_dns(port, b'p', b"invalid").await;
                 let mut answer = vec![0; hosts.read_u16().await.unwrap() as usize];
                 hosts.read_exact(&mut answer).await.unwrap();
                 assert!(answer.ends_with(&[127, 0, 0, 99]));
                 if kind == core_model::DnsMode::FakeIp && mode == RoutingMode::Rule {
-                    let (mut dns, _) = query_dns(port, id).await;
+                    let (mut dns, _) = query_dns(port, id, b"invalid").await;
                     let mut answer = vec![0; dns.read_u16().await.unwrap() as usize];
                     dns.read_exact(&mut answer).await.unwrap();
                     let ip = &answer[answer.len() - 4..];
                     assert!(ip[0] == 198 && (ip[1] == 18 || ip[1] == 19));
                 } else {
-                    check_dns(port, &local, &remote, mode == RoutingMode::Direct, id).await;
+                    check_dns(port, &local, &remote, mode == RoutingMode::Direct, id, b"invalid").await;
                 }
             }
             let snap = app

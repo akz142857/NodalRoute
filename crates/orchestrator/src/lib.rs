@@ -15,6 +15,7 @@ pub mod imports;
 mod kernel_handoff;
 mod kernels;
 mod launch;
+mod lan_dns;
 mod lifecycle;
 mod link_monitor;
 pub mod local_ai;
@@ -29,6 +30,8 @@ mod retention;
 pub mod self_hosted;
 mod service_detail;
 mod privacy;
+#[cfg(target_os = "macos")]
+pub mod protection;
 pub mod subscription;
 #[cfg(test)]
 mod test_https;
@@ -118,6 +121,8 @@ struct OrchestratorData {
     previous_ai_report: Option<core_model::AiReadinessReport>,
     link_check: Option<core_model::probe::LinkCheck>,
     link_health: Option<core_model::probe::LinkHealth>,
+    #[cfg(target_os = "macos")]
+    regions: protection::Regions,
     link_epoch: u64,
     link_epoch_tx: watch::Sender<u64>,
     eval_completed_at: Option<(tokio::time::Instant, RouteResult<()>)>,
@@ -421,6 +426,8 @@ impl Orchestrator {
             previous_ai_report: None,
             link_check: None,
             link_health: None,
+            #[cfg(target_os = "macos")]
+            regions: Default::default(),
             link_epoch: 0,
             link_epoch_tx: link_epoch_tx.clone(),
             eval_completed_at: None,
@@ -937,6 +944,10 @@ impl Orchestrator {
                 settings.link_monitor_enabled.or(old.link_monitor_enabled);
             let monitor = old.link_monitor_enabled != settings.link_monitor_enabled
                 || link_monitor::targets_changed(old, &settings);
+            #[cfg(target_os = "macos")]
+            if monitor && tun_provider::protection::policy().is_some_and(|p| p.region.is_some()) {
+                return Err(RouteError::new(FailureStage::TunStart, "当前保护策略不允许此操作。请先在概览解除保护。"));
+            }
             let bypass = old.system_proxy_bypass != settings.system_proxy_bypass;
             let scoring = old.scoring_profile_mode != settings.scoring_profile_mode;
             let guard = old.ai_guard != settings.ai_guard;
@@ -2116,6 +2127,10 @@ impl Orchestrator {
         launch: impl FnOnce(&Path, &Path, &Path) -> RouteResult<TunState> + Send + 'static,
     ) -> RouteResult<RuntimeSnapshot> {
         self.revoke_exit_locked().await?;
+        #[cfg(target_os = "macos")]
+        if tun_provider::kill_switch::installed() {
+            return Err(RouteError::new(FailureStage::TunStart, "当前保护策略不允许此操作。请先在概览解除保护。"));
+        }
         let result = self.start_tun_locked(launch).await;
         let mut guard = self.data.write().await;
         match result {
@@ -2253,20 +2268,23 @@ impl Orchestrator {
             self.check_or_recover_port(mixed_port, allow_lan).await?;
         }
         let api_port = lifecycle::separate_api_port(mixed_port)?;
-        let rt_inj = RuntimeInjection {
+        let mut rt_inj = RuntimeInjection {
             mixed_port,
             allow_lan: settings.allow_lan,
             clash_api_addr: format!("127.0.0.1:{api_port}"),
             clash_api_secret: generate_session_secret(),
             cache_file_path: Some(paths.tun_cache_db().to_string_lossy().to_string()),
             enable_tun: true,
+            lan_dns: None,
             tun_stack: settings.tun_stack.clone(),
             routing_mode: current_mode,
         };
 
         let tun_client = ClashApiClient::new(&rt_inj.clash_api_addr, rt_inj.clash_api_secret.clone())?;
         let pid_owned = profile_id.clone();
+        let discovery = lan_dns::supported(&kernel_rec.version);
         let compiled = tokio::task::spawn_blocking(move || {
+            rt_inj.lan_dns = discovery.then(|| lan_dns::resolver(true));
             singbox_compiler::compile_profile(
                 &pid_owned,
                 &raw,
@@ -2475,11 +2493,19 @@ impl Orchestrator {
     }
 
     async fn select_proxy_locked(&self, group: &str, node: &str) -> RouteResult<()> {
-        self.revoke_exit_locked().await?;
-        let client = self.active_api_client().await?;
-        self.pause_manual_group(group).await?;
         #[cfg(target_os = "macos")]
-        let selected = if tun_provider::kill_switch::installed() {
+        let protected = tun_provider::kill_switch::installed();
+        #[cfg(not(target_os = "macos"))]
+        let protected = false;
+        if !protected {
+            self.revoke_exit_locked().await?;
+        }
+        let client = self.active_api_client().await?;
+        if !protected {
+            self.pause_manual_group(group).await?;
+        }
+        #[cfg(target_os = "macos")]
+        let selected = if protected {
             self.protected_selection(&client, group, node).await
         } else {
             client.select_proxy(group, node).await
@@ -3186,6 +3212,10 @@ impl Orchestrator {
         // An SSID event can arrive during launch or while a chain probe has
         // released op_lock. Check the journal under the same lock as the write.
         let _op = self.op_lock.lock().await;
+        #[cfg(target_os = "macos")]
+        if tun_provider::kill_switch::installed() {
+            return;
+        }
         if !matches!(action, ContextAction::DisableSystemProxy)
             && chain::pending(&self.data.read().await.paths)
         {

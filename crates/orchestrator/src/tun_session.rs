@@ -372,8 +372,7 @@ impl Orchestrator {
             return false;
         }
         let Ok(proxies) = client.get_proxies().await else { return false };
-        let Some(peer) = paths.global_peer(proxies) else { return false };
-        if !privacy::binding_matches(iface, pid, peer) {
+        if !protection::binding_matches(iface, pid, &paths, proxies) {
             return false;
         }
         let Ok(fresh) = ClashApiClient::new(client.base_url().trim_start_matches("http://"), client.secret()) else {

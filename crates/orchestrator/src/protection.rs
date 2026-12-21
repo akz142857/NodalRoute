@@ -1,0 +1,615 @@
+//! A protection session only narrows the live subscription. Its scope is frozen
+//! before authorization and the PF anchor remains authoritative across crashes.
+use super::*;
+use core_model::probe::{LinkStepKind, ObservedPath};
+use link_monitor::LinkPaths;
+use std::collections::{BTreeSet, HashSet};
+use tun_provider::{
+    kill_switch::{self, Peer},
+    protection::{self as pf, Mode, Options, Policy},
+};
+
+fn invalid() -> RouteError {
+    RouteError::new(
+        FailureStage::TunStart,
+        "请先开启 TUN 和全局模式，并选择使用固定公网 IP 和端口的受支持节点。",
+    )
+}
+fn denied() -> RouteError {
+    RouteError::new(
+        FailureStage::SelectorRejected,
+        "当前保护策略不允许此操作。请先在概览解除保护。",
+    )
+}
+fn identity(tag: &str, peer: Peer) -> String {
+    hex::encode(Sha256::digest(format!(
+        "{}:{}:{}:{tag}",
+        peer.address,
+        peer.udp,
+        tag.len()
+    )))
+}
+
+#[derive(Default)]
+pub(super) struct Regions {
+    controller: String,
+    seen: HashMap<String, (String, chrono::DateTime<Utc>)>,
+}
+impl Regions {
+    fn get(&self, controller: &str, id: &str) -> Option<&str> {
+        let (code, at) = self.seen.get(id)?;
+        (self.controller == controller && (0..600).contains(&(Utc::now() - *at).num_seconds()))
+            .then_some(code)
+    }
+    fn record(&mut self, controller: &str, id: String, code: &str, at: chrono::DateTime<Utc>) {
+        if self.controller != controller || self.seen.len() >= 512 {
+            self.seen.clear();
+            self.controller = controller.into();
+        }
+        self.seen.insert(id, (code.into(), at));
+    }
+}
+
+// The monitor has joined the trace to the same socket in /connections.
+// Never derive region from a label, IP prefix, AI score or another request.
+pub(super) fn observe(
+    data: &mut OrchestratorData,
+    observed: &ObservedPath,
+    at: chrono::DateTime<Utc>,
+) {
+    if !matches!(data.snapshot.tun, TunState::Active { .. })
+        || data.snapshot.routing_mode != RoutingMode::Global
+        || observed.host != "www.cloudflare.com"
+    {
+        return;
+    }
+    let Some(code) = observed.country_code.as_deref().filter(|c| {
+        c.len() == 2 && c.bytes().all(|b| b.is_ascii_uppercase()) && !matches!(*c, "XX" | "ZZ")
+    }) else {
+        return;
+    };
+    let mut hops = observed
+        .steps
+        .iter()
+        .filter(|s| s.kind != LinkStepKind::Group);
+    let Some(step) = hops.next() else { return };
+    if step.kind != LinkStepKind::Proxy || hops.next().is_some() {
+        return;
+    }
+    let Ok((client, paths)) = data.selection_context() else {
+        return;
+    };
+    if !paths
+        .global
+        .as_ref()
+        .is_some_and(|tag| observed.steps.iter().any(|s| &s.tag == tag))
+    {
+        return;
+    }
+    let Some(peer) = paths.guard_peer(&step.tag) else {
+        return;
+    };
+    let id = identity(&step.tag, peer);
+    if let Some(policy) = pf::policy()
+        && let Some(expected) = &policy.region
+        && policy.members.contains(&id)
+        && !pf::blocked()
+    {
+        pf::report_region(expected == code);
+    }
+    data.regions.record(client.controller_id(), id, code, at);
+}
+
+fn current<'a>(paths: &'a LinkPaths, snapshot: &'a ProxiesSnapshot) -> Option<(&'a str, Peer)> {
+    let mut name = paths.global.as_deref()?;
+    let mut seen = HashSet::new();
+    while let Some(g) = snapshot.groups.iter().find(|g| g.name == name) {
+        if !seen.insert(name) || seen.len() > 64 {
+            return None;
+        }
+        name = g.now.as_deref().filter(|n| g.all.iter().any(|m| m == n))?;
+    }
+    Some((name, paths.guard_peer(name)?))
+}
+
+fn candidates<'a>(paths: &'a LinkPaths, snapshot: &'a ProxiesSnapshot) -> BTreeSet<&'a str> {
+    let mut tags = BTreeSet::new();
+    let mut visited = HashSet::new();
+    let groups: HashMap<_, _> = snapshot
+        .groups
+        .iter()
+        .map(|g| (g.name.as_str(), g))
+        .collect();
+    let mut stack: Vec<_> = paths.global.as_deref().into_iter().collect();
+    while let Some(name) = stack.pop() {
+        if !visited.insert(name) {
+            continue;
+        }
+        if let Some(group) = groups.get(name) {
+            stack.extend(group.all.iter().map(String::as_str));
+        } else {
+            tags.insert(name);
+        }
+    }
+    tags
+}
+
+fn scope(
+    paths: &LinkPaths,
+    snapshot: &ProxiesSnapshot,
+    options: &Options,
+    regions: &Regions,
+) -> RouteResult<(String, Policy, Vec<Peer>)> {
+    let (tag, peer) = current(paths, snapshot).ok_or_else(invalid)?;
+    let country = |id: &str| regions.get(&snapshot.controller_id, id);
+    let region = if options.mode == Mode::Region {
+        Some(
+            country(&identity(tag, peer))
+                .ok_or_else(|| {
+                    RouteError::new(
+                        FailureStage::TunStart,
+                        "没有当前节点的近期出口地区实测。请开启线路监测并等待检测完成。",
+                    )
+                })?
+                .to_owned(),
+        )
+    } else {
+        None
+    };
+    let mut members = vec![];
+    let mut peers = vec![];
+    for name in candidates(paths, snapshot) {
+        if options.mode == Mode::Node && name != tag {
+            continue;
+        }
+        let Some(peer) = paths.guard_peer(name) else {
+            continue;
+        };
+        let id = identity(name, peer);
+        if region.is_some() && country(&id) != region.as_deref() {
+            continue;
+        }
+        members.push(id);
+        peers.push(peer);
+    }
+    if peers.len() > pf::MAX_PEERS || peers.is_empty() {
+        return Err(denied());
+    }
+    Ok((
+        tag.to_owned(),
+        Policy {
+            mode: options.mode,
+            region,
+            members,
+            lan_count: options.trusted_lan.len(),
+            pause_recovery: options.pause_recovery,
+        },
+        peers,
+    ))
+}
+
+fn allowed(policy: &Policy, paths: &LinkPaths, snapshot: &ProxiesSnapshot) -> bool {
+    current(paths, snapshot).is_some_and(|(tag, p)| policy.members.contains(&identity(tag, p)))
+}
+
+pub(super) fn restrict_auto(paths: &LinkPaths, mut members: Vec<String>) -> Vec<String> {
+    if kill_switch::installed() {
+        let Some(policy) = pf::policy() else {
+            return Vec::new();
+        };
+        members.retain(|tag| member(&policy, paths, tag));
+    }
+    members
+}
+
+pub(super) fn automatic_allowed(paths: &LinkPaths, tag: &str) -> bool {
+    if !kill_switch::installed() {
+        return true;
+    }
+    let Some(policy) = pf::policy() else {
+        return false;
+    };
+    policy.mode != Mode::Node && !pf::blocked() && member(&policy, paths, tag)
+}
+fn member(policy: &Policy, paths: &LinkPaths, tag: &str) -> bool {
+    paths
+        .guard_peer(tag)
+        .is_some_and(|peer| policy.members.contains(&identity(tag, peer)))
+}
+
+pub(super) fn binding_matches(
+    iface: &str,
+    pid: u32,
+    paths: &LinkPaths,
+    snapshot: ProxiesSnapshot,
+) -> bool {
+    if let Some(policy) = pf::policy() {
+        return pf::verified(iface, pid) && !pf::blocked() && allowed(&policy, paths, &snapshot);
+    }
+    // Recover a session armed by an older build only on an exact single-peer match.
+    let Some(peer) = paths.global_peer(snapshot) else {
+        return false;
+    };
+    let Ok(rules) = peer.pf(iface) else {
+        return false;
+    };
+    std::fs::read_to_string(Path::new(pf::DIR).join("live")).is_ok_and(|line| {
+        line.trim() == format!("{iface} {pid} {:x}", Sha256::digest(rules.as_bytes()))
+    })
+}
+
+#[derive(Serialize)]
+pub struct Preview {
+    node: String,
+    region: Option<String>,
+    count: usize,
+    stamp: String,
+}
+struct Plan {
+    preview: Preview,
+    iface: String,
+    pid: u32,
+    policy: Policy,
+    peers: Vec<Peer>,
+}
+
+#[derive(Serialize)]
+pub struct Status {
+    state: &'static str,
+    mode: Option<Mode>,
+    node: Option<String>,
+    count: usize,
+    region: Option<String>,
+    pause_recovery: bool,
+    lan_count: usize,
+}
+
+impl Orchestrator {
+    async fn plan_protection(&self, options: &Options) -> RouteResult<Plan> {
+        if kill_switch::installed() {
+            return Err(denied());
+        }
+        let (iface, pid, client, paths) = {
+            let data = self.data.read().await;
+            let snap = &data.snapshot;
+            let TunState::Active {
+                interface_name,
+                pid: Some(pid),
+                ..
+            } = &snap.tun
+            else {
+                return Err(invalid());
+            };
+            if !snap.tun_proxy_ready
+                || snap.tun_issue.is_some()
+                || snap.routing_mode != RoutingMode::Global
+                || data.exit.uncertain
+                || chain::pending(&data.paths)
+            {
+                return Err(invalid());
+            }
+            if options.mode == Mode::Region
+                && data.state.settings.link_monitor_enabled != Some(true)
+            {
+                return Err(RouteError::new(
+                    FailureStage::TunStart,
+                    "没有当前节点的近期出口地区实测。请开启线路监测并等待检测完成。",
+                ));
+            }
+            let (client, paths) = data.selection_context()?;
+            (interface_name.clone(), *pid, client, paths)
+        };
+        if exit_protection::Plan::live_mode(&client).await != Some(RoutingMode::Global) {
+            return Err(invalid());
+        }
+        let snapshot = client.get_proxies().await?;
+        let (node, policy, peers) =
+            scope(&paths, &snapshot, options, &self.data.read().await.regions)?;
+        let rules = pf::rules(&iface, &peers, &options.trusted_lan).map_err(|_| {
+            RouteError::new(
+                FailureStage::TunStart,
+                "请填写规范的私有网段 CIDR，最多 16 条。",
+            )
+        })?;
+        let bytes = serde_json::to_vec(&(client.controller_id(), pid, &rules, &node, &policy))
+            .map_err(|_| invalid())?;
+        Ok(Plan {
+            preview: Preview {
+                node,
+                region: policy.region.clone(),
+                count: peers.len(),
+                stamp: hex::encode(Sha256::digest(bytes)),
+            },
+            iface,
+            pid,
+            policy,
+            peers,
+        })
+    }
+
+    pub async fn protection_preview(&self, options: Options) -> RouteResult<Preview> {
+        Ok(self.plan_protection(&options).await?.preview)
+    }
+
+    pub async fn protection_status(&self) -> Status {
+        let active = kill_switch::installed();
+        let mut status = Status {
+            state: if active { "unknown" } else { "off" },
+            mode: None,
+            node: None,
+            region: None,
+            count: 0,
+            pause_recovery: false,
+            lan_count: 0,
+        };
+        if !active {
+            return status;
+        }
+        let Some(policy) = pf::policy() else {
+            return status;
+        };
+        status.mode = Some(policy.mode);
+        status.count = policy.members.len();
+        status.region = policy.region.clone();
+        status.lan_count = policy.lan_count;
+        status.pause_recovery = policy.pause_recovery;
+        let (iface, pid, client, paths) = {
+            let data = self.data.read().await;
+            if !policy.pause_recovery {
+                status.state = "recovering";
+            }
+            let TunState::Active {
+                interface_name,
+                pid: Some(pid),
+                ..
+            } = &data.snapshot.tun
+            else {
+                return status;
+            };
+            if data.snapshot.tun_issue.is_some() || !data.snapshot.tun_proxy_ready {
+                return status;
+            }
+            status.state = "unknown";
+            let Ok((client, paths)) = data.selection_context() else {
+                return status;
+            };
+            (interface_name.clone(), *pid, client, paths)
+        };
+        if !pf::verified(&iface, pid) {
+            return status;
+        }
+        if pf::blocked() {
+            status.state = "blocked";
+            return status;
+        }
+        let (mode, snapshot) = tokio::join!(
+            exit_protection::Plan::live_mode(&client),
+            client.get_proxies()
+        );
+        let Ok(snapshot) = snapshot else {
+            return status;
+        };
+        if mode != Some(RoutingMode::Global) {
+            return status;
+        }
+        if !allowed(&policy, &paths, &snapshot) {
+            status.state = "outside";
+            return status;
+        }
+        let Some((tag, peer)) = current(&paths, &snapshot) else {
+            return status;
+        };
+        status.node = Some(tag.into());
+        if let Some(region) = policy.region.as_deref()
+            && self
+                .data
+                .read()
+                .await
+                .regions
+                .get(client.controller_id(), &identity(tag, peer))
+                != Some(region)
+        {
+            return status;
+        }
+        if pf::verified(&iface, pid) && !pf::blocked() {
+            status.state = "verified";
+        }
+        status
+    }
+
+    pub async fn change_protection(
+        &self,
+        action: String,
+        options: Option<Options>,
+        stamp: Option<String>,
+    ) -> RouteResult<()> {
+        let _op = self.op_lock.lock().await;
+        let verify = action == "verify";
+        let operation = match action.as_str() {
+            "arm" => {
+                let options = options.ok_or_else(invalid)?;
+                let plan = self.plan_protection(&options).await?;
+                if stamp.as_deref() != Some(&plan.preview.stamp) {
+                    return Err(RouteError::new(
+                        FailureStage::TunStart,
+                        "节点或保护范围已变化，请重新确认。",
+                    ));
+                }
+                tokio::task::spawn_blocking(move || {
+                    kill_switch::arm_policy(
+                        &plan.iface,
+                        plan.pid,
+                        &plan.peers,
+                        &options.trusted_lan,
+                        &plan.policy,
+                    )
+                })
+            }
+            "release" | "verify" => {
+                tokio::task::spawn_blocking(move || kill_switch::apply(&action, None))
+            }
+            _ => return Err(invalid()),
+        };
+        let result = operation.await.map_err(|_| invalid())?;
+        if result.is_ok() && !verify {
+            self.invalidate_eval_network(&mut *self.data.write().await);
+        }
+        result
+    }
+
+    pub(super) async fn protected_selection(
+        &self,
+        client: &ClashApiClient,
+        group: &str,
+        node: &str,
+    ) -> RouteResult<()> {
+        let policy = pf::policy().ok_or_else(denied)?;
+        let (paths, iface, pid) = {
+            let data = self.data.read().await;
+            let TunState::Active {
+                interface_name,
+                pid: Some(pid),
+                ..
+            } = &data.snapshot.tun
+            else {
+                return Err(denied());
+            };
+            (data.selection_context()?.1, interface_name.clone(), *pid)
+        };
+        if !pf::verified(&iface, pid)
+            || pf::blocked()
+            || exit_protection::Plan::live_mode(client).await != Some(RoutingMode::Global)
+        {
+            return Err(denied());
+        }
+        let mut choices = client.get_proxies().await?;
+        let g = choices
+            .groups
+            .iter_mut()
+            .find(|g| g.name == group && g.is_selector() && g.all.iter().any(|m| m == node))
+            .ok_or_else(denied)?;
+        g.now = Some(node.to_owned());
+        if !allowed(&policy, &paths, &choices)
+            || (!member(&policy, &paths, node) && !choices.groups.iter().any(|g| g.name == node))
+            || (policy.mode == Mode::Node && !member(&policy, &paths, node))
+        {
+            return Err(denied());
+        }
+        self.revoke_exit_locked().await?;
+        self.pause_manual_group(group).await?;
+        let ack = client.select_proxy(group, node).await;
+        let live = client.get_proxies().await?;
+        if !allowed(&policy, &paths, &live)
+            || !live
+                .groups
+                .iter()
+                .any(|g| g.name == group && g.now.as_deref() == Some(node))
+            || !pf::verified(&iface, pid)
+            || pf::blocked()
+        {
+            return Err(ack.err().unwrap_or_else(denied));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn graph() -> (LinkPaths, ProxiesSnapshot) {
+        let paths = LinkPaths::from_config(&json!({
+            "route":{"rules":[{"clash_mode":"global","outbound":"Global"}]},
+            "outbounds":[
+                {"type":"selector","tag":"Global","outbounds":["Auto","direct"]},
+                {"type":"urltest","tag":"Auto","outbounds":["A","B","SG-labelled","unknown"]},
+                {"type":"direct","tag":"direct"},
+                {"type":"hysteria2","tag":"A","server":"1.1.1.1","server_port":443},
+                {"type":"vless","tag":"B","server":"8.8.8.8","server_port":443},
+                {"type":"hysteria2","tag":"SG-labelled","server":"9.9.9.9","server_port":443},
+                {"type":"http","tag":"unknown","server":"host.test","server_port":1080},
+                {"type":"http","tag":"unused","server":"1.0.0.1","server_port":8080}
+            ]
+        }));
+        let snapshot =
+            serde_json::from_value(json!({"controller_id":"session","nodes":{},"groups":[
+                {"name":"Global","type":"Selector","now":"Auto","all":["Auto","direct"]},
+                {"name":"Auto","type":"URLTest","now":"A","all":["A","B","SG-labelled","unknown"]}
+            ]}))
+            .unwrap();
+        (paths, snapshot)
+    }
+
+    #[test]
+    fn policy_constrains_automatic_selection_without_mutating_subscription() {
+        let (paths, mut snapshot) = graph();
+        let before = serde_json::to_string(&snapshot).unwrap();
+        let mut regions = Regions::default();
+        for (name, code) in [("A", "SG"), ("B", "SG"), ("SG-labelled", "US")] {
+            let peer = paths.guard_peer(name).unwrap();
+            regions.record("session", identity(name, peer), code, Utc::now());
+        }
+        for (mode, expected) in [(Mode::Node, 1), (Mode::Region, 2), (Mode::Proxy, 3)] {
+            let options = Options {
+                mode,
+                ..Default::default()
+            };
+            let (_, policy, peers) = scope(&paths, &snapshot, &options, &regions).unwrap();
+            assert_eq!(peers.len(), expected);
+            assert_eq!(serde_json::to_string(&snapshot).unwrap(), before);
+            for (index, name) in ["A", "B", "SG-labelled", "unknown"].into_iter().enumerate() {
+                snapshot.groups[1].now = Some(name.into());
+                assert_eq!(
+                    allowed(&policy, &paths, &snapshot),
+                    index < expected,
+                    "{mode:?} {name}"
+                );
+            }
+            snapshot.groups[1].now = Some("A".into());
+            snapshot.groups[0].now = Some("direct".into());
+            assert!(!allowed(&policy, &paths, &snapshot));
+            assert!(scope(&paths, &snapshot, &options, &regions).is_err());
+            snapshot.groups[0].now = Some("Auto".into());
+            assert!(!member(&policy, &paths, "unused"));
+        }
+    }
+
+    #[test]
+    fn region_needs_recent_evidence_from_the_same_controller_and_current_node() {
+        let (paths, snapshot) = graph();
+        let mut regions = Regions::default();
+        let options = Options {
+            mode: Mode::Region,
+            ..Default::default()
+        };
+        let id = identity("A", paths.guard_peer("A").unwrap());
+        for (controller, age) in [("other", 0), ("session", 601), ("session", -90)] {
+            regions.record(
+                controller,
+                id.clone(),
+                "SG",
+                Utc::now() - chrono::Duration::seconds(age),
+            );
+            assert!(scope(&paths, &snapshot, &options, &regions).is_err());
+        }
+        regions.record("session", id, "SG", Utc::now());
+        assert_eq!(
+            scope(&paths, &snapshot, &options, &regions)
+                .unwrap()
+                .2
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn shared_endpoints_are_not_independently_lockable() {
+        let paths = LinkPaths::from_config(&json!({"outbounds":[
+            {"tag":"A","type":"vless","server":"1.1.1.1","server_port":443},
+            {"tag":"B","type":"trojan","server":"1.1.1.1","server_port":443}
+        ]}));
+        assert!(paths.guard_peer("A").is_none());
+        assert!(paths.guard_peer("B").is_none());
+    }
+}

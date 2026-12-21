@@ -4593,6 +4593,7 @@ name = "tun-provider"
 version = "1.2.8"
 dependencies = [
  "core-model",
+ "ipnet",
  "libc",
  "serde",
  "serde_json",

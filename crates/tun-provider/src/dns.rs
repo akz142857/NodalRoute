@@ -128,6 +128,38 @@ pub(super) const LAUNCH: &str = r#"owner=$$
 ) </dev/null & )
 exec "$@""#;
 
+/// Look past the temporary TUN resolver, never into an unrelated DNS zone.
+pub fn underlay(output: &str) -> Option<std::net::IpAddr> {
+    use core_model::profile::{TUN_IPV4, TUN_IPV6};
+    use std::net::IpAddr;
+    let tunnel = [TUN_IPV4, TUN_IPV6].map(|cidr| cidr.parse::<ipnet::IpNet>().unwrap());
+    let mut eligible = false;
+    for line in output.lines().map(str::trim) {
+        if line.starts_with("resolver #") || line.starts_with("DNS configuration") {
+            eligible = line.starts_with("resolver #");
+        } else if line.starts_with("domain ") {
+            // A scoped VPN resolver is not a general fallback.
+            eligible = false;
+        } else if eligible && line.starts_with("nameserver[") {
+            let Some(ip) = line
+                .split_once(" : ")
+                .and_then(|(_, value)| value.parse::<IpAddr>().ok())
+            else {
+                continue;
+            };
+            let ip = ip.to_canonical();
+            let private = match ip {
+                IpAddr::V4(v) => v.is_private(),
+                IpAddr::V6(v) => v.is_unique_local(),
+            };
+            if private && !tunnel.iter().any(|range| range.contains(&ip)) {
+                return Some(ip);
+            }
+        }
+    }
+    None
+}
+
 pub fn default_resolver_is_tun() -> Option<bool> {
     #[cfg(target_os = "macos")]
     {

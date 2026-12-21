@@ -105,6 +105,7 @@ window.__TAURI_INTERNALS__ = {
       case "plugin:event|listen": listeners[arg.event] = callbacks[arg.handler]; return arg.handler;
       case "plugin:event|unlisten": return;
       case "get_snapshot": return window.snap;
+      case "protection_status": return {state:"off", mode:null, count:0};
       case "app_update_status": return structuredClone(appUpdate);
       case "check_app_update":
         return setUpdate({phase:"available", version:"1.1.0", checked_at:new Date().toISOString(),

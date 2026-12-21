@@ -205,17 +205,21 @@ async fn chain_recovery_preempts_launch_and_update_without_replaying_either() {
         },
         ContextAction::EnableSystemProxy,
     ] {
-        app.apply_wifi_action(action).await;
+        app.apply_wifi_action_with(action, || false).await;
         assert_eq!(app.get_snapshot().await.revision, snap.revision);
     }
     // Corrupt recovery data must also fail closed. A later explicit
     // acknowledgement allows new events, without replaying the old one.
     std::fs::write(paths.root.join("chain-recovery.json"), "{").unwrap();
-    app.apply_wifi_action(ContextAction::SwitchRoutingMode { mode })
+    app.apply_wifi_action_with(ContextAction::SwitchRoutingMode { mode }, || false)
         .await;
     assert_eq!(app.get_snapshot().await.routing_mode, snap.routing_mode);
     std::fs::write(paths.root.join("chain-recovery.json"), "null").unwrap();
-    app.apply_wifi_action(ContextAction::SwitchRoutingMode { mode })
+    // Exercise both states without consulting or changing the host PF session.
+    app.apply_wifi_action_with(ContextAction::SwitchRoutingMode { mode }, || true)
+        .await;
+    assert_eq!(app.get_snapshot().await.routing_mode, snap.routing_mode);
+    app.apply_wifi_action_with(ContextAction::SwitchRoutingMode { mode }, || false)
         .await;
     assert_eq!(app.get_snapshot().await.routing_mode, mode);
     assert_eq!(*services.0.lock().unwrap(), NetworkServiceProxy::default());

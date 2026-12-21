@@ -116,7 +116,14 @@ impl VaultPaths {
         self.purge_configs(".runtime.json", None);
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn purge_guard_dns(&self, keep: Option<&Path>) {
+        self.purge_configs(".tun-dns.json", keep);
+    }
+
     pub(crate) fn purge_tun_configs(&self) {
+        #[cfg(target_os = "macos")]
+        self.purge_guard_dns(None);
         self.purge_old_tun_configs(None);
     }
 

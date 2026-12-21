@@ -254,6 +254,12 @@ impl Orchestrator {
         } else {
             None
         };
+        #[cfg(target_os = "macos")]
+        if let Some((client, _)) = &controller
+            && guard_dns::reconcile(&saved, &guard_dns::path(&run_dir, client.secret())).await.is_err()
+        {
+            tracing::warn!("Could not confirm the recovered TUN DNS policy");
+        }
         let mut plan = if controller.is_some() {
             tokio::task::spawn_blocking(move || Plan::recover_tun(saved, policy, &run_dir))
                 .await

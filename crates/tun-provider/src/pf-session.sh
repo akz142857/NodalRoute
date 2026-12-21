@@ -52,7 +52,7 @@ release() {
     fi
     rm -f "$dir/session" "$dir/watcher" "$dir/started" "$dir/helper" "$dir/check" "$dir/pinned" "$dir/source" "$dir/live" "$dir/input" "$dir/normalized" "$dir/next"
     rm -f "$dir/token" "$dir/rules" "$dir/tun" "$dir/pid" "$dir/next-pid"
-    rm -f "$dir/policy" "$dir/verified" "$dir/pulse" "$dir/paused" "$dir/drift" "$dir/blocked"
+    rm -f "$dir/tailscale" "$dir/policy" "$dir/verified" "$dir/pulse" "$dir/paused" "$dir/drift" "$dir/blocked"
     rmdir "$dir"
 }
 job=system/com.claycosmos.nodalroute.tun
@@ -93,14 +93,17 @@ publish() {
 replace_rules() {
     owned || fail "PF ownership changed"
     live_tun "$1" "$2" || fail "TUN changed"
-    printf '%s\n' "$3" > "$dir/input"
+    apply_rules "$3"
+    publish "$1" "$2"
+}
+apply_rules() {
+    printf '%s\n' "$1" > "$dir/input"
     "$pf" -nv -a "$anchor" -f "$dir/input" > "$dir/normalized"
     grep -q 'nodalroute-lock' "$dir/normalized" || fail "invalid replacement"
     "$pf" -a "$anchor" -f "$dir/input"
     mv -f "$dir/normalized" "$dir/rules"
     mv -f "$dir/input" "$dir/source"
     owned || fail "PF verification failed"
-    publish "$1" "$2"
 }
 start_watch() {
     [ -n "$1" ] || fail "missing embedded monitor"
@@ -120,6 +123,96 @@ same_session() {
 }
 uplink() {
     /sbin/route -n get -inet default 2>/dev/null | awk '$1=="interface:" && $2~/^en[0-9]+$/ {print $2;exit}'
+}
+# Only the standalone, root-owned macOS network extension is supported.
+# Never execute a CLI, read configuration or accept endpoint lists from the user.
+ts_process() {
+    /bin/ps -axww -o uid=,pid=,comm= | awk '
+        NF==3 && $1=="0" && $2~/^[1-9][0-9]*$/ &&
+        $3~/^\/Library\/SystemExtensions\/[A-Fa-f0-9-]+\/io\.tailscale\.ipn\.macsys\.network-extension\.systemextension\/Contents\/MacOS\/io\.tailscale\.ipn\.macsys\.network-extension$/ {
+            found=$2 " " $3; n++
+        } END {if(n==1) print found; else exit 1}'
+}
+ts_signed() {
+    /usr/bin/codesign -v -R='anchor apple generic and identifier "io.tailscale.ipn.macsys.network-extension" and certificate leaf[subject.OU] = "W5364U7YZB"' "$1" 2>/dev/null
+}
+ts_sockets() {
+    # -a intersects the PID and TCP selections. Only numeric kernel socket
+    # endpoints, never names, command lines or arbitrary text, reach PF.
+    /usr/sbin/lsof -nP -a -p "$1" -iTCP -Fpn 2>/dev/null
+}
+ts_transport() {
+    awk -v pid="$1" -v dev="$2" '
+        function endpoint(s, a, n) {
+            n=split(s,a,":")
+            if (a[n] !~ /^[1-9][0-9]*$/ || a[n]+0>65535) return 0
+            port=a[n]
+            sub(/:[0-9]+$/, "", s)
+            if (s~/^\[[0-9a-fA-F:]+\]$/) {
+                ip=substr(s,2,length(s)-2); family="inet6"
+                return ip~/^[23][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]:/
+            }
+            if (split(s,a,/\./)!=4) return 0
+            for (i=1;i<=4;i++) if(a[i]!~/^(0|[1-9][0-9]?[0-9]?)$/ || a[i]+0>255) return 0
+            ip=s; family="inet"
+            return a[1]+0>0 && a[1]+0<224 && a[1]+0!=127
+        }
+        /^p/ {ours=($0=="p" pid);next}
+        ours && /^n/ && split(substr($0,2),pair,"->")==2 {
+            if (!endpoint(pair[1]) || port+0<1024) next
+            src=ip; sport=port; af=family
+            if (!endpoint(pair[2]) || family!=af || (port!=80 && port!=443)) next
+            # Local control endpoints are not Internet relays. Do not create
+            # implicit LAN or tailnet exceptions on the physical interface.
+            if (af=="inet" && (ip~/^(10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.)/ ||
+                ip~/^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\./)) next
+            if (++count>64) exit
+            print "pass out on " dev " " af " proto tcp from " src " port " sport " to " ip " port " port " user root no state tag NRKS label \"nr-ts\""
+        }'
+}
+ts_rules() {
+    tunnel=$1
+    own=$2
+    owner=$(ts_process) || return 1
+    set -- $owner
+    [ "$#" = 2 ] && ts_signed "$2" || return 1
+    vpn=$(/sbin/route -n get 100.100.100.100 2>/dev/null | awk '$1=="interface:" && $2~/^utun[0-9]+$/{print $2;exit}')
+    [ -n "$vpn" ] && [ "$vpn" != "$tunnel" ] || return 1
+    lan=$(uplink)
+    [ -n "$lan" ] || return 1
+    overlay=$(/sbin/ifconfig "$vpn" | awk -v dev="$vpn" -v own="$own" '
+        $1=="inet" && $2==own && $2~/^100\.[0-9]+\.[0-9]+\.[0-9]+$/ {
+            split($2,a,/\./)
+            if(a[2]+0>=64 && a[2]+0<=127) {
+                print "pass out on " dev " inet from " $2 " to 100.64.0.0/10 no state tag NRKS label \"nr-ts\""; n++
+            }
+        }
+        $1=="inet6" && $2~/^fd7a:115c:a1e0:[0-9a-f:]+$/ {
+            print "pass out on " dev " inet6 from " $2 " to fd7a:115c:a1e0::/48 no state tag NRKS label \"nr-ts\""
+        }
+        END {if(n!=1)exit 1}') || return 1
+    tcp=$(ts_sockets "$1" | ts_transport "$1" "$lan" | sort -u)
+    [ "$(ts_process)" = "$owner" ] || return 1
+    printf '%s\n' "$overlay"
+    if [ -n "$tcp" ]; then printf '%s\n' "$tcp"; fi
+}
+# Sample new SYNs as well as established sockets. Never give an extension
+# a wildcard physical port or its own floating PF states.
+refresh_ts() {
+    [ -f "$dir/tailscale" ] && [ ! -e "$dir/blocked" ] || return 0
+    iface=$(cat "$dir/tun")
+    pid=$(cat "$dir/pid")
+    extra=""
+    if live_tun "$iface" "$pid"; then
+        extra=$(ts_rules "$iface" "$(cat "$dir/tailscale")") || extra=""
+    fi
+    old=$(grep ' label "nr-ts"$' "$dir/source" || :)
+    [ "$old" != "$extra" ] || return 0
+    base=$(grep -v ' label "nr-ts"$' "$dir/source")
+    if [ -n "$extra" ]; then base=$(printf '%s\n%s' "$extra" "$base"); fi
+    owned || fail "PF ownership changed"
+    apply_rules "$base"
+    if live_tun "$iface" "$pid"; then publish "$iface" "$pid"; fi
 }
 recover_job() {
     same_session "$1" && owned || fail "session changed"
@@ -149,7 +242,7 @@ recover_job() {
         if [ -n "$newpid" ] && [ "$newpid" != "$before" ] && [ -n "$newtun" ] && live_tun "$newtun" "$newpid"; then
             oldtun=$(cat "$dir/tun")
             if [ "$newtun" != "$oldtun" ]; then
-                replacement=$(sed "s/ on $oldtun / on $newtun /g" "$dir/source")
+                replacement=$(sed -e '/ label "nr-ts"$/d' -e "s/ on $oldtun / on $newtun /g" "$dir/source")
                 replace_rules "$newtun" "$newpid" "$replacement"
             else
                 owned || fail "rules changed after restart"
@@ -195,12 +288,18 @@ arm)
     live_tun "$2" "$3" || fail "TUN changed"
     # Compute the normalized expected rules before touching PF. Never adopt
     # another writer's rules as our own, even if readback initially fails.
-    expected=$(printf '%s\n' "$4" | "$pf" -nv -a "$anchor" -f -)
+    initial=$4
+    if [ -n "${11:-}" ]; then
+        [ -n "${8:-}" ] || fail "missing protection policy"
+        extra=$(ts_rules "$2" "${11}") || fail "Tailscale system extension or route unavailable"
+        initial=$(printf '%s\n%s' "$extra" "$initial")
+    fi
+    expected=$(printf '%s\n' "$initial" | "$pf" -nv -a "$anchor" -f -)
     printf '%s\n' "$expected" | grep -q 'nodalroute-lock' || fail "rule validation failed"
     mkdir "$dir"
     trap 'release || echo "Recovery required" >&2' EXIT
     fingerprint > "$dir/pinned" || fail "cannot pin launch configuration"
-    printf '%s\n' "$4" > "$dir/source"
+    printf '%s\n' "$initial" > "$dir/source"
     printf '%s\n' "$expected" > "$dir/rules"
     enable=$("$pf" -E 2>&1) || fail "cannot enable PF"
     token=$(printf '%s\n' "$enable" | awk -F: '$1~/^[[:space:]]*Token[[:space:]]*$/ && $2~/^[[:space:]]*[0-9]+[[:space:]]*$/ {gsub(/[[:space:]]/,"",$2);print $2;exit}')
@@ -208,11 +307,12 @@ arm)
     echo "$token" > "$dir/token"
     current=$(rules)
     [ -z "$current" ] || fail "anchor changed during activation"
-    printf '%s\n' "$4" | "$pf" -a "$anchor" -f -
+    printf '%s\n' "$initial" | "$pf" -a "$anchor" -f -
     publish "$2" "$3"
     if [ -n "${8:-}" ]; then
         printf '%s\n' "$8" > "$dir/policy"
         chmod 644 "$dir/policy"
+        if [ -n "${11:-}" ]; then printf '%s\n' "${11}" > "$dir/tailscale"; fi
         if [ "${9:-0}" = 1 ]; then touch "$dir/paused"; fi
         if [ "${10:-0}" -gt 0 ]; then
             touch "$dir/drift"
@@ -249,7 +349,7 @@ watch)
     while same_session "$2" && read -r previous < "$dir/pid"; do
         if [ -s "$dir/policy" ]; then
             ticks=$((ticks+1))
-            if [ "$ticks" -ge 5 ] || { [ -s "$dir/drift" ] && [ ! -e "$dir/blocked" ]; }; then
+            if [ -f "$dir/tailscale" ] || [ "$ticks" -ge 5 ] || { [ -s "$dir/drift" ] && [ ! -e "$dir/blocked" ]; }; then
                 ticks=0
                 /usr/bin/lockf -k -t 4 "$lock" /bin/sh "$dir/helper" pulse "$2" || :
             fi
@@ -300,19 +400,14 @@ pulse)
         owned || exit 1
         # The desktop can only revoke. Never read any user data as rules.
         # Strip peers and LAN exceptions even if TUN is currently down.
-        denied=$(awk '/^pass out on / || /^block drop out quick /' "$dir/source")
-        printf '%s\n' "$denied" > "$dir/input"
-        "$pf" -nv -a "$anchor" -f "$dir/input" > "$dir/normalized"
-        grep -q 'nodalroute-lock' "$dir/normalized" || fail "invalid replacement"
-        "$pf" -a "$anchor" -f "$dir/input"
-        mv -f "$dir/normalized" "$dir/rules"
-        mv -f "$dir/input" "$dir/source"
-        owned || fail "PF verification failed"
+        denied=$(awk '/ label "nr-ts"$/ {next} /^pass out on / || /^block drop out quick /' "$dir/source")
+        apply_rules "$denied"
         touch "$dir/blocked"
         if live_tun "$(cat "$dir/tun")" "$(cat "$dir/pid")"; then
             publish "$(cat "$dir/tun")" "$(cat "$dir/pid")"
         fi
     fi
+    refresh_ts
     attest || exit 1;;
 recover) recover_job "$2" "$3" "${4:-}";;
 retarget)

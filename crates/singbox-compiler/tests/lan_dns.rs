@@ -46,11 +46,15 @@ fn upstream(office: bool) -> (SocketAddr, Receiver<String>) {
                     false,
                     "public.invalid"
                     | "portal.test.office.invalid"
+                    | "portal.test.split.invalid"
+                    | "web.dev.split.invalid"
                     | "contest.office.invalid"
                     | "website.dev"
                     | "web.dev.office.invalid",
                 )
-                | (true, "outside.invalid" | "web.dev.office.invalid") => &[[192, 0, 2, 1]],
+                | (true, "outside.invalid" | "web.dev.office.invalid" | "web.dev.split.invalid") => {
+                    &[[192, 0, 2, 1]]
+                }
                 (false, "nodata.invalid") => &[],
                 (false, "refused.invalid") => {
                     reply[3] |= 5;
@@ -62,7 +66,10 @@ fn upstream(office: bool) -> (SocketAddr, Receiver<String>) {
                 }
                 (true, "mixed.invalid") => &[[10, 0, 0, 1], [192, 0, 2, 1]],
                 (true, "stale.invalid") => &[[198, 18, 0, 22]],
-                (true, "portal.test.office.invalid" | "nodata.invalid") => &[[127, 0, 0, 1]],
+                (
+                    true,
+                    "portal.test.office.invalid" | "portal.test.split.invalid" | "nodata.invalid",
+                ) => &[[127, 0, 0, 1]],
                 (true, _) => &[[10, 1, 2, 3]],
             };
             if kind == 28 && office {
@@ -103,8 +110,10 @@ fn remote_miss_uses_only_private_office_answers() {
             "log":{"level":"warn"},
             "dns":{"servers":[
                 {"type":"udp","tag":"remote-dns","server":public.ip(),"server_port":public.port()},
-                {"type":"hosts","tag":"local-dns","predefined":{"pinned.invalid":"10.1.2.4"}}
-            ],"rules":[{"domain_suffix":"pinned.invalid","server":"local-dns"}],"final":"remote-dns"},
+                {"type":"udp","tag":"local-dns","server":"223.5.5.5","server_port":public.port()},
+                {"type":"hosts","tag":"pinned","predefined":{"pinned.invalid":"10.1.2.4"}}
+            ],"rules":[{"domain_suffix":"pinned.invalid","server":"pinned"},
+                {"domain_suffix":"split.invalid","server":"local-dns"}],"final":"remote-dns"},
             "inbounds":[{"type":"direct","tag":"resolver","listen":"127.0.0.1","listen_port":dns_port,"override_address":"127.0.0.1","override_port":53}],
             "outbounds":[{"type":"direct","tag":"direct"},{"type":"http","tag":"proxy","server":"127.0.0.1","server_port":port(&proxy)}],
             "route":{"default_domain_resolver":"remote-dns","rules":[{"inbound":"resolver","action":"hijack-dns"}],"final":"proxy"}
@@ -146,6 +155,21 @@ fn remote_miss_uses_only_private_office_answers() {
             Some("check"),
         )
         .unwrap();
+        // The profile pins this suffix to a public DNS server. Only our
+        // loopback responder is ever used on the wire.
+        let split = doc["dns"]["servers"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|s| s["tag"] == "local-dns")
+            .unwrap();
+        split["server"] = json!(public.ip());
+        for server in doc["dns"]["servers"].as_array().unwrap() {
+            assert!(
+                server["server"].is_null() || server["server"] == "127.0.0.1",
+                "{server}"
+            );
+        }
         // Simulate a private entry without modifying the machine's Hosts file.
         let hosts = doc["dns"]["servers"]
             .as_array_mut()
@@ -170,7 +194,11 @@ fn remote_miss_uses_only_private_office_answers() {
             assert!(core.0.try_wait().unwrap().is_none());
             std::thread::sleep(Duration::from_millis(10));
         }
-        let ask = |host, kind| loopback::query(dns_port, host, kind, false).unwrap();
+        let ask = |host, kind| {
+            loopback::query(dns_port, host, kind, false).unwrap_or_else(|err| {
+                panic!("query {host}, type {kind}, mode {mode:?}, ipv6 {ipv6}: {err}")
+            })
+        };
         assert!(ask("pinned.invalid", 1).ends_with(&[10, 1, 2, 4]));
         if mode == RoutingMode::Global {
             assert!(ask("hosts.invalid", 1).ends_with(&[10, 2, 3, 4]));
@@ -188,6 +216,8 @@ fn remote_miss_uses_only_private_office_answers() {
             assert!(queries.try_recv().is_err());
             continue;
         }
+        assert!(ask("web.dev.split.invalid", 1).ends_with(&[192, 0, 2, 1]));
+        assert_eq!(queries.recv_timeout(wait).unwrap(), "web.dev.split.invalid");
         assert!(ask("web.dev.office.invalid", 1).ends_with(&[192, 0, 2, 1]));
         assert_eq!(
             queries.recv_timeout(wait).unwrap(),
@@ -207,6 +237,7 @@ fn remote_miss_uses_only_private_office_answers() {
         }
         for (host, direct) in [
             ("portal.test.office.invalid", true),
+            ("portal.test.split.invalid", true),
             ("public.invalid", false),
         ] {
             let mut client = TcpStream::connect(("127.0.0.1", rt.mixed_port)).unwrap();
@@ -231,16 +262,13 @@ fn remote_miss_uses_only_private_office_answers() {
             };
             assert_eq!(reached, direct, "{host}");
         }
-        assert!(
-            !remote_queries
-                .try_iter()
-                .any(|name| name == "portal.test.office.invalid")
-        );
-        assert!(
-            queries
-                .try_iter()
-                .any(|name| name == "portal.test.office.invalid")
-        );
+        assert!(!remote_queries.try_iter().any(
+            |name| name == "portal.test.office.invalid" || name == "portal.test.split.invalid"
+        ));
+        let seen = queries.try_iter().collect::<Vec<_>>();
+        for expected in ["portal.test.office.invalid", "portal.test.split.invalid"] {
+            assert!(seen.iter().any(|name| name == expected), "{expected}");
+        }
     }
 }
 

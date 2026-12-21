@@ -16,6 +16,8 @@ mod kernel_handoff;
 mod kernels;
 mod launch;
 mod lan_dns;
+#[cfg(target_os = "macos")]
+mod guard_dns;
 mod lifecycle;
 mod link_monitor;
 pub mod local_ai;
@@ -2301,18 +2303,31 @@ impl Orchestrator {
         let compiled = managed_rules::resolve(&paths, &profile_id, compiled, None)?;
         let resolved = pinning::Verified::prepare(&compiled.compiled_json).await?.apply(compiled)?;
         let compiled = resolved.output;
+        #[cfg(target_os = "macos")]
+        let dns_file = guard_dns::path(&paths.run_dir, tun_client.secret());
+        #[cfg(target_os = "macos")]
+        let compiled = {
+            let mut staged = compiled;
+            if tun_provider::dns::supports_default_dns(&staged.compiled_json) {
+                guard_dns::install(&mut staged.compiled_json, &dns_file)?;
+            }
+            staged
+        };
         let tun_cfg_path = paths.run_dir.join(format!("{profile_id}.tun.json"));
         let policy = self.data.read().await.exit.policy.clone();
         let mut plan = exit_protection::Plan::prepare(&compiled.compiled_json, policy, true);
-        plan.stage_live(&paths.run_dir, &compiled.compiled_json, tun_client.secret())?;
+        let stage = plan.stage_live(&paths.run_dir, &compiled.compiled_json, tun_client.secret());
         // A rejected candidate must not leave a live rule set without a config.
         let staged_live = plan.live_path.clone();
         let discard = |err: RouteError| {
+            #[cfg(target_os = "macos")]
+            let _ = std::fs::remove_file(&dns_file);
             if let Some(file) = &staged_live {
                 let _ = std::fs::remove_file(file);
             }
             err
         };
+        stage.map_err(discard)?;
         let candidate = retention::stage(
             &paths.run_dir,
             &compiled,
@@ -2324,6 +2339,8 @@ impl Orchestrator {
             .await
             .map_err(discard)?;
 
+        #[cfg(target_os = "macos")]
+        paths.purge_guard_dns(Some(&dns_file));
         paths.purge_old_tun_configs(plan.live_path.as_deref());
         vault::commit_file(candidate, &tun_cfg_path)?;
         let run_dir = paths.run_dir.clone();
@@ -3209,11 +3226,18 @@ impl Orchestrator {
     }
 
     async fn apply_wifi_action(&self, action: ContextAction) {
+        #[cfg(target_os = "macos")]
+        let protected = tun_provider::kill_switch::installed;
+        #[cfg(not(target_os = "macos"))]
+        let protected = || false;
+        self.apply_wifi_action_with(action, protected).await;
+    }
+
+    async fn apply_wifi_action_with(&self, action: ContextAction, protected: impl FnOnce() -> bool) {
         // An SSID event can arrive during launch or while a chain probe has
         // released op_lock. Check the journal under the same lock as the write.
         let _op = self.op_lock.lock().await;
-        #[cfg(target_os = "macos")]
-        if tun_provider::kill_switch::installed() {
+        if protected() {
             return;
         }
         if !matches!(action, ContextAction::DisableSystemProxy)

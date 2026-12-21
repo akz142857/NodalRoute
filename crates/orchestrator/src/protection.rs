@@ -189,6 +189,7 @@ fn scope(
             members,
             lan_count: options.trusted_lan.len(),
             pause_recovery: options.pause_recovery,
+            tailscale: options.tailscale,
         },
         peers,
     ))
@@ -258,6 +259,7 @@ struct Plan {
     policy: Policy,
     peers: Vec<Peer>,
     trusted_lan: Vec<String>,
+    tailscale_ip: Option<std::net::Ipv4Addr>,
 }
 
 #[derive(Serialize)]
@@ -268,6 +270,7 @@ pub struct Status {
     count: usize,
     region: Option<String>,
     pause_recovery: bool,
+    tailscale: bool,
     lan_count: usize,
 }
 
@@ -282,6 +285,7 @@ impl Orchestrator {
             let TunState::Active {
                 interface_name,
                 pid: Some(pid),
+                profile_id: Some(profile),
                 ..
             } = &snap.tun
             else {
@@ -304,11 +308,44 @@ impl Orchestrator {
                 ));
             }
             let (client, paths) = data.selection_context()?;
+            data.paths.validate_profile(profile)?;
+            let saved = data.paths.run_dir.join(format!("{profile}.tun.json"));
+            let file = guard_dns::path(&data.paths.run_dir, client.secret());
+            guard_dns::check_stage(
+                &vault::load_json_or_default(&saved)?,
+                &file,
+                paths.global.as_deref().ok_or_else(invalid)?,
+            )?;
             (interface_name.clone(), *pid, client, paths)
         };
         if exit_protection::Plan::live_mode(&client).await != Some(RoutingMode::Global) {
             return Err(invalid());
         }
+        let tailscale_ip = if options.tailscale {
+            let report = self.inspect_tailscale(true).await?;
+            local_net::tailscale::check_tun_conflict(&report)?;
+            let data = self.data.read().await;
+            let ts = &data.state.settings.tailscale;
+            let own = report
+                .self_ips
+                .iter()
+                .find_map(|s| s.parse::<std::net::Ipv4Addr>().ok());
+            if !report.running
+                || !report.addresses_checked
+                || report.address_conflict
+                || !ts.enabled
+                || !ts.bypass_cgnat
+                || own.is_none()
+            {
+                return Err(RouteError::new(
+                    FailureStage::TunStart,
+                    "请先连接 Tailscale，启用共存与地址绕过并检查地址冲突。",
+                ));
+            }
+            own
+        } else {
+            None
+        };
         let snapshot = client.get_proxies().await?;
         let mut normalized = options.clone();
         let mut seen_lan = HashSet::new();
@@ -331,8 +368,15 @@ impl Orchestrator {
                 "请填写规范的私有网段 CIDR，最多 16 条。",
             )
         })?;
-        let bytes = serde_json::to_vec(&(client.controller_id(), pid, &rules, &node, &policy))
-            .map_err(|_| invalid())?;
+        let bytes = serde_json::to_vec(&(
+            client.controller_id(),
+            pid,
+            &rules,
+            &node,
+            &policy,
+            tailscale_ip,
+        ))
+        .map_err(|_| invalid())?;
         Ok(Plan {
             preview: Preview {
                 node,
@@ -345,6 +389,7 @@ impl Orchestrator {
             policy,
             peers,
             trusted_lan: normalized.trusted_lan,
+            tailscale_ip,
         })
     }
 
@@ -361,6 +406,7 @@ impl Orchestrator {
             region: None,
             count: 0,
             pause_recovery: false,
+            tailscale: false,
             lan_count: 0,
         };
         if !active {
@@ -374,6 +420,7 @@ impl Orchestrator {
         status.region = policy.region.clone();
         status.lan_count = policy.lan_count;
         status.pause_recovery = policy.pause_recovery;
+        status.tailscale = policy.tailscale;
         if pf::blocked() {
             status.state = "blocked";
             return status;
@@ -450,6 +497,15 @@ impl Orchestrator {
     ) -> RouteResult<()> {
         let _op = self.op_lock.lock().await;
         let verify = action == "verify";
+        let arm = action == "arm";
+        let file = {
+            let data = self.data.read().await;
+            data.exit
+                .tun_client
+                .as_ref()
+                .map(|c| guard_dns::path(&data.paths.run_dir, c.secret()))
+                .filter(|p| p.is_file())
+        };
         let operation = match action.as_str() {
             "arm" => {
                 let options = options.ok_or_else(invalid)?;
@@ -460,6 +516,12 @@ impl Orchestrator {
                         "节点或保护范围已变化，请重新确认。",
                     ));
                 }
+                if let Some(path) = &file
+                    && let Err(err) = guard_dns::switch(path, true).await
+                {
+                    let _ = guard_dns::switch(path, false).await;
+                    return Err(err);
+                }
                 tokio::task::spawn_blocking(move || {
                     kill_switch::arm_policy(
                         &plan.iface,
@@ -467,6 +529,7 @@ impl Orchestrator {
                         &plan.peers,
                         &plan.trusted_lan,
                         &plan.policy,
+                        plan.tailscale_ip,
                     )
                 })
             }
@@ -475,7 +538,14 @@ impl Orchestrator {
             }
             _ => return Err(invalid()),
         };
-        let result = operation.await.map_err(|_| invalid())?;
+        let result = operation.await.unwrap_or_else(|_| Err(invalid()));
+        if !verify
+            && !kill_switch::installed()
+            && (!arm || result.is_err())
+            && let Some(path) = &file
+        {
+            guard_dns::switch(path, false).await?;
+        }
         if result.is_ok() && !verify {
             self.invalidate_eval_network(&mut *self.data.write().await);
         }

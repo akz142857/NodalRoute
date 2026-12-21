@@ -90,7 +90,8 @@ export function useLinkDisplay(snapshot: RuntimeSnapshot, visible = true) {
   let summary = "";
   if (fault) summary = fault;
   else if (snapshot.kernel.status === "waiting_for_port") summary = tr("端口可用后会自动重试，无需修改设置。");
-  else if (state === "checking") summary = tr("正在确认当前线路…");
+  else if (state === "checking") summary = tun
+    ? tr("{0} · 正在检测线路质量…", route) : tr("正在确认当前线路…");
   else if (noMeasurement) summary = route;
   else if (state === "direct_only") summary = tr("仅确认直连，尚未核实代理线路");
   else if (state === "unverified") summary = tr("测试站点有响应，未能核实出口");

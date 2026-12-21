@@ -114,6 +114,59 @@ pub(super) fn install(doc: &mut Value, resolver: LanDns, cgnat: bool) {
         {"match_response":true,"ip_cidr":lan[1]["ip_cidr"]},
         {"match_response":true,"ip_cidr":lan[2]["ip_cidr"],"invert":true}
     ],"action":"respond"});
+    // Split-horizon test zones can have a public wildcard as well as
+    // an internal address. A whole label only selects the resolver to
+    // try first, never the outbound. Don't match e.g. contest or the
+    // public .dev TLD.
+    let candidate = json!({"domain_regex":[
+        r"(?i)(^|\.)(test|dev|staging|intranet|internal|corp)\.[^.]+\.[^.]+\.?$",
+        r"(?i)(^|\.)(lan|internal|home\.arpa)\.?$"
+    ]});
+    // The generated Global fallback excludes explicit split-DNS zones.
+    // Some Clash profiles send whole company suffixes to a public local-dns
+    // server. Give hosts and the OS a chance to supply a private test address
+    // at that rule's original priority. Never override a private DNS server.
+    let public_local = servers.iter().any(|s| {
+        s["tag"] == "local-dns"
+            && s["detour"].is_null()
+            && matches!(s["type"].as_str(), Some("udp" | "tcp" | "https" | "tls"))
+            && s["server"]
+                .as_str()
+                .and_then(|ip| ip.parse::<std::net::IpAddr>().ok())
+                .is_some_and(|ip| match ip.to_canonical() {
+                    std::net::IpAddr::V4(v) => {
+                        !v.is_private()
+                            && !v.is_loopback()
+                            && !v.is_link_local()
+                            && !v.is_unspecified()
+                            && !v.is_multicast()
+                            && !(v.octets()[0] == 100 && v.octets()[1] & 0xc0 == 64)
+                    }
+                    std::net::IpAddr::V6(v) => v.segments()[0] & 0xe000 == 0x2000,
+                })
+    });
+    let mut split_checks = Vec::new();
+    if public_local {
+        for (pos, rule) in rules.iter().enumerate() {
+            if rule["server"] != "local-dns" {
+                continue;
+            }
+            let Some(zone) = super::split_dns::explicit_zone(rule) else {
+                continue;
+            };
+            let mut checks = Vec::new();
+            for server in [HOSTS, LOCAL] {
+                if server == LOCAL && matches!(resolver, LanDns::HostsOnly) {
+                    continue;
+                }
+                checks.push(json!({"type":"logical","mode":"and","rules":[
+                    {"clash_mode":"global"},{"query_type":["A","AAAA"]},candidate,zone
+                ],"action":"evaluate","server":server,"timeout":"2s"}));
+                checks.push(private_only.clone());
+            }
+            split_checks.push((pos, checks));
+        }
+    }
     let mut added = vec![local_hosts, private_only.clone()];
     let mut extra = vec![json!({"type":"hosts","tag":HOSTS})];
     if !matches!(resolver, LanDns::HostsOnly) {
@@ -125,14 +178,6 @@ pub(super) fn install(doc: &mut Value, resolver: LanDns, cgnat: bool) {
             LanDns::HostsOnly => unreachable!(),
         };
         extra.push(local);
-        // Split-horizon test zones can have a public wildcard as well as
-        // an internal address. A whole label only selects the resolver to
-        // try first, never the outbound. Don't match e.g. contest or the
-        // public .dev TLD.
-        let candidate = json!({"domain_regex":[
-            r"(?i)(^|\.)(test|dev|staging|intranet|internal|corp)\.[^.]+\.[^.]+\.?$",
-            r"(?i)(^|\.)(lan|internal|home\.arpa)\.?$"
-        ]});
         let mut remote = query.clone();
         remote["server"] = json!(upstream);
         remote["action"] = json!("evaluate");
@@ -167,10 +212,13 @@ pub(super) fn install(doc: &mut Value, resolver: LanDns, cgnat: bool) {
     }
     let dns = &mut doc["dns"];
     dns["servers"].as_array_mut().unwrap().extend(extra);
-    dns["rules"]
-        .as_array_mut()
-        .unwrap()
-        .splice(index..index, added);
+    let rules = dns["rules"].as_array_mut().unwrap();
+    let count = added.len();
+    rules.splice(index..index, added);
+    for (pos, checks) in split_checks.into_iter().rev() {
+        let at = if pos >= index { pos + count } else { pos };
+        rules.splice(at..at, checks);
+    }
 }
 
 #[cfg(test)]
@@ -231,9 +279,14 @@ mod tests {
             .iter()
             .position(|r| r["clash_mode"] == "global" && r["action"] == "route")
             .unwrap();
-        assert!(hosts_idx < global_idx, "LAN DNS must precede global route rule");
         assert!(
-            rules.iter().any(|r| r["server"] == "remote-dns" && r["action"] == "evaluate"),
+            hosts_idx < global_idx,
+            "LAN DNS must precede global route rule"
+        );
+        assert!(
+            rules
+                .iter()
+                .any(|r| r["server"] == "remote-dns" && r["action"] == "evaluate"),
             "LAN DNS must evaluate against global rule's remote-dns, not dns.final"
         );
     }

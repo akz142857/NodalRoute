@@ -102,7 +102,7 @@ pub fn apply_scoped(
         ("release" | "verify", None) => (String::new(), String::new(), 0),
         _ => return Err(invalid()),
     };
-    invoke(action, &iface, pid, &rules, expected, None)
+    invoke(action, &iface, pid, &rules, expected, None, None)
 }
 
 #[cfg(target_os = "macos")]
@@ -112,17 +112,20 @@ pub fn arm_policy(
     peers: &[Peer],
     scopes: &[String],
     policy: &super::protection::Policy,
+    tailscale_ip: Option<std::net::Ipv4Addr>,
 ) -> RouteResult<()> {
     use super::{LaunchdTunProvider, TunProvider};
     let live = LaunchdTunProvider.status();
     if live.running_pid != Some(pid)
         || live.active_utun != [iface]
         || peers.len() != policy.members.len()
+        || policy.tailscale != tailscale_ip.is_some()
+        || tailscale_ip.is_some_and(|ip| ip.octets()[0] != 100 || ip.octets()[1] & 0xc0 != 64)
     {
         return Err(invalid());
     }
     let rules = super::protection::rules(iface, peers, scopes)?;
-    invoke("arm", iface, pid, &rules, None, Some(policy))
+    invoke("arm", iface, pid, &rules, None, Some(policy), tailscale_ip)
 }
 
 #[cfg(target_os = "macos")]
@@ -133,6 +136,7 @@ fn invoke(
     rules: &str,
     expected: Option<&str>,
     policy: Option<&super::protection::Policy>,
+    tailscale_ip: Option<std::net::Ipv4Addr>,
 ) -> RouteResult<()> {
     use super::{LaunchdTunProvider, shell_single_quote};
     let record = policy
@@ -152,7 +156,7 @@ fn invoke(
     };
     const SCRIPT: &str = include_str!("pf-session.sh");
     let command = format!(
-        "/usr/bin/lockf -k -t 5 /private/var/run/com.claycosmos.nodalroute.pf.lock /bin/sh -c {} nr {} {} {} {} {} {} '' {} {} {}",
+        "/usr/bin/lockf -k -t 5 /private/var/run/com.claycosmos.nodalroute.pf.lock /bin/sh -c {} nr {} {} {} {} {} {} '' {} {} {} {}",
         shell_single_quote(SCRIPT),
         action,
         shell_single_quote(iface),
@@ -163,6 +167,7 @@ fn invoke(
         shell_single_quote(&record),
         u8::from(pause),
         region_uid,
+        shell_single_quote(&tailscale_ip.map(|ip| ip.to_string()).unwrap_or_default()),
     );
     let result = LaunchdTunProvider::run_privileged_shell(&command, FailureStage::TunStart)?;
     if result.trim() != "ok" {

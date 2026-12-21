@@ -62,6 +62,45 @@ fn is_unconditional_global_dns_rule(rule: &Value) -> bool {
         })
 }
 
+pub(super) fn explicit_zone(rule: &Value) -> Option<Value> {
+    if !matches!(rule["action"].as_str(), None | Some("route"))
+        || !rule.as_object().is_some_and(|m| {
+            m.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "domain"
+                        | "domain_suffix"
+                        | "server"
+                        | "action"
+                        | "disable_cache"
+                        | "rewrite_ttl"
+                )
+            })
+        })
+    {
+        return None;
+    }
+    // Never turn an inverted, conditional, rule-set or catch-all match
+    // into an unconditional exception. Keep all higher priority matches.
+    let mut names = json!({});
+    for field in ["domain", "domain_suffix"] {
+        let values = &rule[field];
+        let valid = |v: &Value| {
+            v.as_str().is_some_and(|s| {
+                super::internal_dns::normalize(s.trim_start_matches('.')).is_some()
+            })
+        };
+        if valid(values)
+            || values
+                .as_array()
+                .is_some_and(|a| !a.is_empty() && a.iter().all(valid))
+        {
+            names[field] = values.clone();
+        }
+    }
+    (!names.as_object()?.is_empty()).then_some(names)
+}
+
 pub(super) fn fallback(dns: &Value, remote: &str) -> Option<Value> {
     let rules = dns["rules"].as_array().map_or(&[][..], Vec::as_slice);
     if rules
@@ -77,48 +116,11 @@ pub(super) fn fallback(dns: &Value, remote: &str) -> Option<Value> {
         .filter(|s| local_resolver(s) && s["tag"] != remote)
         .filter_map(|s| s["tag"].as_str())
         .collect();
-    let mut exceptions = Vec::new();
-    for rule in rules {
-        if !rule["server"].as_str().is_some_and(|s| local.contains(s))
-            || !matches!(rule["action"].as_str(), None | Some("route"))
-            || !rule.as_object().is_some_and(|m| {
-                m.keys().all(|k| {
-                    matches!(
-                        k.as_str(),
-                        "domain"
-                            | "domain_suffix"
-                            | "server"
-                            | "action"
-                            | "disable_cache"
-                            | "rewrite_ttl"
-                    )
-                })
-            })
-        {
-            continue;
-        }
-        // Never turn an inverted, conditional, rule-set or catch-all match
-        // into an unconditional exception. Keep all higher priority matches.
-        let mut names = json!({});
-        for field in ["domain", "domain_suffix"] {
-            let values = &rule[field];
-            let valid = |v: &Value| {
-                v.as_str().is_some_and(|s| {
-                    super::internal_dns::normalize(s.trim_start_matches('.')).is_some()
-                })
-            };
-            if valid(values)
-                || values
-                    .as_array()
-                    .is_some_and(|a| !a.is_empty() && a.iter().all(valid))
-            {
-                names[field] = values.clone();
-            }
-        }
-        if names.get("domain").is_some() || names.get("domain_suffix").is_some() {
-            exceptions.push(names);
-        }
-    }
+    let exceptions: Vec<_> = rules
+        .iter()
+        .filter(|r| r["server"].as_str().is_some_and(|s| local.contains(s)))
+        .filter_map(explicit_zone)
+        .collect();
     let default = if exceptions.is_empty() {
         json!({"clash_mode":"global","server":remote})
     } else {
@@ -267,9 +269,18 @@ mod tests {
             )
             .dns_server
         };
-        assert_eq!(trace("app.corp.test", RoutingMode::Global).as_deref(), Some("corp-cgnat"));
-        assert_eq!(trace("api.openai.com", RoutingMode::Direct).as_deref(), Some("local-dns"));
-        assert_eq!(trace("api.openai.com", RoutingMode::Rule).as_deref(), Some("remote-dns"));
+        assert_eq!(
+            trace("app.corp.test", RoutingMode::Global).as_deref(),
+            Some("corp-cgnat")
+        );
+        assert_eq!(
+            trace("api.openai.com", RoutingMode::Direct).as_deref(),
+            Some("local-dns")
+        );
+        assert_eq!(
+            trace("api.openai.com", RoutingMode::Rule).as_deref(),
+            Some("remote-dns")
+        );
 
         // An override that adds a fakeip server must drop the runtime-injected stale fakeip guard.
         let fakeip_override = core_model::OverrideLayer {

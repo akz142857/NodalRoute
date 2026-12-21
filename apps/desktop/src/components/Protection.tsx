@@ -18,7 +18,7 @@ const colors = {
 };
 
 // Keep exception drafts local to this desktop process. Never import or sync them.
-let draft = { mode: "node" as GuardMode, lan: "", recover: true };
+let draft = { mode: "node" as GuardMode, lan: "", recover: true, tailscale: false };
 const changes = new Set<() => void>();
 function edit(patch: Partial<typeof draft>) {
   draft = { ...draft, ...patch };
@@ -98,6 +98,7 @@ export function useProtection(visible: boolean, hideIp: boolean, session?: strin
     : tr("防直连 · {0} 个节点", status.count);
   const hint = !armed ? tr(help[mode]) : tone === "green"
     ? tr("上次规则核验通过 · {0}", summary) + (status?.lan_count ? tr(" · {0} 条内网例外", status.lan_count) : "")
+        + (status?.tailscale ? " · Tailscale" : "")
     : summary;
   async function request(action: Confirmation["action"]) {
     if (busyRef.current) return;
@@ -107,7 +108,7 @@ export function useProtection(visible: boolean, hideIp: boolean, session?: strin
         : tr("移除 NodalRoute 本次设置的 PF 规则后，应用可能恢复直连。") });
       return;
     }
-    const options = { mode, pause_recovery: !prefs.recover, trusted_lan: prefs.lan.split(/[\s,，]+/).filter(Boolean) };
+    const options = { mode, tailscale: prefs.tailscale, pause_recovery: !prefs.recover, trusted_lan: prefs.lan.split(/[\s,，]+/).filter(Boolean) };
     const reqId = ++reqSeqRef.current;
     busyRef.current = true;
     setBusy(true);
@@ -121,6 +122,7 @@ export function useProtection(visible: boolean, hideIp: boolean, session?: strin
           : tr("允许直连的内网范围为 {0}。", options.trusted_lan.join(", "))
         : "";
       setConfirm({ action, options, stamp: plan.stamp, message: tr(names[mode]) + " · " + scope + lan
+        + (options.tailscale ? tr("允许 Tailscale 虚拟网络和官方系统扩展的控制与中继连接。") : "")
         + (options.pause_recovery ? tr("已暂停自动恢复。") : "")
         + tr("需管理员授权。本次开机有效，退出后仍会阻断。局域网、远程管理和其他 VPN 可能中断，请在本机操作。") });
     } catch (e) {
@@ -205,6 +207,9 @@ export function GuardSettings({ hideIp }: { hideIp: boolean }) {
     <Toggle title={tr("自动恢复客户端和隧道")} disabled={locked}
       hint={tr("关闭后仍保留阻断规则，崩溃或切换网卡后需手动恢复。")}
       value={g.armed ? !g.status?.pause_recovery : g.prefs.recover} onChange={recover => edit({recover})} />
+    <Toggle title={tr("保护期间允许 Tailscale")} disabled={locked}
+      hint={tr("仅支持 macOS 独立版。允许虚拟网络与控制连接，使用中继传输，不开放公网 UDP 或出口节点。")}
+      value={g.armed ? !!g.status?.tailscale : g.prefs.tailscale} onChange={tailscale => edit({tailscale})} />
     <Row title={tr("可信内网例外")} hint={tr("仅限 RFC 1918 和 IPv6 ULA 网段。用逗号分隔，留空时阻断局域网直连。")}>
       {g.armed ? <span>{tr("{0} 条例外", g.status?.lan_count)}</span> :
         <input className="pref-field w-[42%] font-mono" disabled={locked} aria-label={tr("可信内网例外")}

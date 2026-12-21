@@ -20,6 +20,8 @@ pub struct Options {
     pub mode: Mode,
     pub trusted_lan: Vec<String>,
     pub pause_recovery: bool,
+    #[serde(default)]
+    pub tailscale: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize, Debug)]
@@ -29,6 +31,8 @@ pub struct Policy {
     pub members: Vec<String>,
     pub lan_count: usize,
     pub pause_recovery: bool,
+    #[serde(default)]
+    pub tailscale: bool,
 }
 
 pub const MAX_PEERS: usize = 128;

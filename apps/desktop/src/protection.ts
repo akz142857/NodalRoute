@@ -1,6 +1,6 @@
 export const guardModes = ["node", "region", "proxy"] as const;
 export type GuardMode = typeof guardModes[number];
-export type GuardOptions = { mode: GuardMode; trusted_lan: string[]; pause_recovery: boolean };
+export type GuardOptions = { mode: GuardMode; trusted_lan: string[]; tailscale: boolean; pause_recovery: boolean };
 export type GuardPreview = { node: string; count: number; region: string | null; stamp: string };
 export type GuardStatus = {
   state: "off" | "unknown" | "recovering" | "outside" | "blocked" | "verified";
@@ -9,6 +9,7 @@ export type GuardStatus = {
   count: number;
   region: string | null;
   lan_count: number;
+  tailscale: boolean;
   pause_recovery: boolean;
 };
 

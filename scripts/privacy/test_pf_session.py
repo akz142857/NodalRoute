@@ -56,21 +56,82 @@ test_launch() {
     if [ -f current ] && [ ! -f session/restart ]; then echo 'pid = 12'; fi
 }
 uplink() { echo en7; }
-interfaces() { printf 'utun22: UP\n inet 172.19.0.1\n'; }
+ts_process() { echo "457 /fixed"; }
+ts_signed() { [ ! -e unsigned ]; }
+ts_sockets() { cat sockets; }
+ts_route() { echo "interface: utun5"; }
+
+interfaces() {
+    if [ "${1:-}" = utun5 ]; then
+        printf 'inet 100.92.3.8 --> 100.92.3.8\ninet6 fd7a:115c:a1e0::42 prefixlen 48\n'
+        return
+    fi
+    printf 'utun22: UP\n inet 172.19.0.1\n'; }
 case "$1" in
 arm)""")
+        self.script = self.script.replace("/sbin/route -n get 100.100.100.100", "ts_route")
         self.assertNotIn("/bin/launchctl", self.script)
         self.assertNotIn("/sbin/pfctl", self.script)
         self.assertNotIn("/private/var", self.script)
 
-    def invoke(self, action, ok=True, iface="utun1", pid="12", extra="", policy="", paused=False, region=False):
+    def invoke(self, action, ok=True, iface="utun1", pid="12", extra="", policy="", paused=False, region=False, tailscale=False):
         p = subprocess.run(["/bin/sh", "-c", self.script, "test", action, iface, pid,
                             extra if action == "recover" else extra + 'block drop out quick all label "nodalroute-lock"',
-                            "", "", "", policy, "1" if paused else "0", "501" if region else "0"],
+                            "", "", "", policy, "1" if paused else "0", "501" if region else "0",
+                            "100.92.3.8" if tailscale else ""],
                            cwd=self.root, capture_output=True, text=True, timeout=5)
         self.assertEqual(p.returncode == 0, ok, p.stderr)
         if ok:
             self.assertEqual(p.stdout.strip(), "ok")
+
+    def test_tailnet_only_signed_live_sockets_and_virtual_network(self):
+        sockets = self.root / "sockets"
+        sockets.write_text("p457\nn192.168.1.5:51234->203.0.113.2:443\n"
+                           "n[2001:db8::2]:50100->[2001:db8::3]:80\n"
+                           "n192.168.1.5:5000->10.0.0.5:443\nn192.168.1.5:5000->100.116.0.1:443\n"
+                           "n*:41641\nn192.168.1.5:5000->1.2.3.4:22\n"
+                           "n192.168.1.5:5000->any:443\nn1.2.3.4:70000->1.1.1.1:443\n"
+                           "p123\nn192.168.1.5:51235->1.2.3.4:443\n")
+        self.invoke("arm", policy='{"mode":"node"}', tailscale=True, paused=True)
+        path = self.root / "active"
+        text = path.read_text()
+        self.assertEqual(text.count('label "nr-ts"'), 4, text)
+        self.assertIn('on utun5 inet from 100.92.3.8 to 100.64.0.0/10', text)
+        self.assertIn('on en7 inet proto tcp from 192.168.1.5 port 51234 to 203.0.113.2 port 443 user root no state', text)
+        self.assertIn('on en7 inet6 proto tcp from 2001:db8::2 port 50100 to 2001:db8::3 port 80 user root', text)
+        self.assertTrue(text.splitlines()[-1].startswith("block drop out quick"))
+        sockets.write_text("p457\nn192.168.1.5:51241->203.0.113.2:443\n")
+        self.invoke("pulse", iface="fixture")
+        self.assertNotIn("51234", path.read_text())
+        self.assertIn("51241", path.read_text())
+        pin = self.root / "session/tailscale"
+        pin.write_text("100.92.3.9")
+        self.invoke("pulse", iface="fixture")
+        self.assertNotIn("nr-ts", path.read_text())
+        pin.write_text("100.92.3.8")
+        self.invoke("pulse", iface="fixture")
+        self.assertIn("nr-ts", path.read_text())
+        (self.root / "unsigned").touch()
+        self.invoke("pulse", iface="fixture")
+        self.assertNotIn("nr-ts", path.read_text())
+        self.invoke("release")
+        self.invoke("arm", ok=False, policy="{}", tailscale=True)
+        self.assertFalse(path.exists())
+
+    def test_tailnet_disabled_by_default_and_revoked_with_region(self):
+        (self.root / "sockets").write_text("p457\nn192.168.1.5:52120->203.0.113.2:443\n")
+        path = self.root / "active"
+        self.invoke("arm", policy="{}")
+        self.invoke("pulse", iface="fixture")
+        self.assertNotIn("nr-ts", path.read_text())
+        self.invoke("release")
+        self.invoke("arm", policy="{}", region=True, tailscale=True)
+        self.assertIn("nr-ts", path.read_text())
+        (self.root / "session/drift").write_text("1")
+        for _ in range(2):
+            self.invoke("pulse", iface="fixture")
+            self.assertNotIn("nr-ts", path.read_text())
+        self.invoke("release")
 
     def test_policy_survives_tun_loss_and_rejects_retarget(self):
         self.invoke("arm", policy='{"mode":"node"}', paused=True)

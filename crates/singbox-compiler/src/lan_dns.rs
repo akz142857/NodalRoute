@@ -55,11 +55,35 @@ pub(super) fn install(doc: &mut Value, resolver: LanDns, cgnat: bool) {
     // split-DNS exclusions, and never widen a conditional user rule.
     let at = rules.iter().position(|r| {
         r["server"].is_string()
-            && ((r["clash_mode"] == "global" && r.as_object().is_some_and(|m| m.len() == 2))
+            && matches!(r["action"].as_str(), None | Some("route"))
+            && ((r["clash_mode"]
+                .as_str()
+                .is_some_and(|m| m.eq_ignore_ascii_case("global"))
+                && r["invert"] != true
+                && r.as_object().is_some_and(|m| {
+                    m.keys().all(|k| {
+                        matches!(
+                            k.as_str(),
+                            "clash_mode"
+                                | "server"
+                                | "action"
+                                | "disable_cache"
+                                | "rewrite_ttl"
+                                | "client_subnet"
+                        )
+                    })
+                }))
                 || super::split_dns::is_generated_global(r))
     });
-    let (index, mut condition, upstream) = if let Some(i) = at {
-        (i, rules[i].clone(), rules[i]["server"].as_str().unwrap())
+    let (index, condition, upstream) = if let Some(i) = at {
+        let cond = if super::split_dns::is_generated_global(&rules[i]) {
+            let mut c = rules[i].clone();
+            c.as_object_mut().unwrap().remove("server");
+            c
+        } else {
+            json!({"clash_mode": "global"})
+        };
+        (i, cond, rules[i]["server"].as_str().unwrap())
     } else {
         let Some(tag) = dns["final"]
             .as_str()
@@ -78,7 +102,6 @@ pub(super) fn install(doc: &mut Value, resolver: LanDns, cgnat: bool) {
     }) {
         return;
     }
-    condition.as_object_mut().unwrap().remove("server");
     let query =
         json!({"type":"logical","mode":"and","rules":[condition,{"query_type":["A","AAAA"]}]});
     let mut local_hosts = query.clone();
@@ -183,5 +206,35 @@ mod tests {
         let once = base.clone();
         install(&mut base, LanDns::System, false);
         assert_eq!(base, once);
+
+        // Official sing-box 1.11+ global DNS rule with explicit action:"route"
+        // must be matched so LAN DNS rules are inserted BEFORE it, not as dead code.
+        let mut with_action = json!({
+            "dns": {
+                "servers": [
+                    {"tag": "local-dns", "type": "local"},
+                    {"tag": "remote-dns", "type": "udp", "server": "192.0.2.53"}
+                ],
+                "rules": [
+                    {"clash_mode": "global", "action": "route", "server": "remote-dns"}
+                ],
+                "final": "local-dns"
+            },
+            "route": {"rules": [{"clash_mode": "global", "outbound": "proxy"}]},
+            "outbounds": [{"type": "direct", "tag": "direct"}]
+        });
+        crate::global_lan::install(&mut with_action, false, &mut vec![]);
+        install(&mut with_action, LanDns::System, false);
+        let rules = with_action["dns"]["rules"].as_array().unwrap();
+        let hosts_idx = rules.iter().position(|r| r["server"] == HOSTS).unwrap();
+        let global_idx = rules
+            .iter()
+            .position(|r| r["clash_mode"] == "global" && r["action"] == "route")
+            .unwrap();
+        assert!(hosts_idx < global_idx, "LAN DNS must precede global route rule");
+        assert!(
+            rules.iter().any(|r| r["server"] == "remote-dns" && r["action"] == "evaluate"),
+            "LAN DNS must evaluate against global rule's remote-dns, not dns.final"
+        );
     }
 }

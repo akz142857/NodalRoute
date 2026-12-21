@@ -128,36 +128,74 @@ pub(super) const LAUNCH: &str = r#"owner=$$
 ) </dev/null & )
 exec "$@""#;
 
-/// Look past the temporary TUN resolver, never into an unrelated DNS zone.
+/// Look past the temporary TUN resolver, never into an unrelated DNS zone,
+/// an unreachable block, or another utun interface. Prefers IPv4 private DNS
+/// over IPv6 ULA so IPv4-only TUN stacks do not pick an unreachable IPv6 server.
 pub fn underlay(output: &str) -> Option<std::net::IpAddr> {
     use core_model::profile::{TUN_IPV4, TUN_IPV6};
     use std::net::IpAddr;
     let tunnel = [TUN_IPV4, TUN_IPV6].map(|cidr| cidr.parse::<ipnet::IpNet>().unwrap());
+    let mut best_v6: Option<IpAddr> = None;
+
+    let mut in_block = false;
     let mut eligible = false;
+    let mut block_ips: Vec<IpAddr> = Vec::new();
+
+    let flush = |eligible: bool, ips: &mut Vec<IpAddr>, best_v6: &mut Option<IpAddr>| -> Option<IpAddr> {
+        if eligible {
+            let mut v4 = None;
+            for ip in ips.drain(..) {
+                let ip = ip.to_canonical();
+                if tunnel.iter().any(|range| range.contains(&ip)) {
+                    continue;
+                }
+                match ip {
+                    IpAddr::V4(v) if v.is_private() => {
+                        v4 = Some(ip);
+                        break;
+                    }
+                    IpAddr::V6(v) if v.is_unique_local() && best_v6.is_none() => {
+                        *best_v6 = Some(ip);
+                    }
+                    _ => {}
+                }
+            }
+            v4
+        } else {
+            ips.clear();
+            None
+        }
+    };
+
     for line in output.lines().map(str::trim) {
         if line.starts_with("resolver #") || line.starts_with("DNS configuration") {
-            eligible = line.starts_with("resolver #");
-        } else if line.starts_with("domain ") {
-            // A scoped VPN resolver is not a general fallback.
+            if in_block && let Some(v4) = flush(eligible, &mut block_ips, &mut best_v6) {
+                return Some(v4);
+            }
+            in_block = line.starts_with("resolver #");
+            eligible = in_block;
+        } else if !in_block {
+            continue;
+        } else if line.starts_with("domain ")
+            || line.starts_with("domain:")
+            || (line.starts_with("reach") && line.contains("Not Reachable"))
+            || (line.starts_with("if_index") && line.contains("(utun"))
+        {
+            // A scoped VPN resolver, unreachable block, or utun interface is not a general fallback.
             eligible = false;
-        } else if eligible && line.starts_with("nameserver[") {
-            let Some(ip) = line
+        } else if eligible
+            && line.starts_with("nameserver[")
+            && let Some(ip) = line
                 .split_once(" : ")
                 .and_then(|(_, value)| value.parse::<IpAddr>().ok())
-            else {
-                continue;
-            };
-            let ip = ip.to_canonical();
-            let private = match ip {
-                IpAddr::V4(v) => v.is_private(),
-                IpAddr::V6(v) => v.is_unique_local(),
-            };
-            if private && !tunnel.iter().any(|range| range.contains(&ip)) {
-                return Some(ip);
-            }
+        {
+            block_ips.push(ip);
         }
     }
-    None
+    if in_block && let Some(v4) = flush(eligible, &mut block_ips, &mut best_v6) {
+        return Some(v4);
+    }
+    best_v6
 }
 
 pub fn default_resolver_is_tun() -> Option<bool> {

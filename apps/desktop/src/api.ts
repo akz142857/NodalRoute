@@ -521,7 +521,7 @@ function translatePreflightMessage(message: string): string {
 export function formatError(err: unknown): string {
   if (typeof err === "object" && err !== null && "message" in err) {
     const e = err as { stage?: string; message: string; detail?: string; rolled_back?: boolean };
-    if (/^(当前保护策略|没有当前节点的近期|请填写规范的私有|节点或保护范围已变化)/.test(e.message) || e.message?.startsWith("全机断线保护需要全局模式")) return statusLabel(e.message);
+    if (/^(当前保护策略|没有当前节点的近期|请填写规范的私有|节点或保护范围已变化|允许的固定节点数量超过上限)/.test(e.message) || e.message?.startsWith("全机断线保护需要全局模式")) return statusLabel(e.message);
     if (e.stage === "SelectorRejected" || e.stage === "selector_rejected") {
       return e.message === "此策略组不支持手动切换，请在手动选择组中切换节点。"
         ? tr("此策略组不支持手动切换，请在手动选择组中切换节点。")

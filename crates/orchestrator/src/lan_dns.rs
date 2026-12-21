@@ -3,12 +3,20 @@ use singbox_compiler::LanDns;
 use std::path::Path;
 
 pub(super) fn supported(version: &str) -> bool {
-    let mut parts = version.trim_start_matches('v').split('.');
-    parts.next() == Some("1")
-        && parts
-            .next()
-            .and_then(|n| n.parse::<u32>().ok())
-            .is_some_and(|n| n >= 14)
+    let clean = version
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .split(['-', '+'])
+        .next()
+        .unwrap_or("");
+    let mut parts = clean.split('.');
+    let Some(major) = parts.next().and_then(|n| n.parse::<u32>().ok()) else {
+        return false;
+    };
+    let Some(minor) = parts.next().and_then(|n| n.parse::<u32>().ok()) else {
+        return false;
+    };
+    major > 1 || (major == 1 && minor >= 14)
 }
 
 pub(super) fn supported_path(data: &super::OrchestratorData, bin: &Path) -> bool {
@@ -48,7 +56,29 @@ mod tests {
             "{config}\nDNS configuration (for scoped queries)\nresolver #1\n nameserver[0] : 192.168.10.1"
         );
         assert_eq!(underlay(&scoped), Some("192.168.10.1".parse().unwrap()));
+        // Skip unreachable / utun scoped blocks and prefer IPv4 over IPv6 ULA.
+        let mixed = "\
+DNS configuration (for scoped queries)
+resolver #1
+  nameserver[0] : 10.99.0.1
+  if_index : 20 (utun4)
+  reach : 0x00020002 (Reachable)
+resolver #2
+  nameserver[0] : 10.88.0.1
+  if_index : 15 (en1)
+  reach : 0x00000000 (Not Reachable)
+resolver #3
+  nameserver[0] : fd12::1
+  if_index : 14 (en0)
+  reach : 0x00020002 (Reachable)
+resolver #4
+  nameserver[0] : 192.168.50.1
+  if_index : 14 (en0)
+  reach : 0x00020002 (Reachable)";
+        assert_eq!(underlay(mixed), Some("192.168.50.1".parse().unwrap()));
         assert!(supported("1.14.9"));
+        assert!(supported("v1.14.0-rc.1"));
+        assert!(supported("2.0.0"));
         assert!(!supported("1.13.12"));
         assert!(!supported("custom"));
     }

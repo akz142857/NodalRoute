@@ -172,8 +172,14 @@ fn scope(
         members.push(id);
         peers.push(peer);
     }
-    if peers.len() > pf::MAX_PEERS || peers.is_empty() {
-        return Err(denied());
+    if peers.is_empty() {
+        return Err(invalid());
+    }
+    if peers.len() > pf::MAX_PEERS {
+        return Err(RouteError::new(
+            FailureStage::TunStart,
+            "允许的固定节点数量超过上限（最多 128 个），请改用严格节点锁定或区域锁定。",
+        ));
     }
     Ok((
         tag.to_owned(),
@@ -251,6 +257,7 @@ struct Plan {
     pid: u32,
     policy: Policy,
     peers: Vec<Peer>,
+    trusted_lan: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -303,9 +310,22 @@ impl Orchestrator {
             return Err(invalid());
         }
         let snapshot = client.get_proxies().await?;
-        let (node, policy, peers) =
-            scope(&paths, &snapshot, options, &self.data.read().await.regions)?;
-        let rules = pf::rules(&iface, &peers, &options.trusted_lan).map_err(|_| {
+        let mut normalized = options.clone();
+        let mut seen_lan = HashSet::new();
+        normalized.trusted_lan.retain(|raw| {
+            let trimmed = raw.trim();
+            !trimmed.is_empty() && seen_lan.insert(trimmed.to_ascii_lowercase())
+        });
+        for cidr in &mut normalized.trusted_lan {
+            *cidr = cidr.trim().to_owned();
+        }
+        let (node, policy, peers) = scope(
+            &paths,
+            &snapshot,
+            &normalized,
+            &self.data.read().await.regions,
+        )?;
+        let rules = pf::rules(&iface, &peers, &normalized.trusted_lan).map_err(|_| {
             RouteError::new(
                 FailureStage::TunStart,
                 "请填写规范的私有网段 CIDR，最多 16 条。",
@@ -324,6 +344,7 @@ impl Orchestrator {
             pid,
             policy,
             peers,
+            trusted_lan: normalized.trusted_lan,
         })
     }
 
@@ -353,6 +374,10 @@ impl Orchestrator {
         status.region = policy.region.clone();
         status.lan_count = policy.lan_count;
         status.pause_recovery = policy.pause_recovery;
+        if pf::blocked() {
+            status.state = "blocked";
+            return status;
+        }
         let (iface, pid, client, paths) = {
             let data = self.data.read().await;
             if !policy.pause_recovery {
@@ -440,7 +465,7 @@ impl Orchestrator {
                         &plan.iface,
                         plan.pid,
                         &plan.peers,
-                        &options.trusted_lan,
+                        &plan.trusted_lan,
                         &plan.policy,
                     )
                 })

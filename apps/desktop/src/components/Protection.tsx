@@ -38,9 +38,19 @@ export function useProtection(visible: boolean, hideIp: boolean, session?: strin
   const [status, setStatus] = useState<GuardStatus>();
   const [failed, setFailed] = useState(false);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const mountedRef = useRef(true);
+  const reqSeqRef = useRef(0);
   const [confirm, setConfirm] = useState<Confirmation>();
   const [error, setError] = useState("");
   const seq = useRef(0);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      reqSeqRef.current++;
+    };
+  }, []);
   const refresh = useCallback(async () => {
     const id = ++seq.current;
     try {
@@ -54,18 +64,23 @@ export function useProtection(visible: boolean, hideIp: boolean, session?: strin
   useEffect(() => {
     if (isWindows || !visible) return;
     const reload = () => {
+      if (document.hidden) return;
       setStatus(previous => previous && previous.state !== "off" ? { ...previous, state: "unknown" } : undefined);
       void refresh();
     };
     reload();
-    const interval = window.setInterval(refresh, 8000);
+    const interval = window.setInterval(() => {
+      if (!document.hidden) void refresh();
+    }, 8000);
     window.addEventListener("focus", reload);
     window.addEventListener(updated, reload);
+    document.addEventListener("visibilitychange", reload);
     return () => {
       ++seq.current;
       window.clearInterval(interval);
       window.removeEventListener("focus", reload);
       window.removeEventListener(updated, reload);
+      document.removeEventListener("visibilitychange", reload);
     };
   }, [visible, session, refresh]);
   const armed = !!status && status.state !== "off";
@@ -85,6 +100,7 @@ export function useProtection(visible: boolean, hideIp: boolean, session?: strin
     ? tr("上次规则核验通过 · {0}", summary) + (status?.lan_count ? tr(" · {0} 条内网例外", status.lan_count) : "")
     : summary;
   async function request(action: Confirmation["action"]) {
+    if (busyRef.current) return;
     setError("");
     if (action !== "arm") {
       setConfirm({ action, message: action === "verify" ? tr("将请求管理员授权，只读检查 PF 规则和当前 TUN。")
@@ -92,9 +108,12 @@ export function useProtection(visible: boolean, hideIp: boolean, session?: strin
       return;
     }
     const options = { mode, pause_recovery: !prefs.recover, trusted_lan: prefs.lan.split(/[\s,，]+/).filter(Boolean) };
+    const reqId = ++reqSeqRef.current;
+    busyRef.current = true;
     setBusy(true);
     try {
       const plan = await api.protectionPreview(options);
+      if (!mountedRef.current || reqId !== reqSeqRef.current) return;
       const scope = tr("当前节点 {0}，允许 {1} 个固定节点。", maskNodeName(plan.node, hideIp), plan.count)
         + (plan.region ? tr("限定地区 {0}。实测地区变化或 3 分钟未验证将阻断，需解除后重新启用。无法保证上游 IP 不变。", plan.region) : "");
       const lan = options.trusted_lan.length
@@ -104,15 +123,26 @@ export function useProtection(visible: boolean, hideIp: boolean, session?: strin
       setConfirm({ action, options, stamp: plan.stamp, message: tr(names[mode]) + " · " + scope + lan
         + (options.pause_recovery ? tr("已暂停自动恢复。") : "")
         + tr("需管理员授权。本次开机有效，退出后仍会阻断。局域网、远程管理和其他 VPN 可能中断，请在本机操作。") });
-    } catch (e) { setError(formatError(e)); }
-    finally { setBusy(false); }
+    } catch (e) {
+      if (mountedRef.current && reqId === reqSeqRef.current) setError(formatError(e));
+    } finally {
+      if (reqId === reqSeqRef.current) {
+        busyRef.current = false;
+        if (mountedRef.current) setBusy(false);
+      }
+    }
   }
   const sheet = confirm && <ConfirmSheet title={tr("{0}？", tr(labels[confirm.action]))} action={tr(labels[confirm.action])}
     message={confirm.message} onCancel={() => setConfirm(undefined)}
     onConfirm={async () => {
+      busyRef.current = true;
       setBusy(true);
       try { await api.killSwitch(confirm.action, confirm.options, confirm.stamp); }
-      finally { setBusy(false); window.dispatchEvent(new Event(updated)); }
+      finally {
+        busyRef.current = false;
+        if (mountedRef.current) setBusy(false);
+        window.dispatchEvent(new Event(updated));
+      }
     }} />;
   const select = armed ? <span className="text-[11.5px] text-[var(--ds-text-secondary)]">{status?.mode ? tr(names[mode]) : tr("保护状态待核实")}</span>
     : <select aria-label={tr("保护方式")} disabled={busy || !status} value={mode}
@@ -166,8 +196,8 @@ export function GuardSettings({ hideIp }: { hideIp: boolean }) {
   return <Group title={tr("全机断线保护（实验性）")}
     note={tr("保护范围在启用时固定，修改前需先解除。高级选项只在本次客户端运行期间保留，卸载前请先解除保护。")}>
     <Row title={tr("断线与防漂移保护")} hint={g.status ? g.hint : g.summary}>
-      {g.armed && <button className="pref-button" disabled={g.busy} onClick={() => void g.request("verify")}>{tr("核验规则")}…</button>}
-      <button className="pref-button pref-danger" disabled={g.busy || (!g.status && !g.failed)}
+      {g.armed && <button type="button" className="pref-button" disabled={g.busy} onClick={() => void g.request("verify")}>{tr("核验规则")}…</button>}
+      <button type="button" className={`pref-button ${g.armed || g.failed ? "pref-danger" : ""}`} disabled={g.busy || (!g.status && !g.failed)}
         onClick={() => void g.request(g.armed || g.failed ? "release" : "arm")}>{tr(g.armed || g.failed ? "解除保护" : "启用保护")}…</button>
     </Row>
     {g.error && <p role="alert" className="px-4 text-xs text-[var(--ds-red)]">{g.error}</p>}

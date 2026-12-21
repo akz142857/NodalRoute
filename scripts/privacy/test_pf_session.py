@@ -112,6 +112,23 @@ arm)""")
                 self.assertNotIn("1.1.1.1", active.read_text())
                 self.invoke("release")
 
+    def test_region_revokes_even_when_tun_is_down(self):
+        self.invoke("arm", policy='{"mode":"region"}', paused=True, region=True,
+                    extra="pass out on lo0 all\npass out on utun1 all\n"
+                          "pass out inet proto udp to 1.1.1.1\npass out inet to 10.0.0.0/8\n")
+        session = self.root / "session"
+        active = self.root / "active"
+        (self.root / "lost").touch()
+        (session / "drift").write_text("1")
+        # Even when TUN is lost (live_tun fails), pulse must strip peers & LAN and mark blocked.
+        self.invoke("pulse", False, iface="fixture")
+        self.assertTrue((session / "blocked").exists())
+        self.assertFalse((session / "verified").exists())
+        self.assertEqual(active.read_text().splitlines(), [
+            "pass out on lo0 all", "pass out on utun1 all",
+            'block drop out quick all label "nodalroute-lock"'])
+        self.invoke("release")
+
     def test_restart_rebinds_changed_interface_and_updates_pid(self):
         self.invoke("arm", extra="pass out on utun1 all\n")
         self.invoke("recover", iface="fixture")

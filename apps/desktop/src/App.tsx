@@ -770,6 +770,7 @@ export default function App() {
     setResetError(null);
     try {
       setSnapshot(await api.panicReset());
+      window.dispatchEvent(new Event("nodalroute:protection-updated"));
       setPanicOpen(false);
       afterResetRef.current?.();
       afterResetRef.current = undefined;

@@ -297,10 +297,21 @@ pulse)
     same_session "$2" || exit 1
     if region_expired && [ ! -e "$dir/blocked" ]; then
         rm -f "$dir/verified"
+        owned || exit 1
         # The desktop can only revoke. Never read any user data as rules.
+        # Strip peers and LAN exceptions even if TUN is currently down.
         denied=$(awk '/^pass out on / || /^block drop out quick /' "$dir/source")
-        replace_rules "$(cat "$dir/tun")" "$(cat "$dir/pid")" "$denied"
+        printf '%s\n' "$denied" > "$dir/input"
+        "$pf" -nv -a "$anchor" -f "$dir/input" > "$dir/normalized"
+        grep -q 'nodalroute-lock' "$dir/normalized" || fail "invalid replacement"
+        "$pf" -a "$anchor" -f "$dir/input"
+        mv -f "$dir/normalized" "$dir/rules"
+        mv -f "$dir/input" "$dir/source"
+        owned || fail "PF verification failed"
         touch "$dir/blocked"
+        if live_tun "$(cat "$dir/tun")" "$(cat "$dir/pid")"; then
+            publish "$(cat "$dir/tun")" "$(cat "$dir/pid")"
+        fi
     fi
     attest || exit 1;;
 recover) recover_job "$2" "$3" "${4:-}";;

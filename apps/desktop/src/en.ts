@@ -31,6 +31,7 @@ export const english = {
   "没有当前节点的近期出口地区实测。请开启线路监测并等待检测完成。": "No recent verified region for this node. Enable link monitoring and wait for a measurement.",
   "请填写规范的私有网段 CIDR，最多 16 条。": "Enter up to 16 canonical private CIDRs.",
   "节点或保护范围已变化，请重新确认。": "Node or scope changed. Review and confirm again.",
+  "允许的固定节点数量超过上限（最多 128 个），请改用严格节点锁定或区域锁定。": "Too many fixed nodes (maximum 128). Use Lock node or Lock region instead.",
   "系统 Hosts 中的疑似 FakeIP": "Possible FakeIP entries in the system hosts file",
   "Hosts 不固定临时映射地址": "No temporary address mappings in the hosts file",
   "检查 Hosts 中的基准测试网段地址。确认用途后再清理旧映射并重启受影响的应用。": "Check benchmark addresses in the hosts file. Verify their purpose before removing stale entries and restarting affected apps.",

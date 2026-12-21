@@ -2126,11 +2126,11 @@ impl Orchestrator {
         &self,
         launch: impl FnOnce(&Path, &Path, &Path) -> RouteResult<TunState> + Send + 'static,
     ) -> RouteResult<RuntimeSnapshot> {
-        self.revoke_exit_locked().await?;
         #[cfg(target_os = "macos")]
         if tun_provider::kill_switch::installed() {
             return Err(RouteError::new(FailureStage::TunStart, "当前保护策略不允许此操作。请先在概览解除保护。"));
         }
+        self.revoke_exit_locked().await?;
         let result = self.start_tun_locked(launch).await;
         let mut guard = self.data.write().await;
         match result {

@@ -418,7 +418,10 @@ async fn abandon_system_proxy_conflict(state: State<'_, AppState>) -> CmdResult<
 
 #[tauri::command]
 async fn panic_reset(state: State<'_, AppState>) -> CmdResult<RuntimeSnapshot> {
-    state.orch.panic_reset().await.map_err(Into::into)
+    let result = state.orch.panic_reset().await.map_err(Into::into);
+    #[cfg(target_os = "macos")]
+    recovery::sync();
+    result
 }
 
 #[tauri::command]

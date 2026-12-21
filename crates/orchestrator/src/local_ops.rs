@@ -383,6 +383,12 @@ impl Orchestrator {
                 return Ok(cached.clone());
             }
         }
+        Ok(self.fresh_tailscale().await?.0)
+    }
+
+    pub(super) async fn fresh_tailscale(
+        &self,
+    ) -> RouteResult<(TailscaleStatusReport, Option<crate::tailscale_egress::Egress>)> {
         let (settings, snap, generation) = {
             let guard = self.data.read().await;
             (
@@ -391,24 +397,29 @@ impl Orchestrator {
                 guard.local_cache.generation,
             )
         };
+        let mut egress = None;
         let mut report = local_net::tailscale::inspect_tailscale(&settings, &snap).await;
         if report.running {
             let (network, services) = tokio::join!(
                 tokio::task::spawn_blocking(|| local_net::interfaces::inspect_local_network(None)),
                 self.list_network_services()
             );
+            let network = network.ok();
             local_net::tailscale::assess_network(
                 &mut report,
-                network.ok().as_ref(),
+                network.as_ref(),
                 services.ok().as_deref(),
                 &settings,
             );
+            if let Some(net) = network {
+                egress = crate::tailscale_egress::Egress::discover(&settings, &report, &net.interfaces);
+            }
         }
         self.current_local_cache(generation)
             .await?
             .local_cache
             .tailscale = Some((std::time::Instant::now(), report.clone()));
-        Ok(report)
+        Ok((report, egress))
     }
 
     pub async fn tailscale_ping_peer(&self, target: String) -> RouteResult<TailscalePingResult> {

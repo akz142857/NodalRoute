@@ -254,11 +254,13 @@ impl Orchestrator {
         let bin_path = PathBuf::from(&kernel_rec.path);
         let policy = self.data.read().await.exit.policy.clone();
         let mut plan = exit_protection::Plan::prepare(&compiled.compiled_json, policy, false);
+        let egress = self.user_egress(&compiled.compiled_json).await;
         let candidate = retention::stage(
             &paths.run_dir,
             compiled,
             retention::Sink::UserKernel,
             Some(&mut plan),
+            egress.as_ref(),
         )?;
         preflight_check_config(&bin_path, candidate.path()).await?;
         if let Some(change) = chain {
@@ -486,6 +488,9 @@ impl Orchestrator {
         mixed["listen_port"] = serde_json::json!(port);
         let policy = self.data.read().await.exit.policy.clone();
         let mut plan = exit_protection::Plan::prepare(&doc, policy, false);
+        if let Some(egress) = self.user_egress(&doc).await {
+            egress.apply(&mut doc);
+        }
         plan.install(&mut doc)?;
         retention::constrain(&paths.run_dir, &mut doc, retention::Sink::UserKernel)?;
         let path = paths.profile_runtime_path(id);
@@ -712,7 +717,7 @@ mod tests {
         settings.mixed_port = busy.local_addr().unwrap().port();
         app.update_settings(settings.clone()).await.unwrap();
         let err = app
-            .enable_tun_with(|_, _, _| panic!("unexpected launch"))
+            .enable_tun_with(None, |_, _, _| panic!("unexpected launch"))
             .await
             .unwrap_err();
         assert!(err.message.contains(&settings.mixed_port.to_string()));
@@ -726,7 +731,7 @@ mod tests {
         settings.mixed_port = port;
         app.update_settings(settings).await.unwrap();
         let err = app
-            .enable_tun_with(move |_, path, _| {
+            .enable_tun_with(None, move |_, path, _| {
                 let compiled: Value = vault::load_json_or_default(path)?;
                 assert_eq!(compiled["inbounds"][0]["listen_port"], port);
                 let _free = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();

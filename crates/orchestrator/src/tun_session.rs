@@ -111,6 +111,16 @@ pub(super) struct RecoveredTun {
     pub(super) plan: Option<Plan>,
 }
 
+#[cfg(target_os = "macos")]
+async fn reconcile_dns(saved: &Value, run_dir: &std::path::Path, client: &ClashApiClient) {
+    if guard_dns::reconcile(saved, &guard_dns::path(run_dir, client.secret()))
+        .await
+        .is_err()
+    {
+        tracing::warn!("Could not confirm the recovered TUN DNS policy");
+    }
+}
+
 fn saved_controller(config: &Value, port: u16) -> Option<ClashApiClient> {
     let api = config.pointer("/experimental/clash_api")?;
     let addr: SocketAddrV4 = api["external_controller"].as_str()?.parse().ok()?;
@@ -209,6 +219,7 @@ impl Orchestrator {
     ) -> Option<RecoveredTun> {
         let status = status?;
         let pid = status.running_pid?;
+        let unique_session = pid > 1 && status.active_utun.len() == 1;
         let Some(interface_name) = status.active_utun.into_iter().next() else {
             return Some(RecoveredTun {
                 state: TunState::ResidualDetected {
@@ -221,7 +232,8 @@ impl Orchestrator {
         let guard = self.data.read().await;
         // Without the originating process, a mutable saved file and a
         // controller reporting matching tag names cannot attest loaded rules.
-        if guard.service_routing.is_blocked_for_tun_or_protection() {
+        let quarantined = guard.service_routing.recovery_required;
+        if !guard.service_routing.can_probe_ordinary_tun() || (quarantined && !unique_session) {
             return Some(RecoveredTun {
                 state: TunState::ResidualDetected {
                     detail: "无法核实上次 TUN 会话的服务路由，已暂停自动接管。".into(),
@@ -300,12 +312,14 @@ impl Orchestrator {
         } else {
             None
         };
+        // Preserve the ordinary recovery order. Only quarantine defers DNS
+        // reconciliation until after the existing exit policy is verified.
         #[cfg(target_os = "macos")]
-        if let Some((client, _)) = &controller
-            && guard_dns::reconcile(&saved, &guard_dns::path(&run_dir, client.secret())).await.is_err()
-        {
-            tracing::warn!("Could not confirm the recovered TUN DNS policy");
+        if !quarantined && let Some((client, _)) = &controller {
+            reconcile_dns(&saved, &run_dir, client).await;
         }
+        #[cfg(target_os = "macos")]
+        let deferred_dns = quarantined.then(|| (saved.clone(), run_dir.clone()));
         let mut plan = if controller.is_some() {
             tokio::task::spawn_blocking(move || Plan::recover_tun(saved, policy, &run_dir))
                 .await
@@ -318,6 +332,19 @@ impl Orchestrator {
             && !plan_ref.verify_live(client, port).await
         {
             plan = None;
+        }
+        if quarantined && plan.is_none() {
+            return Some(RecoveredTun {
+                state: TunState::ResidualDetected {
+                    detail: "服务策略待恢复，无法核实已有 TUN 的出口保护。".into(),
+                },
+                controller: None,
+                plan: None,
+            });
+        }
+        #[cfg(target_os = "macos")]
+        if let (Some((doc, dir)), Some((client, _))) = (deferred_dns, &controller) {
+            reconcile_dns(&doc, &dir, client).await;
         }
         Some(RecoveredTun {
             state: TunState::Active {

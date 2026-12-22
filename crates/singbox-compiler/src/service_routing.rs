@@ -25,9 +25,27 @@ use crate::exit_protection::Service as ExitService;
 
 pub const SERVICE_OUTBOUND_PREFIX: &str = "__nr_svc_";
 const MAX_CATALOG_NODES: usize = 8_192;
+const ALIAS_HEX_LEN: usize = 12;
 
 pub fn is_service_outbound_tag(tag: &str) -> bool {
     tag.starts_with(SERVICE_OUTBOUND_PREFIX)
+}
+
+// The prefix is reserved when compiling new bindings. Legacy subscriptions
+// may already use it. Only the complete compiler format marks a private alias
+// during recovery or projection, and never grants authority to adopt a plan.
+pub(crate) fn is_generated_alias(tag: &str) -> bool {
+    let Some((slug, suffix)) = tag
+        .strip_prefix(SERVICE_OUTBOUND_PREFIX)
+        .and_then(|s| s.rsplit_once('_'))
+    else {
+        return false;
+    };
+    suffix.len() == ALIAS_HEX_LEN
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        && ServiceRouteId::ALL.into_iter().any(|id| id.slug() == slug)
 }
 
 pub fn to_exit_service(id: ServiceRouteId) -> ExitService {
@@ -172,7 +190,7 @@ pub fn make_internal_outbound_tag(
         "{}{}_{}",
         SERVICE_OUTBOUND_PREFIX,
         service.slug(),
-        &digest[..12]
+        &digest[..ALIAS_HEX_LEN]
     )
 }
 
@@ -1547,16 +1565,27 @@ fn apply_service_routes_inner(
 /// Both still contain the compiler's exact unconditional reject fallback.
 pub fn contains_service_plan(doc: &Value) -> bool {
     let rules = doc.pointer("/route/rules").and_then(Value::as_array);
-    // Inspect routing references only. A password or a host beginning
-    // with the private prefix says nothing about the loaded policy.
+    fn alias(value: &Value) -> bool {
+        value.as_str().is_some_and(is_generated_alias)
+    }
+    fn route_ref(rule: &Value) -> bool {
+        alias(&rule["outbound"])
+            || rule["rules"]
+                .as_array()
+                .is_some_and(|rs| rs.iter().any(route_ref))
+    }
+    // Hostnames, process names and credentials are not routing references.
     if doc["outbounds"].as_array().is_some_and(|nodes| {
         nodes.iter().any(|node| {
-            ["tag", "detour", "outbounds", "default"]
+            ["tag", "detour", "default"]
                 .iter()
-                .any(|key| check_no_internal_prefix_in_value(&node[*key]))
+                .any(|key| alias(&node[*key]))
+                || node["outbounds"]
+                    .as_array()
+                    .is_some_and(|members| members.iter().any(alias))
         })
-    }) || check_no_internal_prefix_in_value(&doc["route"]["final"])
-        || rules.is_some_and(|r| r.iter().any(check_no_internal_prefix_in_value))
+    }) || alias(&doc["route"]["final"])
+        || rules.is_some_and(|r| r.iter().any(route_ref))
     {
         return true;
     }
@@ -1738,16 +1767,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn service_plan_detection_ignores_credentials_but_checks_routing_references() {
-        let mut doc = json!({"outbounds":[{"tag":"A", "password":"__nr_svc_private"}],
-            "route":{"rules":[],"final":"A"}});
+    fn service_plan_detection_distinguishes_legacy_names_from_generated_routes() {
+        let alias = make_internal_outbound_tag(ServiceRouteId::Claude, 7, "fixture");
+        let mut doc = json!({"outbounds":[{"tag":"__nr_svc_legacy","password":alias}],
+            "route":{"rules":[{"process_name":[alias]}],"final":"__nr_svc_legacy"}});
         assert!(!contains_service_plan(&doc));
-        doc["outbounds"][0]["detour"] = json!("__nr_svc_orphan");
-        assert!(contains_service_plan(&doc));
-        doc["outbounds"][0]["detour"] = Value::Null;
-        doc["route"]["final"] = json!("__nr_svc_orphan");
+        let layout = crate::selection::Layout::from_config(&doc);
+        assert!(!layout.is_internal("__nr_svc_legacy"));
+        for id in ServiceRouteId::ALL {
+            let tag = make_internal_outbound_tag(id, 3, "fixture");
+            assert!(contains_service_plan(&json!({"outbounds":[{"tag":tag}]})));
+            assert!(contains_service_plan(&json!({"route":{"final":tag}})));
+            assert!(contains_service_plan(&json!({"route":{"rules":[
+                {"type":"logical","rules":[{"outbound":tag}]}
+            ]}})));
+            let fallback = domain_regex_pattern(&service_domains(id)).unwrap();
+            assert!(contains_service_plan(&json!({"route":{"rules":[
+                {"domain_regex":[fallback],"action":"reject"}
+            ]}})));
+        }
+        doc["outbounds"][0]["detour"] = json!(alias);
         assert!(contains_service_plan(&doc));
     }
+
     use core_model::{AppRouteAction, AppRouteRule, RoutingMode, RuleLabInput};
 
     fn sample_profile_a() -> String {

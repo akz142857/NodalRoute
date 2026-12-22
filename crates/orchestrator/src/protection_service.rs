@@ -27,6 +27,13 @@ impl ServiceProof {
     // A normal kernel, a recovered legacy TUN and a saved intent are not proof
     // of what launchd is serving. Only our verified cold start can arm.
     pub(super) fn read(data: &OrchestratorData) -> RouteResult<Option<Self>> {
+        if data.service_routing.recovery_required {
+            return Err(stale());
+        }
+        Self::read_plan(data, false)
+    }
+
+    pub(super) fn existing(data: &OrchestratorData) -> RouteResult<Option<Self>> {
         Self::read_plan(data, false)
     }
 
@@ -38,8 +45,26 @@ impl ServiceProof {
 
     fn read_plan(data: &OrchestratorData, replacing: bool) -> RouteResult<Option<Self>> {
         let state = &data.service_routing;
-        if state.recovery_required || state.store.pending.is_some() {
+        if state.store.pending.is_some() {
             return Err(stale());
+        }
+        // A quarantined store grants no authority. Only the ordinary TUN
+        // already verified on recovery may continue under the live PF policy.
+        // The caller still checks the policy, actual peer and PF identity.
+        if state.recovery_required {
+            let retry = replacing && data.snapshot.tun_issue == Some(TunIssue::Identity);
+            if !state.can_probe_ordinary_tun()
+                || data.automatic_tun_stop_pid().is_none()
+                || data.exit.tun.is_none()
+                || data.exit.tun_client.is_none()
+                || data.exit.tun_unverified
+                || data.exit.uncertain
+                || data.active_kernel.is_some()
+                || data.snapshot.routing_mode != RoutingMode::Global
+                || (!retry && (data.snapshot.tun_issue.is_some() || !data.snapshot.tun_proxy_ready))
+            {
+                return Err(stale());
+            }
         }
         if !state.has_active_bindings() {
             return if state.applied_plan.is_none() {

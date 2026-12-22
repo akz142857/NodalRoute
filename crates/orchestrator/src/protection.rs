@@ -250,7 +250,7 @@ pub(super) fn binding_matches(
         };
         return in_scope && pf::verified(iface, pid) && !pf::blocked();
     }
-    if proof.is_some() {
+    if proof.is_some() || data.service_routing.recovery_required {
         return false;
     }
     // Recover a session armed by an older build only on an exact single-peer match.
@@ -534,7 +534,7 @@ impl Orchestrator {
         paths: &LinkPaths,
         live: &ProxiesSnapshot,
     ) -> RouteResult<()> {
-        if let Some(proof) = ServiceProof::read(&*self.data.read().await)? {
+        if let Some(proof) = ServiceProof::existing(&*self.data.read().await)? {
             proof.check(policy, paths, live)?;
         }
         Ok(())

@@ -437,6 +437,48 @@ fn refresh_backup_dir(paths: &VaultPaths) -> PathBuf {
     paths.root.join(".refresh-undo")
 }
 
+// A missing store is a clean first start. An unsafe or unreadable store
+// must never be mistaken for one, followed, or opened as a blocking FIFO.
+pub(super) fn read_service_routes(path: &Path) -> RouteResult<Option<Vec<u8>>> {
+    use std::io::Read;
+    let invalid = || {
+        RouteError::new(
+            FailureStage::StorageIo,
+            "服务策略文件必须是独立的普通文件。",
+        )
+    };
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io_error(e)),
+    };
+    if !meta.is_file() || unsafe_link(&meta) {
+        return Err(invalid());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path).map_err(io_error)?;
+    let opened = file.metadata().map_err(io_error)?;
+    if !opened.is_file() || unsafe_link(&opened) {
+        return Err(invalid());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened.nlink() != 1 || (meta.dev(), meta.ino()) != (opened.dev(), opened.ino()) {
+            return Err(invalid());
+        }
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(io_error)?;
+    Ok(Some(bytes))
+}
+
 fn copy_private_file(src: &Path, dst: &Path) -> RouteResult<()> {
     reject_symlink(src)?;
     reject_symlink(dst)?;
@@ -469,12 +511,12 @@ pub(super) fn begin_refresh(paths: &VaultPaths, id: &str) -> RouteResult<()> {
         copy_private_file(&lkg, &dir.join("lkg.json"))?;
     }
     copy_private_file(&paths.profiles_index, &dir.join("profiles.json"))?;
-    let has_routes = paths.service_routes_file.try_exists().map_err(io_error)?;
-    if has_routes {
-        copy_private_file(&paths.service_routes_file, &dir.join("service-routes.json"))?;
+    let routes = read_service_routes(&paths.service_routes_file)?;
+    if let Some(bytes) = &routes {
+        write_bytes_atomic(&dir.join("service-routes.json"), bytes)?;
     }
     let manifest = RefreshUndo::V2 {
-        has_routes,
+        has_routes: routes.is_some(),
         version: 2,
         id: id.to_owned(),
         has_lkg,
@@ -542,7 +584,13 @@ pub(super) fn restore_refresh(paths: &VaultPaths) -> RouteResult<()> {
             }
             copy_private_file(&dir.join("profiles.json"), &paths.profiles_index)?;
             if has_routes {
-                copy_private_file(&dir.join("service-routes.json"), &paths.service_routes_file)?;
+                // Restore the committed backup by renaming over the destination.
+                // Never read through a substituted link or write to its target.
+                let routes =
+                    read_service_routes(&dir.join("service-routes.json"))?.ok_or_else(|| {
+                        RouteError::new(FailureStage::StorageIo, "服务策略恢复副本缺失。")
+                    })?;
+                write_bytes_atomic(&paths.service_routes_file, &routes)?;
             }
         }
         RefreshUndo::V2 { .. } => {

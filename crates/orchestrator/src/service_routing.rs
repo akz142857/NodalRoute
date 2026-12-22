@@ -67,8 +67,15 @@ pub(super) fn stored_policy_matches(
     paths: &vault::VaultPaths,
     expected: &ServiceRouteStore,
 ) -> bool {
-    vault::load_json_or_default::<ServiceRouteStore>(&paths.service_routes_file)
-        .is_ok_and(|stored| stored == *expected)
+    read_store(paths).is_ok_and(|stored| stored == *expected)
+}
+
+fn read_store(paths: &vault::VaultPaths) -> RouteResult<ServiceRouteStore> {
+    let Some(bytes) = vault::read_service_routes(&paths.service_routes_file)? else {
+        return Ok(ServiceRouteStore::default());
+    };
+    serde_json::from_slice(&bytes)
+        .map_err(|_| RouteError::new(FailureStage::StorageIo, "服务策略文件损坏。"))
 }
 
 impl AppliedServicePlan {
@@ -188,52 +195,30 @@ impl State {
     /// - Missing file: clean empty store (baseline unchanged).
     /// - Corrupted JSON, unknown schema version, invalid fields, or unfinished `pending` op:
     ///   NEVER silently falls back to an empty policy; enters `recovery_required` instead.
-    pub fn load(paths: &vault::VaultPaths) -> RouteResult<Self> {
-        let path = &paths.service_routes_file;
-        vault::reject_symlink(path)?;
-        if !path.try_exists().map_err(|e| {
-            RouteError::new(
-                FailureStage::StorageIo,
-                "Failed checking service routes store",
-            )
-            .with_detail(e.to_string())
-        })? {
-            return Ok(Self::default());
-        }
-        let bytes = match std::fs::read(path) {
-            Ok(b) => b,
-            Err(err) => {
-                return Ok(Self {
-                    recovery_required: true,
-                    recovery_reason: Some(format!(
-                        "无法读取服务路由策略文件，已暂停自动启动：{err}"
-                    )),
-                    ..Default::default()
-                });
-            }
-        };
-        let parsed: ServiceRouteStore = match serde_json::from_slice(&bytes) {
+    pub fn load(paths: &vault::VaultPaths) -> Self {
+        let parsed = match read_store(paths) {
             Ok(store) => store,
-            Err(err) => {
-                return Ok(Self {
+            Err(error) => {
+                return Self {
                     recovery_required: true,
                     recovery_reason: Some(format!(
-                        "服务路由策略文件损坏，禁止按空策略启动，请先核对并恢复：{err}"
+                        "服务路由已暂停。{} 请在「出口保护」核对并恢复。",
+                        error.message
                     )),
                     ..Default::default()
-                });
+                };
             }
         };
         if let Err(reason) = validate_store_integrity(&parsed) {
-            return Ok(Self {
+            return Self {
                 store: parsed,
                 recovery_required: true,
                 recovery_reason: Some(reason),
                 ..Default::default()
-            });
+            };
         }
         if let Some(pending) = &parsed.pending {
-            return Ok(Self {
+            return Self {
                 recovery_required: true,
                 recovery_reason: Some(format!(
                     "上次服务路由变更（{}）未确认完成，已暂停自动启动，请先对账或恢复。",
@@ -241,12 +226,12 @@ impl State {
                 )),
                 store: parsed,
                 ..Default::default()
-            });
+            };
         }
-        Ok(Self {
+        Self {
             store: parsed,
             ..Default::default()
-        })
+        }
     }
 
     pub fn has_active_bindings(&self) -> bool {
@@ -255,6 +240,12 @@ impl State {
 
     pub fn has_binding_for(&self, service: ServiceRouteId) -> bool {
         self.store.bindings.contains_key(&service)
+    }
+
+    // Only for reconnecting an existing ordinary TUN. New launches and
+    // authorizations always use the stricter recovery_required guard below.
+    pub(super) fn can_probe_ordinary_tun(&self) -> bool {
+        !self.has_active_bindings() && self.store.pending.is_none() && self.applied_plan.is_none()
     }
 
     pub fn is_blocked_for_tun_or_protection(&self) -> bool {

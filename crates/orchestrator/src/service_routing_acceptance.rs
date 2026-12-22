@@ -193,6 +193,37 @@ async fn service_routing_live_pf_marker_blocks_preview_and_forged_submit() {
     assert!(!paths.service_routes_file.exists());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn unsafe_service_store_is_quarantined_without_following_links() {
+    for kind in ["dangling", "symlink", "hardlink", "directory"] {
+        let (_tmp, paths, _app) = open();
+        let target = paths.root.join("untouched.json");
+        let path = &paths.service_routes_file;
+        let valid = serde_json::to_vec(&core_model::ServiceRouteStore::default()).unwrap();
+        fs::write(&target, &valid).unwrap();
+        match kind {
+            "dangling" => std::os::unix::fs::symlink("absent", path).unwrap(),
+            "symlink" => std::os::unix::fs::symlink(&target, path).unwrap(),
+            "hardlink" => fs::hard_link(&target, path).unwrap(),
+            _ => fs::create_dir(path).unwrap(),
+        }
+        let app = Orchestrator::open_with_paths(paths.clone()).unwrap();
+        app.data.write().await.service_routing.kill_switch_override = Some(false);
+        assert!(
+            app.service_routes_status(None)
+                .await
+                .unwrap()
+                .recovery_required,
+            "{kind}"
+        );
+        assert!(block_preview(&app).await.token.is_none());
+        assert!(service_routing::ensure_tun_launch_compatible(&*app.data.read().await).is_err());
+        assert_eq!(fs::read(&target).unwrap(), valid);
+        assert!(path.symlink_metadata().is_ok());
+    }
+}
+
 #[tokio::test]
 async fn service_routing_corrupt_store_cannot_reconcile_as_empty() {
     let (_tmp, paths, _app) = open();
@@ -305,6 +336,13 @@ async fn service_routing_refresh_crash_restores_source_and_approval_together() {
     vault::begin_refresh(&paths, &profile.id).unwrap();
     fs::write(&raw, b"partial").unwrap();
     fs::write(&paths.service_routes_file, b"partial").unwrap();
+    #[cfg(unix)]
+    let replaced = {
+        let target = paths.root.join("outside.json");
+        fs::rename(&paths.service_routes_file, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &paths.service_routes_file).unwrap();
+        target
+    };
     for _ in 0..2 {
         let reopened = Orchestrator::open_with_paths(paths.clone()).unwrap();
         assert_eq!(
@@ -317,6 +355,8 @@ async fn service_routing_refresh_crash_restores_source_and_approval_together() {
         );
         assert_eq!(fs::read(&raw).unwrap(), before);
         assert_eq!(fs::read(&paths.service_routes_file).unwrap(), approved);
+        #[cfg(unix)]
+        assert_eq!(fs::read(&replaced).unwrap(), b"partial");
     }
 }
 

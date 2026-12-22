@@ -232,7 +232,7 @@ impl Layout {
     }
 
     pub fn is_internal(&self, tag: &str) -> bool {
-        self.internal.contains(tag) || crate::service_routing::is_service_outbound_tag(tag)
+        self.internal.contains(tag) || crate::service_routing::is_generated_alias(tag)
     }
 
     pub fn has_automatic(&self, tag: &str) -> bool {

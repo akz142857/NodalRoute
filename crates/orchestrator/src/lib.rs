@@ -411,7 +411,7 @@ impl Orchestrator {
         let (link_epoch_tx, _) = watch::channel(0u64);
         let data = OrchestratorData {
             exit: exit_protection::State::load(&paths)?,
-            service_routing: service_routing::State::load(&paths)?,
+            service_routing: service_routing::State::load(&paths),
             paths,
             state: VaultState {
                 profiles,
@@ -746,35 +746,45 @@ impl Orchestrator {
         .map_err(|e| RouteError::new(FailureStage::KernelPreflight, e.to_string()))?;
 
         let tun_status = tokio::task::spawn_blocking(inspect.clone()).await.ok();
-        // An existing privileged session belongs to a different approved plan.
-        // Do not attach a controller, resume a proxy lease or restore the ledger
-        // until ownership is clear. In particular, a missing pid is not enough.
-        {
+        // A quarantined service store cannot authorize a launch. It must not
+        // displace a separately verified legacy session either. Preserve the
+        // proxy ledger unless that session really answers on both listeners.
+        let unresolved_tun = tun_status.as_ref().is_none_or(|state| {
+            state.running_pid.is_some() || !state.active_utun.is_empty()
+        });
+        let (conflict, needs_proof) = {
+            let data = self.data.read().await;
+            let protected = unresolved_tun || data.service_routing.kill_switch_active();
+            (
+                protected && (!data.service_routing.can_probe_ordinary_tun()
+                    || data.has_saved_service_tun()),
+                protected && data.service_routing.recovery_required,
+            )
+        };
+        let recovered = if conflict {
+            None
+        } else {
+            self.recover_tun(tun_status, tun_stack).await
+        };
+        if conflict || (needs_proof && !recovered.as_ref().is_some_and(|tun| {
+            tun.controller.is_some() && tun.plan.is_some()
+        })) {
             let mut data = self.data.write().await;
-            let unresolved_tun = tun_status.as_ref().is_none_or(|state| {
-                state.running_pid.is_some() || !state.active_utun.is_empty()
-            });
-            if (unresolved_tun || data.service_routing.kill_switch_active())
-                && (data.service_routing.is_blocked_for_tun_or_protection()
-                    || data.has_saved_service_tun())
-            {
-                // A blocked launch must not replay these requests on a later boot.
-                let _ = launch::take_session(&data);
-                let _ = app_update::take_session(&data);
-                if unresolved_tun {
-                    data.snapshot.tun = TunState::ResidualDetected {
-                        detail: "已检测到未核实的 TUN 会话，服务路由未接管。".into(),
-                    };
-                }
-                data.launch_session_live = false;
-                data.snapshot.last_error = Some(RouteError::new(
-                    FailureStage::KernelPreflight,
-                    "服务路由与现有 TUN 或断线保护不兼容，已暂停自动接管。原系统限制保持不变。",
-                ).with_code("protection_conflict"));
-                return Ok(self.publish_locked(&mut data));
+            // A blocked launch must not replay these requests on a later boot.
+            let _ = launch::take_session(&data);
+            let _ = app_update::take_session(&data);
+            if unresolved_tun {
+                data.snapshot.tun = TunState::ResidualDetected {
+                    detail: "已检测到未核实的 TUN 会话，服务路由未接管。".into(),
+                };
             }
+            data.launch_session_live = false;
+            data.snapshot.last_error = Some(RouteError::new(
+                FailureStage::KernelPreflight,
+                "服务路由与现有 TUN 或断线保护不兼容，已暂停自动接管。原系统限制保持不变。",
+            ).with_code("protection_conflict"));
+            return Ok(self.publish_locked(&mut data));
         }
-        let recovered = self.recover_tun(tun_status, tun_stack).await;
         let verified_port = recovered.as_ref().and_then(|tun| match tun.state {
             TunState::Active { mixed_port, .. } if tun.controller.is_some() => mixed_port,
             _ => None,

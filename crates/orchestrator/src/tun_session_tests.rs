@@ -70,7 +70,16 @@ async fn orphan_service_tun_preserves_proxy_lease_and_consumes_resume_requests()
     let proxy = services.0.lock().unwrap().clone();
     let resume = paths.root.join("launch-session.json");
     let update = paths.root.join("update-session.json");
-    for pid in [Some(41), None] {
+    for (pid, damaged) in [(Some(41), false), (None, false), (Some(41), true)] {
+        if damaged {
+            // A plain saved document without a verifiable controller does
+            // not justify restoring the ledger while policy is unknown.
+            vault::save_json_atomic(&cfg, &json!({"route":{"rules":[]}})).unwrap();
+            std::fs::write(&paths.service_routes_file, b"{broken").unwrap();
+            app = Orchestrator::open_with_paths(paths.clone()).unwrap();
+            app.proxy_backend = services.clone();
+            app.data.write().await.service_routing.kill_switch_override = Some(true);
+        }
         vault::save_json_atomic(&resume, &json!(null)).unwrap();
         vault::save_json_atomic(&update, &json!(null)).unwrap();
         let snap = app
@@ -87,12 +96,161 @@ async fn orphan_service_tun_preserves_proxy_lease_and_consumes_resume_requests()
         assert_eq!(*services.0.lock().unwrap(), proxy);
         assert_eq!(std::fs::read(&paths.recovery_ledger).unwrap(), lease);
         assert!(matches!(snap.tun, TunState::ResidualDetected { .. }));
+        assert!(app.data.read().await.automatic_tun_stop_pid().is_none());
         assert_eq!(
             snap.last_error.unwrap().code.as_deref(),
             Some("protection_conflict")
         );
         assert!(!resume.exists() && !update.exists());
     }
+}
+
+// Exercise the real startup path with a private saved plan, an authenticated
+// loopback controller and a fake macOS proxy backend. No launchd or PF writes.
+async fn resume_ordinary_tun(tag: &str, broken_store: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = VaultPaths::from_root(dir.path().into()).unwrap();
+    let app = Orchestrator::open_with_paths(paths.clone()).unwrap();
+    let outbound = json!({"type":"http","tag":tag,"server":"127.0.0.1","server_port":8080});
+    let mut doc = json!({"outbounds":[outbound],"route":{"final":tag,"rules":[]}});
+    let profile = app
+        .import_profile_text("legacy".into(), doc.to_string(), None)
+        .await
+        .unwrap();
+    let api = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mixed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = mixed.local_addr().unwrap().port();
+    let secret = generate_session_secret();
+    doc["inbounds"] = json!([{"type":"tun","stack":"mixed"},{"type":"mixed","listen_port":port}]);
+    doc["experimental"] = json!({"clash_api":{"external_controller":api.local_addr().unwrap().to_string(),
+        "secret":secret,"default_mode":"global"}});
+    let policy = app.data.read().await.exit.policy.clone();
+    Plan::prepare(&doc, policy, true).install(&mut doc).unwrap();
+    vault::save_json_atomic(
+        &paths.run_dir.join(format!("{}.tun.json", profile.id)),
+        &doc,
+    )
+    .unwrap();
+    let services = Arc::new(Services(StdMutex::new(NetworkServiceProxy {
+        service_id: "test".into(),
+        service_name: "Wi-Fi".into(),
+        is_active: true,
+        ..Default::default()
+    })));
+    SystemProxyController::new(services.clone())
+        .enable_system_proxy(&paths.recovery_ledger, &["Wi-Fi".into()], port)
+        .unwrap();
+    let ledger = std::fs::read(&paths.recovery_ledger).unwrap();
+    if broken_store {
+        std::fs::write(&paths.service_routes_file, b"{broken").unwrap();
+    }
+    let mut reopened = Orchestrator::open_with_paths(paths.clone()).unwrap();
+    reopened.proxy_backend = services.clone();
+    reopened
+        .data
+        .write()
+        .await
+        .service_routing
+        .kill_switch_override = Some(true);
+    let probe = tokio::spawn(async move {
+        let (mut socket, _) = api.accept().await.unwrap();
+        let mut headers = Vec::new();
+        while !headers.ends_with(b"\r\n\r\n") && headers.len() < 8192 {
+            headers.push(socket.read_u8().await.unwrap());
+        }
+        let headers = String::from_utf8(headers).unwrap();
+        assert!(headers.starts_with("GET /configs "));
+        assert!(headers.contains(&format!("Bearer {secret}")));
+        socket.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 17\r\n\r\n{\"mode\":\"global\"}").await.unwrap();
+        let (mut socket, _) = mixed.accept().await.unwrap();
+        let mut greeting = [0; 3];
+        socket.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting, [5, 1, 0]);
+        socket.write_all(&[5, 0]).await.unwrap();
+    });
+    let snap = reopened
+        .initialize_with_tun(|| TunComponentStatus {
+            provider: "fixture".into(),
+            installed: true,
+            plist_path: String::new(),
+            running_pid: Some(41),
+            active_utun: vec!["utun-test".into()],
+            verified_binary_path: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        snap.tun_proxy_ready && snap.traffic_routed,
+        "{:?}",
+        snap.last_error
+    );
+    probe.await.unwrap();
+    assert!(
+        matches!(snap.system_proxy, SystemProxyState::Active { mixed_port, .. } if mixed_port == port)
+    );
+    assert!(services.0.lock().unwrap().http_enabled);
+    assert_eq!(std::fs::read(&paths.recovery_ledger).unwrap(), ledger);
+    let data = reopened.data.read().await;
+    assert!(data.exit.tun.is_some() && data.exit.tun_client.is_some());
+    assert_eq!(data.service_routing.recovery_required, broken_store);
+    assert!(data.service_routing.applied_plan.is_none());
+    if broken_store {
+        assert!(service_routing::ensure_tun_launch_compatible(&data).is_err());
+        assert_eq!(
+            std::fs::read(&paths.service_routes_file).unwrap(),
+            b"{broken"
+        );
+        #[cfg(target_os = "macos")]
+        {
+            use tun_provider::protection::{Mode, Options, Policy};
+            let links = data.exit.tun.as_ref().unwrap().link_paths.clone();
+            drop(data);
+            let policy = Policy {
+                mode: Mode::Node,
+                region: None,
+                members: vec![],
+                lan_count: 0,
+                pause_recovery: false,
+                tailscale: false,
+            };
+            let live = serde_json::from_value(json!({"groups":[],"nodes":{}})).unwrap();
+            // Only the service-specific gate is transparent for this verified
+            // ordinary session. The independent PF peer check remains mandatory.
+            reopened
+                .check_service_scope(&policy, &links, &live)
+                .await
+                .unwrap();
+            reopened
+                .data
+                .write()
+                .await
+                .service_routing
+                .kill_switch_override = Some(false);
+            let err = reopened
+                .protection_preview(Options::default())
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(err.code.as_deref(), Some("protection_conflict"));
+            reopened.data.write().await.exit.owned_tun_pid = Some(99);
+            assert!(
+                reopened
+                    .check_service_scope(&policy, &links, &live)
+                    .await
+                    .is_err()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn legacy_prefix_resumes_ordinary_tun_and_proxy() {
+    resume_ordinary_tun("__nr_svc_legacy", false).await;
+}
+
+#[tokio::test]
+async fn damaged_service_store_does_not_displace_existing_ordinary_tun() {
+    resume_ordinary_tun("ordinary", true).await;
 }
 
 impl SystemProxyBackend for Services {

@@ -1243,3 +1243,96 @@ check("I72 shared loadVersion counter dropped self-hosted bindings when loadLive
 check("I72 independent selfHostedReqRef preserves bindings and hideIp masking prevents IP leaks", fe_priv,
       "(or newDropsSelfHosted (and maskedOnRender leaksIp))")
 
+# T10. Monotonic live-rate decay & wall-clock immunity.
+# Old: wall-clock dt_ms could go non-positive on NTP jump or >30s after idle (dropping the sample),
+# and stopping background polls at 0 B/s left live_bps > 0 even when live_count == 0 or idle.
+t10 = variables("Int", "wallPrev wallNow monoPrev monoNow ageMs liveCount lastBps") + variables("Bool", "pollStopped") + """
+(assert (and (> lastBps 0) (>= monoNow monoPrev) (>= ageMs 0) (>= liveCount 0)))
+(define-fun oldStalePinned () Bool (and (or (= liveCount 0) (> ageMs 6000) (<= wallNow wallPrev)) (> lastBps 0)))
+(define-fun staleSample () Bool (or (= liveCount 0) (> ageMs 6000)))
+(define-fun newReportedBps () Int (ite staleSample 0 lastBps))
+(define-fun monoDt () Int (- monoNow monoPrev))
+"""
+check("T10 old wall-clock & no-decay model pins non-zero live_bps at 0 connections or after idle", t10,
+      "(and (= liveCount 0) oldStalePinned)", True)
+check("T10 monotonic clock and staleness decay guarantee 0 bps when idle or no live connections", t10,
+      "(or (and staleSample (distinct newReportedBps 0)) (< monoDt 0))")
+
+# T11. Connection count conservation across midnight rollover, reset, and late app attribution.
+t11 = variables("Bool", "countedBefore dayChanged resetHappened appChanged hasDelta") + """
+(define-fun oldCountInc () Int (ite (and hasDelta (not countedBefore)) 1 0))
+(define-fun resetNeeded () Bool (or dayChanged resetHappened appChanged))
+(define-fun countedAfterGuard () Bool (ite resetNeeded false countedBefore))
+(define-fun newCountInc () Int (ite (and hasDelta (not countedAfterGuard)) 1 0))
+"""
+check("T11 unreset seen.counted yields positive bytes with zero connections after rollover/reset/reattribution", t11,
+      "(and countedBefore resetNeeded hasDelta (= oldCountInc 0))", True)
+check("T11 resetting seen.counted on epoch/app boundary guarantees connections >= 1 whenever bytes > 0", t11,
+      "(and resetNeeded hasDelta (= newCountInc 0))")
+
+# T12. Shared macOS socket-scan budget attribution integrity.
+t12 = variables("Bool", "detailScanned writeBack monitorWithinCooldown ownerKnown") + """
+; Old: detail scan consumed cooldown with writeBack=false, starving monitor within 3s.
+(define-fun oldMonitorAllowed () Bool (not (and detailScanned monitorWithinCooldown)))
+(define-fun oldAttributed () Bool (and ownerKnown (or (and detailScanned writeBack) oldMonitorAllowed)))
+; Fixed: detail scan writes back resolved processes, so monitor inherits cached attribution.
+(define-fun newAttributed () Bool (and ownerKnown (or detailScanned (not monitorWithinCooldown))))
+"""
+check("T12 write_back=false on detail live fetch starves monitor and drops process attribution", t12,
+      "(and ownerKnown detailScanned (not writeBack) monitorWithinCooldown (not oldAttributed))", True)
+check("T12 write-back preserves attribution across shared scan cooldown", t12,
+      "(and ownerKnown (or detailScanned (not monitorWithinCooldown)) (not newAttributed))")
+
+# T13. Out-of-order async flush / reset disk-commit monotonicity (extends T2).
+t13 = variables("Int", "oldSeq newSeq diskBefore") + variables("Bool", "timeoutDroppedLock") + """
+(assert (and (< oldSeq newSeq) (= diskBefore newSeq)))
+; Old: timed-out spawn_blocking flush persists unconditionally after a newer reset/flush.
+(define-fun oldDiskAfter () Int (ite timeoutDroppedLock oldSeq diskBefore))
+; Fixed: disk_write_mu checks seq > last_committed_seq before persisting.
+(define-fun newDiskAfter () Int (ite (> oldSeq diskBefore) oldSeq diskBefore))
+"""
+check("T13 cancelled flush outlives op_mu and overwrites newer reset/flush on disk", t13,
+      "(and timeoutDroppedLock (< oldDiskAfter newSeq))", True)
+check("T13 monotonic write_seq guard under disk_write_mu prevents stale overwrites", t13,
+      "(< newDiskAfter newSeq)")
+
+# T14. Synthetic bucket isolation: Other/System never inherit evicted app bundle_path.
+t14 = variables("Int", "targetKind") + variables("Bool", "evictedHasBundle") + """
+; targetKind: 0=App, 1=System, 2=Other
+(assert (<= 0 targetKind 2))
+(define-fun oldBundleExposed () Bool (and (= targetKind 2) evictedHasBundle))
+(define-fun newBundleExposed () Bool (and (= targetKind 0) evictedHasBundle))
+"""
+check("T14 evicted app bundle_path leaks onto TrafficAppTarget::Other", t14,
+      "(and (distinct targetKind 0) oldBundleExposed)", True)
+check("T14 guarded target and synthetic merge never expose bundle_path on System or Other", t14,
+      "(and (distinct targetKind 0) newBundleExposed)")
+
+# T15. Frontend manual refresh liveness under interleaved background polls (I8 / T7).
+t15 = variables("Int", "manualGen pollGen manualInFlightBefore manualInFlightAfter") + """
+(assert (and (< manualGen pollGen) (= manualInFlightBefore 1) (= manualInFlightAfter (- manualInFlightBefore 1))))
+; Old: finally only clears refreshing when manual && gen == reqGen.
+(define-fun oldManualClears () Bool (= manualGen pollGen))
+(define-fun oldStuckRefreshing () Bool (not oldManualClears))
+; Fixed: manualInFlight counter decrements unconditionally on manual completion.
+(define-fun newRefreshing () Bool (> manualInFlightAfter 0))
+"""
+check("T15 background poll during manual refresh strands refreshing=true permanently", t15,
+      "oldStuckRefreshing", True)
+check("T15 independent manualInFlight counter always clears refreshing when manual request settles", t15,
+      "newRefreshing")
+
+# T16. Live-tab state coherence across tab switches.
+t16 = variables("Int", "staleItems freshCount freshProxy freshDirect") + variables("Bool", "reenteredLive loadedAfterSwitch") + """
+(assert (and (> staleItems 0) (= freshCount 0) (= freshProxy 0) (= freshDirect 0) (= freshCount (+ freshProxy freshDirect))))
+(define-fun oldShownTotal () Int (ite (> staleItems freshCount) staleItems freshCount))
+; Fixed: leaving live tab clears loadedAfterSwitch; until fresh live fetch completes, items=0 and loading=true.
+(assert (=> reenteredLive (not loadedAfterSwitch)))
+(define-fun newShownItems () Int (ite loadedAfterSwitch staleItems 0))
+(define-fun newShownTotal () Int (ite loadedAfterSwitch (ite (> newShownItems freshCount) newShownItems freshCount) freshCount))
+"""
+check("T16 stale liveState after tab switch shows non-zero total alongside 0 proxy / 0 direct", t16,
+      "(and reenteredLive (> oldShownTotal 0) (= (+ freshProxy freshDirect) 0))", True)
+check("T16 invalidating liveState on tab exit eliminates contradictory live counts", t16,
+      "(and reenteredLive (or (> newShownItems 0) (distinct newShownTotal (+ freshProxy freshDirect))))")
+

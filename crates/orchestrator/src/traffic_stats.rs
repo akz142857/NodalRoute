@@ -21,13 +21,14 @@ use crate::{Orchestrator, vault};
 
 const SCHEMA_VERSION: u32 = 2;
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
+const LIVE_STALE_AFTER: Duration = Duration::from_secs(7);
+const REFRESH_COOLDOWN: Duration = Duration::from_secs(1);
 const FLUSH_INTERVAL: Duration = Duration::from_secs(30);
 const POLL_TIMEOUT: Duration = Duration::from_millis(1200);
 const FAST_CAPTURE_TIMEOUT: Duration = Duration::from_millis(250);
 const EXIT_FLUSH_TIMEOUT: Duration = Duration::from_millis(400);
 
 const MAX_DAILY_RETENTION: usize = 30;
-const MAX_LIFETIME_APPS: usize = 200;
 const MAX_DAILY_APPS: usize = 100;
 const MAX_DAILY_APP_HOSTS: usize = 32;
 const MAX_DAILY_APP_OUTBOUNDS: usize = 16;
@@ -248,16 +249,18 @@ impl StoredDimMap {
         download: u64,
         meta: &AppDeltaMeta<'_>,
         max: usize,
-    ) -> bool {
+    ) {
         if let Some(slot) = self.top.get_mut(key) {
             slot.add_delta(upload, download, meta);
-            return false;
+            return;
         }
         self.top
             .entry(key.to_owned())
             .or_default()
             .add_delta(upload, download, meta);
-        self.top.len() > max
+        if self.top.len() > max {
+            self.cap(max);
+        }
     }
 
     fn merge_from(&mut self, src: &StoredDimMap) {
@@ -279,12 +282,28 @@ impl StoredDimMap {
         if self.top.len() <= max {
             return false;
         }
+        // Fast path: 99.9% of steady-state caps evict a single smallest entry with zero Vec/sort allocs.
+        if self.top.len() == max + 1 {
+            if let Some(victim) = self
+                .top
+                .iter()
+                .min_by(|a, b| a.1.total_bytes().cmp(&b.1.total_bytes()).then_with(|| b.0.cmp(a.0)))
+                .map(|(k, _)| k.clone())
+                && let Some(removed) = self.top.remove(&victim)
+            {
+                self.other.merge_from(&removed);
+            }
+            return true;
+        }
         let mut ranked: Vec<(String, u64)> = self
             .top
             .iter()
             .map(|(k, v)| (k.clone(), v.total_bytes()))
             .collect();
-        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let cmp = |a: &(String, u64), b: &(String, u64)| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+        if max > 0 {
+            ranked.select_nth_unstable_by(max - 1, cmp);
+        }
         for (key, _) in ranked.into_iter().skip(max) {
             if let Some(removed) = self.top.remove(&key) {
                 self.other.merge_from(&removed);
@@ -368,7 +387,7 @@ impl StoredAppTotals {
         download: u64,
         meta: &AppDeltaMeta<'_>,
         detailed: bool,
-    ) -> bool {
+    ) {
         if self.bundle_path.is_none()
             && let Some(bp) = meta.bundle_path
         {
@@ -391,25 +410,27 @@ impl StoredAppTotals {
             None => {}
         }
         if !detailed {
-            return false;
+            return;
         }
         if meta.local_hour < 24 {
             let slot = self.hourly.entry(meta.local_hour).or_default();
             slot.upload = slot.upload.saturating_add(upload);
             slot.download = slot.download.saturating_add(download);
         }
-        let mut overflowed = false;
-        for (map, key, max) in [
-            (&mut self.hosts, meta.host, MAX_DAILY_APP_HOSTS),
-            (&mut self.outbounds, meta.outbound, MAX_DAILY_APP_OUTBOUNDS),
-            (&mut self.rules, meta.rule, MAX_DAILY_APP_RULES),
-            (&mut self.processes, meta.process_label, MAX_DAILY_APP_PROCESSES),
-        ] {
-            if let Some(k) = key {
-                overflowed |= map.add_delta(k, upload, download, meta, max);
-            }
+        if let Some(k) = meta.host {
+            self.hosts.add_delta(k, upload, download, meta, MAX_DAILY_APP_HOSTS);
         }
-        overflowed
+        if let Some(k) = meta.outbound {
+            self.outbounds
+                .add_delta(k, upload, download, meta, MAX_DAILY_APP_OUTBOUNDS);
+        }
+        if let Some(k) = meta.rule {
+            self.rules.add_delta(k, upload, download, meta, MAX_DAILY_APP_RULES);
+        }
+        if let Some(k) = meta.process_label {
+            self.processes
+                .add_delta(k, upload, download, meta, MAX_DAILY_APP_PROCESSES);
+        }
     }
 
     fn merge_summary_from(&mut self, other: &StoredAppTotals) {
@@ -493,19 +514,22 @@ impl StoredAppGroup {
         download: u64,
         meta: &AppDeltaMeta<'_>,
         detailed: bool,
-    ) -> bool {
+    ) {
         match app {
             Some(name) => {
                 if let Some(slot) = self.named.get_mut(name) {
-                    slot.add_delta(upload, download, meta, detailed)
+                    slot.add_delta(upload, download, meta, detailed);
                 } else {
                     self.named
                         .entry(name.to_owned())
                         .or_default()
-                        .add_delta(upload, download, meta, detailed)
+                        .add_delta(upload, download, meta, detailed);
                 }
             }
-            None => self.unknown.add_delta(upload, download, meta, detailed),
+            None => {
+                self.unknown.add_delta(upload, download, meta, detailed);
+                self.unknown.bundle_path = None;
+            }
         }
     }
 
@@ -513,21 +537,42 @@ impl StoredAppGroup {
         if self.named.len() <= max_named {
             return;
         }
-        let mut ranked: Vec<(String, u64)> = self
-            .named
-            .iter()
-            .map(|(k, v)| (k.clone(), v.total_bytes()))
-            .collect();
-        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        for (key, _) in ranked.into_iter().skip(max_named) {
-            if let Some(removed) = self.named.remove(&key) {
+        if self.named.len() == max_named + 1 {
+            if let Some(victim) = self
+                .named
+                .iter()
+                .min_by(|a, b| a.1.total_bytes().cmp(&b.1.total_bytes()).then_with(|| b.0.cmp(a.0)))
+                .map(|(k, _)| k.clone())
+                && let Some(removed) = self.named.remove(&victim)
+            {
                 if detailed {
                     self.other.merge_from(&removed);
                 } else {
                     self.other.merge_summary_from(&removed);
                 }
             }
+        } else {
+            let mut ranked: Vec<(String, u64)> = self
+                .named
+                .iter()
+                .map(|(k, v)| (k.clone(), v.total_bytes()))
+                .collect();
+            let cmp = |a: &(String, u64), b: &(String, u64)| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+            if max_named > 0 {
+                ranked.select_nth_unstable_by(max_named - 1, cmp);
+            }
+            for (key, _) in ranked.into_iter().skip(max_named) {
+                if let Some(removed) = self.named.remove(&key) {
+                    if detailed {
+                        self.other.merge_from(&removed);
+                    } else {
+                        self.other.merge_summary_from(&removed);
+                    }
+                }
+            }
         }
+        // Synthetic `other` bucket must never inherit an evicted app's bundle_path (Invariant T14).
+        self.other.bundle_path = None;
         if detailed {
             self.other.cap_breakdowns();
         }
@@ -537,6 +582,12 @@ impl StoredAppGroup {
         let mut changed = false;
         for stats in self.named.values_mut() {
             changed |= stats.cap_breakdowns();
+        }
+        if self.unknown.bundle_path.take().is_some() {
+            changed = true;
+        }
+        if self.other.bundle_path.take().is_some() {
+            changed = true;
         }
         changed |= self.unknown.cap_breakdowns();
         changed |= self.other.cap_breakdowns();
@@ -552,11 +603,31 @@ impl StoredAppGroup {
         changed |= self.other.clear_hourly();
         changed
     }
+}
 
-    fn clear(&mut self) {
-        self.named.clear();
-        self.unknown = StoredAppTotals::default();
-        self.other = StoredAppTotals::default();
+mod serde_arc_daily {
+    use super::StoredDailyBucket;
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    pub fn serialize<S: Serializer>(
+        map: &BTreeMap<String, Arc<StoredDailyBucket>>,
+        ser: S,
+    ) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut m = ser.serialize_map(Some(map.len()))?;
+        for (k, v) in map {
+            m.serialize_entry(k, v.as_ref())?;
+        }
+        m.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        de: D,
+    ) -> Result<BTreeMap<String, Arc<StoredDailyBucket>>, D::Error> {
+        let raw = BTreeMap::<String, StoredDailyBucket>::deserialize(de)?;
+        Ok(raw.into_iter().map(|(k, v)| (k, Arc::new(v))).collect())
     }
 }
 
@@ -568,6 +639,8 @@ struct StoredDailyBucket {
     download: u64,
     #[serde(default)]
     apps: StoredAppGroup,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    unattributed_hourly: BTreeMap<u8, TrafficTotals>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -580,26 +653,12 @@ struct PersistedTrafficLedger {
     first_recorded_at: Option<String>,
     #[serde(default)]
     updated_at: Option<String>,
-    #[serde(default)]
-    daily: BTreeMap<String, StoredDailyBucket>,
-    #[serde(default)]
+    #[serde(default, with = "serde_arc_daily")]
+    daily: BTreeMap<String, Arc<StoredDailyBucket>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     monthly: BTreeMap<String, TrafficTotals>,
     #[serde(default)]
-    lifetime_apps: StoredAppGroup,
-    #[serde(default)]
     last_session: Option<SessionHighWater>,
-}
-
-impl PersistedTrafficLedger {
-    fn clear_stats_keep_session(&mut self) {
-        self.version = SCHEMA_VERSION;
-        self.lifetime = TrafficTotals::default();
-        self.first_recorded_at = None;
-        self.updated_at = None;
-        self.daily.clear();
-        self.monthly.clear();
-        self.lifetime_apps.clear();
-    }
 }
 
 /// Parsed, immutable per-connection metadata cached on `SeenConnection` so
@@ -663,13 +722,45 @@ struct AppDetailCache {
     base: Arc<TrafficAppDetailSnapshot>,
 }
 
+/// Immutable past-days aggregate (`date < today`) invalidated only by compaction or reset.
+/// Folding `today` on top turns every 3s active-traffic tick into an O(1-day) operation.
+struct PastDetailAggregate {
+    past_version: u64,
+    today: NaiveDate,
+    target: TrafficAppTarget,
+    range: TrafficRange,
+    last_30d: TrafficTotals,
+    active_days_30d: usize,
+    daily_past: HashMap<String, TrafficChartPoint>,
+    period_total_bytes: u64,
+    range_app: StoredAppTotals,
+    range_unattr_up: u64,
+    range_unattr_down: u64,
+    bundle_path: Option<String>,
+    range_named_totals: HashMap<String, u64>,
+    range_system_total: u64,
+    range_other_total: u64,
+}
+
+#[cfg(target_os = "macos")]
+type PidPathMap = HashMap<u32, (u64, u64, String)>;
+#[cfg(target_os = "macos")]
+type ResolvedPidEntry = (u32, Option<(u64, u64)>, String);
+
+struct IngestClock {
+    today: NaiveDate,
+    local_hour: u8,
+    now: DateTime<Utc>,
+    mono_now: Option<Instant>,
+}
+
 #[cfg(target_os = "macos")]
 #[derive(Default)]
 struct ProcLookupCache {
     last_scan: Option<Instant>,
     mru_pids: VecDeque<u32>,
     /// `(start_sec, start_usec, path)` validated against process start time to prevent PID-reuse aliasing.
-    paths: HashMap<u32, (u64, u64, String)>,
+    paths: PidPathMap,
     path_order: VecDeque<u32>,
 }
 
@@ -685,28 +776,17 @@ impl ProcLookupCache {
         }
     }
 
-    fn resolve_path(&mut self, pid: u32) -> String {
-        if let Some((sec, usec)) = macos_proc::process_start_time(pid) {
-            if let Some((c_sec, c_usec, path)) = self.paths.get(&pid)
-                && *c_sec == sec
-                && *c_usec == usec
-            {
-                return path.clone();
+    fn insert_path(&mut self, pid: u32, sec: u64, usec: u64, path: String) {
+        if !self.paths.contains_key(&pid) {
+            while self.paths.len() >= MAX_PID_PATH_CACHE {
+                let Some(oldest) = self.path_order.pop_front() else {
+                    break;
+                };
+                self.paths.remove(&oldest);
             }
-            let path = macos_proc::pid_path(pid);
-            if !self.paths.contains_key(&pid) {
-                while self.paths.len() >= MAX_PID_PATH_CACHE {
-                    let Some(oldest) = self.path_order.pop_front() else {
-                        break;
-                    };
-                    self.paths.remove(&oldest);
-                }
-                self.path_order.push_back(pid);
-            }
-            self.paths.insert(pid, (sec, usec, path.clone()));
-            return path;
+            self.path_order.push_back(pid);
         }
-        macos_proc::pid_path(pid)
+        self.paths.insert(pid, (sec, usec, path));
     }
 }
 
@@ -726,15 +806,19 @@ struct TrackerInner {
     ledger: PersistedTrafficLedger,
     session: TrafficTotals,
     seen_conns: HashMap<String, SeenConnection>,
+    /// O(1) incremental `(proxy_count, direct_count)` per app derived from `seen_conns`.
+    live_counts: HashMap<Option<String>, (usize, usize)>,
     live_history: VecDeque<LiveSpeedSample>,
-    last_ingest_ms: Option<i64>,
+    last_ingest_at: Option<Instant>,
     seen_gen: u64,
     active_session: Option<ActiveSession>,
     ephemeral_session: Option<(EphemeralKey, u64)>,
     last_compacted_day: Option<NaiveDate>,
     version: u64,
+    past_version: u64,
     cache: Option<SnapshotCache>,
     detail_cache: Option<AppDetailCache>,
+    past_detail_cache: Option<PastDetailAggregate>,
     dirty: bool,
     last_flush: Instant,
     last_sample: Option<Instant>,
@@ -748,14 +832,39 @@ impl TrackerInner {
         self.cache = None;
         self.detail_cache = None;
     }
+
+    fn bump_past_version(&mut self) {
+        self.past_version = self.past_version.wrapping_add(1);
+        self.past_detail_cache = None;
+        self.bump_version();
+    }
+
+    fn rebuild_live_counts(&mut self) {
+        self.live_counts.clear();
+        for seen in self.seen_conns.values() {
+            let entry = self
+                .live_counts
+                .entry(seen.meta.app_name.clone())
+                .or_insert((0, 0));
+            if seen.direct {
+                entry.1 += 1;
+            } else {
+                entry.0 += 1;
+            }
+        }
+    }
 }
 
 /// Serialized traffic ledger coordinator:
 /// - `op_mu` strictly serializes `sample`, `flush`, and `reset` transitions (Invariants T1–T3).
+/// - `write_seq` + `disk_write_mu` prevent timed-out background flushes from overwriting newer
+///   commits (Invariant T13).
 /// - `inner` holds in-memory state + cached snapshots so reads never block on network or disk I/O.
 pub(crate) struct TrafficTracker {
     path: PathBuf,
     op_mu: AsyncMutex<()>,
+    write_seq: AtomicU64,
+    disk_write_mu: Arc<StdMutex<u64>>,
     inner: StdMutex<TrackerInner>,
 }
 
@@ -767,20 +876,25 @@ impl TrafficTracker {
         Arc::new(Self {
             path,
             op_mu: AsyncMutex::new(()),
+            write_seq: AtomicU64::new(0),
+            disk_write_mu: Arc::new(StdMutex::new(0)),
             inner: StdMutex::new(TrackerInner {
                 ledger,
                 session: TrafficTotals::default(),
                 recent_owners: VecDeque::new(),
                 seen_conns: HashMap::new(),
+                live_counts: HashMap::new(),
                 live_history: VecDeque::new(),
-                last_ingest_ms: None,
+                last_ingest_at: None,
                 seen_gen: 0,
                 active_session: None,
                 ephemeral_session: None,
                 last_compacted_day: Some(today),
                 version: 1,
+                past_version: 1,
                 cache: None,
                 detail_cache: None,
+                past_detail_cache: None,
                 dirty: compacted,
                 last_flush: Instant::now(),
                 last_sample: None,
@@ -829,11 +943,27 @@ impl TrafficTracker {
         {
             cached.base.clone()
         } else {
-            let built = Arc::new(build_app_detail_historical(
+            let need_past = !matches!(
+                &inner.past_detail_cache,
+                Some(p) if p.past_version == inner.past_version
+                    && p.today == today
+                    && p.target == target
+                    && p.range == range
+            );
+            if need_past {
+                inner.past_detail_cache = Some(build_past_detail_aggregate(
+                    &inner.ledger,
+                    inner.past_version,
+                    today,
+                    &target,
+                    range,
+                ));
+            }
+            let past = inner.past_detail_cache.as_ref().expect("populated above");
+            let built = Arc::new(finalize_app_detail(
                 &inner.ledger,
-                today,
-                &target,
-                range,
+                past,
+                inner.version,
             ));
             inner.detail_cache = Some(AppDetailCache {
                 version: inner.version,
@@ -845,7 +975,12 @@ impl TrafficTracker {
             built
         };
         let mut out = base.as_ref().clone();
-        attach_live_summary(&mut out, &inner.seen_conns, &inner.live_history);
+        attach_live_summary(
+            &mut out,
+            &inner.live_counts,
+            &inner.live_history,
+            inner.last_ingest_at,
+        );
         out
     }
 
@@ -855,17 +990,32 @@ impl TrafficTracker {
         conns: &[core_model::ConnectionRecord],
     ) {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        attach_live_connections_inner(snap, conns, &inner.seen_conns);
+        let rates_stale = inner
+            .last_ingest_at
+            .is_none_or(|t| t.elapsed() > LIVE_STALE_AFTER);
+        attach_live_connections_inner(snap, conns, &inner.seen_conns, rates_stale);
     }
 
     fn ingest(&self, session_id: &SessionId, snap: &TrafficConnectionsSample, probed: bool) -> bool {
         let local_now = Local::now();
         let today = local_now.date_naive();
         let local_hour = local_now.hour() as u8;
-        let now = Utc::now();
+        let now = local_now.with_timezone(&Utc);
+        let mono_now = Instant::now();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.last_sample = Some(Instant::now());
-        ingest_at(&mut inner, session_id, snap, probed, today, local_hour, now)
+        inner.last_sample = Some(mono_now);
+        ingest_at(
+            &mut inner,
+            session_id,
+            snap,
+            probed,
+            IngestClock {
+                today,
+                local_hour,
+                now,
+                mono_now: Some(mono_now),
+            },
+        )
     }
 
     pub(crate) fn recent_owners(&self) -> Vec<OwnerSample> {
@@ -873,11 +1023,21 @@ impl TrafficTracker {
         inner.recent_owners.iter().cloned().collect()
     }
 
+    fn has_live_activity(&self) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        !inner.seen_conns.is_empty()
+            || inner
+                .live_history
+                .back()
+                .is_some_and(|s| !s.by_app.is_empty())
+    }
+
     fn mark_idle(&self) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.seen_conns.clear();
+        inner.live_counts.clear();
         inner.live_history.clear();
-        inner.last_ingest_ms = None;
+        inner.last_ingest_at = None;
         inner.recent_owners.clear();
         inner.active_session = None;
         inner.ephemeral_session = None;
@@ -902,6 +1062,14 @@ impl TrafficTracker {
             .unwrap_or_else(|e| e.into_inner())
             .last_sample
             .is_none()
+    }
+
+    fn sampled_since(&self, since: Instant, cooldown: Duration) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_sample
+            .is_some_and(|t| t >= since || t.elapsed() < cooldown)
     }
 
     fn should_flush(&self) -> bool {
@@ -933,7 +1101,7 @@ impl TrafficTracker {
     }
 
     #[cfg(target_os = "macos")]
-    fn acquire_proc_scan_slot(&self) -> Option<Vec<u32>> {
+    fn acquire_proc_scan_slot(&self) -> Option<(Vec<u32>, PidPathMap)> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner
             .proc_cache
@@ -943,29 +1111,49 @@ impl TrafficTracker {
             return None;
         }
         inner.proc_cache.last_scan = Some(Instant::now());
-        Some(inner.proc_cache.mru_pids.iter().copied().collect())
+        Some((
+            inner.proc_cache.mru_pids.iter().copied().collect(),
+            inner.proc_cache.paths.clone(),
+        ))
     }
 
     #[cfg(target_os = "macos")]
-    fn resolve_and_cache_pid(&self, pid: u32) -> String {
+    fn commit_resolved_pids(&self, resolved: &[ResolvedPidEntry]) {
+        if resolved.is_empty() {
+            return;
+        }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.proc_cache.record_mru(pid);
-        inner.proc_cache.resolve_path(pid)
+        for (pid, start, path) in resolved {
+            inner.proc_cache.record_mru(*pid);
+            if let Some((sec, usec)) = start {
+                inner.proc_cache.insert_path(*pid, *sec, *usec, path.clone());
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]
     fn write_back_processes<T: ProcessSlot>(&self, items: &mut [T]) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut counts_changed = false;
         for conn in items.iter_mut().take(MAX_SEEN_CONNS) {
             if let Some(seen) = inner.seen_conns.get_mut(conn.conn_id()) {
                 if seen.resolved_process.is_none()
                     && let Some(p) = conn.process_mut().as_ref()
                 {
+                    let prev_app = seen.meta.app_name.clone();
                     seen.resolved_process = Some(p.clone());
                     seen.meta.refresh_process(Some(p.as_str()));
+                    if seen.meta.app_name != prev_app {
+                        // Reset counted so newly attributed app receives connection count (T11).
+                        seen.counted = false;
+                        counts_changed = true;
+                    }
                 }
                 seen.probed = true;
             }
+        }
+        if counts_changed {
+            inner.rebuild_live_counts();
         }
     }
 
@@ -973,16 +1161,6 @@ impl TrafficTracker {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = HashMap::new();
         for app in apps {
-            if let Some(path) = inner
-                .ledger
-                .lifetime_apps
-                .named
-                .get(app)
-                .and_then(|v| v.bundle_path.as_ref())
-            {
-                out.insert(app.clone(), path.clone());
-                continue;
-            }
             for bucket in inner.ledger.daily.values().rev() {
                 if let Some(path) = bucket
                     .apps
@@ -1004,13 +1182,22 @@ impl TrafficTracker {
             if !force && !inner.dirty {
                 return Ok(());
             }
+            // O(30) Arc refcount clone instead of deep-cloning daily BTreeMaps under StdMutex.
             inner.ledger.clone()
         };
+        let seq = self.write_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let path = self.path.clone();
+        let disk_mu = self.disk_write_mu.clone();
         // Serialize and flush off the Tokio worker without holding `self.inner`.
         tokio::task::spawn_blocking(move || {
             let payload = serialize_compact(&snapshot)?;
-            vault::write_bytes_atomic(&path, &payload)
+            let mut committed = disk_mu.lock().unwrap_or_else(|e| e.into_inner());
+            if seq <= *committed {
+                return Ok(());
+            }
+            vault::write_bytes_atomic(&path, &payload)?;
+            *committed = seq;
+            Ok(())
         })
         .await
         .map_err(|e| {
@@ -1025,19 +1212,29 @@ impl TrafficTracker {
         Ok(())
     }
 
-    /// Commits zeroed ledger to disk BEFORE mutating in-memory state (Invariant T2).
+    /// Commits zeroed ledger to disk BEFORE mutating in-memory state (Invariants T2 & T13).
     async fn reset_locked(&self, range: TrafficRange) -> RouteResult<TrafficStatsSnapshot> {
         let candidate = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let mut next = inner.ledger.clone();
-            next.clear_stats_keep_session();
-            next
+            PersistedTrafficLedger {
+                version: SCHEMA_VERSION,
+                last_session: inner.ledger.last_session.clone(),
+                ..Default::default()
+            }
         };
         let to_write = candidate.clone();
+        let seq = self.write_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let path = self.path.clone();
+        let disk_mu = self.disk_write_mu.clone();
         tokio::task::spawn_blocking(move || {
             let payload = serialize_compact(&to_write)?;
-            vault::write_bytes_atomic(&path, &payload)
+            let mut committed = disk_mu.lock().unwrap_or_else(|e| e.into_inner());
+            if seq <= *committed {
+                return Ok(());
+            }
+            vault::write_bytes_atomic(&path, &payload)?;
+            *committed = seq;
+            Ok(())
         })
         .await
         .map_err(|e| {
@@ -1055,9 +1252,13 @@ impl TrafficTracker {
         if let Some(active) = &mut inner.active_session {
             active.sync_app_headroom();
         }
+        // Reset per-connection counted flag so active connections register in the fresh epoch (T11).
+        for seen in inner.seen_conns.values_mut() {
+            seen.counted = false;
+        }
         inner.dirty = false;
         inner.last_flush = Instant::now();
-        inner.bump_version();
+        inner.bump_past_version();
         Ok(build_snapshot(&inner.ledger, &inner.session, today, range))
     }
 }
@@ -1138,10 +1339,14 @@ fn ingest_at(
     session_id: &SessionId,
     snap: &TrafficConnectionsSample,
     probed_fallback: bool,
-    today: NaiveDate,
-    local_hour: u8,
-    now: DateTime<Utc>,
+    clock: IngestClock,
 ) -> bool {
+    let IngestClock {
+        today,
+        local_hour,
+        now,
+        mono_now,
+    } = clock;
     let day_changed = inner.last_compacted_day != Some(today);
     let (mut active, resumed_cold) = match &inner.active_session {
         // Attached to this exact session in memory: reject out-of-order snapshots (T1).
@@ -1163,6 +1368,7 @@ fn ingest_at(
                 }
                 let resumed = hw.upload_total > 0 || hw.download_total > 0;
                 inner.seen_conns.clear();
+                inner.live_counts.clear();
                 (
                     ActiveSession {
                         id: session_id.clone(),
@@ -1178,6 +1384,7 @@ fn ingest_at(
             }
             _ => {
                 inner.seen_conns.clear();
+                inner.live_counts.clear();
                 (
                     ActiveSession {
                         id: session_id.clone(),
@@ -1197,6 +1404,11 @@ fn ingest_at(
     if day_changed {
         compact_ledger(&mut inner.ledger, today);
         inner.last_compacted_day = Some(today);
+        // Reset per-connection counted flag on midnight rollover so long-lived connections register today (T11).
+        for seen in inner.seen_conns.values_mut() {
+            seen.counted = false;
+        }
+        inner.bump_past_version();
     }
 
     let same_session = inner
@@ -1206,15 +1418,23 @@ fn ingest_at(
     if !same_session {
         inner.recent_owners.clear();
         inner.live_history.clear();
-        inner.last_ingest_ms = None;
+        inner.last_ingest_at = None;
     }
     let now_ms = now.timestamp_millis();
-    let dt_ms: Option<u64> = if same_session
-        && let Some(prev_ms) = inner.last_ingest_ms
-        && now_ms > prev_ms
-    {
-        let diff = (now_ms - prev_ms) as u64;
-        (200..=30_000).contains(&diff).then_some(diff)
+    // Compute elapsed dt from monotonic `Instant` in production to prevent NTP wall-clock jumps (T10).
+    let dt_ms: Option<u64> = if same_session {
+        if let (Some(prev), Some(curr)) = (inner.last_ingest_at, mono_now) {
+            let diff = curr.saturating_duration_since(prev).as_millis() as u64;
+            (200..=30_000).contains(&diff).then_some(diff)
+        } else if mono_now.is_none()
+            && let Some(prev_sample) = inner.live_history.back()
+            && now_ms > prev_sample.ts_ms
+        {
+            let diff = (now_ms - prev_sample.ts_ms) as u64;
+            (200..=30_000).contains(&diff).then_some(diff)
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -1227,20 +1447,28 @@ fn ingest_at(
     }
     inner.seen_gen = inner.seen_gen.wrapping_add(1);
     let epoch = inner.seen_gen;
-    let today_key = today.format("%Y-%m-%d").to_string();
+    let today_key = fmt_day(today, 0);
     let mut app_up_delta_sum: u64 = 0;
     let mut app_down_delta_sum: u64 = 0;
-    let mut need_breakdown_cap = false;
     let mut app_deltas: HashMap<Option<String>, (u64, u64)> = HashMap::new();
     let calc_rate = |du: u64, dd: u64| match dt_ms {
         Some(ms) => (du.saturating_mul(1000) / ms, dd.saturating_mul(1000) / ms),
         None => (0, 0),
     };
 
-    // In-place update avoids HashMap reallocation and String clones for live connections.
+    // Hoist today's COW bucket once per tick instead of repeated BTreeMap lookups per connection.
+    let mut today_bucket_touched = false;
+    // Split borrow: borrow `seen_conns`, `recent_owners`, and `ledger` independently.
+    let TrackerInner {
+        seen_conns,
+        recent_owners,
+        ledger,
+        ..
+    } = inner;
+
     for conn in snap.connections.iter().take(MAX_SEEN_CONNS) {
         let incoming_proc = conn.process.as_deref().filter(|s| !s.is_empty());
-        let previous = inner.seen_conns.get_mut(&conn.id);
+        let previous = seen_conns.get_mut(&conn.id);
         if let Some(process) = incoming_proc
             && conn.is_tcp == Some(true)
             && conn.source_port != 0
@@ -1252,10 +1480,10 @@ fn ingest_at(
         {
             let label = sanitize_label(name);
             if !label.is_empty() {
-                if inner.recent_owners.len() >= 2048 {
-                    inner.recent_owners.pop_front();
+                if recent_owners.len() >= 2048 {
+                    recent_owners.pop_front();
                 }
-                inner.recent_owners.push_back((
+                recent_owners.push_back((
                     std::net::SocketAddr::new(ip, conn.source_port),
                     now.timestamp(),
                     label,
@@ -1268,13 +1496,17 @@ fn ingest_at(
             if let Some(p) = incoming_proc
                 && seen.resolved_process.as_deref() != Some(p)
             {
+                let prev_app = seen.meta.app_name.clone();
                 seen.resolved_process = Some(p.to_owned());
                 seen.meta.refresh_process(Some(p));
+                if seen.meta.app_name != prev_app {
+                    seen.counted = false;
+                }
             }
             seen.probed |= probed_fallback || seen.resolved_process.is_some();
             if resumed_cold {
-                seen.upload = conn.upload;
-                seen.download = conn.download;
+                seen.upload = seen.upload.max(conn.upload);
+                seen.download = seen.download.max(conn.download);
                 seen.up_bps = 0;
                 seen.down_bps = 0;
                 seen.counted = true;
@@ -1282,8 +1514,8 @@ fn ingest_at(
             }
             let du = conn.upload.saturating_sub(seen.upload);
             let dd = conn.download.saturating_sub(seen.download);
-            seen.upload = conn.upload;
-            seen.download = conn.download;
+            seen.upload = seen.upload.max(conn.upload);
+            seen.download = seen.download.max(conn.download);
             if du == 0 && dd == 0 {
                 seen.up_bps = 0;
                 seen.down_bps = 0;
@@ -1305,7 +1537,7 @@ fn ingest_at(
             } else {
                 (0, 0)
             };
-            let seen_ref = inner.seen_conns.entry(conn.id.clone()).or_insert(SeenConnection {
+            let seen_ref = seen_conns.entry(conn.id.clone()).or_insert(SeenConnection {
                 upload: conn.upload,
                 download: conn.download,
                 up_bps,
@@ -1336,14 +1568,22 @@ fn ingest_at(
             rule: seen_ref.meta.rule.as_deref(),
             process_label: seen_ref.meta.proc_label.as_deref(),
         };
-        need_breakdown_cap |= record_app_delta(
-            &mut inner.ledger,
-            &today_key,
+        let day_arc = if let Some(existing) = ledger.daily.get_mut(&today_key) {
+            existing
+        } else {
+            ledger
+                .daily
+                .entry(today_key.clone())
+                .or_insert_with(|| Arc::new(StoredDailyBucket::default()))
+        };
+        Arc::make_mut(day_arc).apps.add_delta(
             seen_ref.meta.app_name.as_deref(),
             d_up,
             d_down,
             &meta,
+            true,
         );
+        today_bucket_touched = true;
         if let Some(entry) = app_deltas.get_mut(&seen_ref.meta.app_name) {
             entry.0 = entry.0.saturating_add(d_up);
             entry.1 = entry.1.saturating_add(d_down);
@@ -1361,29 +1601,7 @@ fn ingest_at(
         }
     }
     inner.seen_conns.retain(|_, v| v.epoch == epoch);
-
-    // Record compact per-app throughput sample (empty Vec when idle -> zero heap allocation).
-    if dt_ms.is_some() || inner.live_history.is_empty() {
-        let mut by_app = Vec::new();
-        if let Some(ms) = dt_ms {
-            by_app.reserve(app_deltas.len());
-            for (app, (du, dd)) in app_deltas {
-                let up_bps = du.saturating_mul(1000) / ms;
-                let down_bps = dd.saturating_mul(1000) / ms;
-                if up_bps > 0 || down_bps > 0 {
-                    by_app.push((app, up_bps, down_bps));
-                }
-            }
-        }
-        if inner.live_history.len() >= MAX_LIVE_HISTORY_SAMPLES {
-            inner.live_history.pop_front();
-        }
-        inner.live_history.push_back(LiveSpeedSample {
-            ts_ms: now_ms,
-            by_app,
-        });
-    }
-    inner.last_ingest_ms = Some(now_ms);
+    inner.rebuild_live_counts();
 
     // Z3-proven conservation transition (T1 & T3): acc' = max(acc, snap, app + app_delta).
     active.raw_up = snap.upload_total;
@@ -1396,6 +1614,37 @@ fn ingest_at(
     let total_down_delta = next_acc_down - active.acc_down;
     active.acc_up = next_acc_up;
     active.acc_down = next_acc_down;
+
+    // Attribute unattributed short-connection delta to System live waveform & today_hourly.
+    let unattr_up_delta = total_up_delta.saturating_sub(app_up_delta_sum);
+    let unattr_down_delta = total_down_delta.saturating_sub(app_down_delta_sum);
+    if unattr_up_delta > 0 || unattr_down_delta > 0 {
+        let entry = app_deltas.entry(None).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(unattr_up_delta);
+        entry.1 = entry.1.saturating_add(unattr_down_delta);
+    }
+
+    // Record compact per-app throughput sample (empty Vec when idle -> zero heap allocation).
+    // Always append a sample after post-idle gaps (>30s) or on fresh sessions so stale spikes decay (T10).
+    let mut by_app = Vec::new();
+    if let Some(ms) = dt_ms {
+        by_app.reserve(app_deltas.len());
+        for (app, (du, dd)) in app_deltas {
+            let up_bps = du.saturating_mul(1000) / ms;
+            let down_bps = dd.saturating_mul(1000) / ms;
+            if up_bps > 0 || down_bps > 0 {
+                by_app.push((app, up_bps, down_bps));
+            }
+        }
+    }
+    if inner.live_history.len() >= MAX_LIVE_HISTORY_SAMPLES {
+        inner.live_history.pop_front();
+    }
+    inner.live_history.push_back(LiveSpeedSample {
+        ts_ms: now_ms,
+        by_app,
+    });
+    inner.last_ingest_at = mono_now;
 
     if let SessionId::Verified(key) = session_id {
         inner.ledger.last_session = Some(SessionHighWater {
@@ -1417,9 +1666,20 @@ fn ingest_at(
             .saturating_add(total_down_delta);
         inner.session.upload = inner.session.upload.saturating_add(total_up_delta);
         inner.session.download = inner.session.download.saturating_add(total_down_delta);
-        let day = inner.ledger.daily.entry(today_key.clone()).or_default();
+        let day_arc = inner
+            .ledger
+            .daily
+            .entry(today_key.clone())
+            .or_insert_with(|| Arc::new(StoredDailyBucket::default()));
+        let day = Arc::make_mut(day_arc);
         day.upload = day.upload.saturating_add(total_up_delta);
         day.download = day.download.saturating_add(total_down_delta);
+        if (unattr_up_delta > 0 || unattr_down_delta > 0) && local_hour < 24 {
+            let slot = day.unattributed_hourly.entry(local_hour).or_default();
+            slot.upload = slot.upload.saturating_add(unattr_up_delta);
+            slot.download = slot.download.saturating_add(unattr_down_delta);
+        }
+        today_bucket_touched = true;
     }
 
     if total_changed || any_app_delta {
@@ -1428,13 +1688,12 @@ fn ingest_at(
             inner.ledger.first_recorded_at = Some(now_str.clone());
         }
         inner.ledger.updated_at = Some(now_str);
-        if let Some(day) = inner.ledger.daily.get_mut(&today_key) {
-            day.apps.cap_named(MAX_DAILY_APPS, true);
-            if need_breakdown_cap {
-                day.apps.cap_all_breakdowns();
-            }
+        if today_bucket_touched
+            && let Some(day_arc) = inner.ledger.daily.get_mut(&today_key)
+            && day_arc.apps.named.len() > MAX_DAILY_APPS
+        {
+            Arc::make_mut(day_arc).apps.cap_named(MAX_DAILY_APPS, true);
         }
-        inner.ledger.lifetime_apps.cap_named(MAX_LIFETIME_APPS, false);
         inner.dirty = true;
         inner.bump_version();
         true
@@ -1443,28 +1702,8 @@ fn ingest_at(
     }
 }
 
-fn record_app_delta(
-    ledger: &mut PersistedTrafficLedger,
-    today_key: &str,
-    app: Option<&str>,
-    d_up: u64,
-    d_down: u64,
-    meta: &AppDeltaMeta<'_>,
-) -> bool {
-    let day = if let Some(existing) = ledger.daily.get_mut(today_key) {
-        existing
-    } else {
-        ledger.daily.entry(today_key.to_owned()).or_default()
-    };
-    let overflowed = day.apps.add_delta(app, d_up, d_down, meta, true);
-    ledger
-        .lifetime_apps
-        .add_delta(app, d_up, d_down, meta, false);
-    overflowed
-}
-
 /// Drops invalid/non-canonical/future clock-skew keys and purges all data older than
-/// `MAX_DAILY_RETENTION` (30 days) from daily, monthly, totals, and app ledgers (Invariant T5).
+/// `MAX_DAILY_RETENTION` (30 days) from daily, monthly, and total ledgers (Invariant T5).
 fn compact_ledger(ledger: &mut PersistedTrafficLedger, today: NaiveDate) -> bool {
     let mut changed = false;
 
@@ -1476,9 +1715,7 @@ fn compact_ledger(ledger: &mut PersistedTrafficLedger, today: NaiveDate) -> bool
     });
     changed |= ledger.daily.len() != orig_daily;
 
-    let cutoff = (today - chrono::Duration::days((MAX_DAILY_RETENTION as i64) - 1))
-        .format("%Y-%m-%d")
-        .to_string();
+    let cutoff = fmt_day(today, (MAX_DAILY_RETENTION as i64) - 1);
     let before_expiry = ledger.daily.len();
     ledger.daily.retain(|k, _| k.as_str() >= cutoff.as_str());
     changed |= ledger.daily.len() != before_expiry;
@@ -1493,8 +1730,9 @@ fn compact_ledger(ledger: &mut PersistedTrafficLedger, today: NaiveDate) -> bool
         changed = true;
     }
 
-    let today_str = today.format("%Y-%m-%d").to_string();
-    for (date, bucket) in &mut ledger.daily {
+    let today_str = fmt_day(today, 0);
+    for (date, bucket_arc) in &mut ledger.daily {
+        let bucket = Arc::make_mut(bucket_arc);
         let before = bucket.apps.named.len();
         bucket.apps.cap_named(MAX_DAILY_APPS, true);
         changed |= bucket.apps.named.len() != before;
@@ -1502,32 +1740,35 @@ fn compact_ledger(ledger: &mut PersistedTrafficLedger, today: NaiveDate) -> bool
         // Hourly activity is only ever rendered for today; prune dead past-day hourly maps.
         if date != &today_str {
             changed |= bucket.apps.clear_hourly();
+            if !bucket.unattributed_hourly.is_empty() {
+                bucket.unattributed_hourly.clear();
+                changed = true;
+            }
+        } else {
+            let orig_u = bucket.unattributed_hourly.len();
+            bucket.unattributed_hourly.retain(|&h, _| h < 24);
+            changed |= bucket.unattributed_hourly.len() != orig_u;
+        }
+        // Guarantee per-day conservation floor (`bucket >= sum(apps)`) even on legacy JSON files.
+        let (attr_up, attr_down) = day_attributed_totals(bucket);
+        if bucket.upload < attr_up {
+            bucket.upload = attr_up;
+            changed = true;
+        }
+        if bucket.download < attr_down {
+            bucket.download = attr_down;
+            changed = true;
         }
     }
 
     let mut totals_30d = TrafficTotals::default();
-    let mut apps_30d = StoredAppGroup::default();
     for bucket in ledger.daily.values() {
         totals_30d.upload = totals_30d.upload.saturating_add(bucket.upload);
         totals_30d.download = totals_30d.download.saturating_add(bucket.download);
-        for (name, stats) in &bucket.apps.named {
-            apps_30d
-                .named
-                .entry(name.clone())
-                .or_default()
-                .merge_summary_from(stats);
-        }
-        apps_30d.unknown.merge_summary_from(&bucket.apps.unknown);
-        apps_30d.other.merge_summary_from(&bucket.apps.other);
     }
-    apps_30d.cap_named(MAX_LIFETIME_APPS, false);
 
     if ledger.lifetime != totals_30d {
         ledger.lifetime = totals_30d;
-        changed = true;
-    }
-    if ledger.lifetime_apps != apps_30d {
-        ledger.lifetime_apps = apps_30d;
         changed = true;
     }
 
@@ -1568,25 +1809,53 @@ fn compact_ledger(ledger: &mut PersistedTrafficLedger, today: NaiveDate) -> bool
     changed
 }
 
+fn fmt_day(today: NaiveDate, offset_days: i64) -> String {
+    (today - chrono::Duration::days(offset_days))
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+fn range_cutoff_day(today: NaiveDate, range: TrafficRange) -> String {
+    match range {
+        TrafficRange::Today => fmt_day(today, 0),
+        TrafficRange::Last3d => fmt_day(today, 2),
+        TrafficRange::Last7d => fmt_day(today, 6),
+        TrafficRange::Last14d => fmt_day(today, 13),
+        TrafficRange::Last30d | TrafficRange::All => {
+            fmt_day(today, (MAX_DAILY_RETENTION as i64) - 1)
+        }
+    }
+}
+
+fn day_attributed_totals(bucket: &StoredDailyBucket) -> (u64, u64) {
+    let mut attr_up = bucket
+        .apps
+        .unknown
+        .upload
+        .saturating_add(bucket.apps.other.upload);
+    let mut attr_down = bucket
+        .apps
+        .unknown
+        .download
+        .saturating_add(bucket.apps.other.download);
+    for app in bucket.apps.named.values() {
+        attr_up = attr_up.saturating_add(app.upload);
+        attr_down = attr_down.saturating_add(app.download);
+    }
+    (attr_up, attr_down)
+}
+
 fn build_snapshot(
     ledger: &PersistedTrafficLedger,
     session: &TrafficTotals,
     today: NaiveDate,
     range: TrafficRange,
 ) -> TrafficStatsSnapshot {
-    let today_str = today.format("%Y-%m-%d").to_string();
-    let d3_cutoff = (today - chrono::Duration::days(2))
-        .format("%Y-%m-%d")
-        .to_string();
-    let d7_cutoff = (today - chrono::Duration::days(6))
-        .format("%Y-%m-%d")
-        .to_string();
-    let d14_cutoff = (today - chrono::Duration::days(13))
-        .format("%Y-%m-%d")
-        .to_string();
-    let d30_cutoff = (today - chrono::Duration::days((MAX_DAILY_RETENTION as i64) - 1))
-        .format("%Y-%m-%d")
-        .to_string();
+    let today_str = fmt_day(today, 0);
+    let d3_cutoff = fmt_day(today, 2);
+    let d7_cutoff = fmt_day(today, 6);
+    let d14_cutoff = fmt_day(today, 13);
+    let d30_cutoff = fmt_day(today, (MAX_DAILY_RETENTION as i64) - 1);
 
     let mut today_totals = TrafficTotals::default();
     let mut last_3d = TrafficTotals::default();
@@ -1594,10 +1863,7 @@ fn build_snapshot(
     let mut last_14d = TrafficTotals::default();
     let mut last_30d = TrafficTotals::default();
 
-    for (date, bucket) in &ledger.daily {
-        if date.as_str() < d30_cutoff.as_str() || date.as_str() > today_str.as_str() {
-            continue;
-        }
+    for (date, bucket) in ledger.daily.range(d30_cutoff.clone()..=today_str.clone()) {
         last_30d.upload = last_30d.upload.saturating_add(bucket.upload);
         last_30d.download = last_30d.download.saturating_add(bucket.download);
         if date == &today_str {
@@ -1621,9 +1887,7 @@ fn build_snapshot(
     let daily_30d = (0..MAX_DAILY_RETENTION as i64)
         .rev()
         .map(|offset| {
-            let key = (today - chrono::Duration::days(offset))
-                .format("%Y-%m-%d")
-                .to_string();
+            let key = fmt_day(today, offset);
             let (upload, download) = ledger
                 .daily
                 .get(&key)
@@ -1658,18 +1922,16 @@ fn build_snapshot(
                 TrafficRange::Today => unreachable!(),
             };
             let mut merged = StoredAppGroup::default();
-            for (date, bucket) in &ledger.daily {
-                if date.as_str() >= cutoff.as_str() && date.as_str() <= today_str.as_str() {
-                    for (name, stats) in &bucket.apps.named {
-                        merged
-                            .named
-                            .entry(name.clone())
-                            .or_default()
-                            .merge_summary_from(stats);
-                    }
-                    merged.unknown.merge_summary_from(&bucket.apps.unknown);
-                    merged.other.merge_summary_from(&bucket.apps.other);
+            for (_, bucket) in ledger.daily.range(cutoff.clone()..=today_str.clone()) {
+                for (name, stats) in &bucket.apps.named {
+                    merged
+                        .named
+                        .entry(name.clone())
+                        .or_default()
+                        .merge_summary_from(stats);
                 }
+                merged.unknown.merge_summary_from(&bucket.apps.unknown);
+                merged.other.merge_summary_from(&bucket.apps.other);
             }
             materialize_apps(&merged, totals)
         }
@@ -1730,107 +1992,131 @@ fn materialize_apps(group: &StoredAppGroup, period: &TrafficTotals) -> Vec<AppTr
     rows
 }
 
-fn day_unattributed(bucket: &StoredDailyBucket) -> (u64, u64) {
-    let mut attr_up = bucket
-        .apps
-        .unknown
-        .upload
-        .saturating_add(bucket.apps.other.upload);
-    let mut attr_down = bucket
-        .apps
-        .unknown
-        .download
-        .saturating_add(bucket.apps.other.download);
-    for app in bucket.apps.named.values() {
-        attr_up = attr_up.saturating_add(app.upload);
-        attr_down = attr_down.saturating_add(app.download);
-    }
-    (
-        bucket.upload.saturating_sub(attr_up),
-        bucket.download.saturating_sub(attr_down),
-    )
-}
-
-fn materialize_hourly(map: &BTreeMap<u8, TrafficTotals>) -> Vec<TrafficHourlyPoint> {
-    (0u8..24)
-        .map(|hour| {
-            let t = map.get(&hour);
-            TrafficHourlyPoint {
-                hour,
-                upload: t.map_or(0, |v| v.upload),
-                download: t.map_or(0, |v| v.download),
+/// Merges an optional past `StoredDimMap` and optional today `StoredDimMap` using borrowed
+/// `&str` keys so `String` allocation only happens for the `<= max` winning rows.
+fn merge_dim_to_items(
+    past: &StoredDimMap,
+    today: Option<&StoredDimMap>,
+    max: usize,
+) -> (Vec<TrafficBreakdownItem>, Option<TrafficBreakdownItem>) {
+    match today {
+        None => past.to_items(max),
+        Some(t) if past.is_empty() => t.to_items(max),
+        Some(t) if t.is_empty() => past.to_items(max),
+        Some(t) => {
+            let mut merged: HashMap<&str, StoredDimTotals> =
+                HashMap::with_capacity(past.top.len() + t.top.len());
+            for (k, v) in &past.top {
+                if !v.is_empty() {
+                    merged.insert(k.as_str(), v.clone());
+                }
             }
-        })
-        .collect()
+            for (k, v) in &t.top {
+                if !v.is_empty() {
+                    merged
+                        .entry(k.as_str())
+                        .and_modify(|slot| slot.merge_from(v))
+                        .or_insert_with(|| v.clone());
+                }
+            }
+            let mut overflow = past.other.clone();
+            overflow.merge_from(&t.other);
+
+            let mut entries: Vec<(&str, StoredDimTotals)> = merged.into_iter().collect();
+            let cmp = |a: &(&str, StoredDimTotals), b: &(&str, StoredDimTotals)| {
+                b.1.total_bytes()
+                    .cmp(&a.1.total_bytes())
+                    .then_with(|| a.0.cmp(b.0))
+            };
+            if entries.len() > max && max > 0 {
+                entries.select_nth_unstable_by(max - 1, cmp);
+            }
+            let top_len = entries.len().min(max);
+            entries[..top_len].sort_by(cmp);
+            let mut items = Vec::with_capacity(top_len);
+            for (idx, (k, v)) in entries.into_iter().enumerate() {
+                if idx < max {
+                    items.push(v.to_item(k.to_owned()));
+                } else {
+                    overflow.merge_from(&v);
+                }
+            }
+            let other = (!overflow.is_empty()).then(|| overflow.to_item(String::new()));
+            (items, other)
+        }
+    }
 }
 
-fn build_app_detail_historical(
+/// Single-pass aggregation over immutable past days (`d30_cutoff <= date < today`).
+fn build_past_detail_aggregate(
     ledger: &PersistedTrafficLedger,
+    past_version: u64,
     today: NaiveDate,
     target: &TrafficAppTarget,
     range: TrafficRange,
-) -> TrafficAppDetailSnapshot {
-    let fmt_day = |offset: i64| (today - chrono::Duration::days(offset)).format("%Y-%m-%d").to_string();
-    let today_str = fmt_day(0);
-    let d30_cutoff = fmt_day((MAX_DAILY_RETENTION as i64) - 1);
-    let range_cutoff = match range {
-        TrafficRange::Today => today_str.clone(),
-        TrafficRange::Last3d => fmt_day(2),
-        TrafficRange::Last7d => fmt_day(6),
-        TrafficRange::Last14d => fmt_day(13),
-        TrafficRange::Last30d | TrafficRange::All => d30_cutoff.clone(),
-    };
+) -> PastDetailAggregate {
+    let today_str = fmt_day(today, 0);
+    let d30_cutoff = fmt_day(today, (MAX_DAILY_RETENTION as i64) - 1);
+    let range_cutoff = range_cutoff_day(today, range);
 
-    let mut today_totals = TrafficTotals::default();
-    let mut today_hourly_map: BTreeMap<u8, TrafficTotals> = BTreeMap::new();
     let mut last_30d = TrafficTotals::default();
+    let mut active_days_30d: usize = 0;
+    let mut daily_past: HashMap<String, TrafficChartPoint> = HashMap::new();
     let mut period_total_bytes: u64 = 0;
-
     let mut range_app = StoredAppTotals::default();
     let mut range_unattr_up: u64 = 0;
     let mut range_unattr_down: u64 = 0;
-    let mut bundle_path: Option<String> = match target {
-        TrafficAppTarget::App(name) => ledger
-            .lifetime_apps
-            .named
-            .get(name)
-            .and_then(|v| v.bundle_path.clone()),
-        _ => None,
-    };
-
-    // Borrowed `&str` keys avoid up to 3,000 String clones across 30 days × 100 apps.
-    let mut range_named_totals: HashMap<&str, u64> = HashMap::new();
+    let mut bundle_path: Option<String> = None;
+    let mut range_named_totals: HashMap<String, u64> = HashMap::new();
     let mut range_system_total: u64 = 0;
     let mut range_other_total: u64 = 0;
 
-    let mut day_points_map: HashMap<&str, TrafficChartPoint> = HashMap::new();
-    let mut active_days_30d: usize = 0;
-
-    for (date, bucket) in ledger.daily.range(d30_cutoff..=today_str.clone()) {
+    for (date, bucket) in ledger.daily.range(d30_cutoff..today_str) {
         let in_range = date.as_str() >= range_cutoff.as_str();
-        let (unattr_up, unattr_down) = if in_range || matches!(target, TrafficAppTarget::System) {
-            day_unattributed(bucket)
-        } else {
-            (0, 0)
-        };
-
-        if in_range {
+        // Single pass per day: compute attributed sums while accumulating `range_named_totals`.
+        let (unattr_up, unattr_down) = if in_range {
             period_total_bytes = period_total_bytes
                 .saturating_add(bucket.upload)
                 .saturating_add(bucket.download);
+            let mut attr_up = bucket
+                .apps
+                .unknown
+                .upload
+                .saturating_add(bucket.apps.other.upload);
+            let mut attr_down = bucket
+                .apps
+                .unknown
+                .download
+                .saturating_add(bucket.apps.other.download);
             for (name, stats) in &bucket.apps.named {
+                attr_up = attr_up.saturating_add(stats.upload);
+                attr_down = attr_down.saturating_add(stats.download);
                 let bytes = stats.total_bytes();
                 if bytes > 0 {
-                    let entry = range_named_totals.entry(name.as_str()).or_insert(0);
-                    *entry = entry.saturating_add(bytes);
+                    if let Some(entry) = range_named_totals.get_mut(name.as_str()) {
+                        *entry = entry.saturating_add(bytes);
+                    } else {
+                        range_named_totals.insert(name.clone(), bytes);
+                    }
                 }
             }
+            let u_up = bucket.upload.saturating_sub(attr_up);
+            let u_down = bucket.download.saturating_sub(attr_down);
             range_system_total = range_system_total
                 .saturating_add(bucket.apps.unknown.total_bytes())
-                .saturating_add(unattr_up)
-                .saturating_add(unattr_down);
+                .saturating_add(u_up)
+                .saturating_add(u_down);
             range_other_total = range_other_total.saturating_add(bucket.apps.other.total_bytes());
-        }
+            (u_up, u_down)
+        } else if matches!(target, TrafficAppTarget::System) {
+            let (attr_up, attr_down) = day_attributed_totals(bucket);
+            (
+                bucket.upload.saturating_sub(attr_up),
+                bucket.download.saturating_sub(attr_down),
+            )
+        } else {
+            (0, 0)
+        };
 
         let (day_stats, day_u_up, day_u_down) = match target {
             TrafficAppTarget::App(name) => (bucket.apps.named.get(name), 0u64, 0u64),
@@ -1838,34 +2124,21 @@ fn build_app_detail_historical(
             TrafficAppTarget::Other => (Some(&bucket.apps.other), 0u64, 0u64),
         };
 
-        let day_up = day_stats.map_or(0, |s| s.upload).saturating_add(day_u_up);
-        let day_down = day_stats.map_or(0, |s| s.download).saturating_add(day_u_down);
-        let day_total = day_up.saturating_add(day_down);
-
-        if let Some(stats) = day_stats
+        if matches!(target, TrafficAppTarget::App(_))
+            && let Some(stats) = day_stats
             && stats.bundle_path.is_some()
         {
             bundle_path = stats.bundle_path.clone();
         }
 
-        if day_total > 0 {
+        let day_up = day_stats.map_or(0, |s| s.upload).saturating_add(day_u_up);
+        let day_down = day_stats.map_or(0, |s| s.download).saturating_add(day_u_down);
+        if day_up > 0 || day_down > 0 {
             active_days_30d += 1;
             last_30d.upload = last_30d.upload.saturating_add(day_up);
             last_30d.download = last_30d.download.saturating_add(day_down);
-            if date == &today_str {
-                today_totals = TrafficTotals { upload: day_up, download: day_down };
-                if let Some(stats) = day_stats {
-                    for (&hour, totals) in &stats.hourly {
-                        if hour < 24 {
-                            let slot = today_hourly_map.entry(hour).or_default();
-                            slot.upload = slot.upload.saturating_add(totals.upload);
-                            slot.download = slot.download.saturating_add(totals.download);
-                        }
-                    }
-                }
-            }
-            day_points_map.insert(
-                date.as_str(),
+            daily_past.insert(
+                date.clone(),
                 TrafficChartPoint {
                     key: date.clone(),
                     upload: day_up,
@@ -1883,22 +2156,142 @@ fn build_app_detail_historical(
         }
     }
 
+    PastDetailAggregate {
+        past_version,
+        today,
+        target: target.clone(),
+        range,
+        last_30d,
+        active_days_30d,
+        daily_past,
+        period_total_bytes,
+        range_app,
+        range_unattr_up,
+        range_unattr_down,
+        bundle_path,
+        range_named_totals,
+        range_system_total,
+        range_other_total,
+    }
+}
+
+/// Folds only `today`'s bucket on top of the cached `PastDetailAggregate`.
+fn finalize_app_detail(
+    ledger: &PersistedTrafficLedger,
+    past: &PastDetailAggregate,
+    ledger_revision: u64,
+) -> TrafficAppDetailSnapshot {
+    let today_str = fmt_day(past.today, 0);
+    let today_bucket = ledger.daily.get(&today_str);
+
+    let mut period_total_bytes = past.period_total_bytes;
+    let mut last_30d = past.last_30d.clone();
+    let mut active_days_30d = past.active_days_30d;
+    let mut today_totals = TrafficTotals::default();
+    let mut hourly_slots = [const { TrafficTotals { upload: 0, download: 0 } }; 24];
+    let mut bundle_path = past.bundle_path.clone();
+
+    let mut today_u_up = 0u64;
+    let mut today_u_down = 0u64;
+    let mut today_system_total = 0u64;
+    let mut today_other_total = 0u64;
+    let mut today_stats: Option<&StoredAppTotals> = None;
+
+    if let Some(bucket) = today_bucket {
+        period_total_bytes = period_total_bytes
+            .saturating_add(bucket.upload)
+            .saturating_add(bucket.download);
+        let (attr_up, attr_down) = day_attributed_totals(bucket);
+        let u_up = bucket.upload.saturating_sub(attr_up);
+        let u_down = bucket.download.saturating_sub(attr_down);
+        today_system_total = bucket
+            .apps
+            .unknown
+            .total_bytes()
+            .saturating_add(u_up)
+            .saturating_add(u_down);
+        today_other_total = bucket.apps.other.total_bytes();
+
+        let (stats, du_up, du_down) = match &past.target {
+            TrafficAppTarget::App(name) => (bucket.apps.named.get(name), 0u64, 0u64),
+            TrafficAppTarget::System => (Some(&bucket.apps.unknown), u_up, u_down),
+            TrafficAppTarget::Other => (Some(&bucket.apps.other), 0u64, 0u64),
+        };
+        today_stats = stats;
+        today_u_up = du_up;
+        today_u_down = du_down;
+
+        if matches!(past.target, TrafficAppTarget::App(_))
+            && let Some(s) = stats
+            && s.bundle_path.is_some()
+        {
+            bundle_path = s.bundle_path.clone();
+        }
+
+        let day_up = stats.map_or(0, |s| s.upload).saturating_add(du_up);
+        let day_down = stats.map_or(0, |s| s.download).saturating_add(du_down);
+        if day_up > 0 || day_down > 0 {
+            active_days_30d += 1;
+            last_30d.upload = last_30d.upload.saturating_add(day_up);
+            last_30d.download = last_30d.download.saturating_add(day_down);
+            today_totals = TrafficTotals {
+                upload: day_up,
+                download: day_down,
+            };
+        }
+        if let Some(s) = stats {
+            for (&hour, t) in &s.hourly {
+                if let Some(slot) = hourly_slots.get_mut(hour as usize) {
+                    slot.upload = slot.upload.saturating_add(t.upload);
+                    slot.download = slot.download.saturating_add(t.download);
+                }
+            }
+        }
+        if matches!(past.target, TrafficAppTarget::System) {
+            for (&hour, t) in &bucket.unattributed_hourly {
+                if let Some(slot) = hourly_slots.get_mut(hour as usize) {
+                    slot.upload = slot.upload.saturating_add(t.upload);
+                    slot.download = slot.download.saturating_add(t.download);
+                }
+            }
+        }
+    }
+
     let daily_30d: Vec<TrafficChartPoint> = (0..MAX_DAILY_RETENTION as i64)
         .rev()
         .map(|offset| {
-            let key = fmt_day(offset);
-            let existing = day_points_map.remove(key.as_str());
-            existing.unwrap_or(TrafficChartPoint { key, upload: 0, download: 0 })
+            let key = fmt_day(past.today, offset);
+            if offset == 0 {
+                TrafficChartPoint {
+                    key,
+                    upload: today_totals.upload,
+                    download: today_totals.download,
+                }
+            } else if let Some(pt) = past.daily_past.get(&key) {
+                pt.clone()
+            } else {
+                TrafficChartPoint {
+                    key,
+                    upload: 0,
+                    download: 0,
+                }
+            }
         })
         .collect();
 
-    // O(A) zero-allocation rank computation matching `(total DESC, is_special ASC, key ASC)`.
-    let target_key: (u64, bool, &str) = match target {
-        TrafficAppTarget::App(name) => (
-            range_named_totals.get(name.as_str()).copied().unwrap_or(0),
-            false,
-            name.as_str(),
-        ),
+    // O(A) zero-String-allocation rank computation over `past.range_named_totals + today_bucket`.
+    let range_system_total = past.range_system_total.saturating_add(today_system_total);
+    let range_other_total = past.range_other_total.saturating_add(today_other_total);
+    let today_named = today_bucket.map(|b| &b.apps.named);
+    let named_total_for = |name: &str| -> u64 {
+        let p = past.range_named_totals.get(name).copied().unwrap_or(0);
+        let t = today_named
+            .and_then(|m| m.get(name))
+            .map_or(0, StoredAppTotals::total_bytes);
+        p.saturating_add(t)
+    };
+    let target_key: (u64, bool, &str) = match &past.target {
+        TrafficAppTarget::App(name) => (named_total_for(name.as_str()), false, name.as_str()),
         TrafficAppTarget::System => (range_system_total, true, "system"),
         TrafficAppTarget::Other => (range_other_total, true, "other"),
     };
@@ -1911,31 +2304,103 @@ fn build_app_detail_historical(
             ahead += 1;
         }
     };
-    for (&name, &total) in &range_named_totals {
-        consider(total, false, name);
+    for (name, &p_total) in &past.range_named_totals {
+        let t_total = today_named
+            .and_then(|m| m.get(name.as_str()))
+            .map_or(0, StoredAppTotals::total_bytes);
+        consider(p_total.saturating_add(t_total), false, name.as_str());
+    }
+    if let Some(m) = today_named {
+        for (name, stats) in m {
+            if !past.range_named_totals.contains_key(name.as_str()) {
+                let bytes = stats.total_bytes();
+                if bytes > 0 {
+                    consider(bytes, false, name.as_str());
+                }
+            }
+        }
     }
     consider(range_system_total, true, "system");
     consider(range_other_total, true, "other");
     let rank = (target_key.0 > 0).then_some(ahead + 1);
 
-    let (hosts, hosts_other) = range_app.hosts.to_items(MAX_DETAIL_BREAKDOWN_ITEMS);
-    let (outbounds, outbounds_other) = range_app.outbounds.to_items(MAX_DETAIL_BREAKDOWN_ITEMS);
-    let (rules, rules_other) = range_app.rules.to_items(MAX_DETAIL_BREAKDOWN_ITEMS);
-    let (processes, processes_other) = range_app.processes.to_items(MAX_DETAIL_BREAKDOWN_ITEMS);
+    let (hosts, hosts_other) = merge_dim_to_items(
+        &past.range_app.hosts,
+        today_stats.map(|s| &s.hosts),
+        MAX_DETAIL_BREAKDOWN_ITEMS,
+    );
+    let (outbounds, outbounds_other) = merge_dim_to_items(
+        &past.range_app.outbounds,
+        today_stats.map(|s| &s.outbounds),
+        MAX_DETAIL_BREAKDOWN_ITEMS,
+    );
+    let (rules, rules_other) = merge_dim_to_items(
+        &past.range_app.rules,
+        today_stats.map(|s| &s.rules),
+        MAX_DETAIL_BREAKDOWN_ITEMS,
+    );
+    let (processes, processes_other) = merge_dim_to_items(
+        &past.range_app.processes,
+        today_stats.map(|s| &s.processes),
+        MAX_DETAIL_BREAKDOWN_ITEMS,
+    );
+
+    let upload = past
+        .range_app
+        .upload
+        .saturating_add(today_stats.map_or(0, |s| s.upload))
+        .saturating_add(past.range_unattr_up)
+        .saturating_add(today_u_up);
+    let download = past
+        .range_app
+        .download
+        .saturating_add(today_stats.map_or(0, |s| s.download))
+        .saturating_add(past.range_unattr_down)
+        .saturating_add(today_u_down);
+    let unattributed_bytes = past
+        .range_unattr_up
+        .saturating_add(past.range_unattr_down)
+        .saturating_add(today_u_up)
+        .saturating_add(today_u_down);
+    let today_hourly = hourly_slots
+        .into_iter()
+        .enumerate()
+        .map(|(h, t)| TrafficHourlyPoint {
+            hour: h as u8,
+            upload: t.upload,
+            download: t.download,
+        })
+        .collect();
 
     TrafficAppDetailSnapshot {
-        target: target.clone(),
-        range,
+        target: past.target.clone(),
+        range: past.range,
+        ledger_revision,
         today_date: today_str,
         bundle_path,
-        upload: range_app.upload.saturating_add(range_unattr_up),
-        download: range_app.download.saturating_add(range_unattr_down),
-        proxy_bytes: range_app.proxy_bytes,
-        direct_bytes: range_app.direct_bytes,
-        unattributed_bytes: range_unattr_up.saturating_add(range_unattr_down),
-        tcp_bytes: range_app.tcp_bytes,
-        udp_bytes: range_app.udp_bytes,
-        connections: range_app.connections,
+        upload,
+        download,
+        proxy_bytes: past
+            .range_app
+            .proxy_bytes
+            .saturating_add(today_stats.map_or(0, |s| s.proxy_bytes)),
+        direct_bytes: past
+            .range_app
+            .direct_bytes
+            .saturating_add(today_stats.map_or(0, |s| s.direct_bytes)),
+        unattributed_bytes,
+        tcp_bytes: past
+            .range_app
+            .tcp_bytes
+            .saturating_add(today_stats.map_or(0, |s| s.tcp_bytes)),
+        udp_bytes: past
+            .range_app
+            .udp_bytes
+            .saturating_add(today_stats.map_or(0, |s| s.udp_bytes)),
+        connections: past
+            .range_app
+            .connections
+            .saturating_add(today_stats.map_or(0, |s| s.connections)),
         live_up_bps: 0,
         live_down_bps: 0,
         live_count: 0,
@@ -1948,7 +2413,7 @@ fn build_app_detail_historical(
         last_30d,
         active_days_30d,
         daily_30d,
-        today_hourly: materialize_hourly(&today_hourly_map),
+        today_hourly,
         hosts,
         hosts_other,
         outbounds,
@@ -1963,35 +2428,22 @@ fn build_app_detail_historical(
 
 fn attach_live_summary(
     snap: &mut TrafficAppDetailSnapshot,
-    seen_conns: &HashMap<String, SeenConnection>,
+    live_counts: &HashMap<Option<String>, (usize, usize)>,
     live_history: &VecDeque<LiveSpeedSample>,
+    last_ingest_at: Option<Instant>,
 ) {
-    let (mut live_count, mut live_proxy_count, mut live_direct_count) = (0usize, 0usize, 0usize);
-    if !matches!(snap.target, TrafficAppTarget::Other) {
-        for seen in seen_conns.values() {
-            let matches = match &snap.target {
-                TrafficAppTarget::App(name) => {
-                    seen.meta.app_name.as_deref() == Some(name.as_str())
-                }
-                TrafficAppTarget::System => seen.meta.app_name.is_none(),
-                TrafficAppTarget::Other => false,
-            };
-            if matches {
-                live_count += 1;
-                if seen.direct {
-                    live_direct_count += 1;
-                } else {
-                    live_proxy_count += 1;
-                }
-            }
-        }
-    }
-
     let live_key: Option<Option<String>> = match &snap.target {
         TrafficAppTarget::App(name) => Some(Some(name.clone())),
         TrafficAppTarget::System => Some(None),
         TrafficAppTarget::Other => None,
     };
+
+    let (live_proxy_count, live_direct_count) = live_key
+        .as_ref()
+        .and_then(|k| live_counts.get(k).copied())
+        .unwrap_or((0, 0));
+    let live_count = live_proxy_count + live_direct_count;
+
     let live_series: Vec<TrafficLivePoint> = match &live_key {
         None => Vec::new(),
         Some(key) => live_history
@@ -2010,9 +2462,14 @@ fn attach_live_summary(
             })
             .collect(),
     };
-    let (live_up_bps, live_down_bps) = live_series
-        .last()
-        .map_or((0, 0), |pt| (pt.up_bps, pt.down_bps));
+    let rates_stale = last_ingest_at.is_some_and(|t| t.elapsed() > LIVE_STALE_AFTER);
+    let (live_up_bps, live_down_bps) = if live_count == 0 || rates_stale {
+        (0, 0)
+    } else {
+        live_series
+            .last()
+            .map_or((0, 0), |pt| (pt.up_bps, pt.down_bps))
+    };
 
     snap.live_up_bps = live_up_bps;
     snap.live_down_bps = live_down_bps;
@@ -2026,11 +2483,14 @@ fn attach_live_connections_inner(
     snap: &mut TrafficAppDetailSnapshot,
     conns: &[core_model::ConnectionRecord],
     seen_conns: &HashMap<String, SeenConnection>,
+    rates_stale: bool,
 ) {
     if matches!(snap.target, TrafficAppTarget::Other) {
         snap.live_count = 0;
         snap.live_proxy_count = 0;
         snap.live_direct_count = 0;
+        snap.live_up_bps = 0;
+        snap.live_down_bps = 0;
         snap.active_connections.clear();
         return;
     }
@@ -2038,7 +2498,9 @@ fn attach_live_connections_inner(
     let mut live_count = 0usize;
     let mut live_proxy_count = 0usize;
     let mut live_direct_count = 0usize;
-    let mut active_connections = Vec::new();
+    // Collect lightweight references first so we never allocate Strings/Vecs for discarded rows.
+    type LiveCandidate<'a> = (&'a core_model::ConnectionRecord, bool, u64, u64, Option<&'a str>);
+    let mut candidates: Vec<LiveCandidate<'_>> = Vec::new();
 
     for c in conns.iter().take(MAX_SEEN_CONNS) {
         let seen = seen_conns.get(&c.id);
@@ -2074,77 +2536,102 @@ fn attach_live_connections_inner(
         } else {
             live_proxy_count += 1;
         }
-        let (up_bps, down_bps) = seen.map_or((0, 0), |s| (s.up_bps, s.down_bps));
-        active_connections.push(TrafficAppLiveConnection {
-            id: c.id.clone(),
-            host: if !c.host.is_empty() {
-                c.host.clone()
-            } else if !c.destination_ip.is_empty() {
-                c.destination_ip.clone()
-            } else {
-                "-".into()
-            },
-            destination_ip: c.destination_ip.clone(),
-            destination_port: c.destination_port.clone(),
-            network: c.network.to_ascii_lowercase(),
-            process: raw_proc.map(ToOwned::to_owned),
-            rule: c.rule.clone(),
-            rule_payload: c.rule_payload.clone(),
-            chains: c.chains.clone(),
-            direct,
-            upload: c.upload,
-            download: c.download,
-            up_bps,
-            down_bps,
-            start: c.start.clone(),
-        });
+        let (up_bps, down_bps) = if rates_stale {
+            (0, 0)
+        } else {
+            seen.map_or((0, 0), |s| (s.up_bps, s.down_bps))
+        };
+        candidates.push((c, direct, up_bps, down_bps, raw_proc));
     }
 
-    let cmp_conn = |a: &TrafficAppLiveConnection, b: &TrafficAppLiveConnection| {
-        b.up_bps
-            .saturating_add(b.down_bps)
-            .cmp(&a.up_bps.saturating_add(a.down_bps))
+    let cmp_cand = |a: &LiveCandidate<'_>, b: &LiveCandidate<'_>| {
+        b.2.saturating_add(b.3)
+            .cmp(&a.2.saturating_add(a.3))
             .then_with(|| {
-                b.upload
-                    .saturating_add(b.download)
-                    .cmp(&a.upload.saturating_add(a.download))
+                b.0.upload
+                    .saturating_add(b.0.download)
+                    .cmp(&a.0.upload.saturating_add(a.0.download))
             })
-            .then_with(|| a.id.cmp(&b.id))
+            .then_with(|| a.0.id.cmp(&b.0.id))
     };
-    if active_connections.len() > MAX_DETAIL_LIVE_CONNS {
-        active_connections.select_nth_unstable_by(MAX_DETAIL_LIVE_CONNS - 1, cmp_conn);
-        active_connections.truncate(MAX_DETAIL_LIVE_CONNS);
+    if candidates.len() > MAX_DETAIL_LIVE_CONNS {
+        candidates.select_nth_unstable_by(MAX_DETAIL_LIVE_CONNS - 1, cmp_cand);
+        candidates.truncate(MAX_DETAIL_LIVE_CONNS);
     }
-    active_connections.sort_by(cmp_conn);
+    candidates.sort_by(cmp_cand);
+
+    let active_connections = candidates
+        .into_iter()
+        .map(|(c, direct, up_bps, down_bps, raw_proc)| {
+            let host_clean = c.host.trim();
+            let host = if !host_clean.is_empty() && host_clean != "-" {
+                host_clean.to_owned()
+            } else {
+                let ip_clean = c.destination_ip.trim();
+                if !ip_clean.is_empty() && ip_clean != "-" {
+                    ip_clean.to_owned()
+                } else {
+                    String::new()
+                }
+            };
+            TrafficAppLiveConnection {
+                id: c.id.clone(),
+                host,
+                destination_ip: c.destination_ip.clone(),
+                destination_port: c.destination_port.clone(),
+                network: c.network.to_ascii_lowercase(),
+                process: raw_proc.map(ToOwned::to_owned),
+                rule: c.rule.clone(),
+                rule_payload: c.rule_payload.clone(),
+                chains: c.chains.clone(),
+                direct,
+                upload: c.upload,
+                download: c.download,
+                up_bps,
+                down_bps,
+                start: c.start.clone(),
+            }
+        })
+        .collect();
 
     snap.live_count = live_count;
     snap.live_proxy_count = live_proxy_count;
     snap.live_direct_count = live_direct_count;
+    if live_count == 0 || rates_stale {
+        snap.live_up_bps = 0;
+        snap.live_down_bps = 0;
+    }
     snap.active_connections = active_connections;
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn build_app_detail(
     ledger: &PersistedTrafficLedger,
-    seen_conns: &HashMap<String, SeenConnection>,
+    live_counts: &HashMap<Option<String>, (usize, usize)>,
     live_history: &VecDeque<LiveSpeedSample>,
     today: NaiveDate,
     target: TrafficAppTarget,
     range: TrafficRange,
 ) -> TrafficAppDetailSnapshot {
-    let mut snap = build_app_detail_historical(ledger, today, &target, range);
-    attach_live_summary(&mut snap, seen_conns, live_history);
+    let past = build_past_detail_aggregate(ledger, 1, today, &target, range);
+    let mut snap = finalize_app_detail(ledger, &past, 1);
+    attach_live_summary(&mut snap, live_counts, live_history, None);
     snap
 }
 
 fn sanitize_bounded(input: &str, max_chars: usize) -> String {
-    input
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(max_chars)
-        .collect::<String>()
-        .trim()
-        .to_owned()
+    let trimmed = input.trim();
+    let mut out = String::with_capacity(trimmed.len().min(max_chars));
+    for ch in trimmed.chars().filter(|c| !c.is_control()).take(max_chars) {
+        out.push(ch);
+    }
+    let end = out.trim_end().len();
+    out.truncate(end);
+    let start = out.len() - out.trim_start().len();
+    if start > 0 {
+        out.drain(..start);
+    }
+    out
 }
 
 fn normalize_host(host: &str) -> Option<String> {
@@ -2156,8 +2643,21 @@ fn normalize_host(host: &str) -> Option<String> {
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(candidate);
-    let clean = sanitize_bounded(&unwrapped.to_ascii_lowercase(), MAX_HOST_CHARS);
-    (!clean.is_empty() && clean != "-").then_some(clean)
+    let mut out = String::with_capacity(unwrapped.len().min(MAX_HOST_CHARS));
+    for ch in unwrapped
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_HOST_CHARS)
+    {
+        out.push(ch.to_ascii_lowercase());
+    }
+    let end = out.trim_end().len();
+    out.truncate(end);
+    let start = out.len() - out.trim_start().len();
+    if start > 0 {
+        out.drain(..start);
+    }
+    (!out.is_empty() && out != "-").then_some(out)
 }
 
 fn normalize_outbound(leaf: &str) -> Option<String> {
@@ -2168,14 +2668,29 @@ fn normalize_outbound(leaf: &str) -> Option<String> {
 fn normalize_rule(rule: &str, rule_payload: &str) -> Option<String> {
     let r = rule.trim();
     let p = rule_payload.trim();
-    let combined = match (r.is_empty(), p.is_empty()) {
-        (true, true) => return None,
-        (false, true) => r.to_owned(),
-        (true, false) => p.to_owned(),
-        (false, false) => format!("{r} {p}"),
+    if r.is_empty() && p.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity((r.len() + p.len() + 1).min(MAX_RULE_CHARS));
+    let mut count = 0usize;
+    let push_clean = |out: &mut String, count: &mut usize, src: &str| {
+        for ch in src.chars().filter(|c| !c.is_control()) {
+            if *count >= MAX_RULE_CHARS {
+                break;
+            }
+            out.push(ch);
+            *count += 1;
+        }
     };
-    let clean = sanitize_bounded(&combined, MAX_RULE_CHARS);
-    (!clean.is_empty()).then_some(clean)
+    push_clean(&mut out, &mut count, r);
+    if !r.is_empty() && !p.is_empty() && count < MAX_RULE_CHARS {
+        out.push(' ');
+        count += 1;
+    }
+    push_clean(&mut out, &mut count, p);
+    let end = out.trim_end().len();
+    out.truncate(end);
+    (!out.is_empty()).then_some(out)
 }
 
 fn extract_process_label(raw: Option<&str>) -> Option<String> {
@@ -2202,15 +2717,14 @@ pub(crate) fn parse_app_identity(raw: Option<&str>) -> (Option<String>, Option<S
     };
 
     if text.starts_with('/') {
-        let segments: Vec<&str> = text.split('/').collect();
+        let mut iter = text.split('/').peekable();
         let mut offset = 0usize;
-        for i in 0..segments.len() {
-            let seg = segments[i];
+        while let Some(seg) = iter.next() {
             let seg_end = offset + seg.len();
             if seg.len() > 4
                 && seg[seg.len() - 4..].eq_ignore_ascii_case(".app")
-                && segments
-                    .get(i + 1)
+                && iter
+                    .peek()
                     .is_some_and(|next| next.eq_ignore_ascii_case("Contents"))
             {
                 let name = sanitize_label(&seg[..seg.len() - 4]);
@@ -2223,32 +2737,55 @@ pub(crate) fn parse_app_identity(raw: Option<&str>) -> (Option<String>, Option<S
         }
     }
 
-    let base = text
-        .rsplit(['/', '\\'])
-        .find(|s| !s.trim().is_empty())
-        .unwrap_or(text)
-        .trim();
-    let base = if base.len() > 4 && base[base.len() - 4..].eq_ignore_ascii_case(".exe") {
-        &base[..base.len() - 4]
-    } else {
-        base
-    };
-    let clean = sanitize_label(base);
-    if clean.is_empty() {
-        (None, None)
-    } else {
-        (Some(clean), None)
-    }
+    (extract_process_label(Some(text)), None)
 }
 
 fn sanitize_label(input: &str) -> String {
-    input
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(MAX_APP_NAME_CHARS)
-        .collect::<String>()
-        .trim()
-        .to_owned()
+    sanitize_bounded(input, MAX_APP_NAME_CHARS)
+}
+
+fn sample_from_connections(snap: &ConnectionsSnapshot) -> TrafficConnectionsSample {
+    let connections = snap
+        .connections
+        .iter()
+        .map(|c| {
+            let is_tcp = if c.network.eq_ignore_ascii_case("tcp") {
+                Some(true)
+            } else if c.network.eq_ignore_ascii_case("udp") {
+                Some(false)
+            } else {
+                None
+            };
+            let host_clean = c.host.trim();
+            let host = if !host_clean.is_empty() && host_clean != "-" {
+                host_clean.to_owned()
+            } else {
+                c.destination_ip.trim().to_owned()
+            };
+            let leaf = c.chains.first().map(String::as_str);
+            let direct = leaf.is_none_or(singbox_manager::clash_api::is_direct_leaf);
+            let outbound = leaf.filter(|s| !s.is_empty()).map(ToOwned::to_owned);
+            singbox_manager::TrafficConnSample {
+                id: c.id.clone(),
+                source_ip: c.source_ip.clone(),
+                source_port: c.source_port.parse::<u16>().unwrap_or(0),
+                host,
+                is_tcp,
+                process: c.process.clone(),
+                direct,
+                outbound,
+                rule: c.rule.clone(),
+                rule_payload: c.rule_payload.clone(),
+                upload: c.upload,
+                download: c.download,
+            }
+        })
+        .collect();
+    TrafficConnectionsSample {
+        download_total: snap.download_total,
+        upload_total: snap.upload_total,
+        connections,
+    }
 }
 
 impl Orchestrator {
@@ -2286,7 +2823,12 @@ impl Orchestrator {
                             continue;
                         };
                         let changed = last_target.as_ref() != Some(&session_id);
-                        if changed || traffic_seen || app.traffic.needs_initial_sample() {
+                        // Also run one trailing decay poll when live state is still non-zero/open (T10).
+                        if changed
+                            || traffic_seen
+                            || app.traffic.needs_initial_sample()
+                            || app.traffic.has_live_activity()
+                        {
                             traffic_seen = false;
                             last_target = Some(session_id.clone());
                             let _guard = app.traffic.op_mu.lock().await;
@@ -2364,48 +2906,69 @@ impl Orchestrator {
         }
         #[cfg(target_os = "macos")]
         {
-            let Some(mru_pids) = self.traffic.acquire_proc_scan_slot() else {
+            let Some((mru_pids, cached_paths)) = self.traffic.acquire_proc_scan_slot() else {
                 return false;
             };
-            let targets: Vec<(bool, std::net::IpAddr, u16)> = items
+            let indexed_targets: Vec<(usize, bool, std::net::IpAddr, u16)> = items
                 .iter()
                 .take(MAX_SEEN_CONNS)
-                .filter(|c| c.process().is_none())
-                .filter_map(|c| {
+                .enumerate()
+                .filter(|(_, c)| c.process().is_none())
+                .filter_map(|(idx, c)| {
                     let port = c.source_port_u16();
                     (port > 0).then_some(())?;
-                    Some((c.is_tcp_proto()?, macos_proc::parse_ip(c.source_ip())?, port))
+                    Some((
+                        idx,
+                        c.is_tcp_proto()?,
+                        macos_proc::parse_ip(c.source_ip())?,
+                        port,
+                    ))
                 })
                 .collect();
-            if targets.is_empty() {
+            if indexed_targets.is_empty() {
                 return false;
             }
             let ignore_pid = self.active_core_pid().await;
-            let owners = tokio::task::spawn_blocking(move || {
-                macos_proc::lookup_socket_owners(&targets, ignore_pid, &mru_pids)
+            let raw_targets: Vec<(bool, std::net::IpAddr, u16)> = indexed_targets
+                .iter()
+                .map(|&(_, tcp, ip, port)| (tcp, ip, port))
+                .collect();
+            // Run socket lookup AND PID start-time/path syscalls together inside `spawn_blocking`
+            // so `self.traffic.inner` is never held across kernel syscalls.
+            let scan_out = tokio::task::spawn_blocking(move || {
+                let owners = macos_proc::lookup_socket_owners(&raw_targets, ignore_pid, &mru_pids);
+                let mut pid_paths: HashMap<u32, String> = HashMap::new();
+                let mut cache_updates: Vec<ResolvedPidEntry> = Vec::new();
+                for &(tcp, ip, port) in &raw_targets {
+                    if let Some(pid) = owners.resolve(tcp, ip, port)
+                        && !pid_paths.contains_key(&pid)
+                    {
+                        let start = macos_proc::process_start_time(pid);
+                        let path = if let Some((sec, usec)) = start
+                            && let Some((c_sec, c_usec, cached)) = cached_paths.get(&pid)
+                            && *c_sec == sec
+                            && *c_usec == usec
+                        {
+                            cached.clone()
+                        } else {
+                            macos_proc::pid_path(pid)
+                        };
+                        cache_updates.push((pid, start, path.clone()));
+                        pid_paths.insert(pid, path);
+                    }
+                }
+                (owners, pid_paths, cache_updates)
             })
             .await
             .ok();
-            if let Some(owners) = owners {
-                // Deduplicate PID lookups per scan: 1 mutex + 1 sysctl per unique PID
-                // instead of per connection (up to 100x reduction under browser bursts).
-                let mut resolved_pids: HashMap<u32, String> = HashMap::new();
-                for conn in items.iter_mut().take(MAX_SEEN_CONNS) {
-                    if conn.process_mut().is_some() {
-                        continue;
-                    }
-                    let port = conn.source_port_u16();
-                    if port > 0
-                        && let Some(is_tcp) = conn.is_tcp_proto()
-                        && let Some(ip) = macos_proc::parse_ip(conn.source_ip())
-                        && let Some(pid) = owners.resolve(is_tcp, ip, port)
+            if let Some((owners, pid_paths, cache_updates)) = scan_out {
+                self.traffic.commit_resolved_pids(&cache_updates);
+                for (idx, is_tcp, ip, port) in indexed_targets {
+                    if let Some(pid) = owners.resolve(is_tcp, ip, port)
+                        && let Some(path) = pid_paths.get(&pid)
+                        && !path.is_empty()
                     {
-                        let path = resolved_pids
-                            .entry(pid)
-                            .or_insert_with(|| self.traffic.resolve_and_cache_pid(pid));
-                        if !path.is_empty() {
-                            *conn.process_mut() = Some(path.clone());
-                        }
+                        *items[idx].process_mut() = Some(path.clone());
                     }
                 }
                 if write_back {
@@ -2489,18 +3052,42 @@ impl Orchestrator {
         refresh: bool,
         include_connections: bool,
     ) -> TrafficAppDetailSnapshot {
+        let started_at = Instant::now();
         let need_live_fetch = include_connections && !matches!(target, TrafficAppTarget::Other);
-        let active_target = if refresh || self.traffic.needs_initial_sample() || need_live_fetch {
+        let need_refresh = refresh || self.traffic.needs_initial_sample();
+        let active_target = if need_refresh || need_live_fetch {
             self.active_traffic_target().await
         } else {
             None
         };
 
-        if (refresh || self.traffic.needs_initial_sample())
+        let mut live_snap: Option<ConnectionsSnapshot> = None;
+
+        if need_live_fetch
+            && let Some((session_id, client)) = &active_target
+        {
+            // Single HTTP fetch for live view (+ optional coalesced refresh) instead of 2x /connections.
+            if let Ok(Ok(mut snap)) = timeout(POLL_TIMEOUT, client.get_connections()).await {
+                // Write back resolved processes so shared 3s scan budget never drops attribution (T12).
+                let probed = self.enrich_connections_processes(&mut snap, true).await;
+                if need_refresh {
+                    let _guard = self.traffic.op_mu.lock().await;
+                    if self.traffic.needs_initial_sample()
+                        || !self.traffic.sampled_since(started_at, REFRESH_COOLDOWN)
+                    {
+                        let projected = sample_from_connections(&snap);
+                        self.traffic.ingest(session_id, &projected, probed);
+                    }
+                }
+                live_snap = Some(snap);
+            }
+        } else if need_refresh
             && let Some((session_id, client)) = &active_target
         {
             let _guard = self.traffic.op_mu.lock().await;
-            if refresh || self.traffic.needs_initial_sample() {
+            if self.traffic.needs_initial_sample()
+                || !self.traffic.sampled_since(started_at, REFRESH_COOLDOWN)
+            {
                 self.sample_locked(session_id, client, true, POLL_TIMEOUT)
                     .await;
             }
@@ -2508,11 +3095,7 @@ impl Orchestrator {
 
         let mut detail = self.traffic.app_detail(target, range);
 
-        if need_live_fetch
-            && let Some((_, client)) = &active_target
-            && let Ok(Ok(mut snap)) = timeout(POLL_TIMEOUT, client.get_connections()).await
-        {
-            self.enrich_connections_processes(&mut snap, false).await;
+        if let Some(snap) = &live_snap {
             self.traffic
                 .attach_live_connections(&mut detail, &snap.connections);
         }
@@ -2772,23 +3355,18 @@ mod macos_proc {
         };
 
         // Phase 1: MRU networking PIDs (fast path).
+        // Once `remaining_exact == 0`, every target (TCP and UDP) already has an exact match.
         let mut checked = HashSet::with_capacity(mru_pids.len());
         for &pid in mru_pids {
             if checked.insert(pid) {
                 scan_pid(pid, &mut exact, &mut udp_wildcard, &mut remaining_exact);
-                if remaining_exact == 0 && !need_udp {
+                if remaining_exact == 0 {
                     return SocketOwners {
                         exact,
                         udp_wildcard,
                     };
                 }
             }
-        }
-        if remaining_exact == 0 {
-            return SocketOwners {
-                exact,
-                udp_wildcard,
-            };
         }
 
         // Phase 2: Cold scan of remaining PIDs only when targets are still unresolved.
@@ -2810,7 +3388,7 @@ mod macos_proc {
                     continue;
                 }
                 scan_pid(pid, &mut exact, &mut udp_wildcard, &mut remaining_exact);
-                if remaining_exact == 0 && !need_udp {
+                if remaining_exact == 0 {
                     break;
                 }
             }
@@ -2935,21 +3513,47 @@ mod tests {
             session: TrafficTotals::default(),
             recent_owners: VecDeque::new(),
             seen_conns: HashMap::new(),
+            live_counts: HashMap::new(),
             live_history: VecDeque::new(),
-            last_ingest_ms: None,
+            last_ingest_at: None,
             seen_gen: 0,
             active_session: None,
             ephemeral_session: None,
             last_compacted_day: None,
             version: 1,
+            past_version: 1,
             cache: None,
             detail_cache: None,
+            past_detail_cache: None,
             dirty: false,
             last_flush: Instant::now(),
             last_sample: None,
             #[cfg(target_os = "macos")]
             proc_cache: ProcLookupCache::default(),
         }
+    }
+
+    fn ingest_test(
+        inner: &mut TrackerInner,
+        session_id: &SessionId,
+        snap: &TrafficConnectionsSample,
+        probed_fallback: bool,
+        today: NaiveDate,
+        local_hour: u8,
+        now: DateTime<Utc>,
+    ) -> bool {
+        ingest_at(
+            inner,
+            session_id,
+            snap,
+            probed_fallback,
+            IngestClock {
+                today,
+                local_hour,
+                now,
+                mono_now: None,
+            },
+        )
     }
 
     #[test]
@@ -2965,18 +3569,18 @@ mod tests {
             connections: vec![make_conn("a", Some("/usr/bin/client"), false, 0, 0)],
         };
         for _ in 0..2 {
-            ingest_at(&mut inner, &first, &snap, true, day, 12, now);
+            ingest_test(&mut inner, &first, &snap, true, day, 12, now);
         }
         assert_eq!(inner.recent_owners.len(), 1);
         assert_eq!(inner.recent_owners[0].2, "client");
         snap.connections.clear();
-        ingest_at(&mut inner, &next, &snap, true, day, 12, now);
+        ingest_test(&mut inner, &next, &snap, true, day, 12, now);
         assert!(inner.recent_owners.is_empty());
         snap.connections.push(make_conn("b", Some("other"), false, 0, 0));
-        ingest_at(&mut inner, &next, &snap, true, day, 12, now);
+        ingest_test(&mut inner, &next, &snap, true, day, 12, now);
         assert_eq!(inner.recent_owners.len(), 1);
         let later = now + chrono::Duration::seconds(301);
-        ingest_at(&mut inner, &next, &snap, true, day, 12, later);
+        ingest_test(&mut inner, &next, &snap, true, day, 12, later);
         assert!(inner.recent_owners.is_empty());
     }
 
@@ -3010,7 +3614,7 @@ mod tests {
                 make_conn("c2", None, false, 200, 0),
             ],
         };
-        ingest_at(
+        ingest_test(
             &mut inner,
             &SessionId::Verified("kernel:1:1".into()),
             &snap,
@@ -3045,7 +3649,7 @@ mod tests {
             download_total: 0,
             connections: vec![make_conn("c1", Some("/Applications/Safari.app/Contents/MacOS/Safari"), false, 100, 0)],
         };
-        assert!(ingest_at(&mut inner, &sid, &s1, false, d1, 10, Utc::now()));
+        assert!(ingest_test(&mut inner, &sid, &s1, false, d1, 10, Utc::now()));
         let v1 = build_snapshot(&inner.ledger, &inner.session, d1, TrafficRange::Today);
         assert_eq!(v1.today.upload, 100);
         assert_eq!(v1.lifetime.upload, 100);
@@ -3056,7 +3660,7 @@ mod tests {
             download_total: 0,
             connections: vec![make_conn("c1", Some("/Applications/Safari.app/Contents/MacOS/Safari"), false, 100, 0)],
         };
-        assert!(!ingest_at(&mut inner, &sid, &s2, false, d1, 10, Utc::now()));
+        assert!(!ingest_test(&mut inner, &sid, &s2, false, d1, 10, Utc::now()));
         assert_eq!(inner.ledger.lifetime.upload, 100);
 
         // Tick 3: unattributed 50 bytes arrive on day 1 (`upload_total` jumps to 150, c1 stays 100).
@@ -3065,7 +3669,7 @@ mod tests {
             download_total: 0,
             connections: vec![make_conn("c1", Some("/Applications/Safari.app/Contents/MacOS/Safari"), false, 100, 0)],
         };
-        assert!(ingest_at(&mut inner, &sid, &s3, false, d1, 11, Utc::now()));
+        assert!(ingest_test(&mut inner, &sid, &s3, false, d1, 11, Utc::now()));
         assert_eq!(inner.ledger.lifetime.upload, 150);
 
         // Tick 4: midnight rolls over to day 2; c1 sends 20 bytes while upload_total still lags at 150.
@@ -3075,7 +3679,7 @@ mod tests {
             download_total: 0,
             connections: vec![make_conn("c1", Some("/Applications/Safari.app/Contents/MacOS/Safari"), false, 120, 0)],
         };
-        assert!(ingest_at(&mut inner, &sid, &s4, false, d2, 0, Utc::now()));
+        assert!(ingest_test(&mut inner, &sid, &s4, false, d2, 0, Utc::now()));
         let v2 = build_snapshot(&inner.ledger, &inner.session, d2, TrafficRange::Today);
         assert_eq!(v2.today.upload, 20);
         let s5 = TrafficConnectionsSample {
@@ -3083,7 +3687,7 @@ mod tests {
             download_total: 0,
             connections: vec![make_conn("c1", Some("/Applications/Safari.app/Contents/MacOS/Safari"), false, 120, 0)],
         };
-        assert!(!ingest_at(&mut inner, &sid, &s5, false, d2, 0, Utc::now()));
+        assert!(!ingest_test(&mut inner, &sid, &s5, false, d2, 0, Utc::now()));
         assert_eq!(inner.ledger.lifetime.upload, 170);
     }
 
@@ -3108,9 +3712,9 @@ mod tests {
             }
             TrafficConnectionsSample { upload_total: 100, download_total: 0, connections }
         };
-        assert!(ingest_at(&mut inner, &sid, &sample(true), true, day, 12, Utc::now()));
-        ingest_at(&mut inner, &sid, &sample(false), true, day, 12, Utc::now());
-        ingest_at(&mut inner, &sid, &sample(true), true, day, 12, Utc::now());
+        assert!(ingest_test(&mut inner, &sid, &sample(true), true, day, 12, Utc::now()));
+        ingest_test(&mut inner, &sid, &sample(false), true, day, 12, Utc::now());
+        ingest_test(&mut inner, &sid, &sample(true), true, day, 12, Utc::now());
         assert_eq!(inner.ledger.lifetime.upload, 100);
         let view = build_snapshot(&inner.ledger, &inner.session, day, TrafficRange::Today);
         let attributed: u64 = view.apps.iter().map(|a| a.upload).sum();
@@ -3134,14 +3738,14 @@ mod tests {
                 20_000,
             )],
         };
-        assert!(ingest_at(&mut inner, &sid, &s1, false, d, 12, Utc::now()));
+        assert!(ingest_test(&mut inner, &sid, &s1, false, d, 12, Utc::now()));
 
         let stale = TrafficConnectionsSample {
             upload_total: 9_000,
             download_total: 19_000,
             connections: vec![],
         };
-        assert!(!ingest_at(&mut inner, &sid, &stale, false, d, 12, Utc::now()));
+        assert!(!ingest_test(&mut inner, &sid, &stale, false, d, 12, Utc::now()));
         assert_eq!(
             inner.ledger.lifetime,
             TrafficTotals {
@@ -3157,7 +3761,7 @@ mod tests {
             download_total: 600,
             connections: vec![],
         };
-        assert!(ingest_at(&mut inner, &eph, &s2, false, d, 12, Utc::now()));
+        assert!(ingest_test(&mut inner, &eph, &s2, false, d, 12, Utc::now()));
         assert_eq!(
             inner.ledger.lifetime,
             TrafficTotals {
@@ -3175,26 +3779,26 @@ mod tests {
         };
         let today = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
         for offset in 0..MAX_DAILY_RETENTION {
-            let key = (today - chrono::Duration::days(offset as i64))
-                .format("%Y-%m-%d")
-                .to_string();
+            let key = fmt_day(today, offset as i64);
             ledger.daily.insert(
                 key,
-                StoredDailyBucket {
+                Arc::new(StoredDailyBucket {
                     upload: 10,
                     download: 20,
                     apps: StoredAppGroup::default(),
-                },
+                    unattributed_hourly: BTreeMap::new(),
+                }),
             );
         }
         for bad in ["2099-01-01", "20-1-1", "2026-1-5"] {
             ledger.daily.insert(
                 bad.into(),
-                StoredDailyBucket {
+                Arc::new(StoredDailyBucket {
                     upload: 999,
                     download: 999,
                     apps: StoredAppGroup::default(),
-                },
+                    unattributed_hourly: BTreeMap::new(),
+                }),
             );
         }
         ledger.monthly.insert(
@@ -3262,11 +3866,12 @@ mod tests {
         old_apps.add_delta(Some("OldApp"), 400, 500, &old_meta, true);
         ledger.daily.insert(
             expired_day.clone(),
-            StoredDailyBucket {
+            Arc::new(StoredDailyBucket {
                 upload: 400,
                 download: 500,
-                apps: old_apps.clone(),
-            },
+                apps: old_apps,
+                unattributed_hourly: BTreeMap::new(),
+            }),
         );
         let mut kept_apps = StoredAppGroup::default();
         let kept_meta = AppDeltaMeta {
@@ -3283,13 +3888,13 @@ mod tests {
         kept_apps.add_delta(Some("Safari"), 100, 200, &kept_meta, true);
         ledger.daily.insert(
             oldest_kept.clone(),
-            StoredDailyBucket {
+            Arc::new(StoredDailyBucket {
                 upload: 100,
                 download: 200,
                 apps: kept_apps,
-            },
+                unattributed_hourly: BTreeMap::new(),
+            }),
         );
-        ledger.lifetime_apps = old_apps;
 
         assert!(compact_ledger(&mut ledger, today));
         assert!(!ledger.daily.contains_key(&expired_day));
@@ -3302,10 +3907,9 @@ mod tests {
                 download: 200
             }
         );
-        assert!(!ledger.lifetime_apps.named.contains_key("OldApp"));
         assert_eq!(
-            ledger
-                .lifetime_apps
+            ledger.daily[&oldest_kept]
+                .apps
                 .named
                 .get("Safari")
                 .and_then(|s| s.bundle_path.as_deref()),
@@ -3327,18 +3931,19 @@ mod tests {
 
         // Verify 3-day and 14-day boundaries: day -2/-13 included, day -3/-14 excluded.
         // Note `oldest_kept` (day -29) already contributes (100, 200) to `last_30d`.
-        let d2 = (today - chrono::Duration::days(2)).format("%Y-%m-%d").to_string();
-        let d3 = (today - chrono::Duration::days(3)).format("%Y-%m-%d").to_string();
-        let d13 = (today - chrono::Duration::days(13)).format("%Y-%m-%d").to_string();
-        let d14 = (today - chrono::Duration::days(14)).format("%Y-%m-%d").to_string();
+        let d2 = fmt_day(today, 2);
+        let d3 = fmt_day(today, 3);
+        let d13 = fmt_day(today, 13);
+        let d14 = fmt_day(today, 14);
         for (day, up, down) in [(d2, 10, 20), (d3, 15, 25), (d13, 30, 40), (d14, 70, 80)] {
             ledger.daily.insert(
                 day,
-                StoredDailyBucket {
+                Arc::new(StoredDailyBucket {
                     upload: up,
                     download: down,
                     apps: StoredAppGroup::default(),
-                },
+                    unattributed_hourly: BTreeMap::new(),
+                }),
             );
         }
         let snap3 = build_snapshot(&ledger, &TrafficTotals::default(), today, TrafficRange::Last3d);
@@ -3516,20 +4121,21 @@ mod tests {
         };
         let t1 = Utc::now();
         let t2 = t1 + chrono::Duration::seconds(2);
-        assert!(ingest_at(&mut inner, &sid, &snap1, true, d1, 9, t1));
+        assert!(ingest_test(&mut inner, &sid, &snap1, true, d1, 9, t1));
 
         // Day 2: Chrome gets +2_000 down on c1 at hour 15, 2s after t1 -> 1_000 B/s live download.
+        // Because midnight rolled over, T11 resets `seen.counted`, so Day 2 registers 1 active connection.
         c1.download = 6_000;
         let snap2 = TrafficConnectionsSample {
             upload_total: 2_000,
             download_total: 8_500,
             connections: vec![c1.clone()],
         };
-        assert!(ingest_at(&mut inner, &sid, &snap2, true, d2, 15, t2));
+        assert!(ingest_test(&mut inner, &sid, &snap2, true, d2, 15, t2));
 
         let mut detail = build_app_detail(
             &inner.ledger,
-            &inner.seen_conns,
+            &inner.live_counts,
             &inner.live_history,
             d2,
             TrafficAppTarget::App("Google Chrome".into()),
@@ -3579,7 +4185,7 @@ mod tests {
                 start: "2026-12-19T07:00:01Z".into(),
             },
         ];
-        attach_live_connections_inner(&mut detail, &live_records, &inner.seen_conns);
+        attach_live_connections_inner(&mut detail, &live_records, &inner.seen_conns, false);
         assert_eq!(detail.live_count, 1);
         assert_eq!(detail.active_connections.len(), 1);
         assert_eq!(detail.active_connections[0].id, "c1");
@@ -3595,7 +4201,17 @@ mod tests {
         assert_eq!(detail.direct_bytes, 2_000);
         assert_eq!(detail.tcp_bytes, 7_000);
         assert_eq!(detail.udp_bytes, 2_000);
-        assert_eq!(detail.connections, 2);
+        // Day 1: c1 + c2 (2); Day 2 after midnight rollover: c1 counted again (1) -> 3 total across Last7d.
+        assert_eq!(detail.connections, 3);
+        let today_detail = build_app_detail(
+            &inner.ledger,
+            &inner.live_counts,
+            &inner.live_history,
+            d2,
+            TrafficAppTarget::App("Google Chrome".into()),
+            TrafficRange::Today,
+        );
+        assert_eq!(today_detail.connections, 1);
         assert_eq!(detail.rank, Some(1));
         assert_eq!(detail.period_total_bytes, 10_500);
         assert_eq!(detail.active_days_30d, 2);
@@ -3627,7 +4243,7 @@ mod tests {
         // System target unifies unknown (300/700) + unattributed (200/300) = 500/1000.
         let sys_detail = build_app_detail(
             &inner.ledger,
-            &inner.seen_conns,
+            &inner.live_counts,
             &inner.live_history,
             d2,
             TrafficAppTarget::System,
@@ -3669,11 +4285,11 @@ mod tests {
             download_total: total_down,
             connections: conns,
         };
-        assert!(ingest_at(&mut inner, &sid, &snap, true, d, 14, Utc::now()));
+        assert!(ingest_test(&mut inner, &sid, &snap, true, d, 14, Utc::now()));
 
         let detail = build_app_detail(
             &inner.ledger,
-            &inner.seen_conns,
+            &inner.live_counts,
             &inner.live_history,
             d,
             TrafficAppTarget::App("Safari".into()),
@@ -3709,11 +4325,11 @@ mod tests {
             }
         });
         let parsed: PersistedTrafficLedger = serde_json::from_value(legacy).unwrap();
-        let empty_seen = HashMap::new();
+        let empty_counts = HashMap::new();
         let empty_history = VecDeque::new();
         let legacy_detail = build_app_detail(
             &parsed,
-            &empty_seen,
+            &empty_counts,
             &empty_history,
             d,
             TrafficAppTarget::App("Safari".into()),
@@ -3748,7 +4364,7 @@ mod tests {
         };
         {
             let mut inner = tracker.inner.lock().unwrap();
-            assert!(ingest_at(&mut inner, &sid, &snap1, true, today, 10, t0));
+            assert!(ingest_test(&mut inner, &sid, &snap1, true, today, 10, t0));
         }
         let d_alpha = tracker.app_detail(TrafficAppTarget::App("Alpha".into()), TrafficRange::Today);
         let d_beta = tracker.app_detail(TrafficAppTarget::App("Beta".into()), TrafficRange::Today);
@@ -3775,12 +4391,13 @@ mod tests {
         };
         {
             let mut inner = tracker.inner.lock().unwrap();
-            assert!(ingest_at(&mut inner, &sid, &snap2, true, today, 10, t0 + chrono::Duration::seconds(3)));
+            assert!(ingest_test(&mut inner, &sid, &snap2, true, today, 10, t0 + chrono::Duration::seconds(3)));
         }
         let d_beta_after = tracker.app_detail(TrafficAppTarget::App("Beta".into()), TrafficRange::Today);
         assert_eq!(d_beta_after.download, 4_000);
         assert_eq!(d_beta_after.rank, Some(1));
         assert_eq!(d_beta_after.live_down_bps, 1_000);
+        assert!(d_beta_after.ledger_revision > d_beta.ledger_revision);
     }
 
     #[test]
@@ -3811,12 +4428,12 @@ mod tests {
             download_total: total_down,
             connections: conns,
         };
-        assert!(ingest_at(&mut inner, &sid, &snap1, true, d1, 10, Utc::now()));
+        assert!(ingest_test(&mut inner, &sid, &snap1, true, d1, 10, Utc::now()));
 
         // Expected overflow = 100 + 200 + 300 + 400 + 500 = 1500.
         let other_detail = build_app_detail(
             &inner.ledger,
-            &inner.seen_conns,
+            &inner.live_counts,
             &inner.live_history,
             d1,
             TrafficAppTarget::Other,
@@ -3824,6 +4441,9 @@ mod tests {
         );
         assert_eq!(other_detail.download, 1_500);
         assert_eq!(other_detail.tcp_bytes, 1_500);
+        // T14: synthetic `Other` bucket must NEVER inherit an evicted app's `bundle_path`.
+        assert_eq!(other_detail.bundle_path, None);
+        assert_eq!(inner.ledger.daily["2026-12-18"].apps.other.bundle_path, None);
         let host_sum: u64 = other_detail.hosts.iter().map(|h| h.download).sum::<u64>()
             + other_detail.hosts_other.as_ref().map_or(0, |o| o.download);
         assert_eq!(host_sum, 1_500);
@@ -3835,5 +4455,109 @@ mod tests {
         assert!(d1_bucket.apps.other.hourly.is_empty());
         assert!(d1_bucket.apps.named.values().all(|a| a.hourly.is_empty()));
         assert_eq!(d1_bucket.apps.other.download, 1_500);
+    }
+
+    #[test]
+    fn t10_t11_t14_live_decay_post_reset_counting_and_system_hourly_unattributed() {
+        let mut inner = fresh_inner();
+        let d = NaiveDate::from_ymd_opt(2026, 12, 19).unwrap();
+        let sid = SessionId::Verified("kernel:77:1".into());
+        let t0 = Instant::now();
+        let w0 = Utc::now();
+
+        // Tick 1: Safari transfers 3_000 bytes + 1_000 unattributed bytes at hour 14.
+        let s1 = TrafficConnectionsSample {
+            upload_total: 0,
+            download_total: 4_000,
+            connections: vec![make_conn(
+                "c1",
+                Some("/Applications/Safari.app/Contents/MacOS/Safari"),
+                false,
+                0,
+                3_000,
+            )],
+        };
+        assert!(ingest_at(
+            &mut inner,
+            &sid,
+            &s1,
+            true,
+            IngestClock {
+                today: d,
+                local_hour: 14,
+                now: w0,
+                mono_now: Some(t0),
+            }
+        ));
+
+        // Tick 2 (2s later): Safari +2_000 down, +1_000 unattributed -> Safari 1_000 B/s, System 500 B/s.
+        let s2 = TrafficConnectionsSample {
+            upload_total: 0,
+            download_total: 7_000,
+            connections: vec![make_conn(
+                "c1",
+                Some("/Applications/Safari.app/Contents/MacOS/Safari"),
+                false,
+                0,
+                5_000,
+            )],
+        };
+        assert!(ingest_at(
+            &mut inner,
+            &sid,
+            &s2,
+            true,
+            IngestClock {
+                today: d,
+                local_hour: 14,
+                now: w0 + chrono::Duration::seconds(2),
+                mono_now: Some(t0 + Duration::from_secs(2)),
+            }
+        ));
+
+        let sys_detail = build_app_detail(
+            &inner.ledger,
+            &inner.live_counts,
+            &inner.live_history,
+            d,
+            TrafficAppTarget::System,
+            TrafficRange::Today,
+        );
+        // System today_hourly must reflect unattributed bytes too (2_000 total at hour 14).
+        assert_eq!(sys_detail.today_hourly[14].download, 2_000);
+        // System live_series reflects the 500 B/s unattributed burst while active.
+        assert_eq!(sys_detail.live_series.last().unwrap().down_bps, 500);
+
+        // T10: when Safari has 0 live connections, `attach_live_summary` and `attach_live_connections_inner`
+        // must report 0 bps (never "0 connections · 1000 B/s").
+        let mut saf = build_app_detail(
+            &inner.ledger,
+            &inner.live_counts,
+            &inner.live_history,
+            d,
+            TrafficAppTarget::App("Safari".into()),
+            TrafficRange::Today,
+        );
+        assert_eq!(saf.live_down_bps, 1_000);
+        attach_live_connections_inner(&mut saf, &[], &inner.seen_conns, false);
+        assert_eq!(saf.live_count, 0);
+        assert_eq!(saf.live_down_bps, 0);
+
+        // T10: stale `last_ingest_at` (> LIVE_STALE_AFTER) forces live_bps to 0 even if connections exist.
+        let mut saf_stale = build_app_detail(
+            &inner.ledger,
+            &inner.live_counts,
+            &inner.live_history,
+            d,
+            TrafficAppTarget::App("Safari".into()),
+            TrafficRange::Today,
+        );
+        attach_live_summary(
+            &mut saf_stale,
+            &inner.live_counts,
+            &inner.live_history,
+            Some(Instant::now() - Duration::from_secs(10)),
+        );
+        assert_eq!(saf_stale.live_down_bps, 0);
     }
 }

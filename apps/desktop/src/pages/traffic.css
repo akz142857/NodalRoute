@@ -31,9 +31,11 @@
 }
 
 .tstats-muted { color: var(--tstats-muted); }
-.tstats-down { color: var(--ds-green); }
+/* Ensure WCAG AA >= 4.5:1 text contrast on light surfaces while keeping bright accents in dark mode. */
+.tstats-down { color: color-mix(in srgb, var(--ds-green) 68%, var(--ds-text-primary)); }
 .tstats-up { color: var(--ds-accent); }
 .tstats-danger { color: color-mix(in srgb, var(--ds-red) 84%, var(--ds-text-primary)); }
+:root.dark .tstats-down { color: var(--ds-green); }
 
 .tstats-kpi-grid {
   display: grid;
@@ -378,6 +380,12 @@
 .tstats-seg-sm button { height: 22px; padding-inline: 8px; font-size: 11px; text-align: center; }
 
 .tstats-bento-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; align-items: stretch; }
+.tstats-bento-row.tstats-bento-single { grid-template-columns: minmax(0, 1fr); }
+.tstats-error-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 10px 14px; border-radius: 12px;
+  color: color-mix(in srgb, var(--ds-red) 84%, var(--ds-text-primary));
+}
 .tstats-widget-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 26px; }
 .tstats-heat-card,
 .tstats-wave-card { display: flex; flex-direction: column; min-width: 0; padding: 14px 16px; }
@@ -461,11 +469,11 @@
 
 .tstats-heat-meta {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
-  height: 16px; line-height: 16px; margin-top: 6px; font-size: 10.5px;
+  min-height: 24px; line-height: 16px; margin-top: 6px; font-size: 10.5px;
 }
 .tstats-heat-month-nav { display: inline-flex; align-items: center; gap: 2px; min-width: 0; }
 .tstats-heat-month-nav button {
-  display: grid; place-items: center; width: 16px; height: 16px; border-radius: 4px; color: var(--tstats-muted);
+  display: grid; place-items: center; width: 24px; height: 24px; border-radius: 5px; color: var(--tstats-muted);
 }
 .tstats-heat-month-nav button:hover:not(:disabled) { background: var(--ds-control-bg); color: var(--ds-text-primary); }
 .tstats-heat-month-nav button:disabled { opacity: 0.3; }
@@ -505,14 +513,17 @@
 .tstats-live-table thead th:nth-child(4) { width: 120px; text-align: right; }
 .tstats-live-table thead th:last-child { width: 72px; text-align: right; }
 
-.tstats-tcp { color: var(--ds-teal); }
-.tstats-udp { color: var(--ds-amber); }
+.tstats-tcp { color: color-mix(in srgb, var(--ds-teal) 68%, var(--ds-text-primary)); }
+.tstats-udp { color: color-mix(in srgb, var(--ds-amber) 66%, var(--ds-text-primary)); }
+:root.dark .tstats-tcp { color: var(--ds-teal); }
+:root.dark .tstats-udp { color: var(--ds-amber); }
 
 .tstats-detail-toolbar {
   display: flex; align-items: center; justify-content: space-between;
   flex-wrap: nowrap; gap: 10px; padding: 12px 14px; border-bottom: 1px solid var(--ds-separator);
 }
-.tstats-detail-toolbar .tstats-seg { min-width: 0; max-width: 100%; overflow-x: auto; }
+.tstats-detail-toolbar .tstats-seg { min-width: 0; max-width: 100%; overflow-x: auto; padding: 3px; }
+.tstats-detail-toolbar .tstats-seg button:focus-visible { outline-offset: -1px; }
 .tstats-detail-toolbar .tstats-search { flex: 0 1 220px; min-width: 140px; }
 .tstats-tab-badge {
   display: inline-flex; align-items: center; justify-content: center; margin-left: 5px;
@@ -545,14 +556,17 @@
 }
 .tstats-facts > div:last-child { padding-bottom: 0; border-bottom: none; }
 .tstats-facts dt { color: var(--tstats-muted); font-weight: 500; }
-.tstats-facts dd { margin: 0; word-break: break-all; color: var(--ds-text-primary); }
+.tstats-facts dd { margin: 0; overflow-wrap: anywhere; color: var(--ds-text-primary); }
 
+@container tstats (max-width: 860px) {
+  .tstats-proto-col { display: none; }
+}
 @container tstats (max-width: 759px) {
   .tstats-hero { padding: 14px; }
   .tstats-hero-icon, .tstats-hero-icon-fallback { width: 52px; height: 52px; border-radius: 12px; }
   .tstats-hero-title { font-size: 18px; }
   .tstats-kpi-grid, .tstats-detail-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .tstats-kpi:first-child { grid-column: 1 / -1; }
+  .tstats-kpi-grid > .tstats-kpi:first-child { grid-column: 1 / -1; }
   .tstats-bento-row { grid-template-columns: minmax(0, 1fr); }
   .tstats-wave-card { grid-column: auto; }
   .tstats-detail-toolbar { flex-wrap: wrap; }

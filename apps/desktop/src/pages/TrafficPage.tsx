@@ -10,13 +10,15 @@ import {
 } from "lucide-react";
 import { api, formatBytes, formatError } from "../api";
 import { ConfirmSheet } from "../components/ConfirmSheet";
+import { TrafficAppDetailView } from "../components/TrafficAppDetailView";
 import {
   FilterInput,
-  TrafficAppDetailView,
+  ShareBar,
   findScrollContainer,
-  rovingArrowIndex,
+  rovingArrowMove,
+  trafficRangeOptions,
   useScrollFloor,
-} from "../components/TrafficAppDetailView";
+} from "./traffic/shared";
 import { tr, useLanguage } from "../interface";
 import { primaryKey } from "../platform";
 import type {
@@ -92,6 +94,7 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, hideIp,
   // Monotonic generation counter guards against stale async responses overwriting
   // newer range selections or a freshly cleared state (Invariant T7 / I8 / I30).
   const reqGen = useRef(0);
+  const manualInFlightRef = useRef(0);
   const resettingRef = useRef(false);
   const rangeRef = useRef(range);
   rangeRef.current = range;
@@ -102,6 +105,7 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, hideIp,
   const pageRef = useRef<HTMLDivElement>(null);
   const listFloor = useScrollFloor<HTMLDivElement>(visible && selectedApp === null);
   const listScrollTop = useRef(0);
+  const openRangeRef = useRef<TrafficRange>(range);
   const returnFocusRowRef = useRef<string | null>(null);
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -111,6 +115,7 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, hideIp,
 
   const openDetail = useCallback((row: TrafficRow) => {
     listScrollTop.current = findScrollContainer(pageRef.current)?.scrollTop ?? 0;
+    openRangeRef.current = rangeRef.current;
     returnFocusRowRef.current = row.rowKey;
     setSelectedApp({
       rowKey: row.rowKey,
@@ -124,12 +129,18 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, hideIp,
     setSelectedApp(null);
   }, []);
 
-  // Restore focus to the app row button after drilling back from detail view.
+  // Restore scroll and focus after drilling back from detail view (falling back if range changed).
   useLayoutEffect(() => {
     const page = pageRef.current;
     if (!page || !returnFocusRowRef.current) return;
     const scroller = findScrollContainer(page);
-    if (scroller) scroller.scrollTop = selectedApp ? 0 : listScrollTop.current;
+    if (scroller) {
+      scroller.scrollTop = selectedApp
+        ? 0
+        : rangeRef.current === openRangeRef.current
+          ? listScrollTop.current
+          : 0;
+    }
     if (selectedApp) {
       page.querySelector<HTMLElement>("h2")?.focus({ preventScroll: true });
       return;
@@ -139,22 +150,30 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, hideIp,
     const btn = rowBtnRefs.current.get(key);
     if (btn && btn.isConnected) {
       btn.focus({ preventScroll: true });
+    } else {
+      searchRef.current?.focus({ preventScroll: true });
     }
   }, [selectedApp]);
 
   const load = useCallback(async (targetRange: TrafficRange, manual = false) => {
     if (resettingRef.current && !manual) return;
     const gen = ++reqGen.current;
-    if (manual) setRefreshing(true);
+    if (manual) {
+      manualInFlightRef.current += 1;
+      setRefreshing(true);
+    }
     try {
       const data = await api.getTrafficStats(targetRange);
-      if (gen === reqGen.current) {
+      if (mountedRef.current && gen === reqGen.current) {
         setStats(data);
       }
     } catch (error) {
-      if (manual && gen === reqGen.current) onNotify(formatError(error));
+      if (manual && mountedRef.current && gen === reqGen.current) onNotify(formatError(error));
     } finally {
-      if (manual && gen === reqGen.current) setRefreshing(false);
+      if (manual) {
+        manualInFlightRef.current = Math.max(0, manualInFlightRef.current - 1);
+        if (mountedRef.current && manualInFlightRef.current === 0) setRefreshing(false);
+      }
     }
   }, [onNotify]);
 
@@ -187,7 +206,7 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, hideIp,
         event.isComposing ||
         event.keyCode === 229 ||
         event.key.toLowerCase() !== "f" ||
-        document.querySelector('dialog:modal, [role="menu"]')
+        document.querySelector('dialog:modal, [role="dialog"], [role="menu"]')
       ) {
         return;
       }
@@ -388,18 +407,13 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, hideIp,
     },
   ];
 
-  const ranges: readonly [TrafficRange, string][] = [
-    ["today", tr("今日")],
-    ["last_3d", tr("近 3 天")],
-    ["last_7d", tr("近 7 天")],
-    ["last_14d", tr("近 14 天")],
-    ["last_30d", tr("近 30 天")],
-  ];
+  const ranges = useMemo(trafficRangeOptions, [language]);
 
   const handleBarKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
-    const next = rovingArrowIndex(event, index, chartPoints.length);
-    if (next === null) return;
+    const { next, handled } = rovingArrowMove(event, index, chartPoints.length);
+    if (!handled) return;
     event.preventDefault();
+    if (next === null) return;
     setActiveBarIdx(next);
     barRefs.current[next]?.focus({ preventScroll: true });
   };
@@ -471,7 +485,7 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, hideIp,
                 ))}
               </div>
             </div>
-            <p aria-live="polite" className="tstats-chart-readout tstats-muted mono tabular-nums">
+            <p className="tstats-chart-readout tstats-muted mono tabular-nums">
               {activeBar ? (
                 <>
                   {activeBar.key} · {tr("合计")} {formatBytes(activeBar.upload + activeBar.download)}
@@ -579,7 +593,7 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, hideIp,
             <FilterInput
               inputRef={searchRef}
               value={query}
-              onChange={v => { listFloor.lock(); setQuery(v); }}
+              onChange={v => { listFloor.lock(true); setQuery(v); }}
               placeholder={tr("搜索应用或进程")}
               title={tr("在当前列表中查找 (⌘F)")}
             />
@@ -590,7 +604,7 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, hideIp,
               onClick={() => void load(range, true)}
               title={tr("立即刷新流量统计")}
             >
-              <RefreshCw className={"h-3.5 w-3.5" + (refreshing ? " animate-spin" : "")} />
+              <RefreshCw className={"h-3.5 w-3.5" + (refreshing ? " animate-spin" : "")} aria-hidden="true" />
               {tr("刷新")}
             </button>
             <button
@@ -599,7 +613,7 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, hideIp,
               disabled={!hasAnyData}
               onClick={() => setConfirmReset(true)}
             >
-              <Trash2 className="h-3.5 w-3.5" />
+              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
               {tr("清零统计…")}
             </button>
           </div>
@@ -618,15 +632,8 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, hideIp,
               </thead>
               <tbody>
                 {filteredRows.map(row => {
-                  const sharePct = denomBytes > 0 ? Math.min(100, (row.total / denomBytes) * 100) : 0;
                   const routedSum = row.proxy_bytes + row.direct_bytes;
                   const unattrBytes = row.hasUnattributed ? Math.max(0, row.total - routedSum) : 0;
-                  const barBase = row.hasUnattributed ? Math.max(row.total, routedSum) : routedSum;
-                  const proxyPct = barBase > 0 ? (row.proxy_bytes / barBase) * 100 : 0;
-                  const directPct = barBase > 0 ? (row.direct_bytes / barBase) * 100 : 0;
-                  const unattrPct = row.hasUnattributed && barBase > routedSum
-                    ? ((barBase - routedSum) / barBase) * 100
-                    : 0;
                   const iconUrl = row.appName ? appIconCache.get(row.appName) : null;
                   return (
                     <tr
@@ -685,34 +692,13 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, hideIp,
                         </button>
                       </th>
                       <td>
-                        <div className="tstats-share">
-                          <span className="tstats-share-bar" aria-hidden="true">
-                            {row.hasUnattributed && routedSum === 0 ? (
-                              <span
-                                className="tstats-share-muted"
-                                style={{ width: `${Math.max(2, sharePct)}%` }}
-                              />
-                            ) : (
-                              <span
-                                className="tstats-share-fill"
-                                style={{ width: `${Math.max(2, sharePct)}%` }}
-                              >
-                                {row.proxy_bytes > 0 && (
-                                  <span className="tstats-share-proxy" style={{ width: `${proxyPct}%` }} />
-                                )}
-                                {row.direct_bytes > 0 && (
-                                  <span className="tstats-share-direct" style={{ width: `${directPct}%` }} />
-                                )}
-                                {unattrPct > 0 && (
-                                  <span className="tstats-share-muted" style={{ width: `${unattrPct}%` }} />
-                                )}
-                              </span>
-                            )}
-                          </span>
-                          <span className="mono text-[11px] tabular-nums">
-                            {sharePct >= 0.1 ? `${sharePct.toFixed(1)}%` : "<0.1%"}
-                          </span>
-                        </div>
+                        <ShareBar
+                          total={row.total}
+                          denom={denomBytes}
+                          proxyBytes={row.proxy_bytes}
+                          directBytes={row.direct_bytes}
+                          showUnattributed={row.hasUnattributed}
+                        />
                       </td>
                       <td className="tstats-route-col mono text-[11px] tabular-nums">
                         {row.hasUnattributed && routedSum === 0 ? (
@@ -750,7 +736,7 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, hideIp,
             </table>
             {!filteredRows.length && (
               <div role="status" className="tstats-empty">
-                <BarChart3 />
+                <BarChart3 aria-hidden="true" />
                 <span>
                   {loading
                     ? tr("加载工作区中...")

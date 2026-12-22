@@ -159,6 +159,21 @@ pub enum TrafficAppTarget {
     Other,
 }
 
+impl TrafficAppTarget {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if let Self::App(name) = self {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return Err("App target name must not be empty");
+            }
+            if name.len() > 256 || name.chars().any(char::is_control) {
+                return Err("App target name is invalid or too long");
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrafficBreakdownItem {
     pub key: String,
@@ -213,6 +228,8 @@ pub struct TrafficAppLiveConnection {
 pub struct TrafficAppDetailSnapshot {
     pub target: TrafficAppTarget,
     pub range: TrafficRange,
+    #[serde(default)]
+    pub ledger_revision: u64,
     pub today_date: String,
     pub bundle_path: Option<String>,
     pub upload: u64,

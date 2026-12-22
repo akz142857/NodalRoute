@@ -259,8 +259,8 @@ export const api = {
     }),
   resetTrafficStats: (range: TrafficRange = "today") =>
     invoke<TrafficStatsSnapshot>("reset_traffic_stats", { range }),
-  getAppIcons: (apps: string[]) =>
-    invoke<Record<string, string>>("get_app_icons", { apps }),
+  getAppIcons: (apps: string[], size?: number) =>
+    invoke<Record<string, string>>("get_app_icons", size === undefined ? { apps } : { apps, size }),
   closeConnection: (id: string) => invoke<void>("close_connection", { id }),
   closeAllConnections: () => invoke<void>("close_all_connections"),
   setRoutingMode: (mode: RoutingMode) =>

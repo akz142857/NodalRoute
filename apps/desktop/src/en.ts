@@ -3144,8 +3144,12 @@ export const english = {
   "当前共 {0} 条实时连接": "{0} active connections",
   "筛选实时连接": "Filter live connections",
   "该周期累计连接": "Total in selected period",
-  "返回流量统计": "Traffic Statistics",
+  "返回流量统计": "Traffic",
   "近 30 天累计 {0}": "30-day total {0}",
   "活跃 {0} 天": "Active {0}d",
-  "活跃强度图例": "Activity intensity legend"
+  "活跃强度图例": "Activity intensity legend",
+  "分流规则": "Rules",
+  "连接列表": "Connections",
+  "前 {0} / 共 {1}": "Top {0} of {1}",
+  "加载应用详情失败": "Failed to load app details"
 } as const;

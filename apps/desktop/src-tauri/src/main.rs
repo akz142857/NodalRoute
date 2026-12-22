@@ -592,6 +592,9 @@ async fn get_traffic_app_detail(
     refresh: Option<bool>,
     include_connections: Option<bool>,
 ) -> CmdResult<TrafficAppDetailSnapshot> {
+    if let Err(msg) = target.validate() {
+        return Err(core_model::RouteError::new(core_model::FailureStage::SchemaGuard, msg).into());
+    }
     Ok(state
         .orch
         .get_traffic_app_detail(
@@ -619,9 +622,18 @@ async fn reset_traffic_stats(
 async fn get_app_icons(
     state: State<'_, AppState>,
     apps: Vec<String>,
+    size: Option<u32>,
 ) -> CmdResult<std::collections::HashMap<String, String>> {
-    let trusted_bundles = state.orch.traffic_bundle_paths(&apps);
-    Ok(state.app_icons.resolve_batch(apps, trusted_bundles).await)
+    let bounded: Vec<String> = apps
+        .into_iter()
+        .filter(|a| !a.is_empty() && a.len() <= 256 && !a.chars().any(char::is_control))
+        .take(64)
+        .collect();
+    let trusted_bundles = state.orch.traffic_bundle_paths(&bounded);
+    Ok(state
+        .app_icons
+        .resolve_batch(bounded, trusted_bundles, size)
+        .await)
 }
 
 #[tauri::command]

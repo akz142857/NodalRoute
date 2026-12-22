@@ -497,10 +497,17 @@ pub fn is_direct_leaf(leaf: &str) -> bool {
 }
 
 /// Extracts `(direct, leaf_outbound)` from `chains[0]` without allocating a `Vec<String>`.
+/// Skips non-string / null entries (matching `read_string_vec`) instead of aborting `/connections`.
 fn read_chains_leaf<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<(bool, Option<String>), D::Error> {
     use std::borrow::Cow;
+    struct OptCowStr<'a>(Option<Cow<'a, str>>);
+    impl<'de> serde::Deserialize<'de> for OptCowStr<'de> {
+        fn deserialize<D2: serde::Deserializer<'de>>(d: D2) -> Result<Self, D2::Error> {
+            Ok(Self(read_opt_string(d)?))
+        }
+    }
     struct FirstLeaf;
     impl<'de> serde::de::Visitor<'de> for FirstLeaf {
         type Value = (bool, Option<String>);
@@ -513,7 +520,7 @@ fn read_chains_leaf<'de, D: serde::Deserializer<'de>>(
         ) -> Result<Self::Value, A::Error> {
             let mut direct = true;
             let mut leaf: Option<String> = None;
-            while let Some(elem) = seq.next_element::<Option<Cow<'de, str>>>()? {
+            while let Some(OptCowStr(elem)) = seq.next_element::<OptCowStr<'de>>()? {
                 if let Some(s) = elem {
                     direct = is_direct_leaf(&s);
                     if !s.is_empty() {
@@ -529,6 +536,32 @@ fn read_chains_leaf<'de, D: serde::Deserializer<'de>>(
         ignore_non_matching!((bool, Option<String>), (true, None); unit, bool, ints, float, str, map);
     }
     d.deserialize_any(FirstLeaf)
+}
+
+// `metadata: null` is still a present metadata key in Clash API responses.
+fn present_meta_or_null<'de, T, D>(d: D) -> Result<Option<T>, D::Error>
+where
+    T: Default + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    struct MetaOrNull<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Default + serde::Deserialize<'de>> serde::de::Visitor<'de> for MetaOrNull<T> {
+        type Value = Option<T>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("metadata object or null")
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(Some(T::default()))
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            map: A,
+        ) -> Result<Self::Value, A::Error> {
+            serde::Deserialize::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                .map(Some)
+        }
+    }
+    d.deserialize_any(MetaOrNull(std::marker::PhantomData))
 }
 
 fn read_traffic_connections<'de, D: serde::Deserializer<'de>>(
@@ -555,29 +588,6 @@ fn read_traffic_connections<'de, D: serde::Deserializer<'de>>(
         process: Option<Cow<'a, str>>,
     }
 
-    fn present_slim_meta<'de, D2: serde::Deserializer<'de>>(
-        d: D2,
-    ) -> Result<Option<SlimMeta<'de>>, D2::Error> {
-        struct MetaOrNull;
-        impl<'de> serde::de::Visitor<'de> for MetaOrNull {
-            type Value = Option<SlimMeta<'de>>;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("metadata object or null")
-            }
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(Some(SlimMeta::default()))
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                map: A,
-            ) -> Result<Self::Value, A::Error> {
-                serde::Deserialize::deserialize(serde::de::value::MapAccessDeserializer::new(map))
-                    .map(Some)
-            }
-        }
-        d.deserialize_any(MetaOrNull)
-    }
-
     fn default_direct_leaf() -> (bool, Option<String>) {
         (true, None)
     }
@@ -586,7 +596,7 @@ fn read_traffic_connections<'de, D: serde::Deserializer<'de>>(
     struct SlimConn<'a> {
         #[serde(default, borrow, deserialize_with = "read_opt_string")]
         id: Option<Cow<'a, str>>,
-        #[serde(default, borrow, deserialize_with = "present_slim_meta")]
+        #[serde(default, borrow, deserialize_with = "present_meta_or_null")]
         metadata: Option<SlimMeta<'a>>,
         #[serde(default = "default_direct_leaf", deserialize_with = "read_chains_leaf")]
         chains: (bool, Option<String>),
@@ -744,37 +754,11 @@ fn read_connections<'de, D: serde::Deserializer<'de>>(
         process: Option<Cow<'a, str>>,
     }
 
-    // `metadata: null` is still a present metadata key in Clash API responses.
-    fn present_meta<'de, D2: serde::Deserializer<'de>>(
-        d: D2,
-    ) -> Result<Option<RawMeta<'de>>, D2::Error> {
-        struct MetaOrNull;
-        impl<'de> serde::de::Visitor<'de> for MetaOrNull {
-            type Value = Option<RawMeta<'de>>;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("metadata object or null")
-            }
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(Some(RawMeta::default()))
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                map: A,
-            ) -> Result<Self::Value, A::Error> {
-                let meta = serde::Deserialize::deserialize(
-                    serde::de::value::MapAccessDeserializer::new(map),
-                )?;
-                Ok(Some(meta))
-            }
-        }
-        d.deserialize_any(MetaOrNull)
-    }
-
     #[derive(serde::Deserialize)]
     struct RawConn<'a> {
         #[serde(default, borrow, deserialize_with = "read_opt_string")]
         id: Option<Cow<'a, str>>,
-        #[serde(default, borrow, deserialize_with = "present_meta")]
+        #[serde(default, borrow, deserialize_with = "present_meta_or_null")]
         metadata: Option<RawMeta<'a>>,
         #[serde(default, borrow, deserialize_with = "read_opt_string")]
         rule: Option<Cow<'a, str>>,
@@ -1237,6 +1221,12 @@ impl ClashApiClient {
     }
 
     pub async fn close_connection(&self, id: &str) -> RouteResult<()> {
+        if id.trim().is_empty() {
+            return Err(RouteError::new(
+                FailureStage::SchemaGuard,
+                "Connection id must not be empty",
+            ));
+        }
         let encoded_id = encode_path_segment(id);
         let resp = self
             .http
@@ -1592,6 +1582,29 @@ mod tests {
         assert!(slim.connections[1].direct);
         assert_eq!(slim.connections[1].outbound.as_deref(), Some("DIRECT"));
         assert_eq!(slim.connections[1].process.as_deref(), Some("curl"));
+
+        // Non-string entries in `chains` must be skipped gracefully instead of failing `/connections`.
+        let noisy = serde_json::to_vec(&serde_json::json!({
+            "downloadTotal": 1,
+            "uploadTotal": 2,
+            "connections": [{
+                "id": "c3",
+                "metadata": {"network": "tcp", "host": "ok.example"},
+                "chains": [123, null, ["nested"], "Proxy-JP", "Auto"]
+            }]
+        }))
+        .unwrap();
+        let parsed: TrafficDetails = serde_json::from_slice(&noisy).unwrap();
+        assert_eq!(parsed.connections.len(), 1);
+        assert!(!parsed.connections[0].direct);
+        assert_eq!(parsed.connections[0].outbound.as_deref(), Some("Proxy-JP"));
+    }
+
+    #[tokio::test]
+    async fn close_connection_rejects_empty_id() {
+        let client = ClashApiClient::new("127.0.0.1:9090", "secret").unwrap();
+        let err = client.close_connection("   ").await.unwrap_err();
+        assert_eq!(err.stage, FailureStage::SchemaGuard);
     }
 }
 

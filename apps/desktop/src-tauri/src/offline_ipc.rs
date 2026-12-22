@@ -255,7 +255,15 @@ fn traffic_stats_and_app_icons_ipc_work_offline() {
         assert_eq!(detail["daily_30d"].as_array().unwrap().len(), 30);
         assert_eq!(detail["today_hourly"].as_array().unwrap().len(), 24);
     }
-    let icons = invoke("get_app_icons", json!({"apps":["../etc/passwd"]})).unwrap();
+    for bad in [
+        json!({"kind":"app","name":""}),
+        json!({"kind":"app","name":"bad\nname"}),
+        json!({"kind":"app","name":"x".repeat(300)}),
+    ] {
+        let err = invoke("get_traffic_app_detail", json!({"target": bad})).unwrap_err();
+        assert_eq!(err["stage"], "SchemaGuard");
+    }
+    let icons = invoke("get_app_icons", json!({"apps":["../etc/passwd"], "size": 128})).unwrap();
     assert_eq!(icons, json!({}));
 }
 

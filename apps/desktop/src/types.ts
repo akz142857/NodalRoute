@@ -343,6 +343,7 @@ export interface TrafficAppLiveConnection {
 export interface TrafficAppDetailSnapshot {
   target: TrafficAppTarget;
   range: TrafficRange;
+  ledger_revision?: number;
   today_date: string;
   bundle_path: string | null;
   upload: number;

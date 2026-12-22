@@ -1,11 +1,27 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { BarChart3, Cpu, Layers, RefreshCw, Search, Terminal, Trash2, X } from "lucide-react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  BarChart3,
+  ChevronRight,
+  Cpu,
+  Layers,
+  RefreshCw,
+  Terminal,
+  Trash2,
+} from "lucide-react";
 import { api, formatBytes, formatError } from "../api";
 import { ConfirmSheet } from "../components/ConfirmSheet";
+import {
+  FilterInput,
+  TrafficAppDetailView,
+  findScrollContainer,
+  rovingArrowIndex,
+  useScrollFloor,
+} from "../components/TrafficAppDetailView";
 import { tr, useLanguage } from "../interface";
-import { modifier, primaryKey } from "../platform";
+import { primaryKey } from "../platform";
 import type {
   AppTrafficBucket,
+  TrafficAppTarget,
   TrafficRange,
   TrafficStatsSnapshot,
   TrafficTotals,
@@ -30,6 +46,7 @@ function cacheIcon(app: string, uri: string | null) {
 interface Props {
   visible: boolean;
   running: boolean;
+  hideIp: boolean;
   onNotify: (message: string) => void;
 }
 
@@ -39,6 +56,7 @@ function sumTotals(t: TrafficTotals) {
 
 interface TrafficRow {
   rowKey: string;
+  target: TrafficAppTarget;
   appName: string | null;
   iconKind: "app" | "system" | "other";
   displayName: string;
@@ -52,7 +70,14 @@ interface TrafficRow {
   muted: boolean;
 }
 
-export const TrafficPage = memo(function TrafficPage({ visible, running, onNotify }: Props) {
+interface SelectedApp {
+  rowKey: string;
+  target: TrafficAppTarget;
+  appName: string | null;
+  displayName: string;
+}
+
+export const TrafficPage = memo(function TrafficPage({ visible, running, hideIp, onNotify }: Props) {
   const language = useLanguage();
   const [stats, setStats] = useState<TrafficStatsSnapshot | null>(null);
   const [range, setRange] = useState<TrafficRange>("today");
@@ -62,6 +87,7 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
   const [refreshing, setRefreshing] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
   const [iconBatchSeq, bumpIcons] = useState(0);
+  const [selectedApp, setSelectedApp] = useState<SelectedApp | null>(null);
 
   // Monotonic generation counter guards against stale async responses overwriting
   // newer range selections or a freshly cleared state (Invariant T7 / I8 / I30).
@@ -72,11 +98,49 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
   const searchRef = useRef<HTMLInputElement>(null);
   const chartRef = useRef<HTMLDivElement>(null);
   const barRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const rowBtnRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
+  const pageRef = useRef<HTMLDivElement>(null);
+  const listFloor = useScrollFloor<HTMLDivElement>(visible && selectedApp === null);
+  const listScrollTop = useRef(0);
+  const returnFocusRowRef = useRef<string | null>(null);
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
     return () => { mountedRef.current = false; };
   }, []);
+
+  const openDetail = useCallback((row: TrafficRow) => {
+    listScrollTop.current = findScrollContainer(pageRef.current)?.scrollTop ?? 0;
+    returnFocusRowRef.current = row.rowKey;
+    setSelectedApp({
+      rowKey: row.rowKey,
+      target: row.target,
+      appName: row.appName,
+      displayName: row.displayName,
+    });
+  }, []);
+
+  const closeDetail = useCallback(() => {
+    setSelectedApp(null);
+  }, []);
+
+  // Restore focus to the app row button after drilling back from detail view.
+  useLayoutEffect(() => {
+    const page = pageRef.current;
+    if (!page || !returnFocusRowRef.current) return;
+    const scroller = findScrollContainer(page);
+    if (scroller) scroller.scrollTop = selectedApp ? 0 : listScrollTop.current;
+    if (selectedApp) {
+      page.querySelector<HTMLElement>("h2")?.focus({ preventScroll: true });
+      return;
+    }
+    const key = returnFocusRowRef.current;
+    returnFocusRowRef.current = null;
+    const btn = rowBtnRefs.current.get(key);
+    if (btn && btn.isConnected) {
+      btn.focus({ preventScroll: true });
+    }
+  }, [selectedApp]);
 
   const load = useCallback(async (targetRange: TrafficRange, manual = false) => {
     if (resettingRef.current && !manual) return;
@@ -95,7 +159,7 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
   }, [onNotify]);
 
   useEffect(() => {
-    if (!visible) return;
+    if (!visible || selectedApp !== null) return;
     let cancelled = false;
     let timerId: number | undefined;
     const poll = async () => {
@@ -109,11 +173,11 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
       cancelled = true;
       if (timerId !== undefined) window.clearTimeout(timerId);
     };
-  }, [visible, running, range, load]);
+  }, [visible, running, range, selectedApp, load]);
 
   // Wire Cmd/Ctrl+F to focus search, guarded by open modals/menus and IME composition (I8).
   useEffect(() => {
-    if (!visible) return;
+    if (!visible || selectedApp !== null) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (
         event.defaultPrevented ||
@@ -136,7 +200,7 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [visible]);
+  }, [visible, selectedApp]);
 
   const handleReset = useCallback(async () => {
     resettingRef.current = true;
@@ -184,6 +248,7 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
         if (!systemRow) {
           systemRow = {
             rowKey: "system",
+            target: { kind: "system" },
             appName: null,
             iconKind: "system",
             displayName: tr("系统"),
@@ -207,6 +272,7 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
       } else if (item.kind.kind === "app") {
         out.push({
           rowKey: `app:${item.kind.name}`,
+          target: { kind: "app", name: item.kind.name },
           appName: item.kind.name,
           iconKind: "app",
           displayName: item.kind.name,
@@ -222,6 +288,7 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
       } else {
         out.push({
           rowKey: "other",
+          target: { kind: "other" },
           appName: null,
           iconKind: "other",
           displayName: tr("其他应用"),
@@ -330,24 +397,41 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
   ];
 
   const handleBarKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
-    const count = chartPoints.length;
-    if (!count || event.metaKey || event.altKey || event.ctrlKey || event.nativeEvent.isComposing || event.keyCode === 229) {
-      return;
-    }
-    const next = {
-      ArrowLeft: Math.max(0, index - 1),
-      ArrowRight: Math.min(count - 1, index + 1),
-      Home: 0,
-      End: count - 1,
-    }[event.key];
-    if (next === undefined || next === index) return;
+    const next = rovingArrowIndex(event, index, chartPoints.length);
+    if (next === null) return;
     event.preventDefault();
     setActiveBarIdx(next);
-    barRefs.current[next]?.focus();
+    barRefs.current[next]?.focus({ preventScroll: true });
   };
 
+  if (selectedApp) {
+    const selectedDisplayName =
+      selectedApp.target.kind === "system"
+        ? tr("系统")
+        : selectedApp.target.kind === "other"
+          ? tr("其他应用")
+          : selectedApp.displayName;
+    const selectedIconUrl = selectedApp.appName ? appIconCache.get(selectedApp.appName) ?? null : null;
+    return (
+      <div ref={pageRef} className="tstats-page">
+        <TrafficAppDetailView
+          visible={visible}
+          running={running}
+          hideIp={hideIp}
+          target={selectedApp.target}
+          displayName={selectedDisplayName}
+          iconUrl={selectedIconUrl}
+          range={range}
+          onRangeChange={setRange}
+          onBack={closeDetail}
+          onNotify={onNotify}
+        />
+      </div>
+    );
+  }
+
   return (
-    <div className="tstats-page">
+    <div ref={pageRef} className="tstats-page">
       <div className="tstats-stack">
           {/* 5 non-interactive KPI summary cards */}
           <section className="tstats-kpi-grid" aria-label={tr("流量统计汇总")}>
@@ -368,19 +452,8 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
 
           {/* Trend Bar Chart with roving tabindex */}
           <section className="tstats-card hig-card">
-            <div className="tstats-head">
-              <div className="min-w-0">
-                <h3>{tr("流量趋势")}</h3>
-                {activeBar && (
-                  <p aria-live="polite" className="tstats-muted mono mt-0.5 text-[11px] tabular-nums">
-                    {activeBar.key} · {tr("合计")} {formatBytes(activeBar.upload + activeBar.download)}
-                    {" · "}
-                    <span className="tstats-down">↓ {formatBytes(activeBar.download)}</span>
-                    {" · "}
-                    <span className="tstats-up">↑ {formatBytes(activeBar.upload)}</span>
-                  </p>
-                )}
-              </div>
+            <div className="tstats-chart-head">
+              <h3>{tr("流量趋势")}</h3>
               <div className="tstats-seg" role="group" aria-label={tr("趋势粒度")}>
                 {([
                   ["7d", tr("近 7 天")],
@@ -398,6 +471,19 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
                 ))}
               </div>
             </div>
+            <p aria-live="polite" className="tstats-chart-readout tstats-muted mono tabular-nums">
+              {activeBar ? (
+                <>
+                  {activeBar.key} · {tr("合计")} {formatBytes(activeBar.upload + activeBar.download)}
+                  {" · "}
+                  <span className="tstats-down">↓ {formatBytes(activeBar.download)}</span>
+                  {" · "}
+                  <span className="tstats-up">↑ {formatBytes(activeBar.upload)}</span>
+                </>
+              ) : (
+                "\u00A0"
+              )}
+            </p>
 
             {chartPoints.length === 0 ? (
               <div className="tstats-muted py-6 text-center">{tr("暂无历史趋势数据")}</div>
@@ -480,7 +566,7 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
                   key={id}
                   type="button"
                   aria-pressed={range === id}
-                  onClick={() => setRange(id)}
+                  onClick={() => { listFloor.lock(); setRange(id); }}
                 >
                   {label}
                 </button>
@@ -490,30 +576,13 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
               {filteredRows.length !== rows.length && <>{filteredRows.length} / </>}
               {rows.length} {tr("项")}
             </span>
-            <div className="tstats-search" title={tr("在当前列表中查找 (⌘F)")}>
-              <Search size={14} aria-hidden="true" />
-              <input
-                ref={searchRef}
-                aria-label={tr("搜索应用或进程")}
-                aria-keyshortcuts={`${modifier}+f`}
-                placeholder={tr("搜索应用或进程")}
-                value={query}
-                onChange={e => setQuery(e.target.value)}
-                spellCheck={false}
-                onKeyDown={e => {
-                  if (e.key === "Escape" && !e.nativeEvent.isComposing) setQuery("");
-                }}
-              />
-              {query && (
-                <button
-                  type="button"
-                  aria-label={tr("清除搜索")}
-                  onClick={() => { setQuery(""); searchRef.current?.focus(); }}
-                >
-                  <X size={13} />
-                </button>
-              )}
-            </div>
+            <FilterInput
+              inputRef={searchRef}
+              value={query}
+              onChange={v => { listFloor.lock(); setQuery(v); }}
+              placeholder={tr("搜索应用或进程")}
+              title={tr("在当前列表中查找 (⌘F)")}
+            />
             <button
               type="button"
               className="tstats-btn hig-bezel"
@@ -536,15 +605,15 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
           </div>
 
           {/* Per-App Breakdown Table */}
-          <div className="tstats-table-card hig-card">
+          <div ref={listFloor.ref} className="tstats-table-card hig-card" style={listFloor.style}>
             <table className="tstats-app-table" aria-label={tr("应用流量排行")}>
               <thead>
                 <tr>
-                  <th>{tr("应用")}</th>
-                  <th>{tr("占比")}</th>
-                  <th className="tstats-route-col">{tr("代理 / 直连")}</th>
-                  <th>{tr("上传 / 下载")}</th>
-                  <th>{tr("合计")}</th>
+                  <th scope="col">{tr("应用")}</th>
+                  <th scope="col">{tr("占比")}</th>
+                  <th scope="col" className="tstats-route-col">{tr("代理 / 直连")}</th>
+                  <th scope="col">{tr("上传 / 下载")}</th>
+                  <th scope="col">{tr("合计")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -560,38 +629,61 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
                     : 0;
                   const iconUrl = row.appName ? appIconCache.get(row.appName) : null;
                   return (
-                    <tr key={row.rowKey} className={row.muted ? "tstats-muted" : undefined}>
-                      <td>
-                        <div className="tstats-app-cell">
-                          {iconUrl ? (
-                            <img src={iconUrl} alt="" className="tstats-app-icon" draggable={false} />
-                          ) : (
-                            <span className="tstats-app-fallback" aria-hidden="true">
-                              {row.iconKind === "system" ? (
-                                <Cpu size={14} />
-                              ) : row.iconKind === "other" ? (
-                                <Layers size={14} />
-                              ) : (
-                                <Terminal size={14} />
-                              )}
-                            </span>
-                          )}
-                          <div className="min-w-0 flex-1">
-                            <div className="truncate font-medium" title={row.displayName}>
-                              {row.displayName}
-                            </div>
-                            {row.connections > 0 ? (
-                              <div className="tstats-muted text-[11px] tabular-nums">
-                                {tr("{0} 次连接", row.connections)}
-                              </div>
-                            ) : row.iconKind === "system" && (
-                              <div className="tstats-muted text-[11px]">
-                                {tr("系统进程与短连接")}
-                              </div>
+                    <tr
+                      key={row.rowKey}
+                      className={"tstats-clickable-row" + (row.muted ? " tstats-muted" : "")}
+                      onClick={e => {
+                        if (
+                          (e.target as HTMLElement).closest("button") ||
+                          !(window.getSelection()?.isCollapsed ?? true)
+                        ) {
+                          return;
+                        }
+                        openDetail(row);
+                      }}
+                    >
+                      <th scope="row" className="font-normal">
+                        <button
+                          ref={el => {
+                            if (el) rowBtnRefs.current.set(row.rowKey, el);
+                            else rowBtnRefs.current.delete(row.rowKey);
+                          }}
+                          type="button"
+                          className="tstats-row-trigger"
+                          aria-label={tr("查看 {0} 的流量详情", row.displayName)}
+                          onClick={() => openDetail(row)}
+                        >
+                          <div className="tstats-app-cell">
+                            {iconUrl ? (
+                              <img src={iconUrl} alt="" className="tstats-app-icon" draggable={false} />
+                            ) : (
+                              <span className="tstats-app-fallback" aria-hidden="true">
+                                {row.iconKind === "system" ? (
+                                  <Cpu size={14} />
+                                ) : row.iconKind === "other" ? (
+                                  <Layers size={14} />
+                                ) : (
+                                  <Terminal size={14} />
+                                )}
+                              </span>
                             )}
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate font-medium" title={row.displayName}>
+                                {row.displayName}
+                              </div>
+                              {row.connections > 0 ? (
+                                <div className="tstats-muted text-[11px] tabular-nums">
+                                  {tr("{0} 次连接", row.connections)}
+                                </div>
+                              ) : row.iconKind === "system" && (
+                                <div className="tstats-muted text-[11px]">
+                                  {tr("系统进程与短连接")}
+                                </div>
+                              )}
+                            </div>
                           </div>
-                        </div>
-                      </td>
+                        </button>
+                      </th>
                       <td>
                         <div className="tstats-share">
                           <span className="tstats-share-bar" aria-hidden="true">
@@ -646,7 +738,10 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, onNotif
                         <div>↓ {formatBytes(row.download)}</div>
                       </td>
                       <td className="tstats-num mono font-medium tabular-nums">
-                        {formatBytes(row.total)}
+                        <span className="tstats-total-cell">
+                          <span>{formatBytes(row.total)}</span>
+                          <ChevronRight className="tstats-row-chevron" size={14} aria-hidden="true" />
+                        </span>
                       </td>
                     </tr>
                   );

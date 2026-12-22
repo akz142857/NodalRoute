@@ -87,6 +87,8 @@ import type {
   SshTargetConfig,
   TlsInspectReport,
   TracerouteReport,
+  TrafficAppDetailSnapshot,
+  TrafficAppTarget,
   TrafficRange,
   TrafficStatsSnapshot,
   TunComponentStatus,
@@ -243,6 +245,18 @@ export const api = {
   getConnections: () => invoke<ConnectionsSnapshot>("get_connections"),
   getTrafficStats: (range: TrafficRange = "today") =>
     invoke<TrafficStatsSnapshot>("get_traffic_stats", { range }),
+  getTrafficAppDetail: (
+    target: TrafficAppTarget,
+    range: TrafficRange = "today",
+    refresh = false,
+    includeConnections = false,
+  ) =>
+    invoke<TrafficAppDetailSnapshot>("get_traffic_app_detail", {
+      target,
+      range,
+      refresh,
+      includeConnections,
+    }),
   resetTrafficStats: (range: TrafficRange = "today") =>
     invoke<TrafficStatsSnapshot>("reset_traffic_stats", { range }),
   getAppIcons: (apps: string[]) =>

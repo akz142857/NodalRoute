@@ -294,6 +294,89 @@ export interface TrafficStatsSnapshot {
   apps: AppTrafficBucket[];
 }
 
+export type TrafficAppTarget =
+  | { kind: "app"; name: string }
+  | { kind: "system" }
+  | { kind: "other" };
+
+export interface TrafficBreakdownItem {
+  key: string;
+  upload: number;
+  download: number;
+  proxy_bytes: number;
+  direct_bytes: number;
+  tcp_bytes?: number;
+  udp_bytes?: number;
+  connections: number;
+}
+
+export interface TrafficHourlyPoint {
+  hour: number;
+  upload: number;
+  download: number;
+}
+
+export interface TrafficLivePoint {
+  ts_ms: number;
+  up_bps: number;
+  down_bps: number;
+}
+
+export interface TrafficAppLiveConnection {
+  id: string;
+  host: string;
+  destination_ip: string;
+  destination_port: string;
+  network: string;
+  process: string | null;
+  rule: string;
+  rule_payload: string;
+  chains: string[];
+  direct: boolean;
+  upload: number;
+  download: number;
+  up_bps: number;
+  down_bps: number;
+  start: string;
+}
+
+export interface TrafficAppDetailSnapshot {
+  target: TrafficAppTarget;
+  range: TrafficRange;
+  today_date: string;
+  bundle_path: string | null;
+  upload: number;
+  download: number;
+  proxy_bytes: number;
+  direct_bytes: number;
+  unattributed_bytes: number;
+  tcp_bytes: number;
+  udp_bytes: number;
+  connections: number;
+  live_up_bps: number;
+  live_down_bps: number;
+  live_count: number;
+  live_proxy_count: number;
+  live_direct_count: number;
+  live_series: TrafficLivePoint[];
+  period_total_bytes: number;
+  rank: number | null;
+  today: TrafficTotals;
+  last_30d: TrafficTotals;
+  active_days_30d: number;
+  daily_30d: TrafficChartPoint[];
+  today_hourly: TrafficHourlyPoint[];
+  hosts: TrafficBreakdownItem[];
+  hosts_other: TrafficBreakdownItem | null;
+  outbounds: TrafficBreakdownItem[];
+  outbounds_other: TrafficBreakdownItem | null;
+  rules: TrafficBreakdownItem[];
+  rules_other: TrafficBreakdownItem | null;
+  processes: TrafficBreakdownItem[];
+  processes_other: TrafficBreakdownItem | null;
+  active_connections: TrafficAppLiveConnection[];
+}
+
 export interface LogEntry {
   timestamp: string;
   level: string;

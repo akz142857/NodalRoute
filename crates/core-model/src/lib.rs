@@ -24,8 +24,10 @@ pub use network::{
 pub use observability::{
     AppTrafficBucket, CheckStatus, ConnectionRecord, ConnectionsSnapshot, DoctorCheckItem,
     DoctorReport, LogEntry, ProxiesSnapshot, ProxyGroupInfo, ProxyNodeInfo, RuleLabInput,
-    RuleLabTrace, RuleSetStatus, TrafficAppKind, TrafficChartPoint, TrafficRange, TrafficSnapshot,
-    TrafficStatsSnapshot, TrafficTotals,
+    RuleLabTrace, RuleSetStatus, TrafficAppDetailSnapshot, TrafficAppKind,
+    TrafficAppLiveConnection, TrafficAppTarget, TrafficBreakdownItem, TrafficChartPoint,
+    TrafficHourlyPoint, TrafficLivePoint, TrafficRange, TrafficSnapshot, TrafficStatsSnapshot,
+    TrafficTotals,
 };
 pub use probe::{
     AiEndpointProbe, AiReadinessReport, AiServiceDetailReport, AiServiceReadiness, AutoGuardConfig,

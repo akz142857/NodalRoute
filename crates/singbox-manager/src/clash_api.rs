@@ -455,9 +455,13 @@ pub struct TrafficConnSample {
     pub id: String,
     pub source_ip: String,
     pub source_port: u16,
+    pub host: String,
     pub is_tcp: Option<bool>,
     pub process: Option<String>,
     pub direct: bool,
+    pub outbound: Option<String>,
+    pub rule: String,
+    pub rule_payload: String,
     pub upload: u64,
     pub download: u64,
 }
@@ -478,7 +482,7 @@ struct TrafficDetails {
     connections: Vec<TrafficConnSample>,
 }
 
-fn is_direct_leaf(leaf: &str) -> bool {
+pub fn is_direct_leaf(leaf: &str) -> bool {
     let leaf = leaf.trim();
     leaf.is_empty()
         || leaf.eq_ignore_ascii_case("direct")
@@ -492,29 +496,37 @@ fn is_direct_leaf(leaf: &str) -> bool {
         || (leaf.starts_with("nodalroute-internal-dns") && leaf.ends_with("-direct"))
 }
 
-/// Evaluates direct vs. proxy from `chains[0]` without allocating a `Vec<String>`.
-fn read_chains_is_direct<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+/// Extracts `(direct, leaf_outbound)` from `chains[0]` without allocating a `Vec<String>`.
+fn read_chains_leaf<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<(bool, Option<String>), D::Error> {
     use std::borrow::Cow;
     struct FirstLeaf;
     impl<'de> serde::de::Visitor<'de> for FirstLeaf {
-        type Value = bool;
+        type Value = (bool, Option<String>);
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("chain array")
         }
-        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
             let mut direct = true;
-            let mut seen_str = false;
+            let mut leaf: Option<String> = None;
             while let Some(elem) = seq.next_element::<Option<Cow<'de, str>>>()? {
-                if !seen_str
-                    && let Some(s) = elem
-                {
+                if let Some(s) = elem {
                     direct = is_direct_leaf(&s);
-                    seen_str = true;
+                    if !s.is_empty() {
+                        leaf = Some(s.into_owned());
+                    }
+                    // Skip remaining chain elements with zero allocation.
+                    while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                    break;
                 }
             }
-            Ok(direct)
+            Ok((direct, leaf))
         }
-        ignore_non_matching!(bool, true; unit, bool, ints, float, str, map);
+        ignore_non_matching!((bool, Option<String>), (true, None); unit, bool, ints, float, str, map);
     }
     d.deserialize_any(FirstLeaf)
 }
@@ -527,10 +539,14 @@ fn read_traffic_connections<'de, D: serde::Deserializer<'de>>(
     #[derive(Default, serde::Deserialize)]
     #[serde(default)]
     struct SlimMeta<'a> {
+        #[serde(borrow, deserialize_with = "read_opt_string")]
+        host: Option<Cow<'a, str>>,
         #[serde(borrow, rename = "sourceIP", deserialize_with = "read_opt_string")]
         source_ip: Option<Cow<'a, str>>,
         #[serde(rename = "sourcePort", deserialize_with = "read_port")]
         source_port: u16,
+        #[serde(borrow, rename = "destinationIP", deserialize_with = "read_opt_string")]
+        destination_ip: Option<Cow<'a, str>>,
         #[serde(borrow, deserialize_with = "read_opt_string")]
         network: Option<Cow<'a, str>>,
         #[serde(borrow, rename = "processPath", deserialize_with = "read_opt_string")]
@@ -562,22 +578,31 @@ fn read_traffic_connections<'de, D: serde::Deserializer<'de>>(
         d.deserialize_any(MetaOrNull)
     }
 
+    fn default_direct_leaf() -> (bool, Option<String>) {
+        (true, None)
+    }
+
     #[derive(serde::Deserialize)]
     struct SlimConn<'a> {
         #[serde(default, borrow, deserialize_with = "read_opt_string")]
         id: Option<Cow<'a, str>>,
         #[serde(default, borrow, deserialize_with = "present_slim_meta")]
         metadata: Option<SlimMeta<'a>>,
-        #[serde(default = "default_true", deserialize_with = "read_chains_is_direct")]
-        chains: bool,
+        #[serde(default = "default_direct_leaf", deserialize_with = "read_chains_leaf")]
+        chains: (bool, Option<String>),
+        #[serde(default, borrow, deserialize_with = "read_opt_string")]
+        rule: Option<Cow<'a, str>>,
+        #[serde(
+            default,
+            borrow,
+            rename = "rulePayload",
+            deserialize_with = "read_opt_string"
+        )]
+        rule_payload: Option<Cow<'a, str>>,
         #[serde(default, deserialize_with = "read_opt_u64")]
         upload: u64,
         #[serde(default, deserialize_with = "read_opt_u64")]
         download: u64,
-    }
-
-    fn default_true() -> bool {
-        true
     }
 
     struct Read;
@@ -608,13 +633,27 @@ fn read_traffic_connections<'de, D: serde::Deserializer<'de>>(
                     .filter(|s| !s.is_empty())
                     .map(executable_path)
                     .or_else(|| meta.process.filter(|s| !s.is_empty()).map(Cow::into_owned));
+                let host = meta
+                    .host
+                    .filter(|s| {
+                        let t = s.trim();
+                        !t.is_empty() && t != "-"
+                    })
+                    .or_else(|| meta.destination_ip.filter(|s| !s.trim().is_empty()))
+                    .map(Cow::into_owned)
+                    .unwrap_or_default();
+                let (direct, outbound) = raw.chains;
                 rows.push(TrafficConnSample {
                     id: id.into_owned(),
                     source_ip: meta.source_ip.map(Cow::into_owned).unwrap_or_default(),
                     source_port: meta.source_port,
+                    host,
                     is_tcp,
                     process,
-                    direct: raw.chains,
+                    direct,
+                    outbound,
+                    rule: raw.rule.map(Cow::into_owned).unwrap_or_default(),
+                    rule_payload: raw.rule_payload.map(Cow::into_owned).unwrap_or_default(),
                     upload: raw.upload,
                     download: raw.download,
                 });
@@ -1538,8 +1577,11 @@ mod tests {
         assert_eq!(slim.connections.len(), 2);
         assert_eq!(slim.connections[0].id, "c1");
         assert_eq!(slim.connections[0].source_port, 54321);
+        assert_eq!(slim.connections[0].host, "example.com");
         assert_eq!(slim.connections[0].is_tcp, Some(true));
         assert!(!slim.connections[0].direct);
+        assert_eq!(slim.connections[0].outbound.as_deref(), Some("Proxy-US"));
+        assert_eq!(slim.connections[0].rule, "Match");
         assert_eq!(
             slim.connections[0].process.as_deref(),
             Some("/Applications/Safari.app/Contents/MacOS/Safari")
@@ -1548,6 +1590,7 @@ mod tests {
         assert_eq!(slim.connections[1].source_port, 5353);
         assert_eq!(slim.connections[1].is_tcp, Some(false));
         assert!(slim.connections[1].direct);
+        assert_eq!(slim.connections[1].outbound.as_deref(), Some("DIRECT"));
         assert_eq!(slim.connections[1].process.as_deref(), Some("curl"));
     }
 }

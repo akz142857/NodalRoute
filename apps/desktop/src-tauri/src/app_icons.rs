@@ -285,7 +285,7 @@ fn render_bundle_icon_data_url(bundle: &std::path::Path) -> Option<String> {
         NSDataBase64EncodingOptions, NSDictionary, NSPoint, NSRect, NSSize, NSString,
     };
 
-    const ICON_PX: isize = 48;
+    const ICON_PX: isize = 128;
 
     let path_str = bundle.to_str()?;
     autoreleasepool(|_| {
@@ -293,7 +293,7 @@ fn render_bundle_icon_data_url(bundle: &std::path::Path) -> Option<String> {
         let image = NSWorkspace::sharedWorkspace().iconForFile(&ns_path);
 
         // SAFETY: Passing a null `planes` pointer allocates an RGBA bitmap buffer
-        // managed by `NSBitmapImageRep` with valid 48x48 dimensions.
+        // managed by `NSBitmapImageRep` with valid 128x128 dimensions for 2x Retina display.
         let rep = unsafe {
             NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
                 NSBitmapImageRep::alloc(),

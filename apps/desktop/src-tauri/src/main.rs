@@ -31,8 +31,8 @@ use core_model::{
     ServiceRouteApplyResult, ServiceRouteCandidatesPage, ServiceRouteId, ServiceRoutePreview,
     ServiceRouteRecoveryAction, ServiceRouteVerification, ServiceRoutesStatus,
     ServiceStatusBoardReport, SocketsSnapshot, SpeedTestResult, StealthAuditReport,
-    TailscalePingResult, TailscaleStatusReport, TlsInspectReport, TracerouteReport, TrafficRange,
-    TrafficStatsSnapshot,
+    TailscalePingResult, TailscaleStatusReport, TlsInspectReport, TracerouteReport,
+    TrafficAppDetailSnapshot, TrafficAppTarget, TrafficRange, TrafficStatsSnapshot,
 };
 use orchestrator::exit_protection::{Policy as ExitPolicy, Service as ExitService, Status as ExitStatus};
 use orchestrator::{DiagnosticBundle, LocalOverviewBundle, Orchestrator};
@@ -581,6 +581,25 @@ async fn get_traffic_stats(
     Ok(state
         .orch
         .get_traffic_stats(range.unwrap_or_default())
+        .await)
+}
+
+#[tauri::command]
+async fn get_traffic_app_detail(
+    state: State<'_, AppState>,
+    target: TrafficAppTarget,
+    range: Option<TrafficRange>,
+    refresh: Option<bool>,
+    include_connections: Option<bool>,
+) -> CmdResult<TrafficAppDetailSnapshot> {
+    Ok(state
+        .orch
+        .get_traffic_app_detail(
+            target,
+            range.unwrap_or_default(),
+            refresh.unwrap_or(false),
+            include_connections.unwrap_or(false),
+        )
         .await)
 }
 
@@ -1765,6 +1784,7 @@ fn main() {
             get_connection_count,
             get_connections,
             get_traffic_stats,
+            get_traffic_app_detail,
             reset_traffic_stats,
             get_app_icons,
             close_connection,

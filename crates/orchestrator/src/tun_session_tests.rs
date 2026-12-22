@@ -1487,8 +1487,33 @@ async fn service_tun_real_core_handoff_scope_and_drift() {
         a.local_addr().unwrap().port(),
         b.local_addr().unwrap().port(),
     ];
+    let old_source = app.get_snapshot().await.telemetry_id.unwrap();
     let (snap, daemon, _) = start_isolated(&app, false, Some(ports)).await;
     assert_eq!(snap.routing_mode, RoutingMode::Global);
+    let source = snap.telemetry_id.as_deref().unwrap();
+    assert_ne!(source, old_source);
+    // No webview is attached. Check the actual serialized frames, including
+    // producer history, after switching from the user kernel to the TUN.
+    let mut events = app.subscribe_telemetry();
+    timeout(Duration::from_secs(8), async {
+        let mut count = 0;
+        while count < 3 {
+            let event = events.recv().await.unwrap();
+            if let TelemetryEvent::Traffic { .. } = event {
+                let frame = serde_json::to_value(event).unwrap();
+                assert_eq!(frame["window"]["source"], source);
+                let samples = frame["window"]["samples"].as_array().unwrap();
+                count += 1;
+                assert!(samples.len() >= count);
+                let latest = samples.last().unwrap();
+                assert_eq!(latest[1], frame["up"]);
+                assert_eq!(latest[2], frame["down"]);
+            }
+        }
+    })
+    .await
+    .expect("missing TUN traffic history");
+    drop(events);
     let port = app.effective_mixed_port().await;
     for (host, want) in [("api.anthropic.com", "B"), ("api.openai.com", "A")] {
         let mut req = TcpStream::connect(("127.0.0.1", port)).await.unwrap();

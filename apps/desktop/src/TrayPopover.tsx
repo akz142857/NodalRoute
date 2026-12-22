@@ -17,7 +17,7 @@ import {
   ExternalLink,
 } from "lucide-react";
 import { api, formatBytes, formatError, maskIp } from "./api";
-import { pushTrafficSample, useTelemetry } from "./telemetryStore";
+import { pushTrafficWindow, resetTelemetryStore, useTelemetry } from "./telemetryStore";
 import {
   disposeEvalStore,
   initEvalStore,
@@ -50,6 +50,7 @@ const PopoverSpeedStrip = React.memo(function PopoverSpeedStrip() {
 export const TrayPopover: React.FC = () => {
   useLanguage();
   const [snapshot, setSnapshot] = useRuntimeSnapshot();
+  React.useLayoutEffect(() => resetTelemetryStore(snapshot.telemetry_id), [snapshot.telemetry_id]);
   const [trayVisible, setTrayVisible] = useState(() => !document.hidden);
   const link = useLinkDisplay(snapshot, trayVisible);
   const { detailed } = useExperience();
@@ -101,7 +102,7 @@ export const TrayPopover: React.FC = () => {
       .onTelemetry((evt) => {
         if (disposed || document.hidden) return;
         if (evt.kind === "traffic") {
-          pushTrafficSample(evt.up, evt.down);
+          pushTrafficWindow(evt.window);
         }
       })
       .then((fn) => {

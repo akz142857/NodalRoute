@@ -3,7 +3,13 @@ import { useSyncExternalStore } from "react";
 export const MAX_SPARK = 48;
 const GAP_MS = 5000;
 let lastSample = 0;
-let identicalSamples = 0;
+let sequence = 0;
+let source: string | null = null;
+export interface TrafficWindow {
+  source: string;
+  sequence: number;
+  samples: [at: number, up: number, down: number][];
+}
 let expiry: number | undefined;
 
 export interface TrafficSeries {
@@ -34,31 +40,44 @@ function expireIfStale() {
   emit();
 }
 
-export function pushTrafficSample(up: number, down: number) {
-  if (!Number.isFinite(up) || !Number.isFinite(down) || up < 0 || down < 0) return;
-  const now = Date.now();
-  const gapBefore = series.samples.length > 0 &&
-    (series.stale || now < lastSample || now - lastSample >= GAP_MS);
-  lastSample = now;
-  const unchanged = up === state.upPerSec && down === state.downPerSec;
-  // The whole visible window must be identical before a new point can be skipped.
-  if (!gapBefore && unchanged && identicalSamples === MAX_SPARK) return;
-  identicalSamples = !gapBefore && unchanged ? identicalSamples + 1 : 1;
-  // Never mutate a published window. It may still be on screen in history mode.
-  const samples = series.samples.slice(1 - MAX_SPARK);
-  samples.push({ up, down, gapBefore });
-  series = { samples, stale: false };
-  if (!unchanged || state.stale) state = { ...state, upPerSec: up, downPerSec: down, stale: false };
-  if (expiry === undefined) expiry = window.setTimeout(expireIfStale, GAP_MS);
+// The producer keeps sampling while the webview is hidden. A complete
+// window also recovers dropped IPC events without interpolating missing data.
+export function pushTrafficWindow(frame: TrafficWindow) {
+  if (!source || frame.source !== source || !Number.isSafeInteger(frame.sequence)
+    || frame.sequence <= sequence || !frame.samples.length || frame.samples.length > MAX_SPARK
+    || frame.samples.length > frame.sequence || frame.samples.some(([at, up, down]) =>
+      !Number.isSafeInteger(at) || !Number.isFinite(up) || !Number.isFinite(down) || up < 0 || down < 0)) return;
+  const [at, up, down] = frame.samples[frame.samples.length - 1];
+  const elapsed = Date.now() - at;
+  const stale = elapsed >= GAP_MS || elapsed < 0;
+  const prior = series.samples;
+  const delta = frame.sequence - sequence;
+  const samples = frame.samples.map(([time, up, down], i) => {
+    const gap = i ? time - frame.samples[i - 1][0] : 0;
+    const gapBefore = gap < 0 || gap >= GAP_MS;
+    // Reuse overlapping points to keep the live SVG animation continuous.
+    const old = prior[prior.length + delta - frame.samples.length + i];
+    return old && old.gapBefore === gapBefore ? old : { up, down, gapBefore };
+  });
+  lastSample = at;
+  sequence = frame.sequence;
+  if (expiry === undefined && !stale) expiry = window.setTimeout(expireIfStale, GAP_MS - elapsed);
+  if (stale === series.stale && prior.length === samples.length && samples.every((s, i) =>
+    s.up === prior[i].up && s.down === prior[i].down && s.gapBefore === prior[i].gapBefore)) return;
+  series = { samples, stale };
+  if (state.stale !== stale || state.upPerSec !== up || state.downPerSec !== down) {
+    state = { ...state, upPerSec: stale ? 0 : up, downPerSec: stale ? 0 : down, stale };
+  }
   emit();
 }
 
-export function resetTelemetryStore() {
+export function resetTelemetryStore(controller?: string | null) {
+  source = controller ?? null;
+  sequence = 0;
   if (!state.memoryBytes && series === emptySeries) return;
   window.clearTimeout(expiry);
   expiry = undefined;
   lastSample = 0;
-  identicalSamples = 0;
   series = emptySeries;
   state = { memoryBytes: 0, upPerSec: 0, downPerSec: 0, stale: false };
   emit();
@@ -77,7 +96,7 @@ function subscribe(cb: () => void) {
 
 const getSnapshot = () => state;
 const getMemory = () => state.memoryBytes;
-const getSeries = () => series;
+export const getSeries = () => series;
 const unsubscribed = () => () => {};
 
 export function useTelemetry() {

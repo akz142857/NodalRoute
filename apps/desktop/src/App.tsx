@@ -67,7 +67,7 @@ import {
 } from "./selfHostedPatrolStore";
 import {
   pushMemorySample,
-  pushTrafficSample,
+  pushTrafficWindow,
   resetTelemetryStore,
   useTelemetry,
 } from "./telemetryStore";
@@ -444,9 +444,7 @@ export default function App() {
       .onTelemetry((evt) => {
         if (disposed) return;
         if (evt.kind === "traffic") {
-          // Keep the last 48 samples even when WebKit occludes the window.
-          // Only the visible chart and header subscribe to rate changes.
-          pushTrafficSample(evt.up, evt.down);
+          pushTrafficWindow(evt.window);
         } else if (evt.kind === "memory" && !document.hidden) {
           pushMemorySample(evt.inuse);
         }
@@ -579,7 +577,7 @@ export default function App() {
     resetActivitySession();
   }, [connectionSession, clearLogs]);
 
-  useEffect(() => resetTelemetryStore(), [telemetryKey]);
+  React.useLayoutEffect(() => resetTelemetryStore(snapshot.telemetry_id), [telemetryKey, snapshot.telemetry_id]);
 
   useEffect(() => {
     if (!connectionSession) return;

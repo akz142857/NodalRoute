@@ -32,7 +32,7 @@ const overrides = [{
   content:'route:\n  +rules:\n    - domain: ["test.example"]\n      port: 443\n      outbound: "direct"'
 }, {id:"b", name:"远程 JS", kind:"js_script", enabled:false, scope:"global", order:2,
   content:"function main(config) {return config;}" }];
-window.snap = {revision: 1, kernel: {status: "stopped"}, system_proxy:{status:"disabled"},
+window.snap = {telemetry_id:"fixture",revision: 1, kernel: {status: "stopped"}, system_proxy:{status:"disabled"},
   tun:{status:"disabled"}, active_profile_id:"p0", kernel_ready:false, traffic_routed:false,
   routing_mode:"rule", active_kernel_id:null, last_error:null, updated_at:new Date().toISOString()};
 if (location.search === "?setup") snap.active_profile_id = null;
@@ -85,7 +85,18 @@ window.proxyConflict = {status:"conflict",conflicts:[
   {service_name:"Wi-Fi",field:"bypass_domains",current_value:"private.example",written_value:"localhost",original_value:""},
 ]};
 const listeners = {};
-window.publish = (name, payload) => listeners["nodalroute://"+name]?.({payload});
+let rates = [], rateSequence = 0, rateSource = snap.telemetry_id;
+window.publish = (name, payload) => {
+  if (name === "snapshot" && rateSource !== payload.telemetry_id) {
+    rates = []; rateSequence = 0; rateSource = payload.telemetry_id;
+  }
+  if (name === "telemetry" && payload.kind === "traffic" && !payload.window) {
+    rates = [...rates.slice(-47), [Date.now(), payload.up, payload.down]];
+    payload = {...payload, window:{source:rateSource,sequence:++rateSequence,samples:rates}};
+    if (window.pauseTrafficIPC) return;
+  }
+  listeners["nodalroute://"+name]?.({payload});
+};
 const callbacks = [];
 window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
   unregisterListener(event, id) {
@@ -898,7 +909,7 @@ def check_traffic_continuity(page):
     page.emulate_media(reduced_motion="reduce")
     page.wait_for_function("calls.includes('get_snapshot')")
     page.evaluate("""() => {
-      window.runCore = id => publish("snapshot", {...snap, revision:id, kernel_ready:true,
+      window.runCore = id => publish("snapshot", {...snap, telemetry_id:String(id), revision:id, kernel_ready:true,
         kernel:{status:"running",pid:id,started_at:String(id),kernel_version:"1.14",mixed_port:7891}});
       window.sample = kb => publish("telemetry", {kind:"traffic",up:kb*512,down:kb*1024});
       window.hideView = hidden => {
@@ -911,12 +922,13 @@ def check_traffic_continuity(page):
     values = page.locator(".traffic-values")
     line = chart.locator(".traffic-down defs path")
     expect(page.get_by_role("button", name="停止", exact=True)).to_be_visible()
-    page.evaluate("sample(1); sample(2); hideView(true)")
+    page.evaluate("sample(1); sample(2); hideView(true); window.pauseTrafficIPC=true")
     expect(chart.locator("svg")).to_have_count(0)
-    for kb in range(3, 11):
+    for kb in range(3, 10):
         page.clock.fast_forward(1000)
         page.evaluate("kb => sample(kb)", kb)
-    page.evaluate("hideView(false)")
+    page.clock.fast_forward(1000)
+    page.evaluate("hideView(false); window.pauseTrafficIPC=false; sample(10)")
     expect(values).to_contain_text("10.0 KB/s")
     assert line.get_attribute("d").count("C") == 9
 

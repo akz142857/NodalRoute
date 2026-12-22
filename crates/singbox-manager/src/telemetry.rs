@@ -2,6 +2,7 @@ use crate::clash_api::ClashApiClient;
 use core_model::LogEntry;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use tokio::sync::broadcast;
 use tokio::time::{Duration, Instant, sleep_until};
 use tokio_tungstenite::{connect_async_with_config, tungstenite::protocol::WebSocketConfig};
@@ -21,6 +22,7 @@ pub enum TelemetryEvent {
     Traffic {
         up: u64,
         down: u64,
+        window: TrafficWindow,
     },
     Memory {
         inuse: u64,
@@ -32,6 +34,16 @@ pub enum TelemetryEvent {
 }
 
 impl TelemetryEvent {
+    // The tray displays only the current rate.
+    pub fn into_latest(mut self) -> Self {
+        if let Self::Traffic { window, .. } = &mut self {
+            window
+                .samples
+                .drain(..window.samples.len().saturating_sub(1));
+        }
+        self
+    }
+
     pub fn is_log_batch(&self) -> bool {
         matches!(self, Self::Logs { .. })
     }
@@ -97,19 +109,53 @@ struct Memory {
     inuse: u64,
 }
 
-#[derive(Clone, Copy)]
+// Per controller, never persisted. The producer timestamps valid frames
+// even with no visible windows or a lagging broadcast subscriber.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TrafficWindow {
+    source: String,
+    sequence: u64,
+    // Compact wire format: Unix milliseconds, uploaded/s, downloaded/s.
+    samples: VecDeque<(i64, u64, u64)>,
+}
+
+impl TrafficWindow {
+    const LIMIT: usize = 48;
+
+    fn new(source: &str) -> Self {
+        Self {
+            source: source.to_owned(),
+            sequence: 0,
+            samples: VecDeque::with_capacity(Self::LIMIT),
+        }
+    }
+
+    fn record(&mut self, at: i64, up: u64, down: u64) {
+        if self.samples.len() == Self::LIMIT {
+            self.samples.pop_front();
+        }
+        self.samples.push_back((at, up, down));
+        self.sequence += 1;
+    }
+}
+
 enum Stream {
-    Traffic,
+    Traffic(TrafficWindow),
     Memory,
     Logs,
     ObserveOnly,
 }
 
-fn parse_metric(stream: Stream, bytes: &[u8]) -> Option<TelemetryEvent> {
+fn parse_metric(stream: &mut Stream, bytes: &[u8]) -> Option<TelemetryEvent> {
     match stream {
-        Stream::Traffic => {
+        Stream::Traffic(window) => {
             let Traffic { up, down } = serde_json::from_slice(bytes).ok()?;
-            Some(TelemetryEvent::Traffic { up, down })
+            window.record(chrono::Utc::now().timestamp_millis(), up, down);
+            Some(TelemetryEvent::Traffic {
+                up,
+                down,
+                window: window.clone(),
+            })
         }
         Stream::Memory => {
             let Memory { inuse } = serde_json::from_slice(bytes).ok()?;
@@ -160,22 +206,28 @@ pub fn spawn_metrics(
     client: &ClashApiClient,
     tx: broadcast::Sender<TelemetryEvent>,
 ) -> Vec<tokio::task::JoinHandle<()>> {
-    [(Stream::Traffic, "/traffic"), (Stream::Memory, "/memory")]
-        .into_iter()
-        .map(|(stream, path)| {
-            tokio::spawn(listen(
-                stream,
-                client.ws_url(path),
-                tx.clone(),
-                String::new(),
-                None,
-            ))
-        })
-        .collect()
+    [
+        (
+            Stream::Traffic(TrafficWindow::new(client.controller_id())),
+            "/traffic",
+        ),
+        (Stream::Memory, "/memory"),
+    ]
+    .into_iter()
+    .map(|(stream, path)| {
+        tokio::spawn(listen(
+            stream,
+            client.ws_url(path),
+            tx.clone(),
+            String::new(),
+            None,
+        ))
+    })
+    .collect()
 }
 
 async fn listen(
-    stream: Stream,
+    mut stream: Stream,
     url: String,
     tx: broadcast::Sender<TelemetryEvent>,
     api_addr: String,
@@ -221,7 +273,7 @@ async fn listen(
                             }
                             batch.push(log);
                             if batch.full() && !batch.flush(&tx, &api_addr) { return; }
-                        } else if let Some(evt) = parse_metric(stream, &bytes) {
+                        } else if let Some(evt) = parse_metric(&mut stream, &bytes) {
                             if tx.send(evt).is_err() { return; }
                         } else {
                             continue;
@@ -279,11 +331,12 @@ async fn log_stream_recovers_and_delivers_sparse_events_before_close() {
 
 #[test]
 fn malformed_metrics_do_not_publish_fictitious_zeroes() {
-    assert!(parse_metric(Stream::Traffic, br#"{"up":1}"#).is_none());
-    assert!(parse_metric(Stream::Memory, br#"{"inuse":-1}"#).is_none());
+    let mut traffic = Stream::Traffic(TrafficWindow::new("fixture"));
+    assert!(parse_metric(&mut traffic, br#"{"up":1}"#).is_none());
+    assert!(parse_metric(&mut Stream::Memory, br#"{"inuse":-1}"#).is_none());
     assert!(matches!(
-        parse_metric(Stream::Traffic, br#"{"up":0,"down":0}"#),
-        Some(TelemetryEvent::Traffic { up: 0, down: 0 })
+        parse_metric(&mut traffic, br#"{"up":0,"down":0}"#),
+        Some(TelemetryEvent::Traffic { up: 0, down: 0, .. })
     ));
 }
 
@@ -322,4 +375,32 @@ fn burst_preserves_order_with_bounded_batches() {
         });
     }
     assert!(batch.full());
+}
+
+#[test]
+fn history_tracks_valid_frames_while_hidden_and_is_local_to_one_controller() {
+    let mut stream = Stream::Traffic(TrafficWindow::new("first"));
+    for n in 0..60 {
+        parse_metric(&mut stream, format!(r#"{{"up":{n},"down":0}}"#).as_bytes()).unwrap();
+    }
+    assert!(parse_metric(&mut stream, b"{}").is_none());
+    let evt = parse_metric(&mut stream, br#"{"up":60,"down":7}"#).unwrap();
+    let TelemetryEvent::Traffic { window, .. } = &evt else {
+        panic!()
+    };
+    assert_eq!(window.sequence, 61);
+    assert_eq!(window.samples.len(), 48);
+    assert_eq!(window.samples[0].1, 13);
+    assert_eq!(window.samples[47].2, 7);
+    let TelemetryEvent::Traffic { window, .. } = evt.into_latest() else {
+        panic!()
+    };
+    assert_eq!(window.samples.len(), 1);
+    assert_eq!(window.samples[0].1, 60);
+    let mut next = Stream::Traffic(TrafficWindow::new("second"));
+    let evt = parse_metric(&mut next, br#"{"up":0,"down":0}"#).unwrap();
+    let wire = serde_json::to_value(evt).unwrap();
+    assert_eq!(wire["window"]["source"], "second");
+    assert_eq!(wire["window"]["sequence"], 1);
+    assert_eq!(wire["window"]["samples"].as_array().unwrap().len(), 1);
 }

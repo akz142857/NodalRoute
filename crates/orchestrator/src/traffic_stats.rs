@@ -1329,7 +1329,7 @@ impl Orchestrator {
                 tokio::select! {
                     evt = tel_rx.recv() => {
                         match evt {
-                            Ok(TelemetryEvent::Traffic { up, down }) if up > 0 || down > 0 => {
+                            Ok(TelemetryEvent::Traffic { up, down, .. }) if up > 0 || down > 0 => {
                                 traffic_seen = true;
                             }
                             Ok(_) => {}

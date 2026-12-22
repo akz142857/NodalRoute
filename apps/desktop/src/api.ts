@@ -1,3 +1,4 @@
+import type { TrafficWindow } from "./telemetryStore";
 import type { GuardOptions, GuardPreview, GuardStatus } from "./protection";
 import type { ChainChange, ChainOutcome, ChainPreview } from "./chain";
 import { statusLabel, tr } from "./interface";
@@ -92,7 +93,7 @@ import type {
 } from "./types";
 
 export type TelemetryEvent =
-  | { kind: "traffic"; up: number; down: number }
+  | { kind: "traffic"; up: number; down: number; window: TrafficWindow }
   | { kind: "memory"; inuse: number };
 
 type LogBatch = { kind: "logs"; api_addr: string; entries: LogEntry[] };

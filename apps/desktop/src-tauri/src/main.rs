@@ -1983,7 +1983,7 @@ fn main() {
                             let _ = tel_handle.emit_to(
                                 tray::TRAY_POPOVER_LABEL,
                                 "nodalroute://telemetry",
-                                &evt,
+                                evt.into_latest(),
                             );
                         }
                     }
@@ -2077,7 +2077,7 @@ fn main() {
             let network_ui = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 use macos_net::watcher::NetworkChangeEvent::{
-                    InterfaceOrWifiChanged, ProxiesChanged,
+                    InterfaceOrWifiChanged, ProxiesChanged, WifiMetadataChanged,
                 };
                 let mut last_notice: Option<std::time::Instant> = None;
                 while let Some(evt) = net_rx.recv().await {
@@ -2085,6 +2085,7 @@ fn main() {
                     // Drain the current burst without sleeping through a route change.
                     let mut interfaces = Vec::new();
                     let mut proxy = false;
+                    let mut metadata = false;
                     for item in std::iter::once(evt)
                         .chain(std::iter::from_fn(|| net_rx.try_recv().ok()))
                         .take(64)
@@ -2092,6 +2093,7 @@ fn main() {
                         match item {
                             InterfaceOrWifiChanged(keys) => interfaces.extend(keys),
                             ProxiesChanged(_) => proxy = true,
+                            WifiMetadataChanged => metadata = true,
                         }
                     }
                     if !interfaces.is_empty() {
@@ -2111,6 +2113,8 @@ fn main() {
                                 );
                             }
                         }
+                    } else if metadata {
+                        o_net.handle_network_change(WifiMetadataChanged).await;
                     }
                     if proxy {
                         o_net.handle_network_change(ProxiesChanged(vec![])).await;

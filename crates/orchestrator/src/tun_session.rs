@@ -412,11 +412,12 @@ impl Orchestrator {
         }));
     }
 
-    pub(super) async fn refresh_tun_dns(&self) {
+    /// Return true if a metadata-only notification needs a full resample.
+    pub(super) async fn refresh_tun_dns(&self) -> bool {
         let session = self.data.read().await.snapshot.tun.clone();
         if !matches!(&session, TunState::Active { provider, .. } if provider == "launchd-singbox-tun")
         {
-            return;
+            return false;
         }
         let observed = tokio::task::spawn_blocking(tun_provider::dns::default_resolver_is_tun)
             .await
@@ -426,7 +427,9 @@ impl Orchestrator {
         if data.snapshot.tun == session && data.snapshot.tun_dns_ready != observed {
             data.snapshot.tun_dns_ready = observed;
             self.publish_locked(&mut data);
+            return true;
         }
+        data.snapshot.tun != session || observed != Some(true)
     }
 
     // Only adopt a replacement attested by the current root-owned PF session.

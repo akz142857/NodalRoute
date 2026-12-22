@@ -3540,13 +3540,23 @@ impl Orchestrator {
                 self.invalidate_eval_network(&mut guard);
                 self.publish_locked(&mut guard);
             }
-            NetworkChangeEvent::InterfaceOrWifiChanged(keys) => {
-                self.refresh_tun_dns().await;
+            NetworkChangeEvent::WifiMetadataChanged
+            | NetworkChangeEvent::InterfaceOrWifiChanged(_) => {
+                let dns_changed = self.refresh_tun_dns().await;
+                let metadata_only =
+                    matches!(event, NetworkChangeEvent::WifiMetadataChanged) && !dns_changed;
                 {
                     let _op = self.op_lock.lock().await;
                     let _ = self.revoke_exit_locked().await;
                     let mut guard = self.data.write().await;
-                    self.invalidate_eval_network(&mut guard);
+                    // Even harmless Wi-Fi activity must run the security checks above.
+                    // Keep the current measurement and the existing probe deadlines.
+                    if metadata_only && guard.snapshot.tun_issue.is_none() && !guard.exit.uncertain
+                    {
+                        guard.local_cache.invalidate();
+                    } else {
+                        self.invalidate_eval_network(&mut guard);
+                    }
                     if guard.exit.policy.mode == exit_protection::Mode::Confirm {
                         self.publish_locked(&mut guard);
                     }
@@ -3561,7 +3571,10 @@ impl Orchestrator {
                         return;
                     }
                 }
-                if !keys.is_empty() && keys.iter().all(|key| key.ends_with("/DNS")) {
+                if let NetworkChangeEvent::InterfaceOrWifiChanged(keys) = event
+                    && !keys.is_empty()
+                    && keys.iter().all(|key| key.ends_with("/DNS"))
+                {
                     return;
                 }
                 let ssid_opt = tokio::task::spawn_blocking(macos_net::doctor::current_wifi_ssid)
@@ -3689,6 +3702,14 @@ impl Orchestrator {
         if tun_active && guard.exit.tun_client.is_none() {
             guard.snapshot.tun_issue = Some(TunIssue::Unresponsive);
         }
+        guard.snapshot.telemetry_id = if tun_active {
+            guard.exit.tun_client.as_ref()
+        } else if guard.snapshot.kernel_ready {
+            guard.active_kernel.as_ref().map(|k| &k.api_client)
+        } else {
+            None
+        }
+        .map(|client| client.controller_id().to_owned());
         guard.snapshot.tun_proxy_ready = tun_active && guard.proxy_port().is_some();
         let sys_active = matches!(
             guard.snapshot.system_proxy,

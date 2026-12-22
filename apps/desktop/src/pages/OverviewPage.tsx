@@ -392,7 +392,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({
             ))}
           </div>
 
-          <OverviewTrafficSlot visible={animate && snapshot.tun_issue !== "identity"} key={telemetrySession(snapshot)} />
+          <OverviewTrafficSlot visible={animate && snapshot.tun_issue !== "identity"} key={snapshot.telemetry_id ?? telemetrySession(snapshot)} />
         </div>
       </article>
 

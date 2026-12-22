@@ -109,6 +109,9 @@ pub struct RuntimeSnapshot {
     /// revision monotonicity cleanly across backend restarts.
     #[serde(default)]
     pub instance_id: String,
+    /// Opaque controller UUID. Discard queued rates from detached controllers.
+    #[serde(default)]
+    pub telemetry_id: Option<String>,
     /// Monotonic within this orchestrator instance. IPC replies may overtake events.
     #[serde(default)]
     pub revision: u64,
@@ -145,6 +148,7 @@ impl Default for RuntimeSnapshot {
     fn default() -> Self {
         Self {
             instance_id: String::new(),
+            telemetry_id: None,
             revision: 0,
             kernel: KernelState::Stopped,
             system_proxy: SystemProxyState::Disabled,

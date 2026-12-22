@@ -526,8 +526,27 @@ mod tests {
             "env_consistency": {"notes":[]}, "generated_at": "2026-12-16T06:34:11Z"
         }))
         .unwrap();
-        app.data.write().await.cached_ai_report = Some(report);
-        for key in ["State:/Network/Global/DNS", "State:/Network/Global/IPv4"] {
+        let before = {
+            let mut data = app.data.write().await;
+            data.cached_ai_report = Some(report);
+            app.publish_eval_locked(&mut data)
+        };
+        for _ in 0..10 {
+            app.handle_network_change(macos_net::watcher::NetworkChangeEvent::WifiMetadataChanged)
+                .await;
+        }
+        let quiet = app.get_eval_state().await;
+        assert_eq!(quiet.route, before.route);
+        assert_eq!(quiet.revision, before.revision);
+        assert_eq!(quiet.report.unwrap().network_score, 84);
+        let wait = || tokio::time::timeout(Duration::from_millis(20), app.eval_trigger.notified());
+        assert!(wait().await.is_err());
+        for key in [
+            "State:/Network/Global/DNS",
+            "State:/Network/Global/IPv4",
+            "State:/Network/Global/IPv6",
+            "State:/Network/Interface/en0/AirPort",
+        ] {
             app.handle_network_change(InterfaceOrWifiChanged(vec![key.into()]))
                 .await;
             let state = app.get_eval_state().await;
@@ -535,7 +554,6 @@ mod tests {
             assert_eq!(state.previous_report.unwrap().network_score, 84);
             assert!(app.get_cached_ai_readiness().await.is_none());
         }
-        let wait = || tokio::time::timeout(Duration::from_millis(20), app.eval_trigger.notified());
         assert!(wait().await.is_ok());
         assert!(wait().await.is_err());
         app.set_eval_interval(0).await.unwrap();

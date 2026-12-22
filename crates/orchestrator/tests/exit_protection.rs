@@ -175,6 +175,12 @@ async fn kernel_blocks_before_forwarding_and_revokes_confirmation() {
     request(mixed_port, host, &sink, false).await;
     let status = app.exit_protection().await;
     app.allow_exit(status.route, Service::Openai).await.unwrap();
+    app.handle_network_change(NetworkChangeEvent::WifiMetadataChanged)
+        .await;
+    assert!(app.allow_exit(status.route, Service::Openai).await.is_err());
+    request(mixed_port, host, &sink, false).await;
+    let status = app.exit_protection().await;
+    app.allow_exit(status.route, Service::Openai).await.unwrap();
     app.handle_network_change(NetworkChangeEvent::InterfaceOrWifiChanged(vec![]))
         .await;
     assert!(app.allow_exit(status.route, Service::Openai).await.is_err());

@@ -1,6 +1,10 @@
 use std::thread;
 
 #[cfg(target_os = "macos")]
+#[path = "wifi_change.rs"]
+mod wifi_change;
+
+#[cfg(target_os = "macos")]
 use system_configuration::core_foundation::{
     array::CFArray,
     runloop::{CFRunLoop, kCFRunLoopCommonModes},
@@ -13,6 +17,7 @@ use tokio::sync::mpsc::UnboundedSender;
 #[derive(Debug, Clone)]
 pub enum NetworkChangeEvent {
     ProxiesChanged(Vec<String>),
+    WifiMetadataChanged,
     InterfaceOrWifiChanged(Vec<String>),
 }
 
@@ -40,30 +45,40 @@ pub fn spawn_network_watcher(tx: UnboundedSender<NetworkChangeEvent>) {
     thread::Builder::new()
         .name("nodalroute-sc-watcher".to_string())
         .spawn(move || {
+            type WatchContext = (
+                UnboundedSender<NetworkChangeEvent>,
+                wifi_change::WifiChanges,
+            );
             let ctx = SCDynamicStoreCallBackContext {
-                callout:
-                    |_store, changed_keys, sender: &mut UnboundedSender<NetworkChangeEvent>| {
-                        if sender.is_closed() {
+                callout: |store, changed_keys, (sender, wifi): &mut WatchContext| {
+                    if sender.is_closed() {
+                        CFRunLoop::get_current().stop();
+                        return;
+                    }
+                    let keys: Vec<String> = changed_keys.iter().map(|k| k.to_string()).collect();
+                    let is_proxy = keys.iter().any(|k| k.contains("Proxies"));
+                    if keys.iter().any(|k| !k.contains("Proxies")) {
+                        let event = if wifi
+                            .metadata_only(&keys, |key| store.get(CFString::new(key))?.downcast())
+                        {
+                            NetworkChangeEvent::WifiMetadataChanged
+                        } else {
+                            NetworkChangeEvent::InterfaceOrWifiChanged(keys.clone())
+                        };
+                        if sender.send(event).is_err() {
                             CFRunLoop::get_current().stop();
                             return;
                         }
-                        let keys: Vec<String> =
-                            changed_keys.iter().map(|k| k.to_string()).collect();
-                        let is_proxy = keys.iter().any(|k| k.contains("Proxies"));
-                        if keys.iter().any(|k| !k.contains("Proxies"))
-                            && sender
-                                .send(NetworkChangeEvent::InterfaceOrWifiChanged(keys.clone()))
-                                .is_err()
-                        {
-                            CFRunLoop::get_current().stop();
-                            return;
-                        }
-                        if is_proxy && sender.send(NetworkChangeEvent::ProxiesChanged(keys)).is_err()
-                        {
-                            CFRunLoop::get_current().stop();
-                        }
-                    },
-                info: tx,
+                    }
+                    if is_proxy
+                        && sender
+                            .send(NetworkChangeEvent::ProxiesChanged(keys))
+                            .is_err()
+                    {
+                        CFRunLoop::get_current().stop();
+                    }
+                },
+                info: (tx, wifi_change::WifiChanges::default()),
             };
 
             let Some(store) = SCDynamicStoreBuilder::new("NodalRoute-watcher")

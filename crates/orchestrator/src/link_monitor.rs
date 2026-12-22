@@ -1459,6 +1459,22 @@ mod tests {
         assert_eq!(read().condition, LinkCondition::Unknown);
         app.publish_link(epoch, &mut history, sample("A", 60)).await;
         let observed = read().checked_at;
+        let source = app.get_snapshot().await.telemetry_id.unwrap();
+        app.data.write().await.service_routing.kill_switch_override = Some(true);
+        for _ in 0..4 {
+            app.handle_network_change(macos_net::watcher::NetworkChangeEvent::WifiMetadataChanged)
+                .await;
+        }
+        assert_eq!(
+            app.get_snapshot().await.telemetry_id.as_ref(),
+            Some(&source)
+        );
+        {
+            let data = app.data.read().await;
+            assert!(data.service_routing.kill_switch_active());
+            assert_eq!(data.link_epoch, epoch);
+        }
+        assert_eq!(read().condition, LinkCondition::Healthy);
         app.publish_link(epoch, &mut history, None).await;
         assert_eq!(read().checked_at, observed);
         assert_eq!(read().condition, LinkCondition::Healthy);
@@ -1495,7 +1511,14 @@ mod tests {
         .unwrap();
         app.publish_link(epoch, &mut history, sample("A", 50)).await;
         assert_eq!(read().condition, LinkCondition::Checking);
+        let before_wake = app.data.read().await.link_epoch;
+        app.publish_link(before_wake, &mut history, sample("B", 44))
+            .await;
+        assert_eq!(read().condition, LinkCondition::Healthy);
+        app.invalidate_on_wake().await;
+        assert_eq!(read().condition, LinkCondition::Checking);
         let old = app.data.read().await.link_epoch;
+        assert_ne!(old, before_wake);
         let mut settings = app.get_settings().await;
         settings.link_monitor_enabled = Some(false);
         app.update_settings(settings.clone()).await.unwrap();

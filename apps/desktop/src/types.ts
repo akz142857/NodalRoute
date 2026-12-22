@@ -75,6 +75,7 @@ export interface RouteError {
 }
 
 export interface RuntimeSnapshot {
+  telemetry_id?: string | null;
   instance_id?: string;
   revision: number;
   kernel: KernelState;

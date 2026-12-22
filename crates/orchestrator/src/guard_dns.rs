@@ -186,7 +186,7 @@ fn wrap_rule(rule: &Value, guard: Value, server_override: Option<&str>) -> Value
     action
 }
 
-pub(super) fn install(doc: &mut Value, file: &Path) -> RouteResult<bool> {
+pub(super) fn install(doc: &mut Value, file: &Path, limit_doh: bool) -> RouteResult<bool> {
     let Some(global) = link_monitor::LinkPaths::from_config(doc).global else {
         return Ok(false);
     };
@@ -237,6 +237,24 @@ pub(super) fn install(doc: &mut Value, file: &Path) -> RouteResult<bool> {
     if targets.is_empty() {
         return Ok(false);
     }
+    // An upstream 1.14+ DoH transport renews its HTTP pool on deadline.
+    // Limit only generated, protected IP-based HTTPS actions. Do not override
+    // subscription timeouts, evaluate twice, or add a fallback resolver.
+    let doh: HashSet<&str> = extra
+        .iter()
+        .filter(|s| s["type"] == "https" && public_ip(s))
+        .filter_map(|s| s["tag"].as_str())
+        .collect();
+    let guarded_action = |mut action: Value, tag: &str| {
+        if limit_doh
+            && doc["dns"]["timeout"].is_null()
+            && action["timeout"].is_null()
+            && doh.contains(tag)
+        {
+            action["timeout"] = json!("5s");
+        }
+        action
+    };
     let mut out = Vec::new();
     for (enabled, ip) in [(true, "192.0.2.2"), (false, "192.0.2.3")] {
         let mut test = json!({"domain":CHECK,"query_type":"A","action":"predefined",
@@ -252,7 +270,8 @@ pub(super) fn install(doc: &mut Value, file: &Path) -> RouteResult<bool> {
         if matches!(action, None | Some("route" | "evaluate"))
             && let Some(tag) = rule["server"].as_str().and_then(|name| targets.get(name))
         {
-            out.push(wrap_rule(rule, json!({"rule_set": SET}), Some(tag)));
+            let guarded = wrap_rule(rule, json!({"rule_set": SET}), Some(tag));
+            out.push(guarded_action(guarded, tag));
             if action == Some("evaluate") {
                 // Evaluate is non-terminal: gate the original rule on the
                 // inverse of SET so protected sessions never double-evaluate
@@ -268,7 +287,7 @@ pub(super) fn install(doc: &mut Value, file: &Path) -> RouteResult<bool> {
         out.push(rule.clone());
     }
     if let Some(tag) = default.and_then(|s| targets.get(s)) {
-        out.push(json!({"rule_set":SET,"server":tag}));
+        out.push(guarded_action(json!({"rule_set":SET,"server":tag}), tag));
     }
     if doc["route"]["rule_set"].is_null() {
         doc["route"]["rule_set"] = json!([]);
@@ -391,7 +410,7 @@ mod tests {
         doc["inbounds"] = json!([{"type":"tun","tag":"tun-in","auto_route":true,
             "address":[core_model::profile::TUN_IPV4]}]);
         assert!(check_stage(&doc, &file, "GLOBAL").is_err());
-        install(&mut doc, &file).unwrap();
+        install(&mut doc, &file, false).unwrap();
         check_stage(&doc, &file, "GLOBAL").unwrap();
         let other = path(dir.path(), "two");
         vault::save_json_atomic(&other, &flag(false)).unwrap();
@@ -406,7 +425,7 @@ mod tests {
         let file = path(dir.path(), "test");
         let mut doc = profile();
         let original = doc.clone();
-        assert!(install(&mut doc, &file).unwrap());
+        assert!(install(&mut doc, &file, false).unwrap());
         let rules = &doc["dns"]["rules"];
         assert_eq!(rules[2], original["dns"]["rules"][0]);
         assert_eq!(rules[3], original["dns"]["rules"][1]);
@@ -432,7 +451,28 @@ mod tests {
             vault::load_json_or_default::<Value>(&file).unwrap(),
             flag(false)
         );
-        assert!(install(&mut doc, &file).is_err());
+        assert!(install(&mut doc, &file, false).is_err());
+    }
+
+    #[test]
+    fn upstream_deadline_only_applies_to_protected_doh_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut doc = profile();
+        doc["dns"]["rules"][2]["timeout"] = json!("8s");
+        let before = doc.clone();
+        install(&mut doc, &path(dir.path(), "managed"), true).unwrap();
+        let rules = &doc["dns"]["rules"];
+        assert_eq!(rules[4]["timeout"], "8s");
+        assert_eq!(rules[5], before["dns"]["rules"][2]);
+        assert_eq!(
+            rules[6],
+            json!({"rule_set":SET,"server":"nr-protected-dns-1","timeout":"5s"})
+        );
+        assert_eq!(doc["outbounds"], before["outbounds"]);
+        let mut explicit = before;
+        explicit["dns"]["timeout"] = json!("2s");
+        install(&mut explicit, &path(dir.path(), "explicit"), true).unwrap();
+        assert!(explicit["dns"]["rules"][6].get("timeout").is_none());
     }
 
     #[test]
@@ -440,9 +480,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut doc = profile();
         doc["dns"]["servers"][0]["server"] = json!("9.9.9.9");
-        install(&mut doc, &path(dir.path(), "test")).unwrap();
+        install(&mut doc, &path(dir.path(), "test"), true).unwrap();
         let guarded = &doc["dns"]["servers"][4];
         assert_eq!(guarded["type"], "tcp");
+        assert!(doc["dns"]["rules"][4].get("timeout").is_none());
         assert_eq!(guarded["server"], "9.9.9.9");
         assert_eq!(guarded["detour"], "GLOBAL");
     }
@@ -464,13 +505,15 @@ mod tests {
             "server": "remote-dns",
             "tag": "nr-lan-upstream"
         }));
-        assert!(install(&mut doc, &file).unwrap());
+        assert!(install(&mut doc, &file, true).unwrap());
         let rules = doc["dns"]["rules"].as_array().unwrap();
         let evals: Vec<_> = rules
             .iter()
             .filter(|r| r["action"] == "evaluate" && r["tag"] == "nr-lan-upstream")
             .collect();
         assert_eq!(evals.len(), 2);
+        assert_eq!(evals[0]["timeout"], "5s");
+        assert!(evals[1].get("timeout").is_none());
         // First evaluate routes through the guarded GLOBAL server when SET is active.
         assert_eq!(evals[0]["server"], "nr-protected-dns-1");
         assert_eq!(evals[0]["rules"][0], json!({"rule_set": SET}));
@@ -513,7 +556,7 @@ mod tests {
         });
         assert!(tun_provider::dns::supports_default_dns(&doc));
         assert!(check_stage(&doc, &file, "GLOBAL").is_err());
-        assert!(install(&mut doc, &file).unwrap());
+        assert!(install(&mut doc, &file, false).unwrap());
         assert!(tun_provider::dns::supports_default_dns(&doc));
         check_stage(&doc, &file, "GLOBAL").unwrap();
         let servers = doc["dns"]["servers"].as_array().unwrap();
@@ -553,7 +596,7 @@ mod tests {
             .port();
         doc["inbounds"] = json!([{"type":"direct","network":"tcp","listen":"127.0.0.1","listen_port":port,
             "override_address":"127.0.0.1","override_port":53}]);
-        install(&mut doc, &file).unwrap();
+        install(&mut doc, &file, true).unwrap();
         vault::save_json_atomic(&config, &doc).unwrap();
         assert!(
             Command::new(&bin)

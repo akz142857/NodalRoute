@@ -37,6 +37,10 @@ def test_bundle():
         offline = work / "offline"
         with zipfile.ZipFile(kit) as archive:
             archive.extractall(offline)
+        # Exercise the exact patched sources shipped with the binary.
+        subprocess.run(["go", "test", "-mod=readonly", "-race", "-tags", "with_quic,with_clash_api",
+                        "-run", "^TestNR", "./dns/transport", "./protocol/hysteria2"],
+                       cwd=offline / "source", env=core.go_env(), check=True)
         go = Path(core.go(core.ROOT, core.go_env(), "env", "GOROOT")) / "bin"
         env = dict(os.environ, GOMODCACHE=str(work / "empty-cache"), PATH=f"{go}:{os.environ['PATH']}")
         for target, binary in (("macos", mac), ("windows", win)):

@@ -82,6 +82,9 @@ struct Flow {
 
 #[derive(Default)]
 struct Observations {
+    dns_stalls: BTreeSet<u32>,
+    protected_dns: Option<(&'static str, bool)>,
+    session_rotations: usize,
     pending: HashMap<u32, Flow>,
     conflicts: BTreeSet<String>,
     private_proxy: BTreeSet<String>,
@@ -140,6 +143,25 @@ fn index_owners(owners: &[OwnerSample]) -> OwnerIndex<'_> {
 
 impl Observations {
     fn consume(&mut self, at: i64, text: &str, fixed: &Hosts, owners: &OwnerIndex<'_>) {
+        // Core recovery messages are not associated with an individual flow.
+        // Only export known events, never the outbound label or DNS query.
+        if let Some((prefix, event)) = text.rsplit_once(": nr-recovery event=")
+            && prefix.contains("outbound/hysteria2[")
+            && let Some(event) = event.strip_suffix(" pf=verified node=pinned")
+        {
+            let state = match event {
+                "doh_timeout" => "受保护 DNS 超时，已重建 DNS 连接池",
+                "same_node_session_rotated" => {
+                    self.session_rotations += 1;
+                    "已在原节点轮换会话，等待 DNS 响应"
+                }
+                "renew_failed" => "原节点会话重建失败",
+                "dns_resumed" => "受保护 DNS 已恢复响应",
+                _ => return,
+            };
+            self.protected_dns = Some((state, event == "dns_resumed"));
+            return;
+        }
         let Some((prefix, body)) = text.split_once("] ") else {
             return;
         };
@@ -160,6 +182,14 @@ impl Observations {
         else {
             return;
         };
+        if body.starts_with("dns: exchange failed for ")
+            && (body.contains("context deadline exceeded")
+                || body.contains("http2: client connection force closed")
+                || body.contains("use of closed network connection"))
+        {
+            self.dns_stalls.insert(id);
+            return;
+        }
         if body.starts_with("inbound/")
             && let Some((_, src)) = body.split_once(": inbound connection from ")
         {
@@ -267,6 +297,40 @@ impl Observations {
         fakeip: Option<bool>,
         details: bool,
     ) {
+        if let Some((state, recovered)) = self.protected_dns {
+            let actual = format!("{state} · 原节点会话轮换 {} 次", self.session_rotations);
+            let id = "protected-dns-recovery";
+            let title = "最近 5 分钟的断线保护记录";
+            let expected = "原节点的受保护 DNS 持续响应";
+            if recovered {
+                report.checks.push(core_model::DoctorCheckItem {
+                    id: id.into(),
+                    title: title.into(),
+                    status: core_model::CheckStatus::Ok,
+                    expected: expected.into(),
+                    actual,
+                    fix_hint: None,
+                });
+            } else {
+                advisory(
+                    report,
+                    id,
+                    title,
+                    expected,
+                    &actual,
+                    "检查原节点连通性和 DNS 响应。",
+                );
+            }
+        } else if self.dns_stalls.len() >= 3 {
+            advisory(
+                report,
+                "dns-exchange-stalls",
+                "最近 5 分钟的 DNS 请求异常",
+                "DNS 请求持续得到响应",
+                &format!("{} 个请求超时或连接被关闭", self.dns_stalls.len()),
+                "检查 DNS 服务和当前代理链路。仅凭这些记录无法判断是否由防火墙引起。",
+            );
+        }
         let label = |names: &BTreeSet<String>| {
             if details {
                 names.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
@@ -521,6 +585,47 @@ mod tests {
         let mut export = empty();
         obs.report(&mut export, &fixed, Some(false), false);
         assert!(export.checks.iter().all(|c| c.actual == "3"));
+    }
+
+    #[test]
+    fn upstream_dns_errors_are_deduplicated_and_redacted() {
+        let mut found = Observations::default();
+        let fixed = Hosts::default();
+        let owners = index_owners(&[]);
+        for id in [1, 1, 2, 3] {
+            let line = format!("ERROR [{id} 5s] dns: exchange failed for secret.test. IN A: context deadline exceeded");
+            found.consume(0, &line, &fixed, &owners);
+        }
+        let mut report = empty();
+        found.report(&mut report, &fixed, None, false);
+        assert_eq!(report.checks[0].actual, "3 个请求超时或连接被关闭");
+    }
+
+    #[test]
+    fn protected_recovery_tracks_last_result_without_exporting_node() {
+        let mut found = Observations::default();
+        let fixed = Hosts::default();
+        let owners = index_owners(&[]);
+        let line = |event: &str| {
+            format!(
+                "WARN outbound/hysteria2[secret]: nr-recovery event={event} pf=verified node=pinned"
+            )
+        };
+        for event in ["doh_timeout", "same_node_session_rotated", "unknown"] {
+            found.consume(0, &line(event), &fixed, &owners);
+        }
+        let mut report = empty();
+        found.report(&mut report, &fixed, None, false);
+        assert_eq!(report.overall, core_model::CheckStatus::Warning);
+        assert!(report.checks[0].actual.contains("等待 DNS 响应"));
+        found.consume(1, &line("dns_resumed"), &fixed, &owners);
+        let mut report = empty();
+        found.report(&mut report, &fixed, None, false);
+        assert_eq!(report.overall, core_model::CheckStatus::Ok);
+        assert_eq!(
+            report.checks[0].actual,
+            "受保护 DNS 已恢复响应 · 原节点会话轮换 1 次"
+        );
     }
 
     #[test]

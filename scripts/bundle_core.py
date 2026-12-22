@@ -17,7 +17,7 @@ COMMIT = "45705f2fd5aaece9b64ee55802b5ec04e658c6a0"
 UPSTREAM = f"sing-box-{VERSION}.tar.gz"
 SOURCE = f"sing-box-{VERSION}-source.zip"
 SHA256 = "04cbbccd0efe6637527e0f2a0843b0f74ef02c3c50283fc8aadaa57298044389"
-TREE_SHA256 = "8bcfc090f787aeeeff7af21723a06dbd6a65bfa77a4e336f72fb8941471e6e61"
+TREE_SHA256 = "25ca95bf2dc18ced52c87aba0caad3fe61a00ceba60028a01775e459c326a12c"
 GO = "go1.26.11"
 KIT = (ROOT / "proxy").is_dir() and (ROOT / "source/go.mod").is_file()
 # All .mod and .zip files used across the three targets, sorted by proxy path.
@@ -70,6 +70,38 @@ def prepare_source(src):
     searcher.write_bytes(patched.encode())
     helper = ROOT / "scripts/singbox/nodalroute_darwin.go"
     (folder / helper.name).write_bytes(helper.read_text(encoding="utf-8").encode())
+
+    # Keep the upstream path intact for unprotected requests. The Darwin
+    # wrapper handles both synchronous and asynchronous protected queries.
+    patch_source(src / "dns/transport/https.go", [
+        ("return NewHTTPSRaw(", "return nrHTTPS(ctx, options.Detour, NewHTTPSRaw("),
+        ("\n\t\ttlsConfig,\n\t), nil", "\n\t\ttlsConfig,\n\t)), nil"),
+    ])
+    patch_source(src / "protocol/hysteria2/outbound.go", [
+        ("client *hysteria2.Client", "client *nrClient"),
+        ("client, err := hysteria2.NewClient(", "client, err := newNRClient(tag, options.Detour, "),
+    ])
+    # The DNS workers read mode concurrently with controller updates. Keep
+    # the lock separate from hook delivery, which can itself query Mode().
+    patch_source(src / "experimental/clashmode/manager.go", [
+        ("mode         string", "modeAccess   sync.RWMutex\n\tmode         string"),
+        ("m.mode = mode\n", "m.modeAccess.Lock()\n\t\t\tm.mode = mode\n\t\t\tm.modeAccess.Unlock()\n"),
+        ("return m.mode\n", "m.modeAccess.RLock()\n\tdefer m.modeAccess.RUnlock()\n\treturn m.mode\n"),
+        ("if newMode == m.mode {\n\t\treturn\n\t}\n\tm.mode = newMode\n",
+         "m.modeAccess.Lock()\n\tif newMode == m.mode {\n\t\tm.modeAccess.Unlock()\n"
+         "\t\treturn\n\t}\n\tm.mode = newMode\n\tm.modeAccess.Unlock()\n"),
+    ])
+    for package in ("dns/transport", "protocol/hysteria2"):
+        for helper in (ROOT / "scripts/singbox" / package).glob("*.go"):
+            (src / package / helper.name).write_bytes(helper.read_text(encoding="utf-8").encode())
+
+
+def patch_source(path, changes):
+    source = path.read_text(encoding="utf-8")
+    for before, after in changes:
+        require(source.count(before) == 1, f"Unexpected source in {path.name}")
+        source = source.replace(before, after)
+    path.write_bytes(("// NodalRoute, 2026-12-22: protected DNS recovery on macOS.\n" + source).encode())
 
 
 def go_env():
@@ -144,6 +176,9 @@ TCP sockets via libproc for the local mixed port, prioritizing recent clients.
 Unmatched connections use the standard process search. A foreground proxy
 started with NODALROUTE_PARENT_PIPE=1 terminates when its stdin pipe closes.
 See common/process/searcher_darwin.go and common/process/nodalroute_darwin.go.
+On macOS, protected DoH timeouts can renew a verified pinned Hysteria2
+session without changing routes. See dns/transport and protocol/hysteria2.
+Concurrent routing mode reads are synchronized in experimental/clashmode.
 Source revision: https://github.com/SagerNet/sing-box/tree/{COMMIT}
 Upstream archive SHA-256: {SHA256}
 

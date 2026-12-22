@@ -31,6 +31,7 @@ mod refresh;
 mod retention;
 pub mod self_hosted;
 mod service_detail;
+pub mod service_routing;
 mod privacy;
 #[cfg(target_os = "macos")]
 pub mod protection;
@@ -142,6 +143,7 @@ struct OrchestratorData {
     consecutive_guard_breaches: u8,
     ai_guard: ai_guard::GuardState,
     exit: exit_protection::State,
+    service_routing: service_routing::State,
     last_guard_event: Option<core_model::AutoGuardEvent>,
     service_detail_cache: service_detail::DetailCache,
     local_cache: LocalTelemetryCache,
@@ -276,6 +278,7 @@ impl OrchestratorData {
     }
 
     fn save_overrides(&mut self, layers: Vec<OverrideLayer>) -> RouteResult<()> {
+        service_routing::ensure_overrides_compatible(self, &layers)?;
         vault::save_json_atomic(&self.paths.overrides_index, &layers)?;
         self.config_revision += 1;
         self.state.overrides = layers;
@@ -408,6 +411,7 @@ impl Orchestrator {
         let (link_epoch_tx, _) = watch::channel(0u64);
         let data = OrchestratorData {
             exit: exit_protection::State::load(&paths)?,
+            service_routing: service_routing::State::load(&paths)?,
             paths,
             state: VaultState {
                 profiles,
@@ -742,6 +746,30 @@ impl Orchestrator {
         .map_err(|e| RouteError::new(FailureStage::KernelPreflight, e.to_string()))?;
 
         let tun_status = tokio::task::spawn_blocking(inspect.clone()).await.ok();
+        // An existing privileged session belongs to a different approved plan.
+        // Do not attach a controller, resume a proxy lease or restore the ledger
+        // until ownership is clear. In particular, a missing pid is not enough.
+        {
+            let mut data = self.data.write().await;
+            let unresolved_tun = tun_status.as_ref().is_none_or(|state| {
+                state.running_pid.is_some() || !state.active_utun.is_empty()
+            });
+            if data.service_routing.is_blocked_for_tun_or_protection()
+                && (unresolved_tun || data.service_routing.kill_switch_active())
+            {
+                if unresolved_tun {
+                    data.snapshot.tun = TunState::ResidualDetected {
+                        detail: "已检测到未核实的 TUN 会话，服务路由未接管。".into(),
+                    };
+                }
+                data.launch_session_live = false;
+                data.snapshot.last_error = Some(RouteError::new(
+                    FailureStage::KernelPreflight,
+                    "服务路由与现有 TUN 或断线保护不兼容，已暂停自动接管。原系统限制保持不变。",
+                ).with_code("protection_conflict"));
+                return Ok(self.publish_locked(&mut data));
+            }
+        }
         let recovered = self.recover_tun(tun_status, tun_stack).await;
         let verified_port = recovered.as_ref().and_then(|tun| match tun.state {
             TunState::Active { mixed_port, .. } if tun.controller.is_some() => mixed_port,
@@ -838,6 +866,24 @@ impl Orchestrator {
                     FailureStage::KernelPreflight,
                     "上次链路变更未确认，已暂停自动启动。请到偏好设置的链式代理中检查。",
                 ));
+                return Ok(self.publish_locked(&mut guard));
+            }
+            if guard.service_routing.recovery_required {
+                guard.launch_session_live = false;
+                guard.snapshot.last_error = Some(
+                    RouteError::new(
+                        FailureStage::KernelPreflight,
+                        guard
+                            .service_routing
+                            .recovery_reason
+                            .clone()
+                            .unwrap_or_else(|| {
+                                "服务路由策略存在未确认的恢复记录，已暂停自动启动。请在「出口保护」检查并恢复。"
+                                    .into()
+                            }),
+                    )
+                    .with_code("recovery_required"),
+                );
                 return Ok(self.publish_locked(&mut guard));
             }
             let auto_profile = if guard.state.settings.auto_start_kernel
@@ -951,6 +997,7 @@ impl Orchestrator {
             if monitor && tun_provider::protection::policy().is_some_and(|p| p.region.is_some()) {
                 return Err(RouteError::new(FailureStage::TunStart, "当前保护策略不允许此操作。请先在概览解除保护。"));
             }
+            service_routing::ensure_settings_compatible(&data, &settings)?;
             let bypass = old.system_proxy_bypass != settings.system_proxy_bypass;
             let scoring = old.scoring_profile_mode != settings.scoring_profile_mode;
             let guard = old.ai_guard != settings.ai_guard;
@@ -1598,17 +1645,42 @@ impl Orchestrator {
     ) -> RouteResult<ProfileMeta> {
         let _op = self.op_lock.lock().await;
         let source_kind = singbox_compiler::detect_source_kind(&raw_content)?;
-        let (overrides, settings, paths) = {
+        let (old_kind, overrides, settings, paths, svc_bindings) = {
             let guard = self.data.read().await;
             let p = guard.profile(profile_id)?;
             if p.wrapped && source_kind != SourceKind::UriList {
                 return Err(imports::invalid("sub:// requires a node list"));
             }
             (
+                p.source_kind,
                 guard.state.overrides.clone(),
                 guard.state.settings.clone(),
                 guard.paths.clone(),
+                guard.service_routing.bindings_for_profile(profile_id),
             )
+        };
+
+        let referenced = !svc_bindings.is_empty();
+        let svc_renamed = if referenced {
+            let p_check = paths.clone();
+            let pid_check = profile_id.to_string();
+            let raw_check = raw_content.clone();
+            let ov_check = overrides.clone();
+            tokio::task::spawn_blocking(move || {
+                service_routing::check_source_mutation(
+                    &p_check,
+                    &pid_check,
+                    old_kind,
+                    &raw_check,
+                    source_kind,
+                    &ov_check,
+                    &svc_bindings,
+                )
+            })
+            .await
+            .map_err(|e| RouteError::new(FailureStage::SchemaGuard, e.to_string()))??
+        } else {
+            std::collections::BTreeMap::new()
         };
 
         let pid_owned = profile_id.to_string();
@@ -1627,27 +1699,52 @@ impl Orchestrator {
         .await
         .map_err(|e| RouteError::new(FailureStage::CompileOverride, e.to_string()))??;
 
-        vault::write_bytes_atomic(&paths.profile_raw_path(profile_id), raw_content.as_bytes())?;
-        vault::write_bytes_atomic(
-            &paths.profile_compiled_path(profile_id),
-            compiled.compiled_pretty.as_bytes(),
-        )?;
-
-        let proxy_count = singbox_compiler::source::proxy_count(&compiled.compiled_json);
-
+        // A safe rename still changes both the source hash and the approved reference.
+        // Reuse the one-profile undo record so an interrupted edit restores both.
+        if referenced {
+            vault::begin_refresh(&paths, profile_id)?;
+        }
         let mut guard = self.data.write().await;
-        guard.compile_cache.clear();
-        let saved = guard.edit_profile(profile_id, |p| {
-            p.source_kind = source_kind;
-            p.source_checked = true;
-            p.source_revision = imports::SOURCE_REVISION;
-            p.requires_certificate_probe = pinning::required(&compiled.compiled_json);
-            p.migration_notice = None;
-            p.last_updated_at = Some(Utc::now());
-            p.last_compiled_hash = Some(compiled.sha256);
-            p.proxy_count = proxy_count;
-            p.rule_count = compiled.provenance.len();
-        })?;
+        let previous = referenced.then(|| (guard.state.profiles.clone(), guard.service_routing.store.clone()));
+        let result = (|| -> RouteResult<ProfileMeta> {
+            vault::write_bytes_atomic(&paths.profile_raw_path(profile_id), raw_content.as_bytes())?;
+            vault::write_bytes_atomic(
+                &paths.profile_compiled_path(profile_id),
+                compiled.compiled_pretty.as_bytes(),
+            )?;
+
+            let proxy_count = singbox_compiler::source::proxy_count(&compiled.compiled_json);
+
+            guard.compile_cache.clear();
+            let saved = guard.edit_profile(profile_id, |p| {
+                p.source_kind = source_kind;
+                p.source_checked = true;
+                p.source_revision = imports::SOURCE_REVISION;
+                p.requires_certificate_probe = pinning::required(&compiled.compiled_json);
+                p.migration_notice = None;
+                p.last_updated_at = Some(Utc::now());
+                p.last_compiled_hash = Some(compiled.sha256);
+                p.proxy_count = proxy_count;
+                p.rule_count = compiled.provenance.len();
+            })?;
+            service_routing::commit_safe_source_update_locked(
+                &mut guard,
+                profile_id,
+                &raw_content,
+                &svc_renamed,
+            )?;
+            if referenced {
+                vault::finish_refresh(&paths)?;
+            }
+            Ok(saved)
+        })();
+        if result.is_err() && let Some((profiles, routes)) = previous {
+            guard.state.profiles = profiles;
+            guard.service_routing.store = routes;
+            guard.compile_cache.clear();
+            vault::recover_refresh(&paths)?;
+        }
+        let saved = result?;
         self.publish_locked(&mut guard);
         drop(guard);
         self.reconcile_self_hosted_profile_change(profile_id, &compiled.compiled_json)
@@ -1782,6 +1879,7 @@ impl Orchestrator {
         let mut guard = self.data.write().await;
         guard.profile(profile_id)?;
         chain::ensure_deletable(&guard.paths, profile_id)?;
+        service_routing::ensure_profile_deletable(&guard, profile_id)?;
         let tun_using_profile = match &guard.snapshot.tun {
             TunState::Active {
                 profile_id: Some(tid),
@@ -2125,6 +2223,7 @@ impl Orchestrator {
         if cfg!(windows) {
             return Err(RouteError::new(FailureStage::TunStart, "TUN is unavailable on Windows"));
         }
+        service_routing::ensure_tun_launch_compatible(&*self.data.read().await)?;
         let snapshot = self.get_snapshot().await;
         match snapshot.tun {
             TunState::Active { .. } => return Ok(snapshot),
@@ -2137,20 +2236,36 @@ impl Orchestrator {
         // Reject before creating a snapshot, prompting for privileges or touching routes.
         let (report, egress) = self.fresh_tailscale().await?;
         local_net::tailscale::check_tun_start(&report, allow_unverified)?;
-        self.enable_tun_with(egress, |bin, config, run| {
+        self.enable_tun_checked(egress, |bin, config, run, pins| {
             retention::prepare(run)?;
+            #[cfg(unix)]
+            if let Some((binary, config_sha)) = pins {
+                return LaunchdTunProvider.start_checked(bin, config, run, Some((&binary, &config_sha)));
+            }
+            #[cfg(not(unix))]
+            let _ = pins;
             LaunchdTunProvider.start(bin, config, run)
         })
         .await
     }
 
+    #[cfg(test)]
     async fn enable_tun_with(
         &self,
         egress: Option<tailscale_egress::Egress>,
         launch: impl FnOnce(&Path, &Path, &Path) -> RouteResult<TunState> + Send + 'static,
     ) -> RouteResult<RuntimeSnapshot> {
+        self.enable_tun_checked(egress, move |bin, cfg, run, _| launch(bin, cfg, run)).await
+    }
+
+    async fn enable_tun_checked(
+        &self,
+        egress: Option<tailscale_egress::Egress>,
+        launch: impl FnOnce(&Path, &Path, &Path, Option<(String, String)>) -> RouteResult<TunState> + Send + 'static,
+    ) -> RouteResult<RuntimeSnapshot> {
+        service_routing::ensure_tun_launch_compatible(&*self.data.read().await)?;
         #[cfg(target_os = "macos")]
-        if tun_provider::kill_switch::installed() {
+        if self.data.read().await.service_routing.kill_switch_active() {
             return Err(RouteError::new(FailureStage::TunStart, "当前保护策略不允许此操作。请先在概览解除保护。"));
         }
         self.revoke_exit_locked().await?;
@@ -2218,10 +2333,28 @@ impl Orchestrator {
     async fn start_tun_locked(
         &self,
         egress: Option<tailscale_egress::Egress>,
-        launch: impl FnOnce(&Path, &Path, &Path) -> RouteResult<TunState> + Send + 'static,
+        launch: impl FnOnce(&Path, &Path, &Path, Option<(String, String)>) -> RouteResult<TunState> + Send + 'static,
     ) -> RouteResult<TunState> {
-        let (profile_id, kernel_rec, raw, source_kind, overrides, settings, paths) = {
+        let (
+            profile_id,
+            kernel_rec,
+            raw,
+            source_kind,
+            overrides,
+            settings,
+            paths,
+            profiles_snapshot,
+            effective_service_store,
+        ) = {
             let mut guard = self.data.write().await;
+            service_routing::ensure_tun_launch_compatible(&guard)?;
+            if matches!(guard.snapshot.tun, TunState::Active { .. }) {
+                return Err(RouteError::new(
+                    FailureStage::TunStart,
+                    "TUN 已在运行，禁止重复启动第二个 TUN 会话。",
+                )
+                .with_code("protection_conflict"));
+            }
             let profile_id = guard.state.active_profile_id.clone().ok_or_else(|| {
                 RouteError::new(FailureStage::TunStart, "No active profile selected")
             })?;
@@ -2234,6 +2367,17 @@ impl Orchestrator {
                 .ok_or_else(|| {
                     RouteError::new(FailureStage::TunStart, "No sing-box kernel configured")
                 })?;
+            if guard.service_routing.has_active_bindings() && !lan_dns::supported(&kernel_rec.version)
+            {
+                return Err(RouteError::new(
+                    FailureStage::TunStart,
+                    format!(
+                        "当前内核版本（{}）能力未知或低于 1.14，不支持受管 macOS TUN 服务路由共存。",
+                        kernel_rec.version
+                    ),
+                )
+                .with_code("unsupported_dependency"));
+            }
 
             let source_kind = guard.profile(&profile_id)?.source_kind;
             let raw = std::fs::read_to_string(guard.paths.profile_raw_path(&profile_id)).map_err(
@@ -2253,6 +2397,8 @@ impl Orchestrator {
                 guard.state.overrides.clone(),
                 guard.state.settings.clone(),
                 guard.paths.clone(),
+                guard.state.profiles.clone(),
+                guard.service_routing.store.clone(),
             )
         };
 
@@ -2307,6 +2453,8 @@ impl Orchestrator {
         let tun_client = ClashApiClient::new(&rt_inj.clash_api_addr, rt_inj.clash_api_secret.clone())?;
         let pid_owned = profile_id.clone();
         let discovery = lan_dns::supported(&kernel_rec.version);
+        let overrides_for_svc = overrides.clone();
+        let settings_for_svc = settings.clone();
         let compiled = tokio::task::spawn_blocking(move || {
             rt_inj.lan_dns = discovery.then(|| lan_dns::resolver(true));
             singbox_compiler::compile_profile(
@@ -2324,7 +2472,43 @@ impl Orchestrator {
 
         let compiled = managed_rules::resolve(&paths, &profile_id, compiled, None)?;
         let resolved = pinning::Verified::prepare(&compiled.compiled_json).await?.apply(compiled)?;
-        let compiled = resolved.output;
+        let isolated = resolved.isolated;
+
+        // Apply pre-bound single-hop Service Routing bindings onto the staged TUN candidate
+        // only — never mutates raw, compiled, LKG, or service-routes.json archives.
+        let (compiled, mut applied_service_plan, service_rules) = if effective_service_store.bindings.is_empty() {
+            (resolved.output, None, Vec::new())
+        } else {
+            let paths_svc = paths.clone();
+            let base_out = resolved.output;
+            let store_svc = effective_service_store.clone();
+            let salt = tun_client.secret().to_owned();
+            let (svc_compiled, rules) = tokio::task::spawn_blocking(move || {
+                service_routing::compile_with_service_routes_for_tun(
+                    &paths_svc,
+                    &profiles_snapshot,
+                    &overrides_for_svc,
+                    &settings_for_svc,
+                    &base_out,
+                    &store_svc,
+                    &salt,
+                )
+            })
+            .await
+            .map_err(|e| RouteError::new(FailureStage::CompileOverride, e.to_string()))??;
+
+            // The base is already pinned. Service nodes requiring private
+            // trust resolution are rejected by inspect_node_eligibility.
+            let plan_meta = service_routing::AppliedServicePlan {
+                owner: service_routing::AppliedPlanOwner::Tun,
+                store_revision: effective_service_store.revision,
+                profile_id: profile_id.clone(),
+                service_outbound_tags: svc_compiled.service_outbound_tags,
+                runtime_sha256: String::new(),
+            };
+            (svc_compiled.output, Some(plan_meta), rules)
+        };
+
         #[cfg(target_os = "macos")]
         let dns_file = guard_dns::path(&paths.run_dir, tun_client.secret());
         #[cfg(target_os = "macos")]
@@ -2358,9 +2542,47 @@ impl Orchestrator {
             egress.as_ref(),
         )
         .map_err(discard)?;
+        // Hash the exact staged bytes that pass `sing-box check` and are committed to
+        // `<run_dir>/<profile_id>.tun.json`.
+        if let Some(meta) = &mut applied_service_plan {
+            let staged_bytes = std::fs::read(candidate.path()).map_err(|_| discard(
+                RouteError::new(FailureStage::StorageIo, "无法读取 TUN 暂存配置。")
+            ))?;
+            let staged: Value = serde_json::from_slice(&staged_bytes).map_err(|_| discard(
+                RouteError::new(FailureStage::SchemaGuard, "TUN 暂存配置格式无效。")
+            ))?;
+            let service_settings = self.data.read().await.state.settings.clone();
+            let verified = singbox_compiler::service_routing::verify_tun_runtime_config(
+                &staged, &service_rules, &service_settings,
+            ).map_err(discard)?;
+            if verified != meta.service_outbound_tags {
+                return Err(discard(RouteError::new(FailureStage::TunStart, "TUN 服务出口与暂存配置不一致。")));
+            }
+            meta.runtime_sha256 = hex::encode(Sha256::digest(&staged_bytes));
+        }
         preflight_check_config(&bin_path, candidate.path())
             .await
             .map_err(discard)?;
+
+        if let Some(meta) = &applied_service_plan {
+            let digest = service_routing::runtime_digest(candidate.path()).map_err(discard)?;
+            let data = self.data.read().await;
+            if meta.runtime_sha256 != digest
+                || data.service_routing.recovery_required
+                || data.service_routing.store.pending.is_some()
+                || data.service_routing.kill_switch_active()
+                || data.service_routing.store.revision != effective_service_store.revision
+                || data.state.settings.allow_lan
+            {
+                return Err(discard(
+                    RouteError::new(
+                        FailureStage::TunStart,
+                        "服务路由策略或保护状态在 TUN 预检期间已变化，已取消启动。",
+                    )
+                    .with_code("protection_conflict"),
+                ));
+            }
+        }
 
         #[cfg(target_os = "macos")]
         paths.purge_guard_dns(Some(&dns_file));
@@ -2387,7 +2609,16 @@ impl Orchestrator {
                 paths.purge_kernel_configs();
             }
             check_mixed_port(mixed_port, allow_lan)?;
-            tokio::task::spawn_blocking(move || launch(&bin_path, &launch_path, &run_dir))
+            if let Some(meta) = &applied_service_plan
+                && (self.data.read().await.service_routing.kill_switch_active()
+                    || meta.runtime_sha256 != service_routing::runtime_digest(&launch_path)?)
+            {
+                return Err(RouteError::new(FailureStage::TunStart,
+                    "保护状态或 TUN 配置已变化，已取消启动。").with_code("protection_conflict"));
+            }
+            let pins = applied_service_plan.as_ref().map(|meta|
+                (kernel_rec.sha256.clone(), meta.runtime_sha256.clone()));
+            tokio::task::spawn_blocking(move || launch(&bin_path, &launch_path, &run_dir, pins))
                 .await
                 .map_err(|e| RouteError::new(FailureStage::TunStart, e.to_string()))?
         }
@@ -2396,6 +2627,8 @@ impl Orchestrator {
             Ok(tun) => tun,
             Err(mut err) => {
                 let _ = std::fs::remove_file(&tun_cfg_path);
+                #[cfg(target_os = "macos")]
+                let _ = std::fs::remove_file(&dns_file);
                 if let Some(file) = live_path {
                     let _ = std::fs::remove_file(file);
                 }
@@ -2424,14 +2657,21 @@ impl Orchestrator {
             )
             .await;
             let guard_verified = live_mode.is_some() && plan.verify_live(&tun_client, mixed_port).await;
+            let service_verified = match (&applied_service_plan, live_mode) {
+                (Some(meta), Some(_)) => {
+                    guard_verified && meta.verify_tun_live(&tun_client, &tun_cfg_path).await
+                }
+                (Some(_), None) => false,
+                (None, _) => true,
+            };
             let mut data = self.data.write().await;
             if let TunState::Active { pid, .. } = &tun {
                 // Even if readiness times out, this is the daemon we launched.
                 data.exit.owned_tun_pid = *pid;
             }
             data.snapshot.tun = tun.clone();
-            data.snapshot.tun_isolated_nodes = resolved.isolated;
-            if let Some(mode) = live_mode {
+            data.snapshot.tun_isolated_nodes = isolated;
+            if let Some(mode) = live_mode.filter(|_| service_verified) {
                 if data.profile(&profile_id).is_ok_and(|p| {
                     p.pending_activation || p.refresh_notice.as_deref() == Some("tun_rebuild")
                 }) && let Err(e) = data.edit_profile(&profile_id, |p| {
@@ -2443,12 +2683,18 @@ impl Orchestrator {
                     data.snapshot.last_error = Some(e)
                 }
                 self.attach_tun_controller(&mut data, tun_client.clone(), mode);
+                if guard_verified {
+                    self.attach_tun_protection(&mut data, &tun_client, plan);
+                }
+                if let Some(meta) = applied_service_plan {
+                    data.service_routing.applied_plan = Some(meta);
+                    data.service_routing.direct_close_warning = None;
+                }
+                data.exit.tun_unverified = false;
             } else {
+                data.exit.tun_unverified = true;
+                data.service_routing.clear_tun_runtime_plan();
                 self.watch_tun_presence(&mut data, || LaunchdTunProvider.status());
-            }
-            data.exit.tun_unverified = live_mode.is_none();
-            if guard_verified {
-                self.attach_tun_protection(&mut data, &tun_client, plan);
             }
         }
         Ok(tun)
@@ -2482,6 +2728,16 @@ impl Orchestrator {
         let mut proxies = client.get_proxies().await?;
         proxies.global_outbound = paths.global.clone();
         paths.layout.project(&mut proxies);
+        let data = self.data.read().await;
+        if data.proxy_client()?.controller_id() != client.controller_id() {
+            return Err(RouteError::new(FailureStage::ApiProbe, "线路已变化，请刷新节点列表。"));
+        }
+        if data.service_routing.applied_plan.is_some() {
+            proxies.nodes.retain(|name, _| !data.service_routing.owns_outbound(name));
+            for group in &mut proxies.groups {
+                group.all.retain(|name| !data.service_routing.owns_outbound(name));
+            }
+        }
         Ok(proxies)
     }
 
@@ -2562,6 +2818,9 @@ impl Orchestrator {
     pub async fn test_proxy_delay(&self, name: &str) -> RouteResult<u64> {
         let (client, test_url, timeout_ms) = {
             let guard = self.data.read().await;
+            if guard.service_routing.owns_outbound(name) {
+                return Err(RouteError::new(FailureStage::ApiProbe,"服务专用出口不参与普通节点测速。"));
+            }
             let client = guard.proxy_client()?;
             (
                 client,
@@ -2580,6 +2839,9 @@ impl Orchestrator {
     ) -> RouteResult<HashMap<String, Option<u64>>> {
         let (client, test_url, timeout_ms) = {
             let guard = self.data.read().await;
+            if names.iter().any(|name| guard.service_routing.owns_outbound(name)) {
+                return Err(RouteError::new(FailureStage::ApiProbe,"服务专用出口不参与普通节点测速。"));
+            }
             let client = guard.proxy_client()?;
             (
                 client,
@@ -2765,7 +3027,7 @@ impl Orchestrator {
 
     async fn set_routing_mode_locked(&self, mode: RoutingMode) -> RouteResult<RuntimeSnapshot> {
         #[cfg(target_os = "macos")]
-        if mode != RoutingMode::Global && tun_provider::kill_switch::installed() {
+        if mode != RoutingMode::Global && self.data.read().await.service_routing.kill_switch_active() {
             return Err(RouteError::new(FailureStage::TunStart, "请先在虚拟网卡 TUN 设置中解除全机断线保护。"));
         }
         // All entry points (including tray and Wi-Fi rules) share this lock.
@@ -2785,6 +3047,13 @@ impl Orchestrator {
         let client_opt = {
             let guard = self.data.read().await;
             if matches!(guard.snapshot.tun, TunState::Active { .. }) {
+                if guard.service_routing.has_active_bindings() && !guard.tun_service_plan_active() {
+                    return Err(RouteError::new(
+                        FailureStage::ApiProbe,
+                        "当前 TUN 会话尚未证明包含已批准的服务路由策略，已拒绝切换模式。",
+                    )
+                    .with_code("protection_conflict"));
+                }
                 Some(guard.proxy_client()?)
             } else {
                 guard.active_kernel.as_ref().map(|k| k.api_client.clone())
@@ -2807,8 +3076,50 @@ impl Orchestrator {
                 self.publish_locked(&mut data);
                 return Err(err);
             }
-            // Drop stale keep-alive connections so browsers/apps switch routes immediately
-            let _ = client.close_all_connections().await;
+            // Drop stale keep-alive connections so browsers/apps switch routes immediately.
+            // When entering Direct mode with bound services, explicitly verify bound-service
+            // connection closure and surface a warning if closure cannot be confirmed (Section 3.4).
+            let bound_domains: Vec<Vec<String>> = if mode == RoutingMode::Direct {
+                self.data
+                    .read()
+                    .await
+                    .service_routing
+                    .store
+                    .bindings
+                    .values()
+                    .map(|b| b.approved_domains.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let close_all_ok = client.close_all_connections().await.is_ok();
+            let direct_warning = if !bound_domains.is_empty() {
+                match client.get_connections().await {
+                    Ok(conns) => {
+                        let mut leftover = false;
+                        for conn in conns.connections {
+                            if bound_domains
+                                .iter()
+                                .any(|ds| singbox_compiler::service_routing::host_matches_domains(&conn.host, ds))
+                                && client.close_connection(&conn.id).await.is_err()
+                            {
+                                leftover = true;
+                            }
+                        }
+                        if leftover || !close_all_ok {
+                            Some("旧连接可能仍在使用原线路，必要时请确认重载内核。".to_string())
+                        } else {
+                            None
+                        }
+                    }
+                    Err(_) => Some("无法列举或确认旧连接已关闭，旧连接可能仍在使用原线路。".to_string()),
+                }
+            } else {
+                None
+            };
+            self.data.write().await.service_routing.direct_close_warning = direct_warning;
+        } else {
+            self.data.write().await.service_routing.direct_close_warning = None;
         }
         let mut guard = self.data.write().await;
         // Recovery can restore the same nominal mode after an ambiguous PATCH.
@@ -2819,7 +3130,12 @@ impl Orchestrator {
         guard.snapshot.routing_mode = mode;
         if guard.exit.lease.is_none() {
             guard.exit.uncertain = false;
-            guard.exit.tun_unverified = false;
+            if !matches!(guard.snapshot.tun, TunState::Active { .. })
+                || !guard.service_routing.has_active_bindings()
+                || guard.tun_service_plan_active()
+            {
+                guard.exit.tun_unverified = false;
+            }
         }
         let snap = self.publish_locked(&mut guard);
         drop(guard);
@@ -2849,10 +3165,28 @@ impl Orchestrator {
         input: RuleLabInput,
     ) -> RouteResult<RuleLabTrace> {
         let out = self.preview_compile_cached(profile_id).await?;
-        let mode = self.data.read().await.snapshot.routing_mode;
-        tokio::task::spawn_blocking(move || out.simulate(&input, mode))
-            .await
-            .map_err(|_| RouteError::new(FailureStage::ApiProbe, "Path evaluation failed"))
+        let (mode, context) = {
+            let data = self.data.read().await;
+            if data.service_routing.recovery_required {
+                return Err(RouteError::new(FailureStage::ApiProbe,"服务路由需要恢复，暂时无法推演。").with_code("recovery_required"));
+            }
+            (data.snapshot.routing_mode, data.service_routing.has_active_bindings().then(||
+                (data.paths.clone(),data.state.profiles.clone(),data.state.overrides.clone(),
+                 data.state.settings.clone(),data.service_routing.store.clone())))
+        };
+        tokio::task::spawn_blocking(move || {
+            let Some((paths,profiles,overrides,settings,store)) = context else {
+                return Ok(out.simulate(&input, mode));
+            };
+            // Never persist or return the merged document through preview_compile.
+            let merged = service_routing::compile_with_service_routes(
+                &paths,&profiles,&overrides,&settings,out.output(),&store,"rule-lab")?;
+            let mut trace = RuleLabPreview::new(merged.output).simulate(&input,mode);
+            if let Some((service,_)) = merged.service_outbound_tags.iter().find(|(_,tag)| **tag==trace.final_outbound) {
+                trace.final_outbound = format!("{} · 服务指定出口",service.display_name());
+            }
+            Ok(trace)
+        }).await.map_err(|_| RouteError::new(FailureStage::ApiProbe, "Path evaluation failed"))?
     }
 
     pub async fn run_doctor(&self) -> RouteResult<DoctorReport> {
@@ -3323,6 +3657,7 @@ impl Orchestrator {
             guard.exit.tun_unverified = false;
             guard.exit.tun_client = None;
             guard.exit.owned_tun_pid = None;
+            guard.service_routing.clear_tun_runtime_plan();
             for task in guard.tun_tasks.drain(..) {
                 task.abort();
             }
@@ -3330,6 +3665,7 @@ impl Orchestrator {
                 task.abort();
             }
         }
+        guard.snapshot.service_route_count = guard.service_routing.store.bindings.len();
         guard.snapshot.revision += 1;
         guard.snapshot.kernel_ready = matches!(guard.snapshot.kernel, KernelState::Running { .. })
             && guard.active_kernel.is_some();
@@ -3450,3 +3786,8 @@ fn compute_compile_cache_key(
     }
     Ok(hex::encode(hasher.finalize()))
 }
+
+#[cfg(test)]
+mod service_routing_acceptance;
+#[cfg(test)]
+mod service_routing_tun_tests;

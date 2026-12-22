@@ -284,6 +284,14 @@ impl Drop for TestDaemon {
 }
 
 async fn start(app: &Orchestrator, dns: bool) -> (RuntimeSnapshot, TestDaemon, u16) {
+    start_isolated(app, dns, None).await
+}
+
+async fn start_isolated(
+    app: &Orchestrator,
+    dns: bool,
+    service_ports: Option<[u16; 2]>,
+) -> (RuntimeSnapshot, TestDaemon, u16) {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let snap = app
         .enable_tun_with(None, move |bin, config, run| {
@@ -314,6 +322,23 @@ async fn start(app: &Orchestrator, dns: bool) -> (RuntimeSnapshot, TestDaemon, u
                         server["server"] = json!("127.0.0.1");
                     }
                 }
+            }
+            if let Some([a, b]) = service_ports {
+                // PF planning sees the preflighted public peer fixtures. Only
+                // the separate unprivileged child gets loopback sinks.
+                for outbound in doc["outbounds"].as_array_mut().unwrap() {
+                    if outbound.get("server").is_some() {
+                        let port = match outbound["server"].as_str().unwrap() {
+                            "1.1.1.1" => a,
+                            "8.8.8.8" => b,
+                            _ => panic!("unexpected dial target"),
+                        };
+                        outbound["server"] = json!("127.0.0.1");
+                        outbound["server_port"] = json!(port);
+                    }
+                }
+                doc["dns"] = json!({"servers":[{"type":"hosts","tag":"fixture","predefined":{
+                    "api.anthropic.com":"1.0.0.1","api.openai.com":"8.8.4.4"}}]});
             }
             let path = run.join("loopback.json");
             vault::save_json_atomic(&path, &doc)?;
@@ -1173,4 +1198,160 @@ async fn app_update_round_trip_and_rollback() {
     assert!(!app.initialize_with_tun(inspect).await.unwrap().kernel_ready);
     assert!(app.get_settings().await.auto_start_kernel);
     assert!(!marker.exists());
+}
+
+#[cfg(all(target_os = "macos", feature = "service-tun-preview"))]
+#[tokio::test]
+#[ignore = "requires NODAL_ROUTE_TEST_SING_BOX, two loopback sinks and no privileged actions"]
+async fn service_tun_real_core_handoff_scope_and_drift() {
+    use core_model::{ServiceRouteAction, ServiceRouteId::Claude};
+    use tun_provider::protection::{Mode, Options};
+    let dir = tempfile::tempdir().unwrap();
+    let paths = VaultPaths::from_root(dir.path().into()).unwrap();
+    let app = Orchestrator::open_with_paths(paths.clone()).unwrap();
+    app.data.write().await.service_routing.kill_switch_override = Some(false);
+    app.register_kernel(
+        "fixture".into(),
+        std::env::var("NODAL_ROUTE_TEST_SING_BOX").unwrap(),
+        KernelSource::CustomBinary,
+    )
+    .await
+    .unwrap();
+    let mut settings = app.get_settings().await;
+    settings.mixed_port = allocate_loopback_port().unwrap();
+    settings.sniff.enabled = false;
+    settings.tailscale.enabled = false;
+    settings.ai_core_stability = false;
+    settings.dns_override.enabled = false;
+    app.update_settings(settings).await.unwrap();
+    let node = |tag: &str, server: &str| json!({"type":"http","tag":tag,"server":server,"server_port":443});
+    let base = json!({"outbounds":[node("A","1.1.1.1"),node("B","8.8.8.8"),
+        {"type":"selector","tag":"choose","outbounds":["A","B"],"default":"A"}],
+        "route":{"final":"choose","rules":[{"clash_mode":"global","outbound":"choose"}]}});
+    let profile = app
+        .import_profile_text("base".into(), base.to_string(), None)
+        .await
+        .unwrap();
+    let other = app
+        .import_profile_text(
+            "other".into(),
+            json!({"outbounds":[node("alias","8.8.8.8")],
+        "route":{"final":"alias"}})
+            .to_string(),
+            None,
+        )
+        .await
+        .unwrap();
+    app.start_or_reload_profile(&profile.id).await.unwrap();
+    app.set_routing_mode(RoutingMode::Global).await.unwrap();
+    let page = app
+        .service_route_candidates(Claude, Some(other.id), None, None, None)
+        .await
+        .unwrap();
+    let preview = app
+        .preview_service_route(
+            Claude,
+            ServiceRouteAction::BindNode {
+                ref_id: page.items[0].ref_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    app.apply_service_route(preview.token.unwrap(), "fixture-op".into(), true)
+        .await
+        .unwrap();
+    let intent = std::fs::read(&paths.service_routes_file).unwrap();
+    let a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ports = [
+        a.local_addr().unwrap().port(),
+        b.local_addr().unwrap().port(),
+    ];
+    let (snap, daemon, _) = start_isolated(&app, false, Some(ports)).await;
+    assert_eq!(snap.routing_mode, RoutingMode::Global);
+    let port = app.effective_mixed_port().await;
+    for (host, want) in [("api.anthropic.com", "B"), ("api.openai.com", "A")] {
+        let mut req = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        req.write_all(
+            format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+        let (got, mut sink) = tokio::select! {
+            Ok((s,_)) = a.accept() => ("A", s),
+            Ok((s,_)) = b.accept() => ("B", s),
+            _=sleep(Duration::from_secs(3)) => panic!("no service connection"),
+        };
+        assert_eq!(got, want, "{host}");
+        timeout(Duration::from_secs(3), async {
+            use tokio::io::{AsyncBufReadExt, BufReader};
+            let mut lines = BufReader::new(&mut sink).lines();
+            assert!(lines.next_line().await.unwrap().unwrap().starts_with("CONNECT "));
+            while lines.next_line().await.unwrap().is_some_and(|s| !s.is_empty()) {}
+            sink.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await.unwrap();
+            let mut lines = BufReader::new(&mut req).lines();
+            assert!(lines.next_line().await.unwrap().unwrap().contains(" 200 "));
+            while lines.next_line().await.unwrap().is_some_and(|s| !s.is_empty()) {}
+            req.write_all(b"ping").await.unwrap();
+            let mut msg = [0; 4];
+            sink.read_exact(&mut msg).await.unwrap();
+            assert_eq!(&msg, b"ping");
+            sink.write_all(b"pong").await.unwrap();
+            req.read_exact(&mut msg).await.unwrap();
+            assert_eq!(&msg, b"pong");
+        }).await.unwrap();
+    }
+    let active = app.service_routes_status(Some(Claude)).await.unwrap();
+    assert_eq!(active.services[0].execution_state, "applied");
+    assert!(active.protection_blocked);
+    // A synthetic provider cannot pass the ownership check. Substitute
+    // launchd identity in the fixture only for the read-only preview below.
+    let opts = Options {
+        mode: Mode::Proxy,
+        ..Default::default()
+    };
+    assert!(app.protection_preview(opts.clone()).await.is_err());
+    {
+        let mut data = app.data.write().await;
+        let TunState::Active {
+            provider,
+            interface_name,
+            ..
+        } = &mut data.snapshot.tun
+        else {
+            panic!()
+        };
+        *provider = "launchd-singbox-tun".into();
+        *interface_name = "utun7".into();
+    }
+    let preview = app.protection_preview(opts.clone()).await.unwrap();
+    let preview = serde_json::to_value(preview).unwrap();
+    assert_eq!(preview["service_count"], 1);
+    assert_eq!(preview["count"], 2);
+    assert_eq!(preview["node"], "A");
+    assert!(app.protection_preview(Options::default()).await.is_err());
+    let cfg = paths.run_dir.join(format!("{}.tun.json", profile.id));
+    let (client, mut missing) = {
+        let data = app.data.read().await;
+        (data.proxy_client().unwrap(), data.service_routing.applied_plan.clone().unwrap())
+    };
+    missing.service_outbound_tags.insert(Claude, "not-loaded".into());
+    assert!(!missing.verify_tun_live(&client, &cfg).await);
+    // This controller is the temporary child. Only preview the two scopes.
+    client.select_proxy("choose", "B").await.unwrap();
+    let same = app.protection_preview(Options::default()).await.unwrap();
+    let same = serde_json::to_value(same).unwrap();
+    assert_eq!(same["count"], 1);
+    assert_eq!(same["node"], "B");
+    assert_ne!(same["stamp"], preview["stamp"]);
+    let original = std::fs::read(&cfg).unwrap();
+    let mut tampered = original.clone();
+    tampered.push(b' ');
+    std::fs::write(&cfg, tampered).unwrap();
+    assert!(app.protection_preview(opts.clone()).await.is_err());
+    std::fs::write(&cfg, original).unwrap();
+    app.data.write().await.service_routing.store.revision += 1;
+    assert!(app.protection_preview(opts).await.is_err());
+    assert_eq!(intent, std::fs::read(&paths.service_routes_file).unwrap());
+    drop(daemon);
 }

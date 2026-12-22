@@ -20,6 +20,7 @@ pub struct VaultPaths {
     pub settings_file: PathBuf,
     pub self_hosted_nodes: PathBuf,
     pub self_hosted_patrol: PathBuf,
+    pub service_routes_file: PathBuf,
     pub recovery_ledger: PathBuf,
     pub scoring_policy_file: PathBuf,
     pub eval_history_file: PathBuf,
@@ -69,6 +70,7 @@ impl VaultPaths {
             settings_file: root.join("settings.json"),
             self_hosted_nodes: root.join("self-hosted-nodes.json"),
             self_hosted_patrol: root.join("self-hosted-patrol.json"),
+            service_routes_file: root.join("service-routes.json"),
             recovery_ledger: root.join("recovery_ledger.json"),
             scoring_policy_file: root.join("scoring-policy.json"),
             eval_history_file: root.join("eval-history.json"),
@@ -415,6 +417,8 @@ enum RefreshUndo {
         version: u8,
         id: String,
         has_lkg: bool,
+        #[serde(default)]
+        has_routes: bool,
     },
     V1 {
         id: String,
@@ -465,7 +469,12 @@ pub(super) fn begin_refresh(paths: &VaultPaths, id: &str) -> RouteResult<()> {
         copy_private_file(&lkg, &dir.join("lkg.json"))?;
     }
     copy_private_file(&paths.profiles_index, &dir.join("profiles.json"))?;
+    let has_routes = paths.service_routes_file.try_exists().map_err(io_error)?;
+    if has_routes {
+        copy_private_file(&paths.service_routes_file, &dir.join("service-routes.json"))?;
+    }
     let manifest = RefreshUndo::V2 {
+        has_routes,
         version: 2,
         id: id.to_owned(),
         has_lkg,
@@ -514,7 +523,7 @@ pub(super) fn restore_refresh(paths: &VaultPaths) -> RouteResult<()> {
         RefreshUndo::V2 {
             version: 2,
             id,
-            has_lkg,
+            has_lkg, has_routes,
         } => {
             paths.validate_profile(&id)?;
             reject_symlink(&paths.profiles_index)?;
@@ -532,6 +541,9 @@ pub(super) fn restore_refresh(paths: &VaultPaths) -> RouteResult<()> {
                 fs::remove_file(&lkg_dst).map_err(io_error)?;
             }
             copy_private_file(&dir.join("profiles.json"), &paths.profiles_index)?;
+            if has_routes {
+                copy_private_file(&dir.join("service-routes.json"), &paths.service_routes_file)?;
+            }
         }
         RefreshUndo::V2 { .. } => {
             return Err(RouteError::new(

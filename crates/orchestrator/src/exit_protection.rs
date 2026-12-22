@@ -422,6 +422,16 @@ impl Orchestrator {
             if !plan.policy.services.contains(&service) {
                 return Err(stale());
             }
+            if data
+                .service_routing
+                .has_binding_for(singbox_compiler::service_routing::from_exit_service(service))
+            {
+                return Err(RouteError::new(
+                    FailureStage::SchemaGuard,
+                    "该服务已配置固定出口或阻止规则，无法创建临时直连放行。",
+                )
+                .with_code("rule_conflict"));
+            }
             let nonce = plan.nonce.as_ref().ok_or_else(stale)?;
             let client = data
                 .active_kernel

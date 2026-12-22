@@ -1,7 +1,7 @@
 import { isWindows } from "./platform";
 import { useLinkDisplay } from "./useLinkDisplay";
 import { tr, useExperience, useLanguage } from "./interface";
-import { routingModes, runningSession, runtimeTitle, serviceStatus, useIpPrivacy, useRuntimeSnapshot } from "./runtime";
+import { routingModes, serviceRouteSummary, runningSession, runtimeTitle, serviceStatus, useIpPrivacy, useRuntimeSnapshot } from "./runtime";
 import React, { useCallback, useEffect, useState } from "react";
 import {
   Play,
@@ -312,12 +312,17 @@ export const TrayPopover: React.FC = () => {
           </div>
         )}
 
+        {!!snapshot.service_route_count && (
+          <p className="px-1 text-[11px] text-[var(--ds-text-secondary)]" role="status">
+            {serviceRouteSummary(snapshot)}
+          </p>
+        )}
         {/* Apple Segmented Routing Mode */}
         <div className="grid grid-cols-3 rounded-xl bg-black/6 p-0.5 text-[11.5px] dark:bg-white/8">
           {routingModes.map(([m, label, hint]) => (
             <button
               key={m}
-              title={tr(hint)}
+              title={m === "direct" && snapshot.service_route_count ? tr("直连期间阻止 {0} 项服务", snapshot.service_route_count) : tr(hint)}
               aria-pressed={snapshot.routing_mode === m}
               type="button"
               disabled={busy || (tunActive && !session)}

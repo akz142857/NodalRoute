@@ -27,9 +27,12 @@ use core_model::{
     LocalNetworkSnapshot, LogEntry, NetworkCommandResult, NetworkInitPreset, NetworkServiceProxy,
     NetworkToolchainReport, OverrideLayer, OverrideScope, ProfileMeta, ProxiesSnapshot,
     RdapLookupReport, RecoveryReport, RoutingMode, RuleLabInput, RuleLabLiveProbe, RuleSetStatus,
-    RuntimeSnapshot, ScoringPolicyDocument, ScoringProfileMode, ServiceStatusBoardReport,
-    SocketsSnapshot, SpeedTestResult, StealthAuditReport, TailscalePingResult,
-    TailscaleStatusReport, TlsInspectReport, TracerouteReport, TrafficRange, TrafficStatsSnapshot,
+    RuntimeSnapshot, ScoringPolicyDocument, ScoringProfileMode, ServiceRouteAction,
+    ServiceRouteApplyResult, ServiceRouteCandidatesPage, ServiceRouteId, ServiceRoutePreview,
+    ServiceRouteRecoveryAction, ServiceRouteVerification, ServiceRoutesStatus,
+    ServiceStatusBoardReport, SocketsSnapshot, SpeedTestResult, StealthAuditReport,
+    TailscalePingResult, TailscaleStatusReport, TlsInspectReport, TracerouteReport, TrafficRange,
+    TrafficStatsSnapshot,
 };
 use orchestrator::exit_protection::{Policy as ExitPolicy, Service as ExitService, Status as ExitStatus};
 use orchestrator::{DiagnosticBundle, LocalOverviewBundle, Orchestrator};
@@ -49,6 +52,8 @@ struct ApiError {
     message: String,
     detail: Option<String>,
     rolled_back: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
 }
 
 impl From<core_model::RouteError> for ApiError {
@@ -58,6 +63,7 @@ impl From<core_model::RouteError> for ApiError {
             message: e.message,
             detail: e.detail,
             rolled_back: e.rolled_back,
+            code: e.code,
         }
     }
 }
@@ -103,6 +109,7 @@ fn guarded<R: tauri::Runtime>(
                 message: "This window cannot use this command".into(),
                 detail: None,
                 rolled_back: false,
+                code: None,
             });
             return true;
         }
@@ -837,6 +844,111 @@ async fn revoke_exit(state: State<'_, AppState>) -> CmdResult<ExitStatus> {
     Ok(state.orch.revoke_exit().await?)
 }
 
+fn require_service_window<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) -> CmdResult<()> {
+    if window.label() != "main" {
+        return Err(ApiError {
+            stage: "Permission".into(),
+            message: "This window cannot use this command".into(),
+            detail: None,
+            rolled_back: false,
+            code: None,
+        });
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn service_routes_status<R: tauri::Runtime>(
+    window: tauri::WebviewWindow<R>,
+    state: State<'_, AppState>,
+    service: Option<ServiceRouteId>,
+) -> CmdResult<ServiceRoutesStatus> {
+    require_service_window(&window)?;
+    state
+        .orch
+        .service_routes_status(service)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn service_route_candidates<R: tauri::Runtime>(
+    window: tauri::WebviewWindow<R>,
+    state: State<'_, AppState>,
+    service: ServiceRouteId,
+    profile_id: Option<String>,
+    query: Option<String>,
+    cursor: Option<usize>,
+    limit: Option<usize>,
+) -> CmdResult<ServiceRouteCandidatesPage> {
+    require_service_window(&window)?;
+    state
+        .orch
+        .service_route_candidates(service, profile_id, query, cursor, limit)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn preview_service_route<R: tauri::Runtime>(
+    window: tauri::WebviewWindow<R>,
+    state: State<'_, AppState>,
+    service: ServiceRouteId,
+    action: ServiceRouteAction,
+) -> CmdResult<ServiceRoutePreview> {
+    require_service_window(&window)?;
+    state
+        .orch
+        .preview_service_route(service, action)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn apply_service_route<R: tauri::Runtime>(
+    window: tauri::WebviewWindow<R>,
+    state: State<'_, AppState>,
+    token: String,
+    op_id: String,
+    confirm_reload: bool,
+) -> CmdResult<ServiceRouteApplyResult> {
+    require_service_window(&window)?;
+    state
+        .orch
+        .apply_service_route(token, op_id, confirm_reload)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn verify_service_route<R: tauri::Runtime>(
+    window: tauri::WebviewWindow<R>,
+    state: State<'_, AppState>,
+    service: ServiceRouteId,
+) -> CmdResult<ServiceRouteVerification> {
+    require_service_window(&window)?;
+    state
+        .orch
+        .verify_service_route(service)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn recover_service_route<R: tauri::Runtime>(
+    window: tauri::WebviewWindow<R>,
+    state: State<'_, AppState>,
+    action: ServiceRouteRecoveryAction,
+    expected_revision: u64,
+) -> CmdResult<ServiceRoutesStatus> {
+    require_service_window(&window)?;
+    state
+        .orch
+        .recover_service_route(action, expected_revision)
+        .await
+        .map_err(Into::into)
+}
+
 #[tauri::command]
 async fn get_eval_state(state: State<'_, AppState>) -> CmdResult<Arc<EvalStateSnapshot>> {
     Ok(state.orch.latest_eval_state())
@@ -1027,6 +1139,7 @@ async fn set_interface_preferences(
                 stage: "Preferences".into(),
                 message: "Unsupported appearance".into(),
                 detail: None,
+                code: None,
                 rolled_back: false,
             });
         }
@@ -1055,6 +1168,7 @@ async fn get_launch_at_login(state: State<'_, AppState>) -> CmdResult<bool> {
             message: e.to_string(),
             detail: None,
             rolled_back: false,
+            code: None,
         })
 }
 
@@ -1448,12 +1562,14 @@ async fn copy_proxy_env_vars(state: State<'_, AppState>) -> CmdResult<String> {
             message: e.to_string(),
             detail: None,
             rolled_back: false,
+            code: None,
         })?
         .map_err(|msg| ApiError {
             stage: "Clipboard".into(),
             message: msg,
             detail: None,
             rolled_back: false,
+            code: None,
         })?;
     Ok(cmd)
 }
@@ -1468,12 +1584,14 @@ async fn open_data_dir(state: State<'_, AppState>) -> CmdResult<()> {
             message: e.to_string(),
             detail: None,
             rolled_back: false,
+            code: None,
         })?
         .map_err(|msg| ApiError {
             stage: "OpenDir".into(),
             message: msg,
             detail: None,
             rolled_back: false,
+            code: None,
         })
 }
 
@@ -1700,6 +1818,12 @@ fn main() {
             set_exit_protection,
             allow_exit,
             revoke_exit,
+            service_routes_status,
+            service_route_candidates,
+            preview_service_route,
+            apply_service_route,
+            verify_service_route,
+            recover_service_route,
             get_eval_state,
             set_eval_interval,
             get_scoring_policy,

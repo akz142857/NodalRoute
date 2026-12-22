@@ -819,7 +819,7 @@ impl Access {
             }
             Change::App(r) => {
                 let result = app
-                    .switch_staged_locked(&plan.profile, None, None, None, Some(r))
+                    .switch_staged_locked(&plan.profile, None, None, None, Some(r), None)
                     .await;
                 if result.is_err() {
                     if !pending(paths) {

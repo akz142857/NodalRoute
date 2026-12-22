@@ -624,6 +624,10 @@ impl Orchestrator {
             return Ok(self.outcome("draft", None).await);
         }
         let activate = c.action == Action::Apply;
+        if activate && self.data.read().await.service_routing.bindings_for_profile(&c.profile)
+            .iter().any(|(_,node)| node.tag_hint == c.landing) {
+            return Err(invalid("此节点已用于独立服务出口。请先在出口保护中更改该服务的出口。"));
+        }
         let old = preview
             .rules
             .iter()

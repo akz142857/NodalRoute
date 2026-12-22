@@ -1157,7 +1157,7 @@ export default function App() {
               <div className={pageScrollClass}>
                 <ErrorBoundary scope="exit">
                   <ExitProtectionPage visible={windowVisible && !settingsOpen} protection={protection} snapshot={snapshot}
-                    onRules={handleRuleMode} onProxies={goProxies}
+                    hideIp={hideIp} onRules={handleRuleMode} onProxies={goProxies}
                     onOverview={goOverview} />
                 </ErrorBoundary>
               </div>

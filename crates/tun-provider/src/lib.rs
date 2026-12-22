@@ -167,7 +167,7 @@ impl LaunchdTunProvider {
         config_path: &Path,
         work_dir: &Path,
         stage: FailureStage,
-    ) -> RouteResult<PathBuf> {
+    ) -> RouteResult<(PathBuf, String)> {
         for p in [singbox_bin, config_path, work_dir] {
             let s = p.to_string_lossy();
             if s.contains('\0') || s.contains('\n') || s.contains('\r') {
@@ -205,7 +205,8 @@ impl LaunchdTunProvider {
             let _ = std::fs::remove_file(&staged);
             return Err(io_error(err));
         }
-        Ok(staged)
+        use sha2::{Digest, Sha256};
+        Ok((staged, format!("{:x}", Sha256::digest(plist.as_bytes()))))
     }
 
     fn run_privileged_shell(script: &str, stage: FailureStage) -> RouteResult<String> {
@@ -355,26 +356,27 @@ fn is_active_tun(name: &str, flags: u32, ip: std::net::Ipv4Addr) -> bool {
 }
 
 #[cfg(unix)]
-impl TunProvider for LaunchdTunProvider {
-    fn status(&self) -> TunComponentStatus {
-        let installed = Path::new(TUN_PLIST_PATH).exists();
-        TunComponentStatus {
-            provider: "launchd-singbox-tun".to_string(),
-            installed,
-            plist_path: TUN_PLIST_PATH.to_string(),
-            running_pid: Self::query_launchd_pid(),
-            active_utun: Self::active_utuns(),
-            verified_binary_path: None,
+impl LaunchdTunProvider {
+    fn service_checks(files: &[(&Path, &str)]) -> String {
+        let mut checks = String::new();
+        for (path, expected) in files {
+            let file = shell_single_quote(&path.to_string_lossy());
+            let expected = shell_single_quote(expected);
+            checks.push_str(&format!(
+                r#"[ -f {file} ] && [ ! -L {file} ] && [ "$(/usr/bin/openssl dgst -sha256 < {file} | /usr/bin/awk '{{print $NF}}')" = {expected} ] || exit 1; "#
+            ));
         }
+        checks
     }
 
-    fn start(
+    pub fn start_checked(
         &self,
         singbox_bin: &Path,
         config_path: &Path,
         work_dir: &Path,
+        pins: Option<(&str, &str)>,
     ) -> RouteResult<TunState> {
-        let staged = Self::stage_plist_in_private_dir(
+        let (staged, plist_digest) = Self::stage_plist_in_private_dir(
             singbox_bin,
             config_path,
             work_dir,
@@ -383,7 +385,26 @@ impl TunProvider for LaunchdTunProvider {
         let staged_q = shell_single_quote(&staged.to_string_lossy());
         let dest_q = shell_single_quote(TUN_PLIST_PATH);
 
-        let script = Self::start_script(&staged_q, &dest_q);
+        let mut script = Self::start_script(&staged_q, &dest_q);
+        if let Some((binary, config)) = pins {
+            let files = [
+                (staged.as_path(), plist_digest.as_str()),
+                (singbox_bin, binary),
+                (config_path, config),
+            ];
+            let checks = Self::service_checks(&files);
+            // Share the PF helper lock across the final check and kickstart.
+            // A concurrent arm or a newly appeared daemon forbids replacement.
+            let guarded = format!(
+                "set -eu; [ ! -e /private/var/run/com.claycosmos.nodalroute.pf ] || exit 1; \
+                 if /bin/launchctl print system/{TUN_LABEL} >/dev/null 2>&1; then exit 1; fi; \
+                 {checks} {script}"
+            );
+            script = format!(
+                "/usr/bin/lockf -k -t 5 /private/var/run/com.claycosmos.nodalroute.pf.lock /bin/sh -c {}",
+                shell_single_quote(&guarded)
+            );
+        }
         let res = Self::run_privileged_shell(&script, FailureStage::TunStart);
         let _ = std::fs::remove_file(&staged);
         let pid = Self::kickstart_pid(&res?)?;
@@ -416,6 +437,31 @@ impl TunProvider for LaunchdTunProvider {
             FailureStage::TunStart,
             "TUN 未能创建可用的虚拟网卡，请检查网卡名称和地址冲突。",
         ))
+    }
+
+}
+
+#[cfg(unix)]
+impl TunProvider for LaunchdTunProvider {
+    fn status(&self) -> TunComponentStatus {
+        let installed = Path::new(TUN_PLIST_PATH).exists();
+        TunComponentStatus {
+            provider: "launchd-singbox-tun".to_string(),
+            installed,
+            plist_path: TUN_PLIST_PATH.to_string(),
+            running_pid: Self::query_launchd_pid(),
+            active_utun: Self::active_utuns(),
+            verified_binary_path: None,
+        }
+    }
+
+    fn start(
+        &self,
+        singbox_bin: &Path,
+        config_path: &Path,
+        work_dir: &Path,
+    ) -> RouteResult<TunState> {
+        self.start_checked(singbox_bin, config_path, work_dir, None)
     }
 
     fn stop(&self) -> RouteResult<()> {
@@ -496,6 +542,30 @@ mod tests {
             assert_eq!(output.status.success(), expected);
             assert_eq!(output.stdout.starts_with(b"stopped "), expected);
         }
+    }
+
+    #[test]
+    fn service_preflight_rejects_file_drift_and_symlinks_without_launching() {
+        use sha2::{Digest, Sha256};
+        let dir = std::env::temp_dir().join(format!("nr-check-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("test ' input");
+        let expected = format!("{:x}", Sha256::digest(b"accepted"));
+        let checks = LaunchdTunProvider::service_checks(&[(&path, &expected)]);
+        let check = || Command::new("/bin/sh").args(["-c", &checks]).status().unwrap().success();
+        std::fs::write(&path, b"accepted").unwrap();
+        assert!(check());
+        std::fs::write(&path, b"changed").unwrap();
+        assert!(!check());
+        std::fs::remove_file(&path).unwrap();
+        assert!(!check());
+        let other = dir.join("other");
+        std::fs::write(&other, b"accepted").unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        assert!(!check());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(other).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

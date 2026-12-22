@@ -2,9 +2,13 @@
 
 状态为开发基准方案。技术栈采用 **Tauri 2 + Rust + `sing-box`**，首个目标平台为 Apple Silicon macOS。
 
-后续开发与验收安排见[智能分流、网络可靠性与私有组网开发方案](NETWORK-INTELLIGENCE-PLAN.md)。
+## 当前产品优先级
 
-[网络工作空间设计与分阶段实施方案](NETWORK-WORKSPACES.md)是独立提案，讨论如何让两个终端访问同一目标时分别使用不同节点，并单独核对和撤销每个会话的代理访问。
+**优先推进 [Service Routing · 服务路由](SERVICE-ROUTING.md)**。先让用户从不同订阅为各项服务指定固定出口，验证实际路径、失效阻断和全机断线保护的兼容性，再增加可选中转。P0 单节点主流程已完成开发和代码评审，尚未发布。**服务路由与 TUN、Kill Switch 共存默认关闭**。仅 macOS 显式启用 `service-tun-preview` 的验证构建可复用已有保护范围。隔离环境实机验收待完成，暂缓搭建本机虚拟机。参见[验收记录](SERVICE-ROUTING-VALIDATION.md)和[开发顺序](SERVICE-ROUTING.md#9-开发顺序)。
+
+**暂停 [Network Workspaces · 网络工作空间](NETWORK-WORKSPACES.md) 立项**。保留单内核按会话选路、凭据安全和独立撤销的技术研究。工作空间不进入当前排期，也不作为服务路由的前置条件。
+
+网络可靠性与私有组网的其他安排见[智能分流、网络可靠性与私有组网开发方案](NETWORK-INTELLIGENCE-PLAN.md)。
 
 ## 要解决的问题
 

@@ -122,6 +122,7 @@ export function useProtection(visible: boolean, hideIp: boolean, session?: strin
           : tr("允许直连的内网范围为 {0}。", options.trusted_lan.join(", "))
         : "";
       setConfirm({ action, options, stamp: plan.stamp, message: tr(names[mode]) + " · " + scope + lan
+        + (plan.service_count ? tr("已核对 {0} 项服务策略，不新增防火墙放行项。保护期间仅可预览服务变更。", plan.service_count) : "")
         + (options.tailscale ? tr("允许 Tailscale 虚拟网络和官方系统扩展的控制与中继连接。") : "")
         + (options.pause_recovery ? tr("已暂停自动恢复。") : "")
         + tr("需管理员授权。本次开机有效，退出后仍会阻断。局域网、远程管理和其他 VPN 可能中断，请在本机操作。") });

@@ -24,6 +24,7 @@ impl OrchestratorData {
         self.snapshot.isolated_nodes.clear();
         self.exit.user = None;
         self.exit.reset_lease();
+        self.service_routing.clear_user_runtime_plan();
         self.active_kernel.take()
     }
 }
@@ -117,7 +118,17 @@ impl Orchestrator {
         candidate_raw: Option<(String, pinning::Verified)>,
         chain: Option<&chain::Reload<'_>>,
     ) -> RouteResult<RuntimeSnapshot> {
-        self.switch_staged_locked(profile_id, proposed, candidate_raw, chain, None).await
+        self.switch_staged_locked(profile_id, proposed, candidate_raw, chain, None, None)
+            .await
+    }
+
+    pub(super) async fn switch_with_service_store_locked(
+        &self,
+        profile_id: &str,
+        service_store: Option<&core_model::ServiceRouteStore>,
+    ) -> RouteResult<RuntimeSnapshot> {
+        self.switch_staged_locked(profile_id, None, None, None, None, service_store)
+            .await
     }
 
     pub(super) async fn switch_staged_locked(
@@ -127,11 +138,8 @@ impl Orchestrator {
         candidate_raw: Option<(String, pinning::Verified)>,
         chain: Option<&chain::Reload<'_>>,
         app_rule: Option<&local_ai::AppReload>,
+        service_store_override: Option<&core_model::ServiceRouteStore>,
     ) -> RouteResult<RuntimeSnapshot> {
-        #[cfg(target_os = "macos")]
-        if tun_provider::kill_switch::installed() {
-            return Err(RouteError::new(FailureStage::KernelSpawn, "当前保护策略不允许此操作。请先在概览解除保护。"));
-        }
         let (candidate_raw, verified) = candidate_raw
             .map(|(raw, pins)| (Some(raw), Some(pins)))
             .unwrap_or_default();
@@ -144,8 +152,31 @@ impl Orchestrator {
             paths,
             current_mode,
             own_mixed_port,
+            profiles_snapshot,
+            effective_service_store,
         ) = {
             let mut guard = self.data.write().await;
+            if guard.service_routing.has_active_bindings()
+                && let Some(reason) = service_routing::protection_conflict_for_service_route(&guard)
+            {
+                return Err(RouteError::new(FailureStage::KernelPreflight, reason)
+                    .with_code("protection_conflict"));
+            }
+            if guard.service_routing.recovery_required {
+                return Err(RouteError::new(
+                    FailureStage::KernelPreflight,
+                    guard
+                        .service_routing
+                        .recovery_reason
+                        .clone()
+                        .unwrap_or_else(|| "服务路由存在未完成恢复记录，请先核对并恢复。".into()),
+                )
+                .with_code("recovery_required"));
+            }
+            #[cfg(target_os = "macos")]
+            if guard.service_routing.kill_switch_active() {
+                return Err(RouteError::new(FailureStage::KernelSpawn, "当前保护策略不允许此操作。请先在概览解除保护。"));
+            }
             // Invariant I22: Never start a user-mode kernel while root TUN is active,
             // installing, or residual — prevents dual-kernel split-brain & routing loops.
             if !matches!(guard.snapshot.tun, TunState::Disabled | TunState::Error { .. }) {
@@ -185,6 +216,10 @@ impl Orchestrator {
                 self.publish_locked(&mut guard);
             }
 
+            let effective_service_store = service_store_override
+                .cloned()
+                .unwrap_or_else(|| guard.service_routing.store.clone());
+
             (
                 kernel_rec,
                 source_kind,
@@ -194,6 +229,8 @@ impl Orchestrator {
                 guard.paths.clone(),
                 guard.snapshot.routing_mode,
                 own_mixed_port,
+                guard.state.profiles.clone(),
+                effective_service_store,
             )
         };
 
@@ -227,6 +264,8 @@ impl Orchestrator {
         if let Some(change) = app_rule {
             change.stage(&mut settings_clone)?;
         }
+        let overrides_for_svc = overrides.clone();
+        let settings_for_svc = settings_clone.clone();
         let compiled = tokio::task::spawn_blocking(move || {
             singbox_compiler::compile_profile(
                 &pid_owned,
@@ -250,7 +289,47 @@ impl Orchestrator {
             None => pinning::Verified::prepare(&compiled.compiled_json).await?,
         };
         let resolved = pins.apply(compiled)?;
-        let compiled = &resolved.output;
+        let mut isolated = resolved.isolated.clone();
+
+        // Keep base archive strictly free of borrowed service outbounds/credentials (SR6, T15).
+        let (runtime_compiled, mut applied_service_plan) =
+            if effective_service_store.bindings.is_empty() {
+                (None, None)
+            } else {
+                let paths_svc = paths.clone();
+                let base_out = resolved.output.clone();
+                let store_svc = effective_service_store.clone();
+                let salt = secret.clone();
+                let svc_compiled = tokio::task::spawn_blocking(move || {
+                    service_routing::compile_with_service_routes(
+                        &paths_svc,
+                        &profiles_snapshot,
+                        &overrides_for_svc,
+                        &settings_for_svc,
+                        &base_out,
+                        &store_svc,
+                        &salt,
+                    )
+                })
+                .await
+                .map_err(|e| RouteError::new(FailureStage::CompileOverride, e.to_string()))??;
+
+                // Independently verify any pending TLS pins on borrowed outbounds.
+                let svc_pins =
+                    pinning::Verified::prepare(&svc_compiled.output.compiled_json).await?;
+                let svc_resolved = svc_pins.apply(svc_compiled.output)?;
+                isolated.extend(svc_resolved.isolated);
+                let plan_meta = service_routing::AppliedServicePlan {
+                    owner: service_routing::AppliedPlanOwner::UserKernel,
+                    store_revision: effective_service_store.revision,
+                    profile_id: profile_id.to_string(),
+                    service_outbound_tags: svc_compiled.service_outbound_tags,
+                    runtime_sha256: svc_resolved.output.sha256.clone(),
+                };
+                (Some(svc_resolved.output), Some(plan_meta))
+            };
+
+        let compiled = runtime_compiled.as_ref().unwrap_or(&resolved.output);
         let bin_path = PathBuf::from(&kernel_rec.path);
         let policy = self.data.read().await.exit.policy.clone();
         let mut plan = exit_protection::Plan::prepare(&compiled.compiled_json, policy, false);
@@ -262,7 +341,16 @@ impl Orchestrator {
             Some(&mut plan),
             egress.as_ref(),
         )?;
+        if let Some(meta) = &mut applied_service_plan {
+            meta.runtime_sha256 = service_routing::runtime_digest(candidate.path())?;
+        }
         preflight_check_config(&bin_path, candidate.path()).await?;
+        if !effective_service_store.bindings.is_empty() || service_store_override.is_some() {
+            let data = self.data.read().await;
+            if let Some(reason) = service_routing::protection_conflict_for_service_route(&data) {
+                return Err(RouteError::new(FailureStage::KernelPreflight,reason).with_code("protection_conflict"));
+            }
+        }
         if let Some(change) = chain {
             change.commit(self, candidate.path()).await?;
         }
@@ -311,14 +399,23 @@ impl Orchestrator {
             active_mixed_port,
         )
         .await;
+        let launched = match (launched, &applied_service_plan) {
+            (Ok(handle), Some(meta)) => meta.verify(handle, current_mode).await,
+            (result, _) => result,
+        };
         match launched {
             Ok(handle) => {
-                let isolated = resolved.isolated.clone();
                 let saved = self
                     .save_last_good(&paths, profile_id, resolved.into_archive())
                     .await;
                 let snap = self
-                    .adopt_kernel(handle, plan, saved.clone().err(), isolated)
+                    .adopt_kernel(
+                        handle,
+                        plan,
+                        applied_service_plan,
+                        saved.clone().err(),
+                        isolated,
+                    )
                     .await?;
                 saved.map(|_| snap)
             }
@@ -363,10 +460,16 @@ impl Orchestrator {
             .rollback_process(paths, &prev_id, bin, port, mode)
             .await
         {
-            Ok((handle, plan)) => {
+            Ok((handle, plan, applied_service_plan)) => {
                 err.rolled_back = true;
                 if let Err(proxy_error) = self
-                    .adopt_kernel(handle, plan, Some(err.clone()), warnings)
+                    .adopt_kernel(
+                        handle,
+                        plan,
+                        applied_service_plan,
+                        Some(err.clone()),
+                        warnings,
+                    )
                     .await
                 {
                     err = append_failure(err, proxy_error);
@@ -417,16 +520,33 @@ impl Orchestrator {
         Ok(())
     }
 
-    async fn rollback_process(
+    pub(super) async fn rollback_process(
         &self,
         paths: &VaultPaths,
         id: &str,
         binary: PathBuf,
         port: u16,
         mode: RoutingMode,
-    ) -> RouteResult<(ManagedKernelProcess, exit_protection::Plan)> {
+    ) -> RouteResult<(
+        ManagedKernelProcess,
+        exit_protection::Plan,
+        Option<service_routing::AppliedServicePlan>,
+    )> {
         let fail = |e: String| RouteError::new(FailureStage::Rollback, e);
-        let profile = self.data.read().await.profile(id)?.clone();
+        let (profile, service_store, service_recovery, profiles_snapshot, overrides_snapshot, settings_snapshot) = {
+            let guard = self.data.read().await;
+            (
+                guard.profile(id)?.clone(),
+                guard.service_routing.store.clone(),
+                guard.service_routing.recovery_required,
+                guard.state.profiles.clone(),
+                guard.state.overrides.clone(),
+                guard.state.settings.clone(),
+            )
+        };
+        if service_recovery {
+            return Err(fail("服务路由处于待恢复状态，禁止自动回滚到旧配置。".into()));
+        }
         let expected = profile.last_known_good_hash;
         let bytes = std::fs::read(paths.profile_lkg_path(id)).map_err(|e| fail(e.to_string()))?;
         let actual = hex::encode(Sha256::digest(&bytes));
@@ -486,6 +606,58 @@ impl Orchestrator {
             .and_then(|arr| arr.iter_mut().find(|i| i["type"] == "mixed"))
             .ok_or_else(|| fail("Missing mixed inbound".into()))?;
         mixed["listen_port"] = serde_json::json!(port);
+
+        // Re-verify and re-apply current approved service routing bindings BEFORE launching LKG (T15).
+        // Never replay an un-bound LKG when bindings exist, and never resurrect revoked authorization.
+        let mut applied_service_plan = if !service_store.bindings.is_empty() {
+            if allow_lan {
+                return Err(fail("旧配置开启了局域网共享，与当前服务路由冲突，已拒绝回滚。".into()));
+            }
+            let base_pretty = serde_json::to_string_pretty(&doc).map_err(|e| fail(e.to_string()))?;
+            let base_sha = hex::encode(Sha256::digest(base_pretty.as_bytes()));
+            let base_out = CompilationOutput {
+                generated_global: None,
+                compiled_json: doc,
+                compiled_pretty: base_pretty,
+                sha256: base_sha,
+                provenance: Vec::new(),
+                diff_from_previous: Vec::new(),
+                warnings: Vec::new(),
+            };
+            let paths_rb = paths.clone();
+            let store_rb = service_store.clone();
+            let salt_rb = secret.clone();
+            let svc_compiled = tokio::task::spawn_blocking(move || {
+                service_routing::compile_with_service_routes(
+                    &paths_rb,
+                    &profiles_snapshot,
+                    &overrides_snapshot,
+                    &settings_snapshot,
+                    &base_out,
+                    &store_rb,
+                    &salt_rb,
+                )
+            })
+            .await
+            .map_err(|e| fail(e.to_string()))?
+            .map_err(|e| fail(format!("服务路由授权校验未通过，拒绝回滚旧配置：{}", e.message)))?;
+            if pinning::required(&svc_compiled.output.compiled_json) {
+                return Err(fail(
+                    "借用节点需要重新进行证书核验，回滚阶段禁止跳过核验。".into(),
+                ));
+            }
+            doc = svc_compiled.output.compiled_json;
+            Some(service_routing::AppliedServicePlan {
+                owner: service_routing::AppliedPlanOwner::UserKernel,
+                store_revision: service_store.revision,
+                profile_id: id.to_string(),
+                service_outbound_tags: svc_compiled.service_outbound_tags,
+                runtime_sha256: svc_compiled.output.sha256,
+            })
+        } else {
+            None
+        };
+
         let policy = self.data.read().await.exit.policy.clone();
         let mut plan = exit_protection::Plan::prepare(&doc, policy, false);
         if let Some(egress) = self.user_egress(&doc).await {
@@ -495,6 +667,13 @@ impl Orchestrator {
         retention::constrain(&paths.run_dir, &mut doc, retention::Sink::UserKernel)?;
         let path = paths.profile_runtime_path(id);
         vault::save_json_atomic(&path, &doc)?;
+        if let Some(meta) = &mut applied_service_plan {
+            meta.runtime_sha256 = service_routing::runtime_digest(&path)?;
+            if let Err(err) = preflight_check_config(&binary,&path).await {
+                let _ = std::fs::remove_file(&path);
+                return Err(err);
+            }
+        }
         let result = ManagedKernelProcess::spawn_and_probe(
             id.into(),
             binary,
@@ -505,16 +684,21 @@ impl Orchestrator {
             port,
         )
         .await;
+        let result = match (result, &applied_service_plan) {
+            (Ok(handle), Some(meta)) => meta.verify(handle, mode).await,
+            (other, _) => other,
+        };
         if result.is_err() {
             let _ = std::fs::remove_file(path);
         }
-        result.map(|handle| (handle, plan))
+        result.map(|handle| (handle, plan, applied_service_plan))
     }
 
     async fn adopt_kernel(
         &self,
         handle: ManagedKernelProcess,
         mut plan: exit_protection::Plan,
+        applied_service_plan: Option<service_routing::AppliedServicePlan>,
         error: Option<RouteError>,
         isolated: Vec<String>,
     ) -> RouteResult<RuntimeSnapshot> {
@@ -554,6 +738,7 @@ impl Orchestrator {
         guard.snapshot.isolated_nodes = isolated;
         guard.snapshot.last_error = reconcile.as_ref().err().cloned().or(error);
         guard.exit.user = Some(plan);
+        guard.service_routing.applied_plan = applied_service_plan;
         guard.active_kernel = Some(handle);
         guard.watchdog_task = Some(self.spawn_kernel_watchdog());
         let snap = self.publish_locked(&mut guard);

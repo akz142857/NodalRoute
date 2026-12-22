@@ -71,6 +71,7 @@ export interface RouteError {
   detail: string | null;
   recoverable: boolean;
   rolled_back: boolean;
+  code?: string | null;
 }
 
 export interface RuntimeSnapshot {
@@ -80,6 +81,7 @@ export interface RuntimeSnapshot {
   system_proxy: SystemProxyState;
   tun: TunState;
   routing_mode: RoutingMode;
+  service_route_count?: number;
   active_profile_id: string | null;
   active_kernel_id: string | null;
   kernel_ready: boolean;
@@ -2137,3 +2139,113 @@ export interface RemoteUpgradeAssessment {
   verification_steps: string[];
   unverified_items: string[];
 }
+
+export type ServiceRouteId = "openai" | "claude" | "gemini" | "antigravity";
+
+export interface ServiceRouteCandidate {
+  ref_id: string;
+  profile_id: string;
+  profile_name: string;
+  is_active_profile: boolean;
+  tag: string;
+  protocol: string;
+  server_display: string;
+  selectable: boolean;
+  unavailable_reason: string | null;
+  requires_certificate_probe: boolean;
+}
+
+export interface ServiceRouteCandidatesPage {
+  catalog_version: number;
+  catalog_revision: string;
+  total: number;
+  next_cursor: number | null;
+  items: ServiceRouteCandidate[];
+}
+
+export type ServiceRouteAction =
+  | { kind: "bind_node"; ref_id: string }
+  | { kind: "block_service"; reason: string | null }
+  | { kind: "inherit" };
+
+export interface ServiceRoutePreview {
+  token: string | null;
+  service: ServiceRouteId;
+  action: "bind_node" | "block_service" | "inherit";
+  catalog_version: number;
+  before_summary: string;
+  after_summary: string;
+  path_preview: string;
+  domains: string[];
+  excluded_note: string | null;
+  overridden_rules: string[];
+  reload_required: boolean;
+  offline_save_only: boolean;
+  direct_risk_warning: string | null;
+  blocker_code: string | null;
+  blocker_message: string | null;
+  conflicts: string[];
+  expires_at: string;
+}
+
+export interface ServiceRouteItemStatus {
+  service: ServiceRouteId;
+  domains: string[];
+  excluded_note: string | null;
+  intent_kind: "inherit" | "fixed_node" | "blocked";
+  node_label: string | null;
+  profile_id: string | null;
+  profile_name: string | null;
+  binding_revision: number | null;
+  execution_state: string;
+  issue_code: string | null;
+  issue_message: string | null;
+  observed_connections: number;
+  last_observed_hosts: string[];
+}
+
+export interface ServiceRoutesStatus {
+  catalog_version: number;
+  store_revision: number;
+  routing_mode: RoutingMode;
+  active_profile_id: string | null;
+  kernel_running: boolean;
+  tun_active: boolean;
+  kill_switch_active: boolean;
+  protection_blocked: boolean;
+  protection_reason: string | null;
+  pending_recovery: boolean;
+  recovery_required: boolean;
+  recovery_reason: string | null;
+  active_binding_count: number;
+  paused_in_direct_count: number;
+  services: ServiceRouteItemStatus[];
+}
+
+export interface ServiceRouteApplyResult {
+  stage: "applied" | "saved_pending_start" | "unchanged";
+  reloaded: boolean;
+  status: ServiceRoutesStatus;
+}
+
+export interface ServiceRouteHostEvidence {
+  host: string;
+  predicted_rule_outbound: string;
+  predicted_global_outbound: string;
+  predicted_direct_outbound: string;
+  observed_app_connections: number;
+  observed_chains: string[];
+  status: string;
+}
+
+export interface ServiceRouteVerification {
+  service: ServiceRouteId;
+  catalog_version: number;
+  store_revision: number;
+  routing_mode: RoutingMode;
+  execution_state: string;
+  hosts: ServiceRouteHostEvidence[];
+  note: string;
+}
+
+export type ServiceRouteRecoveryAction = "reconcile" | "block_affected" | "clear_corrupted";

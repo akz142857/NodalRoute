@@ -49,6 +49,8 @@ pub struct RouteError {
     pub recoverable: bool,
     pub rolled_back: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port_conflict: Option<Box<PortConflict>>,
 }
 
@@ -60,8 +62,14 @@ impl RouteError {
             detail: None,
             recoverable: true,
             rolled_back: false,
+            code: None,
             port_conflict: None,
         }
+    }
+
+    pub fn with_code(mut self, code: impl Into<String>) -> Self {
+        self.code = Some(code.into());
+        self
     }
 
     pub fn with_detail(mut self, detail: impl Into<String>) -> Self {

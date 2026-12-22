@@ -53,6 +53,7 @@ pub(super) fn stamp(g: &OrchestratorData, id: &str) -> RouteResult<[u8; 32]> {
             &g.snapshot.tun,
             g.snapshot.routing_mode,
             &g.exit.policy,
+            g.service_routing.store.revision,
             g.active_kernel.as_ref().map(|k| &k.profile_id),
         ),
     )
@@ -386,6 +387,7 @@ struct Candidate {
     raw: String,
     old: Value,
     info: Option<core_model::SubscriptionUserInfo>,
+    service_renamed_tags: std::collections::BTreeMap<core_model::ServiceRouteId, String>,
 }
 
 enum Prepared {
@@ -442,7 +444,17 @@ impl Orchestrator {
             return Err(fail("Refresh already in progress"));
         }
         let _flight = Flight(&self.refreshes, id.into());
-        let (profile, paths, settings, overrides, version, proxy, was_running, was_active) = {
+        let (
+            profile,
+            paths,
+            settings,
+            overrides,
+            version,
+            proxy,
+            was_running,
+            was_active,
+            service_bindings,
+        ) = {
             let g = self.data.read().await;
             let p = g.profile(id)?.clone();
             if !p.has_remote_url {
@@ -462,6 +474,7 @@ impl Orchestrator {
             let tun =
                 matches!(&g.snapshot.tun, TunState::Active { profile_id: Some(pid), .. } if pid == id);
             let active = g.active_kernel.as_ref().is_some_and(|k| k.profile_id == id);
+            let service_bindings = g.service_routing.bindings_for_profile(id);
             (
                 p,
                 g.paths.clone(),
@@ -471,6 +484,7 @@ impl Orchestrator {
                 proxy,
                 active || tun,
                 active,
+                service_bindings,
             )
         };
         let account = format!("sub-url-{id}");
@@ -505,6 +519,35 @@ impl Orchestrator {
                         old_raw,
                     });
                 }
+                // Check service routing node identity & secrets before accepting refresh (T05, T14).
+                let service_renamed_tags = if !service_bindings.is_empty() {
+                    let refs: Vec<(core_model::ServiceRouteId, &core_model::NodeRef)> =
+                        service_bindings.iter().map(|(s, n)| (*s, n)).collect();
+                    match singbox_compiler::service_routing::classify_source_update(
+                        &pid, &old_raw, &raw, kind, kind, &overrides, &refs,
+                    ) {
+                        singbox_compiler::service_routing::SourceUpdateClassification::Safe {
+                            renamed_tags,
+                        } => renamed_tags,
+                        singbox_compiler::service_routing::SourceUpdateClassification::Breaking {
+                            affected,
+                            reasons,
+                        } => {
+                            let names = affected
+                                .iter()
+                                .map(|s| s.display_name())
+                                .collect::<Vec<_>>()
+                                .join("、");
+                            return Err(fail(&format!(
+                                "更新待核对，影响 {names}：{}",
+                                reasons.join("；")
+                            ))
+                            .with_code("identity_changed"));
+                        }
+                    }
+                } else {
+                    std::collections::BTreeMap::new()
+                };
                 let old = singbox_compiler::compile_profile(
                     &pid, &old_raw, kind, &overrides, &settings, None, None,
                 )?;
@@ -528,6 +571,7 @@ impl Orchestrator {
                         raw,
                         old,
                         info: fetched.userinfo,
+                        service_renamed_tags,
                     }),
                     old_raw,
                 })
@@ -643,6 +687,16 @@ impl Orchestrator {
         };
         let candidate = *candidate;
         let changed = candidate.old != candidate.output.compiled_json;
+        if scheduled && active && self.data.read().await.service_routing.has_active_bindings() {
+            // A scheduled source refresh cannot authorize a process-wide restart.
+            let mut data = self.data.write().await;
+            data.edit_profile(id, |p| {
+                p.refresh_paused = true;
+                p.refresh_notice = Some("当前有服务路由策略，更新将中断连接，请手动确认刷新。".into());
+            })?;
+            self.publish_locked(&mut data);
+            return Err(fail("服务路由正在使用，已暂停自动重载。"));
+        }
         let mut confirmed = false;
         let excluded = candidate.pins.failed_tags(&candidate.output.compiled_json);
         if active && !excluded.is_empty() && live_groups.is_none() {
@@ -819,6 +873,7 @@ impl Orchestrator {
             return Err(fail("TUN refresh requires a kernel for preflight"));
         }
         let previous = self.data.read().await.state.profiles.clone();
+        let previous_routes = self.data.read().await.service_routing.store.clone();
         let epoch = self.data.read().await.eval_route;
         vault::begin_refresh(paths, id)?;
         let commit: RouteResult<()> = async {
@@ -878,6 +933,12 @@ impl Orchestrator {
                         None
                     };
             })?;
+            service_routing::commit_safe_source_update_locked(
+                &mut g,
+                id,
+                &candidate.raw,
+                &candidate.service_renamed_tags,
+            )?;
             vault::finish_refresh(paths)?;
             self.publish_locked(&mut g);
             Ok(())
@@ -887,6 +948,7 @@ impl Orchestrator {
             let mut g = self.data.write().await;
             g.config_revision += 1;
             g.state.profiles = previous;
+            g.service_routing.store = previous_routes;
             g.compile_cache.clear();
             let restart =
                 active && !e.rolled_back && (g.eval_route != epoch || g.active_kernel.is_none());

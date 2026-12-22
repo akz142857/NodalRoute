@@ -110,7 +110,17 @@ impl Orchestrator {
             return None;
         }
         #[cfg(target_os = "macos")]
-        if !protection::automatic_allowed(&paths, next) { return None; }
+        if tun_provider::kill_switch::installed() {
+            if self.data.read().await.service_routing.is_blocked_for_tun_or_protection() {
+                if exit_protection::Plan::live_mode(client).await != Some(RoutingMode::Global) {
+                    return None;
+                }
+                let policy = tun_provider::protection::policy()?;
+                let live = client.get_proxies().await.ok()?;
+                self.check_service_scope(&policy, &paths, &live).await.ok()?;
+            }
+            if !protection::automatic_allowed(&paths, next) { return None; }
+        }
         // A lost acknowledgement may still have changed the route. Read back
         // once, invalidate stale evidence, and never replay an ambiguous PUT.
         let _ack = client.select_proxy(&before.tag, next).await;

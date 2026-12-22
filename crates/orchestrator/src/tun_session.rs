@@ -195,6 +195,17 @@ impl Orchestrator {
             });
         };
         let guard = self.data.read().await;
+        // Without the originating process, a mutable saved file and a
+        // controller reporting matching tag names cannot attest loaded rules.
+        if guard.service_routing.is_blocked_for_tun_or_protection() {
+            return Some(RecoveredTun {
+                state: TunState::ResidualDetected {
+                    detail: "无法核实上次 TUN 会话的服务路由，已暂停自动接管。".into(),
+                },
+                controller: None,
+                plan: None,
+            });
+        }
         let saved = guard.state.profiles.iter().find_map(|profile| {
             let id = &profile.id;
             guard.paths.validate_profile(id).ok()?;
@@ -227,6 +238,17 @@ impl Orchestrator {
                 plan: None,
             });
         };
+        // If the store was deleted while a daemon was serving a previous
+        // plan, never adopt its controller or reconcile DNS as an ordinary TUN.
+        if singbox_compiler::service_routing::contains_service_plan(&saved) {
+            return Some(RecoveredTun {
+                state: TunState::ResidualDetected {
+                    detail: "检测到未核实的服务路由规则，已暂停自动接管 TUN。".into(),
+                },
+                controller: None,
+                plan: None,
+            });
+        }
         let inbound = |kind: &str| {
             saved
                 .get("inbounds")?
@@ -362,13 +384,34 @@ impl Orchestrator {
     #[cfg(target_os = "macos")]
     async fn adopt_protected_tun(&self, old: &TunState, client: &ClashApiClient, port: u16) -> bool {
         let _op = self.op_lock.lock().await;
-        let paths = {
+        let (paths, sr_proof) = {
             let data = self.data.read().await;
-            if data.snapshot.tun != *old || data.exit.tun_unverified {
+            if data.snapshot.tun != *old
+                || data.exit.tun_unverified
+                || data.service_routing.recovery_required
+            {
                 return false;
             }
             let Some(plan) = data.exit.tun.as_ref() else { return false };
-            plan.link_paths.clone()
+            let sr_proof = if data.service_routing.has_active_bindings() {
+                let TunState::Active {
+                    profile_id: Some(profile_id),
+                    ..
+                } = &data.snapshot.tun
+                else {
+                    return false;
+                };
+                if !data.service_routing.has_verified_tun_plan(profile_id) {
+                    return false;
+                }
+                let Some(applied) = data.service_routing.applied_plan.clone() else {
+                    return false;
+                };
+                Some((applied, data.paths.run_dir.join(format!("{profile_id}.tun.json"))))
+            } else {
+                None
+            };
+            (plan.link_paths.clone(), sr_proof)
         };
         let status = self.tun_status().await;
         let (Some(pid), [iface]) = (status.running_pid, status.active_utun.as_slice()) else {
@@ -378,6 +421,22 @@ impl Orchestrator {
             return false;
         }
         let Ok(proxies) = client.get_proxies().await else { return false };
+        if let Some((applied, cfg_path)) = &sr_proof {
+            let digest_ok = service_routing::runtime_digest(cfg_path)
+                .ok()
+                .as_deref()
+                == Some(applied.runtime_sha256.as_str());
+            let tags_ok = applied
+                .service_outbound_tags
+                .values()
+                .all(|tag| proxies.nodes.contains_key(tag));
+            let Some(policy) = tun_provider::protection::policy() else {
+                return false;
+            };
+            if !digest_ok || !tags_ok || self.check_service_scope(&policy, &paths, &proxies).await.is_err() {
+                return false;
+            }
+        }
         if !protection::binding_matches(iface, pid, &paths, proxies) {
             return false;
         }

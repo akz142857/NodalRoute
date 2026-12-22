@@ -10,6 +10,7 @@ export type GuardStatus = {
   region: string | null;
   lan_count: number;
   tailscale: boolean;
+  tailscale_installed: boolean;
   pause_recovery: boolean;
 };
 

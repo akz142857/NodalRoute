@@ -5,6 +5,7 @@ import { tr, useLanguage } from "../interface";
 import { guardModes, guardTone, type GuardMode, type GuardOptions, type GuardStatus } from "../protection";
 import { isWindows } from "../platform";
 import { ConfirmSheet } from "./ConfirmSheet";
+import { AppleSheet } from "./AppleSheet";
 import { Group, Row, Toggle } from "./settings/Controls";
 
 const names = { node: "严格节点锁定", region: "区域锁定", proxy: "仅防直连" } as const;
@@ -42,6 +43,7 @@ export function useProtection(visible: boolean, hideIp: boolean, session?: strin
   const mountedRef = useRef(true);
   const reqSeqRef = useRef(0);
   const [confirm, setConfirm] = useState<Confirmation>();
+  const [chooseTailnet, setChooseTailnet] = useState(false);
   const [error, setError] = useState("");
   const seq = useRef(0);
   useEffect(() => {
@@ -98,9 +100,9 @@ export function useProtection(visible: boolean, hideIp: boolean, session?: strin
     : tr("防直连 · {0} 个节点", status.count);
   const hint = !armed ? tr(help[mode]) : tone === "green"
     ? tr("上次规则核验通过 · {0}", summary) + (status?.lan_count ? tr(" · {0} 条内网例外", status.lan_count) : "")
-        + (status?.tailscale ? " · Tailscale" : "")
+        + (status?.tailscale ? tr(" · 已允许 Tailscale") : status?.tailscale_installed ? tr(" · 未放行 Tailscale 中继") : "")
     : summary;
-  async function request(action: Confirmation["action"]) {
+  async function request(action: Confirmation["action"], tailnetChoice?: boolean) {
     if (busyRef.current) return;
     setError("");
     if (action !== "arm") {
@@ -108,7 +110,14 @@ export function useProtection(visible: boolean, hideIp: boolean, session?: strin
         : tr("移除 NodalRoute 本次设置的 PF 规则后，应用可能恢复直连。") });
       return;
     }
-    const options = { mode, tailscale: prefs.tailscale, pause_recovery: !prefs.recover, trusted_lan: prefs.lan.split(/[\s,，]+/).filter(Boolean) };
+    // A coexistence route does not grant a firewall exception. Choose before
+    // preview so the confirmed stamp always covers the exact requested scope.
+    if (tailnetChoice === undefined && status?.tailscale_installed && !prefs.tailscale) {
+      setChooseTailnet(true);
+      return;
+    }
+    setChooseTailnet(false);
+    const options = { mode, tailscale: tailnetChoice ?? prefs.tailscale, pause_recovery: !prefs.recover, trusted_lan: prefs.lan.split(/[\s,，]+/).filter(Boolean) };
     const reqId = ++reqSeqRef.current;
     busyRef.current = true;
     setBusy(true);
@@ -123,7 +132,8 @@ export function useProtection(visible: boolean, hideIp: boolean, session?: strin
         : "";
       setConfirm({ action, options, stamp: plan.stamp, message: tr(names[mode]) + " · " + scope + lan
         + (plan.service_count ? tr("已核对 {0} 项服务策略，不新增防火墙放行项。保护期间仅可预览服务变更。", plan.service_count) : "")
-        + (options.tailscale ? tr("允许 Tailscale 虚拟网络和官方系统扩展的控制与中继连接。") : "")
+        + (options.tailscale ? tr("允许 Tailscale 虚拟网络和官方系统扩展的控制与中继连接。")
+          : tailnetChoice === false ? tr("本次保护将阻断 Tailscale 中继，远程连接可能中断。") : "")
         + (options.pause_recovery ? tr("已暂停自动恢复。") : "")
         + tr("需管理员授权。本次开机有效，退出后仍会阻断。局域网、远程管理和其他 VPN 可能中断，请在本机操作。") });
     } catch (e) {
@@ -135,7 +145,23 @@ export function useProtection(visible: boolean, hideIp: boolean, session?: strin
       }
     }
   }
-  const sheet = confirm && <ConfirmSheet title={tr("{0}？", tr(labels[confirm.action]))} action={tr(labels[confirm.action])}
+  const sheet = chooseTailnet ? <AppleSheet open title={tr("保护期间允许 Tailscale？")}
+    onClose={() => setChooseTailnet(false)} dismissOnBackdrop={false}
+    maxWidthClass="w-[min(420px,calc(100vw-2rem))]"
+    footer={<button type="button" data-initial-focus className="hig-bezel rounded-lg px-4 py-1.5 text-xs"
+      onClick={() => setChooseTailnet(false)}>{tr("取消")}</button>}>
+    <p className="text-[13px] leading-relaxed">{tr("已检测到 Tailscale。普通共存设置不会放行防火墙流量。请选择本次保护范围，下一步核对后生效。")}</p>
+    <div className="mt-3 grid gap-2">
+      {[true, false].map(allow => <button key={String(allow)} type="button"
+        className="rounded-lg border border-[var(--ds-separator)] p-3 text-left hover:bg-[var(--ds-row-hover)]"
+        onClick={() => void request("arm", allow)}>
+        <span className="block text-[13px] font-medium">{allow ? tr("允许 Tailscale") : tr("阻断 Tailscale")}</span>
+        <span className="mt-1 block text-xs text-[var(--ds-text-secondary)]">{allow
+          ? tr("仅支持 macOS 独立版。允许虚拟网络与控制连接，使用中继传输，不开放公网 UDP 或出口节点。")
+          : tr("本次保护将阻断 Tailscale 中继，远程连接可能中断。")}</span>
+      </button>)}
+    </div>
+  </AppleSheet> : confirm && <ConfirmSheet title={tr("{0}？", tr(labels[confirm.action]))} action={tr(labels[confirm.action])}
     message={confirm.message} onCancel={() => setConfirm(undefined)}
     onConfirm={async () => {
       busyRef.current = true;

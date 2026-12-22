@@ -293,6 +293,7 @@ pub struct Status {
     region: Option<String>,
     pause_recovery: bool,
     tailscale: bool,
+    tailscale_installed: bool,
     lan_count: usize,
 }
 
@@ -439,6 +440,9 @@ impl Orchestrator {
             count: 0,
             pause_recovery: false,
             tailscale: false,
+            // Discovery is only a UI hint. The plan and PF helper still independently
+            // validate the live tailnet, signed extension and exact socket scope.
+            tailscale_installed: local_net::tailscale::find_tailscale_cli().is_some(),
             lan_count: 0,
         };
         if !active {
@@ -721,6 +725,21 @@ mod tests {
             ]}))
             .unwrap();
         (paths, snapshot)
+    }
+
+    #[test]
+    fn tailnet_requires_opt_in_and_preserves_locked_peer_scope() {
+        let (paths, snapshot) = graph();
+        let regions = Regions::default();
+        let options = Options::default();
+        let (_, strict, peers) = scope(&paths, &snapshot, &options, &regions).unwrap();
+        assert!(!strict.tailscale);
+        let opted_in = Options { tailscale: true, ..options };
+        let (_, compatible, allowed_peers) = scope(&paths, &snapshot, &opted_in, &regions).unwrap();
+        assert!(compatible.tailscale);
+        assert_eq!(strict.members, compatible.members);
+        assert_eq!(peers, allowed_peers);
+        assert_eq!(compatible.lan_count, 0);
     }
 
     #[test]

@@ -151,6 +151,126 @@ pub struct TrafficStatsSnapshot {
     pub apps: Vec<AppTrafficBucket>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "name", rename_all = "snake_case")]
+pub enum TrafficAppTarget {
+    App(String),
+    System,
+    Other,
+}
+
+impl TrafficAppTarget {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if let Self::App(name) = self {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return Err("App target name must not be empty");
+            }
+            if name.len() > 256 || name.chars().any(char::is_control) {
+                return Err("App target name is invalid or too long");
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficBreakdownItem {
+    pub key: String,
+    pub upload: u64,
+    pub download: u64,
+    pub proxy_bytes: u64,
+    pub direct_bytes: u64,
+    #[serde(default)]
+    pub tcp_bytes: u64,
+    #[serde(default)]
+    pub udp_bytes: u64,
+    #[serde(default)]
+    pub connections: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficHourlyPoint {
+    pub hour: u8,
+    pub upload: u64,
+    pub download: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficLivePoint {
+    pub ts_ms: i64,
+    pub up_bps: u64,
+    pub down_bps: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficAppLiveConnection {
+    pub id: String,
+    pub host: String,
+    pub destination_ip: String,
+    pub destination_port: String,
+    pub network: String,
+    pub process: Option<String>,
+    pub rule: String,
+    pub rule_payload: String,
+    pub chains: Vec<String>,
+    pub direct: bool,
+    pub upload: u64,
+    pub download: u64,
+    #[serde(default)]
+    pub up_bps: u64,
+    #[serde(default)]
+    pub down_bps: u64,
+    pub start: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficAppDetailSnapshot {
+    pub target: TrafficAppTarget,
+    pub range: TrafficRange,
+    #[serde(default)]
+    pub ledger_revision: u64,
+    pub today_date: String,
+    pub bundle_path: Option<String>,
+    pub upload: u64,
+    pub download: u64,
+    pub proxy_bytes: u64,
+    pub direct_bytes: u64,
+    pub unattributed_bytes: u64,
+    pub tcp_bytes: u64,
+    pub udp_bytes: u64,
+    pub connections: u64,
+    #[serde(default)]
+    pub live_up_bps: u64,
+    #[serde(default)]
+    pub live_down_bps: u64,
+    #[serde(default)]
+    pub live_count: usize,
+    #[serde(default)]
+    pub live_proxy_count: usize,
+    #[serde(default)]
+    pub live_direct_count: usize,
+    #[serde(default)]
+    pub live_series: Vec<TrafficLivePoint>,
+    pub period_total_bytes: u64,
+    pub rank: Option<usize>,
+    pub today: TrafficTotals,
+    pub last_30d: TrafficTotals,
+    pub active_days_30d: usize,
+    pub daily_30d: Vec<TrafficChartPoint>,
+    #[serde(default)]
+    pub today_hourly: Vec<TrafficHourlyPoint>,
+    pub hosts: Vec<TrafficBreakdownItem>,
+    pub hosts_other: Option<TrafficBreakdownItem>,
+    pub outbounds: Vec<TrafficBreakdownItem>,
+    pub outbounds_other: Option<TrafficBreakdownItem>,
+    pub rules: Vec<TrafficBreakdownItem>,
+    pub rules_other: Option<TrafficBreakdownItem>,
+    pub processes: Vec<TrafficBreakdownItem>,
+    pub processes_other: Option<TrafficBreakdownItem>,
+    pub active_connections: Vec<TrafficAppLiveConnection>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogEntry {
     pub timestamp: String,

@@ -1200,6 +1200,7 @@ export default function App() {
                   <TrafficPage
                     visible={nav === "traffic" && windowVisible && !settingsOpen}
                     running={!!connectionSession}
+                    hideIp={hideIp}
                     onNotify={notify}
                   />
                 </ErrorBoundary>

@@ -34,6 +34,7 @@ fn desktop_as(dir: &tempfile::TempDir, label: &str) -> impl Fn(&str, Value) -> R
             delete_profile,
             get_eval_state,
             get_traffic_stats,
+            get_traffic_app_detail,
             reset_traffic_stats,
             get_app_icons,
             chain_preview,
@@ -80,6 +81,7 @@ fn tray_popover_reaches_only_its_allowlisted_commands() {
     assert!(tray("get_snapshot", json!({})).is_ok());
     for (cmd, args) in [
         ("get_traffic_stats", json!({})),
+        ("get_traffic_app_detail", json!({"target":{"kind":"system"}})),
         ("reset_traffic_stats", json!({})),
         ("local_ai_access", json!({"action":"allow","item":"untrusted","checks":true,"proposals":true})),
         ("set_exit_protection", json!({"policy":{"mode":"block","services":[]},"revision":0,"reload":false})),
@@ -238,7 +240,30 @@ fn traffic_stats_and_app_icons_ipc_work_offline() {
     }
     let cleared = invoke("reset_traffic_stats", json!({"range":"last_30d"})).unwrap();
     assert_eq!(cleared["range"], "last_30d");
-    let icons = invoke("get_app_icons", json!({"apps":["../etc/passwd"]})).unwrap();
+    for target in [
+        json!({"kind":"app","name":"Safari"}),
+        json!({"kind":"system"}),
+        json!({"kind":"other"}),
+    ] {
+        let detail = invoke(
+            "get_traffic_app_detail",
+            json!({"target": target, "range": "last_7d", "refresh": false, "includeConnections": true}),
+        )
+        .unwrap();
+        assert_eq!(detail["range"], "last_7d");
+        assert_eq!(detail["live_count"], 0);
+        assert_eq!(detail["daily_30d"].as_array().unwrap().len(), 30);
+        assert_eq!(detail["today_hourly"].as_array().unwrap().len(), 24);
+    }
+    for bad in [
+        json!({"kind":"app","name":""}),
+        json!({"kind":"app","name":"bad\nname"}),
+        json!({"kind":"app","name":"x".repeat(300)}),
+    ] {
+        let err = invoke("get_traffic_app_detail", json!({"target": bad})).unwrap_err();
+        assert_eq!(err["stage"], "SchemaGuard");
+    }
+    let icons = invoke("get_app_icons", json!({"apps":["../etc/passwd"], "size": 128})).unwrap();
     assert_eq!(icons, json!({}));
 }
 

@@ -6,18 +6,28 @@ use tokio::sync::watch;
 use tokio::time::timeout;
 
 const MAX_BATCH: usize = 64;
+const MAX_APP_KEY_BYTES: usize = 256;
 const MAX_CACHE_ENTRIES: usize = 512;
 const RENDER_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_ICON_PX: u32 = 48;
+const HERO_ICON_PX: u32 = 128;
+
+fn normalize_icon_px(size_px: Option<u32>) -> u32 {
+    match size_px {
+        Some(px) if px > DEFAULT_ICON_PX => HERO_ICON_PX,
+        _ => DEFAULT_ICON_PX,
+    }
+}
 
 #[derive(Default)]
 struct CacheState {
-    entries: HashMap<String, Option<String>>,
+    entries: HashMap<String, Option<Arc<str>>>,
     order: VecDeque<String>,
     in_flight: HashMap<String, watch::Sender<bool>>,
 }
 
 impl CacheState {
-    fn insert_bounded(&mut self, key: String, value: Option<String>) {
+    fn insert_bounded(&mut self, key: String, value: Option<Arc<str>>) {
         if let Some(existing) = self.entries.get_mut(&key) {
             *existing = value;
             return;
@@ -68,7 +78,9 @@ impl AppIconCache {
         self: &Arc<Self>,
         apps: Vec<String>,
         trusted_bundles: HashMap<String, String>,
+        size_px: Option<u32>,
     ) -> HashMap<String, String> {
+        let icon_px = normalize_icon_px(size_px);
         let mut out = HashMap::new();
         let mut to_render = Vec::new();
         let mut waits = Vec::new();
@@ -77,25 +89,30 @@ impl AppIconCache {
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             for app in apps.into_iter().take(MAX_BATCH) {
-                if app.is_empty() || !seen_apps.insert(app.clone()) {
+                if app.is_empty()
+                    || app.len() > MAX_APP_KEY_BYTES
+                    || app.chars().any(char::is_control)
+                    || !seen_apps.insert(app.clone())
+                {
                     continue;
                 }
                 let trusted = trusted_bundles.get(&app).map(String::as_str);
-                let key = cache_key(&app, trusted);
+                let key = cache_key(&app, trusted, icon_px);
+                let plain_key = cache_key(&app, None, icon_px);
                 if let Some(cached) = st
                     .entries
                     .get(&key)
-                    .or_else(|| st.entries.get(&app).filter(|v| v.is_some()))
+                    .or_else(|| st.entries.get(&plain_key).filter(|v| v.is_some()))
                 {
                     if let Some(uri) = cached {
-                        out.insert(app, uri.clone());
+                        out.insert(app, uri.to_string());
                     }
                 } else if let Some(tx) = st.in_flight.get(&key) {
                     waits.push((app, key, tx.subscribe()));
                 } else {
                     let (tx, _) = watch::channel(false);
                     st.in_flight.insert(key.clone(), tx);
-                    to_render.push((key, app, trusted.map(ToOwned::to_owned)));
+                    to_render.push((key, plain_key, app, trusted.map(ToOwned::to_owned)));
                 }
             }
         }
@@ -103,32 +120,33 @@ impl AppIconCache {
         if !to_render.is_empty() {
             let rendered_keys: Vec<(String, String)> = to_render
                 .iter()
-                .map(|(k, app, _)| (app.clone(), k.clone()))
+                .map(|(k, _, app, _)| (app.clone(), k.clone()))
                 .collect();
             let cache_for_task = self.clone();
             let handle = tokio::task::spawn_blocking(move || {
                 let mut cleanup = FlightCleanup {
                     cache: cache_for_task.clone(),
-                    keys: to_render.iter().map(|(k, _, _)| k.clone()).collect(),
+                    keys: to_render.iter().map(|(k, _, _, _)| k.clone()).collect(),
                 };
                 #[cfg(target_os = "macos")]
                 let roots = AllowedRoots::discover();
-                for (key, app, trusted) in to_render {
+                for (key, plain_key, app, trusted) in to_render {
                     #[cfg(target_os = "macos")]
-                    let uri = roots
+                    let uri: Option<Arc<str>> = roots
                         .resolve_bundle_path(&app, trusted.as_deref())
-                        .and_then(|path| render_bundle_icon_data_url(&path));
+                        .and_then(|path| render_bundle_icon_data_url(&path, icon_px as isize))
+                        .map(Arc::<str>::from);
                     #[cfg(not(target_os = "macos"))]
-                    let uri: Option<String> = {
-                        let _ = (&app, &trusted);
+                    let uri: Option<Arc<str>> = {
+                        let _ = (&app, &trusted, icon_px);
                         None
                     };
                     let mut st = cache_for_task
                         .state
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    if uri.is_some() && key != app {
-                        st.insert_bounded(app, uri.clone());
+                    if uri.is_some() && key != plain_key {
+                        st.insert_bounded(plain_key, uri.clone());
                     }
                     st.insert_bounded(key.clone(), uri);
                     if let Some(tx) = st.in_flight.remove(&key) {
@@ -142,7 +160,7 @@ impl AppIconCache {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             for (app, key) in rendered_keys {
                 if let Some(Some(uri)) = st.entries.get(&key) {
-                    out.insert(app, uri.clone());
+                    out.insert(app, uri.to_string());
                 }
             }
         }
@@ -157,7 +175,7 @@ impl AppIconCache {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             for (app, key, _) in waits {
                 if let Some(Some(uri)) = st.entries.get(&key) {
-                    out.insert(app, uri.clone());
+                    out.insert(app, uri.to_string());
                 }
             }
         }
@@ -166,10 +184,10 @@ impl AppIconCache {
     }
 }
 
-fn cache_key(app: &str, bundle_path: Option<&str>) -> String {
+fn cache_key(app: &str, bundle_path: Option<&str>, size_px: u32) -> String {
     match bundle_path {
-        Some(p) if !p.is_empty() => format!("{app}\0{p}"),
-        _ => app.to_owned(),
+        Some(p) if !p.is_empty() => format!("{size_px}\0{app}\0{p}"),
+        _ => format!("{size_px}\0{app}"),
     }
 }
 
@@ -274,7 +292,7 @@ impl AllowedRoots {
 }
 
 #[cfg(target_os = "macos")]
-fn render_bundle_icon_data_url(bundle: &std::path::Path) -> Option<String> {
+fn render_bundle_icon_data_url(bundle: &std::path::Path, icon_px: isize) -> Option<String> {
     use objc2::AnyThread;
     use objc2::rc::autoreleasepool;
     use objc2_app_kit::{
@@ -285,21 +303,19 @@ fn render_bundle_icon_data_url(bundle: &std::path::Path) -> Option<String> {
         NSDataBase64EncodingOptions, NSDictionary, NSPoint, NSRect, NSSize, NSString,
     };
 
-    const ICON_PX: isize = 48;
-
     let path_str = bundle.to_str()?;
     autoreleasepool(|_| {
         let ns_path = NSString::from_str(path_str);
         let image = NSWorkspace::sharedWorkspace().iconForFile(&ns_path);
 
         // SAFETY: Passing a null `planes` pointer allocates an RGBA bitmap buffer
-        // managed by `NSBitmapImageRep` with valid 48x48 dimensions.
+        // managed by `NSBitmapImageRep` with valid `icon_px`x`icon_px` dimensions.
         let rep = unsafe {
             NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
                 NSBitmapImageRep::alloc(),
                 std::ptr::null_mut(),
-                ICON_PX,
-                ICON_PX,
+                icon_px,
+                icon_px,
                 8,
                 4,
                 true,
@@ -316,7 +332,7 @@ fn render_bundle_icon_data_url(bundle: &std::path::Path) -> Option<String> {
 
         let dst = NSRect::new(
             NSPoint::new(0.0, 0.0),
-            NSSize::new(ICON_PX as f64, ICON_PX as f64),
+            NSSize::new(icon_px as f64, icon_px as f64),
         );
         let zero = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0));
         image.drawInRect_fromRect_operation_fraction(
@@ -349,7 +365,7 @@ mod tests {
     fn fifo_eviction_keeps_recent_entries_without_clearing_cache() {
         let mut st = CacheState::default();
         for i in 0..=MAX_CACHE_ENTRIES {
-            st.insert_bounded(format!("app-{i}"), Some(format!("uri-{i}")));
+            st.insert_bounded(format!("app-{i}"), Some(Arc::from(format!("uri-{i}"))));
         }
         assert_eq!(st.entries.len(), MAX_CACHE_ENTRIES);
         assert!(!st.entries.contains_key("app-0"));
@@ -383,6 +399,7 @@ mod tests {
                     "../etc/passwd".into(),
                 ],
                 trusted,
+                None,
             )
             .await;
         let uri = result
@@ -392,29 +409,38 @@ mod tests {
         assert!(!result.contains_key("Link"));
         assert!(!result.contains_key("VolumeApp"));
         assert!(!result.contains_key("../etc/passwd"));
+
+        let hero = cache
+            .resolve_batch(vec!["Safari".into()], HashMap::new(), Some(128))
+            .await;
+        assert!(
+            hero.get("Safari")
+                .is_some_and(|u| u.starts_with("data:image/png;base64,iVBORw0KGgo"))
+        );
     }
 
     #[tokio::test]
     async fn in_flight_waiter_does_not_hang_if_sender_completes_first() {
         let cache = Arc::new(AppIconCache::default());
         let (tx, _) = watch::channel(false);
+        let key = cache_key("PendingApp", None, DEFAULT_ICON_PX);
         {
             let mut st = cache.state.lock().unwrap();
-            st.in_flight.insert("PendingApp".into(), tx.clone());
+            st.in_flight.insert(key.clone(), tx.clone());
         }
         let waiter = cache.clone();
         let handle = tokio::spawn(async move {
             waiter
-                .resolve_batch(vec!["PendingApp".into()], HashMap::new())
+                .resolve_batch(vec!["PendingApp".into()], HashMap::new(), None)
                 .await
         });
         {
             let mut st = cache.state.lock().unwrap();
             st.insert_bounded(
-                "PendingApp".into(),
-                Some("data:image/png;base64,AA==".into()),
+                key.clone(),
+                Some(Arc::from("data:image/png;base64,AA==")),
             );
-            if let Some(sender) = st.in_flight.remove("PendingApp") {
+            if let Some(sender) = st.in_flight.remove(&key) {
                 let _ = sender.send(true);
             }
         }

@@ -27,18 +27,22 @@ export function maskNodeName(name: string, hidden: boolean): string {
   return containsAddress(masked) ? "***" : masked;
 }
 
-const IPV4_CIDR_RE = /(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(\/\d{1,2})?(?![\d.])/g;
-const IPV6_CIDR_RE = /(?<![:\da-fA-F])(?:[\da-fA-F]{0,4}:){2,7}[\da-fA-F]{0,4}(\/\d{1,3})?(?![:\da-fA-F])/g;
+// Single-pass alternation prevents the IPv6 branch from re-matching already-masked `::ffff:104.21.*.*`.
+const COMBINED_IP_CIDR_RE =
+  /(?<![:\da-fA-F])::ffff:(\d{1,3}(?:\.\d{1,3}){3})(\/\d{1,3})?(?![\d.])|(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(\/\d{1,2})?(?![\d.])|(?<![:\da-fA-F])(?:[\da-fA-F]{0,4}:){2,7}[\da-fA-F]{0,4}(\/\d{1,3})?(?![:\da-fA-F])/gi;
 
 /** Scrub embedded IPv4/IPv6 addresses (and CIDRs) inside free-form prose, logs, or JSON. */
 export function scrubIpAddresses(text: string, hidden: boolean): string {
   if (!hidden || !text || !containsAddress(text)) return text;
-  return text
-    .replace(IPV4_CIDR_RE, (_, ip: string, cidr?: string) => `${maskIp(ip, true)}${cidr ? "/**" : ""}`)
-    .replace(IPV6_CIDR_RE, (match, cidr?: string) => {
+  return text.replace(
+    COMBINED_IP_CIDR_RE,
+    (match, mappedV4?: string, mappedCidr?: string, v4?: string, v4Cidr?: string, v6Cidr?: string) => {
+      if (mappedV4) return `::ffff:${maskIp(mappedV4, true)}${mappedCidr ? "/**" : ""}`;
+      if (v4) return `${maskIp(v4, true)}${v4Cidr ? "/**" : ""}`;
       // Avoid scrubbing pure HH:MM:SS timestamps like 12:34:56
       if (/^\d{1,2}:\d{2}:\d{2}$/.test(match)) return match;
-      const bare = cidr ? match.slice(0, -cidr.length) : match;
-      return `${maskIp(bare, true)}${cidr ? "/**" : ""}`;
-    });
+      const bare = v6Cidr ? match.slice(0, -v6Cidr.length) : match;
+      return `${maskIp(bare, true)}${v6Cidr ? "/**" : ""}`;
+    },
+  );
 }

@@ -26,14 +26,11 @@ fn fields(dict: &CFDictionary) -> Option<Fields> {
     Some(fields)
 }
 
-struct WifiState {
-    stable: Fields,
-    busy: bool,
-}
-
-fn snapshot(key: &str, read: &mut impl FnMut(&str) -> Option<CFDictionary>) -> Option<WifiState> {
+fn snapshot(key: &str, read: &mut impl FnMut(&str) -> Option<CFDictionary>) -> Option<Fields> {
     let mut fields = fields(&read(key)?)?;
-    let busy = bool::from(fields.remove("Busy")?.downcast::<CFBoolean>()?);
+    // A scan can publish the same Busy value more than once. Require a valid
+    // flag but compare the network itself, including on duplicate callbacks.
+    fields.remove("Busy")?.downcast::<CFBoolean>()?;
     fields.remove("BusyUI");
     fields.remove("AutoJoinTimestamp");
     let ssid = fields.get("SSID")?.downcast::<CFData>()?;
@@ -46,52 +43,59 @@ fn snapshot(key: &str, read: &mut impl FnMut(&str) -> Option<CFDictionary>) -> O
     {
         return None;
     }
-    // macOS can mask the BSSID. Never use the placeholder as evidence
-    // of network identity. Also require an active link, assigned address,
-    // the same interface configuration, global routes and resolver.
-    if bssid.bytes() == [2, 0, 0, 0, 0, 0] {
-        let prefix = key.strip_suffix("/AirPort")?;
-        let link = read(&format!("{prefix}/Link"))?;
-        let active = link.find(CFString::new("Active").as_CFTypeRef())?;
-        // SAFETY: Active is a property-list value owned by link.
-        if !bool::from(unsafe { CFType::wrap_under_get_rule(*active) }.downcast::<CFBoolean>()?) {
-            return None;
-        }
-        fields.insert("route/link".into(), link.as_CFType());
-        let mut assigned = false;
-        for family in ["IPv4", "IPv6"] {
-            if let Some(ip) = read(&format!("{prefix}/{family}")) {
-                let addresses = ip.find(CFString::new("Addresses").as_CFTypeRef())?;
-                // SAFETY: the dictionary retains its address array.
-                let list = unsafe { CFType::wrap_under_get_rule(*addresses) }
-                    .downcast::<system_configuration::core_foundation::array::CFArray>()?;
-                if list.is_empty() {
-                    return None;
-                }
-                fields.insert(format!("route/{family}"), ip.as_CFType());
-                fields.insert(
-                    format!("global/{family}"),
-                    read(&format!("State:/Network/Global/{family}"))?.as_CFType(),
-                );
-                assigned = true;
-            }
-        }
-        if !assigned {
-            return None;
-        }
-        fields.insert(
-            "global/DNS".into(),
-            read("State:/Network/Global/DNS")?.as_CFType(),
-        );
+    // A masked BSSID is not proof of identity. Also check the attached
+    // network for unmasked BSSIDs, since DHCP can change under the same AP.
+    let prefix = key.strip_suffix("/AirPort")?;
+    let link = read(&format!("{prefix}/Link"))?;
+    let active = link.find(CFString::new("Active").as_CFTypeRef())?;
+    // SAFETY: Active is a property-list value owned by link.
+    if !bool::from(unsafe { CFType::wrap_under_get_rule(*active) }.downcast::<CFBoolean>()?) {
+        return None;
     }
-    Some(WifiState {
-        stable: fields,
-        busy,
-    })
+    fields.insert("route/link".into(), link.as_CFType());
+    let mut routed = false;
+    for family in ["IPv4", "IPv6"] {
+        if let Some(ip) = read(&format!("{prefix}/{family}")) {
+            let addresses = ip.find(CFString::new("Addresses").as_CFTypeRef())?;
+            // SAFETY: the dictionary retains its address array.
+            let list = unsafe { CFType::wrap_under_get_rule(*addresses) }
+                .downcast::<system_configuration::core_foundation::array::CFArray>()?;
+            if list.is_empty() {
+                return None;
+            }
+            fields.insert(format!("route/{family}"), ip.as_CFType());
+        }
+        // Local addresses (especially IPv6) need not have a global route.
+        // Keep both sets in the comparison, including presence/absence.
+        if let Some(global) = read(&format!("State:/Network/Global/{family}")) {
+            if global.is_empty() {
+                return None;
+            }
+            routed |= fields.contains_key(&format!("route/{family}"));
+            fields.insert(format!("global/{family}"), global.as_CFType());
+        }
+    }
+    if !routed {
+        return None;
+    }
+    let dns = read("State:/Network/Global/DNS")?;
+    if dns.is_empty() {
+        return None;
+    }
+    fields.insert("global/DNS".into(), dns.as_CFType());
+    Some(fields)
 }
 
+// Only AirPort notifications from these auxiliary radios can accompany
+// a scan. Never suppress global, proxy or unknown interface changes.
+const AUXILIARY: [&str; 3] = [
+    "State:/Network/Interface/awdl0/AirPort",
+    "State:/Network/Interface/llw0/AirPort",
+    "State:/Network/Interface/nan0/AirPort",
+];
+
 #[derive(Default)]
-pub(super) struct WifiChanges(HashMap<String, WifiState>);
+pub(super) struct WifiChanges(Option<(String, Fields)>);
 
 impl WifiChanges {
     pub(super) fn metadata_only(
@@ -99,23 +103,48 @@ impl WifiChanges {
         keys: &[String],
         mut read: impl FnMut(&str) -> Option<CFDictionary>,
     ) -> bool {
-        let mut unchanged = !keys.is_empty();
+        let previous = self.0.take();
+        if keys.is_empty() {
+            return false;
+        }
+        let mut primary = None;
         for key in keys {
-            if !key.starts_with("State:/Network/Interface/") || !key.ends_with("/AirPort") {
-                unchanged = false;
+            if AUXILIARY.contains(&key.as_str()) {
+                // An auxiliary radio carrying a Wi-Fi identity is unfamiliar.
+                let Some(aux) = read(key).as_ref().and_then(fields) else {
+                    return false;
+                };
+                if aux.contains_key("SSID") || aux.contains_key("BSSID") {
+                    return false;
+                }
                 continue;
             }
-            let Some(next) = snapshot(key, &mut read) else {
-                self.0.remove(key);
-                unchanged = false;
-                continue;
+            let Some(index) = key
+                .strip_prefix("State:/Network/Interface/en")
+                .and_then(|s| s.strip_suffix("/AirPort"))
+            else {
+                return false;
             };
-            unchanged &= self
-                .0
-                .get(key)
-                .is_some_and(|last| last.stable == next.stable && last.busy != next.busy);
-            self.0.insert(key.clone(), next);
+            if index.is_empty()
+                || !index.bytes().all(|b| b.is_ascii_digit())
+                || primary.is_some_and(|other| other != key)
+            {
+                return false;
+            }
+            primary = Some(key);
         }
+        // For an auxiliary-only batch re-read the last Wi-Fi interface.
+        // Without a baseline or a complete live snapshot, recheck the route.
+        let Some(key) = primary.or_else(|| previous.as_ref().map(|(k, _)| k)) else {
+            return false;
+        };
+        let Some(next) = snapshot(key, &mut read) else {
+            return false;
+        };
+        let unchanged = previous
+            .as_ref()
+            .is_some_and(|(last, state)| last == key && *state == next);
+        self.0 = Some((key.clone(), next));
         unchanged
     }
 }
@@ -149,12 +178,9 @@ mod tests {
     }
 
     #[test]
-    fn masked_wifi_requires_busy_transition_and_matching_live_network() {
+    fn masked_wifi_accepts_repeat_only_with_matching_live_network() {
         let keys = ["State:/Network/Interface/en0/AirPort".to_string()];
         let mut changes = WifiChanges::default();
-        let single = |key: &str, value: CFType| {
-            CFDictionary::from_CFType_pairs(&[(CFString::new(key), value)]).into_untyped()
-        };
         let mut sample = |busy, active, addr: &str, route: &str, dns: Option<&str>| {
             changes.metadata_only(&keys, |k| {
                 Some(match k {
@@ -178,7 +204,7 @@ mod tests {
         };
         assert!(!sample(true, true, "a", "r", Some("d")));
         assert!(sample(false, true, "a", "r", Some("d")));
-        assert!(!sample(false, true, "a", "r", Some("d")));
+        assert!(sample(false, true, "a", "r", Some("d")));
         assert!(!sample(true, true, "b", "r", Some("d")));
         assert!(!sample(false, true, "b", "s", Some("d")));
         assert!(!sample(true, true, "b", "s", Some("e")));
@@ -187,13 +213,122 @@ mod tests {
         assert!(!sample(false, false, "b", "s", Some("e")));
     }
 
+    fn single(key: &str, value: CFType) -> CFDictionary {
+        CFDictionary::from_CFType_pairs(&[(CFString::new(key), value)]).into_untyped()
+    }
+
+    fn network(key: &str, addr: &str, v4: bool, v6: bool) -> Option<CFDictionary> {
+        Some(match key {
+            "State:/Network/Interface/en0/Link" => {
+                single("Active", CFBoolean::from(true).as_CFType())
+            }
+            "State:/Network/Interface/en0/IPv4" => single(
+                "Addresses",
+                CFArray::from_CFTypes(&[CFString::new("192.0.2.2")]).as_CFType(),
+            ),
+            "State:/Network/Interface/en0/IPv6" => single(
+                "Addresses",
+                CFArray::from_CFTypes(&[CFString::new(addr)]).as_CFType(),
+            ),
+            "State:/Network/Global/IPv4" if v4 => {
+                single("Router", CFString::new("192.0.2.1").as_CFType())
+            }
+            "State:/Network/Global/IPv6" if v6 => {
+                single("Router", CFString::new("fe80::1").as_CFType())
+            }
+            "State:/Network/Global/DNS" => {
+                single("ServerAddresses", CFString::new("dns").as_CFType())
+            }
+            _ => return None,
+        })
+    }
+
+    #[test]
+    fn local_addresses_without_default_routes_and_auxiliary_scans() {
+        let mut changes = WifiChanges::default();
+        let key = "State:/Network/Interface/en0/AirPort".to_owned();
+        let aux = AUXILIARY[0].to_owned();
+        let mut sample = |keys: &[String], busy, addr: &str, v4, v6| {
+            changes.metadata_only(keys, |k| {
+                if k == key {
+                    Some(wifi(b"x", 0, busy, "36"))
+                } else if AUXILIARY.contains(&k) {
+                    Some(single("AirPlay", CFBoolean::from(false).as_CFType()))
+                } else {
+                    network(k, addr, v4, v6)
+                }
+            })
+        };
+        let one = std::slice::from_ref(&key);
+        let aux_only = std::slice::from_ref(&aux);
+        assert!(!sample(aux_only, false, "a", true, false));
+        assert!(!sample(one, false, "a", true, false));
+        assert!(sample(one, true, "a", true, false));
+        assert!(sample(&[aux.clone(), key.clone()], true, "a", true, false));
+        assert!(sample(aux_only, false, "a", true, false));
+        assert!(!sample(aux_only, false, "b", true, false));
+        assert!(!sample(one, true, "b", true, true));
+        assert!(sample(one, true, "b", true, true));
+        assert!(!sample(one, false, "b", false, true));
+        assert!(sample(one, true, "b", false, true));
+        assert!(!sample(one, false, "b", false, false));
+        assert!(!sample(one, true, "b", false, false));
+        assert!(!sample(one, true, "b", true, false));
+        assert!(!sample(
+            &[aux.clone(), "State:/Network/Global/DNS".into()],
+            true,
+            "b",
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn auxiliary_notifications_need_an_unchanged_live_wifi_baseline() {
+        let mut changes = WifiChanges::default();
+        let key = "State:/Network/Interface/en0/AirPort".to_owned();
+        let primary = std::slice::from_ref(&key);
+        let mut sample = |keys: &[String], aux_identity: bool, live: bool| {
+            changes.metadata_only(keys, |k| match k {
+                k if k == key => live.then(|| wifi(b"active", 0, false, "36")),
+                k if AUXILIARY.contains(&k) && aux_identity => Some(wifi(b"other", 1, true, "40")),
+                k if AUXILIARY.contains(&k) => {
+                    Some(single("AirPlay", CFBoolean::from(false).as_CFType()))
+                }
+                _ => network(k, "a", true, false),
+            })
+        };
+        assert!(!sample(primary, false, true));
+        assert!(sample(primary, false, true));
+        for aux in AUXILIARY {
+            let batch = [key.clone(), aux.to_owned()];
+            assert!(sample(&batch, false, true));
+            assert!(!sample(&batch, true, true));
+            assert!(!sample(primary, false, true));
+            assert!(!sample(&batch[1..], false, false));
+            assert!(!sample(primary, false, true));
+        }
+        assert!(!sample(
+            &[key.clone(), "State:/Network/Interface/en2/AirPort".into()],
+            false,
+            true
+        ));
+        assert!(!sample(primary, false, true));
+    }
+
     #[test]
     fn only_proven_same_wifi_is_metadata() {
         let mut changes = WifiChanges::default();
         let key = "State:/Network/Interface/en0/AirPort".to_owned();
         let one = std::slice::from_ref(&key);
         let mut sample = |ssid: &[u8], ap, busy, channel: &str| {
-            changes.metadata_only(one, |_| Some(wifi(ssid, ap, busy, channel)))
+            changes.metadata_only(one, |k| {
+                if k == key {
+                    Some(wifi(ssid, ap, busy, channel))
+                } else {
+                    network(k, "a", true, false)
+                }
+            })
         };
         assert!(!sample(b"A", 1, true, "36"));
         assert!(sample(b"A", 1, false, "36"));

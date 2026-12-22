@@ -2529,7 +2529,9 @@ impl Orchestrator {
         let compiled = {
             let mut staged = compiled;
             if tun_provider::dns::supports_default_dns(&staged.compiled_json) {
-                guard_dns::install(&mut staged.compiled_json, &dns_file)?;
+                // Downloaded kernels lack the bundled per-session watchdog.
+                let limit_doh = discovery && kernel_rec.source != KernelSource::Bundled;
+                guard_dns::install(&mut staged.compiled_json, &dns_file, limit_doh)?;
             }
             staged
         };

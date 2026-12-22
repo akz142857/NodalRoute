@@ -61,6 +61,16 @@ pub(super) fn runtime_digest(path: &std::path::Path) -> RouteResult<String> {
     Ok(hex::encode(Sha256::digest(bytes)))
 }
 
+// Revision alone cannot detect an external edit or removal while the
+// orchestrator is running. Never silently replace the approved policy.
+pub(super) fn stored_policy_matches(
+    paths: &vault::VaultPaths,
+    expected: &ServiceRouteStore,
+) -> bool {
+    vault::load_json_or_default::<ServiceRouteStore>(&paths.service_routes_file)
+        .is_ok_and(|stored| stored == *expected)
+}
+
 impl AppliedServicePlan {
     pub(super) async fn verify(
         &self,
@@ -108,6 +118,10 @@ impl AppliedServicePlan {
         if actual_digest != self.runtime_sha256 {
             return false;
         }
+        self.verify_tun_tags(client).await
+    }
+
+    async fn verify_tun_tags(&self, client: &singbox_manager::ClashApiClient) -> bool {
         let Ok(proxies) = client.get_proxies().await else {
             return false;
         };
@@ -147,6 +161,13 @@ struct StagedPreview {
     created_at: Instant,
 }
 
+struct CompletedOp {
+    token: String,
+    revision: u64,
+    stage: String,
+    reloaded: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     pub store: ServiceRouteStore,
@@ -156,7 +177,7 @@ pub(crate) struct State {
     pub direct_close_warning: Option<String>,
     catalog_refs: HashMap<String, CatalogRefTarget>,
     pending_previews: HashMap<String, StagedPreview>,
-    completed_ops: HashMap<String, ServiceRouteApplyResult>,
+    completed_ops: HashMap<String, CompletedOp>,
     #[cfg(test)]
     pub(crate) kill_switch_override: Option<bool>,
 }
@@ -237,7 +258,7 @@ impl State {
     }
 
     pub fn is_blocked_for_tun_or_protection(&self) -> bool {
-        self.has_active_bindings() || self.recovery_required
+        self.has_active_bindings() || self.recovery_required || self.store.pending.is_some()
     }
 
     pub fn referencing_services(&self, profile_id: &str) -> Vec<ServiceRouteId> {
@@ -339,11 +360,24 @@ impl State {
         self.pending_previews.insert(token, preview);
     }
 
-    fn record_completed_op(&mut self, op_id: String, result: ServiceRouteApplyResult) {
+    fn record_completed_op(
+        &mut self,
+        op_id: String,
+        token: String,
+        result: &ServiceRouteApplyResult,
+    ) {
         if self.completed_ops.len() >= MAX_COMPLETED_OPS {
             self.completed_ops.clear();
         }
-        self.completed_ops.insert(op_id, result);
+        self.completed_ops.insert(
+            op_id,
+            CompletedOp {
+                token,
+                revision: result.status.store_revision,
+                stage: result.stage.clone(),
+                reloaded: result.reloaded,
+            },
+        );
     }
 }
 
@@ -453,6 +487,13 @@ pub(crate) fn ensure_tun_launch_compatible(data: &OrchestratorData) -> RouteResu
     if !cfg!(all(target_os = "macos", feature = "service-tun-preview")) {
         return ensure_tun_or_protection_compatible(data);
     }
+    if !stored_policy_matches(&data.paths, &data.service_routing.store) {
+        return Err(RouteError::new(
+            FailureStage::TunStart,
+            "已保存的服务策略发生变化，已取消启动 TUN。请重新打开应用核对策略。",
+        )
+        .with_code("protection_conflict"));
+    }
     if data.state.active_profile_id.is_none() || data.state.active_kernel_id.is_none() {
         return Err(RouteError::new(
             FailureStage::TunStart,
@@ -520,7 +561,7 @@ pub(crate) fn ensure_tun_or_protection_compatible(data: &OrchestratorData) -> Ro
     if !data.service_routing.is_blocked_for_tun_or_protection() {
         return Ok(());
     }
-    if data.service_routing.recovery_required {
+    if data.service_routing.recovery_required || data.service_routing.store.pending.is_some() {
         return Err(RouteError::new(
             FailureStage::TunStart,
             "服务路由存在未完成的恢复记录，请先在「出口保护」完成对账或恢复后再切换 TUN / 全机保护。",
@@ -1594,24 +1635,15 @@ impl Orchestrator {
 
         let _op = self.op_lock.lock().await;
 
-        // Idempotency check: repeated op_id returns already committed result.
-        if let Some(prev) = self
-            .data
-            .read()
-            .await
-            .service_routing
-            .completed_ops
-            .get(&op_id)
-        {
-            return Ok(prev.clone());
-        }
-
         // Validate token, protection/TUN state, recovery state, and snapshot freshness under op_lock.
         let (next_store, active_running_pid, paths, should_revoke_lease) = {
             let mut data = self.data.write().await;
             data.service_routing.prune_expired_previews();
 
-            if data.service_routing.recovery_required {
+            if data.service_routing.recovery_required
+                || data.service_routing.store.pending.is_some()
+            {
+                data.service_routing.pending_previews.clear();
                 return Err(RouteError::new(
                     FailureStage::SchemaGuard,
                     data.service_routing
@@ -1623,8 +1655,35 @@ impl Orchestrator {
             }
 
             if let Some(reason) = protection_conflict_for_service_route(&data) {
+                data.service_routing.pending_previews.clear();
                 return Err(RouteError::new(FailureStage::TunStart, reason)
                     .with_code("protection_conflict"));
+            }
+
+            if !stored_policy_matches(&data.paths, &data.service_routing.store) {
+                data.service_routing.pending_previews.clear();
+                return Err(RouteError::new(
+                    FailureStage::SchemaGuard,
+                    "已保存的服务策略发生变化，请重新打开应用核对策略。",
+                )
+                .with_code("stale_preview"));
+            }
+
+            // A retry must identify the same approval. Never replay a cached
+            // snapshot across a policy revision or a change in protection.
+            if let Some(prev) = data.service_routing.completed_ops.get(&op_id) {
+                if prev.token != token || prev.revision != data.service_routing.store.revision {
+                    return Err(RouteError::new(
+                        FailureStage::SchemaGuard,
+                        "操作对应的预览或服务策略已变更，请重新预览。",
+                    )
+                    .with_code("stale_preview"));
+                }
+                return Ok(ServiceRouteApplyResult {
+                    stage: prev.stage.clone(),
+                    reloaded: prev.reloaded,
+                    status: build_status_from_data(&data, None),
+                });
             }
 
             let staged = data
@@ -1721,7 +1780,7 @@ impl Orchestrator {
                     status,
                 };
                 data.service_routing
-                    .record_completed_op(op_id.clone(), result.clone());
+                    .record_completed_op(op_id, token, &result);
                 return Ok(result);
             }
 
@@ -1809,10 +1868,12 @@ impl Orchestrator {
                 return Err(RouteError::new(FailureStage::TunStart, reason)
                     .with_code("protection_conflict"));
             }
-            if data.active_kernel.as_ref().map(|k| &k.profile_id) != active_running_pid.as_ref() {
+            if !stored_policy_matches(&data.paths, &data.service_routing.store)
+                || data.active_kernel.as_ref().map(|k| &k.profile_id) != active_running_pid.as_ref()
+            {
                 return Err(RouteError::new(
                     FailureStage::KernelSpawn,
-                    "内核状态已变化，请重新预览。",
+                    "服务策略或内核状态已变化，请重新预览。",
                 )
                 .with_code("stale_preview"));
             }
@@ -1837,7 +1898,7 @@ impl Orchestrator {
                 status,
             };
             data.service_routing
-                .record_completed_op(op_id, result.clone());
+                .record_completed_op(op_id, token, &result);
             return Ok(result);
         };
 
@@ -1898,7 +1959,7 @@ impl Orchestrator {
                     status,
                 };
                 data.service_routing
-                    .record_completed_op(op_id, result.clone());
+                    .record_completed_op(op_id, token, &result);
                 Ok(result)
             }
             Err(err) => {
@@ -1939,7 +2000,7 @@ impl Orchestrator {
             routing_mode,
             status,
             client,
-            plan_tags,
+            plan,
             epoch,
         ) = {
             let data = self.data.read().await;
@@ -1958,11 +2019,7 @@ impl Orchestrator {
                 } else {
                     data.active_kernel.as_ref().map(|k| k.api_client.clone())
                 },
-                data.service_routing
-                    .applied_plan
-                    .as_ref()
-                    .map(|p| p.service_outbound_tags.clone())
-                    .unwrap_or_default(),
+                data.service_routing.applied_plan.clone(),
                 data.eval_route,
             )
         };
@@ -1975,9 +2032,39 @@ impl Orchestrator {
 
         let probe_hosts = service_probe_hosts(service);
 
+        // A TUN can reuse a base tag even when the ordinary proxy compiler
+        // would mint a private tag. Simulate the exact verified runtime bytes.
+        let tun_plan = plan.as_ref().filter(|p| p.owner == AppliedPlanOwner::Tun);
+        let tun_doc = if let Some(plan) = tun_plan {
+            let stale = || {
+                RouteError::new(
+                    FailureStage::ApiProbe,
+                    "当前 TUN 的配置、模式或服务出口无法核实，请在概览查看保护状态。",
+                )
+                .with_code("protection_conflict")
+            };
+            let client = client.as_ref().ok_or_else(stale)?;
+            paths.validate_profile(&plan.profile_id)?;
+            let path = paths.run_dir.join(format!("{}.tun.json", plan.profile_id));
+            vault::reject_symlink(&path)?;
+            let bytes = std::fs::read(&path).map_err(|_| stale())?;
+            if plan.store_revision != store.revision
+                || !stored_policy_matches(&paths, &store)
+                || active_profile_id.as_ref() != Some(&plan.profile_id)
+                || hex::encode(Sha256::digest(&bytes)) != plan.runtime_sha256
+                || super::exit_protection::Plan::live_mode(client).await != Some(routing_mode)
+                || !plan.verify_tun_tags(client).await
+            {
+                return Err(stale());
+            }
+            Some(serde_json::from_slice(&bytes).map_err(|_| stale())?)
+        } else {
+            None
+        };
         let predictions = tokio::task::spawn_blocking(move || {
             let mut results = Vec::new();
-            let compiled = active_profile_id.as_ref().and_then(|pid| {
+            let compiled = tun_doc.or_else(|| {
+                let pid = active_profile_id.as_ref()?;
                 let meta = profiles.iter().find(|p| &p.id == pid)?;
                 paths.validate_profile(pid).ok()?;
                 let raw = std::fs::read_to_string(paths.profile_raw_path(pid)).ok()?;
@@ -1995,33 +2082,20 @@ impl Orchestrator {
                     &paths, &profiles, &overrides, &settings, &base, &store, "verify",
                 )
                 .ok()
+                .map(|c| c.output.compiled_json)
             });
+            let predict = compiled.as_ref().map(singbox_compiler::rule_lab::predictor);
             for &host in probe_hosts {
-                if let Some(ref c) = compiled {
+                if let Some(ref predict) = predict {
                     let input = RuleLabInput {
                         target: host.to_string(),
                         port: Some(443),
                         network: "tcp".to_string(),
                         process_name: None,
                     };
-                    let r = singbox_compiler::rule_lab::simulate_rule_lab_in_mode(
-                        &c.output.compiled_json,
-                        &c.output.provenance,
-                        &input,
-                        RoutingMode::Rule,
-                    );
-                    let g = singbox_compiler::rule_lab::simulate_rule_lab_in_mode(
-                        &c.output.compiled_json,
-                        &c.output.provenance,
-                        &input,
-                        RoutingMode::Global,
-                    );
-                    let d = singbox_compiler::rule_lab::simulate_rule_lab_in_mode(
-                        &c.output.compiled_json,
-                        &c.output.provenance,
-                        &input,
-                        RoutingMode::Direct,
-                    );
+                    let r = predict(&input, RoutingMode::Rule);
+                    let g = predict(&input, RoutingMode::Global);
+                    let d = predict(&input, RoutingMode::Direct);
                     results.push((
                         host.to_string(),
                         r.final_outbound,
@@ -2053,13 +2127,22 @@ impl Orchestrator {
             Vec::new()
         };
 
-        if self.data.read().await.eval_route != epoch {
+        let data = self.data.read().await;
+        if data.eval_route != epoch
+            || data.service_routing.store.revision != status.store_revision
+            || data.snapshot.routing_mode != routing_mode
+            || (tun_plan.is_some() && !data.tun_service_plan_active())
+        {
             return Err(
                 RouteError::new(FailureStage::ApiProbe, "线路已变化，请重新检测。")
                     .with_code("stale_preview"),
             );
         }
-        let expected_tag = plan_tags.get(&service).map(String::as_str);
+        drop(data);
+        let expected_tag = plan
+            .as_ref()
+            .and_then(|p| p.service_outbound_tags.get(&service))
+            .map(String::as_str);
         let mut hosts = Vec::new();
         for (host, pred_r, pred_g, pred_d) in predictions {
             let matching: Vec<_> = live_conns

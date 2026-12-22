@@ -4,6 +4,7 @@ export const english = {
   "直连期间阻止 {0} 项服务": "{0} services blocked in Direct mode",
   "{0} 项服务例外 · 直连时将阻止": "{0} service exceptions · Blocked in Direct mode",
   "仅可预览": "Preview only",
+  "当前保护下只能预览，原保护与线路保持不变。": "Protection is active. You can preview changes. Your current protection and route remain unchanged.",
   "已选策略": "Selected policy",
   "加载更多节点": "Load more nodes",
   "当前策略的连接记录": "Connections under current policy",

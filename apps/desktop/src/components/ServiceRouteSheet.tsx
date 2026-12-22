@@ -39,6 +39,7 @@ export function ServiceRouteSheet({ open, item, status, hideIp = false, onClose,
   const [verifying, setVerifying] = useState(false);
   const previewSeq = useRef(0);
   const listSeq = useRef(0);
+  const verifySeq = useRef(0);
 
   const loadCandidates = useCallback(async (searchText: string, offset: number | null = null) => {
     const seq = ++listSeq.current;
@@ -66,10 +67,14 @@ export function ServiceRouteSheet({ open, item, status, hideIp = false, onClose,
     if (!open) return;
     setSelectedAction(null);
     setPreview(null);
+    setLoadingPreview(false);
     setVerification(null);
+    setVerifying(false);
     setError("");
-    setQuery("");
-  }, [open, item.service, loadCandidates]);
+    return () => { ++previewSeq.current; ++verifySeq.current; };
+  }, [open, item.service, item.execution_state, status.store_revision, status.routing_mode,
+    status.active_profile_id, status.kernel_running, status.tun_active, status.kill_switch_active,
+    status.protection_blocked, status.recovery_required, status.pending_recovery]);
 
   useEffect(() => {
     if (!open || composing) return;
@@ -101,6 +106,8 @@ export function ServiceRouteSheet({ open, item, status, hideIp = false, onClose,
   }, [item.service]);
 
   const previewOnly = status.protection_blocked || preview?.blocker_code === "protection_conflict";
+  const protectionReason = status.protection_reason ?? preview?.blocker_message
+    ?? tr("当前保护下只能预览，原保护与线路保持不变。");
   const handleApply = async () => {
     if (!preview?.token || applying || composing || loadingPreview || previewOnly) return;
     setApplying(true);
@@ -117,6 +124,8 @@ export function ServiceRouteSheet({ open, item, status, hideIp = false, onClose,
       onApplied(res.status, notice);
       onClose();
     } catch (err) {
+      setPreview(null);
+      setSelectedAction(null);
       setError(formatError(err));
     } finally {
       setApplying(false);
@@ -125,14 +134,17 @@ export function ServiceRouteSheet({ open, item, status, hideIp = false, onClose,
 
   const handleVerify = async () => {
     if (verifying) return;
+    const seq = ++verifySeq.current;
     setVerifying(true);
+    setVerification(null);
     setError("");
     try {
-      setVerification(await api.verifyServiceRoute(item.service));
+      const result = await api.verifyServiceRoute(item.service);
+      if (seq === verifySeq.current) setVerification(result);
     } catch (err) {
-      setError(formatError(err));
+      if (seq === verifySeq.current) setError(formatError(err));
     } finally {
-      setVerifying(false);
+      if (seq === verifySeq.current) setVerifying(false);
     }
   };
 
@@ -257,10 +269,10 @@ export function ServiceRouteSheet({ open, item, status, hideIp = false, onClose,
       }
     >
       <div className="space-y-4 text-[12.5px]">
-        {status.protection_blocked && status.protection_reason && (
+        {previewOnly && (
           <div className="flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-800 dark:text-amber-200">
             <ShieldAlert size={15} className="mt-0.5 shrink-0" />
-            <span>{status.protection_reason}</span>
+            <span>{protectionReason}</span>
           </div>
         )}
 
@@ -384,7 +396,7 @@ export function ServiceRouteSheet({ open, item, status, hideIp = false, onClose,
                 </ul>
               </details>
             )}
-            {preview.blocker_code && !previewOnly && (
+            {preview.blocker_code && preview.blocker_code !== "protection_conflict" && (
               <div role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-2 text-[11.5px] text-red-700 dark:text-red-300">
                 {preview.blocker_message ?? preview.conflicts.join("；")}
               </div>

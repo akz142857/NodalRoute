@@ -27,6 +27,16 @@ impl ServiceProof {
     // A normal kernel, a recovered legacy TUN and a saved intent are not proof
     // of what launchd is serving. Only our verified cold start can arm.
     pub(super) fn read(data: &OrchestratorData) -> RouteResult<Option<Self>> {
+        Self::read_plan(data, false)
+    }
+
+    // Only the watcher may retry after a PID mismatch. This proof is not
+    // sufficient to adopt: the new PID and interface must also match live PF.
+    pub(super) fn replacement(data: &OrchestratorData) -> RouteResult<Option<Self>> {
+        Self::read_plan(data, true)
+    }
+
+    fn read_plan(data: &OrchestratorData, replacing: bool) -> RouteResult<Option<Self>> {
         let state = &data.service_routing;
         if state.recovery_required || state.store.pending.is_some() {
             return Err(stale());
@@ -48,13 +58,16 @@ impl ServiceProof {
             return Err(stale());
         };
         let plan = state.applied_plan.as_ref().ok_or_else(stale)?;
+        let retry_identity = replacing && data.snapshot.tun_issue == Some(TunIssue::Identity);
+        if !retry_identity && (data.snapshot.tun_issue.is_some() || !data.snapshot.tun_proxy_ready)
+        {
+            return Err(stale());
+        }
         if !cfg!(feature = "service-tun-preview")
             || provider != "launchd-singbox-tun"
             || data.exit.owned_tun_pid != Some(*pid)
             || data.exit.tun_unverified
             || data.exit.uncertain
-            || data.snapshot.tun_issue.is_some()
-            || !data.snapshot.tun_proxy_ready
             || data.snapshot.routing_mode != RoutingMode::Global
             || data.active_kernel.is_some()
             || data.exit.tun.is_none()
@@ -69,6 +82,9 @@ impl ServiceProof {
                 })
                 .eq(plan.service_outbound_tags.keys())
         {
+            return Err(stale());
+        }
+        if !service_routing::stored_policy_matches(&data.paths, &state.store) {
             return Err(stale());
         }
         data.paths.validate_profile(profile)?;

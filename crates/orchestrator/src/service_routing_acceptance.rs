@@ -22,6 +22,7 @@ async fn block_preview(app: &Orchestrator) -> core_model::ServiceRoutePreview {
 async fn service_routing_preview_cannot_outlive_protection_change() {
     let (_tmp, paths, app) = open();
     app.data.write().await.service_routing.kill_switch_override = Some(false);
+    let initial_mode = app.data.read().await.snapshot.routing_mode;
     let token = block_preview(&app).await.token.unwrap();
     let active = TunState::Active {
         interface_name: "utun-test".into(),
@@ -75,6 +76,58 @@ async fn service_routing_preview_cannot_outlive_protection_change() {
             serde_json::to_value(&app.data.read().await.snapshot).unwrap()
         );
     }
+    {
+        let mut data = app.data.write().await;
+        data.snapshot.tun = TunState::Disabled;
+        data.snapshot.routing_mode = initial_mode;
+        data.service_routing.kill_switch_override = Some(false);
+    }
+    let err = app
+        .apply_service_route(token, "delayed".into(), true)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code.as_deref(), Some("stale_preview"));
+    assert!(!paths.service_routes_file.exists());
+}
+
+#[tokio::test]
+async fn service_routing_retry_requires_same_preview_and_current_protection() {
+    let (_tmp, paths, app) = open();
+    app.data.write().await.service_routing.kill_switch_override = Some(false);
+    let token = block_preview(&app).await.token.unwrap();
+    let apply = |token| app.apply_service_route(token, "same-op".into(), true);
+    let first = apply(token.clone()).await.unwrap();
+    let original = fs::read(&paths.service_routes_file).unwrap();
+    assert_eq!(apply(token.clone()).await.unwrap().stage, first.stage);
+    let other = block_preview(&app).await.token.unwrap();
+    assert_eq!(
+        apply(other).await.unwrap_err().code.as_deref(),
+        Some("stale_preview")
+    );
+    app.data.write().await.service_routing.kill_switch_override = Some(true);
+    assert_eq!(
+        apply(token).await.unwrap_err().code.as_deref(),
+        Some("protection_conflict")
+    );
+    assert_eq!(fs::read(paths.service_routes_file).unwrap(), original);
+}
+
+#[tokio::test]
+async fn service_routing_apply_never_overwrites_external_change() {
+    let (_tmp, paths, app) = open();
+    app.data.write().await.service_routing.kill_switch_override = Some(false);
+    let token = block_preview(&app).await.token.unwrap();
+    fs::write(&paths.service_routes_file, b"{incomplete").unwrap();
+    let err = app
+        .apply_service_route(token, "changed".into(), true)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code.as_deref(), Some("stale_preview"));
+    assert_eq!(
+        fs::read(&paths.service_routes_file).unwrap(),
+        b"{incomplete"
+    );
+    assert!(!app.data.read().await.service_routing.has_active_bindings());
 }
 
 #[cfg(target_os = "macos")]
@@ -303,6 +356,10 @@ async fn service_routing_startup_leaves_unverified_tun_and_proxy_ledger_alone() 
         (None, vec![], true),
     ] {
         let other = Orchestrator::open_with_paths(paths.clone()).unwrap();
+        let resume = paths.root.join("launch-session.json");
+        let update = paths.root.join("update-session.json");
+        fs::write(&resume, b"null").unwrap();
+        fs::write(&update, b"null").unwrap();
         other
             .data
             .write()
@@ -325,6 +382,7 @@ async fn service_routing_startup_leaves_unverified_tun_and_proxy_ledger_alone() 
             Some("protection_conflict")
         );
         assert!(!status.kernel_ready && !status.tun_proxy_ready);
+        assert!(!resume.exists() && !update.exists());
         assert!(!paths.recovery_ledger.exists());
         assert_eq!(fs::read(&paths.service_routes_file).unwrap(), before);
     }

@@ -7,6 +7,30 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::{Duration, sleep, timeout};
 
 impl OrchestratorData {
+    // The service store or even the source profile can disappear while
+    // launchd is still serving its config. Check before touching the ledger.
+    pub(super) fn has_saved_service_tun(&self) -> bool {
+        let Ok(entries) = std::fs::read_dir(&self.paths.run_dir) else {
+            return false;
+        };
+        entries
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tun.json"))
+            .filter_map(|entry| {
+                let path = entry.path();
+                let meta = path.symlink_metadata().ok()?;
+                if !meta.is_file() || vault::unsafe_link(&meta) {
+                    return None;
+                }
+                #[cfg(unix)]
+                if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+                    return None;
+                }
+                vault::load_json_or_default::<Value>(&path).ok()
+            })
+            .any(|doc| singbox_compiler::service_routing::contains_service_plan(&doc))
+    }
+
     pub(super) fn automatic_tun_stop_pid(&self) -> Option<u32> {
         match self.snapshot.tun {
             TunState::Active {
@@ -384,35 +408,12 @@ impl Orchestrator {
     #[cfg(target_os = "macos")]
     async fn adopt_protected_tun(&self, old: &TunState, client: &ClashApiClient, port: u16) -> bool {
         let _op = self.op_lock.lock().await;
-        let (paths, sr_proof) = {
+        {
             let data = self.data.read().await;
-            if data.snapshot.tun != *old
-                || data.exit.tun_unverified
-                || data.service_routing.recovery_required
-            {
+            if data.snapshot.tun != *old || data.exit.tun_unverified || data.exit.tun.is_none() {
                 return false;
             }
-            let Some(plan) = data.exit.tun.as_ref() else { return false };
-            let sr_proof = if data.service_routing.has_active_bindings() {
-                let TunState::Active {
-                    profile_id: Some(profile_id),
-                    ..
-                } = &data.snapshot.tun
-                else {
-                    return false;
-                };
-                if !data.service_routing.has_verified_tun_plan(profile_id) {
-                    return false;
-                }
-                let Some(applied) = data.service_routing.applied_plan.clone() else {
-                    return false;
-                };
-                Some((applied, data.paths.run_dir.join(format!("{profile_id}.tun.json"))))
-            } else {
-                None
-            };
-            (plan.link_paths.clone(), sr_proof)
-        };
+        }
         let status = self.tun_status().await;
         let (Some(pid), [iface]) = (status.running_pid, status.active_utun.as_slice()) else {
             return false;
@@ -421,30 +422,19 @@ impl Orchestrator {
             return false;
         }
         let Ok(proxies) = client.get_proxies().await else { return false };
-        if let Some((applied, cfg_path)) = &sr_proof {
-            let digest_ok = service_routing::runtime_digest(cfg_path)
-                .ok()
-                .as_deref()
-                == Some(applied.runtime_sha256.as_str());
-            let tags_ok = applied
-                .service_outbound_tags
-                .values()
-                .all(|tag| proxies.nodes.contains_key(tag));
-            let Some(policy) = tun_provider::protection::policy() else {
-                return false;
-            };
-            if !digest_ok || !tags_ok || self.check_service_scope(&policy, &paths, &proxies).await.is_err() {
-                return false;
-            }
-        }
-        if !protection::binding_matches(iface, pid, &paths, proxies) {
-            return false;
-        }
         let Ok(fresh) = ClashApiClient::new(client.base_url().trim_start_matches("http://"), client.secret()) else {
             return false;
         };
         let mut data = self.data.write().await;
-        if data.snapshot.tun != *old { return false; }
+        let Some(plan) = data.exit.tun.as_ref() else {
+            return false;
+        };
+        if data.snapshot.tun != *old
+            || data.exit.tun_unverified
+            || !protection::binding_matches(&data, iface, pid, &plan.link_paths, proxies)
+        {
+            return false;
+        }
         if let TunState::Active { interface_name, pid: current, .. } = &mut data.snapshot.tun {
             interface_name.clone_from(iface);
             *current = Some(pid);

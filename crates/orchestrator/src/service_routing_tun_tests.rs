@@ -560,7 +560,7 @@ async fn tun_restart_refuses_unproven_residual_takeover_fail_closed() {
 #[cfg(feature = "service-tun-preview")]
 #[tokio::test]
 async fn tun_admission_guards_reject_unsafe_states_and_keep_protection_guard_intact() {
-    let (dir, _paths, orch, _prof_a, prof_b) = setup_tun_test_env().await;
+    let (dir, paths, orch, _prof_a, prof_b) = setup_tun_test_env().await;
     prebind_claude_and_block_openai(&orch, &prof_b).await;
 
     // 1. Existing `ensure_tun_or_protection_compatible` remains untouched for `protection.rs`.
@@ -571,6 +571,20 @@ async fn tun_admission_guards_reject_unsafe_states_and_keep_protection_guard_int
     // 2. Independent `ensure_tun_launch_compatible` admits clean macOS pre-bound cold start,
     //    and rejects every unsafe state fail-closed.
     service_routing::ensure_tun_launch_compatible(&*orch.data.read().await).unwrap();
+
+    // A matching revision does not authorize an externally edited store.
+    let approved = orch.data.read().await.service_routing.store.clone();
+    let mut edited = approved.clone();
+    edited.bindings.clear();
+    vault::save_json_atomic(&paths.service_routes_file, &edited).unwrap();
+    assert_eq!(
+        service_routing::ensure_tun_launch_compatible(&*orch.data.read().await)
+            .unwrap_err()
+            .code
+            .as_deref(),
+        Some("protection_conflict")
+    );
+    vault::save_json_atomic(&paths.service_routes_file, &approved).unwrap();
 
     // Kill Switch active -> protection_conflict.
     orch.data.write().await.service_routing.kill_switch_override = Some(true);

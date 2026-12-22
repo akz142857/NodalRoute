@@ -228,14 +228,30 @@ fn member(policy: &Policy, paths: &LinkPaths, tag: &str) -> bool {
         .is_some_and(|peer| policy.members.contains(&identity(tag, peer)))
 }
 
+#[cfg(all(test, feature = "service-tun-preview"))]
+pub(super) fn replacement_plan_valid(data: &OrchestratorData) -> bool {
+    matches!(ServiceProof::replacement(data), Ok(Some(_)))
+}
+
 pub(super) fn binding_matches(
+    data: &OrchestratorData,
     iface: &str,
     pid: u32,
     paths: &LinkPaths,
     snapshot: ProxiesSnapshot,
 ) -> bool {
+    let Ok(proof) = ServiceProof::replacement(data) else {
+        return false;
+    };
     if let Some(policy) = pf::policy() {
-        return pf::verified(iface, pid) && !pf::blocked() && allowed(&policy, paths, &snapshot);
+        let in_scope = match proof {
+            Some(proof) => proof.check(&policy, paths, &snapshot).is_ok(),
+            None => allowed(&policy, paths, &snapshot),
+        };
+        return in_scope && pf::verified(iface, pid) && !pf::blocked();
+    }
+    if proof.is_some() {
+        return false;
     }
     // Recover a session armed by an older build only on an exact single-peer match.
     let Some(peer) = paths.global_peer(snapshot) else {

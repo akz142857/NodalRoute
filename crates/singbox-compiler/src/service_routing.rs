@@ -1547,7 +1547,15 @@ fn apply_service_routes_inner(
 /// Both still contain the compiler's exact unconditional reject fallback.
 pub fn contains_service_plan(doc: &Value) -> bool {
     let rules = doc.pointer("/route/rules").and_then(Value::as_array);
-    if check_no_internal_prefix_in_value(&doc["outbounds"])
+    // Inspect routing references only. A password or a host beginning
+    // with the private prefix says nothing about the loaded policy.
+    if doc["outbounds"].as_array().is_some_and(|nodes| {
+        nodes.iter().any(|node| {
+            ["tag", "detour", "outbounds", "default"]
+                .iter()
+                .any(|key| check_no_internal_prefix_in_value(&node[*key]))
+        })
+    }) || check_no_internal_prefix_in_value(&doc["route"]["final"])
         || rules.is_some_and(|r| r.iter().any(check_no_internal_prefix_in_value))
     {
         return true;
@@ -1728,6 +1736,18 @@ pub fn verify_tun_runtime_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_plan_detection_ignores_credentials_but_checks_routing_references() {
+        let mut doc = json!({"outbounds":[{"tag":"A", "password":"__nr_svc_private"}],
+            "route":{"rules":[],"final":"A"}});
+        assert!(!contains_service_plan(&doc));
+        doc["outbounds"][0]["detour"] = json!("__nr_svc_orphan");
+        assert!(contains_service_plan(&doc));
+        doc["outbounds"][0]["detour"] = Value::Null;
+        doc["route"]["final"] = json!("__nr_svc_orphan");
+        assert!(contains_service_plan(&doc));
+    }
     use core_model::{AppRouteAction, AppRouteRule, RoutingMode, RuleLabInput};
 
     fn sample_profile_a() -> String {

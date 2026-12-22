@@ -96,7 +96,8 @@ export default function ExitProtectionPage({ visible, protection, snapshot, hide
     void refreshServiceRoutes();
     return () => { ++routeRequest.current; };
   }, [visible, refreshServiceRoutes, snapshot.instance_id, snapshot.routing_mode,
-    snapshot.service_route_count, snapshot.kernel_ready, snapshot.tun.status, status?.route]);
+    snapshot.service_route_count, snapshot.active_profile_id, snapshot.kernel_ready,
+    snapshot.tun.status, snapshot.tun_issue, snapshot.tun_proxy_ready, status?.route]);
 
   const runRecovery = async (action: ServiceRouteRecoveryAction) => {
     if (!routeStatus || recovering) return;

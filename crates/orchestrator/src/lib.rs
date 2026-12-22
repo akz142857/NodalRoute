@@ -754,9 +754,13 @@ impl Orchestrator {
             let unresolved_tun = tun_status.as_ref().is_none_or(|state| {
                 state.running_pid.is_some() || !state.active_utun.is_empty()
             });
-            if data.service_routing.is_blocked_for_tun_or_protection()
-                && (unresolved_tun || data.service_routing.kill_switch_active())
+            if (unresolved_tun || data.service_routing.kill_switch_active())
+                && (data.service_routing.is_blocked_for_tun_or_protection()
+                    || data.has_saved_service_tun())
             {
+                // A blocked launch must not replay these requests on a later boot.
+                let _ = launch::take_session(&data);
+                let _ = app_update::take_session(&data);
                 if unresolved_tun {
                     data.snapshot.tun = TunState::ResidualDetected {
                         detail: "已检测到未核实的 TUN 会话，服务路由未接管。".into(),
@@ -2571,7 +2575,8 @@ impl Orchestrator {
                 || data.service_routing.recovery_required
                 || data.service_routing.store.pending.is_some()
                 || data.service_routing.kill_switch_active()
-                || data.service_routing.store.revision != effective_service_store.revision
+                || data.service_routing.store != effective_service_store
+                || !service_routing::stored_policy_matches(&paths, &effective_service_store)
                 || data.state.settings.allow_lan
             {
                 return Err(discard(
@@ -2611,6 +2616,7 @@ impl Orchestrator {
             check_mixed_port(mixed_port, allow_lan)?;
             if let Some(meta) = &applied_service_plan
                 && (self.data.read().await.service_routing.kill_switch_active()
+                    || !service_routing::stored_policy_matches(&paths, &effective_service_store)
                     || meta.runtime_sha256 != service_routing::runtime_digest(&launch_path)?)
             {
                 return Err(RouteError::new(FailureStage::TunStart,

@@ -33,6 +33,68 @@ async fn automatic_shutdown_requires_ownership_of_current_tun() {
 #[derive(Default)]
 struct Services(StdMutex<NetworkServiceProxy>);
 
+#[tokio::test]
+async fn orphan_service_tun_preserves_proxy_lease_and_consumes_resume_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = VaultPaths::from_root(dir.path().into()).unwrap();
+    let mut app = Orchestrator::open_with_paths(paths.clone()).unwrap();
+    app.data.write().await.service_routing.kill_switch_override = Some(false);
+    let services = Arc::new(Services(StdMutex::new(NetworkServiceProxy {
+        service_id: "test".into(),
+        service_name: "Wi-Fi".into(),
+        is_active: true,
+        ..Default::default()
+    })));
+    app.proxy_backend = services.clone();
+    let profile = app
+        .import_profile_text(
+            "test".into(),
+            json!({"outbounds":[{"type":"direct","tag":"direct"}]}).to_string(),
+            None,
+        )
+        .await
+        .unwrap();
+    let cfg = paths.run_dir.join(format!("{}.tun.json", profile.id));
+    vault::save_json_atomic(
+        &cfg,
+        &json!({
+            "outbounds":[{"type":"http","tag":"__nr_svc_claude_0123456789ab"}]
+        }),
+    )
+    .unwrap();
+    assert!(!paths.service_routes_file.exists());
+    SystemProxyController::new(services.clone())
+        .enable_system_proxy(&paths.recovery_ledger, &["Wi-Fi".into()], 7891)
+        .unwrap();
+    let lease = std::fs::read(&paths.recovery_ledger).unwrap();
+    let proxy = services.0.lock().unwrap().clone();
+    let resume = paths.root.join("launch-session.json");
+    let update = paths.root.join("update-session.json");
+    for pid in [Some(41), None] {
+        vault::save_json_atomic(&resume, &json!(null)).unwrap();
+        vault::save_json_atomic(&update, &json!(null)).unwrap();
+        let snap = app
+            .initialize_with_tun(move || TunComponentStatus {
+                provider: "fixture".into(),
+                installed: true,
+                plist_path: String::new(),
+                running_pid: pid,
+                active_utun: vec!["utun-test".into()],
+                verified_binary_path: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(*services.0.lock().unwrap(), proxy);
+        assert_eq!(std::fs::read(&paths.recovery_ledger).unwrap(), lease);
+        assert!(matches!(snap.tun, TunState::ResidualDetected { .. }));
+        assert_eq!(
+            snap.last_error.unwrap().code.as_deref(),
+            Some("protection_conflict")
+        );
+        assert!(!resume.exists() && !update.exists());
+    }
+}
+
 impl SystemProxyBackend for Services {
     fn list_services(&self) -> RouteResult<Vec<NetworkServiceProxy>> {
         Ok(vec![self.0.lock().unwrap().clone()])
@@ -1344,10 +1406,40 @@ async fn service_tun_real_core_handoff_scope_and_drift() {
     assert_eq!(same["count"], 1);
     assert_eq!(same["node"], "B");
     assert_ne!(same["stamp"], preview["stamp"]);
+    // A delayed watcher heartbeat can leave the old identity degraded.
+    // Rechecking the plan must never make ordinary arm/preview admissible.
+    {
+        let mut data = app.data.write().await;
+        data.snapshot.tun_issue = Some(TunIssue::Identity);
+        app.publish_locked(&mut data);
+        assert!(!data.snapshot.tun_proxy_ready);
+        assert!(protection::replacement_plan_valid(&data));
+        data.snapshot.tun_issue = Some(TunIssue::Unresponsive);
+        assert!(!protection::replacement_plan_valid(&data));
+        data.snapshot.tun_issue = Some(TunIssue::Identity);
+    }
+    assert!(app.protection_preview(opts.clone()).await.is_err());
+    {
+        let mut data = app.data.write().await;
+        data.snapshot.tun_issue = None;
+        app.publish_locked(&mut data);
+    }
+    std::fs::write(&paths.service_routes_file, b"{}").unwrap();
+    assert!(app.protection_preview(opts.clone()).await.is_err());
+    std::fs::write(&paths.service_routes_file, &intent).unwrap();
+    assert!(app.protection_preview(opts.clone()).await.is_ok());
+    let evidence = app.verify_service_route(Claude).await.unwrap();
+    assert!(
+        evidence
+            .hosts
+            .iter()
+            .any(|host| host.host == "api.anthropic.com" && host.predicted_global_outbound == "B")
+    );
     let original = std::fs::read(&cfg).unwrap();
     let mut tampered = original.clone();
     tampered.push(b' ');
     std::fs::write(&cfg, tampered).unwrap();
+    assert!(app.verify_service_route(Claude).await.is_err());
     assert!(app.protection_preview(opts.clone()).await.is_err());
     std::fs::write(&cfg, original).unwrap();
     app.data.write().await.service_routing.store.revision += 1;

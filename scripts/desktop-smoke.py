@@ -136,6 +136,7 @@ window.__TAURI_INTERNALS__ = {
         return {service:arg.service,token:window.srGuard?null:"test",before_summary:"沿用原分流",
           after_summary:"Same · Sub B",path_preview:"本机 → Same → "+arg.service,
           overridden_rules:[],reload_required:snap.kernel_ready,offline_save_only:!snap.kernel_ready,
+          blocker_code:window.srGuard?"protection_conflict":null,
           blocker_message:window.srGuard?"只能预览，原保护与线路保持不变。":null};
       case "apply_service_route":
         if (window.srGuard || arg.token!=="test") throw Error("invalid preview");
@@ -827,8 +828,15 @@ def check_tun_controls(page):
     assert line.get_attribute("d").count("C") == segments
     for height in (890, 920, 840):
         page.set_viewport_size({"width":1080, "height":height})
+        # An active TUN can add status rows. The toggles must stay visible
+        # initially and the bottom gutter must be reachable by scrolling.
+        expect(tun).to_be_in_viewport(ratio=1)
+        expect(proxy).to_be_in_viewport(ratio=1)
         margins = page.locator(".overview-scroll").evaluate("""el => {
+          const start = el.scrollTop;
+          el.scrollTop = el.scrollHeight;
           const outer=el.getBoundingClientRect(), inner=el.querySelector(".overview-content").getBoundingClientRect();
+          el.scrollTop = start;
           return [inner.left-outer.left, outer.right-inner.right, outer.bottom-inner.bottom];
         }""")
         assert all(abs(m - 24) < 1 for m in margins), (height, margins)
@@ -964,20 +972,23 @@ def check_service_guard(page, capture):
 
 def check_service_routing(page, capture):
     page.set_viewport_size({"width": 880, "height": 600})
-    for protected in (True, False):
+    for protected, guard_changed in ((True, False), (False, True), (False, False)):
         page.goto("https://app.test/")
         page.evaluate("(guard) => window.srGuard=guard", protected)
         page.locator('aside nav button[aria-keyshortcuts="Meta+9"]').click()
         page.get_by_role("button", name="预览出口" if protected else "选择出口").first.click()
         sheet = page.get_by_role("dialog")
+        if guard_changed:
+            page.evaluate("window.srGuard=true")
         sheet.get_by_role("textbox").fill("Sub B")
         sheet.get_by_role("button", name=re.compile("Same.*Sub B")).click()
         expect(sheet).to_contain_text("Same · Sub B")
         assert page.evaluate("srSelection.action.ref_id") == "B"
-        save = sheet.get_by_role("button", name="仅可预览" if protected else "保存，下次启动时应用")
-        capture("service-protected" if protected else "service-pending")
-        if protected:
-            expect(sheet).to_contain_text("当前保护下只能预览")
+        readonly = protected or guard_changed
+        save = sheet.get_by_role("button", name="仅可预览" if readonly else "保存，下次启动时应用")
+        capture("service-changed" if guard_changed else "service-protected" if protected else "service-pending")
+        if readonly:
+            expect(sheet).to_contain_text("只能预览，原保护与线路保持不变。" if guard_changed else "当前保护下只能预览")
             expect(save).to_be_disabled()
             sheet.get_by_role("button", name="取消", exact=True).click()
             assert not page.evaluate('calls.includes("apply_service_route")')

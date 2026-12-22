@@ -7,6 +7,30 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::{Duration, sleep, timeout};
 
 impl OrchestratorData {
+    // The service store or even the source profile can disappear while
+    // launchd is still serving its config. Check before touching the ledger.
+    pub(super) fn has_saved_service_tun(&self) -> bool {
+        let Ok(entries) = std::fs::read_dir(&self.paths.run_dir) else {
+            return false;
+        };
+        entries
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tun.json"))
+            .filter_map(|entry| {
+                let path = entry.path();
+                let meta = path.symlink_metadata().ok()?;
+                if !meta.is_file() || vault::unsafe_link(&meta) {
+                    return None;
+                }
+                #[cfg(unix)]
+                if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+                    return None;
+                }
+                vault::load_json_or_default::<Value>(&path).ok()
+            })
+            .any(|doc| singbox_compiler::service_routing::contains_service_plan(&doc))
+    }
+
     pub(super) fn automatic_tun_stop_pid(&self) -> Option<u32> {
         match self.snapshot.tun {
             TunState::Active {
@@ -85,6 +109,16 @@ pub(super) struct RecoveredTun {
     pub(super) state: TunState,
     pub(super) controller: Option<(ClashApiClient, RoutingMode)>,
     pub(super) plan: Option<Plan>,
+}
+
+#[cfg(target_os = "macos")]
+async fn reconcile_dns(saved: &Value, run_dir: &std::path::Path, client: &ClashApiClient) {
+    if guard_dns::reconcile(saved, &guard_dns::path(run_dir, client.secret()))
+        .await
+        .is_err()
+    {
+        tracing::warn!("Could not confirm the recovered TUN DNS policy");
+    }
 }
 
 fn saved_controller(config: &Value, port: u16) -> Option<ClashApiClient> {
@@ -185,6 +219,7 @@ impl Orchestrator {
     ) -> Option<RecoveredTun> {
         let status = status?;
         let pid = status.running_pid?;
+        let unique_session = pid > 1 && status.active_utun.len() == 1;
         let Some(interface_name) = status.active_utun.into_iter().next() else {
             return Some(RecoveredTun {
                 state: TunState::ResidualDetected {
@@ -195,6 +230,18 @@ impl Orchestrator {
             });
         };
         let guard = self.data.read().await;
+        // Without the originating process, a mutable saved file and a
+        // controller reporting matching tag names cannot attest loaded rules.
+        let quarantined = guard.service_routing.recovery_required;
+        if !guard.service_routing.can_probe_ordinary_tun() || (quarantined && !unique_session) {
+            return Some(RecoveredTun {
+                state: TunState::ResidualDetected {
+                    detail: "无法核实上次 TUN 会话的服务路由，已暂停自动接管。".into(),
+                },
+                controller: None,
+                plan: None,
+            });
+        }
         let saved = guard.state.profiles.iter().find_map(|profile| {
             let id = &profile.id;
             guard.paths.validate_profile(id).ok()?;
@@ -227,6 +274,17 @@ impl Orchestrator {
                 plan: None,
             });
         };
+        // If the store was deleted while a daemon was serving a previous
+        // plan, never adopt its controller or reconcile DNS as an ordinary TUN.
+        if singbox_compiler::service_routing::contains_service_plan(&saved) {
+            return Some(RecoveredTun {
+                state: TunState::ResidualDetected {
+                    detail: "检测到未核实的服务路由规则，已暂停自动接管 TUN。".into(),
+                },
+                controller: None,
+                plan: None,
+            });
+        }
         let inbound = |kind: &str| {
             saved
                 .get("inbounds")?
@@ -254,12 +312,14 @@ impl Orchestrator {
         } else {
             None
         };
+        // Preserve the ordinary recovery order. Only quarantine defers DNS
+        // reconciliation until after the existing exit policy is verified.
         #[cfg(target_os = "macos")]
-        if let Some((client, _)) = &controller
-            && guard_dns::reconcile(&saved, &guard_dns::path(&run_dir, client.secret())).await.is_err()
-        {
-            tracing::warn!("Could not confirm the recovered TUN DNS policy");
+        if !quarantined && let Some((client, _)) = &controller {
+            reconcile_dns(&saved, &run_dir, client).await;
         }
+        #[cfg(target_os = "macos")]
+        let deferred_dns = quarantined.then(|| (saved.clone(), run_dir.clone()));
         let mut plan = if controller.is_some() {
             tokio::task::spawn_blocking(move || Plan::recover_tun(saved, policy, &run_dir))
                 .await
@@ -272,6 +332,19 @@ impl Orchestrator {
             && !plan_ref.verify_live(client, port).await
         {
             plan = None;
+        }
+        if quarantined && plan.is_none() {
+            return Some(RecoveredTun {
+                state: TunState::ResidualDetected {
+                    detail: "服务策略待恢复，无法核实已有 TUN 的出口保护。".into(),
+                },
+                controller: None,
+                plan: None,
+            });
+        }
+        #[cfg(target_os = "macos")]
+        if let (Some((doc, dir)), Some((client, _))) = (deferred_dns, &controller) {
+            reconcile_dns(&doc, &dir, client).await;
         }
         Some(RecoveredTun {
             state: TunState::Active {
@@ -362,14 +435,12 @@ impl Orchestrator {
     #[cfg(target_os = "macos")]
     async fn adopt_protected_tun(&self, old: &TunState, client: &ClashApiClient, port: u16) -> bool {
         let _op = self.op_lock.lock().await;
-        let paths = {
+        {
             let data = self.data.read().await;
-            if data.snapshot.tun != *old || data.exit.tun_unverified {
+            if data.snapshot.tun != *old || data.exit.tun_unverified || data.exit.tun.is_none() {
                 return false;
             }
-            let Some(plan) = data.exit.tun.as_ref() else { return false };
-            plan.link_paths.clone()
-        };
+        }
         let status = self.tun_status().await;
         let (Some(pid), [iface]) = (status.running_pid, status.active_utun.as_slice()) else {
             return false;
@@ -378,14 +449,19 @@ impl Orchestrator {
             return false;
         }
         let Ok(proxies) = client.get_proxies().await else { return false };
-        if !protection::binding_matches(iface, pid, &paths, proxies) {
-            return false;
-        }
         let Ok(fresh) = ClashApiClient::new(client.base_url().trim_start_matches("http://"), client.secret()) else {
             return false;
         };
         let mut data = self.data.write().await;
-        if data.snapshot.tun != *old { return false; }
+        let Some(plan) = data.exit.tun.as_ref() else {
+            return false;
+        };
+        if data.snapshot.tun != *old
+            || data.exit.tun_unverified
+            || !protection::binding_matches(&data, iface, pid, &plan.link_paths, proxies)
+        {
+            return false;
+        }
         if let TunState::Active { interface_name, pid: current, .. } = &mut data.snapshot.tun {
             interface_name.clone_from(iface);
             *current = Some(pid);

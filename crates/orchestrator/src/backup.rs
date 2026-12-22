@@ -107,6 +107,11 @@ impl Orchestrator {
         };
         merged.retain(|layer| !ids.contains(&layer.id));
         merged.extend(layers);
+        {
+            let g = self.data.read().await;
+            service_routing::ensure_settings_compatible(&g, &settings)?;
+            service_routing::ensure_overrides_compatible(&g, &merged)?;
+        }
         let mut staged_ids: Vec<String> = Vec::with_capacity(profiles.len());
         for profile in profiles {
             match Self::stage_profile(&paths, profile, merged.clone(), settings.clone()).await {

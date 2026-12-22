@@ -9,6 +9,20 @@ export const routingModes = [
   ["direct", "全局直连", "进入内核的连接直接访问目标，系统代理和 TUN 开关保持不变。"],
 ] as const;
 
+export function serviceRouteSummary(snapshot: RuntimeSnapshot): string {
+  const n = snapshot.service_route_count;
+  if (!n) return "";
+  if (snapshot.tun.status === "active") {
+    return snapshot.tun_proxy_ready && !snapshot.tun_issue
+      ? tr("TUN · {0} 项服务策略，变更仅可预览", n)
+      : tr("TUN · {0} 项服务策略待核实", n);
+  }
+  if (!snapshot.kernel_ready) return tr("已保存 {0} 项服务策略", n);
+  return snapshot.routing_mode === "direct"
+    ? tr("直连期间阻止 {0} 项服务", n)
+    : tr("{0} 项服务例外 · 直连时将阻止", n);
+}
+
 // An HTTP response proves reachability, not account or API access.
 export function serviceStatus(service: AiServiceReadiness): { text: string; tone: "amber" | "green" | "red" | "neutral" } {
   const endpoints = service.endpoints;

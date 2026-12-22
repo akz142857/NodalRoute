@@ -31,7 +31,7 @@ import type {
 } from "../types";
 import { formatBytes, maskIp, maskNodeName } from "../api";
 import { useActivityConnectionCount } from "../activityStore";
-import { proxyChangeSummary, routingModes, runningSession, runtimeTitle, serviceStatus, tailscaleStateLabel, telemetrySession, tunWarning } from "../runtime";
+import { proxyChangeSummary, routingModes, serviceRouteSummary, runningSession, runtimeTitle, serviceStatus, tailscaleStateLabel, telemetrySession, tunWarning } from "../runtime";
 import { summarizeLink, timingAdvice } from "../quality";
 import { useMemoryBytes } from "../telemetryStore";
 import { useEvalState } from "../evalStore";
@@ -366,13 +366,18 @@ export const OverviewPage: React.FC<Props> = React.memo(({
         {guard.armed && guard.tone !== "green" && <div role="status" className="mt-2 flex items-center gap-2 rounded-lg bg-black/5 px-3 py-1.5 text-xs dark:bg-white/5" style={{color: guard.color}}>
           <guard.Icon className="size-4" />{guard.summary}
         </div>}
+        {!!snapshot.service_route_count && (
+          <p className="px-1 text-[11px] text-[var(--ds-text-secondary)]" role="status">
+            {serviceRouteSummary(snapshot)}
+          </p>
+        )}
         {/* Apple Segmented Mode Control */}
         <div className="overview-modes flex items-center justify-between gap-4 border-t hig-hairline">
           <div className="inline-flex rounded-lg bg-black/6 p-0.5 text-[12px] dark:bg-white/8">
             {routingModes.map(([m, label, hint]) => (
               <button
                 key={m}
-                title={tr(hint)}
+                title={m === "direct" && snapshot.service_route_count ? tr("直连期间阻止 {0} 项服务", snapshot.service_route_count) : tr(hint)}
                 aria-pressed={snapshot.routing_mode === m}
                 disabled={busy || locked || (tunNeedsStop && !session)}
                 onClick={() => onModeChange(m)}

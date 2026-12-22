@@ -114,6 +114,19 @@ pub fn arm_policy(
     policy: &super::protection::Policy,
     tailscale_ip: Option<std::net::Ipv4Addr>,
 ) -> RouteResult<()> {
+    arm_policy_checked(iface, pid, peers, scopes, policy, tailscale_ip, None)
+}
+
+#[cfg(target_os = "macos")]
+pub fn arm_policy_checked(
+    iface: &str,
+    pid: u32,
+    peers: &[Peer],
+    scopes: &[String],
+    policy: &super::protection::Policy,
+    tailscale_ip: Option<std::net::Ipv4Addr>,
+    expected_config: Option<&str>,
+) -> RouteResult<()> {
     use super::{LaunchdTunProvider, TunProvider};
     let live = LaunchdTunProvider.status();
     if live.running_pid != Some(pid)
@@ -125,7 +138,7 @@ pub fn arm_policy(
         return Err(invalid());
     }
     let rules = super::protection::rules(iface, peers, scopes)?;
-    invoke("arm", iface, pid, &rules, None, Some(policy), tailscale_ip)
+    invoke("arm", iface, pid, &rules, None, Some((policy, expected_config)), tailscale_ip)
 }
 
 #[cfg(target_os = "macos")]
@@ -135,10 +148,14 @@ fn invoke(
     pid: u32,
     rules: &str,
     expected: Option<&str>,
-    policy: Option<&super::protection::Policy>,
+    session: Option<(&super::protection::Policy, Option<&str>)>,
     tailscale_ip: Option<std::net::Ipv4Addr>,
 ) -> RouteResult<()> {
     use super::{LaunchdTunProvider, shell_single_quote};
+    let (policy, config_digest) = session.map_or((None, None), |(p, digest)| (Some(p), digest));
+    if config_digest.is_some_and(|s| s.len() != 64 || !s.bytes().all(|c| c.is_ascii_hexdigit())) {
+        return Err(invalid());
+    }
     let record = policy
         .map(serde_json::to_string)
         .transpose()
@@ -156,7 +173,7 @@ fn invoke(
     };
     const SCRIPT: &str = include_str!("pf-session.sh");
     let command = format!(
-        "/usr/bin/lockf -k -t 5 /private/var/run/com.claycosmos.nodalroute.pf.lock /bin/sh -c {} nr {} {} {} {} {} {} '' {} {} {} {}",
+        "/usr/bin/lockf -k -t 5 /private/var/run/com.claycosmos.nodalroute.pf.lock /bin/sh -c {} nr {} {} {} {} {} {} '' {} {} {} {} {}",
         shell_single_quote(SCRIPT),
         action,
         shell_single_quote(iface),
@@ -168,6 +185,7 @@ fn invoke(
         u8::from(pause),
         region_uid,
         shell_single_quote(&tailscale_ip.map(|ip| ip.to_string()).unwrap_or_default()),
+        shell_single_quote(config_digest.unwrap_or("")),
     );
     let result = LaunchdTunProvider::run_privileged_shell(&command, FailureStage::TunStart)?;
     if result.trim() != "ok" {
@@ -237,6 +255,37 @@ mod tests {
         assert!(rules.lines().last().unwrap().contains("block drop out quick"));
         assert!(a.pf_with_backup("utun9", Some(a)).is_err());
         assert!(a.pf_with_backup("en0", Some(b)).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn service_config_pin_checked_after_prompt_before_pf_enable() {
+        // Execute only the pure comparison from the embedded helper. The
+        // fixture is piped through stdin, never invoking PF or launchd.
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let script = include_str!("pf-session.sh");
+        let pin = script.find(r#"fingerprint > "$dir/pinned""#).unwrap();
+        let begin = script.find(r#"if [ -n "${12:-}" ]; then"#).unwrap();
+        let end = begin + script[begin..].find("\n    fi").unwrap() + 7;
+        assert!(pin < begin && end < script.find(r#"enable=$("$pf" -E"#).unwrap());
+        let test = format!("set -eu; fail() {{ exit 12; }}; {}",
+            script[begin..end].replace(r#""$dir/pinned""#, "/dev/stdin"));
+        let expected = "a".repeat(64);
+        let changed = "b".repeat(64);
+        for (policy, digest, pinned, code) in [
+            ("policy", expected.as_str(), expected.as_str(), 0),
+            ("policy", expected.as_str(), changed.as_str(), 12),
+            ("policy", expected.as_str(), "", 12),
+            ("", expected.as_str(), expected.as_str(), 12),
+            ("policy", "", changed.as_str(), 0),
+        ] {
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", &test, "nr", "arm", "utun9", "42", "rules", "watch", "", "", policy, "0", "0", "", digest])
+                .stdin(Stdio::piped()).spawn().unwrap();
+            let _ = writeln!(child.stdin.take().unwrap(), "plist\ncore\n{pinned}");
+            assert_eq!(child.wait().unwrap().code(),Some(code));
+        }
     }
 
     #[cfg(target_os = "macos")]

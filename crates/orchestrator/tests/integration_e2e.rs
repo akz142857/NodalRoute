@@ -446,6 +446,24 @@ async fn e2e_kernel_forwarding_cjk_api_rollback_and_crash_watchdog() {
     settings.mixed_port = port;
     orch.update_settings(settings).await.unwrap();
     let err = orch.start_or_reload_profile(&p_good.id).await.unwrap_err();
+    // A host with PF protection must reject an ordinary kernel even before
+    // checking its port. Verify that freeing the port cannot bypass that gate.
+    #[cfg(target_os = "macos")]
+    if tun_provider::kill_switch::installed() {
+        assert_eq!(err.stage, FailureStage::KernelSpawn);
+        assert!(err.message.contains("保护策略"));
+        drop(busy);
+        let retry = orch.start_or_reload_profile(&p_good.id).await.unwrap_err();
+        assert_eq!(retry.stage, err.stage);
+        assert_eq!(retry.message, err.message);
+        let snapshot = orch.get_snapshot().await;
+        assert!(!snapshot.kernel_ready);
+        assert_eq!(snapshot.last_error.unwrap().message, err.message);
+        assert!(!paths.profile_runtime_path(&p_good.id).exists());
+        assert!(!paths.profile_candidate_path(&p_good.id).exists());
+        assert!(tun_provider::kill_switch::installed());
+        return;
+    }
     assert!(err.message.contains(&format!("{port}（TCP）已被占用")));
     let failed = orch.get_snapshot().await;
     assert!(!failed.kernel_ready);

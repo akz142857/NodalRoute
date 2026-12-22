@@ -6,6 +6,9 @@ edition.workspace = true
 [build-dependencies]
 tauri-build = { version = "2.8", features = [] }
 
+[features]
+service-tun-preview = ["orchestrator/service-tun-preview"]
+
 [dependencies]
 core-model = { path = "../../../crates/core-model" }
 orchestrator = { path = "../../../crates/orchestrator" }

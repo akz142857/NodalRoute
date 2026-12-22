@@ -116,6 +116,8 @@ pub struct RuntimeSnapshot {
     pub system_proxy: SystemProxyState,
     pub tun: TunState,
     pub routing_mode: RoutingMode,
+    #[serde(default)]
+    pub service_route_count: usize,
     pub active_profile_id: Option<String>,
     pub active_kernel_id: Option<String>,
     /// True only when sing-box process is alive AND clash_api probe passed.
@@ -148,6 +150,7 @@ impl Default for RuntimeSnapshot {
             system_proxy: SystemProxyState::Disabled,
             tun: TunState::Disabled,
             routing_mode: RoutingMode::Rule,
+            service_route_count: 0,
             active_profile_id: None,
             active_kernel_id: None,
             kernel_ready: false,

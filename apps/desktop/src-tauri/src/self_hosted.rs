@@ -18,6 +18,7 @@ fn require_main_window<R: Runtime>(window: &WebviewWindow<R>) -> CmdResult<()> {
             message: "自建节点管理、SSH 体检与加固仅允许在主窗口执行。".into(),
             detail: None,
             rolled_back: false,
+            code: None,
         });
     }
     Ok(())

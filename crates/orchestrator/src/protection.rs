@@ -9,6 +9,10 @@ use tun_provider::{
     protection::{self as pf, Mode, Options, Policy},
 };
 
+#[path = "protection_service.rs"]
+mod service;
+use service::ServiceProof;
+
 fn invalid() -> RouteError {
     RouteError::new(
         FailureStage::TunStart,
@@ -224,14 +228,30 @@ fn member(policy: &Policy, paths: &LinkPaths, tag: &str) -> bool {
         .is_some_and(|peer| policy.members.contains(&identity(tag, peer)))
 }
 
+#[cfg(all(test, feature = "service-tun-preview"))]
+pub(super) fn replacement_plan_valid(data: &OrchestratorData) -> bool {
+    matches!(ServiceProof::replacement(data), Ok(Some(_)))
+}
+
 pub(super) fn binding_matches(
+    data: &OrchestratorData,
     iface: &str,
     pid: u32,
     paths: &LinkPaths,
     snapshot: ProxiesSnapshot,
 ) -> bool {
+    let Ok(proof) = ServiceProof::replacement(data) else {
+        return false;
+    };
     if let Some(policy) = pf::policy() {
-        return pf::verified(iface, pid) && !pf::blocked() && allowed(&policy, paths, &snapshot);
+        let in_scope = match proof {
+            Some(proof) => proof.check(&policy, paths, &snapshot).is_ok(),
+            None => allowed(&policy, paths, &snapshot),
+        };
+        return in_scope && pf::verified(iface, pid) && !pf::blocked();
+    }
+    if proof.is_some() || data.service_routing.recovery_required {
+        return false;
     }
     // Recover a session armed by an older build only on an exact single-peer match.
     let Some(peer) = paths.global_peer(snapshot) else {
@@ -251,9 +271,11 @@ pub struct Preview {
     region: Option<String>,
     count: usize,
     stamp: String,
+    service_count: usize,
 }
 struct Plan {
     preview: Preview,
+    proof: Option<ServiceProof>,
     iface: String,
     pid: u32,
     policy: Policy,
@@ -276,11 +298,15 @@ pub struct Status {
 
 impl Orchestrator {
     async fn plan_protection(&self, options: &Options) -> RouteResult<Plan> {
-        if kill_switch::installed() {
-            return Err(denied());
-        }
-        let (iface, pid, client, paths) = {
+        let (iface, pid, client, paths, proof) = {
             let data = self.data.read().await;
+            if !cfg!(feature = "service-tun-preview") {
+                service_routing::ensure_tun_or_protection_compatible(&data)?;
+            }
+            let proof = ServiceProof::read(&data)?;
+            if data.service_routing.kill_switch_active() {
+                return Err(denied());
+            }
             let snap = &data.snapshot;
             let TunState::Active {
                 interface_name,
@@ -316,7 +342,7 @@ impl Orchestrator {
                 &file,
                 paths.global.as_deref().ok_or_else(invalid)?,
             )?;
-            (interface_name.clone(), *pid, client, paths)
+            (interface_name.clone(), *pid, client, paths, proof)
         };
         if exit_protection::Plan::live_mode(&client).await != Some(RoutingMode::Global) {
             return Err(invalid());
@@ -362,6 +388,9 @@ impl Orchestrator {
             &normalized,
             &self.data.read().await.regions,
         )?;
+        if let Some(proof) = &proof {
+            proof.check(&policy, &paths, &snapshot)?;
+        }
         let rules = pf::rules(&iface, &peers, &normalized.trusted_lan).map_err(|_| {
             RouteError::new(
                 FailureStage::TunStart,
@@ -374,6 +403,7 @@ impl Orchestrator {
             &rules,
             &node,
             &policy,
+            &proof,
             tailscale_ip,
         ))
         .map_err(|_| invalid())?;
@@ -383,7 +413,9 @@ impl Orchestrator {
                 region: policy.region.clone(),
                 count: peers.len(),
                 stamp: hex::encode(Sha256::digest(bytes)),
+                service_count: proof.as_ref().map_or(0, |p| p.count),
             },
+            proof,
             iface,
             pid,
             policy,
@@ -483,13 +515,49 @@ impl Orchestrator {
         {
             return status;
         }
+        if self
+            .check_service_scope(&policy, &paths, &snapshot)
+            .await
+            .is_err()
+        {
+            return status;
+        }
         if pf::verified(&iface, pid) && !pf::blocked() {
             status.state = "verified";
         }
         status
     }
 
+    pub(super) async fn check_service_scope(
+        &self,
+        policy: &Policy,
+        paths: &LinkPaths,
+        live: &ProxiesSnapshot,
+    ) -> RouteResult<()> {
+        if let Some(proof) = ServiceProof::existing(&*self.data.read().await)? {
+            proof.check(policy, paths, live)?;
+        }
+        Ok(())
+    }
+
     pub async fn change_protection(
+        &self,
+        action: String,
+        options: Option<Options>,
+        stamp: Option<String>,
+    ) -> RouteResult<()> {
+        if action != "arm" {
+            return self.change_protection_locked(action, options, stamp).await;
+        }
+        // Dropping the IPC future while macOS asks for authorization must not
+        // release op_lock or skip DNS reconciliation under a running helper.
+        let app = self.clone();
+        tokio::spawn(async move { app.change_protection_locked(action, options, stamp).await })
+            .await
+            .map_err(|_| invalid())?
+    }
+
+    async fn change_protection_locked(
         &self,
         action: String,
         options: Option<Options>,
@@ -506,10 +574,14 @@ impl Orchestrator {
                 .map(|c| guard_dns::path(&data.paths.run_dir, c.secret()))
                 .filter(|p| p.is_file())
         };
+        let mut check_after_arm = false;
         let operation = match action.as_str() {
             "arm" => {
                 let options = options.ok_or_else(invalid)?;
                 let plan = self.plan_protection(&options).await?;
+                if kill_switch::installed() {
+                    return Err(denied());
+                }
                 if stamp.as_deref() != Some(&plan.preview.stamp) {
                     return Err(RouteError::new(
                         FailureStage::TunStart,
@@ -519,17 +591,21 @@ impl Orchestrator {
                 if let Some(path) = &file
                     && let Err(err) = guard_dns::switch(path, true).await
                 {
-                    let _ = guard_dns::switch(path, false).await;
+                    if !kill_switch::installed() {
+                        let _ = guard_dns::switch(path, false).await;
+                    }
                     return Err(err);
                 }
+                check_after_arm = plan.proof.is_some();
                 tokio::task::spawn_blocking(move || {
-                    kill_switch::arm_policy(
+                    kill_switch::arm_policy_checked(
                         &plan.iface,
                         plan.pid,
                         &plan.peers,
                         &plan.trusted_lan,
                         &plan.policy,
                         plan.tailscale_ip,
+                        plan.proof.as_ref().map(|p| p.digest.as_str()),
                     )
                 })
             }
@@ -551,6 +627,12 @@ impl Orchestrator {
             if result.is_ok() {
                 dns_reset?;
             }
+        }
+        if result.is_ok() && check_after_arm && self.protection_status().await.state != "verified" {
+            // Never issue a release on uncertain readback.
+            return Err(RouteError::new(FailureStage::TunStart,
+                "已提交保护请求，但无法核实服务出口与防火墙状态。未自动解除保护，请在设置中核验规则。")
+                .with_code("verification_failed"));
         }
         result
     }
@@ -593,10 +675,12 @@ impl Orchestrator {
         {
             return Err(denied());
         }
+        self.check_service_scope(&policy, &paths, &choices).await?;
         self.revoke_exit_locked().await?;
         self.pause_manual_group(group).await?;
         let ack = client.select_proxy(group, node).await;
         let live = client.get_proxies().await?;
+        self.check_service_scope(&policy, &paths, &live).await?;
         if !allowed(&policy, &paths, &live)
             || !live
                 .groups

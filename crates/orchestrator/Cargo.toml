@@ -3,6 +3,9 @@ name = "orchestrator"
 version.workspace = true
 edition.workspace = true
 
+[features]
+service-tun-preview = []
+
 [dependencies]
 base64.workspace = true
 blake2 = "0.10"

@@ -106,6 +106,9 @@ window.__TAURI_INTERNALS__ = {
       case "plugin:event|unlisten": return;
       case "get_snapshot": return window.snap;
       case "protection_status": return {state:"off", mode:null, count:0};
+      case "protection_preview":
+        if (window.srScopeDenied) throw {code:"protection_conflict",message:"服务出口不在所选保护范围内。"};
+        return {node:"Test A", count:1, service_count:snap.service_route_count, stamp:"fixture"};
       case "app_update_status": return structuredClone(appUpdate);
       case "check_app_update":
         return setUpdate({phase:"available", version:"1.1.0", checked_at:new Date().toISOString(),
@@ -115,6 +118,30 @@ window.__TAURI_INTERNALS__ = {
       case "install_app_update": return setUpdate({phase:"ready",error:"install"});
       case "open_app_releases": return;
       case "exit_protection": return exitState();
+      case "service_routes_status":
+        return {store_revision:1, kernel_running:snap.kernel_ready, protection_blocked:!!window.srGuard,
+          protection_reason:window.srGuard ? "当前保护下只能预览" : null, active_binding_count:window.srBound?1:0,
+          services: Object.entries(exitState().domains).map(([service, domains])=>({
+            service,domains,intent_kind:"inherit",execution_state:"inactive",observed_connections:0,
+            ...(window.srBound===service?{intent_kind:"fixed_node",execution_state:"saved_pending_start",
+              node_label:"Same",profile_name:"Sub B"}:{})
+          }))};
+      case "service_route_candidates":
+        return {total:2,next_cursor:null,items:["A","B"].map(ref_id=>({
+          ref_id,profile_id:ref_id, profile_name:"Sub "+ref_id, is_active_profile:ref_id==="A",
+          tag:"Same",protocol:"http",selectable:true
+        })).filter(n=>!arg.query || n.profile_name.includes(arg.query))};
+      case "preview_service_route":
+        window.srSelection=arg;
+        return {service:arg.service,token:window.srGuard?null:"test",before_summary:"沿用原分流",
+          after_summary:"Same · Sub B",path_preview:"本机 → Same → "+arg.service,
+          overridden_rules:[],reload_required:snap.kernel_ready,offline_save_only:!snap.kernel_ready,
+          blocker_code:window.srGuard?"protection_conflict":null,
+          blocker_message:window.srGuard?"只能预览，原保护与线路保持不变。":null};
+      case "apply_service_route":
+        if (window.srGuard || arg.token!=="test") throw Error("invalid preview");
+        window.srBound=window.srSelection.service;
+        return {stage:"saved_pending_start",status:await window.__TAURI_INTERNALS__.invoke("service_routes_status")};
       case "set_exit_protection":
         if(snap.kernel_ready && !arg.reload) throw Error("reload required");
         window.exitPolicy = arg.policy; return exitState();
@@ -801,8 +828,15 @@ def check_tun_controls(page):
     assert line.get_attribute("d").count("C") == segments
     for height in (890, 920, 840):
         page.set_viewport_size({"width":1080, "height":height})
+        # An active TUN can add status rows. The toggles must stay visible
+        # initially and the bottom gutter must be reachable by scrolling.
+        expect(tun).to_be_in_viewport(ratio=1)
+        expect(proxy).to_be_in_viewport(ratio=1)
         margins = page.locator(".overview-scroll").evaluate("""el => {
+          const start = el.scrollTop;
+          el.scrollTop = el.scrollHeight;
           const outer=el.getBoundingClientRect(), inner=el.querySelector(".overview-content").getBoundingClientRect();
+          el.scrollTop = start;
           return [inner.left-outer.left, outer.right-inner.right, outer.bottom-inner.bottom];
         }""")
         assert all(abs(m - 24) < 1 for m in margins), (height, margins)
@@ -909,6 +943,60 @@ def check_traffic_continuity(page):
     page.evaluate("runCore(3)")
     expect(line).to_have_count(0)
     expect(chart).to_be_disabled()
+
+
+def check_service_guard(page, capture):
+    page.set_viewport_size({"width": 960, "height": 780})
+    page.goto("https://app.test/")
+    page.wait_for_function("calls.includes('get_snapshot')")
+    page.evaluate("""() => {
+      window.snap = {...snap,revision:snap.revision+1,traffic_routed:true,tun_proxy_ready:true,
+        liveGuard:true,tun_dns_ready:true,routing_mode:"global",service_route_count:1,
+        tun:{status:"active",interface_name:"utun8",pid:1024,mixed_port:7891,stack:"mixed",profile_id:"p0"}};
+      publish("snapshot", snap);
+    }""")
+    expect(page.get_by_text("TUN · 1 项服务策略，变更仅可预览").first).to_be_visible()
+    page.get_by_role("switch", name="断线与防漂移保护").click()
+    sheet = page.get_by_role("dialog")
+    expect(sheet).to_contain_text("已核对 1 项服务策略，不新增防火墙放行项")
+    capture("service-protection")
+    sheet.get_by_role("button", name="取消", exact=True).click()
+    expect(sheet).to_have_count(0)
+    assert not page.evaluate('calls.includes("kill_switch")')
+    page.evaluate("window.srScopeDenied=true")
+    page.get_by_role("switch", name="断线与防漂移保护").click()
+    expect(page.get_by_role("alert").filter(has_text="服务出口不在所选保护范围内")).to_be_visible()
+    expect(sheet).to_have_count(0)
+    assert not page.evaluate('calls.includes("kill_switch")')
+
+
+def check_service_routing(page, capture):
+    page.set_viewport_size({"width": 880, "height": 600})
+    for protected, guard_changed in ((True, False), (False, True), (False, False)):
+        page.goto("https://app.test/")
+        page.evaluate("(guard) => window.srGuard=guard", protected)
+        page.locator('aside nav button[aria-keyshortcuts="Meta+9"]').click()
+        page.get_by_role("button", name="预览出口" if protected else "选择出口").first.click()
+        sheet = page.get_by_role("dialog")
+        if guard_changed:
+            page.evaluate("window.srGuard=true")
+        sheet.get_by_role("textbox").fill("Sub B")
+        sheet.get_by_role("button", name=re.compile("Same.*Sub B")).click()
+        expect(sheet).to_contain_text("Same · Sub B")
+        assert page.evaluate("srSelection.action.ref_id") == "B"
+        readonly = protected or guard_changed
+        save = sheet.get_by_role("button", name="仅可预览" if readonly else "保存，下次启动时应用")
+        capture("service-changed" if guard_changed else "service-protected" if protected else "service-pending")
+        if readonly:
+            expect(sheet).to_contain_text("只能预览，原保护与线路保持不变。" if guard_changed else "当前保护下只能预览")
+            expect(save).to_be_disabled()
+            sheet.get_by_role("button", name="取消", exact=True).click()
+            assert not page.evaluate('calls.includes("apply_service_route")')
+        else:
+            save.click()
+            expect(sheet).to_have_count(0)
+            expect(page.get_by_text("已保存，尚未接管")).to_be_visible()
+            assert page.evaluate('calls.filter(x=>x==="apply_service_route").length') == 1
 
 
 def check_exit_guard(page, capture):
@@ -1682,6 +1770,8 @@ def smoke(page):
     check_proxy_info_mode(page)
     check_workspace_layout(page)
     check_app_updates(page, capture)
+    check_service_guard(page, capture)
+    check_service_routing(page, capture)
     check_exit_guard(page, capture)
     check_buddies(page, capture)
     check_interface(page, capture)

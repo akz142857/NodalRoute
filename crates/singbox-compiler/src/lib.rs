@@ -18,6 +18,7 @@ pub mod js_sandbox;
 pub mod override_engine;
 pub mod rule_lab;
 pub mod selection;
+pub mod service_routing;
 pub mod uri_parser;
 
 use core_model::profile::{TUN_IPV4, TUN_IPV6};

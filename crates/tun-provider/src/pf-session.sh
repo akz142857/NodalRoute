@@ -300,6 +300,11 @@ arm)
     mkdir "$dir"
     trap 'release || echo "Recovery required" >&2' EXIT
     fingerprint > "$dir/pinned" || fail "cannot pin launch configuration"
+    # The service plan was checked before the authorization dialog. Compare
+    # it with the exact launchd config pinned under lock, before enabling PF.
+    if [ -n "${12:-}" ]; then
+        [ -n "${8:-}" ] && [ "$(sed -n '3p' "$dir/pinned")" = "${12}" ] || fail "service configuration changed"
+    fi
     printf '%s\n' "$initial" > "$dir/source"
     printf '%s\n' "$expected" > "$dir/rules"
     enable=$("$pf" -E 2>&1) || fail "cannot enable PF"

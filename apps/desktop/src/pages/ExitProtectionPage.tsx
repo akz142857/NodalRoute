@@ -1,13 +1,23 @@
 import { ServiceHealth } from "../components/ServiceHealth";
+import { ServiceRouteSheet } from "../components/ServiceRouteSheet";
 import { Bell, Bot, CircleHelp, Hand, LockKeyhole, Orbit, ShieldCheck, ShieldAlert, ShieldHalf, Sparkles, TimerReset, TriangleAlert, Waypoints } from "lucide-react";
 import { measuredExit, missingExitReason } from "../serviceExit";
-import { useState } from "react";
-import { api, formatError } from "../api";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { api, formatError, maskNodeName } from "../api";
 import { ConfirmSheet } from "../components/ConfirmSheet";
 import { describe, different, modes, serviceNames, services, type useExitProtection } from "../exitProtection";
 import { tr, useLanguage } from "../interface";
+import { pushToast } from "../toastStore";
 import { routingModes, runtimeTitle, tunWarning } from "../runtime";
-import type { ExitPolicy, ExitService, ExitStatus, RuntimeSnapshot } from "../types";
+import type {
+  ExitPolicy,
+  ExitService,
+  ExitStatus,
+  RuntimeSnapshot,
+  ServiceRouteItemStatus,
+  ServiceRouteRecoveryAction,
+  ServiceRoutesStatus,
+} from "../types";
 
 const icons = { openai: Bot, claude: Orbit, gemini: Sparkles, antigravity: Waypoints };
 const colors = { openai:"var(--ds-teal)", claude:"var(--ds-amber)", gemini:"var(--ds-accent)", antigravity:"var(--ds-indigo)" };
@@ -23,6 +33,7 @@ type Props = {
   visible: boolean;
   protection: ReturnType<typeof useExitProtection>;
   snapshot: RuntimeSnapshot;
+  hideIp?: boolean;
   onRules: () => Promise<void>;
   onOverview: () => void;
   onProxies: () => void;
@@ -33,12 +44,76 @@ const bezel = "hig-bezel shrink-0 rounded-lg px-3 py-1.5 text-xs font-medium";
 const detail = "text-[12px] leading-5 text-[var(--ds-text-secondary)]";
 const heading = "hig-section-header mb-2 px-1";
 
-export default function ExitProtectionPage({ visible, protection, snapshot, onRules, onOverview, onProxies }: Props) {
+function routeExecutionLabel(item: ServiceRouteItemStatus): string {
+  switch (item.execution_state) {
+    case "applied":
+      return item.observed_connections > 0
+        ? tr("已观察到 {0} 条连接", item.observed_connections)
+        : tr("已应用，等待新连接");
+    case "saved_pending_start":
+      return tr("已保存，尚未接管");
+    case "paused_direct":
+      return tr("直连期间已暂停");
+    case "rejected_configured":
+      return tr("拒绝规则已配置");
+    case "incompatible_protection":
+      return tr("受保护限制");
+    case "recovery_required":
+      return tr("需核对恢复");
+    default:
+      return "";
+  }
+}
+
+export default function ExitProtectionPage({ visible, protection, snapshot, hideIp = false, onRules, onOverview, onProxies }: Props) {
   const language = useLanguage();
   const { status, risks, report, changes, history, failed, refresh, accept } = protection;
   const [dialog, setDialog] = useState<Dialog>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [routeStatus, setRouteStatus] = useState<ServiceRoutesStatus | null>(null);
+  const [editingService, setEditingService] = useState<ExitService | null>(null);
+  const [recovering, setRecovering] = useState(false);
+
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [routeError, setRouteError] = useState("");
+  const routeRequest = useRef(0);
+  const refreshServiceRoutes = useCallback(async () => {
+    const seq = ++routeRequest.current;
+    try {
+      const next = await api.serviceRoutesStatus(null);
+      if (seq === routeRequest.current && next?.services) {
+        setRouteStatus(next);
+        setRouteError("");
+      }
+    } catch (err) {
+      if (seq === routeRequest.current) setRouteError(formatError(err));
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!visible) return;
+    void refreshServiceRoutes();
+    return () => { ++routeRequest.current; };
+  }, [visible, refreshServiceRoutes, snapshot.instance_id, snapshot.routing_mode,
+    snapshot.service_route_count, snapshot.active_profile_id, snapshot.kernel_ready,
+    snapshot.tun.status, snapshot.tun_issue, snapshot.tun_proxy_ready, status?.route]);
+
+  const runRecovery = async (action: ServiceRouteRecoveryAction) => {
+    if (!routeStatus || recovering) return;
+    setRecovering(true);
+    setError("");
+    try {
+      const next = await api.recoverServiceRoute(action, routeStatus.store_revision);
+      ++routeRequest.current;
+      setRouteStatus(next);
+      await refresh();
+    } catch (err) {
+      setError(formatError(err));
+    } finally {
+      setRecovering(false);
+    }
+  };
   if (!status || failed) return (
     <div className="flex h-48 items-center justify-center gap-3 text-sm" role="status">
       {failed ? <>{tr("无法读取保护策略")}<button className={bezel} onClick={refresh}>{tr("重新检查")}</button></> : tr("加载工作区中...")}
@@ -130,8 +205,37 @@ export default function ExitProtectionPage({ visible, protection, snapshot, onRu
           <span>{tr(routingModes.find(m => m[0] === status.routing_mode)?.[1] ?? "规则分流")}</span>
           <span>{snapshot.tun_issue ? runtimeTitle(snapshot) : tun ? snapshot.system_proxy.status === "active" ? tr("系统代理 + TUN 双重接管中") : tr("TUN 已激活")
             : snapshot.traffic_routed ? tr("系统代理已接管") : tr("仅代理端口 · 系统流量未接管")}</span>
+          {routeStatus && routeStatus.active_binding_count > 0 && (
+            <span className="font-medium text-[var(--ds-accent)]">
+              {routeStatus.paused_in_direct_count > 0
+                ? tr("全局直连期间已暂停 {0} 项服务固定出口", routeStatus.paused_in_direct_count)
+                : tr("已配置 {0} 项服务策略", routeStatus.active_binding_count)}
+            </span>
+          )}
           <span className="ml-auto">{tr("已选 {0} 项服务", applied.services.length)}</span>
         </div>}
+        {routeError && <div role="alert" className="mt-2 flex items-center gap-2 text-xs">
+          {tr("无法读取服务路由")} · {routeError}
+          <button className={bezel} onClick={() => void refreshServiceRoutes()}>{tr("重新检查")}</button>
+        </div>}
+        {routeStatus?.recovery_required && (
+          <div role="alert" className="mt-3 flex flex-wrap items-center gap-2 rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-300">
+            <div className="min-w-0 flex-1">
+              <div className="font-semibold">{tr("服务路由需要核对恢复")}</div>
+              {routeStatus.recovery_reason && <div className="mt-0.5 text-[11.5px]">{routeStatus.recovery_reason}</div>}
+            </div>
+            {routeStatus.protection_blocked ? <span>{routeStatus.protection_reason}</span>
+              : routeStatus.kernel_running ? <span>{tr("请先停止普通代理内核，再核对服务策略。")}</span>
+              : routeStatus.pending_recovery ? <>
+                <button type="button" disabled={recovering} onClick={() => void runRecovery("reconcile")} className={bezel}>
+                  {tr("对账恢复")}
+                </button>
+                <button type="button" disabled={recovering} onClick={() => void runRecovery("block_affected")} className={bezel}>
+                  {tr("将失效绑定转为阻止")}
+                </button>
+              </> : <button type="button" className={bezel} onClick={() => setConfirmReset(true)}>{tr("重置服务路由")}</button>}
+          </div>
+        )}
         {error && <p role="alert" className="mt-2 break-words text-xs text-[var(--ds-red)]">{error}</p>}
       </section>
       <ServiceHealth visible={visible} modelsOnly />
@@ -178,12 +282,33 @@ export default function ExitProtectionPage({ visible, protection, snapshot, onRu
             const trace = sample?.exit_trace;
             const denied = history.find(item => item.type === "denied" && item.affected.includes(id));
             const last = selected && policy.services.length === 1;
-            return <div key={id} className="flex items-center gap-3 px-4 py-3">
+            const routeItem = routeStatus?.services.find(s => s.service === id);
+            const hasBinding = routeItem && routeItem.intent_kind !== "inherit";
+            const routeSummary = routeItem?.intent_kind === "fixed_node" && routeItem.node_label
+              ? `${tr("固定出口")} · ${maskNodeName(routeItem.node_label, hideIp)}${routeItem.profile_name ? ` · ${maskNodeName(routeItem.profile_name, hideIp)}` : ""}`
+              : routeItem?.intent_kind === "blocked"
+                ? tr("已阻止该服务")
+                : tr("沿用原分流");
+            const execNote = routeItem ? routeExecutionLabel(routeItem) : "";
+            return <div key={id} className="flex flex-wrap items-center gap-3 px-4 py-3">
               <Symbol aria-hidden size={20} className="shrink-0" style={{color:colors[id]}} />
-              <div className="min-w-0 flex-1">
-                <div className="font-medium">{serviceNames[id]}</div>
+              <div className="min-w-0 flex-1 basis-48">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-medium">{serviceNames[id]}</span>
+                  <span className={`rounded-md px-1.5 py-0.5 text-[10.5px] ${
+                    routeItem?.intent_kind === "blocked"
+                      ? "bg-red-500/12 text-red-700 dark:text-red-300"
+                      : hasBinding
+                        ? "bg-[color-mix(in_srgb,var(--ds-accent)_12%,transparent)] text-[var(--ds-accent)]"
+                        : "bg-black/[0.04] text-[var(--ds-text-secondary)] dark:bg-white/[0.07]"
+                  }`}>
+                    {routeSummary}
+                  </span>
+                </div>
                 <div className="text-[11px] leading-4 break-all text-[var(--ds-text-secondary)]">
                   {prediction?.host ?? status.domains[id]?.[0]}
+                  {execNote && <span className="ml-2 font-medium text-[var(--ds-text-primary)]">{execNote}</span>}
+                  {routeItem?.issue_message && <span className="ml-2 text-amber-700 dark:text-amber-400">{routeItem.issue_message}</span>}
                   {selected && denied && <span className="ml-2 font-medium text-amber-700 dark:text-amber-400">{tr("上次拦截 {0}", clock(denied.at))}</span>}
                   {selected && sample && <span className="block">
                     {[trace?.host, ip ? tr("出口实测") : tr(missingExitReason(sample)), ip && sample.exit_country_code,
@@ -198,7 +323,17 @@ export default function ExitProtectionPage({ visible, protection, snapshot, onRu
                 </div>
                 {risk && <div className="hig-footnote">{mode === "notify" ? tr("仅提示") : canAllow ? tr("需确认") : tr("将拦截")}</div>}
               </div>
-              {canAllow && selected && <button type="button" className={bezel}
+              {routeItem && (
+                <button
+                  type="button"
+                  className={bezel}
+                  disabled={busy || !!routeError}
+                  onClick={() => setEditingService(id)}
+                >
+                  {routeStatus?.protection_blocked ? tr("预览出口") : hasBinding ? tr("更改出口") : tr("选择出口")}
+                </button>
+              )}
+              {canAllow && selected && !hasBinding && <button type="button" className={bezel}
                 aria-label={tr("临时放行 {0}", serviceNames[id])}
                 onClick={() => allow(id)}>{tr("临时放行…")}</button>}
               <button role="switch" className="hig-switch" aria-label={serviceNames[id]} aria-checked={selected}
@@ -240,6 +375,34 @@ export default function ExitProtectionPage({ visible, protection, snapshot, onRu
       </section>
       {dialog && <ConfirmSheet {...dialog} onCancel={() => setDialog(undefined)}
         onConfirm={async () => { try {accept(await dialog.run()); setError("");} catch (err) {await refresh(); throw err;} }} />}
+      {confirmReset && routeStatus && <ConfirmSheet
+        title={tr("清空无法读取的本机服务策略？")} action={tr("重置服务路由")}
+        message={tr("所有服务将恢复原分流，可能直连。此操作无法撤销。")}
+        onCancel={() => setConfirmReset(false)}
+        onConfirm={async () => {
+          const next = await api.recoverServiceRoute("clear_corrupted", routeStatus.store_revision);
+          ++routeRequest.current;
+          setRouteStatus(next);
+          await refresh();
+        }} />}
+      {editingService && routeStatus && (() => {
+        const activeItem = routeStatus.services.find(s => s.service === editingService);
+        return activeItem ? (
+          <ServiceRouteSheet
+            open
+            item={activeItem}
+            status={routeStatus}
+            hideIp={hideIp}
+            onClose={() => setEditingService(null)}
+            onApplied={(next, notice) => {
+              ++routeRequest.current;
+              setRouteStatus(next);
+              pushToast(notice);
+              void refresh();
+            }}
+          />
+        ) : null;
+      })()}
     </div>
   );
 }

@@ -54,6 +54,14 @@ import type {
   RuntimeSnapshot,
   ScoringPolicyDocument,
   ScoringProfileMode,
+  ServiceRouteAction,
+  ServiceRouteApplyResult,
+  ServiceRouteCandidatesPage,
+  ServiceRouteId,
+  ServiceRoutePreview,
+  ServiceRouteRecoveryAction,
+  ServiceRouteVerification,
+  ServiceRoutesStatus,
   ServiceStatusBoardReport,
   SocketsSnapshot,
   SpeedTestResult,
@@ -103,6 +111,30 @@ export const api = {
     invoke<ExitStatus>("set_exit_protection", { policy, revision, reload }),
   allowExit: (route: number, service: ExitService) => invoke<ExitStatus>("allow_exit", { route, service }),
   revokeExit: () => invoke<ExitStatus>("revoke_exit"),
+  serviceRoutesStatus: (service: ServiceRouteId | null = null) =>
+    invoke<ServiceRoutesStatus>("service_routes_status", { service }),
+  serviceRouteCandidates: (params: {
+    service: ServiceRouteId;
+    profileId?: string | null;
+    query?: string | null;
+    cursor?: number | null;
+    limit?: number | null;
+  }) =>
+    invoke<ServiceRouteCandidatesPage>("service_route_candidates", {
+      service: params.service,
+      profileId: params.profileId ?? null,
+      query: params.query ?? null,
+      cursor: params.cursor ?? null,
+      limit: params.limit ?? null,
+    }),
+  previewServiceRoute: (service: ServiceRouteId, action: ServiceRouteAction) =>
+    invoke<ServiceRoutePreview>("preview_service_route", { service, action }),
+  applyServiceRoute: (token: string, opId: string, confirmReload: boolean) =>
+    invoke<ServiceRouteApplyResult>("apply_service_route", { token, opId, confirmReload }),
+  verifyServiceRoute: (service: ServiceRouteId) =>
+    invoke<ServiceRouteVerification>("verify_service_route", { service }),
+  recoverServiceRoute: (action: ServiceRouteRecoveryAction, expectedRevision: number) =>
+    invoke<ServiceRoutesStatus>("recover_service_route", { action, expectedRevision }),
   getSnapshot: () => invoke<RuntimeSnapshot>("get_snapshot"),
   onSnapshot: (cb: (s: RuntimeSnapshot) => void): Promise<UnlistenFn> =>
     listen<RuntimeSnapshot>("nodalroute://snapshot", (e) => cb(e.payload)),
@@ -520,7 +552,13 @@ function translatePreflightMessage(message: string): string {
 
 export function formatError(err: unknown): string {
   if (typeof err === "object" && err !== null && "message" in err) {
-    const e = err as { stage?: string; message: string; detail?: string; rolled_back?: boolean };
+    const e = err as { stage?: string; message: string; detail?: string; rolled_back?: boolean; code?: string | null };
+    if (
+      e.code &&
+      ["protection_conflict", "verification_failed", "rule_conflict", "identity_changed", "unsupported_dependency", "stale_preview", "reload_required", "recovery_required"].includes(e.code)
+    ) {
+      return statusLabel(e.message);
+    }
     if (/^(当前保护策略|没有当前节点的近期|请填写规范的私有|节点或保护范围已变化|允许的固定节点数量超过上限|无法核验防漂移 DNS 规则)/.test(e.message) || e.message?.startsWith("全机断线保护需要全局模式")) return statusLabel(e.message);
     if (e.stage === "SelectorRejected" || e.stage === "selector_rejected") {
       return e.message === "此策略组不支持手动切换，请在手动选择组中切换节点。"

@@ -6,6 +6,7 @@ pub mod probe;
 pub mod profile;
 pub mod redaction;
 pub mod self_hosted;
+pub mod service_routing;
 pub mod state;
 
 pub use error::{FailureStage, RouteError, RouteResult};
@@ -68,5 +69,12 @@ pub use self_hosted::{
     ServerProcessStatus, ServerResourceMetrics, ServerServiceProbeSnapshot, SshTargetConfig,
     TlsAuditSummary, TrustedCertPin, UpgradeImpactScope, UpgradePlanReadiness, VersionSummary,
     normalize_sha256_hex, validate_backup_id, validate_ssh_host, validate_ssh_user,
+};
+pub use service_routing::{
+    NODE_IDENTITY_VERSION, NodeRef, PendingServiceRouteOp, SERVICE_CATALOG_VERSION,
+    SERVICE_ROUTE_SCHEMA_VERSION, ServiceBinding, ServiceBindingTarget, ServiceRouteAction,
+    ServiceRouteApplyResult, ServiceRouteCandidate, ServiceRouteCandidatesPage,
+    ServiceRouteHostEvidence, ServiceRouteId, ServiceRouteItemStatus, ServiceRoutePreview,
+    ServiceRouteRecoveryAction, ServiceRouteStore, ServiceRouteVerification, ServiceRoutesStatus,
 };
 pub use state::{KernelState, RoutingMode, RuntimeSnapshot, SystemProxyState, TunIssue, TunState};

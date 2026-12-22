@@ -25,6 +25,13 @@ fn desktop_as(dir: &tempfile::TempDir, label: &str) -> impl Fn(&str, Value) -> R
             save_profile_raw,
             exit_protection,
             set_exit_protection,
+            service_routes_status,
+            service_route_candidates,
+            preview_service_route,
+            apply_service_route,
+            verify_service_route,
+            recover_service_route,
+            delete_profile,
             get_eval_state,
             get_traffic_stats,
             reset_traffic_stats,
@@ -521,4 +528,175 @@ fn self_hosted_ipc_enforces_main_window_and_validates_ssh_parameters() {
     .unwrap();
     let after = call(&main_win, "list_self_hosted_nodes", json!({"profileId": pid})).unwrap();
     assert_eq!(after.as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn service_routing_ipc_enforces_main_window_redacts_secrets_and_persists_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let tray = desktop_as(&dir, tray::TRAY_POPOVER_LABEL);
+    for (cmd, args) in [
+        ("service_routes_status", json!({})),
+        (
+            "service_route_candidates",
+            json!({"service": "claude"}),
+        ),
+        (
+            "preview_service_route",
+            json!({"service": "claude", "action": {"kind": "inherit"}}),
+        ),
+        (
+            "apply_service_route",
+            json!({"token": "bad", "opId": "op-1", "confirmReload": false}),
+        ),
+        ("verify_service_route", json!({"service": "claude"})),
+        (
+            "recover_service_route",
+            json!({"action": "reconcile", "expectedRevision": 0}),
+        ),
+    ] {
+        let err = tray(cmd, args).unwrap_err();
+        assert_eq!(err["stage"], "Permission", "{cmd}");
+    }
+
+    let invoke = desktop(&dir);
+    let raw_a = json!({
+        "outbounds": [
+            {"type": "selector", "tag": "Proxy", "outbounds": ["A1", "A2"]},
+            {"type": "http", "tag": "A1", "server": "198.51.100.1", "server_port": 8080},
+            {"type": "http", "tag": "A2", "server": "198.51.100.2", "server_port": 8080},
+            {"type": "direct", "tag": "direct"}
+        ],
+        "route": {"final": "Proxy"}
+    });
+    let raw_b = json!({
+        "outbounds": [
+            {"type": "selector", "tag": "ProxyB", "outbounds": ["B1"]},
+            {
+                "type": "socks",
+                "tag": "B1",
+                "server": "203.0.113.9",
+                "server_port": 1080,
+                "username": "fixture-user",
+                "password": "fixture-borrowed-secret-never-leak"
+            },
+            {"type": "direct", "tag": "direct"}
+        ],
+        "route": {"final": "ProxyB"}
+    });
+    let _prof_a = invoke(
+        "import_profile_text",
+        json!({"name": "Sub-A", "rawContent": raw_a.to_string()}),
+    )
+    .unwrap();
+    let prof_b = invoke(
+        "import_profile_text",
+        json!({"name": "Sub-B", "rawContent": raw_b.to_string()}),
+    )
+    .unwrap();
+    let prof_b_id = prof_b["id"].as_str().unwrap().to_string();
+
+    // Candidate listing MUST NEVER expose credentials.
+    let cands = invoke(
+        "service_route_candidates",
+        json!({"service": "claude", "profileId": prof_b_id}),
+    )
+    .unwrap();
+    assert!(!cands.to_string().contains("fixture-borrowed-secret-never-leak"));
+    assert!(!cands.to_string().contains("fixture-user"));
+    let b1 = cands["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["tag"] == "B1")
+        .unwrap();
+    assert_eq!(b1["selectable"], true);
+    let ref_id = b1["ref_id"].as_str().unwrap().to_string();
+
+    // Preview & offline apply (stopped kernel -> saved_pending_start).
+    let preview = invoke(
+        "preview_service_route",
+        json!({"service": "claude", "action": {"kind": "bind_node", "ref_id": ref_id}}),
+    )
+    .unwrap();
+    if preview["blocker_code"] == "protection_conflict" {
+        assert_eq!(invoke("service_routes_status",json!({})).unwrap()["kill_switch_active"], true);
+        assert!(preview["token"].is_null());
+        let err=invoke("apply_service_route", json!({"token":"invalid", "opId":"blocked","confirmReload":true})).unwrap_err();
+        assert_eq!(err["code"],"protection_conflict");
+        return;
+    }
+    assert!(preview["blocker_code"].is_null());
+    assert_eq!(preview["offline_save_only"], true);
+    let token = preview["token"].as_str().unwrap().to_string();
+
+    let applied = invoke(
+        "apply_service_route",
+        json!({"token": token, "opId": "ipc-bind-1", "confirmReload": false}),
+    )
+    .unwrap();
+    assert_eq!(applied["stage"], "saved_pending_start");
+    assert_eq!(applied["status"]["active_binding_count"], 1);
+
+    // Reusing the same token with a different opId MUST fail with stale_preview.
+    let reused = invoke(
+        "apply_service_route",
+        json!({"token": token, "opId": "ipc-bind-2", "confirmReload": false}),
+    )
+    .unwrap_err();
+    assert_eq!(reused["code"], "stale_preview");
+
+    // Deleting referenced inactive profile B MUST be rejected.
+    let del_err = invoke("delete_profile", json!({"profileId": prof_b_id})).unwrap_err();
+    assert_eq!(del_err["code"], "identity_changed");
+
+    // Verify route predictions across Rule / Global / Direct offline.
+    let verify = invoke("verify_service_route", json!({"service": "claude"})).unwrap();
+    let api_host = verify["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["host"] == "api.anthropic.com")
+        .unwrap();
+    assert!(
+        api_host["predicted_rule_outbound"]
+            .as_str()
+            .unwrap()
+            .starts_with("__nr_svc_claude_")
+    );
+    assert!(
+        api_host["predicted_global_outbound"]
+            .as_str()
+            .unwrap()
+            .starts_with("__nr_svc_claude_")
+    );
+    assert_eq!(api_host["predicted_direct_outbound"], "action:reject");
+
+    // Survives desktop restart.
+    drop(invoke);
+    let invoke = desktop(&dir);
+    let restored = invoke("service_routes_status", json!({})).unwrap();
+    assert_eq!(restored["active_binding_count"], 1);
+    let claude = restored["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["service"] == "claude")
+        .unwrap();
+    assert_eq!(claude["intent_kind"], "fixed_node");
+    assert_eq!(claude["node_label"], "B1");
+    assert_eq!(claude["execution_state"], "saved_pending_start");
+
+    // Undo back to inherit.
+    let undo_prev = invoke(
+        "preview_service_route",
+        json!({"service": "claude", "action": {"kind": "inherit"}}),
+    )
+    .unwrap();
+    let undo_tok = undo_prev["token"].as_str().unwrap().to_string();
+    let undone = invoke(
+        "apply_service_route",
+        json!({"token": undo_tok, "opId": "ipc-undo-1", "confirmReload": false}),
+    )
+    .unwrap();
+    assert_eq!(undone["status"]["active_binding_count"], 0);
 }

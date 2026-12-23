@@ -280,8 +280,8 @@ impl Orchestrator {
                 kernel.api_client.clone(),
                 kernel.mixed_port,
                 digest((
-                    // Pre-migration scores could include the generic exit's region and risk.
-                    "host-exit-v1",
+                    // Control decisions use transport-only scores, isolated from IP reputation.
+                    "transport-control-v2",
                     data.ai_guard.network.as_bytes(),
                     policy,
                     data.state.settings.scoring_profile_mode,

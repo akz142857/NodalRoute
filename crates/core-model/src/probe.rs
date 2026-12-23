@@ -492,6 +492,10 @@ pub struct AutoGuardEvent {
 pub struct ServiceSample {
     pub service: String,
     pub score: u8,
+    /// Pure transport-layer score (endpoint reachability and latency only), isolated from
+    /// IP reputation, GeoIP, hosting, DNSBL, and WAF signals for auto-guard decisions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport_score: Option<u8>,
     pub phase: String,
     pub reachable: usize,
     pub total: usize,
@@ -878,7 +882,7 @@ pub struct IpIntelReport {
     pub geo: Option<IpGeoSummary>,
     pub ptr: Option<String>,
     pub is_bogon: bool,
-    pub trust_score: u8,
+    pub trust_score: Option<u8>,
     pub trust_label: String,
     pub dnsbl_listed_count: usize,
     /// Successful answers only. The full list also includes failed queries.

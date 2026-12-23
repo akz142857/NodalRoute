@@ -11,7 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use uuid::Uuid;
 
-use crate::{build_http_client, fetch_ip_geo};
+use crate::{build_http_client, build_strict_https_client, fetch_ip_geo};
 
 const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
 const STUN_SERVER_PRIMARY: &str = "stun.cloudflare.com:3478";
@@ -21,15 +21,20 @@ const STUN_SERVER_FALLBACK: &str = "stun.l.google.com:19302";
 /// and UDP/STUN mapped addresses (System UDP + SOCKS5 UDP Associate via `sing-box` mixed port).
 pub async fn probe_leaks(proxy_port: Option<u16>) -> RouteResult<LeakDiagnosticsReport> {
     let direct_client = build_http_client(None, 8)?;
+    let direct_geo_client = build_strict_https_client(None, 4)?;
     let proxy_client = match proxy_port {
         Some(p) => Some(build_http_client(Some(p), 10)?),
         None => None,
     };
+    let proxy_geo_client = match proxy_port {
+        Some(p) => Some(build_strict_https_client(Some(p), 4)?),
+        None => None,
+    };
 
     let sys_dns_fut = tokio::task::spawn_blocking(read_system_dns_servers);
-    let direct_geo_fut = fetch_ip_geo(&direct_client, None);
+    let direct_geo_fut = fetch_ip_geo(&direct_geo_client, None);
     let proxy_geo_fut = async {
-        match &proxy_client {
+        match &proxy_geo_client {
             Some(c) => fetch_ip_geo(c, None).await,
             None => None,
         }

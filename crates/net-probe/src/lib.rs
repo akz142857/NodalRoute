@@ -21,6 +21,11 @@ pub const PROBE_USER_AGENT: &str = concat!("NodalRoute-Probe/", env!("CARGO_PKG_
 #[cfg(not(windows))]
 pub const PROBE_USER_AGENT: &str = concat!("NodalRoute-Probe/", env!("CARGO_PKG_VERSION"), " (macOS)");
 
+/// Maximum response size accepted for GeoIP metadata documents (64 KiB).
+pub const GEO_MAX_BODY_BYTES: usize = 64 * 1024;
+/// Maximum response size accepted for third-party threat-intel JSON documents (256 KiB).
+pub const INTEL_MAX_BODY_BYTES: usize = 256 * 1024;
+
 #[derive(Debug)]
 enum ProbeBodyError {
     TooLarge,
@@ -79,6 +84,24 @@ pub fn build_http_client(
         reqwest::redirect::Policy::default(),
         false,
         None,
+        false,
+    )
+}
+
+/// Builds a strict HTTPS-only client with redirects disabled for GeoIP and external threat-intel
+/// lookups so HTTP downgrades, cross-domain redirects, and API key forwarding are blocked at the
+/// transport layer.
+pub fn build_strict_https_client(
+    proxy_port: Option<u16>,
+    timeout_secs: u64,
+) -> RouteResult<reqwest::Client> {
+    http_client(
+        proxy_port,
+        timeout_secs,
+        reqwest::redirect::Policy::none(),
+        true,
+        None,
+        true,
     )
 }
 
@@ -88,7 +111,7 @@ pub fn build_http_client_with_redirect(
     timeout_secs: u64,
     redirect: reqwest::redirect::Policy,
 ) -> RouteResult<reqwest::Client> {
-    http_client(proxy_port, timeout_secs, redirect, false, None)
+    http_client(proxy_port, timeout_secs, redirect, false, None, false)
 }
 
 /// Like [`build_http_client_with_redirect`], but a direct connection may only reach
@@ -101,7 +124,7 @@ pub fn build_public_http_client(
     timeout_secs: u64,
     redirect: reqwest::redirect::Policy,
 ) -> RouteResult<reqwest::Client> {
-    http_client(proxy_port, timeout_secs, redirect, true, None)
+    http_client(proxy_port, timeout_secs, redirect, true, None, false)
 }
 
 pub fn build_public_http_client_with_ua(
@@ -110,7 +133,14 @@ pub fn build_public_http_client_with_ua(
     redirect: reqwest::redirect::Policy,
     user_agent: &str,
 ) -> RouteResult<reqwest::Client> {
-    http_client(proxy_port, timeout_secs, redirect, true, Some(user_agent))
+    http_client(
+        proxy_port,
+        timeout_secs,
+        redirect,
+        true,
+        Some(user_agent),
+        false,
+    )
 }
 
 struct PublicOnlyResolver;
@@ -120,7 +150,7 @@ impl reqwest::dns::Resolve for PublicOnlyResolver {
         Box::pin(async move {
             let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((name.as_str(), 0))
                 .await?
-                .filter(|addr| !is_bogon_ip(addr.ip()))
+                .filter(|addr| is_public_routable_ip(addr.ip()))
                 .collect();
             if addrs.is_empty() {
                 return Err("host resolves only to local or reserved addresses".into());
@@ -136,11 +166,13 @@ fn http_client(
     redirect: reqwest::redirect::Policy,
     public_only: bool,
     user_agent: Option<&str>,
+    https_only: bool,
 ) -> RouteResult<reqwest::Client> {
     // Share connections within a probe only. The same loopback port can
     // belong to a different route, node or kernel on the next invocation.
     let mut builder = reqwest::Client::builder()
         .redirect(redirect)
+        .https_only(https_only)
         .timeout(Duration::from_secs(timeout_secs))
         .connect_timeout(Duration::from_secs(timeout_secs.min(8)))
         .user_agent(user_agent.unwrap_or(PROBE_USER_AGENT));
@@ -186,35 +218,204 @@ async fn hedged<T>(
     }
 }
 
-fn checked_ip(value: &str, requested: Option<&str>) -> Option<String> {
-    let ip = value.parse::<IpAddr>().ok()?;
-    if let Some(expected) = requested
-        && expected.parse::<IpAddr>().ok()? != ip
-    {
+/// Checks that an IP address is a globally routable public IP (rejects private, loopback,
+/// link-local, CGNAT, FakeIP, documentation, reserved, and non-global IPv6 addresses).
+pub fn is_public_routable_ip(ip: IpAddr) -> bool {
+    let canonical = ip.to_canonical();
+    if is_bogon_ip(canonical) {
+        return false;
+    }
+    match canonical {
+        IpAddr::V4(v4) => {
+            let [a, b, c, d] = v4.octets();
+            !matches!(a, 0 | 240..=255) && ([a, b, c] != [192, 0, 0] || matches!(d, 9 | 10))
+        }
+        IpAddr::V6(v6) => {
+            let [a, b, c, ..] = v6.segments();
+            a & 0xe000 == 0x2000 && [a, b, c] != [0x2001, 2, 0] && !(a == 0x3fff && b < 0x1000)
+        }
+    }
+}
+
+/// Validates a response IP echoed by a third-party GeoIP/intel provider:
+/// - must be a valid public routable IP,
+/// - if `requested` is `Some`, must match the requested IP and address family after canonicalization.
+pub(crate) fn checked_public_geo_ip(value: &str, requested: Option<&str>) -> Option<String> {
+    let ip = value.trim().parse::<IpAddr>().ok()?.to_canonical();
+    if !is_public_routable_ip(ip) {
         return None;
+    }
+    if let Some(expected_raw) = requested {
+        let expected = expected_raw.trim().parse::<IpAddr>().ok()?.to_canonical();
+        if expected != ip {
+            return None;
+        }
     }
     Some(ip.to_string())
 }
 
-/// Fetches GeoIP + ASN summary for a target IP (or visitor IP when `ip` is `None`).
-/// Prioritizes `ip-api.com` (real database-backed `hosting` and `proxy` flags) with a
-/// 1.5s hedged fallback to `ipwho.is`, then `ipinfo.io`, eliminating 10–30s stalls when
-/// shared VPN exits are rate-limited.
-pub async fn fetch_ip_geo(client: &reqwest::Client, ip: Option<&str>) -> Option<IpGeoSummary> {
-    let primary = hedged(
-        fetch_from_ipapi(client, ip),
-        fetch_from_ipwhois(client, ip),
-        Duration::from_millis(1500),
-    )
-    .await;
+fn valid_country_code(raw: Option<&str>) -> Option<String> {
+    let code = raw?.trim();
+    if code.len() == 2 && code.bytes().all(|b| b.is_ascii_alphabetic()) {
+        Some(code.to_ascii_uppercase())
+    } else {
+        None
+    }
+}
 
-    let mut summary = match primary {
-        Some(res) => res,
-        None => fetch_from_ipinfo(client, ip).await?,
+/// Validates and sends a strict HTTPS JSON request to a fixed expected host with size limits
+/// and post-response URL/status/header verification (rejecting downgrades, redirects, partial
+/// responses, WAF challenges, and oversized bodies).
+pub(crate) async fn fetch_verified_https_json(
+    client: &reqwest::Client,
+    url_str: &str,
+    expected_host: &str,
+    headers: &[(&str, &str)],
+    max_bytes: usize,
+) -> Option<Value> {
+    let parsed = url::Url::parse(url_str).ok()?;
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if !host.eq_ignore_ascii_case(expected_host) {
+        return None;
+    }
+    // Shared egress addresses share a quota. Do not retain any target IP or key.
+    static GEO_RESUME: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let quota = expected_host == "ipwho.is";
+    if quota
+        && GEO_RESUME
+            .lock()
+            .ok()?
+            .is_some_and(|t| t > std::time::Instant::now())
+    {
+        return None;
+    }
+    let mut req = client.get(parsed.as_str());
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let resp = req.send().await.ok()?;
+    if quota && resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let delay = geo_retry_delay(resp.headers().get(reqwest::header::RETRY_AFTER));
+        let until = std::time::Instant::now() + delay;
+        let mut resume = GEO_RESUME.lock().ok()?;
+        *resume = Some(resume.map_or(until, |old| old.max(until)));
+        return None;
+    }
+    if resp.status() != reqwest::StatusCode::OK {
+        return None;
+    }
+    if resp.headers().contains_key("cf-mitigated")
+        || resp.headers().contains_key(reqwest::header::CONTENT_RANGE)
+    {
+        return None;
+    }
+    if resp.url().scheme() != "https"
+        || !resp
+            .url()
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case(expected_host))
+    {
+        return None;
+    }
+    let bytes = probe_body(resp, max_bytes).await.ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn geo_retry_delay(value: Option<&reqwest::header::HeaderValue>) -> Duration {
+    let secs = value
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok());
+    Duration::from_secs(secs.unwrap_or(86400).clamp(1, 86400))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GeoProviderKind {
+    IpWhoIs,
+    #[cfg(test)]
+    IpInfo,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct GeoEndpoint {
+    pub kind: GeoProviderKind,
+    pub base_url: String,
+    pub expected_host: String,
+    pub source: String,
+}
+
+impl GeoEndpoint {
+    fn request_url(&self, ip: Option<&str>) -> String {
+        let base = self.base_url.trim_end_matches('/');
+        match (self.kind, ip) {
+            (GeoProviderKind::IpWhoIs, Some(addr)) => format!("{base}/{addr}"),
+            (GeoProviderKind::IpWhoIs, None) => format!("{base}/"),
+            #[cfg(test)]
+            (GeoProviderKind::IpInfo, Some(addr)) => format!("{base}/{addr}/json"),
+            #[cfg(test)]
+            (GeoProviderKind::IpInfo, None) => format!("{base}/json"),
+        }
+    }
+}
+
+fn default_geo_endpoint() -> GeoEndpoint {
+    GeoEndpoint {
+        kind: GeoProviderKind::IpWhoIs,
+        base_url: "https://ipwho.is".into(),
+        expected_host: "ipwho.is".into(),
+        source: "ipwho.is".into(),
+    }
+}
+
+/// Only IPWhois is enabled. No automatic disclosure to another provider on failure.
+pub(crate) async fn fetch_ip_geo(
+    client: &reqwest::Client,
+    ip: Option<&str>,
+) -> Option<IpGeoSummary> {
+    fetch_ip_geo_with_endpoints(
+        client,
+        ip,
+        &default_geo_endpoint(),
+        None,
+        Duration::from_secs(3),
+    )
+    .await
+}
+
+pub(crate) async fn fetch_ip_geo_with_endpoints(
+    client: &reqwest::Client,
+    ip: Option<&str>,
+    primary: &GeoEndpoint,
+    backup: Option<&GeoEndpoint>,
+    total_budget: Duration,
+) -> Option<IpGeoSummary> {
+    let normalized_target = match ip {
+        Some(raw) => {
+            let parsed = raw.trim().parse::<IpAddr>().ok()?.to_canonical();
+            if !is_public_routable_ip(parsed) {
+                return None;
+            }
+            Some(parsed.to_string())
+        }
+        None => None,
     };
+    let target_ref = normalized_target.as_deref();
+
+    let mut summary = tokio::time::timeout(
+        total_budget,
+        hedged(
+            fetch_geo_endpoint(client, target_ref, primary),
+            async { fetch_geo_endpoint(client, target_ref, backup?).await },
+            Duration::from_millis(1200),
+        ),
+    )
+    .await
+    .ok()??;
 
     // Cross-check against known hosting/VPS ASNs and provider names so datacenter IPs
-    // (such as Vultr / AS20473 "The Constant Company, LLC") are never misclassified as residential.
+    // (such as Vultr / AS20473 "The Constant Company, LLC") are never misclassified.
     if detect_hosting_by_asn_or_org(summary.asn.as_deref(), summary.org.as_deref()) {
         summary.is_hosting = Some(true);
     }
@@ -222,25 +423,38 @@ pub async fn fetch_ip_geo(client: &reqwest::Client, ip: Option<&str>) -> Option<
     Some(summary)
 }
 
-async fn fetch_from_ipwhois(client: &reqwest::Client, ip: Option<&str>) -> Option<IpGeoSummary> {
-    let url = match ip {
-        Some(addr) => format!("https://ipwho.is/{addr}"),
-        None => "https://ipwho.is/".to_string(),
-    };
-    let resp = client.get(&url).send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
+async fn fetch_geo_endpoint(
+    client: &reqwest::Client,
+    ip: Option<&str>,
+    endpoint: &GeoEndpoint,
+) -> Option<IpGeoSummary> {
+    let url = endpoint.request_url(ip);
+    let val = fetch_verified_https_json(
+        client,
+        &url,
+        &endpoint.expected_host,
+        &[],
+        GEO_MAX_BODY_BYTES,
+    )
+    .await?;
+    match endpoint.kind {
+        GeoProviderKind::IpWhoIs => parse_ipwhois_summary(&val, ip, &endpoint.source),
+        #[cfg(test)]
+        GeoProviderKind::IpInfo => parse_ipinfo_summary(&val, ip, &endpoint.source),
     }
-    let val: Value = crate::probe_json(resp).await.ok()?;
+}
+
+fn parse_ipwhois_summary(val: &Value, ip: Option<&str>, source: &str) -> Option<IpGeoSummary> {
     if val.get("success").and_then(|v| v.as_bool()) == Some(false) {
         return None;
     }
-    let ip_str = checked_ip(val.get("ip")?.as_str()?, ip)?;
+    let ip_str = checked_public_geo_ip(val.get("ip")?.as_str()?, ip)?;
     let conn = val.get("connection");
     let asn_num = conn.and_then(|c| c.get("asn")).and_then(|v| v.as_u64());
     let org = conn
         .and_then(|c| c.get("org").or_else(|| c.get("isp")))
         .and_then(|v| v.as_str())
+        .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
     let isp = conn
@@ -254,19 +468,20 @@ async fn fetch_from_ipwhois(client: &reqwest::Client, ip: Option<&str>) -> Optio
         country: val
             .get("country")
             .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(|s| s.to_string()),
-        country_code: val
-            .get("country_code")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string()),
+        country_code: valid_country_code(val.get("country_code").and_then(|v| v.as_str())),
         region: val
             .get("region")
             .and_then(|v| v.as_str())
+            .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string()),
         city: val
             .get("city")
             .and_then(|v| v.as_str())
+            .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string()),
         asn: asn_num.map(|n| format!("AS{n}")),
@@ -275,89 +490,32 @@ async fn fetch_from_ipwhois(client: &reqwest::Client, ip: Option<&str>) -> Optio
             .get("timezone")
             .and_then(|t| t.get("id"))
             .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(|s| s.to_string()),
         // ipwho.is free tier lacks an authoritative hosting flag: only set Some(true) when matched,
-        // leaving None otherwise so we never falsely claim an unverified IP is residential.
+        // leaving None otherwise so we never falsely claim an unverified IP is non-hosting or residential.
         is_hosting: if is_hosting { Some(true) } else { None },
         is_proxy: None,
-        source: "ipwho.is".to_string(),
+        source: source.to_string(),
     })
 }
 
-async fn fetch_from_ipapi(client: &reqwest::Client, ip: Option<&str>) -> Option<IpGeoSummary> {
-    let target = ip.unwrap_or("");
-    let url = format!(
-        "http://ip-api.com/json/{target}?fields=status,country,countryCode,regionName,city,timezone,isp,org,as,proxy,hosting,query"
-    );
-    let resp = client.get(&url).send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let val: Value = crate::probe_json(resp).await.ok()?;
-    if val.get("status").and_then(|v| v.as_str()) != Some("success") {
-        return None;
-    }
-    let ip_str = checked_ip(val.get("query")?.as_str()?, ip)?;
-    let as_field = val.get("as").and_then(|v| v.as_str()).unwrap_or_default();
-    let asn = as_field
-        .split_whitespace()
-        .next()
-        .filter(|s| s.starts_with("AS"))
-        .map(|s| s.to_string());
-    let org = val
+#[cfg(test)]
+fn parse_ipinfo_summary(val: &Value, ip: Option<&str>, source: &str) -> Option<IpGeoSummary> {
+    let ip_str = checked_public_geo_ip(val.get("ip")?.as_str()?, ip)?;
+    let org_raw = val
         .get("org")
-        .or_else(|| val.get("isp"))
         .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string());
-
-    Some(IpGeoSummary {
-        ip: ip_str,
-        country: val
-            .get("country")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string()),
-        country_code: val
-            .get("countryCode")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string()),
-        region: val
-            .get("regionName")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string()),
-        city: val
-            .get("city")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string()),
-        asn,
-        org,
-        timezone: val
-            .get("timezone")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string()),
-        is_hosting: val.get("hosting").and_then(|v| v.as_bool()),
-        is_proxy: val.get("proxy").and_then(|v| v.as_bool()),
-        source: "ip-api.com".to_string(),
-    })
-}
-
-async fn fetch_from_ipinfo(client: &reqwest::Client, ip: Option<&str>) -> Option<IpGeoSummary> {
-    let url = match ip {
-        Some(addr) => format!("https://ipinfo.io/{addr}/json"),
-        None => "https://ipinfo.io/json".to_string(),
-    };
-    let resp = client.get(&url).send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let val: Value = crate::probe_json(resp).await.ok()?;
-    let ip_str = checked_ip(val.get("ip")?.as_str()?, ip)?;
-    let org_raw = val.get("org").and_then(|v| v.as_str()).unwrap_or_default();
+        .unwrap_or_default()
+        .trim();
     let (asn, org) = if let Some((a, rest)) = org_raw.split_once(' ') {
-        if a.starts_with("AS") {
-            (Some(a.to_string()), Some(rest.to_string()))
+        if a.starts_with("AS") && a[2..].bytes().all(|b| b.is_ascii_digit()) && a.len() > 2 {
+            let rest = rest.trim();
+            (
+                Some(a.to_string()),
+                (!rest.is_empty()).then(|| rest.to_string()),
+            )
         } else {
             (None, Some(org_raw.to_string()))
         }
@@ -366,10 +524,7 @@ async fn fetch_from_ipinfo(client: &reqwest::Client, ip: Option<&str>) -> Option
     } else {
         (None, None)
     };
-    let cc = val
-        .get("country")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
+    let cc = valid_country_code(val.get("country").and_then(|v| v.as_str()));
     let is_hosting = detect_hosting_heuristic(org.as_deref().unwrap_or_default());
 
     Some(IpGeoSummary {
@@ -379,20 +534,26 @@ async fn fetch_from_ipinfo(client: &reqwest::Client, ip: Option<&str>) -> Option
         region: val
             .get("region")
             .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(|s| s.to_string()),
         city: val
             .get("city")
             .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(|s| s.to_string()),
         asn,
         org,
         timezone: val
             .get("timezone")
             .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(|s| s.to_string()),
         is_hosting: if is_hosting { Some(true) } else { None },
         is_proxy: None,
-        source: "ipinfo.io".to_string(),
+        source: source.to_string(),
     })
 }
 
@@ -636,6 +797,9 @@ pub fn parse_cf_trace_body(body: &str) -> std::collections::HashMap<String, Stri
 }
 
 #[cfg(test)]
+mod test_tls;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::str::FromStr;
@@ -678,11 +842,210 @@ mod tests {
     #[test]
     fn geo_must_describe_the_requested_ip() {
         assert_eq!(
-            checked_ip("2001:db8::1", Some("2001:db8:0::1")).as_deref(),
-            Some("2001:db8::1")
+            checked_public_geo_ip("2606:4700::1", Some("2606:4700:0::1")).as_deref(),
+            Some("2606:4700::1")
         );
-        assert_eq!(checked_ip("192.0.2.2", Some("192.0.2.1")), None);
-        assert_eq!(checked_ip("invalid", None), None);
+        assert_eq!(checked_public_geo_ip("1.1.1.1", Some("8.8.8.8")), None);
+        assert_eq!(checked_public_geo_ip("192.0.2.2", Some("192.0.2.1")), None);
+        assert_eq!(checked_public_geo_ip("127.0.0.1", None), None);
+        assert_eq!(checked_public_geo_ip("10.0.0.1", Some("10.0.0.1")), None);
+        assert_eq!(checked_public_geo_ip("invalid", None), None);
+    }
+
+    #[test]
+    fn e02_default_geo_endpoints_are_https_only_without_ip_api() {
+        let ep = default_geo_endpoint();
+        assert_eq!(ep.base_url, "https://ipwho.is");
+        assert_eq!(ep.expected_host, "ipwho.is");
+        assert_eq!(geo_retry_delay(None).as_secs(), 86400);
+        assert_eq!(
+            geo_retry_delay(Some(&"120".parse().unwrap())).as_secs(),
+            120
+        );
+    }
+
+    #[tokio::test]
+    async fn e02_geo_rejects_bogon_and_http_targets_with_zero_requests() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            while let Ok((_sock, _)) = listener.accept().await {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let client = build_strict_https_client(None, 2).unwrap();
+        let https_ep = GeoEndpoint {
+            kind: GeoProviderKind::IpWhoIs,
+            base_url: format!("https://127.0.0.1:{port}"),
+            expected_host: "127.0.0.1".into(),
+            source: "test".into(),
+        };
+        let http_ep = GeoEndpoint {
+            kind: GeoProviderKind::IpInfo,
+            base_url: format!("http://127.0.0.1:{port}"),
+            expected_host: "127.0.0.1".into(),
+            source: "http-test".into(),
+        };
+
+        for non_public in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "192.168.1.1",
+            "100.64.0.1",
+            "198.18.0.1",
+            "0.0.0.1",
+            "::1",
+            "fe80::1",
+            "2001:db8::1",
+        ] {
+            assert!(
+                fetch_ip_geo_with_endpoints(
+                    &client,
+                    Some(non_public),
+                    &https_ep,
+                    Some(&https_ep),
+                    Duration::from_secs(2),
+                )
+                .await
+                .is_none(),
+                "non-public target {non_public} must be rejected"
+            );
+        }
+        assert!(
+            fetch_ip_geo_with_endpoints(
+                &client,
+                Some("1.1.1.1"),
+                &http_ep,
+                Some(&http_ep),
+                Duration::from_secs(2),
+            )
+            .await
+            .is_none(),
+            "plaintext http:// endpoint must be rejected before sending"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn e02_geo_https_verification_and_backup_fallback() {
+        let fx = test_tls::LoopbackTlsFixture::start();
+        let client = fx.strict_client();
+        let ep = |kind, base: String, source: &str| GeoEndpoint {
+            kind,
+            base_url: base,
+            expected_host: "127.0.0.1".into(),
+            source: source.into(),
+        };
+        let backup = ep(
+            GeoProviderKind::IpInfo,
+            format!("{}/ok-ipinfo", fx.trusted_base),
+            "ipinfo-backup",
+        );
+
+        // 1) Primary succeeds over verified HTTPS and does NOT falsely set is_hosting=Some(false).
+        let ok_primary = ep(
+            GeoProviderKind::IpWhoIs,
+            format!("{}/ok-ipwhois", fx.trusted_base),
+            "ipwhois-primary",
+        );
+        let res = fetch_ip_geo_with_endpoints(
+            &client,
+            Some("1.1.1.1"),
+            &ok_primary,
+            Some(&backup),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.source, "ipwhois-primary");
+        assert_eq!(res.ip, "1.1.1.1");
+        assert_eq!(res.is_hosting, None);
+
+        // 2) Untrusted cert, HTTP downgrade, redirect, wrong/bogon IP, oversized (CL & chunked),
+        //    and cf-mitigated primary responses must all be rejected and fall back to valid HTTPS backup.
+        let bad_primaries = [
+            ep(
+                GeoProviderKind::IpWhoIs,
+                format!("{}/ok-ipwhois", fx.untrusted_base),
+                "untrusted",
+            ),
+            ep(
+                GeoProviderKind::IpWhoIs,
+                format!("{}/downgrade", fx.trusted_base),
+                "downgrade",
+            ),
+            ep(
+                GeoProviderKind::IpWhoIs,
+                format!("{}/redirect", fx.trusted_base),
+                "redirect",
+            ),
+            ep(
+                GeoProviderKind::IpWhoIs,
+                format!("{}/wrong-ip", fx.trusted_base),
+                "wrong-ip",
+            ),
+            ep(
+                GeoProviderKind::IpWhoIs,
+                format!("{}/bogon-ip", fx.trusted_base),
+                "bogon-ip",
+            ),
+            ep(
+                GeoProviderKind::IpWhoIs,
+                format!("{}/oversized-cl", fx.trusted_base),
+                "oversized-cl",
+            ),
+            ep(
+                GeoProviderKind::IpWhoIs,
+                format!("{}/oversized-chunked", fx.trusted_base),
+                "oversized-chunked",
+            ),
+            ep(
+                GeoProviderKind::IpWhoIs,
+                format!("{}/cf-mitigated", fx.trusted_base),
+                "cf-mitigated",
+            ),
+        ];
+        for primary in &bad_primaries {
+            let fallback = fetch_ip_geo_with_endpoints(
+                &client,
+                Some("1.1.1.1"),
+                primary,
+                Some(&backup),
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap_or_else(|| panic!("expected valid HTTPS backup for {}", primary.source));
+            assert_eq!(
+                fallback.source, "ipinfo-backup",
+                "primary {} must not win",
+                primary.source
+            );
+            assert_eq!(fallback.ip, "1.1.1.1");
+            assert_eq!(fallback.country_code.as_deref(), Some("US"));
+        }
+
+        // 3) When both providers fail, degrade cleanly to None without touching HTTP.
+        let failed = fetch_ip_geo_with_endpoints(
+            &client,
+            Some("1.1.1.1"),
+            &bad_primaries[0],
+            Some(&bad_primaries[1]),
+            Duration::from_secs(3),
+        )
+        .await;
+        assert!(failed.is_none());
+
+        // 4) Confirm neither the HTTP downgrade trap nor the redirect trap was ever contacted.
+        let traps = fx.traps_log();
+        assert!(
+            traps.is_empty(),
+            "redirect/downgrade trap must receive 0 requests, got: {traps}"
+        );
     }
 
     #[test]
@@ -716,5 +1079,72 @@ mod tests {
         assert!(detect_hosting_heuristic("The Constant Company, LLC (Vultr)"));
         assert!(detect_hosting_heuristic("Amazon Data Services Singapore"));
         assert!(!detect_hosting_heuristic("China Telecom Guangdong"));
+    }
+}
+
+#[cfg(test)]
+mod geo_transport_tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn rejected_requests_never_reach_proxy_and_failed_tls_never_downgrades() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client =
+            build_strict_https_client(Some(listener.local_addr().unwrap().port()), 2).unwrap();
+        for ip in [
+            "127.0.0.1",
+            "::ffff:10.0.0.1",
+            "192.0.2.1",
+            "0.1.2.3",
+            "198.18.0.1",
+            "bad",
+        ] {
+            assert!(fetch_ip_geo(&client, Some(ip)).await.is_none());
+        }
+        for url in ["http://ipwho.is/", "https://ipwho.is@other.invalid/"] {
+            assert!(
+                fetch_verified_https_json(&client, url, "ipwho.is", &[("Key", "fixture")], 16)
+                    .await
+                    .is_none()
+            );
+        }
+        let observe = async {
+            {
+                let host = "ipwho.is";
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                while !bytes.ends_with(b"\r\n\r\n") {
+                    bytes.push(socket.read_u8().await.unwrap());
+                    assert!(bytes.len() < 4096);
+                }
+                let request = String::from_utf8(bytes).unwrap();
+                assert!(request.starts_with(&format!("CONNECT {host}:443 HTTP/")));
+                assert!(!request.contains("fixture"));
+                // Drop the tunnel before the handshake.
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (geo, ()) = tokio::join!(fetch_ip_geo(&client, None), observe);
+            assert!(geo.is_none());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn both_sources_require_matching_public_echo() {
+        for parse in [parse_ipwhois_summary, parse_ipinfo_summary] {
+            for invalid in [
+                serde_json::json!({}),
+                serde_json::json!({"ip":"::1"}),
+                serde_json::json!({"ip":"10.0.0.2"}),
+            ] {
+                assert!(parse(&invalid, None, "fixture").is_none());
+            }
+            let response = serde_json::json!({"ip":"2606:4700::1","success":true});
+            assert!(parse(&response, Some("2606:4700::2"), "fixture").is_none());
+            assert!(parse(&response, Some("2606:4700:0::1"), "fixture").is_some());
+        }
     }
 }

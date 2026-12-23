@@ -108,7 +108,7 @@ enum LocalAction {
 
 #[derive(Subcommand)]
 enum ProbeAction {
-    /// Detect direct/proxy exit IPs and split-tunneling exits
+    /// Detect proxy and split-tunneling exits (requires --proxy-port)
     Exit,
     /// Run 24-site multi-region connectivity & latency matrix
     Matrix,
@@ -125,7 +125,7 @@ enum ProbeAction {
     Ai,
     /// Fetch official Statuspage health for AI, cloud, and dev services
     Status,
-    /// Run active DNS leak & UDP/STUN leak diagnostics
+    /// Direct leak checks require verified desktop runtime state
     Leaks,
     /// Lookup IP/domain GeoIP, PTR, Bogon, 12-source DNSBL & RDAP
     Ip { query: Option<String> },
@@ -289,6 +289,20 @@ async fn main() {
             );
         }
         Commands::Probe { proxy_port, action } => {
+            let external = matches!(
+                action,
+                ProbeAction::Exit
+                    | ProbeAction::Ai
+                    | ProbeAction::Ip { .. }
+                    | ProbeAction::Rdap { .. }
+            );
+            if (external || matches!(action, ProbeAction::Matrix | ProbeAction::Status))
+                && let Err(err) =
+                    orchestrator::exit_protection::check_cli_probe(proxy_port, external)
+            {
+                eprintln!("{}", err.message);
+                std::process::exit(1);
+            }
             let out: Result<String, core_model::RouteError> = match action {
                 ProbeAction::Exit => net_probe::exit::probe_exit_summary(proxy_port)
                     .await
@@ -317,9 +331,10 @@ async fn main() {
                 ProbeAction::Status => net_probe::ai::probe_service_statuses(proxy_port)
                     .await
                     .map(|r| serde_json::to_string_pretty(&r).unwrap()),
-                ProbeAction::Leaks => net_probe::leaks::probe_leaks(proxy_port)
-                    .await
-                    .map(|r| serde_json::to_string_pretty(&r).unwrap()),
+                ProbeAction::Leaks => Err(core_model::RouteError::new(
+                    core_model::FailureStage::NetProbe,
+                    "独立 CLI 无法核实直连权限，请在桌面端运行泄漏检测。",
+                )),
                 ProbeAction::Ip { query } => {
                     net_probe::intel::probe_ip_intel(query.as_deref(), proxy_port)
                         .await

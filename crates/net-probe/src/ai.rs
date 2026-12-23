@@ -11,17 +11,33 @@ use core_model::{
     ScoreBreakdown, ScoringPolicy, ScoringProfileMode, ServiceExitTrace, TraceFailure,
 };
 use futures_util::future::join_all;
-use serde_json::Value;
 use tokio::sync::Semaphore;
 
 use crate::{
-    build_http_client, detect_hosting_by_asn_or_org, detect_hosting_ptr, detect_local_locale,
-    detect_local_timezone,
-    fetch_ip_geo,
+    INTEL_MAX_BODY_BYTES, build_strict_https_client, checked_public_geo_ip,
+    detect_hosting_by_asn_or_org, detect_hosting_ptr, detect_local_locale, detect_local_timezone,
+    fetch_ip_geo, fetch_verified_https_json,
     intel::{check_all_dnsbl, doh_lookup_ptr},
-    is_bogon_ip,
+    is_bogon_ip, is_public_routable_ip,
     scoring::{NetworkScoreInput, ScoringEngine, ServiceScoreInput},
 };
+
+/// Safety and privacy controls for AI readiness probes.
+/// Defaults fail closed: bypass-direct comparison is off unless explicitly authorized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AiProbeControl {
+    pub allow_direct_comparison: bool,
+    pub external_intel_enabled: bool,
+}
+
+impl Default for AiProbeControl {
+    fn default() -> Self {
+        Self {
+            allow_direct_comparison: false,
+            external_intel_enabled: true,
+        }
+    }
+}
 
 /// Optional user-supplied (BYOK) commercial threat-intel API keys loaded from macOS Keychain.
 #[derive(Debug, Default, Clone)]
@@ -240,16 +256,36 @@ async fn fetch_cf_trace_with_jitter(client: &reqwest::Client, url: &str) -> Opti
 /// Queries `proxycheck.io` (zero-key public tier) for real IP risk score (0-100),
 /// infrastructure type (`Hosting`/`VPN`/`Residential`), and subnet neighbor proxy count.
 async fn fetch_proxycheck(client: &reqwest::Client, ip: &str) -> Option<ProxyCheckInfo> {
-    let url = format!("https://proxycheck.io/v2/{ip}?vpn=1&asn=1&risk=1");
-    let resp = client.get(&url).send().await.ok()?;
-    if !resp.status().is_success() {
+    fetch_proxycheck_from(client, "https://proxycheck.io", "proxycheck.io", ip).await
+}
+
+async fn fetch_proxycheck_from(
+    client: &reqwest::Client,
+    base_url: &str,
+    expected_host: &str,
+    ip: &str,
+) -> Option<ProxyCheckInfo> {
+    let target = ip.trim().parse::<IpAddr>().ok()?.to_canonical();
+    if !is_public_routable_ip(target) {
         return None;
     }
-    let val: Value = crate::probe_json(resp).await.ok()?;
+    let ip_norm = target.to_string();
+    let url = format!(
+        "{}/v2/{ip_norm}?vpn=1&asn=1&risk=1",
+        base_url.trim_end_matches('/')
+    );
+    let val = fetch_verified_https_json(
+        client,
+        url.as_str(),
+        expected_host,
+        &[],
+        INTEL_MAX_BODY_BYTES,
+    )
+    .await?;
     if val.get("status").and_then(|v| v.as_str()) != Some("ok") {
         return None;
     }
-    let rec = val.get(ip)?;
+    let rec = val.get(&ip_norm)?;
     Some(ProxyCheckInfo {
         risk_score: rec
             .get("risk")
@@ -258,6 +294,7 @@ async fn fetch_proxycheck(client: &reqwest::Client, ip: &str) -> Option<ProxyChe
         ip_type: rec
             .get("type")
             .and_then(|v| v.as_str())
+            .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string()),
         is_proxy: rec
@@ -269,18 +306,42 @@ async fn fetch_proxycheck(client: &reqwest::Client, ip: &str) -> Option<ProxyChe
             .get("organisation")
             .or_else(|| rec.get("provider"))
             .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(|s| s.to_string()),
     })
 }
 
 /// Optional BYOK `ipapi.is` deep threat-intel lookup (1000/day free key).
 async fn fetch_ipapi_is(client: &reqwest::Client, ip: &str, key: &str) -> Option<IpApiIsInfo> {
-    let url = format!("https://api.ipapi.is/?q={ip}&key={key}");
-    let resp = client.get(&url).send().await.ok()?;
-    if !resp.status().is_success() {
+    fetch_ipapi_is_from(client, "https://api.ipapi.is", "api.ipapi.is", ip, key).await
+}
+
+async fn fetch_ipapi_is_from(
+    client: &reqwest::Client,
+    base_url: &str,
+    expected_host: &str,
+    ip: &str,
+    key: &str,
+) -> Option<IpApiIsInfo> {
+    let target = ip.trim().parse::<IpAddr>().ok()?.to_canonical();
+    if !is_public_routable_ip(target) {
         return None;
     }
-    let val: Value = crate::probe_json(resp).await.ok()?;
+    let ip_norm = target.to_string();
+    let mut url = url::Url::parse(base_url).ok()?;
+    url.query_pairs_mut()
+        .append_pair("q", &ip_norm)
+        .append_pair("key", key);
+    let val = fetch_verified_https_json(
+        client,
+        url.as_str(),
+        expected_host,
+        &[],
+        INTEL_MAX_BODY_BYTES,
+    )
+    .await?;
+    checked_public_geo_ip(val.get("ip")?.as_str()?, Some(&ip_norm))?;
     Some(IpApiIsInfo {
         is_datacenter: val.get("is_datacenter").and_then(|v| v.as_bool()),
         is_vpn: val.get("is_vpn").and_then(|v| v.as_bool()),
@@ -290,24 +351,49 @@ async fn fetch_ipapi_is(client: &reqwest::Client, ip: &str, key: &str) -> Option
         asn_type: val
             .pointer("/asn/type")
             .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(|s| s.to_string()),
     })
 }
 
 /// Optional BYOK `AbuseIPDB` v2 lookup returning real 0-100 `abuseConfidenceScore`.
 async fn fetch_abuseipdb(client: &reqwest::Client, ip: &str, key: &str) -> Option<u8> {
-    let url = format!("https://api.abuseipdb.com/api/v2/check?ipAddress={ip}&maxAgeInDays=90");
-    let resp = client
-        .get(&url)
-        .header("Key", key)
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
+    fetch_abuseipdb_from(
+        client,
+        "https://api.abuseipdb.com",
+        "api.abuseipdb.com",
+        ip,
+        key,
+    )
+    .await
+}
+
+async fn fetch_abuseipdb_from(
+    client: &reqwest::Client,
+    base_url: &str,
+    expected_host: &str,
+    ip: &str,
+    key: &str,
+) -> Option<u8> {
+    let target = ip.trim().parse::<IpAddr>().ok()?.to_canonical();
+    if !is_public_routable_ip(target) {
         return None;
     }
-    let val: Value = crate::probe_json(resp).await.ok()?;
+    let ip_norm = target.to_string();
+    let url = format!(
+        "{}/api/v2/check?ipAddress={ip_norm}&maxAgeInDays=90",
+        base_url.trim_end_matches('/')
+    );
+    let val = fetch_verified_https_json(
+        client,
+        &url,
+        expected_host,
+        &[("Key", key), ("Accept", "application/json")],
+        INTEL_MAX_BODY_BYTES,
+    )
+    .await?;
+    checked_public_geo_ip(val.pointer("/data/ipAddress")?.as_str()?, Some(&ip_norm))?;
     val.pointer("/data/abuseConfidenceScore")
         .and_then(|v| v.as_u64())
         .map(|n| n.min(100) as u8)
@@ -353,7 +439,7 @@ fn endpoints_for_service(policy: &ScoringPolicy, service_id: &str) -> Vec<Policy
 
 /// 5-layer real empirical evaluation for Network quality, Claude/Claude Code, ChatGPT/Codex, Gemini & Antigravity:
 /// 1) Real HTTP/WAF/Geo-gate probing (`cf-mitigated: challenge`, `401` vs `403` geo-block)
-/// 2) Real threat-intel APIs (`proxycheck.io` risk/type/subnet + `ip-api.com` + optional BYOK `ipapi.is`/`AbuseIPDB`)
+/// 2) Real HTTPS-only GeoIP & threat-intel APIs (`ipwho.is`/`ipinfo.io` + `proxycheck.io` + optional BYOK `ipapi.is`/`AbuseIPDB`)
 /// 3) Real DoH PTR reverse-DNS + per-service `/cdn-cgi/trace` split-tunnel exit IP tracing
 /// 4) 13-source concurrent DNSBL + Tor Exit Node verification
 /// 5) 3-sample RTT/Jitter + official Statuspage + macOS timezone consistency.
@@ -364,6 +450,16 @@ pub async fn probe_ai_readiness_with_options(
     keys: &ThreatIntelKeys,
     policy: &ScoringPolicy,
     mode: ScoringProfileMode,
+) -> RouteResult<AiReadinessReport> {
+    probe_ai_readiness_with_control(proxy_port, keys, policy, mode, AiProbeControl::default()).await
+}
+
+pub async fn probe_ai_readiness_with_control(
+    proxy_port: Option<u16>,
+    keys: &ThreatIntelKeys,
+    policy: &ScoringPolicy,
+    mode: ScoringProfileMode,
+    control: AiProbeControl,
 ) -> RouteResult<AiReadinessReport> {
     // Keep the shared pool for endpoint checks. A second connection to the
     // same host can make live route attribution ambiguous for the guard.
@@ -379,14 +475,38 @@ pub async fn probe_ai_readiness_with_options(
         }
     });
     let client = crate::build_http_client_with_redirect(proxy_port, 10, redirects)?;
-    let direct_client = proxy_port.map(|_| build_http_client(None, 6)).transpose()?;
+    let geo_client = if control.external_intel_enabled {
+        Some(build_strict_https_client(proxy_port, 4)?)
+    } else {
+        None
+    };
+    let intel_client = if control.external_intel_enabled {
+        Some(build_strict_https_client(proxy_port, 8)?)
+    } else {
+        None
+    };
+    // Direct comparison may expose the host's public IP; only run when explicitly allowed
+    // by the orchestrator (unprotected, verified non-TUN session) and external intel is enabled.
+    let direct_geo_client = if proxy_port.is_some()
+        && control.allow_direct_comparison
+        && control.external_intel_enabled
+    {
+        Some(build_strict_https_client(None, 4)?)
+    } else {
+        None
+    };
     // Cap concurrent TLS handshakes to prevent self-inflicted timeout bursts on high-RTT links
     let sem = Arc::new(Semaphore::new(6));
 
-    let geo_fut = fetch_ip_geo(&client, None);
+    let geo_fut = async {
+        match geo_client.as_ref() {
+            Some(c) => fetch_ip_geo(c, None).await,
+            None => None,
+        }
+    };
     let direct_geo_fut = async {
-        match direct_client.as_ref() {
-            Some(client) => fetch_ip_geo(client, None).await,
+        match direct_geo_client.as_ref() {
+            Some(c) => fetch_ip_geo(c, None).await,
             None => None,
         }
     };
@@ -464,54 +584,65 @@ pub async fn probe_ai_readiness_with_options(
             extra_ips.push(ip.to_string());
         }
     }
-    let geo_requests = join_all(extra_ips.iter().map(|ip| async {
-        let g = fetch_ip_geo(&client, Some(ip)).await;
-        (ip.clone(), g)
+    let geo_requests = join_all(extra_ips.iter().map(|ip| {
+        let geo_c = geo_client.as_ref();
+        async move {
+            let g = match geo_c {
+                Some(c) => fetch_ip_geo(c, Some(ip)).await,
+                None => None,
+            };
+            (ip.clone(), g)
+        }
     }));
     let mut all_ips: Vec<String> = Vec::new();
-    if let Some(ref ip) = default_ip {
-        all_ips.push(ip.clone());
-    }
-    for ip in &extra_ips {
-        if !all_ips.contains(ip) {
+    if control.external_intel_enabled {
+        if let Some(ref ip) = default_ip {
             all_ips.push(ip.clone());
+        }
+        for ip in &extra_ips {
+            if !all_ips.contains(ip) {
+                all_ips.push(ip.clone());
+            }
         }
     }
 
     // Concurrent multi-source threat intelligence for every unique observed exit IP
     let intel_requests = join_all(all_ips.iter().map(|ip_s| {
-        let client_ref = &client;
+        let intel_client_ref = intel_client.as_ref();
         let ipapi_key = keys.ipapi_is_key.clone();
         let abuse_key = keys.abuseipdb_key.clone();
         async move {
+            let Some(strict_client) = intel_client_ref else {
+                return (ip_s.clone(), IpThreatBundle::default());
+            };
             let parsed = IpAddr::from_str(ip_s).ok();
-            let bogon = parsed.is_some_and(is_bogon_ip);
-            if bogon {
+            let non_public = parsed.is_none_or(|ip| !is_public_routable_ip(ip));
+            if non_public {
                 return (ip_s.clone(), IpThreatBundle::default());
             }
 
             let ptr_fut = async {
                 match parsed {
-                    Some(addr) => doh_lookup_ptr(client_ref, addr).await,
+                    Some(addr) => doh_lookup_ptr(strict_client, addr).await,
                     None => None,
                 }
             };
             let dnsbl_fut = async {
                 match parsed {
-                    Some(IpAddr::V4(v4)) => check_all_dnsbl(client_ref, v4).await,
+                    Some(IpAddr::V4(v4)) => check_all_dnsbl(strict_client, v4).await,
                     _ => Vec::new(),
                 }
             };
-            let pc_fut = fetch_proxycheck(client_ref, ip_s);
+            let pc_fut = fetch_proxycheck(strict_client, ip_s);
             let ipapi_fut = async {
                 match ipapi_key.as_deref().filter(|k| !k.trim().is_empty()) {
-                    Some(k) => fetch_ipapi_is(client_ref, ip_s, k.trim()).await,
+                    Some(k) => fetch_ipapi_is(strict_client, ip_s, k.trim()).await,
                     None => None,
                 }
             };
             let abuse_fut = async {
                 match abuse_key.as_deref().filter(|k| !k.trim().is_empty()) {
-                    Some(k) => fetch_abuseipdb(client_ref, ip_s, k.trim()).await,
+                    Some(k) => fetch_abuseipdb(strict_client, ip_s, k.trim()).await,
                     None => None,
                 }
             };
@@ -550,38 +681,24 @@ pub async fn probe_ai_readiness_with_options(
         .filter_map(|(k, v)| v.map(|g| (k, g)))
         .collect();
 
+    let engine = ScoringEngine::with_policy_and_mode(policy.clone(), mode);
     let mut intel_map: HashMap<String, IpThreatBundle> = HashMap::new();
     for (ip_s, bundle) in intel_vec {
-        let confirmed_hosting = bundle.ptr.as_deref().is_some_and(detect_hosting_ptr)
-            || bundle
-                .proxycheck
-                .as_ref()
-                .and_then(|p| p.ip_type.as_deref())
-                .is_some_and(|t| t.eq_ignore_ascii_case("hosting"))
-            || bundle.ipapi_is.as_ref().and_then(|i| i.is_datacenter) == Some(true);
-        let confirmed_proxy = bundle.proxycheck.as_ref().and_then(|p| p.is_proxy) == Some(true)
-            || bundle.ipapi_is.as_ref().and_then(|i| i.is_vpn) == Some(true)
-            || bundle.ipapi_is.as_ref().and_then(|i| i.is_proxy) == Some(true);
-
-        if confirmed_hosting {
-            if let Some(ref mut g) = exit_geo
-                && g.ip == ip_s
-            {
+        let merge = |g: &mut IpGeoSummary| {
+            let extra = engine.matches_extra_hosting_keyword(g.asn.as_deref(), g.org.as_deref());
+            let classification = classify_ip_signals(Some(g), &bundle, extra);
+            if classification.is_hosting {
                 g.is_hosting = Some(true);
             }
-            if let Some(g) = extra_geos.get_mut(&ip_s) {
-                g.is_hosting = Some(true);
+            if classification.is_proxy {
+                g.is_proxy = Some(true);
             }
+        };
+        if let Some(g) = exit_geo.as_mut().filter(|g| g.ip == ip_s) {
+            merge(g);
         }
-        if confirmed_proxy {
-            if let Some(ref mut g) = exit_geo
-                && g.ip == ip_s
-            {
-                g.is_proxy = Some(true);
-            }
-            if let Some(g) = extra_geos.get_mut(&ip_s) {
-                g.is_proxy = Some(true);
-            }
+        if let Some(g) = extra_geos.get_mut(&ip_s) {
+            merge(g);
         }
         intel_map.insert(ip_s, bundle);
     }
@@ -617,7 +734,6 @@ pub async fn probe_ai_readiness_with_options(
         .and_then(|ip| intel_map.get(ip))
         .unwrap_or(&empty_bundle);
 
-    let engine = ScoringEngine::with_policy_and_mode(policy.clone(), mode);
     let claude_svc = build_ai_service(
         &engine,
         "claude",
@@ -703,7 +819,7 @@ pub async fn probe_ai_readiness_with_options(
     let any_hosting = exit_geo.as_ref().and_then(|g| g.is_hosting) == Some(true);
     if claude_challenged || any_hosting {
         action_hints.push(
-            "当前出口被实测为机房 IP 或触发 Cloudflare `cf-mitigated: challenge`：建议在下方「链式落地代理」中将住宅节点（如 US-Residential）挂载到高速中转节点后方，兼顾低延迟与纯净住宅出口。".to_string(),
+            "当前出口被识别为机房 IP 或触发 Cloudflare `cf-mitigated: challenge`：可结合下方「链式代理」或切换其他已验证节点进行对照复测。".to_string(),
         );
     }
     if jitter_ms.is_some_and(|j| j > 80) || avg_latency_ms.is_some_and(|m| m > 900) {
@@ -712,9 +828,8 @@ pub async fn probe_ai_readiness_with_options(
         );
     }
     if default_bundle.dnsbl_hits > 0 || default_bundle.tor_exit {
-        action_hints.push(
-            "出口 IP 命中黑名单或 Tor 出口库：强烈建议立即切换节点或绑定独立住宅落地 IP。".to_string(),
-        );
+        action_hints
+            .push("出口 IP 命中黑名单或 Tor 出口库：建议切换节点并复测出口状态。".to_string());
     }
 
     let cc = exit_geo
@@ -804,56 +919,109 @@ pub async fn probe_ai_readiness_with_options(
     })
 }
 
-fn classify_ip_type(geo: Option<&IpGeoSummary>, bundle: &IpThreatBundle) -> String {
-    if bundle.tor_exit {
-        return "Tor 退出节点".to_string();
-    }
-    if let Some(ref ipapi) = bundle.ipapi_is {
-        if ipapi.is_vpn == Some(true) || ipapi.is_proxy == Some(true) {
-            return "VPN / 公开代理".to_string();
-        }
-        if ipapi.is_datacenter == Some(true)
-            || ipapi.asn_type.as_deref() == Some("hosting")
-        {
-            return "机房 / 数据中心".to_string();
-        }
-        if ipapi.asn_type.as_deref() == Some("isp") && ipapi.is_datacenter == Some(false) {
-            return "住宅 / 宽带 ISP".to_string();
-        }
-    }
-    if let Some(ref pc) = bundle.proxycheck {
-        if pc.is_proxy == Some(true) {
-            return format!(
-                "代理 / {}",
-                pc.ip_type.as_deref().unwrap_or("VPN")
-            );
-        }
-        if let Some(ref t) = pc.ip_type {
-            let lower = t.to_ascii_lowercase();
-            if lower.contains("hosting") || lower.contains("business") || lower.contains("vpn") {
-                return format!("机房 / {t}");
-            }
-            if lower.contains("residential") || lower.contains("wireless") {
-                return format!("住宅 / {t}");
-            }
-        }
-    }
-    let Some(g) = geo else {
-        return "未知类型".to_string();
+/// Unified IP classification shared by display labels and scoring inputs so unknown,
+/// negative-hosting, positive-residential, hosting, proxy/Tor, and cross-source conflicts
+/// never contradict each other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IpTypeClassification {
+    pub label: String,
+    pub is_hosting: bool,
+    pub is_proxy: bool,
+    pub is_tor: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub is_residential_confirmed: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub conflict: bool,
+}
+
+fn classify_ip_signals(
+    geo: Option<&IpGeoSummary>,
+    bundle: &IpThreatBundle,
+    extra_hosting_match: bool,
+) -> IpTypeClassification {
+    let is_tor = bundle.tor_exit || bundle.ipapi_is.as_ref().and_then(|i| i.is_tor) == Some(true);
+    let pc_type_lower = bundle
+        .proxycheck
+        .as_ref()
+        .and_then(|p| p.ip_type.as_deref())
+        .map(|s| s.trim().to_ascii_lowercase());
+
+    let is_proxy = geo.is_some_and(|g| g.is_proxy == Some(true))
+        || bundle.proxycheck.as_ref().and_then(|p| p.is_proxy) == Some(true)
+        || pc_type_lower
+            .as_deref()
+            .is_some_and(|t| t.contains("vpn") || t.contains("proxy"))
+        || bundle.ipapi_is.as_ref().and_then(|i| i.is_vpn) == Some(true)
+        || bundle.ipapi_is.as_ref().and_then(|i| i.is_proxy) == Some(true);
+
+    let hosting_by_geo = geo.is_some_and(|g| g.is_hosting == Some(true));
+    let hosting_by_local = geo
+        .is_some_and(|g| detect_hosting_by_asn_or_org(g.asn.as_deref(), g.org.as_deref()))
+        || extra_hosting_match
+        || bundle.ptr.as_deref().is_some_and(detect_hosting_ptr);
+    let hosting_by_ipapi = bundle.ipapi_is.as_ref().is_some_and(|i| {
+        i.is_datacenter == Some(true)
+            || i.asn_type
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case("hosting"))
+    });
+    let hosting_by_pc = pc_type_lower
+        .as_deref()
+        .is_some_and(|t| t.contains("hosting") || t.contains("datacenter"));
+    let hosting_positive = hosting_by_geo || hosting_by_local || hosting_by_ipapi || hosting_by_pc;
+
+    // An ISP ASN may serve businesses and households alike.
+    // A bare `is_hosting == Some(false)` or `is_datacenter == Some(false)` never implies residential.
+    let isp_signal = bundle.ipapi_is.as_ref().is_some_and(|i| {
+        i.asn_type
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("isp"))
+            && i.is_datacenter != Some(true)
+            && i.is_vpn != Some(true)
+            && i.is_proxy != Some(true)
+    });
+    let residential_by_pc = bundle
+        .proxycheck
+        .as_ref()
+        .is_some_and(|p| p.is_proxy != Some(true))
+        && pc_type_lower.as_deref().is_some_and(|t| t == "residential");
+    let residential_positive = residential_by_pc;
+
+    let hosting_negative_only = !hosting_positive
+        && !residential_positive
+        && (geo.is_some_and(|g| g.is_hosting == Some(false))
+            || bundle.ipapi_is.as_ref().and_then(|i| i.is_datacenter) == Some(false));
+
+    let conflict = hosting_positive && (residential_positive || isp_signal);
+
+    let label = if is_tor {
+        "Tor 退出节点".to_string()
+    } else if is_proxy {
+        "VPN / 公开代理".to_string()
+    } else if conflict && !residential_positive {
+        "类型冲突（机房 / ISP）".to_string()
+    } else if conflict {
+        "类型冲突（机房 / 住宅）".to_string()
+    } else if hosting_positive {
+        "机房 / 数据中心".to_string()
+    } else if residential_positive {
+        "住宅 / 宽带 ISP".to_string()
+    } else if isp_signal {
+        "ISP（住宅属性未确认）".to_string()
+    } else if hosting_negative_only {
+        "未标为机房（类型待确认）".to_string()
+    } else {
+        "类型未知".to_string()
     };
-    if g.is_proxy == Some(true) {
-        return "公开代理 / VPN".to_string();
+
+    IpTypeClassification {
+        label,
+        is_hosting: hosting_positive,
+        is_proxy,
+        is_tor,
+        is_residential_confirmed: residential_positive && !hosting_positive && !is_proxy && !is_tor,
+        conflict,
     }
-    if g.is_hosting == Some(true)
-        || detect_hosting_by_asn_or_org(g.asn.as_deref(), g.org.as_deref())
-        || bundle.ptr.as_deref().is_some_and(detect_hosting_ptr)
-    {
-        return "机房 / 数据中心".to_string();
-    }
-    if g.is_hosting == Some(false) {
-        return "住宅 / 宽带 ISP".to_string();
-    }
-    "待确认（未证实住宅）".to_string()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1021,6 +1189,10 @@ fn evaluate_network_score(
         .filter(|e| e.reachable)
         .count();
 
+    let net_extra_hosting = exit_geo
+        .is_some_and(|g| engine.matches_extra_hosting_keyword(g.asn.as_deref(), g.org.as_deref()));
+    let net_classification = classify_ip_signals(exit_geo, bundle, net_extra_hosting);
+
     let outcome = engine.score_network(&NetworkScoreInput {
         via_proxy,
         proxycheck_risk: bundle
@@ -1033,11 +1205,11 @@ fn evaluate_network_score(
             .as_ref()
             .and_then(|p| p.subnet_devices)
             .unwrap_or(0),
-        geo_is_proxy: exit_geo.is_some_and(|g| g.is_proxy == Some(true)),
-        geo_is_hosting: exit_geo.is_some_and(|g| g.is_hosting == Some(true)),
+        geo_is_proxy: net_classification.is_proxy,
+        geo_is_hosting: net_classification.is_hosting,
         geo_org_hint: exit_geo.and_then(|g| g.org.as_deref().or(g.asn.as_deref())),
         dnsbl_hits: bundle.dnsbl_hits,
-        tor_exit: bundle.tor_exit,
+        tor_exit: net_classification.is_tor,
         ipapi_abuser: bundle.ipapi_is.as_ref().and_then(|i| i.is_abuser) == Some(true),
         abuseipdb_confidence: bundle.abuseipdb_confidence,
         avg_latency_ms,
@@ -1093,22 +1265,12 @@ fn build_ai_service(
         _ => "未能识别该服务的实际出口地区".to_string(),
     };
 
-    let ip_type = classify_ip_type(geo, bundle);
-    let is_hosting = geo.is_some_and(|g| {
-        g.is_hosting == Some(true)
-            || detect_hosting_by_asn_or_org(g.asn.as_deref(), g.org.as_deref())
-            || engine.matches_extra_hosting_keyword(g.asn.as_deref(), g.org.as_deref())
-    }) || bundle.ptr.as_deref().is_some_and(detect_hosting_ptr)
-        || bundle
-            .proxycheck
-            .as_ref()
-            .and_then(|p| p.ip_type.as_deref())
-            .is_some_and(|t| t.eq_ignore_ascii_case("hosting"))
-        || bundle.ipapi_is.as_ref().and_then(|i| i.is_datacenter) == Some(true);
-    let is_proxy = geo.is_some_and(|g| g.is_proxy == Some(true))
-        || bundle.proxycheck.as_ref().and_then(|p| p.is_proxy) == Some(true)
-        || bundle.ipapi_is.as_ref().and_then(|i| i.is_vpn) == Some(true)
-        || bundle.ipapi_is.as_ref().and_then(|i| i.is_proxy) == Some(true);
+    let extra_hosting = geo
+        .is_some_and(|g| engine.matches_extra_hosting_keyword(g.asn.as_deref(), g.org.as_deref()));
+    let classification = classify_ip_signals(geo, bundle, extra_hosting);
+    let ip_type = classification.label;
+    let is_hosting = classification.is_hosting;
+    let is_proxy = classification.is_proxy;
 
     let cf_challenged = endpoints.iter().any(|e| e.cf_mitigated.is_some());
     let any_geo_blocked = endpoints.iter().any(|e| e.geo_blocked);
@@ -1584,7 +1746,7 @@ mod tests {
             },
         ];
         let vultr_bundle = IpThreatBundle {
-            ptr: Some("149.28.155.247.vultrusercontent.com".into()),
+            ptr: Some("192.0.2.1.vultrusercontent.com".into()),
             dnsbl_hits: 0,
             dnsbl_total: 13,
             dnsbl_queried: 13,
@@ -1774,5 +1936,293 @@ mod tests {
         let mut waf_changed = make_report("149.28.155.247", 54, 70, false);
         stabilize_same_ip_report(&prev, &mut waf_changed);
         assert_eq!(waf_changed.claude_score, 70);
+    }
+
+    #[test]
+    fn e01_ip_classification_and_scoring_inputs_are_unified_without_false_residential() {
+        let base_geo =
+            |is_hosting: Option<bool>, asn: Option<&str>, org: Option<&str>| IpGeoSummary {
+                ip: "73.15.20.1".into(),
+                country: Some("United States".into()),
+                country_code: Some("US".into()),
+                region: None,
+                city: None,
+                asn: asn.map(String::from),
+                org: org.map(String::from),
+                timezone: Some("America/Los_Angeles".into()),
+                is_hosting,
+                is_proxy: None,
+                source: "ipwho.is".into(),
+            };
+
+        // 1) Missing geo / unknown is_hosting -> 类型未知 (never non-hosting or residential)
+        let unknown_none = classify_ip_signals(None, &IpThreatBundle::default(), false);
+        assert_eq!(unknown_none.label, "类型未知");
+        assert!(
+            !unknown_none.is_hosting
+                && !unknown_none.is_residential_confirmed
+                && !unknown_none.conflict
+        );
+
+        let g_unknown = base_geo(None, Some("AS7922"), Some("Comcast Cable"));
+        let unknown_flag = classify_ip_signals(Some(&g_unknown), &IpThreatBundle::default(), false);
+        assert_eq!(unknown_flag.label, "类型未知");
+        assert!(!unknown_flag.is_hosting && !unknown_flag.is_residential_confirmed);
+
+        // 2) Bare is_hosting == Some(false) must NOT promote to residential
+        let g_neg = base_geo(Some(false), Some("AS7922"), Some("Comcast Cable"));
+        let neg_only = classify_ip_signals(Some(&g_neg), &IpThreatBundle::default(), false);
+        assert_eq!(neg_only.label, "未标为机房（类型待确认）");
+        assert!(!neg_only.label.contains("住宅"));
+        assert!(!neg_only.is_hosting && !neg_only.is_residential_confirmed && !neg_only.conflict);
+
+        // 3) Cloud ASN or hosting PTR overrides is_hosting == Some(false)
+        let g_vultr = base_geo(Some(false), Some("AS20473"), Some("The Constant Company"));
+        let cloud = classify_ip_signals(Some(&g_vultr), &IpThreatBundle::default(), false);
+        assert_eq!(cloud.label, "机房 / 数据中心");
+        assert!(cloud.is_hosting && !cloud.is_residential_confirmed);
+
+        let ptr_dc = classify_ip_signals(
+            Some(&g_neg),
+            &IpThreatBundle {
+                ptr: Some("192.0.2.1.vultrusercontent.com".into()),
+                ..Default::default()
+            },
+            false,
+        );
+        assert_eq!(ptr_dc.label, "机房 / 数据中心");
+        assert!(ptr_dc.is_hosting);
+
+        // 4) Cross-source conflict (ISP/residential vs hosting/cloud) must be exposed explicitly
+        let conflict_bundle = IpThreatBundle {
+            ptr: Some("ec2-1-2-3-4.compute.amazonaws.com".into()),
+            proxycheck: Some(ProxyCheckInfo {
+                ip_type: Some("Residential".into()),
+                is_proxy: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let conflict = classify_ip_signals(Some(&g_neg), &conflict_bundle, false);
+        assert_eq!(conflict.label, "类型冲突（机房 / 住宅）");
+        assert!(conflict.conflict && conflict.is_hosting && !conflict.is_residential_confirmed);
+
+        // 5) Positive residential evidence without conflict -> 住宅 / 宽带 ISP
+        let res_bundle = IpThreatBundle {
+            proxycheck: Some(ProxyCheckInfo {
+                ip_type: Some("Residential".into()),
+                is_proxy: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let res = classify_ip_signals(Some(&g_neg), &res_bundle, false);
+        assert_eq!(res.label, "住宅 / 宽带 ISP");
+        assert!(res.is_residential_confirmed && !res.is_hosting && !res.conflict);
+
+        // 6) Proxy & Tor precedence
+        let tor = classify_ip_signals(
+            Some(&g_neg),
+            &IpThreatBundle {
+                tor_exit: true,
+                ..Default::default()
+            },
+            false,
+        );
+        assert_eq!(tor.label, "Tor 退出节点");
+        assert!(tor.is_tor && !tor.is_residential_confirmed);
+
+        // 7) Extra hosting keyword from ScoringPolicy aligns both display ip_type and scoring deduction
+        let mut policy = ScoringPolicy::default();
+        policy.extra_hosting_keywords.push("custom-vps-net".into());
+        let engine = ScoringEngine::with_policy_and_mode(policy, ScoringProfileMode::Balanced);
+        let g_custom = base_geo(Some(false), Some("AS64512"), Some("Custom-VPS-Net LLC"));
+        let svc = build_ai_service(
+            &engine,
+            "claude",
+            "Claude",
+            Some(&g_custom),
+            Some(&ServiceTrace::new(
+                "claude.ai",
+                parse_trace("ip=73.15.20.1\nloc=US", "claude.ai", 20),
+            )),
+            &IpThreatBundle::default(),
+            Some("America/Los_Angeles"),
+            vec![AiEndpointProbe {
+                name: "Claude Web".into(),
+                host: "claude.ai".into(),
+                reachable: true,
+                status_code: Some(200),
+                latency_ms: Some(150),
+                cf_mitigated: None,
+                geo_blocked: false,
+                error: None,
+            }],
+            None,
+        );
+        assert_eq!(svc.ip_type, "机房 / 数据中心");
+        assert!(
+            svc.breakdown
+                .as_ref()
+                .is_some_and(|b| b.deductions.iter().any(|d| d.contains("机房 IP"))),
+            "unified classification must also feed hosting penalty into scoring"
+        );
+
+        // 8) No misleading residential/保号 wording in low-tier label
+        let low_label = ScoringEngine::tier_label(30, "Claude");
+        assert!(!low_label.contains("住宅") && !low_label.contains("保号"));
+    }
+
+    #[tokio::test]
+    async fn e02_intel_lookups_block_redirects_key_forwarding_bogon_and_mismatch() {
+        let fx = crate::test_tls::LoopbackTlsFixture::start();
+        let client = fx.strict_client();
+
+        // Redirects must never be followed and API keys must never be forwarded
+        assert!(
+            fetch_abuseipdb_from(
+                &client,
+                &format!("{}/redirect", fx.trusted_base),
+                "127.0.0.1",
+                "1.1.1.1",
+                "secret-abuse-key",
+            )
+            .await
+            .is_none()
+        );
+        assert!(
+            fetch_ipapi_is_from(
+                &client,
+                &format!("{}/redirect", fx.trusted_base),
+                "127.0.0.1",
+                "1.1.1.1",
+                "secret-ipapi-key",
+            )
+            .await
+            .is_none()
+        );
+        let traps = fx.traps_log();
+        assert!(
+            traps.is_empty(),
+            "redirect trap must not receive API keys, got: {traps}"
+        );
+
+        // Bogon targets and plaintext http:// endpoints are rejected before sending
+        assert!(
+            fetch_proxycheck_from(&client, &fx.http_base, "127.0.0.1", "1.1.1.1")
+                .await
+                .is_none()
+        );
+        assert!(
+            fetch_abuseipdb_from(
+                &client,
+                &format!("{}/abuse-ok", fx.trusted_base),
+                "127.0.0.1",
+                "10.0.0.1",
+                "k",
+            )
+            .await
+            .is_none()
+        );
+        assert!(
+            fetch_ipapi_is_from(
+                &client,
+                &format!("{}/ipapi-ok", fx.trusted_base),
+                "127.0.0.1",
+                "127.0.0.1",
+                "k",
+            )
+            .await
+            .is_none()
+        );
+
+        // Mismatched echoed IP is rejected; matching echoed IP succeeds
+        assert!(
+            fetch_abuseipdb_from(
+                &client,
+                &format!("{}/abuse-wrong", fx.trusted_base),
+                "127.0.0.1",
+                "1.1.1.1",
+                "k",
+            )
+            .await
+            .is_none()
+        );
+        assert_eq!(
+            fetch_abuseipdb_from(
+                &client,
+                &format!("{}/abuse-ok", fx.trusted_base),
+                "127.0.0.1",
+                "1.1.1.1",
+                "k",
+            )
+            .await,
+            Some(42)
+        );
+        assert!(
+            fetch_ipapi_is_from(
+                &client,
+                &format!("{}/ipapi-wrong", fx.trusted_base),
+                "127.0.0.1",
+                "1.1.1.1",
+                "k",
+            )
+            .await
+            .is_none()
+        );
+        let ok_ipapi = fetch_ipapi_is_from(
+            &client,
+            &format!("{}/ipapi-ok", fx.trusted_base),
+            "127.0.0.1",
+            "1.1.1.1",
+            "k",
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_ipapi.is_datacenter, Some(true));
+        assert_eq!(ok_ipapi.asn_type.as_deref(), Some("hosting"));
+        assert!(fx.traps_log().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod exit_evidence_tests {
+    use super::*;
+
+    #[test]
+    fn hosting_requires_positive_evidence_and_isp_cannot_override_cloud() {
+        let mut geo: IpGeoSummary =
+            serde_json::from_str(r#"{"ip":"192.0.2.1","source":"fixture"}"#).unwrap();
+        let mut bundle = IpThreatBundle::default();
+        for (value, expected) in [
+            (None, "类型未知"),
+            (Some(false), "未标为机房（类型待确认）"),
+            (Some(true), "机房 / 数据中心"),
+        ] {
+            geo.is_hosting = value;
+            let result = classify_ip_signals(Some(&geo), &bundle, false);
+            assert_eq!(result.label, expected);
+            assert_eq!(result.is_hosting, value == Some(true));
+        }
+        geo.is_hosting = Some(false);
+        bundle.ipapi_is = Some(IpApiIsInfo {
+            asn_type: Some("isp".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            classify_ip_signals(Some(&geo), &bundle, false).label,
+            "ISP（住宅属性未确认）"
+        );
+        geo.asn = Some("AS20473".into());
+        let result = classify_ip_signals(Some(&geo), &bundle, false);
+        assert!(result.is_hosting && result.conflict && !result.is_residential_confirmed);
+        assert_eq!(result.label, "类型冲突（机房 / ISP）");
+        bundle.ipapi_is = None;
+        bundle.proxycheck = Some(ProxyCheckInfo {
+            ip_type: Some("Business".into()),
+            ..Default::default()
+        });
+        assert!(!classify_ip_signals(None, &bundle, false).is_hosting);
+        assert!(classify_ip_signals(None, &bundle, true).is_hosting);
     }
 }

@@ -5,7 +5,7 @@ use chrono::Utc;
 use core_model::{ExitSummaryReport, IpGeoSummary, RouteResult, RuleLabLiveProbe, SplitExitEntry};
 use futures_util::future::join_all;
 
-use crate::{build_http_client, colo::lookup_cf_colo, fetch_ip_geo, parse_cf_trace_body};
+use crate::{build_strict_https_client, colo::lookup_cf_colo, fetch_ip_geo, parse_cf_trace_body};
 
 struct SplitTarget {
     id: &'static str,
@@ -91,37 +91,71 @@ const SPLIT_TARGETS: &[SplitTarget] = &[
     },
 ];
 
-/// Probes direct exit IP, proxy exit IP (when sing-box is running), and split-tunneling exits
-/// across representative domestic, Cloudflare, AI, and global endpoints.
+/// Probes proxy exit IP (when sing-box is running), optional direct comparison (only when
+/// explicitly allowed), and split-tunneling exits across representative endpoints.
+/// Defaults fail-closed (`allow_direct_comparison = false`) when protection status is unknown.
 pub async fn probe_exit_summary(proxy_port: Option<u16>) -> RouteResult<ExitSummaryReport> {
-    let direct_client = build_http_client(None, 8)?;
+    probe_exit_summary_with_options(proxy_port, false, true).await
+}
+
+pub async fn probe_exit_summary_with_options(
+    proxy_port: Option<u16>,
+    allow_direct_comparison: bool,
+    external_intel_enabled: bool,
+) -> RouteResult<ExitSummaryReport> {
+    let run_direct = proxy_port.is_none() || (allow_direct_comparison && external_intel_enabled);
+    let direct_client = if run_direct {
+        Some(build_strict_https_client(None, 8)?)
+    } else {
+        None
+    };
+    let direct_geo_client = if run_direct && external_intel_enabled {
+        Some(build_strict_https_client(None, 4)?)
+    } else {
+        None
+    };
     let proxy_client = match proxy_port {
-        Some(port) => Some(build_http_client(Some(port), 10)?),
+        Some(port) => Some(build_strict_https_client(Some(port), 10)?),
         None => None,
     };
+    let proxy_geo_client = match proxy_port {
+        Some(port) if external_intel_enabled => Some(build_strict_https_client(Some(port), 4)?),
+        _ => None,
+    };
 
-    // Run primary direct geo, primary proxy geo, and split targets concurrently
-    let direct_geo_fut = fetch_ip_geo(&direct_client, None);
+    // Run primary direct geo (only when allowed), primary proxy geo, and split targets concurrently
+    let direct_geo_fut = async {
+        match &direct_geo_client {
+            Some(c) => fetch_ip_geo(c, None).await,
+            None => None,
+        }
+    };
     let proxy_geo_fut = async {
-        match &proxy_client {
+        match &proxy_geo_client {
             Some(c) => fetch_ip_geo(c, None).await,
             None => None,
         }
     };
 
-    let split_futs = SPLIT_TARGETS.iter().map(|t| {
-        let client = if t.use_proxy_if_available {
-            proxy_client.as_ref().unwrap_or(&direct_client).clone()
-        } else {
-            direct_client.clone()
-        };
-        let path = if t.use_proxy_if_available && proxy_client.is_some() {
-            "proxy".to_string()
-        } else {
-            "direct".to_string()
-        };
-        async move { run_split_target(t, &client, path).await }
-    });
+    let split_futs = SPLIT_TARGETS
+        .iter()
+        .filter(|t| t.use_proxy_if_available || run_direct)
+        .filter(|t| {
+            external_intel_enabled
+                || (t.use_proxy_if_available && matches!(t.kind, TargetParseKind::CfTrace))
+        })
+        .filter_map(|t| {
+            let (client, path) = if t.use_proxy_if_available {
+                if let Some(c) = proxy_client.as_ref() {
+                    (c.clone(), "proxy".to_string())
+                } else {
+                    (direct_client.as_ref()?.clone(), "direct".to_string())
+                }
+            } else {
+                (direct_client.as_ref()?.clone(), "direct".to_string())
+            };
+            Some(async move { run_split_target(t, &client, path).await })
+        });
 
     let (direct_exit, proxy_exit, mut split_checks) =
         tokio::join!(direct_geo_fut, proxy_geo_fut, join_all(split_futs));
@@ -135,17 +169,22 @@ pub async fn probe_exit_summary(proxy_port: Option<u16>) -> RouteResult<ExitSumm
         geo_cache.insert(g.ip.clone(), g.clone());
     }
 
-    let missing_ips: Vec<String> = split_checks
-        .iter()
-        .filter_map(|e| e.exit_ip.clone())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .filter(|ip| !geo_cache.contains_key(ip))
-        .take(6)
-        .collect();
+    let missing_ips: Vec<String> = if external_intel_enabled {
+        split_checks
+            .iter()
+            .filter_map(|e| e.exit_ip.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter(|ip| !geo_cache.contains_key(ip))
+            .take(6)
+            .collect()
+    } else {
+        Vec::new()
+    };
 
-    if !missing_ips.is_empty() {
-        let lookup_client = proxy_client.as_ref().unwrap_or(&direct_client);
+    if !missing_ips.is_empty()
+        && let Some(lookup_client) = proxy_geo_client.as_ref().or(direct_geo_client.as_ref())
+    {
         let lookups = join_all(
             missing_ips
                 .iter()

@@ -231,7 +231,7 @@ impl ScoringEngine {
         } else if score >= 50 {
             "一般 · 存在机房/WAF 挑战或风控隐患".to_string()
         } else {
-            "高风险 · 建议切换或挂载住宅落地".to_string()
+            "高风险 · 建议切换节点并复核出口".to_string()
         }
     }
 
@@ -269,13 +269,13 @@ impl ScoringEngine {
         } else if input.geo_is_proxy {
             total -= 25;
             ip_purity -= 25;
-            reasons.push("ip-api.com 标记为公开代理/VPN".to_string());
+            reasons.push("出口情报标记为公开代理/VPN".to_string());
             deductions.push("公开代理/VPN -25".to_string());
         } else if input.geo_is_hosting {
             total -= 14;
             ip_purity -= 14;
             reasons.push(format!(
-                "ip-api.com 标记为机房/数据中心（{}）",
+                "出口情报标记为机房/数据中心（{}）",
                 input.geo_org_hint.unwrap_or("Hosting")
             ));
             deductions.push("机房/数据中心 -14".to_string());
@@ -436,7 +436,7 @@ impl ScoringEngine {
             total -= pen;
             ip_purity -= pen;
             reasons.push(format!(
-                "机房/VPS IP（{}，非住宅宽带）",
+                "机房/数据中心 IP（{}）",
                 input.org_hint.unwrap_or("数据中心")
             ));
             deductions.push(format!("机房 IP -{pen}"));
@@ -520,7 +520,9 @@ impl ScoringEngine {
         }
 
         if reasons.is_empty() {
-            reasons.push("实测无 WAF 挑战、多源情报低风险、住宅宽带且全端点可达".to_string());
+            reasons.push(
+                "本次实测未见 WAF 挑战或额外风险信号，全端点可达（未采集项不参与判定）".to_string(),
+            );
         }
 
         let score = total.clamp(0, 100) as u8;

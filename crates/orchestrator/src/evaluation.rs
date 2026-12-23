@@ -133,18 +133,38 @@ impl Orchestrator {
         F: FnOnce(Option<u16>) -> Fut,
         Fut: Future<Output = RouteResult<T>>,
     {
-        let (route, port) = {
+        self.run_checked_diagnostic(
+            |data, port| {
+                if contacts_ai {
+                    data.check_ai_probe(None, port)
+                } else {
+                    Ok(())
+                }
+            },
+            |port, ()| probe(port),
+        )
+        .await
+    }
+
+    /// Capture permissions and route generation under one lock. Never reuse a permission
+    /// granted before a settings change with a newer generation.
+    pub(super) async fn run_checked_diagnostic<T, C, Fut>(
+        &self,
+        check: impl FnOnce(&OrchestratorData, Option<u16>) -> RouteResult<C>,
+        probe: impl FnOnce(Option<u16>, C) -> Fut,
+    ) -> RouteResult<T>
+    where
+        Fut: Future<Output = RouteResult<T>>,
+    {
+        let (route, port, context) = {
             let data = self.data.read().await;
             let port = self.active_mixed_port_nonblocking();
-            if contacts_ai {
-                data.check_ai_probe(None, port)?;
-            }
-            (data.eval_route, port)
+            (data.eval_route, port, check(&data, port)?)
         };
         let result = tokio::select! {
             biased;
             _ = self.route_changed(route) => return Err(route_error()),
-            result = probe(port) => result,
+            result = probe(port, context) => result,
         };
         if self.data.read().await.eval_route != route {
             return Err(route_error());
@@ -207,7 +227,7 @@ impl Orchestrator {
         automatic: bool,
     ) -> RouteResult<AiReadinessReport> {
         let flight = self.eval_inflight.clone().lock_owned().await;
-        let (root, policy, mode, port) = {
+        let (root, policy, mode, port, probe_control, auth_generation) = {
             let mut data = self.data.write().await;
             if data.eval_route != route
                 || (automatic && data.state.settings.auto_eval_interval_mins == 0)
@@ -226,6 +246,10 @@ impl Orchestrator {
                 self.publish_eval_locked(&mut data);
                 return Err(err);
             }
+            let probe_control = net_probe::ai::AiProbeControl {
+                allow_direct_comparison: data.allow_direct_comparison(port),
+                external_intel_enabled: data.state.settings.external_intel_enabled,
+            };
             data.eval_running = true;
             data.last_eval_error = None;
             self.publish_eval_locked(&mut data);
@@ -234,6 +258,8 @@ impl Orchestrator {
                 data.scoring_policy.policy.clone(),
                 data.state.settings.scoring_profile_mode,
                 port,
+                probe_control,
+                data.intel_auth_generation,
             )
         };
         // A disappearing window, cancelled command, or task panic must not strand running=true.
@@ -241,24 +267,34 @@ impl Orchestrator {
         tokio::spawn(async move {
             let mut running_guard = RunningGuard::new(app.clone(), flight);
             let probe = async {
-                let keys = tokio::task::spawn_blocking(move || {
-                    let key = |name| {
-                        sync_backup::load_secret(&root, name)
-                            .ok()
-                            .flatten()
-                            .filter(|s| !s.trim().is_empty())
-                    };
-                    net_probe::ai::ThreatIntelKeys {
-                        ipapi_is_key: key("intel-ipapi-is-key"),
-                        abuseipdb_key: key("intel-abuseipdb-key"),
-                    }
-                })
-                .await
-                .map_err(|e| RouteError::new(FailureStage::StorageIo, e.to_string()))?;
+                let keys = if probe_control.external_intel_enabled {
+                    tokio::task::spawn_blocking(move || {
+                        let key = |name| {
+                            sync_backup::load_secret(&root, name)
+                                .ok()
+                                .flatten()
+                                .filter(|s| !s.trim().is_empty())
+                        };
+                        net_probe::ai::ThreatIntelKeys {
+                            ipapi_is_key: key("intel-ipapi-is-key"),
+                            abuseipdb_key: key("intel-abuseipdb-key"),
+                        }
+                    })
+                    .await
+                    .map_err(|e| RouteError::new(FailureStage::StorageIo, e.to_string()))?
+                } else {
+                    net_probe::ai::ThreatIntelKeys::default()
+                };
                 let mut path = app.guard_path(route).await;
                 let report = ai_guard::observe(
                     &mut path,
-                    net_probe::ai::probe_ai_readiness_with_options(port, &keys, &policy, mode),
+                    net_probe::ai::probe_ai_readiness_with_control(
+                        port,
+                        &keys,
+                        &policy,
+                        mode,
+                        probe_control,
+                    ),
                 )
                 .await?;
                 Ok((report, path))
@@ -269,7 +305,7 @@ impl Orchestrator {
                 result = probe => result,
             };
             let mut data = app.data.write().await;
-            let result = if route != data.eval_route {
+            let result = if route != data.eval_route || auth_generation != data.intel_auth_generation {
                 Err(route_error())
             } else if let Ok((mut report, path)) = result {
                 let samples = ai_guard::samples(&report, path.as_ref());
@@ -281,7 +317,7 @@ impl Orchestrator {
                 app.record_history_and_run_guard(&report, route, path, samples)
                     .await;
                 data = app.data.write().await;
-                if data.eval_route == route {
+                if data.eval_route == route && data.intel_auth_generation == auth_generation {
                     data.previous_ai_report = None;
                     data.set_current_report(report.clone());
                     if app.ai_report_tx.receiver_count() > 0 {
@@ -401,6 +437,53 @@ mod tests {
         app.invalidate_eval_network(&mut *app.data.write().await);
         assert!(app.run_eval(0, requested, false).await.is_err());
         assert!(!app.latest_eval_state().running);
+    }
+
+    #[tokio::test]
+    async fn credential_rotation_invalidates_both_reports_and_inflight_result() {
+        let (_dir, app) = fixture();
+        let result = app
+            .run_diagnostic(true, |_| async {
+                let mut data = app.data.write().await;
+                data.cached_ai_report = Some(report());
+                data.previous_ai_report = Some(report());
+                let previous = (data.eval_route, data.intel_auth_generation);
+                // Exercise the same invalidation as the setter without touching OS credentials.
+                app.invalidate_intel_auth(&mut data);
+                assert_ne!(data.eval_route, previous.0);
+                assert_ne!(data.intel_auth_generation, previous.1);
+                assert!(data.cached_ai_report.is_none() && data.previous_ai_report.is_none());
+                Ok(42)
+            })
+            .await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn disabling_external_intel_revokes_inflight_permissions_and_blocks_new_probes() {
+        let (_dir, app) = fixture();
+        let mut settings = app.get_settings().await;
+        assert!(settings.external_intel_enabled);
+        settings.external_intel_enabled = false;
+        let result = app
+            .run_checked_diagnostic(Orchestrator::check_external_intel, |_, ()| async {
+                app.update_settings(settings).await.unwrap();
+                Ok(42)
+            })
+            .await;
+        assert!(result.is_err());
+        let blocked = app
+            .run_checked_diagnostic(
+                Orchestrator::check_external_intel,
+                |_, ()| -> std::future::Ready<RouteResult<()>> {
+                    panic!("must not construct an external request after opt-out")
+                },
+            )
+            .await;
+        assert!(blocked.is_err());
+        assert!(app.probe_leaks().await.is_err());
+        assert!(app.probe_ip_intel(None).await.is_err());
+        assert!(app.probe_rdap("example.invalid".into()).await.is_err());
     }
 
     #[tokio::test]

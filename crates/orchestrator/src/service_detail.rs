@@ -11,7 +11,10 @@ const MAX_KEYS: usize = 16;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct DetailKey {
     route: u64,
+    auth_generation: u64,
     port: Option<u16>,
+    external_intel_enabled: bool,
+    allow_leaks: bool,
     ip: Option<String>,
     geo: Option<IpGeoSummary>,
     country: Option<String>,
@@ -34,7 +37,10 @@ impl DetailKey {
         let colo = svc.and_then(|s| s.exit_colo.clone());
         Self {
             route: data.eval_route,
+            auth_generation: data.intel_auth_generation,
             port,
+            external_intel_enabled: data.state.settings.external_intel_enabled,
+            allow_leaks: data.direct_path_allowed(port),
             ip,
             geo,
             country,
@@ -101,14 +107,15 @@ impl Orchestrator {
         force: bool,
     ) -> RouteResult<AiServiceDetailReport> {
         self.detail_with(service_id, force, |key, service| async move {
-            net_probe::intel::probe_ai_service_detail(
+            net_probe::intel::probe_ai_service_detail_with_options(
                 &service,
                 key.ip.as_deref(),
                 key.geo.as_ref(),
                 key.country.as_deref(),
                 key.colo.as_deref(),
                 key.port,
-                force,
+                force && key.allow_leaks,
+                force && key.external_intel_enabled,
             )
             .await
         })

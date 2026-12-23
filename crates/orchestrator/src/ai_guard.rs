@@ -81,6 +81,36 @@ fn transport(e: &AiEndpointProbe) -> Option<&'static str> {
     }
 }
 
+/// Computes a pure transport-layer score (0..=100) from endpoint reachability and latency only,
+/// completely isolated from IP reputation, GeoIP, hosting, DNSBL, and WAF display penalties.
+fn pure_transport_score(endpoints: &[AiEndpointProbe]) -> u8 {
+    if endpoints.is_empty() {
+        return 0;
+    }
+    let reachable = endpoints.iter().filter(|ep| ep.reachable).count();
+    if reachable == 0 {
+        return 0;
+    }
+    let base = ((reachable as f64 / endpoints.len() as f64) * 100.0).round() as i32;
+    let reachable_ms: Vec<u64> = endpoints
+        .iter()
+        .filter(|ep| ep.reachable)
+        .filter_map(|ep| ep.latency_ms)
+        .collect();
+    let latency_penalty = if reachable_ms.is_empty() {
+        0
+    } else {
+        let avg = reachable_ms.iter().sum::<u64>() / reachable_ms.len() as u64;
+        if avg <= 400 {
+            0
+        } else {
+            let ratio = ((avg - 400) as f64 / (2600.0 - 400.0)).clamp(0.0, 1.0);
+            (ratio * 12.0).round() as i32
+        }
+    };
+    (base - latency_penalty).clamp(0, 100) as u8
+}
+
 fn summarize(svc: &AiServiceReadiness, path: Option<&GuardPath>) -> ServiceSample {
     let endpoints = &svc.endpoints;
     let mut times: Vec<_> = endpoints
@@ -133,6 +163,7 @@ fn summarize(svc: &AiServiceReadiness, path: Option<&GuardPath>) -> ServiceSampl
     ServiceSample {
         service: svc.id.clone(),
         score: svc.score,
+        transport_score: Some(pure_transport_score(endpoints)),
         phase: phase.into(),
         reachable,
         total: endpoints.len(),
@@ -184,9 +215,12 @@ fn candidate(
         else {
             continue;
         };
+        // Pre-isolation samples remain readable, but cannot authorize a switch.
+        let ctrl = sample.transport_score.unwrap_or_default();
         let observation = Observation {
-            score: sample.score,
-            healthy: sample.score <= 100
+            score: ctrl,
+            healthy: sample.transport_score.is_some()
+                && ctrl <= 100
                 && sample.total > 0
                 && sample.reachable == sample.total
                 && matches!(sample.phase.as_str(), "http" | "auth"),
@@ -218,7 +252,7 @@ fn candidate(
             }
             let mean =
                 (bucket.values().map(|s| usize::from(s.score)).sum::<usize>() / bucket.len()) as u8;
-            (mean >= threshold.max(current.score.saturating_add(10)))
+            (mean >= threshold.max(current.transport_score?.saturating_add(10)))
                 .then(|| (node.clone(), mean, bucket.len()))
         })
         .max_by_key(|(_, score, count)| (*score, *count))
@@ -284,10 +318,10 @@ fn plan(
         .iter()
         .filter(|s| {
             s.total > 0
-                && s.score < cfg.threshold
+                && s.transport_score.is_some_and(|score| score < cfg.threshold)
                 && matches!(s.phase.as_str(), "connect" | "tls" | "dns")
         })
-        .min_by_key(|s| s.score);
+        .min_by_key(|s| s.transport_score);
     let control = breach.is_some_and(|failed| {
         advice
             .samples
@@ -456,9 +490,13 @@ impl Orchestrator {
             from_node: advice.current.clone(),
             to_node: advice.candidate.clone(),
             worst_service: s.service.clone(),
-            worst_score: s.score,
+            worst_score: s.transport_score.unwrap_or_default(),
             threshold: data.state.settings.ai_guard.threshold,
-            message: format!("{} 连续传输异常，当前 {} 分", s.service, s.score),
+            message: format!(
+                "{} 连续传输异常，当前 {} 分",
+                s.service,
+                s.transport_score.unwrap_or_default()
+            ),
             timestamp: now.to_rfc3339(),
         });
         if let Some(e) = &event {

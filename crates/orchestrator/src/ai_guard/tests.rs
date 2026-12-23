@@ -29,6 +29,7 @@ fn sample(service: &str, phase: &str) -> ServiceSample {
     ServiceSample {
         service: service.into(),
         score: if healthy { 80 } else { 40 },
+        transport_score: Some(if healthy { 80 } else { 40 }),
         phase: phase.into(),
         reachable: usize::from(healthy),
         total: 1,
@@ -462,14 +463,14 @@ fn endpoint_phases_do_not_convert_http_denials_or_challenges_into_transport_fail
 fn deduplicates_replays_and_requires_ten_point_margin() {
     let path = fake_path();
     let mut failed = sample("openai", "dns");
-    failed.score = 59;
+    failed.transport_score = Some(59);
     let mut points = [30, 120, 300].map(|age| history(&path, age));
     for p in &mut points {
-        p.samples[0].score = 68;
+        p.samples[0].transport_score = Some(68);
     }
     assert_eq!(candidate(&path, &points, &failed, 60, Utc::now()), None);
     for p in &mut points {
-        p.samples[0].score = 69;
+        p.samples[0].transport_score = Some(69);
     }
     assert_eq!(
         candidate(&path, &points, &failed, 60, Utc::now()),
@@ -484,13 +485,13 @@ fn latest_score_depends_on_timestamp_and_conflicting_replays_cannot_win() {
     let path = fake_path();
     let failed = sample("openai", "connect");
     let mut points = [30, 120, 300].map(|age| history(&path, age)).to_vec();
-    points[0].samples[0].score = 55;
+    points[0].samples[0].transport_score = Some(55);
     for _ in 0..3 {
         assert!(candidate(&path, &points, &failed, 60, Utc::now()).is_none());
         points.rotate_left(1);
     }
     points.push(points[0].clone());
-    points[0].samples[0].score = 85;
+    points[0].samples[0].transport_score = Some(85);
     assert!(candidate(&path, &points, &failed, 60, Utc::now()).is_none());
     points.reverse();
     assert!(candidate(&path, &points, &failed, 60, Utc::now()).is_none());
@@ -545,4 +546,377 @@ async fn ordinary_settings_cannot_rearm_or_overwrite_the_dedicated_guard() {
     let saved = app.update_settings(stale).await.unwrap();
     assert!(!saved.ai_guard.auto_switch);
     assert_eq!(saved.ai_guard.threshold, 71);
+}
+
+#[tokio::test]
+async fn e09_reputation_and_geoip_changes_never_alter_guard_control_decisions() {
+    let (_dir, app) = fixture();
+    let now = Utc::now();
+    let mut path = fake_path();
+    for host in ["chatgpt.com", "api.openai.com", "gemini.google.com"] {
+        path.targets.insert(host.into(), format!("https://{host}"));
+        let conn = core_model::ConnectionRecord {
+            host: host.into(),
+            source_ip: String::new(),
+            source_port: String::new(),
+            destination_port: "443".into(),
+            network: "tcp".into(),
+            id: format!("id-{host}"),
+            start: now.to_rfc3339(),
+            chains: vec!["A".into(), "dedicated".into()],
+            rule: String::new(),
+            rule_payload: String::new(),
+            process: None,
+            destination_ip: String::new(),
+            upload: 0,
+            download: 0,
+        };
+        assert!(path.observe_connection(conn, now, now));
+    }
+
+    let make_report = |openai_eps: Vec<AiEndpointProbe>,
+                       bad_reputation: bool,
+                       cf_challenged: bool|
+     -> AiReadinessReport {
+        serde_json::from_value(json!({
+            "via_proxy": true,
+            "network_score": if bad_reputation { 15 } else { 96 },
+            "risk_score": if bad_reputation { 12 } else { 96 },
+            "risk_label": "",
+            "risk_reasons": [],
+            "dnsbl_hits": if bad_reputation { 6 } else { 0 },
+            "dnsbl_total": 13,
+            "tor_exit": bad_reputation,
+            "proxycheck_risk": if bad_reputation { 95 } else { 0 },
+            "ipapi_abuser": bad_reputation,
+            "abuseipdb_confidence": if bad_reputation { 100 } else { 0 },
+            "env_consistency": { "notes": [] },
+            "services": [
+                {
+                    "id": "openai",
+                    "name": "ChatGPT",
+                    "score": if bad_reputation { 12 } else { 88 },
+                    "ip_type": if bad_reputation { "Tor 退出节点" } else { "住宅 / 宽带 ISP" },
+                    "risk_source_score": if bad_reputation { 95 } else { 0 },
+                    "dnsbl_hits": if bad_reputation { 6 } else { 0 },
+                    "dnsbl_total": 13,
+                    "tor_exit": bad_reputation,
+                    "cf_challenged": cf_challenged,
+                    "region_note": "",
+                    "status": if bad_reputation { "error" } else { "ok" },
+                    "endpoints": openai_eps
+                },
+                {
+                    "id": "gemini",
+                    "name": "Gemini",
+                    "score": if bad_reputation { 20 } else { 95 },
+                    "ip_type": if bad_reputation { "机房 / 数据中心" } else { "住宅 / 宽带 ISP" },
+                    "region_note": "",
+                    "status": "ok",
+                    "endpoints": [
+                        {
+                            "name": "Gemini Web",
+                            "host": "gemini.google.com",
+                            "reachable": true,
+                            "status_code": 200,
+                            "latency_ms": 180,
+                            "cf_mitigated": null,
+                            "geo_blocked": false,
+                            "error": null
+                        }
+                    ]
+                }
+            ],
+            "generated_at": now.to_rfc3339()
+        }))
+        .unwrap()
+    };
+
+    // 1) Healthy endpoints: severe reputation/GeoIP drop or WAF challenge must NOT trigger guard
+    let healthy_eps = vec![
+        AiEndpointProbe {
+            name: "ChatGPT Web".into(),
+            host: "chatgpt.com".into(),
+            reachable: true,
+            status_code: Some(200),
+            latency_ms: Some(180),
+            cf_mitigated: None,
+            geo_blocked: false,
+            error: None,
+        },
+        AiEndpointProbe {
+            name: "OpenAI API".into(),
+            host: "api.openai.com".into(),
+            reachable: true,
+            status_code: Some(200),
+            latency_ms: Some(200),
+            cf_mitigated: None,
+            geo_blocked: false,
+            error: None,
+        },
+    ];
+    let clean_samples = samples(&make_report(healthy_eps.clone(), false, false), Some(&path));
+    let bad_rep_samples = samples(&make_report(healthy_eps.clone(), true, false), Some(&path));
+    let waf_samples = samples(&make_report(healthy_eps, true, true), Some(&path));
+    assert_eq!(clean_samples[0].transport_score, Some(100));
+    assert_eq!(bad_rep_samples[0].transport_score, Some(100));
+    assert_ne!(clean_samples[0].score, bad_rep_samples[0].score);
+
+    let mut data = app.data.write().await;
+    // Candidate B has low display score (30) due to hosting/GeoIP, but healthy transport_score (94)
+    let mut cand_points = [30, 120, 300].map(|age| history(&path, age));
+    for pt in &mut cand_points {
+        pt.samples[0].score = 30;
+        pt.samples[0].transport_score = Some(94);
+    }
+    data.eval_history.points = cand_points.into();
+
+    for batch in [clean_samples, bad_rep_samples, waf_samples] {
+        let advice = plan(&mut data, Some(&path), batch, now);
+        assert_eq!(advice.reason, "stable");
+        assert!(advice.candidate.is_none());
+        assert_eq!(data.consecutive_guard_breaches, 0);
+    }
+
+    // 2) Partial transport failure (1/2 timeout -> transport_score=50 < 60):
+    //    reputation differences must yield identical guard decisions and candidate_score
+    let partial_eps = vec![
+        AiEndpointProbe {
+            name: "ChatGPT Web".into(),
+            host: "chatgpt.com".into(),
+            reachable: false,
+            status_code: None,
+            latency_ms: Some(1000),
+            cf_mitigated: None,
+            geo_blocked: false,
+            error: Some("Timeout".into()),
+        },
+        AiEndpointProbe {
+            name: "OpenAI API".into(),
+            host: "api.openai.com".into(),
+            reachable: true,
+            status_code: Some(200),
+            latency_ms: Some(200),
+            cf_mitigated: None,
+            geo_blocked: false,
+            error: None,
+        },
+    ];
+    let partial_clean = samples(&make_report(partial_eps.clone(), false, false), Some(&path));
+    let partial_bad = samples(&make_report(partial_eps, true, false), Some(&path));
+    assert_eq!(partial_clean[0].transport_score, Some(50));
+    assert_eq!(partial_bad[0].transport_score, Some(50));
+
+    let a1 = plan(&mut data, Some(&path), partial_clean.clone(), now);
+    let a2 = plan(&mut data, Some(&path), partial_clean, now);
+    data.consecutive_guard_breaches = 0;
+    data.ai_guard.streak = None;
+    let b1 = plan(&mut data, Some(&path), partial_bad.clone(), now);
+    let b2 = plan(&mut data, Some(&path), partial_bad, now);
+
+    assert_eq!(a1.reason, "observe");
+    assert_eq!(b1.reason, "observe");
+    assert_eq!(a2.reason, "suggest");
+    assert_eq!(b2.reason, "suggest");
+    assert_eq!(a2.candidate.as_deref(), Some("B"));
+    assert_eq!(b2.candidate.as_deref(), Some("B"));
+    assert_eq!(a2.candidate_score, Some(94));
+    assert_eq!(b2.candidate_score, Some(94));
+}
+
+#[tokio::test]
+async fn e09_authorized_positive_control_enforces_consent_control_verification_and_cooldown() {
+    let (_dir, app) = fixture();
+    let now = Utc::now();
+    let path = fake_path();
+    let mut data = app.data.write().await;
+
+    let mut cand_points = [30, 120, 300].map(|age| history(&path, age));
+    for pt in &mut cand_points {
+        pt.samples[0].score = 35;
+        pt.samples[0].transport_score = Some(95);
+    }
+    data.eval_history.points = cand_points.into();
+
+    let failed = ServiceSample {
+        service: "openai".into(),
+        score: 70, // High display score cannot mask real transport failure
+        transport_score: Some(0),
+        phase: "connect".into(),
+        reachable: 0,
+        total: 2,
+        verified: true,
+        ..ServiceSample::default()
+    };
+    let control_ok = ServiceSample {
+        service: "gemini".into(),
+        score: 80,
+        transport_score: Some(100),
+        phase: "http".into(),
+        reachable: 1,
+        total: 1,
+        verified: true,
+        ..ServiceSample::default()
+    };
+
+    // 1) Unauthorized (auto_switch=false): reaches "suggest" only, never "verify"
+    data.state.settings.ai_guard.auto_switch = false;
+    assert_eq!(
+        plan(
+            &mut data,
+            Some(&path),
+            vec![failed.clone(), control_ok.clone()],
+            now
+        )
+        .reason,
+        "observe"
+    );
+    let unauth = plan(
+        &mut data,
+        Some(&path),
+        vec![failed.clone(), control_ok.clone()],
+        now,
+    );
+    assert_eq!(unauth.reason, "suggest");
+    assert!(!unauth.armed);
+
+    // 2) Explicitly authorized (auto_switch=true + matching Gate.authorized): reaches "verify"
+    data.state.settings.ai_guard.auto_switch = true;
+    Gate {
+        authorized: Some(path.group_id.clone()),
+        attempts: HashMap::new(),
+    }
+    .save(&data)
+    .unwrap();
+    data.consecutive_guard_breaches = 0;
+    data.ai_guard.streak = None;
+    assert_eq!(
+        plan(
+            &mut data,
+            Some(&path),
+            vec![failed.clone(), control_ok.clone()],
+            now
+        )
+        .reason,
+        "observe"
+    );
+    let auth = plan(
+        &mut data,
+        Some(&path),
+        vec![failed.clone(), control_ok.clone()],
+        now,
+    );
+    assert_eq!(auth.reason, "verify");
+    assert!(auth.armed);
+    assert_eq!(auth.candidate.as_deref(), Some("B"));
+    assert_eq!(auth.candidate_score, Some(95));
+
+    // 3) Control service offline -> "offline" (never "verify")
+    let mut control_down = control_ok.clone();
+    control_down.reachable = 0;
+    control_down.phase = "connect".into();
+    assert_eq!(
+        plan(
+            &mut data,
+            Some(&path),
+            vec![failed.clone(), control_down],
+            now
+        )
+        .reason,
+        "offline"
+    );
+
+    // 4) Unverified failure sample -> "unverified" (never "verify")
+    let mut unverified = failed.clone();
+    unverified.verified = false;
+    assert_eq!(
+        plan(
+            &mut data,
+            Some(&path),
+            vec![unverified, control_ok.clone()],
+            now
+        )
+        .reason,
+        "unverified"
+    );
+
+    // 5) Active cooldown -> "cooldown" (never "verify")
+    Gate {
+        authorized: Some(path.group_id.clone()),
+        attempts: HashMap::from([(
+            path.group_id.clone(),
+            vec![now - chrono::Duration::seconds(60)],
+        )]),
+    }
+    .save(&data)
+    .unwrap();
+    data.consecutive_guard_breaches = 0;
+    data.ai_guard.streak = None;
+    assert_eq!(
+        plan(
+            &mut data,
+            Some(&path),
+            vec![failed.clone(), control_ok.clone()],
+            now
+        )
+        .reason,
+        "observe"
+    );
+    assert_eq!(
+        plan(&mut data, Some(&path), vec![failed, control_ok], now).reason,
+        "cooldown"
+    );
+}
+
+#[tokio::test]
+async fn display_reputation_cannot_arm_a_switch_or_change_candidate_selection() {
+    let (_dir, app) = fixture();
+    let mut data = app.data.write().await;
+    let path = fake_path();
+    data.state.settings.ai_guard.auto_switch = true;
+    let mut svc: AiServiceReadiness = serde_json::from_value(json!({
+        "id":"openai","name":"OpenAI","region_note":"","status":"warning",
+        "endpoints":[{"name":"web","host":"chatgpt.com","reachable":false,
+            "geo_blocked":false,"error":"TLS"}]
+    }))
+    .unwrap();
+    for armed in [false, true] {
+        Gate {
+            authorized: armed.then(|| path.group_id.clone()),
+            attempts: HashMap::new(),
+        }
+        .save(&data)
+        .unwrap();
+        for display in [0, 100] {
+            data.eval_history.points = [30, 120, 300].map(|age| history(&path, age)).into();
+            for point in &mut data.eval_history.points {
+                point.samples[0].score = 100 - display;
+            }
+            svc.score = display;
+            svc.ip_type = if display == 0 {
+                "机房 / 数据中心"
+            } else {
+                "类型未知"
+            }
+            .into();
+            let mut failure = summarize(&svc, None);
+            assert_eq!(failure.transport_score, Some(0));
+            let decide = |d: &mut OrchestratorData, failed: &ServiceSample| {
+                plan(
+                    d,
+                    Some(&path),
+                    vec![failed.clone(), sample("gemini", "http")],
+                    Utc::now(),
+                )
+            };
+            assert_eq!(decide(&mut data, &failure).reason, "unverified");
+            failure.verified = true;
+            assert_eq!(decide(&mut data, &failure).reason, "observe");
+            let next = decide(&mut data, &failure);
+            assert_eq!(next.reason, if armed { "verify" } else { "suggest" });
+            assert_eq!(next.candidate.as_deref(), Some("B"));
+            data.eval_history.points[0].samples[0].transport_score = None;
+            assert_eq!(decide(&mut data, &failure).reason, "insufficient");
+        }
+    }
 }

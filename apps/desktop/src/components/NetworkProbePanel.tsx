@@ -2,6 +2,7 @@ import { ServiceHealth, useServiceHealth } from "./ServiceHealth";
 import { dimensions } from "../privacyAssessment";
 import { PrivacyCheck } from "./PrivacyCheck";
 import { measuredExit, missingExitReason } from "../serviceExit";
+import { geoHostingLabelKey } from "../ipClassification";
 import { ChainEditor } from "./ChainEditor";
 import { statusLabel, tr, useExperience, useLanguage } from "../interface";
 import React, { Suspense, lazy, useEffect, useRef, useState } from "react";
@@ -276,6 +277,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
 
   const copyText = async (text: string, label: string) => {
     try {
+      if (hideIp) return;
       await navigator.clipboard.writeText(text);
       onNotify(tr("已复制 {0}", label));
     } catch {
@@ -449,7 +451,8 @@ export const NetworkProbePanel: React.FC<Props> = ({
                       )}
                     </div>
                     <div className="mt-1.5 truncate text-[11.5px] text-[var(--ds-text-secondary)]">
-                      {[exitReport.direct_exit?.asn, exitReport.direct_exit?.org].filter(Boolean).join(" · ") || tr("未能获取直连归属")}
+                      {[exitReport.direct_exit?.asn, exitReport.direct_exit?.org].filter(Boolean).join(" · ") ||
+                        (exitReport.proxy_running ? tr("直连对照未执行或查询失败") : tr("未能获取直连归属"))}
                     </div>
                   </div>
 
@@ -850,10 +853,15 @@ export const NetworkProbePanel: React.FC<Props> = ({
                     <div className="rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-surface)]/75 p-3">
                       <div className="text-[11px] text-[var(--ds-text-secondary)]">{tr("本机直连 (Direct)")}</div>
                       <div className="mono mt-1 text-[13px] font-semibold">
-                        {maskIp(aiReport.direct_exit?.ip, hideIp)}
+                        {aiReport.direct_exit
+                          ? maskIp(aiReport.direct_exit.ip, hideIp)
+                          : aiReport.via_proxy
+                            ? tr("无直连对照结果")
+                            : "-"}
                       </div>
                       <div className="mt-0.5 truncate text-[11px] text-[var(--ds-text-secondary)]">
-                        {[aiReport.direct_exit?.country, aiReport.direct_exit?.org].filter(Boolean).join(" · ") || "-"}
+                        {[aiReport.direct_exit?.country, aiReport.direct_exit?.org].filter(Boolean).join(" · ") ||
+                          (aiReport.via_proxy && !aiReport.direct_exit ? tr("直连对照未执行或查询失败") : "-")}
                       </div>
                     </div>
                     <div className="rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-surface)]/75 p-3">
@@ -1126,10 +1134,10 @@ export const NetworkProbePanel: React.FC<Props> = ({
                 </section>
               )}
 
-              {/* Actionable Network Hardening & Residential Chain-Proxy Panel */}
+              {/* Actionable Network Hardening & Chain-Proxy Panel */}
               <section>
                 <div className="mb-2 flex items-center justify-between px-1">
-                  <h2 className="hig-section-header">{tr("网络加固与链式住宅落地")}</h2>
+                  <h2 className="hig-section-header">{tr("网络加固与链式代理")}</h2>
                   <span className="text-[11px] text-[var(--ds-text-secondary)]">
                     {tr("链式代理需确认目标组后应用")}
                   </span>
@@ -1563,14 +1571,14 @@ export const NetworkProbePanel: React.FC<Props> = ({
                         <span className="mono text-[17px] font-bold tracking-tight">
                           {maskIp(intelReport.resolved_ip, hideIp)}
                         </span>
-                        <button
+                        {!hideIp && (<button
                           type="button"
                           onClick={() => copyText(intelReport.resolved_ip, "IP")}
                           className="rounded-md p-1 text-[var(--ds-text-secondary)] hover:bg-[var(--ds-control-bg)] hover:text-[var(--ds-accent)]"
                           title={tr("复制 IP")}
                         >
                           <Copy className="h-3.5 w-3.5" />
-                        </button>
+                        </button>)}
                         {intelReport.is_bogon && (
                           <span className="rounded-full bg-[var(--ds-amber)]/15 px-2 py-0.5 text-[10px] font-medium text-[var(--ds-amber)]">
                             {tr("Bogon / 保留地址")}
@@ -1588,19 +1596,9 @@ export const NetworkProbePanel: React.FC<Props> = ({
                       </div>
                     </div>
                     <div className="text-right">
-                      <div
-                        className={`mono text-2xl font-bold ${
-                          intelReport.trust_score >= 80
-                            ? "text-[var(--ds-green)]"
-                            : intelReport.trust_score >= 60
-                              ? "text-[var(--ds-accent)]"
-                              : "text-[var(--ds-red)]"
-                        }`}
-                      >
-                        {intelReport.trust_score}
-                      </div>
+
                       <div className="text-[11px] text-[var(--ds-text-secondary)]">
-                        {intelReport.trust_label}
+                        {statusLabel(intelReport.trust_label)}
                       </div>
                     </div>
                   </div>
@@ -1627,14 +1625,14 @@ export const NetworkProbePanel: React.FC<Props> = ({
                     <div className="rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-surface)]/75 p-2.5">
                       <div className="text-[10.5px] text-[var(--ds-text-secondary)]">{tr("属性与滥用联系")}</div>
                       <div className="mono mt-0.5 truncate font-medium">
-                        {intelReport.geo?.is_hosting ? tr("机房/云 IP") : tr("非机房")}
+                        {tr(geoHostingLabelKey(intelReport.geo))}
                         {intelReport.rdap_abuse_email ? ` · ${intelReport.rdap_abuse_email}` : ""}
                       </div>
                     </div>
                   </div>
                 </div>
 
-                <div className="hig-card space-y-2.5 rounded-2xl p-4 text-[12px]">
+                {!hideIp && (<div className="hig-card space-y-2.5 rounded-2xl p-4 text-[12px]">
                   <div className="text-[13px] font-semibold">{tr("外部情报交叉验证")}</div>
                   <div className="text-[11px] text-[var(--ds-text-secondary)]">
                     {tr("需要商业风控库或端口历史时，可跳转外部平台交叉复核：")}
@@ -1659,7 +1657,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
                       </a>
                     ))}
                   </div>
-                </div>
+                </div>)}
               </div>
 
               {/* 12-Source DNSBL */}
@@ -1753,13 +1751,13 @@ export const NetworkProbePanel: React.FC<Props> = ({
                   >
                     {showRawRdap ? tr("收起原始 JSON") : tr("查看原始 JSON")}
                   </button>
-                  <button
+                  {!hideIp && (<button
                     type="button"
                     onClick={() => copyText(rdapReport.raw_json, "RDAP JSON")}
                     className="hig-bezel rounded-lg px-2.5 py-1 text-[11px] font-medium"
                   >
                     {tr("复制 JSON")}
-                  </button>
+                  </button>)}
                 </div>
               </div>
 

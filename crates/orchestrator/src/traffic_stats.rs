@@ -3692,6 +3692,64 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "synthetic performance samples for scripts/benchmark-traffic.py"]
+    fn benchmark_traffic() {
+        let sid = SessionId::Verified("kernel:7:100".into());
+        let start = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let mut sample = TrafficConnectionsSample {
+            upload_total: 20_000,
+            download_total: 40_000,
+            connections: (0..20_000)
+                .map(|i| make_conn(&format!("f{i}"), Some("/usr/bin/curl"), i % 2 == 0, 1, 2))
+                .collect(),
+        };
+        let mut inner = fresh_inner();
+        let mut ingest_us = Vec::new();
+        let mut detail_us = Vec::new();
+        let mut bytes = 0;
+        // Seed 30 days, warm up, then measure steady-state deltas on the final day.
+        for step in 1..=55 {
+            let day = start + chrono::Duration::days(step.min(30) - 1);
+            let now =
+                day.and_hms_opt(12, 0, 0).unwrap().and_utc() + chrono::Duration::seconds(step * 3);
+            let timer = Instant::now();
+            assert!(ingest_test(&mut inner, &sid, &sample, true, day, 12, now));
+            let elapsed = timer.elapsed();
+            if step > 30 {
+                let timer = Instant::now();
+                let detail = build_app_detail(
+                    &inner.ledger,
+                    &inner.live_counts,
+                    &inner.live_history,
+                    day,
+                    TrafficAppTarget::App("curl".into()),
+                    TrafficRange::Last30d,
+                );
+                let payload = serde_json::to_vec(&detail).unwrap();
+                let detail_elapsed = timer.elapsed();
+                assert_eq!(detail.upload, sample.upload_total);
+                assert_eq!(detail.download, sample.download_total);
+                assert_eq!(detail.live_count, 20_000);
+                if step > 35 {
+                    ingest_us.push(elapsed.as_micros());
+                    detail_us.push(detail_elapsed.as_micros());
+                    bytes = payload.len();
+                }
+            }
+            for conn in &mut sample.connections {
+                conn.upload += 1;
+                conn.download += 2;
+            }
+            sample.upload_total += 20_000;
+            sample.download_total += 40_000;
+        }
+        let results = serde_json::json!({
+            "ingest_us": ingest_us, "detail_json_us": detail_us, "payload_bytes": bytes
+        });
+        println!("TRAFFIC_BENCH {results}");
+    }
+
+    #[test]
     fn t9_connection_outside_scan_window_is_not_counted_twice() {
         // Counterexample to conservation: with more than MAX_SEEN_CONNS live
         // connections, one that leaves the scanned prefix for a single sample
@@ -4544,6 +4602,7 @@ mod tests {
         assert_eq!(saf.live_down_bps, 0);
 
         // T10: stale `last_ingest_at` (> LIVE_STALE_AFTER) forces live_bps to 0 even if connections exist.
+        assert_eq!(LIVE_STALE_AFTER, Duration::from_secs(7));
         let mut saf_stale = build_app_detail(
             &inner.ledger,
             &inner.live_counts,

@@ -11,10 +11,12 @@ description: >-
 
 Follow this runbook to publish a synchronized macOS (Developer ID signed & Apple notarized) and Windows x64 GitHub Release from `main`. The canonical policy lives in [docs/RELEASING.md](../../../docs/RELEASING.md).
 
-## Hard Rules
+## Scope and release gates
+
+Follow only the phases the user requested. A review, dry run or local preparation ends before pushing, signing, uploading or publishing unless those effects are authorized. The stage command dispatches publication immediately. Check the requested version and commit before any external action.
 
 - **Never commit, print, or log secrets** (Apple API keys, notary profiles/passwords, or Tauri private keys/passwords). Pass them only in-process to signing/notarization commands.
-- **Never skip CI gates**: both `CI` (`ci.yml`) and `Windows installer` (`windows.yml`) must pass on the exact release commit on `main` before staging or publishing.
+- Both `CI` (`ci.yml`) and `Windows installer` (`windows.yml`) must pass on the exact release commit on `main` before staging or publishing.
 - **Never move or overwrite an existing release tag** (`v<version>`).
 - **Use the exact Rust toolchain pinned in `.github/workflows/ci.yml`** (`RUSTUP_TOOLCHAIN`) for local build, sign, and stage steps so Cargo tests and binaries match CI.
 
@@ -25,7 +27,7 @@ Follow this runbook to publish a synchronized macOS (Developer ID signed & Apple
 1. Ensure the working tree is clean, switch to `main`, and fast-forward to latest:
    ```bash
    git status
-   git checkout main
+   git switch main
    git pull --ff-only
    ```
 2. Verify recent `main` CI runs are green before cutting a release:
@@ -114,7 +116,7 @@ python3 -B scripts/windows-update.py "target/distribution/$REV"
 (cd "target/distribution/$REV" && shasum -a 256 -c SHA256SUMS-windows)
 ```
 
-This downloads and digest-verifies `NodalRoute_<version>_x64-setup.exe` from the CI run, signs it with `~/.tauri/nodalroute.key`, and writes `.sig`, `latest-windows.json`, and `SHA256SUMS-windows`.
+This downloads and digest-verifies `NodalRoute_<version>_x64-setup.exe` from the CI run, signs it with the configured updater key, and writes `.sig`, `latest-windows.json`, and `SHA256SUMS-windows`.
 
 ---
 
@@ -128,7 +130,7 @@ This downloads and digest-verifies `NodalRoute_<version>_x64-setup.exe` from the
 2. Locate Apple notarization credentials (never print values):
    - Prefer `APPLE_NOTARY_PROFILE` if configured in the environment or keychain.
    - Otherwise use App Store Connect API key variables (`APPLE_API_KEY_PATH`, `APPLE_API_KEY`, `APPLE_API_ISSUER`). Read only these fields from a trusted local release environment file if needed. Do not execute the file or import other products' signing settings.
-   - If neither is found, ask the user before proceeding.
+   - If neither is found, ask the user to configure a local credential without pasting it into chat.
    - If `~/.tauri/nodalroute.key` is encrypted, also supply `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` for this command only.
 3. Run signing, notarization, stapling, updater packaging, local Gatekeeper + round-trip verification, checksum generation, and build-cache cleanup:
    ```bash
@@ -179,6 +181,6 @@ Confirm:
 
 - **Notarization wait timed out**: re-run `./scripts/release-macos.sh sign` on the same `$REV`; it reuses `app.submit.json` / `dmg.submit.json`.
 - **Apple rejected notarization**: inspect with `xcrun notarytool log <submission_id>` using the same auth, fix the issue in a new commit, and restart from Step 3.
-- **Need to rebuild the same commit**: move or delete `target/distribution/$REV` first (`build` refuses to overwrite an existing staging directory).
+- **Need to rebuild the same commit**: preserve earlier artifacts. Inspect `target/distribution/$REV` first. An existing source directory or macOS signing record blocks a new build. Windows artifacts alone can remain in place.
 - **Retry publishing an existing draft**: verify draft assets/signatures, then trigger `release.yml` on `main` with the existing `release_id` and `shasum -a 256 SHA256SUMS`.
 - **Cleanup skipped during `sign`**: after verifying `$REV` is still `HEAD`, run `python3 -B scripts/github-release.py cleanup "$REV"`.

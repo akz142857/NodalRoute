@@ -4,19 +4,25 @@ SMT-LIB models of single transitions. A SAT witness refutes the stated
 implication. UNSAT checks the implication for all inputs in the model.
 These are abstractions, not proofs that Rust / WebView / macOS refine them.
 """
+from collections import Counter
 from subprocess import run
+import sys
+
+counts = Counter()
 
 
 def check(name, declarations, violation, witness=False):
     expected = "sat" if witness else "unsat"
     model = "(get-model)" if witness else ""
     result = run(
-        ["z3", "-in"], text=True, capture_output=True, check=True,
+        ["z3", "-in"], text=True, capture_output=True, timeout=30,
         input=f"{declarations}\n(assert {violation})\n(check-sat)\n{model}\n",
     )
-    if result.stdout.splitlines()[0] != expected or result.stderr:
+    if result.returncode or result.stdout.splitlines()[:1] != [expected] or result.stderr:
         raise RuntimeError((name, result.stdout, result.stderr))
-    print(name, result.stdout.strip())
+    counts[expected] += 1
+    if "--summary" not in sys.argv:
+        print(name, result.stdout.strip())
 
 
 def variables(sort, names):
@@ -1246,17 +1252,20 @@ check("I72 independent selfHostedReqRef preserves bindings and hideIp masking pr
 # T10. Monotonic live-rate decay & wall-clock immunity.
 # Old: wall-clock dt_ms could go non-positive on NTP jump or >30s after idle (dropping the sample),
 # and stopping background polls at 0 B/s left live_bps > 0 even when live_count == 0 or idle.
-t10 = variables("Int", "wallPrev wallNow monoPrev monoNow ageMs liveCount lastBps") + variables("Bool", "pollStopped") + """
+# Whole-millisecond samples. traffic_stats.rs uses elapsed() > LIVE_STALE_AFTER (7s).
+t10 = variables("Int", "wallPrev wallNow monoPrev monoNow ageMs liveCount lastBps") + """
 (assert (and (> lastBps 0) (>= monoNow monoPrev) (>= ageMs 0) (>= liveCount 0)))
-(define-fun oldStalePinned () Bool (and (or (= liveCount 0) (> ageMs 6000) (<= wallNow wallPrev)) (> lastBps 0)))
-(define-fun staleSample () Bool (or (= liveCount 0) (> ageMs 6000)))
+(define-fun oldStalePinned () Bool (and (or (= liveCount 0) (> ageMs 7000) (<= wallNow wallPrev)) (> lastBps 0)))
+(define-fun staleSample () Bool (or (= liveCount 0) (> ageMs 7000)))
 (define-fun newReportedBps () Int (ite staleSample 0 lastBps))
 (define-fun monoDt () Int (- monoNow monoPrev))
 """
 check("T10 old wall-clock & no-decay model pins non-zero live_bps at 0 connections or after idle", t10,
       "(and (= liveCount 0) oldStalePinned)", True)
 check("T10 monotonic clock and staleness decay guarantee 0 bps when idle or no live connections", t10,
-      "(or (and staleSample (distinct newReportedBps 0)) (< monoDt 0))")
+      """(or (and (or (= liveCount 0) (> ageMs 7000)) (distinct newReportedBps 0))
+             (and (> liveCount 0) (<= ageMs 7000) (distinct newReportedBps lastBps))
+             (< monoDt 0))""")
 
 # T11. Connection count conservation across midnight rollover, reset, and late app attribution.
 t11 = variables("Bool", "countedBefore dayChanged resetHappened appChanged hasDelta") + """
@@ -1335,4 +1344,7 @@ check("T16 stale liveState after tab switch shows non-zero total alongside 0 pro
       "(and reenteredLive (> oldShownTotal 0) (= (+ freshProxy freshDirect) 0))", True)
 check("T16 invalidating liveState on tab exit eliminates contradictory live counts", t16,
       "(and reenteredLive (or (> newShownItems 0) (distinct newShownTotal (+ freshProxy freshDirect))))")
+
+print(f"Z3: {sum(counts.values())} queries matched expectations "
+      f"({counts['sat']} SAT witnesses, {counts['unsat']} UNSAT checks)")
 

@@ -105,6 +105,8 @@ Windows 将 `⌘` 换成 `Ctrl`，例如 `Ctrl+K` 打开命令面板。
 
 ## 本地开发
 
+[当前架构](docs/ARCHITECTURE.md) · [Codex 与 Claude Code 共享规范](AGENTS.md) · [专项 Skills 与验证矩阵](docs/VALIDATION.md)
+
 桌面端使用 Tauri 2、React、TypeScript 和 Rust。CI 使用 Rust 1.100.1、Node.js 24 和 pnpm 10.32.1。macOS 需安装 Xcode 命令行工具，Windows 需准备 MSVC C++ 构建工具、Windows SDK 和 WebView2。
 
 在仓库根目录安装依赖，再按平台启动。`NODAL_ROUTE_HOME` 可将开发数据与正式版分开。
@@ -139,12 +141,12 @@ macOS 构建与测试命令如下。Windows 见 [CI 工作流](.github/workflows
 
 ```sh
 pnpm --dir apps/desktop build
-node --test apps/desktop/tests/*.test.mjs
+pnpm --dir apps/desktop test
 cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
 
-桌面回归测试使用模拟 IPC。安装 Python Playwright 和 Chromium 后运行 `python3 -B scripts/desktop-smoke.py`。
+桌面回归使用模拟 IPC。依赖安装、关键场景、完整截图、Z3 模型和性能对照见[验证矩阵](docs/VALIDATION.md)。
 
 </details>
 

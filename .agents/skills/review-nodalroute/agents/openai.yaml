@@ -1,0 +1,3 @@
+interface:
+  display_name: "Review NodalRoute"
+  short_description: "Trace regressions across desktop and network state"

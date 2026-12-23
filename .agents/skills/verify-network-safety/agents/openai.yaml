@@ -1,0 +1,3 @@
+interface:
+  display_name: "Verify Network Safety"
+  short_description: "Check routing isolation and ownership-aware recovery"

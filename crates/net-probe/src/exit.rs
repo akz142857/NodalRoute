@@ -361,27 +361,33 @@ pub async fn probe_exit_summary_with_options(
         })
     });
 
+    let direct_ip = direct_exit.as_ref().map(|g| g.ip.clone());
+    let direct_trace_matches = cf_direct_entry
+        .filter(|e| e.exit_ip.as_deref() == direct_ip.as_deref() || direct_ip.is_none());
+    let direct_resolved_ip = direct_ip
+        .clone()
+        .or_else(|| direct_trace_matches.and_then(|e| e.exit_ip.clone()));
     let direct_evidence = Some(merge_exit_evidence(&EvidenceMergeInput {
         target: ObservationTarget {
             kind: ObservationTargetKind::DirectComparison,
             service_id: None,
             host: None,
-            ip: direct_exit.as_ref().map(|g| g.ip.clone()),
-            address_family: direct_exit
-                .as_ref()
-                .map(|g| AddressFamily::from_ip_str(&g.ip))
+            ip: direct_resolved_ip.clone(),
+            address_family: direct_resolved_ip
+                .as_deref()
+                .map(AddressFamily::from_ip_str)
                 .unwrap_or_default(),
             probe_method: "exit_summary_direct".into(),
             route_generation: None,
             auth_generation: None,
-            proves_live_exit: direct_exit.is_some(),
+            proves_live_exit: direct_resolved_ip.is_some(),
         },
         observed_at: generated_at.clone(),
         geo: Some(match direct_exit.clone() {
             Some(g) => SourceObservation::value(g.source.clone(), g),
             None => SourceObservation::status("ipwho.is", direct_geo_outcome, direct_geo_reason),
         }),
-        trace: cf_direct_entry.map(|e| {
+        trace: direct_trace_matches.map(|e| {
             SourceObservation::value(
                 "cf_trace",
                 TraceSignal {

@@ -1520,38 +1520,40 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
           </div>
         )}
 
-        {/* Multi-Source Geolocation Comparison */}
-        {detail && detail.geo_sources.length > 0 && (
+        {/* Multi-Source Geolocation Comparison & Evidence Sources */}
+        {detail && (detail.geo_sources.length > 0 || (detail.exit_evidence?.sources.length ?? 0) > 0) && (
           <div className="hig-card rounded-2xl p-4">
             <div className="mb-2.5 flex items-center gap-2 text-[13px] font-semibold">
               <Network className="h-4 w-4 text-[var(--ds-accent)]" />
               {tr("地理位置与归属（多源实证对比）")}
             </div>
-            <div className="grid grid-cols-1 gap-2 @min-[560px]:grid-cols-3">
-              {detail.geo_sources.map((gs) => (
-                <div
-                  key={gs.source}
-                  className="rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-surface)]/75 px-3 py-2.5 text-[11.5px]"
-                >
-                  <div className="text-[10.5px] font-medium text-[var(--ds-text-secondary)]">
-                    {gs.source}
-                  </div>
-                  <div className="mt-1 flex items-center gap-1.5 font-semibold">
-                    <span>{countryFlag(gs.country_code)}</span>
-                    <span className="truncate">
-                      {[gs.country ?? gs.country_code, gs.city].filter(Boolean).join(" / ") || "-"}
-                    </span>
-                  </div>
-                  {gs.note && (
-                    <div className="mono mt-0.5 truncate text-[10px] text-[var(--ds-text-secondary)]">
-                      {gs.note}
+            {detail.geo_sources.length > 0 && (
+              <div className="grid grid-cols-1 gap-2 @min-[560px]:grid-cols-3">
+                {detail.geo_sources.map((gs) => (
+                  <div
+                    key={gs.source}
+                    className="rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-surface)]/75 px-3 py-2.5 text-[11.5px]"
+                  >
+                    <div className="text-[10.5px] font-medium text-[var(--ds-text-secondary)]">
+                      {gs.source}
                     </div>
-                  )}
-                </div>
-              ))}
-            </div>
+                    <div className="mt-1 flex items-center gap-1.5 font-semibold">
+                      <span>{countryFlag(gs.country_code)}</span>
+                      <span className="truncate">
+                        {[gs.country ?? gs.country_code, gs.city].filter(Boolean).join(" / ") || "-"}
+                      </span>
+                    </div>
+                    {gs.note && (
+                      <div className="mono mt-0.5 truncate text-[10px] text-[var(--ds-text-secondary)]">
+                        {gs.note}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
             {detail.exit_evidence && detail.exit_evidence.sources.length > 0 && (
-              <div className="mt-3 flex flex-wrap gap-1.5 border-t border-[var(--ds-separator)] pt-2.5 text-[10.5px]">
+              <div className={`${detail.geo_sources.length > 0 ? "mt-3 border-t border-[var(--ds-separator)] pt-2.5 " : ""}flex flex-wrap gap-1.5 text-[10.5px]`}>
                 {detail.exit_evidence.sources.map((src, i) => (
                   <span
                     key={`${src.source}-${i}`}

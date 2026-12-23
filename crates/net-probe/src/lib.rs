@@ -592,7 +592,7 @@ async fn probe_family_exit(
 ) -> FamilyExitObservation {
     let start = Instant::now();
     let res = tokio::time::timeout(
-        Duration::from_secs(4),
+        Duration::from_secs(3),
         fetch_verified_https_json_detailed(client, url, expected_host, &[], 4096),
     )
     .await;

@@ -107,9 +107,9 @@ pub async fn probe_ip_intel(
     };
     let ptr_fut = async {
         if bogon {
-            None
+            (None, SourceOutcome::Unsupported, Some("non_public_ip".into()))
         } else {
-            doh_lookup_ptr(&client, resolved_ip).await
+            doh_lookup_ptr_detailed(&client, resolved_ip).await
         }
     };
     let rdap_fut = async {
@@ -126,7 +126,7 @@ pub async fn probe_ip_intel(
         }
     };
 
-    let ((mut geo, geo_outcome, geo_reason), ptr, rdap, dnsbl) =
+    let ((mut geo, geo_outcome, geo_reason), (ptr, ptr_outcome, ptr_reason), rdap, dnsbl) =
         tokio::join!(geo_fut, ptr_fut, rdap_fut, dnsbl_fut);
     if ptr.as_deref().is_some_and(detect_hosting_ptr)
         && let Some(ref mut g) = geo
@@ -165,12 +165,9 @@ pub async fn probe_ip_intel(
             None => SourceObservation::status("ipwho.is", geo_outcome, geo_reason),
         }),
         trace: None,
-        ptr: Some(if bogon {
-            SourceObservation::status("doh_ptr", SourceOutcome::Unsupported, Some("non_public_ip".into()))
-        } else if let Some(ref p) = ptr {
-            SourceObservation::value("doh_ptr", p.clone())
-        } else {
-            SourceObservation::status("doh_ptr", SourceOutcome::ExplicitNegative, Some("no_ptr_record".into()))
+        ptr: Some(match ptr.as_ref() {
+            Some(p) => SourceObservation::value("doh_ptr", p.clone()),
+            None => SourceObservation::status("doh_ptr", ptr_outcome, ptr_reason),
         }),
         dnsbl: Some(if bogon {
             SourceObservation::status("dnsbl", SourceOutcome::Unsupported, Some("non_public_ip".into()))
@@ -585,7 +582,10 @@ async fn doh_resolve_host(client: &reqwest::Client, host: &str) -> Option<IpAddr
     None
 }
 
-pub(crate) async fn doh_lookup_ptr(client: &reqwest::Client, ip: IpAddr) -> Option<String> {
+pub(crate) async fn doh_lookup_ptr_detailed(
+    client: &reqwest::Client,
+    ip: IpAddr,
+) -> (Option<String>, SourceOutcome, Option<String>) {
     let qname = match ip {
         IpAddr::V4(v4) => format!("{}.in-addr.arpa", reverse_ipv4(v4)),
         IpAddr::V6(v6) => {
@@ -598,11 +598,22 @@ pub(crate) async fn doh_lookup_ptr(client: &reqwest::Client, ip: IpAddr) -> Opti
             format!("{}.ip6.arpa", nibbles.join("."))
         }
     };
-    let answers = doh_query_json(client, &qname, "PTR").await.ok()?;
-    answers
-        .into_iter()
-        .next()
-        .map(|s| s.trim_end_matches('.').to_string())
+    match doh_query_json_detailed(client, &qname, "PTR").await {
+        Ok(answers) => match answers
+            .into_iter()
+            .next()
+            .map(|s| s.trim_end_matches('.').to_string())
+            .filter(|s| !s.is_empty())
+        {
+            Some(ptr) => (Some(ptr), SourceOutcome::Value, None),
+            None => (
+                None,
+                SourceOutcome::ExplicitNegative,
+                Some("no_ptr_record".into()),
+            ),
+        },
+        Err((outcome, reason)) => (None, outcome, Some(reason)),
+    }
 }
 
 /// Performs a FakeIP-immune DNS-over-HTTPS JSON query (Cloudflare DoH with Google DoH fallback).
@@ -611,11 +622,22 @@ async fn doh_query_json(
     name: &str,
     rrtype: &str,
 ) -> Result<Vec<String>, String> {
+    doh_query_json_detailed(client, name, rrtype)
+        .await
+        .map_err(|(_, reason)| reason)
+}
+
+async fn doh_query_json_detailed(
+    client: &reqwest::Client,
+    name: &str,
+    rrtype: &str,
+) -> Result<Vec<String>, (SourceOutcome, String)> {
     let endpoints = [
         "https://cloudflare-dns.com/dns-query",
         "https://dns.google/resolve",
     ];
 
+    let mut last_outcome = SourceOutcome::Failed;
     let mut last_err = "DoH 查询失败".to_string();
     for endpoint in endpoints {
         match client
@@ -634,6 +656,7 @@ async fn doh_query_json(
                         return Ok(Vec::new());
                     }
                     if status != 0 {
+                        last_outcome = SourceOutcome::Failed;
                         last_err = format!("DoH DNS status {status}");
                         continue;
                     }
@@ -649,17 +672,30 @@ async fn doh_query_json(
                         })
                         .unwrap_or_default();
                     return Ok(answers);
+                } else {
+                    last_outcome = SourceOutcome::InvalidResponse;
+                    last_err = "DoH invalid JSON".to_string();
                 }
             }
             Ok(resp) => {
+                last_outcome = if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    SourceOutcome::RateLimited
+                } else {
+                    SourceOutcome::Failed
+                };
                 last_err = format!("HTTP {}", resp.status().as_u16());
             }
             Err(e) => {
+                last_outcome = if e.is_timeout() {
+                    SourceOutcome::Timeout
+                } else {
+                    SourceOutcome::Failed
+                };
                 last_err = e.without_url().to_string();
             }
         }
     }
-    Err(last_err)
+    Err((last_outcome, last_err))
 }
 
 pub fn reverse_ipv4(v4: Ipv4Addr) -> String {
@@ -764,7 +800,11 @@ fn ripe_asn(value: &Value) -> Option<u32> {
         u32::try_from(n).ok()?
     } else {
         let raw = value.as_str()?.trim();
-        raw.strip_prefix("AS").unwrap_or(raw).parse().ok()?
+        raw.strip_prefix("AS")
+            .or_else(|| raw.strip_prefix("as"))
+            .unwrap_or(raw)
+            .parse()
+            .ok()?
     };
     (parsed > 0).then_some(parsed)
 }
@@ -1004,8 +1044,16 @@ pub async fn probe_ai_service_detail_with_options(
 
     let ptr_fut = async {
         match parsed_ip {
-            Some(addr) if !bogon && external_intel_enabled => doh_lookup_ptr(&client, addr).await,
-            _ => None,
+            Some(addr) if !bogon && external_intel_enabled => {
+                doh_lookup_ptr_detailed(&client, addr).await
+            }
+            Some(_) if !external_intel_enabled => (
+                None,
+                SourceOutcome::Disabled,
+                Some("external_intel_disabled".into()),
+            ),
+            Some(_) => (None, SourceOutcome::Unsupported, Some("non_public_ip".into())),
+            None => (None, SourceOutcome::Unsupported, None),
         }
     };
     let dnsbl_fut = async {
@@ -1041,7 +1089,7 @@ pub async fn probe_ai_service_detail_with_options(
         }
     };
 
-    let (ptr, dnsbl, rdap, bgp_topology, leaks) =
+    let ((ptr, ptr_outcome, ptr_reason), dnsbl, rdap, bgp_topology, leaks) =
         tokio::join!(ptr_fut, dnsbl_fut, rdap_fut, bgp_fut, leaks_fut);
 
     let rdap_country = rdap.as_ref().and_then(|r| r.country.clone());
@@ -1180,26 +1228,11 @@ pub async fn probe_ai_service_detail_with_options(
         },
         ptr: if effective_ip.is_none() {
             None
-        } else if !external_intel_enabled {
-            Some(SourceObservation::status(
-                "doh_ptr",
-                SourceOutcome::Disabled,
-                Some("external_intel_disabled".into()),
-            ))
-        } else if bogon {
-            Some(SourceObservation::status(
-                "doh_ptr",
-                SourceOutcome::Unsupported,
-                Some("non_public_ip".into()),
-            ))
-        } else if let Some(ref p) = ptr {
-            Some(SourceObservation::value("doh_ptr", p.clone()))
         } else {
-            Some(SourceObservation::status(
-                "doh_ptr",
-                SourceOutcome::ExplicitNegative,
-                Some("no_ptr_record".into()),
-            ))
+            Some(match ptr.as_ref() {
+                Some(p) => SourceObservation::value("doh_ptr", p.clone()),
+                None => SourceObservation::status("doh_ptr", ptr_outcome, ptr_reason),
+            })
         },
         dnsbl: if effective_ip.is_none() {
             None
@@ -1330,6 +1363,14 @@ mod tests {
         assert_eq!(report.dnsbl_total_count, 0);
         assert_eq!(report.trust_score, None);
         assert_eq!(report.trust_label, "证据不足");
+        let ev = report.exit_evidence.as_ref().unwrap();
+        assert_eq!(ev.coverage.answered_sources, 0);
+        assert!(
+            ev.sources
+                .iter()
+                .any(|s| s.source == "doh_ptr" && s.outcome.is_failure()),
+            "failed DoH PTR lookup must be recorded as a failure, not ExplicitNegative"
+        );
     }
 
     #[tokio::test]

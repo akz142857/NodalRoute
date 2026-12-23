@@ -23,7 +23,7 @@ use crate::{
         merge_exit_evidence,
     },
     fetch_ip_geo_detailed, fetch_verified_https_json_detailed,
-    intel::{check_all_dnsbl, doh_lookup_ptr},
+    intel::{check_all_dnsbl, doh_lookup_ptr_detailed},
     is_bogon_ip, is_public_routable_ip, probe_dual_stack_exit,
     scoring::{NetworkScoreInput, ScoringEngine, ServiceScoreInput},
 };
@@ -823,8 +823,8 @@ pub async fn probe_ai_readiness_with_control(
 
             let ptr_fut = async {
                 match parsed {
-                    Some(addr) => doh_lookup_ptr(strict_client, addr).await,
-                    None => None,
+                    Some(addr) => doh_lookup_ptr_detailed(strict_client, addr).await,
+                    None => (None, SourceOutcome::Unsupported, Some("invalid_ip".into())),
                 }
             };
             let dnsbl_fut = async {
@@ -848,7 +848,7 @@ pub async fn probe_ai_readiness_with_control(
             };
 
             let (
-                ptr,
+                (ptr, ptr_outcome, ptr_reason),
                 dnsbl_entries,
                 (proxycheck, proxycheck_outcome, proxycheck_reason),
                 (ipapi_is, ipapi_outcome, ipapi_reason),
@@ -871,11 +871,6 @@ pub async fn probe_ai_readiness_with_control(
                 (SourceOutcome::Value, None)
             } else {
                 (SourceOutcome::ExplicitNegative, None)
-            };
-            let (ptr_outcome, ptr_reason) = if ptr.is_some() {
-                (SourceOutcome::Value, None)
-            } else {
-                (SourceOutcome::ExplicitNegative, Some("no_ptr_record".into()))
             };
 
             (
@@ -1078,7 +1073,9 @@ pub async fn probe_ai_readiness_with_control(
     };
     let jitter_ms = cf_default.as_ref().and_then(|c| c.jitter_ms);
 
-    let default_trace = cf_default.as_ref().filter(|c| Some(&c.ip) == default_ip.as_ref());
+    let default_trace = cf_default
+        .as_ref()
+        .filter(|c| default_ip.is_none() || Some(&c.ip) == default_ip.as_ref());
     let (network_score, network_label, network_breakdown, network_reasons, net_evidence) =
         evaluate_network_score(
             &engine,
@@ -1152,13 +1149,16 @@ pub async fn probe_ai_readiness_with_control(
     let default_extra_hosting = exit_geo
         .as_ref()
         .is_some_and(|g| engine.matches_extra_hosting_keyword(g.asn.as_deref(), g.org.as_deref()));
+    let default_evidence_ip = default_ip
+        .clone()
+        .or_else(|| default_trace.map(|t| t.ip.clone()));
     let exit_evidence = Some(build_exit_evidence(
         ObservationTarget {
             kind: ObservationTargetKind::DefaultProbe,
             service_id: None,
             host: default_trace.map(|_| "www.cloudflare.com".to_string()),
-            ip: default_ip.clone(),
-            address_family: default_ip
+            ip: default_evidence_ip.clone(),
+            address_family: default_evidence_ip
                 .as_deref()
                 .map(AddressFamily::from_ip_str)
                 .unwrap_or_default(),
@@ -1169,7 +1169,7 @@ pub async fn probe_ai_readiness_with_control(
             },
             route_generation: None,
             auth_generation: None,
-            proves_live_exit: default_ip.is_some(),
+            proves_live_exit: default_evidence_ip.is_some(),
         },
         &generated_at,
         exit_geo.as_ref(),

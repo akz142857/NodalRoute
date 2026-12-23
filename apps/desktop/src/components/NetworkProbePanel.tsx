@@ -820,6 +820,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
                             <span className="mono rounded-full bg-black/5 px-2 py-0.5 dark:bg-white/8">
                               {tr("证据覆盖")}: {tr("已应答 {0}/{1}", cov.answered, cov.total)}
                               {cov.timeout > 0 ? tr(" · 超时 {0}", cov.timeout) : ""}
+                              {cov.failed - cov.timeout > 0 ? tr(" · 失败 {0}", cov.failed - cov.timeout) : ""}
                             </span>
                           )}
                           {ds?.ipv4?.ip && (

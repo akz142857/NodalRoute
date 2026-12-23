@@ -124,6 +124,29 @@ class TrustedHandler(http.server.BaseHTTPRequestHandler):
         if path == "/ipapi-wrong":
             self.send_json({"ip": "8.8.8.8", "is_datacenter": True})
             return
+        if path.startswith("/rdap-bootstrap/"):
+            target = path.split("/rdap-bootstrap/", 1)[1]
+            self.send_response(302)
+            self.send_header("Location", f"https://127.0.0.1:{trusted_port}/rdap-target/{target}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if path.startswith("/rdap-downgrade/"):
+            target = path.split("/rdap-downgrade/", 1)[1]
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{http_port}/rdap-leaked/{target}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if path.startswith("/rdap-target/"):
+            self.send_json({
+                "handle": "APNIC-1-1-1-0",
+                "name": "APNIC-LABS",
+                "country": "AU",
+                "cidr0_cidrs": [{"v4prefix": "1.1.1.0", "length": 24}],
+                "status": ["active"],
+            })
+            return
         self.send_response(404)
         self.send_header("Content-Length", "0")
         self.end_headers()

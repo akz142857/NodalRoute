@@ -105,6 +105,60 @@ pub fn build_strict_https_client(
     )
 }
 
+/// Validates every redirect hop for unauthenticated HTTPS bootstrap services (e.g. `rdap.org`):
+/// requires `https://`, forbids credentials, and rejects local/private/bogon hosts.
+pub(crate) fn validate_https_public_redirect_url(parsed: &url::Url) -> Result<(), &'static str> {
+    if parsed.scheme() != "https" {
+        return Err("redirect must stay on https");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("redirect URL must not contain credentials");
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err("redirect URL missing host");
+    };
+    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized == "localhost"
+        || [
+            ".localhost",
+            ".local",
+            ".internal",
+            ".lan",
+            ".home.arpa",
+            ".localdomain",
+        ]
+        .iter()
+        .any(|suffix| normalized.ends_with(suffix))
+        || normalized
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| !is_public_routable_ip(ip))
+    {
+        return Err("redirect target points to a local or non-public host");
+    }
+    Ok(())
+}
+
+/// Builds an HTTPS-only client for RFC 7480 RDAP bootstrap lookups (`rdap.org` always responds
+/// with HTTP 302 to the authoritative RIR/registry). Follows up to 5 validated HTTPS-only hops
+/// to public hosts; never use with API keys or credentialed requests.
+pub fn build_rdap_https_client(
+    proxy_port: Option<u16>,
+    timeout_secs: u64,
+) -> RouteResult<reqwest::Client> {
+    let redirect = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("RDAP redirect limit exceeded");
+        }
+        match validate_https_public_redirect_url(attempt.url()) {
+            Ok(()) => attempt.follow(),
+            Err(msg) => attempt.error(msg),
+        }
+    });
+    http_client(proxy_port, timeout_secs, redirect, true, None, true)
+}
+
 /// Builds a probe HTTP client with an explicit redirect policy (e.g. per-hop SSRF validation).
 pub fn build_http_client_with_redirect(
     proxy_port: Option<u16>,
@@ -263,6 +317,17 @@ fn valid_country_code(raw: Option<&str>) -> Option<String> {
     }
 }
 
+// Shared egress addresses share a quota. Do not retain any target IP or key.
+static GEO_RESUME: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// Clears the GeoIP 429 rate-limit backoff (e.g., when switching nodes, networks, or routes
+/// so one shared exit's quota limit never stalls unrelated nodes).
+pub fn reset_geo_rate_limit() {
+    if let Ok(mut resume) = GEO_RESUME.lock() {
+        *resume = None;
+    }
+}
+
 /// Validates and sends a strict HTTPS JSON request to a fixed expected host with size limits
 /// and post-response URL/status/header verification (rejecting downgrades, redirects, partial
 /// responses, WAF challenges, and oversized bodies).
@@ -281,8 +346,6 @@ pub(crate) async fn fetch_verified_https_json(
     if !host.eq_ignore_ascii_case(expected_host) {
         return None;
     }
-    // Shared egress addresses share a quota. Do not retain any target IP or key.
-    static GEO_RESUME: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
     let quota = expected_host == "ipwho.is";
     if quota
         && GEO_RESUME
@@ -328,7 +391,8 @@ fn geo_retry_delay(value: Option<&reqwest::header::HeaderValue>) -> Duration {
     let secs = value
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok());
-    Duration::from_secs(secs.unwrap_or(86400).clamp(1, 86400))
+    // Default to 60s when Retry-After is absent; cap at 1h so a bad header cannot brick GeoIP.
+    Duration::from_secs(secs.unwrap_or(60).clamp(1, 3600))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -857,11 +921,56 @@ mod tests {
         let ep = default_geo_endpoint();
         assert_eq!(ep.base_url, "https://ipwho.is");
         assert_eq!(ep.expected_host, "ipwho.is");
-        assert_eq!(geo_retry_delay(None).as_secs(), 86400);
+        assert_eq!(geo_retry_delay(None).as_secs(), 60);
         assert_eq!(
             geo_retry_delay(Some(&"120".parse().unwrap())).as_secs(),
             120
         );
+        assert_eq!(
+            geo_retry_delay(Some(&"999999".parse().unwrap())).as_secs(),
+            3600
+        );
+        // Backoff can be cleared on route/node change.
+        {
+            let mut slot = GEO_RESUME.lock().unwrap();
+            *slot = Some(std::time::Instant::now() + Duration::from_secs(60));
+        }
+        reset_geo_rate_limit();
+        assert!(GEO_RESUME.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn rdap_redirect_validator_allows_public_https_and_blocks_downgrade_or_private() {
+        for ok in [
+            "https://rdap.apnic.net/ip/1.1.1.1",
+            "https://rdap.arin.net/registry/ip/8.8.8.8",
+            "https://rdap.verisign.com/com/v1/domain/example.com",
+        ] {
+            let url = url::Url::parse(ok).unwrap();
+            assert!(
+                validate_https_public_redirect_url(&url).is_ok(),
+                "expected valid RDAP hop: {ok}"
+            );
+        }
+        for bad in [
+            "http://rdap.apnic.net/ip/1.1.1.1",
+            "https://user:pass@rdap.apnic.net/ip/1.1.1.1",
+            "https://localhost/ip/1.1.1.1",
+            "https://a.localhost/ip/1.1.1.1",
+            "https://printer.local/ip/1.1.1.1",
+            "https://meta.internal/ip/1.1.1.1",
+            "https://127.0.0.1/ip/1.1.1.1",
+            "https://10.0.0.1/ip/1.1.1.1",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[::1]/ip/1.1.1.1",
+            "https://[::ffff:127.0.0.1]/ip/1.1.1.1",
+        ] {
+            let url = url::Url::parse(bad).unwrap();
+            assert!(
+                validate_https_public_redirect_url(&url).is_err(),
+                "expected rejection for RDAP hop: {bad}"
+            );
+        }
     }
 
     #[tokio::test]

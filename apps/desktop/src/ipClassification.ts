@@ -54,9 +54,11 @@ export function classifyIpTypeCategory(ipType?: string | null): IpTypeCategory {
   if (
     raw === "未标为机房（类型待确认）" ||
     raw === "待确认（未证实住宅）" ||
+    raw === "ISP（住宅属性未确认）" ||
     raw === "待确认" ||
     raw.includes("未标为机房") ||
-    raw.includes("未证实住宅")
+    raw.includes("未证实住宅") ||
+    raw.includes("住宅属性未确认")
   ) {
     return "unconfirmed";
   }

@@ -3329,7 +3329,7 @@ impl Orchestrator {
 
     pub async fn get_intel_api_keys_status(&self) -> IntelApiKeysStatus {
         let root = self.data.read().await.paths.root.clone();
-        IntelApiKeysStatus {
+        tokio::task::spawn_blocking(move || IntelApiKeysStatus {
             has_ipapi_is_key: sync_backup::load_secret(&root, "intel-ipapi-is-key")
                 .ok()
                 .flatten()
@@ -3338,7 +3338,12 @@ impl Orchestrator {
                 .ok()
                 .flatten()
                 .is_some_and(|s| !s.trim().is_empty()),
-        }
+        })
+        .await
+        .unwrap_or(IntelApiKeysStatus {
+            has_ipapi_is_key: false,
+            has_abuseipdb_key: false,
+        })
     }
 
     pub async fn set_intel_api_keys(
@@ -3347,27 +3352,41 @@ impl Orchestrator {
         abuseipdb_key: Option<String>,
     ) -> RouteResult<IntelApiKeysStatus> {
         if ipapi_is_key.is_some() || abuseipdb_key.is_some() {
-            let mut data = self.data.write().await;
-            // Even a partially successful update revokes the previous authorization.
-            self.invalidate_intel_auth(&mut data);
-            let root = &data.paths.root;
-            for (name, key) in [
-                ("intel-ipapi-is-key", ipapi_is_key),
-                ("intel-abuseipdb-key", abuseipdb_key),
-            ] {
-                let Some(key) = key else { continue };
-                if key.trim().is_empty() {
-                    sync_backup::delete_secret(root, name);
-                    if sync_backup::load_secret(root, name)?.is_some() {
-                        return Err(RouteError::new(
-                            FailureStage::StorageIo,
-                            "情报密钥删除未完成",
-                        ));
+            let _op = self.op_lock.lock().await;
+            let root = {
+                let mut data = self.data.write().await;
+                // Revoke previous authorization before touching OS credential stores, and
+                // never hold `self.data` across blocking Keychain / DPAPI I/O.
+                self.invalidate_intel_auth(&mut data);
+                data.paths.root.clone()
+            };
+            let io_result = tokio::task::spawn_blocking(move || -> RouteResult<()> {
+                for (name, key) in [
+                    ("intel-ipapi-is-key", ipapi_is_key),
+                    ("intel-abuseipdb-key", abuseipdb_key),
+                ] {
+                    let Some(key) = key else { continue };
+                    if key.trim().is_empty() {
+                        sync_backup::delete_secret(&root, name);
+                        if sync_backup::load_secret(&root, name)?.is_some() {
+                            return Err(RouteError::new(
+                                FailureStage::StorageIo,
+                                "情报密钥删除未完成",
+                            ));
+                        }
+                    } else {
+                        sync_backup::store_secret(&root, name, key.trim())?;
                     }
-                } else {
-                    sync_backup::store_secret(root, name, key.trim())?;
                 }
-            }
+                Ok(())
+            })
+            .await
+            .map_err(|e| RouteError::new(FailureStage::StorageIo, e.to_string()))?;
+            // Also revoke any probe that started while credential I/O was in flight.
+            let mut data = self.data.write().await;
+            self.invalidate_intel_auth(&mut data);
+            drop(data);
+            io_result?;
         }
         Ok(self.get_intel_api_keys_status().await)
     }
@@ -3426,7 +3445,7 @@ impl Orchestrator {
         self.run_checked_diagnostic(
             |data, port| {
                 Self::check_external_intel(data, port)?;
-                if !data.direct_path_allowed(port) {
+                if !data.allow_leak_probe(port) {
                     return Err(RouteError::new(
                         FailureStage::NetProbe,
                         "当前保护状态不允许直连泄漏检测。",
@@ -3758,6 +3777,7 @@ impl Orchestrator {
     }
 
     fn invalidate_ai_report(&self, guard: &mut OrchestratorData) {
+        net_probe::reset_geo_rate_limit();
         guard.pending_repair = None;
         guard.eval_route = guard.eval_route.wrapping_add(1);
         guard.route_changed_at = Utc::now();

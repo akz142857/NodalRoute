@@ -10,7 +10,10 @@ use core_model::{
 use futures_util::future::join_all;
 use serde_json::Value;
 
-use crate::{build_strict_https_client, detect_hosting_ptr, fetch_ip_geo, is_public_routable_ip};
+use crate::{
+    build_rdap_https_client, build_strict_https_client, detect_hosting_ptr, fetch_ip_geo,
+    is_public_routable_ip,
+};
 
 struct DnsblSource {
     name: &'static str,
@@ -42,6 +45,7 @@ pub async fn probe_ip_intel(
 ) -> RouteResult<IpIntelReport> {
     let client = build_strict_https_client(proxy_port, 10)?;
     let geo_client = build_strict_https_client(proxy_port, 4)?;
+    let rdap_client = build_rdap_https_client(proxy_port, 10)?;
 
     let (raw_query, resolved_ip, preloaded_geo) = match query.map(str::trim).filter(|s| !s.is_empty()) {
         Some(q) => {
@@ -104,7 +108,7 @@ pub async fn probe_ip_intel(
         if bogon {
             None
         } else {
-            probe_rdap_with_client(&client, &ip_str).await.ok()
+            probe_rdap_with_client(&rdap_client, &ip_str).await.ok()
         }
     };
     let dnsbl_fut = async {
@@ -158,7 +162,7 @@ pub async fn probe_ip_intel(
 
 /// Queries standard IANA RDAP (`rdap.org`) for a domain, IPv4/IPv6 address, or ASN (e.g. `AS15169`).
 pub async fn probe_rdap(query: &str, proxy_port: Option<u16>) -> RouteResult<RdapLookupReport> {
-    let client = build_strict_https_client(proxy_port, 12)?;
+    let client = build_rdap_https_client(proxy_port, 12)?;
     probe_rdap_with_client(&client, query).await
 }
 
@@ -175,15 +179,31 @@ async fn probe_rdap_with_client(
     }
 
     let (kind, url) = classify_rdap_query(trimmed);
+    probe_rdap_url_with_client(client, trimmed, kind, &url).await
+}
+
+async fn probe_rdap_url_with_client(
+    client: &reqwest::Client,
+    trimmed: &str,
+    kind: &str,
+    url: &str,
+) -> RouteResult<RdapLookupReport> {
     let resp = client
-        .get(&url)
+        .get(url)
         .header("Accept", "application/rdap+json, application/json")
         .send()
         .await
         .map_err(|e| {
             RouteError::new(FailureStage::NetProbe, format!("RDAP 请求失败 ({trimmed})"))
-                .with_detail(e.to_string())
+                .with_detail(e.without_url().to_string())
         })?;
+
+    if resp.url().scheme() != "https" {
+        return Err(RouteError::new(
+            FailureStage::NetProbe,
+            "RDAP 响应必须保持在 HTTPS 传输",
+        ));
+    }
 
     if !resp.status().is_success() {
         return Err(RouteError::new(
@@ -773,6 +793,7 @@ pub async fn probe_ai_service_detail_with_options(
 ) -> RouteResult<AiServiceDetailReport> {
     let client = build_strict_https_client(proxy_port, 10)?;
     let geo_client = build_strict_https_client(proxy_port, 4)?;
+    let rdap_client = build_rdap_https_client(proxy_port, 10)?;
 
     // A missing per-host sample must not trigger a lookup of the generic exit.
     let resolved_geo = match exit_ip {
@@ -808,7 +829,7 @@ pub async fn probe_ai_service_detail_with_options(
     let rdap_fut = async {
         match ip_for_net.as_deref() {
             Some(ip_s) if !bogon && external_intel_enabled => {
-                probe_rdap_with_client(&client, ip_s).await.ok()
+                probe_rdap_with_client(&rdap_client, ip_s).await.ok()
             }
             _ => None,
         }
@@ -1018,6 +1039,53 @@ mod tests {
         assert!(is_tier1_asn(1299));
         assert!(is_tier1_asn(3356));
         assert!(!is_tier1_asn(20473));
+    }
+
+    #[tokio::test]
+    async fn rdap_follows_https_bootstrap_redirect_and_blocks_http_downgrade() {
+        let fx = crate::test_tls::LoopbackTlsFixture::start();
+        let redirect = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("too many redirects");
+            }
+            if attempt.url().scheme() != "https" {
+                return attempt.error("https only");
+            }
+            attempt.follow()
+        });
+        let client = reqwest::Client::builder()
+            .add_root_certificate(fx.cert.clone())
+            .https_only(true)
+            .redirect(redirect)
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let ok = probe_rdap_url_with_client(
+            &client,
+            "1.1.1.1",
+            "ip",
+            &format!("{}/rdap-bootstrap/1.1.1.1", fx.trusted_base),
+        )
+        .await
+        .expect("RDAP 302 bootstrap to HTTPS authority should succeed");
+        assert_eq!(ok.handle.as_deref(), Some("APNIC-1-1-1-0"));
+        assert_eq!(ok.country.as_deref(), Some("AU"));
+        assert_eq!(ok.cidr.as_deref(), Some("1.1.1.0/24"));
+
+        let err = probe_rdap_url_with_client(
+            &client,
+            "1.1.1.1",
+            "ip",
+            &format!("{}/rdap-downgrade/1.1.1.1", fx.trusted_base),
+        )
+        .await;
+        assert!(err.is_err(), "RDAP HTTP downgrade redirect must be rejected");
+        assert!(
+            fx.traps_log().is_empty(),
+            "HTTP downgrade trap must receive 0 requests, got: {}",
+            fx.traps_log()
+        );
     }
 
     #[tokio::test]

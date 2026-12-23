@@ -367,6 +367,34 @@ impl OrchestratorData {
         matches!(self.snapshot.tun, TunState::Disabled) && self.snapshot.tun_issue.is_none()
     }
 
+    /// Explicit DNS/UDP leak checks compare the system default path against the proxy path.
+    /// In addition to verified unprotected user-mode paths, allow this check under a verified
+    /// active TUN session (where system default sockets traverse TUN and are the exact subject
+    /// of leak verification), while still failing closed on unverified TUN or pending recovery.
+    pub(super) fn allow_leak_probe(&self, port: Option<u16>) -> bool {
+        if self.direct_path_allowed(port) {
+            return true;
+        }
+        if !matches!(self.snapshot.tun, TunState::Active { .. })
+            || !self.snapshot.tun_proxy_ready
+            || port.is_none()
+            || self.snapshot.tun_issue.is_some()
+        {
+            return false;
+        }
+        let state = &self.exit;
+        if state.uncertain || state.tun_unverified {
+            return false;
+        }
+        if self.service_routing.recovery_required
+            || self.service_routing.store.pending.is_some()
+            || !self.service_routing_runtime_verified()
+        {
+            return false;
+        }
+        true
+    }
+
     // Never let the app's own AI diagnostics fall back to direct networking
     // when the user expects enforcement, even while restarting, offline, or on uncertain status.
     pub(super) fn check_ai_probe(
@@ -888,8 +916,23 @@ mod tests {
             mixed_port: Some(7890),
             profile_id: Some("p1".into()),
         };
+        data.snapshot.kernel_ready = false;
+        data.snapshot.tun_proxy_ready = true;
+        data.snapshot.tun_issue = None;
         assert!(!data.allow_direct_comparison(Some(7890)));
         assert!(!data.direct_path_allowed(Some(7890)));
+        // Verified active TUN still allows explicit leak verification (system path traverses TUN)
+        assert!(data.allow_leak_probe(Some(7890)));
+        // Missing proxy port, unverified TUN, or TUN issue must still fail closed for leak checks
+        assert!(!data.allow_leak_probe(None));
+        data.snapshot.tun_proxy_ready = false;
+        assert!(!data.allow_leak_probe(Some(7890)));
+        data.snapshot.tun_proxy_ready = true;
+        data.exit.tun_unverified = true;
+        assert!(!data.allow_leak_probe(Some(7890)));
+        data.exit.tun_unverified = false;
+        data.snapshot.tun_issue = Some(TunIssue::Identity);
+        assert!(!data.allow_leak_probe(Some(7890)));
     }
 
     #[tokio::test]

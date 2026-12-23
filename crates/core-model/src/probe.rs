@@ -1227,6 +1227,80 @@ impl AiReadinessReport {
             }
         }
     }
+
+    /// Produces a minimal, redacted summary for the tray popover window (E13).
+    /// Raw exit IPs, direct comparison IPs, PTR hostnames, full evidence envelopes,
+    /// endpoint lists, and shadow scores are stripped before crossing the tray IPC boundary.
+    pub fn redact_for_tray(&self) -> Self {
+        let mut out = self.clone();
+        if let Some(g) = &mut out.exit_geo {
+            g.ip = mask_ip_for_tray(&g.ip);
+            g.region = None;
+            g.city = None;
+            g.asn = None;
+            g.org = None;
+            g.timezone = None;
+        }
+        out.direct_exit = None;
+        out.ptr_hostname = None;
+        out.evidence_items.clear();
+        out.action_hints.clear();
+        out.network_reasons.clear();
+        out.risk_reasons.clear();
+        out.exit_evidence = None;
+        out.direct_evidence = None;
+        out.dual_stack_exit = None;
+        out.shadow_score = None;
+        out.env_consistency.local_timezone = None;
+        out.env_consistency.exit_timezone = None;
+        out.env_consistency.local_locale = None;
+        out.env_consistency.notes.clear();
+        for svc in &mut out.services {
+            svc.exit_ip = None;
+            svc.exit_trace = None;
+            svc.ptr_hostname = None;
+            svc.evidence_items.clear();
+            svc.score_reasons.clear();
+            svc.endpoints.clear();
+            svc.exit_evidence = None;
+            svc.shadow_score = None;
+            svc.smoothed_latency_ms = None;
+        }
+        out
+    }
+}
+
+fn mask_ip_for_tray(raw: &str) -> String {
+    match raw.trim().parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            let [a, b, _, _] = v4.octets();
+            format!("{a}.{b}.*.*")
+        }
+        Ok(std::net::IpAddr::V6(v6)) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                let [a, b, _, _] = v4.octets();
+                return format!("{a}.{b}.*.*");
+            }
+            let segs = v6.segments();
+            format!("{:x}:{:x}::*", segs[0], segs[1])
+        }
+        Err(_) => "***".to_string(),
+    }
+}
+
+impl EvalStateSnapshot {
+    /// Returns a tray-safe projection with redacted reports and without internal guard details.
+    pub fn redact_for_tray(&self) -> Self {
+        let mut out = self.clone();
+        out.report = out.report.as_ref().map(AiReadinessReport::redact_for_tray);
+        out.previous_report = out
+            .previous_report
+            .as_ref()
+            .map(AiReadinessReport::redact_for_tray);
+        out.guard_advice = None;
+        out.last_guard_event = None;
+        out
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1575,5 +1649,109 @@ mod tests {
             AddressFamily::Ipv6
         );
         assert_eq!(AddressFamily::from_ip_str("not-an-ip"), AddressFamily::Unknown);
+    }
+
+    #[test]
+    fn e13_tray_redaction_strips_raw_ips_ptr_direct_and_evidence_envelopes() {
+        let report: AiReadinessReport = serde_json::from_value(serde_json::json!({
+            "via_proxy": true,
+            "network_score": 88,
+            "claude_score": 84,
+            "gpt_score": 86,
+            "gemini_score": 90,
+            "antigravity_score": 92,
+            "risk_score": 88,
+            "risk_label": "良好",
+            "risk_reasons": ["secret reason"],
+            "exit_geo": {
+                "ip": "198.51.100.42",
+                "country": "Singapore",
+                "country_code": "SG",
+                "region": "Central",
+                "city": "Singapore",
+                "asn": "AS20473",
+                "org": "Vultr",
+                "timezone": "Asia/Singapore",
+                "is_hosting": true,
+                "is_proxy": false,
+                "source": "ipwho.is"
+            },
+            "direct_exit": {
+                "ip": "203.0.113.99",
+                "country": "China",
+                "country_code": "CN",
+                "region": null, "city": null, "asn": null, "org": null,
+                "timezone": null, "is_hosting": null, "is_proxy": null, "source": "ipwho.is"
+            },
+            "ptr_hostname": "host-198-51-100-42.example.net",
+            "services": [{
+                "id": "claude",
+                "name": "Claude",
+                "score": 84,
+                "exit_ip": "198.51.100.42",
+                "exit_country_code": "SG",
+                "ptr_hostname": "host-198-51-100-42.example.net",
+                "region_note": "",
+                "status": "ok",
+                "endpoints": [{
+                    "name": "Web", "host": "claude.ai", "reachable": true,
+                    "status_code": 200, "latency_ms": 120, "error": null
+                }]
+            }],
+            "env_consistency": { "local_timezone": "Asia/Shanghai", "notes": ["note"] },
+            "generated_at": "2026-12-23T10:00:00Z"
+        }))
+        .unwrap();
+        let snap = EvalStateSnapshot {
+            instance_id: "inst".into(),
+            revision: 3,
+            route: 1,
+            running: false,
+            interval_mins: 5,
+            engine_version: "v3.1".into(),
+            profile_mode: ScoringProfileMode::Balanced,
+            policy_source: "builtin".into(),
+            guard: AutoGuardConfig::default(),
+            consecutive_breaches: 0,
+            last_guard_event: Some(AutoGuardEvent {
+                id: "1".into(),
+                kind: "alert".into(),
+                group_name: Some("AI".into()),
+                from_node: Some("Node-198.51.100.42".into()),
+                to_node: None,
+                worst_service: "claude".into(),
+                worst_score: 40,
+                threshold: 60,
+                message: "alert".into(),
+                timestamp: "2026-12-23T10:00:00Z".into(),
+            }),
+            guard_advice: Some(GuardAdvice {
+                id: "adv".into(),
+                candidate: Some("SecretNode".into()),
+                ..Default::default()
+            }),
+            report: Some(report),
+            previous_report: None,
+            link_check: None,
+            link_health: None,
+            link_monitor_enabled: true,
+            last_error: None,
+        };
+        let redacted = snap.redact_for_tray();
+        let wire = serde_json::to_string(&redacted).unwrap();
+        assert!(!wire.contains("198.51.100.42"));
+        assert!(!wire.contains("203.0.113.99"));
+        assert!(!wire.contains("host-198-51-100-42.example.net"));
+        assert!(!wire.contains("SecretNode"));
+        let rep = redacted.report.unwrap();
+        assert_eq!(rep.exit_geo.as_ref().unwrap().ip, "198.51.*.*");
+        assert_eq!(rep.exit_geo.as_ref().unwrap().country_code.as_deref(), Some("SG"));
+        assert_eq!(rep.network_score, 88);
+        assert_eq!(rep.claude_score, 84);
+        assert!(rep.direct_exit.is_none());
+        assert!(rep.services[0].exit_ip.is_none());
+        assert!(redacted.guard_advice.is_none());
+        assert!(redacted.last_guard_event.is_none());
+        assert_eq!(mask_ip_for_tray("2001:db8:abcd::1"), "2001:db8::*");
     }
 }

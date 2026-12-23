@@ -52,6 +52,10 @@ pub(crate) fn load_policy_document(path: &Path) -> ScoringPolicyDocument {
 pub(crate) fn load_eval_history(path: &Path) -> StoredEvalHistory {
     let mut hist: StoredEvalHistory = vault::load_json_or_default(path).unwrap_or_default();
     prune_history(&mut hist, Utc::now());
+    // Persist immediately if legacy plaintext exit_ip values or expired entries were scrubbed.
+    if hist.pending_prune && path.exists() {
+        let _ = hist.persist(path);
+    }
     hist
 }
 
@@ -92,6 +96,12 @@ fn prune_series<T>(
 
 pub(crate) fn prune_history(hist: &mut StoredEvalHistory, now: DateTime<Utc>) {
     let before = (hist.points.len(), hist.guard_events.len());
+    let mut scrubbed_ip = false;
+    for pt in &mut hist.points {
+        if pt.exit_ip.take().is_some() {
+            scrubbed_ip = true;
+        }
+    }
     let cutoff = now - chrono::Duration::hours(HISTORY_WINDOW_HOURS);
     prune_series(
         &mut hist.points,
@@ -107,7 +117,7 @@ pub(crate) fn prune_history(hist: &mut StoredEvalHistory, now: DateTime<Utc>) {
         now,
         |e| &e.timestamp,
     );
-    hist.pending_prune |= before != (hist.points.len(), hist.guard_events.len());
+    hist.pending_prune |= scrubbed_ip || before != (hist.points.len(), hist.guard_events.len());
 }
 
 impl StoredEvalHistory {
@@ -479,6 +489,7 @@ impl Orchestrator {
         let mut cleared = StoredEvalHistory::default();
         cleared.persist(&guard.paths.eval_history_file)?;
         guard.eval_history = cleared;
+        guard.eval_history_generation = guard.eval_history_generation.wrapping_add(1);
         guard.previous_ai_report = None;
         guard.last_guard_event = None;
         guard.ai_guard.advice = None;

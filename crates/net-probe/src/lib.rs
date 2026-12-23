@@ -998,7 +998,65 @@ pub fn is_bogon_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// Reads the local macOS/Unix IANA timezone name (e.g. `Asia/Shanghai`) from `/etc/localtime`.
+/// Maps standard Windows CLDR timezone IDs (`tzutil /g`) to IANA identifiers.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn windows_tz_id_to_iana(win_id: &str) -> Option<String> {
+    let trimmed = win_id.trim().trim_end_matches("_dstoff");
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains('/') {
+        return Some(trimmed.to_string());
+    }
+    let mapped = match trimmed {
+        "China Standard Time" => "Asia/Shanghai",
+        "Taipei Standard Time" => "Asia/Taipei",
+        "Singapore Standard Time" => "Asia/Singapore",
+        "Tokyo Standard Time" => "Asia/Tokyo",
+        "Korea Standard Time" => "Asia/Seoul",
+        "SE Asia Standard Time" => "Asia/Bangkok",
+        "India Standard Time" => "Asia/Kolkata",
+        "Arabian Standard Time" => "Asia/Dubai",
+        "Pacific Standard Time" => "America/Los_Angeles",
+        "Mountain Standard Time" => "America/Denver",
+        "Central Standard Time" => "America/Chicago",
+        "Eastern Standard Time" => "America/New_York",
+        "GMT Standard Time" => "Europe/London",
+        "W. Europe Standard Time" => "Europe/Berlin",
+        "Romance Standard Time" => "Europe/Paris",
+        "Central Europe Standard Time" => "Europe/Budapest",
+        "Central European Standard Time" => "Europe/Warsaw",
+        "E. Europe Standard Time" => "Europe/Chisinau",
+        "FLE Standard Time" => "Europe/Kyiv",
+        "Russian Standard Time" => "Europe/Moscow",
+        "AUS Eastern Standard Time" => "Australia/Sydney",
+        "New Zealand Standard Time" => "Pacific/Auckland",
+        "UTC" | "Coordinated Universal Time" => "Etc/UTC",
+        _ => return None,
+    };
+    Some(mapped.to_string())
+}
+
+/// Normalizes a Windows BCP-47 locale tag (e.g. `zh-CN` or `en-US`) to POSIX format (`zh_CN`).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn normalize_windows_locale(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.replace('-', "_");
+    if normalized
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && normalized.len() <= 32
+    {
+        Some(normalized)
+    } else {
+        None
+    }
+}
+
+/// Reads the local OS IANA timezone name (e.g. `Asia/Shanghai`).
 pub fn detect_local_timezone() -> Option<String> {
     if let Ok(tz) = std::env::var("TZ") {
         let trimmed = tz.trim();
@@ -1006,16 +1064,36 @@ pub fn detect_local_timezone() -> Option<String> {
             return Some(trimmed.trim_start_matches(':').to_string());
         }
     }
-    let link = std::fs::read_link("/etc/localtime").ok()?;
-    let s = link.to_string_lossy();
-    if let Some((_, rest)) = s.split_once("zoneinfo/") {
-        return Some(rest.to_string());
+    #[cfg(unix)]
+    {
+        if let Ok(link) = std::fs::read_link("/etc/localtime") {
+            let s = link.to_string_lossy();
+            if let Some((_, rest)) = s.split_once("zoneinfo/") {
+                return Some(rest.to_string());
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if let Ok(out) = std::process::Command::new("tzutil")
+            .arg("/g")
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            && out.status.success()
+        {
+            let raw = String::from_utf8_lossy(&out.stdout);
+            if let Some(iana) = windows_tz_id_to_iana(&raw) {
+                return Some(iana);
+            }
+        }
     }
     None
 }
 
 /// Reads the local OS locale string (e.g. `zh_CN.UTF-8` or `en_US`).
-/// Cached in process memory to avoid repeatedly spawning `defaults` on Tokio workers.
+/// Cached in process memory to avoid repeatedly spawning OS helpers on Tokio workers.
 pub fn detect_local_locale() -> Option<String> {
     static CACHED_LOCALE: OnceLock<Option<String>> = OnceLock::new();
     CACHED_LOCALE
@@ -1038,6 +1116,27 @@ pub fn detect_local_locale() -> Option<String> {
                     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
                     if !s.is_empty() {
                         return Some(s);
+                    }
+                }
+            }
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                if let Ok(out) = std::process::Command::new("reg")
+                    .args(["query", r"HKCU\Control Panel\International", "/v", "LocaleName"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                    && out.status.success()
+                {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    for line in text.lines() {
+                        let parts: Vec<&str> = line.split_whitespace().collect();
+                        if parts.len() >= 3 && parts[0].eq_ignore_ascii_case("LocaleName") {
+                            if let Some(norm) = normalize_windows_locale(parts[2]) {
+                                return Some(norm);
+                            }
+                        }
                     }
                 }
             }
@@ -1513,5 +1612,25 @@ mod geo_transport_tests {
             Some("family_mismatch")
         );
         assert!(mismatch.ipv6.as_ref().unwrap().ip.is_none());
+    }
+
+    #[test]
+    fn windows_timezone_and_locale_normalization_maps_standard_ids() {
+        assert_eq!(
+            windows_tz_id_to_iana("China Standard Time").as_deref(),
+            Some("Asia/Shanghai")
+        );
+        assert_eq!(
+            windows_tz_id_to_iana("Pacific Standard Time_dstoff").as_deref(),
+            Some("America/Los_Angeles")
+        );
+        assert_eq!(
+            windows_tz_id_to_iana("Asia/Tokyo").as_deref(),
+            Some("Asia/Tokyo")
+        );
+        assert_eq!(windows_tz_id_to_iana("Unknown Zone"), None);
+        assert_eq!(normalize_windows_locale("zh-CN").as_deref(), Some("zh_CN"));
+        assert_eq!(normalize_windows_locale("en-US").as_deref(), Some("en_US"));
+        assert_eq!(normalize_windows_locale("bad;locale"), None);
     }
 }

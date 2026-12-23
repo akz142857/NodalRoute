@@ -29,11 +29,13 @@ use crate::{
 };
 
 /// Safety and privacy controls for AI readiness probes.
-/// Defaults fail closed: bypass-direct comparison is off unless explicitly authorized.
+/// Defaults fail closed: bypass-direct comparison and heavy deep intel (ProxyCheck + 13-source DNSBL)
+/// are off in fast readiness mode unless explicitly enabled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AiProbeControl {
     pub allow_direct_comparison: bool,
     pub external_intel_enabled: bool,
+    pub deep_intel_enabled: bool,
 }
 
 impl Default for AiProbeControl {
@@ -41,6 +43,7 @@ impl Default for AiProbeControl {
         Self {
             allow_direct_comparison: false,
             external_intel_enabled: true,
+            deep_intel_enabled: false,
         }
     }
 }
@@ -828,12 +831,24 @@ pub async fn probe_ai_readiness_with_control(
                 }
             };
             let dnsbl_fut = async {
+                if !control.deep_intel_enabled {
+                    return Vec::new();
+                }
                 match parsed {
                     Some(IpAddr::V4(v4)) => check_all_dnsbl(strict_client, v4).await,
                     _ => Vec::new(),
                 }
             };
-            let pc_fut = fetch_proxycheck_detailed(strict_client, ip_s);
+            let pc_fut = async {
+                if !control.deep_intel_enabled {
+                    return (
+                        None,
+                        SourceOutcome::Disabled,
+                        Some("deferred_to_deep_mode".into()),
+                    );
+                }
+                fetch_proxycheck_detailed(strict_client, ip_s).await
+            };
             let ipapi_fut = async {
                 match ipapi_key.as_deref().filter(|k| !k.trim().is_empty()) {
                     Some(k) => fetch_ipapi_is_detailed(strict_client, ip_s, k.trim()).await,
@@ -863,7 +878,12 @@ pub async fn probe_ai_readiness_with_control(
             let dnsbl_tor_hit = tor_entry.is_some_and(|e| e.listed);
             let tor_exit = dnsbl_tor_hit
                 || ipapi_is.as_ref().and_then(|x| x.is_tor) == Some(true);
-            let (dnsbl_outcome, dnsbl_reason) = if matches!(parsed, Some(IpAddr::V6(_))) {
+            let (dnsbl_outcome, dnsbl_reason) = if !control.deep_intel_enabled {
+                (
+                    SourceOutcome::Disabled,
+                    Some("deferred_to_deep_mode".into()),
+                )
+            } else if matches!(parsed, Some(IpAddr::V6(_))) {
                 (SourceOutcome::Unsupported, Some("ipv6_unsupported".into()))
             } else if dnsbl_total == 0 {
                 (SourceOutcome::Failed, Some("all_dnsbl_failed".into()))

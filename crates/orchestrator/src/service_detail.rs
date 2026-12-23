@@ -5,7 +5,8 @@ use core_model::{AiServiceDetailReport, IpGeoSummary, RouteResult};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{sync::OnceCell, time::Instant};
 
-const TTL: Duration = Duration::from_secs(120);
+const TTL: Duration = Duration::from_secs(900);
+const FAILURE_BACKOFF: Duration = Duration::from_secs(60);
 const MAX_KEYS: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -82,12 +83,17 @@ impl OrchestratorData {
 fn reserve(cache: &mut DetailCache, key: &DetailKey, force: bool) -> Option<Entry> {
     cache.retain(|_, cell| match cell.get() {
         None => Arc::strong_count(cell) > 1,
-        Some((at, result)) => {
-            at.elapsed() < TTL && result.as_ref().is_ok_and(|r| r.exit_ip.is_some())
-        }
+        Some((at, result)) => match result {
+            Ok(r) => at.elapsed() < TTL && r.exit_ip.is_some(),
+            Err(_) => at.elapsed() < FAILURE_BACKOFF,
+        },
     });
     if let Some(entry) = cache.get(key)
-        && (!force || entry.get().is_none())
+        && (entry.get().is_none()
+            || !force
+            || entry
+                .get()
+                .is_some_and(|(at, res)| res.is_err() && at.elapsed() < FAILURE_BACKOFF))
     {
         return Some(entry.clone());
     }
@@ -551,5 +557,45 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reused.rdap_rir.as_deref(), Some("APNIC"));
+    }
+
+    #[tokio::test]
+    async fn e11_failure_backoff_prevents_retry_storms_and_clears_on_route_change() {
+        let (_dir, app) = fixture();
+        app.data.write().await.set_current_report(sample());
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        for _ in 0..3 {
+            let calls_bg = Arc::clone(&calls);
+            let err = app
+                .detail_with("claude".into(), true, move |_, _| async move {
+                    calls_bg.fetch_add(1, Ordering::SeqCst);
+                    Err(core_model::RouteError::new(
+                        core_model::FailureStage::NetProbe,
+                        "upstream 429 rate limited",
+                    ))
+                })
+                .await;
+            assert!(err.is_err());
+        }
+        // Only the first call hit the provider; subsequent rapid retries within 60s reused backoff.
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Route change clears cache & backoff immediately so a new route can probe fresh.
+        {
+            let mut data = app.data.write().await;
+            app.invalidate_eval_route(&mut data);
+            data.set_current_report(sample());
+        }
+        let calls_bg = Arc::clone(&calls);
+        let recovered = app
+            .detail_with("claude".into(), true, move |_, id| async move {
+                calls_bg.fetch_add(1, Ordering::SeqCst);
+                Ok(result(&id))
+            })
+            .await
+            .unwrap();
+        assert_eq!(recovered.service_id, "claude");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

@@ -835,8 +835,16 @@ async fn run_cloudflare_speedtest(
 }
 
 #[tauri::command]
-async fn probe_ai_readiness(state: State<'_, AppState>) -> CmdResult<AiReadinessReport> {
-    state.orch.probe_ai_readiness().await.map_err(Into::into)
+async fn probe_ai_readiness<R: tauri::Runtime>(
+    window: tauri::WebviewWindow<R>,
+    state: State<'_, AppState>,
+) -> CmdResult<AiReadinessReport> {
+    let report = state.orch.probe_ai_readiness().await?;
+    if window.label() == tray::TRAY_POPOVER_LABEL {
+        Ok(report.redact_for_tray())
+    } else {
+        Ok(report)
+    }
 }
 
 #[tauri::command]
@@ -981,8 +989,16 @@ async fn recover_service_route<R: tauri::Runtime>(
 }
 
 #[tauri::command]
-async fn get_eval_state(state: State<'_, AppState>) -> CmdResult<Arc<EvalStateSnapshot>> {
-    Ok(state.orch.latest_eval_state())
+async fn get_eval_state<R: tauri::Runtime>(
+    window: tauri::WebviewWindow<R>,
+    state: State<'_, AppState>,
+) -> CmdResult<Arc<EvalStateSnapshot>> {
+    let snapshot = state.orch.latest_eval_state();
+    if window.label() == tray::TRAY_POPOVER_LABEL {
+        Ok(Arc::new(snapshot.redact_for_tray()))
+    } else {
+        Ok(snapshot)
+    }
 }
 
 #[tauri::command]
@@ -2036,7 +2052,12 @@ fn main() {
                         last_route = state.route;
                         eval_tray.request_rebuild();
                     }
-                    let _ = eval_handle.emit("nodalroute://eval-state", state);
+                    let _ = eval_handle.emit_to("main", "nodalroute://eval-state", state.as_ref());
+                    let _ = eval_handle.emit_to(
+                        tray::TRAY_POPOVER_LABEL,
+                        "nodalroute://eval-state",
+                        state.redact_for_tray(),
+                    );
                 }
             });
 

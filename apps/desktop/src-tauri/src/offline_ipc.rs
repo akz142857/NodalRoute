@@ -85,6 +85,12 @@ fn tray_popover_reaches_only_its_allowlisted_commands() {
         ("reset_traffic_stats", json!({})),
         ("local_ai_access", json!({"action":"allow","item":"untrusted","checks":true,"proposals":true})),
         ("set_exit_protection", json!({"policy":{"mode":"block","services":[]},"revision":0,"reload":false})),
+        ("probe_ai_service_detail", json!({"serviceId":"claude","force":true})),
+        ("probe_ip_intel", json!({"query":"1.1.1.1"})),
+        ("probe_rdap", json!({"query":"example.org"})),
+        ("probe_leaks", json!({})),
+        ("update_scoring_policy_json", json!({"rawJson":"{}"})),
+        ("update_scoring_policy_from_url", json!({"url":"https://example.com/p.json","useLocalProxy":false})),
     ] {
         let err = tray(cmd, args).unwrap_err();
         assert_eq!(err["stage"], "Permission", "{cmd}");
@@ -98,7 +104,10 @@ fn tray_popover_reaches_only_its_allowlisted_commands() {
 fn tray_allowlist_names_only_registered_commands() {
     let source = include_str!("main.rs");
     for cmd in TRAY_COMMANDS {
-        assert!(source.contains(&format!("fn {cmd}(")), "{cmd}");
+        assert!(
+            source.contains(&format!("fn {cmd}(")) || source.contains(&format!("fn {cmd}<")),
+            "{cmd}"
+        );
         let registered = format!("            {cmd},");
         assert!(
             source.lines().any(|line| line == registered),

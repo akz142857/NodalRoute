@@ -135,6 +135,7 @@ struct OrchestratorData {
     // A node switch can change the exit without changing the kernel PID or port.
     eval_route: u64,
     intel_auth_generation: u64,
+    eval_history_generation: u64,
     route_changed_at: chrono::DateTime<Utc>,
     pending_repair: Option<diagnostics::PendingRepair>,
     eval_running: bool,
@@ -447,6 +448,7 @@ impl Orchestrator {
             config_revision: 0,
             eval_route: 0,
             intel_auth_generation: 0,
+            eval_history_generation: 0,
             route_changed_at: Utc::now(),
             pending_repair: None,
             eval_running: false,

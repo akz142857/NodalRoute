@@ -247,7 +247,7 @@ impl Orchestrator {
         automatic: bool,
     ) -> RouteResult<AiReadinessReport> {
         let flight = self.eval_inflight.clone().lock_owned().await;
-        let (root, policy, mode, port, probe_control, auth_generation) = {
+        let (root, policy, mode, port, probe_control, auth_generation, history_generation) = {
             let mut data = self.data.write().await;
             if data.eval_route != route
                 || (automatic && data.state.settings.auto_eval_interval_mins == 0)
@@ -269,6 +269,7 @@ impl Orchestrator {
             let probe_control = net_probe::ai::AiProbeControl {
                 allow_direct_comparison: data.allow_direct_comparison(port),
                 external_intel_enabled: data.state.settings.external_intel_enabled,
+                deep_intel_enabled: false,
             };
             data.eval_running = true;
             data.last_eval_error = None;
@@ -280,6 +281,7 @@ impl Orchestrator {
                 port,
                 probe_control,
                 data.intel_auth_generation,
+                data.eval_history_generation,
             )
         };
         // A disappearing window, cancelled command, or task panic must not strand running=true.
@@ -335,8 +337,15 @@ impl Orchestrator {
                         .stabilize_same_ip_report(prev, &mut report);
                 }
                 drop(data);
-                app.record_history_and_run_guard(&report, route, auth_generation, path, samples)
-                    .await;
+                app.record_history_and_run_guard(
+                    &report,
+                    route,
+                    auth_generation,
+                    history_generation,
+                    path,
+                    samples,
+                )
+                .await;
                 data = app.data.write().await;
                 if data.eval_route == route && data.intel_auth_generation == auth_generation {
                     data.previous_ai_report = None;
@@ -677,7 +686,7 @@ mod tests {
         }
 
         // 2) Stale route cannot record history or guard advice
-        app.record_history_and_run_guard(&r, route0, auth0, None, vec![])
+        app.record_history_and_run_guard(&r, route0, auth0, 0, None, vec![])
             .await;
         assert!(app.data.read().await.eval_history.points.is_empty());
         assert!(app.data.read().await.ai_guard.advice.is_none());
@@ -691,10 +700,82 @@ mod tests {
             let mut data = app.data.write().await;
             data.intel_auth_generation = data.intel_auth_generation.wrapping_add(1);
         }
-        app.record_history_and_run_guard(&r, route1, auth1, None, vec![])
+        app.record_history_and_run_guard(&r, route1, auth1, 0, None, vec![])
             .await;
         assert!(app.data.read().await.eval_history.points.is_empty());
         assert!(app.data.read().await.ai_guard.advice.is_none());
+    }
+
+    #[tokio::test]
+    async fn e12_history_never_persists_plaintext_ip_scrubs_legacy_and_blocks_post_clear_writes() {
+        let (_dir, app) = fixture();
+        let mut r = report();
+        r.exit_geo = Some(core_model::IpGeoSummary {
+            ip: "198.51.100.77".into(),
+            country: Some("Singapore".into()),
+            country_code: Some("SG".into()),
+            region: None,
+            city: None,
+            asn: None,
+            org: None,
+            timezone: None,
+            is_hosting: None,
+            is_proxy: None,
+            source: "ipwho.is".into(),
+        });
+        r.generated_at = Utc::now().to_rfc3339();
+        let (route, auth, hist_gen) = {
+            let data = app.data.read().await;
+            (
+                data.eval_route,
+                data.intel_auth_generation,
+                data.eval_history_generation,
+            )
+        };
+
+        // 1) Recording a live evaluation point never writes plaintext exit_ip to memory or disk
+        app.record_history_and_run_guard(&r, route, auth, hist_gen, None, vec![])
+            .await;
+        let path = app.data.read().await.paths.eval_history_file.clone();
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(!on_disk.contains("198.51.100.77"));
+        assert!(
+            app.get_eval_history()
+                .await
+                .points
+                .iter()
+                .all(|p| p.exit_ip.is_none())
+        );
+
+        // 2) Concurrent clear_eval_history invalidates any in-flight write captured before clear
+        app.clear_eval_history().await.unwrap();
+        app.record_history_and_run_guard(&r, route, auth, hist_gen, None, vec![])
+            .await;
+        assert!(app.get_eval_history().await.points.is_empty());
+
+        // 3) Legacy eval_history.json containing plaintext exit_ip is scrubbed immediately on open
+        let legacy = serde_json::json!({
+            "points": [{
+                "timestamp": Utc::now().to_rfc3339(),
+                "exit_ip": "203.0.113.88",
+                "country_code": "US",
+                "active_ai_node": null,
+                "network_score": 88,
+                "claude_score": 88,
+                "gpt_score": 88,
+                "gemini_score": 88,
+                "antigravity_score": 88,
+                "avg_latency_ms": 120,
+                "cf_challenged": false
+            }],
+            "guard_events": []
+        });
+        std::fs::write(&path, legacy.to_string()).unwrap();
+        let reopened = Orchestrator::open_with_paths(app.data.read().await.paths.clone()).unwrap();
+        assert_eq!(reopened.get_eval_history().await.points.len(), 1);
+        assert!(reopened.get_eval_history().await.points[0].exit_ip.is_none());
+        let scrubbed_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(!scrubbed_disk.contains("203.0.113.88"));
     }
 
     #[tokio::test]

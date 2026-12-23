@@ -354,7 +354,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_persistent_listener_stays_owned_and_udp_never_gets_the_tcp_extension() {
+    async fn a_persistent_listener_stays_owned() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let start = Instant::now();
@@ -363,9 +363,23 @@ mod tests {
         assert!(conflict.tcp);
         assert!(start.elapsed() < PORT_DRAIN_WAIT);
         drop(listener);
-        let udp = std::net::UdpSocket::bind(("127.0.0.1", port)).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn udp_never_gets_the_tcp_extension() {
+        // The UDP deadline assumes TCP is free throughout. Do not reuse a
+        // just-closed TCP listener or compete with ephemeral TCP allocation.
+        let (port, udp) = (30000..30100)
+            .find_map(|port| {
+                let addr = ("127.0.0.1", port);
+                let udp = std::net::UdpSocket::bind(addr).ok()?;
+                std::net::TcpListener::bind(addr).ok()?;
+                Some((port, udp))
+            })
+            .expect("available loopback TCP/UDP pair");
         let start = Instant::now();
         let conflict = wait_for_mixed_port(port, false).await.unwrap_err().port_conflict.unwrap();
+        assert_eq!(conflict.port, port);
         assert!(!conflict.tcp);
         assert_eq!(start.elapsed(), PORT_RELEASE_WAIT);
         drop(udp);

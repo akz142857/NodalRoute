@@ -75,3 +75,23 @@ test("wrong service, invalid time and replayed samples cannot rotate a baseline"
   assert.equal(observeExit(history, first), false);
   assert.equal(observeExit(history, sample("8.8.8.8")), false);
 });
+
+test("stale, incompatible and misbound evidence cannot replace a service baseline", () => {
+  const history = new Map();
+  const original = sample("192.0.2.1");
+  assert.equal(observeExit(history, original), false);
+  const next = sample("192.0.2.2");
+  const target = { kind: "service_host", service_id: "claude", host: "claude.ai",
+    proves_live_exit: true, address_family: "ipv4", ip: next.exit_ip };
+  const evidence = { schema_version: 1, target, stale: false };
+  for (const patch of [{ stale: true }, { schema_version: 2 },
+    ...[{ kind: "default_probe" }, { ip: original.exit_ip }, { service_id: "openai" },
+        { host: "chatgpt.com" }, { address_family: "ipv6" }, { proves_live_exit: false }]
+      .map(fields => ({ target: { ...target, ...fields } }))]) {
+    const bad = { ...next, exit_evidence: { ...evidence, ...patch } };
+    assert.equal(measuredExit(bad), null);
+    assert.equal(observeExit(history, bad), false);
+  }
+  assert.equal(measuredExit({ ...next, exit_trace: { ...next.exit_trace, address_family: "ipv6" } }), null);
+  assert.equal(observeExit(history, { ...next, exit_evidence: evidence }), true);
+});

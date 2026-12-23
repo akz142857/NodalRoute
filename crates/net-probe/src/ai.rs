@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use core_model::{
-    AiEndpointProbe, AiReadinessReport, AiServiceReadiness, CheckStatus, EnvConsistencyCheck,
-    EvidenceItem, ExternalServiceStatus, IpGeoSummary, PolicyEndpointDef, RouteResult,
-    ScoreBreakdown, ScoringPolicy, ScoringProfileMode, ServiceExitTrace, TraceFailure,
+    AddressFamily, AiEndpointProbe, AiReadinessReport, AiServiceReadiness, CheckStatus,
+    EnvConsistencyCheck, EvidenceItem, ExternalServiceStatus, IpGeoSummary, ObservationTarget,
+    ObservationTargetKind, PolicyEndpointDef, RouteResult, ScoreBreakdown, ScoringPolicy,
+    ScoringProfileMode, ServiceExitTrace, SourceOutcome, TraceFailure,
 };
 use futures_util::future::join_all;
 use tokio::sync::Semaphore;
@@ -16,9 +17,14 @@ use tokio::sync::Semaphore;
 use crate::{
     INTEL_MAX_BODY_BYTES, build_strict_https_client, checked_public_geo_ip,
     detect_hosting_by_asn_or_org, detect_hosting_ptr, detect_local_locale, detect_local_timezone,
-    fetch_ip_geo, fetch_verified_https_json,
+    evidence::{
+        ABUSEIPDB_WINDOW_DAYS, DEFAULT_TTL_SECS, DnsblSignal, EvidenceMergeInput, IpApiIsSignal,
+        ProxyCheckSignal, ServiceEndpointsSignal, SourceObservation, TraceSignal,
+        merge_exit_evidence,
+    },
+    fetch_ip_geo_detailed, fetch_verified_https_json_detailed,
     intel::{check_all_dnsbl, doh_lookup_ptr},
-    is_bogon_ip, is_public_routable_ip,
+    is_bogon_ip, is_public_routable_ip, probe_dual_stack_exit,
     scoring::{NetworkScoreInput, ScoringEngine, ServiceScoreInput},
 };
 
@@ -78,18 +84,57 @@ struct IpApiIsInfo {
     asn_type: Option<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct IpThreatBundle {
     ptr: Option<String>,
+    ptr_outcome: SourceOutcome,
+    ptr_reason: Option<String>,
     dnsbl_hits: usize,
     /// Sources that returned an answer (not timed out or refused).
     dnsbl_total: usize,
     /// Sources queried. Zero means DNSBL does not apply (IPv6 or no IP).
     dnsbl_queried: usize,
+    dnsbl_outcome: SourceOutcome,
+    dnsbl_reason: Option<String>,
+    dnsbl_tor_answered: bool,
+    dnsbl_tor_hit: bool,
     tor_exit: bool,
     proxycheck: Option<ProxyCheckInfo>,
+    proxycheck_outcome: SourceOutcome,
+    proxycheck_reason: Option<String>,
     ipapi_is: Option<IpApiIsInfo>,
+    ipapi_outcome: SourceOutcome,
+    ipapi_reason: Option<String>,
     abuseipdb_confidence: Option<u8>,
+    abuseipdb_outcome: SourceOutcome,
+    abuseipdb_reason: Option<String>,
+}
+
+impl Default for IpThreatBundle {
+    fn default() -> Self {
+        Self {
+            ptr: None,
+            ptr_outcome: SourceOutcome::Disabled,
+            ptr_reason: None,
+            dnsbl_hits: 0,
+            dnsbl_total: 0,
+            dnsbl_queried: 0,
+            dnsbl_outcome: SourceOutcome::Disabled,
+            dnsbl_reason: None,
+            dnsbl_tor_answered: false,
+            dnsbl_tor_hit: false,
+            tor_exit: false,
+            proxycheck: None,
+            proxycheck_outcome: SourceOutcome::Disabled,
+            proxycheck_reason: None,
+            ipapi_is: None,
+            ipapi_outcome: SourceOutcome::Disabled,
+            ipapi_reason: None,
+            abuseipdb_confidence: None,
+            abuseipdb_outcome: SourceOutcome::Disabled,
+            abuseipdb_reason: None,
+        }
+    }
 }
 
 struct ServiceTrace {
@@ -109,6 +154,10 @@ impl ServiceTrace {
                 host: host.into(),
                 checked_at: Utc::now().to_rfc3339(),
                 country_code: result.as_ref().ok().and_then(|t| t.loc.clone()),
+                address_family: result
+                    .as_ref()
+                    .ok()
+                    .map(|t| AddressFamily::from_ip_str(&t.ip)),
                 error: result.as_ref().err().copied(),
             },
             sample: result.ok(),
@@ -255,68 +304,113 @@ async fn fetch_cf_trace_with_jitter(client: &reqwest::Client, url: &str) -> Opti
 
 /// Queries `proxycheck.io` (zero-key public tier) for real IP risk score (0-100),
 /// infrastructure type (`Hosting`/`VPN`/`Residential`), and subnet neighbor proxy count.
-async fn fetch_proxycheck(client: &reqwest::Client, ip: &str) -> Option<ProxyCheckInfo> {
-    fetch_proxycheck_from(client, "https://proxycheck.io", "proxycheck.io", ip).await
+async fn fetch_proxycheck_detailed(
+    client: &reqwest::Client,
+    ip: &str,
+) -> (Option<ProxyCheckInfo>, SourceOutcome, Option<String>) {
+    fetch_proxycheck_from_detailed(client, "https://proxycheck.io", "proxycheck.io", ip).await
 }
 
+#[cfg(test)]
 async fn fetch_proxycheck_from(
     client: &reqwest::Client,
     base_url: &str,
     expected_host: &str,
     ip: &str,
 ) -> Option<ProxyCheckInfo> {
-    let target = ip.trim().parse::<IpAddr>().ok()?.to_canonical();
-    if !is_public_routable_ip(target) {
-        return None;
-    }
+    fetch_proxycheck_from_detailed(client, base_url, expected_host, ip)
+        .await
+        .0
+}
+
+async fn fetch_proxycheck_from_detailed(
+    client: &reqwest::Client,
+    base_url: &str,
+    expected_host: &str,
+    ip: &str,
+) -> (Option<ProxyCheckInfo>, SourceOutcome, Option<String>) {
+    let Some(target) = ip
+        .trim()
+        .parse::<IpAddr>()
+        .ok()
+        .map(|a| a.to_canonical())
+        .filter(|a| is_public_routable_ip(*a))
+    else {
+        return (None, SourceOutcome::Unsupported, Some("non_public_ip".into()));
+    };
     let ip_norm = target.to_string();
     let url = format!(
         "{}/v2/{ip_norm}?vpn=1&asn=1&risk=1",
         base_url.trim_end_matches('/')
     );
-    let val = fetch_verified_https_json(
+    let val = match fetch_verified_https_json_detailed(
         client,
         url.as_str(),
         expected_host,
         &[],
         INTEL_MAX_BODY_BYTES,
     )
-    .await?;
+    .await
+    {
+        Ok(v) => v,
+        Err((outcome, reason)) => return (None, outcome, Some(reason.into())),
+    };
     if val.get("status").and_then(|v| v.as_str()) != Some("ok") {
-        return None;
+        let status_str = val.get("status").and_then(|v| v.as_str()).unwrap_or("error");
+        let outcome = if status_str.eq_ignore_ascii_case("denied") {
+            SourceOutcome::RateLimited
+        } else {
+            SourceOutcome::InvalidResponse
+        };
+        return (None, outcome, Some(status_str.to_string()));
     }
-    let rec = val.get(&ip_norm)?;
-    Some(ProxyCheckInfo {
-        risk_score: rec
-            .get("risk")
-            .and_then(|v| v.as_u64())
-            .map(|n| n.min(100) as u8),
-        ip_type: rec
-            .get("type")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string()),
-        is_proxy: rec
-            .get("proxy")
-            .and_then(|v| v.as_str())
-            .map(|s| s.eq_ignore_ascii_case("yes")),
-        subnet_devices: rec.pointer("/devices/subnet").and_then(|v| v.as_u64()),
-        organisation: rec
-            .get("organisation")
-            .or_else(|| rec.get("provider"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string()),
-    })
+    let Some(rec) = val.get(&ip_norm) else {
+        return (
+            None,
+            SourceOutcome::InvalidResponse,
+            Some("missing_ip_entry".into()),
+        );
+    };
+    (
+        Some(ProxyCheckInfo {
+            risk_score: rec
+                .get("risk")
+                .and_then(|v| v.as_u64())
+                .map(|n| n.min(100) as u8),
+            ip_type: rec
+                .get("type")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string()),
+            is_proxy: rec
+                .get("proxy")
+                .and_then(|v| v.as_str())
+                .map(|s| s.eq_ignore_ascii_case("yes")),
+            subnet_devices: rec.pointer("/devices/subnet").and_then(|v| v.as_u64()),
+            organisation: rec
+                .get("organisation")
+                .or_else(|| rec.get("provider"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string()),
+        }),
+        SourceOutcome::Value,
+        None,
+    )
 }
 
 /// Optional BYOK `ipapi.is` deep threat-intel lookup (1000/day free key).
-async fn fetch_ipapi_is(client: &reqwest::Client, ip: &str, key: &str) -> Option<IpApiIsInfo> {
-    fetch_ipapi_is_from(client, "https://api.ipapi.is", "api.ipapi.is", ip, key).await
+async fn fetch_ipapi_is_detailed(
+    client: &reqwest::Client,
+    ip: &str,
+    key: &str,
+) -> (Option<IpApiIsInfo>, SourceOutcome, Option<String>) {
+    fetch_ipapi_is_from_detailed(client, "https://api.ipapi.is", "api.ipapi.is", ip, key).await
 }
 
+#[cfg(test)]
 async fn fetch_ipapi_is_from(
     client: &reqwest::Client,
     base_url: &str,
@@ -324,42 +418,80 @@ async fn fetch_ipapi_is_from(
     ip: &str,
     key: &str,
 ) -> Option<IpApiIsInfo> {
-    let target = ip.trim().parse::<IpAddr>().ok()?.to_canonical();
-    if !is_public_routable_ip(target) {
-        return None;
-    }
+    fetch_ipapi_is_from_detailed(client, base_url, expected_host, ip, key)
+        .await
+        .0
+}
+
+async fn fetch_ipapi_is_from_detailed(
+    client: &reqwest::Client,
+    base_url: &str,
+    expected_host: &str,
+    ip: &str,
+    key: &str,
+) -> (Option<IpApiIsInfo>, SourceOutcome, Option<String>) {
+    let Some(target) = ip
+        .trim()
+        .parse::<IpAddr>()
+        .ok()
+        .map(|a| a.to_canonical())
+        .filter(|a| is_public_routable_ip(*a))
+    else {
+        return (None, SourceOutcome::Unsupported, Some("non_public_ip".into()));
+    };
     let ip_norm = target.to_string();
-    let mut url = url::Url::parse(base_url).ok()?;
+    let Ok(mut url) = url::Url::parse(base_url) else {
+        return (None, SourceOutcome::InvalidResponse, Some("invalid_url".into()));
+    };
     url.query_pairs_mut()
         .append_pair("q", &ip_norm)
         .append_pair("key", key);
-    let val = fetch_verified_https_json(
+    let val = match fetch_verified_https_json_detailed(
         client,
         url.as_str(),
         expected_host,
         &[],
         INTEL_MAX_BODY_BYTES,
     )
-    .await?;
-    checked_public_geo_ip(val.get("ip")?.as_str()?, Some(&ip_norm))?;
-    Some(IpApiIsInfo {
-        is_datacenter: val.get("is_datacenter").and_then(|v| v.as_bool()),
-        is_vpn: val.get("is_vpn").and_then(|v| v.as_bool()),
-        is_proxy: val.get("is_proxy").and_then(|v| v.as_bool()),
-        is_tor: val.get("is_tor").and_then(|v| v.as_bool()),
-        is_abuser: val.get("is_abuser").and_then(|v| v.as_bool()),
-        asn_type: val
-            .pointer("/asn/type")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string()),
-    })
+    .await
+    {
+        Ok(v) => v,
+        Err((outcome, reason)) => return (None, outcome, Some(reason.into())),
+    };
+    if val
+        .get("ip")
+        .and_then(|v| v.as_str())
+        .and_then(|s| checked_public_geo_ip(s, Some(&ip_norm)))
+        .is_none()
+    {
+        return (None, SourceOutcome::InvalidResponse, Some("ip_echo_mismatch".into()));
+    }
+    (
+        Some(IpApiIsInfo {
+            is_datacenter: val.get("is_datacenter").and_then(|v| v.as_bool()),
+            is_vpn: val.get("is_vpn").and_then(|v| v.as_bool()),
+            is_proxy: val.get("is_proxy").and_then(|v| v.as_bool()),
+            is_tor: val.get("is_tor").and_then(|v| v.as_bool()),
+            is_abuser: val.get("is_abuser").and_then(|v| v.as_bool()),
+            asn_type: val
+                .pointer("/asn/type")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string()),
+        }),
+        SourceOutcome::Value,
+        None,
+    )
 }
 
 /// Optional BYOK `AbuseIPDB` v2 lookup returning real 0-100 `abuseConfidenceScore`.
-async fn fetch_abuseipdb(client: &reqwest::Client, ip: &str, key: &str) -> Option<u8> {
-    fetch_abuseipdb_from(
+async fn fetch_abuseipdb_detailed(
+    client: &reqwest::Client,
+    ip: &str,
+    key: &str,
+) -> (Option<u8>, SourceOutcome, Option<String>) {
+    fetch_abuseipdb_from_detailed(
         client,
         "https://api.abuseipdb.com",
         "api.abuseipdb.com",
@@ -369,6 +501,7 @@ async fn fetch_abuseipdb(client: &reqwest::Client, ip: &str, key: &str) -> Optio
     .await
 }
 
+#[cfg(test)]
 async fn fetch_abuseipdb_from(
     client: &reqwest::Client,
     base_url: &str,
@@ -376,27 +509,64 @@ async fn fetch_abuseipdb_from(
     ip: &str,
     key: &str,
 ) -> Option<u8> {
-    let target = ip.trim().parse::<IpAddr>().ok()?.to_canonical();
-    if !is_public_routable_ip(target) {
-        return None;
-    }
+    fetch_abuseipdb_from_detailed(client, base_url, expected_host, ip, key)
+        .await
+        .0
+}
+
+async fn fetch_abuseipdb_from_detailed(
+    client: &reqwest::Client,
+    base_url: &str,
+    expected_host: &str,
+    ip: &str,
+    key: &str,
+) -> (Option<u8>, SourceOutcome, Option<String>) {
+    let Some(target) = ip
+        .trim()
+        .parse::<IpAddr>()
+        .ok()
+        .map(|a| a.to_canonical())
+        .filter(|a| is_public_routable_ip(*a))
+    else {
+        return (None, SourceOutcome::Unsupported, Some("non_public_ip".into()));
+    };
     let ip_norm = target.to_string();
     let url = format!(
         "{}/api/v2/check?ipAddress={ip_norm}&maxAgeInDays=90",
         base_url.trim_end_matches('/')
     );
-    let val = fetch_verified_https_json(
+    let val = match fetch_verified_https_json_detailed(
         client,
         &url,
         expected_host,
         &[("Key", key), ("Accept", "application/json")],
         INTEL_MAX_BODY_BYTES,
     )
-    .await?;
-    checked_public_geo_ip(val.pointer("/data/ipAddress")?.as_str()?, Some(&ip_norm))?;
-    val.pointer("/data/abuseConfidenceScore")
+    .await
+    {
+        Ok(v) => v,
+        Err((outcome, reason)) => return (None, outcome, Some(reason.into())),
+    };
+    if val
+        .pointer("/data/ipAddress")
+        .and_then(|v| v.as_str())
+        .and_then(|s| checked_public_geo_ip(s, Some(&ip_norm)))
+        .is_none()
+    {
+        return (None, SourceOutcome::InvalidResponse, Some("ip_echo_mismatch".into()));
+    }
+    match val
+        .pointer("/data/abuseConfidenceScore")
         .and_then(|v| v.as_u64())
         .map(|n| n.min(100) as u8)
+    {
+        Some(score) => (Some(score), SourceOutcome::Value, None),
+        None => (
+            None,
+            SourceOutcome::InvalidResponse,
+            Some("missing_confidence_score".into()),
+        ),
+    }
 }
 
 pub async fn probe_ai_readiness(proxy_port: Option<u16>) -> RouteResult<AiReadinessReport> {
@@ -500,15 +670,39 @@ pub async fn probe_ai_readiness_with_control(
 
     let geo_fut = async {
         match geo_client.as_ref() {
-            Some(c) => fetch_ip_geo(c, None).await,
-            None => None,
+            Some(c) => fetch_ip_geo_detailed(c, None).await,
+            None => (
+                None,
+                SourceOutcome::Disabled,
+                Some("external_intel_disabled".into()),
+            ),
         }
     };
     let direct_geo_fut = async {
         match direct_geo_client.as_ref() {
-            Some(c) => fetch_ip_geo(c, None).await,
-            None => None,
+            Some(c) => fetch_ip_geo_detailed(c, None).await,
+            None => (
+                None,
+                SourceOutcome::Disabled,
+                Some(
+                    if !control.external_intel_enabled {
+                        "external_intel_disabled"
+                    } else {
+                        "direct_comparison_disabled"
+                    }
+                    .into(),
+                ),
+            ),
         }
+    };
+    let dual_stack_fut = async {
+        let c = intel_client.as_ref()?;
+        let path = if proxy_port.is_some() {
+            "proxy"
+        } else {
+            "direct"
+        };
+        Some(probe_dual_stack_exit(c, path).await)
     };
     let cf_default_fut =
         fetch_cf_trace_with_jitter(&client, "https://www.cloudflare.com/cdn-cgi/trace");
@@ -544,8 +738,9 @@ pub async fn probe_ai_readiness_with_control(
     let openai_status_fut = fetch_single_status(&client, &status::OPENAI);
 
     let (
-        mut exit_geo,
-        direct_exit,
+        (mut exit_geo, exit_geo_outcome, exit_geo_reason),
+        (direct_exit, direct_geo_outcome, direct_geo_reason),
+        mut dual_stack_exit,
         cf_default,
         claude_trace,
         gpt_trace,
@@ -558,6 +753,7 @@ pub async fn probe_ai_readiness_with_control(
     ) = tokio::join!(
         geo_fut,
         direct_geo_fut,
+        dual_stack_fut,
         cf_default_fut,
         claude_trace_fut,
         gpt_trace_fut,
@@ -569,10 +765,10 @@ pub async fn probe_ai_readiness_with_control(
         openai_status_fut
     );
 
-    let direct_exit = if proxy_port.is_some() {
-        direct_exit
+    let (direct_exit, direct_outcome, direct_reason) = if proxy_port.is_some() {
+        (direct_exit, direct_geo_outcome, direct_geo_reason)
     } else {
-        exit_geo.clone()
+        (exit_geo.clone(), exit_geo_outcome, exit_geo_reason.clone())
     };
     let default_ip = exit_geo.as_ref().map(|g| g.ip.clone());
     let mut extra_ips: Vec<String> = Vec::new();
@@ -587,11 +783,15 @@ pub async fn probe_ai_readiness_with_control(
     let geo_requests = join_all(extra_ips.iter().map(|ip| {
         let geo_c = geo_client.as_ref();
         async move {
-            let g = match geo_c {
-                Some(c) => fetch_ip_geo(c, Some(ip)).await,
-                None => None,
+            let res = match geo_c {
+                Some(c) => fetch_ip_geo_detailed(c, Some(ip)).await,
+                None => (
+                    None,
+                    SourceOutcome::Disabled,
+                    Some("external_intel_disabled".into()),
+                ),
             };
-            (ip.clone(), g)
+            (ip.clone(), res)
         }
     }));
     let mut all_ips: Vec<String> = Vec::new();
@@ -633,42 +833,74 @@ pub async fn probe_ai_readiness_with_control(
                     _ => Vec::new(),
                 }
             };
-            let pc_fut = fetch_proxycheck(strict_client, ip_s);
+            let pc_fut = fetch_proxycheck_detailed(strict_client, ip_s);
             let ipapi_fut = async {
                 match ipapi_key.as_deref().filter(|k| !k.trim().is_empty()) {
-                    Some(k) => fetch_ipapi_is(strict_client, ip_s, k.trim()).await,
-                    None => None,
+                    Some(k) => fetch_ipapi_is_detailed(strict_client, ip_s, k.trim()).await,
+                    None => (None, SourceOutcome::Disabled, Some("missing_api_key".into())),
                 }
             };
             let abuse_fut = async {
                 match abuse_key.as_deref().filter(|k| !k.trim().is_empty()) {
-                    Some(k) => fetch_abuseipdb(strict_client, ip_s, k.trim()).await,
-                    None => None,
+                    Some(k) => fetch_abuseipdb_detailed(strict_client, ip_s, k.trim()).await,
+                    None => (None, SourceOutcome::Disabled, Some("missing_api_key".into())),
                 }
             };
 
-            let (ptr, dnsbl_entries, proxycheck, ipapi_is, abuseipdb_confidence) =
-                tokio::join!(ptr_fut, dnsbl_fut, pc_fut, ipapi_fut, abuse_fut);
+            let (
+                ptr,
+                dnsbl_entries,
+                (proxycheck, proxycheck_outcome, proxycheck_reason),
+                (ipapi_is, ipapi_outcome, ipapi_reason),
+                (abuseipdb_confidence, abuseipdb_outcome, abuseipdb_reason),
+            ) = tokio::join!(ptr_fut, dnsbl_fut, pc_fut, ipapi_fut, abuse_fut);
 
             let dnsbl_total = crate::intel::answered(&dnsbl_entries);
             let dnsbl_queried = dnsbl_entries.len();
             let dnsbl_hits = dnsbl_entries.iter().filter(|d| d.listed).count();
-            let tor_exit = dnsbl_entries
-                .iter()
-                .any(|d| d.listed && d.zone.contains("tor"))
+            let tor_entry = dnsbl_entries.iter().find(|d| d.zone.contains("tor"));
+            let dnsbl_tor_answered = tor_entry.is_some_and(|e| e.error.is_none());
+            let dnsbl_tor_hit = tor_entry.is_some_and(|e| e.listed);
+            let tor_exit = dnsbl_tor_hit
                 || ipapi_is.as_ref().and_then(|x| x.is_tor) == Some(true);
+            let (dnsbl_outcome, dnsbl_reason) = if matches!(parsed, Some(IpAddr::V6(_))) {
+                (SourceOutcome::Unsupported, Some("ipv6_unsupported".into()))
+            } else if dnsbl_total == 0 {
+                (SourceOutcome::Failed, Some("all_dnsbl_failed".into()))
+            } else if dnsbl_hits > 0 {
+                (SourceOutcome::Value, None)
+            } else {
+                (SourceOutcome::ExplicitNegative, None)
+            };
+            let (ptr_outcome, ptr_reason) = if ptr.is_some() {
+                (SourceOutcome::Value, None)
+            } else {
+                (SourceOutcome::ExplicitNegative, Some("no_ptr_record".into()))
+            };
 
             (
                 ip_s.clone(),
                 IpThreatBundle {
                     ptr,
+                    ptr_outcome,
+                    ptr_reason,
                     dnsbl_hits,
                     dnsbl_total,
                     dnsbl_queried,
+                    dnsbl_outcome,
+                    dnsbl_reason,
+                    dnsbl_tor_answered,
+                    dnsbl_tor_hit,
                     tor_exit,
                     proxycheck,
+                    proxycheck_outcome,
+                    proxycheck_reason,
                     ipapi_is,
+                    ipapi_outcome,
+                    ipapi_reason,
                     abuseipdb_confidence,
+                    abuseipdb_outcome,
+                    abuseipdb_reason,
                 },
             )
         }
@@ -676,10 +908,14 @@ pub async fn probe_ai_readiness_with_control(
     // Both sets depend on exit addresses, neither depends on the other's results.
     let (extra_geos_vec, intel_vec) = tokio::join!(geo_requests, intel_requests);
 
-    let mut extra_geos: HashMap<String, IpGeoSummary> = extra_geos_vec
-        .into_iter()
-        .filter_map(|(k, v)| v.map(|g| (k, g)))
-        .collect();
+    let mut extra_geos: HashMap<String, IpGeoSummary> = HashMap::new();
+    let mut extra_geo_status: HashMap<String, (SourceOutcome, Option<String>)> = HashMap::new();
+    for (k, (g_opt, outcome, reason)) in extra_geos_vec {
+        extra_geo_status.insert(k.clone(), (outcome, reason));
+        if let Some(g) = g_opt {
+            extra_geos.insert(k, g);
+        }
+    }
 
     let engine = ScoringEngine::with_policy_and_mode(policy.clone(), mode);
     let mut intel_map: HashMap<String, IpThreatBundle> = HashMap::new();
@@ -701,6 +937,22 @@ pub async fn probe_ai_readiness_with_control(
             merge(g);
         }
         intel_map.insert(ip_s, bundle);
+    }
+
+    if let Some(ref mut ds) = dual_stack_exit {
+        for slot in [&mut ds.ipv4, &mut ds.ipv6] {
+            if let Some(f) = slot
+                && let Some(ref ip) = f.ip
+            {
+                let matched = exit_geo
+                    .as_ref()
+                    .filter(|g| &g.ip == ip)
+                    .or_else(|| extra_geos.get(ip));
+                if let Some(g) = matched {
+                    f.geo = Some(g.clone());
+                }
+            }
+        }
     }
 
     let local_timezone = detect_local_timezone();
@@ -734,22 +986,49 @@ pub async fn probe_ai_readiness_with_control(
         .and_then(|ip| intel_map.get(ip))
         .unwrap_or(&empty_bundle);
 
-    let claude_svc = build_ai_service(
+    let resolve_service_geo_status = |trace: &ServiceTrace| -> (SourceOutcome, Option<String>) {
+        match trace.sample.as_ref() {
+            None => (
+                SourceOutcome::Unsupported,
+                Some("no_measured_service_exit".into()),
+            ),
+            Some(t) => {
+                if extra_geos.contains_key(&t.ip)
+                    || exit_geo.as_ref().is_some_and(|g| g.ip == t.ip)
+                {
+                    (SourceOutcome::Value, None)
+                } else if let Some(st) = extra_geo_status.get(&t.ip) {
+                    st.clone()
+                } else if !control.external_intel_enabled {
+                    (
+                        SourceOutcome::Disabled,
+                        Some("external_intel_disabled".into()),
+                    )
+                } else {
+                    (exit_geo_outcome, exit_geo_reason.clone())
+                }
+            }
+        }
+    };
+
+    let claude_svc = build_ai_service_with_geo_status(
         &engine,
         "claude",
         "Claude · Claude Code",
         resolve_service_geo(&claude_trace),
+        resolve_service_geo_status(&claude_trace),
         Some(&claude_trace),
         bundle_for(&claude_trace),
         local_timezone.as_deref(),
         claude_eps,
         Some(&claude_status),
     );
-    let gpt_svc = build_ai_service(
+    let gpt_svc = build_ai_service_with_geo_status(
         &engine,
         "openai",
         "ChatGPT · Codex",
         resolve_service_geo(&gpt_trace),
+        resolve_service_geo_status(&gpt_trace),
         Some(&gpt_trace),
         bundle_for(&gpt_trace),
         local_timezone.as_deref(),
@@ -869,6 +1148,78 @@ pub async fn probe_ai_readiness_with_control(
         }
     }
 
+    let generated_at = Utc::now().to_rfc3339();
+    let default_extra_hosting = exit_geo
+        .as_ref()
+        .is_some_and(|g| engine.matches_extra_hosting_keyword(g.asn.as_deref(), g.org.as_deref()));
+    let exit_evidence = Some(build_exit_evidence(
+        ObservationTarget {
+            kind: ObservationTargetKind::DefaultProbe,
+            service_id: None,
+            host: default_trace.map(|_| "www.cloudflare.com".to_string()),
+            ip: default_ip.clone(),
+            address_family: default_ip
+                .as_deref()
+                .map(AddressFamily::from_ip_str)
+                .unwrap_or_default(),
+            probe_method: if proxy_port.is_some() {
+                "ai_eval_default_proxy".into()
+            } else {
+                "ai_eval_default_direct".into()
+            },
+            route_generation: None,
+            auth_generation: None,
+            proves_live_exit: default_ip.is_some(),
+        },
+        &generated_at,
+        exit_geo.as_ref(),
+        (exit_geo_outcome, exit_geo_reason.clone()),
+        default_trace.map(|t| {
+            SourceObservation::value(
+                "cf_trace",
+                TraceSignal {
+                    country_code: t.loc.clone(),
+                    colo: t.colo.clone(),
+                },
+            )
+        }),
+        default_bundle,
+        default_extra_hosting,
+        None,
+    ));
+
+    let direct_evidence = Some(merge_exit_evidence(&EvidenceMergeInput {
+        target: ObservationTarget {
+            kind: ObservationTargetKind::DirectComparison,
+            service_id: None,
+            host: None,
+            ip: direct_exit.as_ref().map(|g| g.ip.clone()),
+            address_family: direct_exit
+                .as_ref()
+                .map(|g| AddressFamily::from_ip_str(&g.ip))
+                .unwrap_or_default(),
+            probe_method: "ai_eval_direct_comparison".into(),
+            route_generation: None,
+            auth_generation: None,
+            proves_live_exit: direct_exit.is_some(),
+        },
+        observed_at: generated_at.clone(),
+        geo: Some(match direct_exit.clone() {
+            Some(g) => SourceObservation::value(g.source.clone(), g),
+            None => SourceObservation::status("ipwho.is", direct_outcome, direct_reason),
+        }),
+        trace: None,
+        ptr: None,
+        dnsbl: None,
+        proxycheck: None,
+        ipapi_is: None,
+        abuseipdb: None,
+        rdap: None,
+        rpki: None,
+        extra_hosting_keyword_matched: false,
+        service_endpoints: None,
+    }));
+
     Ok(AiReadinessReport {
         scoring_version: engine.version().to_string(),
         scoring_mode: mode,
@@ -915,7 +1266,10 @@ pub async fn probe_ai_readiness_with_control(
             exit_country_code: cc,
             notes: env_notes,
         },
-        generated_at: Utc::now().to_rfc3339(),
+        exit_evidence,
+        direct_evidence,
+        dual_stack_exit,
+        generated_at,
     })
 }
 
@@ -1230,11 +1584,148 @@ fn evaluate_network_score(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn build_exit_evidence(
+    target: ObservationTarget,
+    observed_at: &str,
+    geo: Option<&IpGeoSummary>,
+    geo_status: (SourceOutcome, Option<String>),
+    trace: Option<SourceObservation<TraceSignal>>,
+    bundle: &IpThreatBundle,
+    extra_hosting_keyword_matched: bool,
+    service_endpoints: Option<ServiceEndpointsSignal>,
+) -> core_model::ExitEvidenceSummary {
+    let geo_obs = Some(match geo {
+        Some(g) => SourceObservation::value(g.source.clone(), g.clone()),
+        None => SourceObservation::status("ipwho.is", geo_status.0, geo_status.1),
+    });
+    let ptr_obs = Some(match &bundle.ptr {
+        Some(p) => SourceObservation::value("doh_ptr", p.clone()),
+        None => SourceObservation::status("doh_ptr", bundle.ptr_outcome, bundle.ptr_reason.clone()),
+    });
+    let dnsbl_obs = Some(if bundle.dnsbl_queried > 0 {
+        SourceObservation {
+            source: "dnsbl".into(),
+            outcome: bundle.dnsbl_outcome,
+            value: Some(DnsblSignal {
+                queried: bundle.dnsbl_queried,
+                answered: bundle.dnsbl_total,
+                hits: bundle.dnsbl_hits,
+                tor_zone_answered: bundle.dnsbl_tor_answered,
+                tor_zone_hit: bundle.dnsbl_tor_hit,
+            }),
+            reason_code: bundle.dnsbl_reason.clone(),
+            data_window_days: None,
+            ttl_secs: Some(DEFAULT_TTL_SECS),
+        }
+    } else {
+        SourceObservation::status("dnsbl", bundle.dnsbl_outcome, bundle.dnsbl_reason.clone())
+    });
+    let pc_obs = Some(match &bundle.proxycheck {
+        Some(p) => SourceObservation::value(
+            "proxycheck.io",
+            ProxyCheckSignal {
+                risk_score: p.risk_score,
+                ip_type: p.ip_type.clone(),
+                is_proxy: p.is_proxy,
+                subnet_devices: p.subnet_devices,
+                organisation: p.organisation.clone(),
+            },
+        ),
+        None => SourceObservation::status(
+            "proxycheck.io",
+            bundle.proxycheck_outcome,
+            bundle.proxycheck_reason.clone(),
+        ),
+    });
+    let ipapi_obs = Some(match &bundle.ipapi_is {
+        Some(i) => SourceObservation::value(
+            "ipapi.is",
+            IpApiIsSignal {
+                is_datacenter: i.is_datacenter,
+                is_vpn: i.is_vpn,
+                is_proxy: i.is_proxy,
+                is_tor: i.is_tor,
+                is_abuser: i.is_abuser,
+                asn_type: i.asn_type.clone(),
+            },
+        ),
+        None => SourceObservation::status(
+            "ipapi.is",
+            bundle.ipapi_outcome,
+            bundle.ipapi_reason.clone(),
+        ),
+    });
+    let abuse_obs = Some(match bundle.abuseipdb_confidence {
+        Some(c) => SourceObservation::value("abuseipdb", c).with_window(ABUSEIPDB_WINDOW_DAYS),
+        None => SourceObservation::status(
+            "abuseipdb",
+            bundle.abuseipdb_outcome,
+            bundle.abuseipdb_reason.clone(),
+        )
+        .with_window(ABUSEIPDB_WINDOW_DAYS),
+    });
+    merge_exit_evidence(&EvidenceMergeInput {
+        target,
+        observed_at: observed_at.to_string(),
+        geo: geo_obs,
+        trace,
+        ptr: ptr_obs,
+        dnsbl: dnsbl_obs,
+        proxycheck: pc_obs,
+        ipapi_is: ipapi_obs,
+        abuseipdb: abuse_obs,
+        rdap: None,
+        rpki: None,
+        extra_hosting_keyword_matched,
+        service_endpoints,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_ai_service(
     engine: &ScoringEngine,
     id: &str,
     name: &str,
     geo: Option<&IpGeoSummary>,
+    observation: Option<&ServiceTrace>,
+    bundle: &IpThreatBundle,
+    local_timezone: Option<&str>,
+    endpoints: Vec<AiEndpointProbe>,
+    official: Option<&ExternalServiceStatus>,
+) -> AiServiceReadiness {
+    let default_status = if observation.and_then(|o| o.sample.as_ref()).is_some() {
+        if geo.is_some() {
+            (SourceOutcome::Value, None)
+        } else {
+            (SourceOutcome::Failed, Some("geo_unavailable".into()))
+        }
+    } else {
+        (
+            SourceOutcome::Unsupported,
+            Some("no_measured_service_exit".into()),
+        )
+    };
+    build_ai_service_with_geo_status(
+        engine,
+        id,
+        name,
+        geo,
+        default_status,
+        observation,
+        bundle,
+        local_timezone,
+        endpoints,
+        official,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_ai_service_with_geo_status(
+    engine: &ScoringEngine,
+    id: &str,
+    name: &str,
+    geo: Option<&IpGeoSummary>,
+    geo_status: (SourceOutcome, Option<String>),
     observation: Option<&ServiceTrace>,
     bundle: &IpThreatBundle,
     local_timezone: Option<&str>,
@@ -1378,6 +1869,74 @@ fn build_ai_service(
         CheckStatus::Ok
     };
 
+    let observed_at = observation
+        .map(|o| o.source.checked_at.clone())
+        .unwrap_or_else(|| Utc::now().to_rfc3339());
+    let trace_obs = match observation {
+        Some(obs) => match (&obs.sample, obs.source.error) {
+            (Some(t), None) => Some(SourceObservation::value(
+                format!("cf_trace:{}", obs.source.host),
+                TraceSignal {
+                    country_code: t.loc.clone(),
+                    colo: t.colo.clone(),
+                },
+            )),
+            (_, Some(TraceFailure::Timeout)) => Some(SourceObservation::status(
+                format!("cf_trace:{}", obs.source.host),
+                SourceOutcome::Timeout,
+                Some("trace_timeout".into()),
+            )),
+            (_, Some(TraceFailure::InvalidResponse)) => Some(SourceObservation::status(
+                format!("cf_trace:{}", obs.source.host),
+                SourceOutcome::InvalidResponse,
+                Some("trace_invalid_response".into()),
+            )),
+            _ => Some(SourceObservation::status(
+                format!("cf_trace:{}", obs.source.host),
+                SourceOutcome::Failed,
+                Some("trace_unavailable".into()),
+            )),
+        },
+        None => Some(SourceObservation::status(
+            "service_trace",
+            SourceOutcome::Unsupported,
+            Some("no_trace_host".into()),
+        )),
+    };
+    let exit_evidence = Some(build_exit_evidence(
+        ObservationTarget {
+            kind: ObservationTargetKind::ServiceHost,
+            service_id: Some(id.to_string()),
+            host: observation.map(|o| o.source.host.clone()),
+            ip: exit_ip.clone(),
+            address_family: exit_ip
+                .as_deref()
+                .map(AddressFamily::from_ip_str)
+                .unwrap_or_default(),
+            probe_method: if observation.is_some() {
+                "service_cf_trace".into()
+            } else {
+                "service_endpoints_only".into()
+            },
+            route_generation: None,
+            auth_generation: None,
+            proves_live_exit: exit_ip.is_some(),
+        },
+        &observed_at,
+        geo,
+        geo_status,
+        trace_obs,
+        bundle,
+        extra_hosting,
+        Some(ServiceEndpointsSignal {
+            endpoints_total: endpoints.len(),
+            endpoints_reachable: endpoints.iter().filter(|e| e.reachable).count(),
+            cf_challenged,
+            geo_blocked: any_geo_blocked,
+            official_indicator: official.map(|s| s.indicator.clone()),
+        }),
+    ));
+
     AiServiceReadiness {
         id: id.to_string(),
         name: name.to_string(),
@@ -1404,6 +1963,7 @@ fn build_ai_service(
         official_status: official.map(|s| s.description.clone()),
         official_indicator: official.map(|s| s.indicator.clone()),
         endpoints,
+        exit_evidence,
     }
 }
 
@@ -1682,6 +2242,7 @@ mod tests {
             }),
             ipapi_is: None,
             abuseipdb_confidence: None,
+            ..Default::default()
         };
         let engine = ScoringEngine::default();
         let missing = build_ai_service(
@@ -1760,6 +2321,7 @@ mod tests {
             }),
             ipapi_is: None,
             abuseipdb_confidence: None,
+            ..Default::default()
         };
         let sg_vultr = IpGeoSummary {
             ip: "149.28.155.247".into(),
@@ -1878,6 +2440,7 @@ mod tests {
                 exit_trace: Some(ServiceExitTrace {
                     host: "claude.ai".into(),
                     country_code: Some("SG".into()),
+                    address_family: Some(AddressFamily::Ipv4),
                     checked_at: Utc::now().to_rfc3339(),
                     error: None,
                 }),
@@ -1909,7 +2472,11 @@ mod tests {
                     geo_blocked: false,
                     error: None,
                 }],
+                exit_evidence: None,
             }],
+            exit_evidence: None,
+            direct_evidence: None,
+            dual_stack_exit: None,
             generated_at: String::new(),
         };
 
@@ -2224,5 +2791,111 @@ mod exit_evidence_tests {
         });
         assert!(!classify_ip_signals(None, &bundle, false).is_hosting);
         assert!(classify_ip_signals(None, &bundle, true).is_hosting);
+    }
+
+    #[test]
+    fn e04_e05_service_host_isolation_and_measured_family_only() {
+        let engine = ScoringEngine::default();
+        let default_a_geo = IpGeoSummary {
+            ip: "1.1.1.1".into(),
+            country: Some("Japan".into()),
+            country_code: Some("JP".into()),
+            region: None,
+            city: Some("Tokyo".into()),
+            asn: Some("AS13335".into()),
+            org: Some("Cloudflare".into()),
+            timezone: Some("Asia/Tokyo".into()),
+            is_hosting: Some(true),
+            is_proxy: Some(true),
+            source: "ipwho.is".into(),
+        };
+        let claude_b_geo = IpGeoSummary {
+            ip: "2606:4700:4700::1111".into(),
+            country: Some("United States".into()),
+            country_code: Some("US".into()),
+            region: None,
+            city: None,
+            asn: Some("AS7922".into()),
+            org: Some("Comcast".into()),
+            timezone: Some("America/Los_Angeles".into()),
+            is_hosting: Some(false),
+            is_proxy: Some(false),
+            source: "ipwho.is".into(),
+        };
+        let claude_trace = ServiceTrace::new(
+            "claude.ai",
+            parse_trace("h=claude.ai\nip=2606:4700:4700::1111\nloc=US\ncolo=SFO", "claude.ai", 30),
+        );
+        let claude_bundle = IpThreatBundle {
+            dnsbl_outcome: SourceOutcome::Unsupported,
+            dnsbl_reason: Some("ipv6_unsupported".into()),
+            ..Default::default()
+        };
+        let ep = vec![AiEndpointProbe {
+            name: "Endpoint".into(),
+            host: "example.invalid".into(),
+            reachable: true,
+            status_code: Some(200),
+            latency_ms: Some(120),
+            cf_mitigated: None,
+            geo_blocked: false,
+            error: None,
+        }];
+
+        let claude = build_ai_service(
+            &engine,
+            "claude",
+            "Claude",
+            Some(&claude_b_geo),
+            Some(&claude_trace),
+            &claude_bundle,
+            None,
+            ep.clone(),
+            None,
+        );
+        assert_eq!(claude.measured_exit(), Some("2606:4700:4700::1111"));
+        assert_eq!(
+            claude.exit_trace.as_ref().unwrap().address_family,
+            Some(AddressFamily::Ipv6)
+        );
+        let c_ev = claude.exit_evidence.as_ref().unwrap();
+        assert_eq!(c_ev.target.kind, ObservationTargetKind::ServiceHost);
+        assert_eq!(c_ev.target.address_family, AddressFamily::Ipv6);
+        assert!(c_ev.target.proves_live_exit);
+        assert_eq!(
+            c_ev.verdict.location.observed_country_code.as_deref(),
+            Some("US")
+        );
+        assert_eq!(c_ev.verdict.reputation.dnsbl_hits, None);
+
+        // Gemini has no trace: must NOT borrow default_a_geo even if passed in
+        let gemini = build_ai_service(
+            &engine,
+            "gemini",
+            "Google Gemini",
+            Some(&default_a_geo),
+            None,
+            &IpThreatBundle {
+                tor_exit: true,
+                ..Default::default()
+            },
+            None,
+            ep,
+            None,
+        );
+        assert_eq!(gemini.measured_exit(), None);
+        assert!(gemini.exit_ip.is_none());
+        assert!(gemini.exit_country_code.is_none());
+        assert!(!gemini.tor_exit);
+        let g_ev = gemini.exit_evidence.as_ref().unwrap();
+        assert_eq!(g_ev.target.kind, ObservationTargetKind::ServiceHost);
+        assert!(!g_ev.target.proves_live_exit);
+        assert_eq!(g_ev.target.address_family, AddressFamily::Unknown);
+        assert_eq!(g_ev.verdict.location.observed_country_code, None);
+        assert_eq!(g_ev.verdict.proxy_attribute.vpn_or_proxy, None);
+        let resp = g_ev.verdict.service_response.as_ref().unwrap();
+        assert_eq!(resp.endpoints_reachable, 1);
+        assert!(!resp.exit_observed);
+        assert_eq!(resp.exit_address_family, AddressFamily::Unknown);
     }
 }

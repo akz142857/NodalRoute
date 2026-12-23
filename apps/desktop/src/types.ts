@@ -643,6 +643,170 @@ export interface SplitExitEntry {
   error: string | null;
 }
 
+export type ObservationTargetKind =
+  | "default_probe"
+  | "direct_comparison"
+  | "service_host"
+  | "manual_query";
+
+export type AddressFamily = "ipv4" | "ipv6" | "unknown";
+
+export type EvidenceGranularity =
+  | "ip"
+  | "prefix"
+  | "asn"
+  | "service_endpoint"
+  | "official_status";
+
+export type EvidenceOrigin = "provider" | "local_heuristic" | "direct_observation";
+
+export type SourceOutcome =
+  | "value"
+  | "explicit_negative"
+  | "disabled"
+  | "unsupported"
+  | "timeout"
+  | "rate_limited"
+  | "invalid_response"
+  | "failed";
+
+export type RpkiValidationState =
+  | "valid"
+  | "invalid"
+  | "not_found"
+  | "missing_prefix"
+  | "request_failed"
+  | "unknown";
+
+export interface ObservationTarget {
+  kind: ObservationTargetKind;
+  service_id?: string | null;
+  host?: string | null;
+  ip?: string | null;
+  address_family: AddressFamily;
+  probe_method: string;
+  route_generation?: number | null;
+  auth_generation?: number | null;
+  proves_live_exit: boolean;
+}
+
+export interface EvidenceSourceRecord {
+  source: string;
+  granularity: EvidenceGranularity;
+  origin: EvidenceOrigin;
+  outcome: SourceOutcome;
+  observed_at: string;
+  data_window_days?: number | null;
+  ttl_secs?: number | null;
+  stale: boolean;
+  reason_code?: string | null;
+  summary?: string | null;
+}
+
+export interface EvidenceCoverage {
+  total_sources: number;
+  answered_sources: number;
+  positive_sources: number;
+  negative_sources: number;
+  failed_sources: number;
+  timeout_sources: number;
+  disabled_sources: number;
+  unsupported_sources: number;
+}
+
+export type MergedNetworkType =
+  | "unknown"
+  | "unconfirmed_non_hosting"
+  | "isp_unconfirmed"
+  | "residential"
+  | "hosting"
+  | "conflict";
+
+export interface NetworkTypeVerdict {
+  kind: MergedNetworkType;
+  label: string;
+  conflict: boolean;
+  supporting_sources: string[];
+  coverage: EvidenceCoverage;
+}
+
+export interface ProxyAttributeVerdict {
+  vpn_or_proxy?: boolean | null;
+  tor_exit?: boolean | null;
+  conflict: boolean;
+  supporting_sources: string[];
+  coverage: EvidenceCoverage;
+}
+
+export interface LocationVerdict {
+  observed_country_code?: string | null;
+  registered_country_code?: string | null;
+  registration_differs?: boolean | null;
+  observed_location_conflict: boolean;
+  supporting_sources: string[];
+  coverage: EvidenceCoverage;
+}
+
+export interface ReputationVerdict {
+  has_risk_signal?: boolean | null;
+  dnsbl_hits?: number | null;
+  dnsbl_answered?: number | null;
+  dnsbl_queried?: number | null;
+  proxycheck_risk?: number | null;
+  ipapi_abuser?: boolean | null;
+  abuseipdb_confidence?: number | null;
+  rpki_state?: RpkiValidationState | null;
+  conflict: boolean;
+  supporting_sources: string[];
+  coverage: EvidenceCoverage;
+}
+
+export interface ServiceResponseVerdict {
+  endpoints_total: number;
+  endpoints_reachable: number;
+  cf_challenged?: boolean | null;
+  geo_blocked?: boolean | null;
+  official_indicator?: string | null;
+  exit_observed: boolean;
+  exit_address_family: AddressFamily;
+}
+
+export interface MergedEvidenceVerdict {
+  network_type: NetworkTypeVerdict;
+  proxy_attribute: ProxyAttributeVerdict;
+  location: LocationVerdict;
+  reputation: ReputationVerdict;
+  service_response?: ServiceResponseVerdict | null;
+}
+
+export interface ExitEvidenceSummary {
+  schema_version: number;
+  target: ObservationTarget;
+  sources: EvidenceSourceRecord[];
+  coverage: EvidenceCoverage;
+  verdict: MergedEvidenceVerdict;
+  stale: boolean;
+}
+
+export interface FamilyExitObservation {
+  family: AddressFamily;
+  host: string;
+  path: "proxy" | "direct" | string;
+  outcome: SourceOutcome;
+  ip?: string | null;
+  latency_ms?: number | null;
+  checked_at: string;
+  reason_code?: string | null;
+  geo?: IpGeoSummary | null;
+}
+
+export interface DualStackExitObservation {
+  path: "proxy" | "direct" | string;
+  ipv4?: FamilyExitObservation | null;
+  ipv6?: FamilyExitObservation | null;
+  single_stack_note?: string | null;
+}
+
 export interface ExitSummaryReport {
   proxy_running: boolean;
   mixed_port: number | null;
@@ -651,6 +815,9 @@ export interface ExitSummaryReport {
   cloudflare_colo: string | null;
   split_checks: SplitExitEntry[];
   unique_exit_ips: string[];
+  dual_stack_exit?: DualStackExitObservation | null;
+  proxy_evidence?: ExitEvidenceSummary | null;
+  direct_evidence?: ExitEvidenceSummary | null;
   generated_at: string;
 }
 
@@ -952,6 +1119,7 @@ export interface AiServiceReadiness {
     host: string;
     checked_at: string;
     country_code?: string | null;
+    address_family?: AddressFamily | null;
     error: "timeout" | "unavailable" | "invalid_response" | null;
   } | null;
   score: number;
@@ -976,6 +1144,7 @@ export interface AiServiceReadiness {
   official_status: string | null;
   official_indicator: string | null;
   endpoints: AiEndpointProbe[];
+  exit_evidence?: ExitEvidenceSummary | null;
 }
 
 export interface EnvConsistencyCheck {
@@ -1020,6 +1189,9 @@ export interface AiReadinessReport {
   action_hints: string[];
   services: AiServiceReadiness[];
   env_consistency: EnvConsistencyCheck;
+  exit_evidence?: ExitEvidenceSummary | null;
+  direct_evidence?: ExitEvidenceSummary | null;
+  dual_stack_exit?: DualStackExitObservation | null;
   generated_at: string;
 }
 
@@ -1143,6 +1315,7 @@ export interface IpIntelReport {
   rdap_cidr: string | null;
   rdap_rir: string | null;
   rdap_abuse_email: string | null;
+  exit_evidence?: ExitEvidenceSummary | null;
   generated_at: string;
 }
 
@@ -1194,6 +1367,8 @@ export interface BgpTopologyReport {
   source_name: string;
   prefix: string | null;
   rpki_status: string;
+  rpki_state?: RpkiValidationState | null;
+  rpki_reason?: string | null;
   observed_paths: number;
   upstreams: BgpUpstreamPeer[];
   peers_count: number;
@@ -1229,6 +1404,7 @@ export interface AiServiceDetailReport {
   dnsbl_listed_count: number;
   dnsbl_total_count: number;
   leaks: LeakDiagnosticsReport | null;
+  exit_evidence?: ExitEvidenceSummary | null;
   generated_at: string;
 }
 

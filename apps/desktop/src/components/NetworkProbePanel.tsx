@@ -2,6 +2,14 @@ import { ServiceHealth, useServiceHealth } from "./ServiceHealth";
 import { dimensions } from "../privacyAssessment";
 import { PrivacyCheck } from "./PrivacyCheck";
 import { measuredExit, missingExitReason } from "../serviceExit";
+import {
+  dualStackNoteKey,
+  extractCoverageParts,
+  hasDualStackData,
+  registrationDiffInfo,
+  sourceOutcomeLabelKey,
+  targetKindLabelKey,
+} from "../exitEvidence";
 import { geoHostingLabelKey } from "../ipClassification";
 import { ChainEditor } from "./ChainEditor";
 import { statusLabel, tr, useExperience, useLanguage } from "../interface";
@@ -493,6 +501,60 @@ export const NetworkProbePanel: React.FC<Props> = ({
                 </div>
               </div>
 
+              {hasDualStackData(exitReport.dual_stack_exit) && exitReport.dual_stack_exit && (
+                <div className="hig-card rounded-2xl p-4 text-[12px]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[13px] font-semibold">
+                      {tr("通用双栈出口观测 (IPv4 / IPv6)")}
+                    </span>
+                    {dualStackNoteKey(exitReport.dual_stack_exit.single_stack_note) && (
+                      <span className="rounded-full bg-black/6 px-2 py-0.5 text-[10.5px] text-[var(--ds-text-secondary)] dark:bg-white/10">
+                        {tr(dualStackNoteKey(exitReport.dual_stack_exit.single_stack_note)!)}
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-2.5 grid grid-cols-1 gap-2.5 @min-[560px]:grid-cols-2">
+                    {[
+                      { label: "IPv4", obs: exitReport.dual_stack_exit.ipv4 },
+                      { label: "IPv6", obs: exitReport.dual_stack_exit.ipv6 },
+                    ].map(({ label, obs }) => (
+                      <div
+                        key={label}
+                        className="rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-surface)]/75 p-3"
+                      >
+                        <div className="flex items-center justify-between text-[11px] text-[var(--ds-text-secondary)]">
+                          <span className="font-medium">{label} · {obs?.host ?? "-"}</span>
+                          {obs && (
+                            <span className="mono text-[10px]">
+                              {tr(sourceOutcomeLabelKey(obs.outcome))}
+                              {obs.latency_ms != null ? ` · ${obs.latency_ms} ms` : ""}
+                            </span>
+                          )}
+                        </div>
+                        <div className="mono mt-1 text-[13px] font-semibold">
+                          {obs?.ip ? (
+                            <button
+                              type="button"
+                              onClick={() => jumpToIpIntel(obs.ip!)}
+                              className="hover:text-[var(--ds-accent)] hover:underline"
+                            >
+                              {maskIp(obs.ip, hideIp)}
+                            </button>
+                          ) : (
+                            <span className="text-[var(--ds-text-secondary)]">{tr("未观测")}</span>
+                          )}
+                        </div>
+                        {obs?.geo && (
+                          <div className="mt-0.5 truncate text-[11px] text-[var(--ds-text-secondary)]">
+                            {[obs.geo.country_code, obs.geo.asn, obs.geo.org].filter(Boolean).join(" · ")}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {exitReport.unique_exit_ips.length > 0 && (
                 <div className="hig-card flex flex-wrap items-center gap-2 rounded-2xl px-4 py-3 text-[12px]">
                   <span className="text-[var(--ds-text-secondary)]">{tr("分流出口汇总（点击查情报）：")}</span>
@@ -748,6 +810,41 @@ export const NetworkProbePanel: React.FC<Props> = ({
                       {aiReport.network_breakdown && <div>{tr("路由门禁")} · {aiReport.network_breakdown.gate_waf_score}</div>}
                       {aiReport.network_reasons.map((reason,i) => <div key={i}>{statusLabel(reason)}</div>)}
                     </details>
+                    {(() => {
+                      const cov = extractCoverageParts(aiReport.exit_evidence?.coverage);
+                      const ds = aiReport.dual_stack_exit;
+                      if (!cov && !hasDualStackData(ds) && !aiReport.exit_evidence?.stale) return null;
+                      return (
+                        <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[10.5px] text-[var(--ds-text-secondary)]">
+                          {cov && (
+                            <span className="mono rounded-full bg-black/5 px-2 py-0.5 dark:bg-white/8">
+                              {tr("证据覆盖")}: {tr("已应答 {0}/{1}", cov.answered, cov.total)}
+                              {cov.timeout > 0 ? tr(" · 超时 {0}", cov.timeout) : ""}
+                            </span>
+                          )}
+                          {ds?.ipv4?.ip && (
+                            <span className="mono rounded-full bg-black/5 px-2 py-0.5 dark:bg-white/8">
+                              IPv4 {maskIp(ds.ipv4.ip, hideIp)}
+                            </span>
+                          )}
+                          {ds?.ipv6?.ip && (
+                            <span className="mono rounded-full bg-black/5 px-2 py-0.5 dark:bg-white/8">
+                              IPv6 {maskIp(ds.ipv6.ip, hideIp)}
+                            </span>
+                          )}
+                          {dualStackNoteKey(ds?.single_stack_note) && (
+                            <span className="rounded-full bg-black/5 px-2 py-0.5 dark:bg-white/8">
+                              {tr(dualStackNoteKey(ds?.single_stack_note)!)}
+                            </span>
+                          )}
+                          {aiReport.exit_evidence?.stale && (
+                            <span className="rounded-full bg-[var(--ds-amber)]/15 px-2 py-0.5 text-[var(--ds-amber)]">
+                              {tr("历史证据已过期，仅供参考")}
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
                 </div>
 
@@ -1584,7 +1681,31 @@ export const NetworkProbePanel: React.FC<Props> = ({
                             {tr("Bogon / 保留地址")}
                           </span>
                         )}
+                        {intelReport.exit_evidence && (
+                          <span className="rounded-full bg-black/6 px-2 py-0.5 text-[10px] font-medium text-[var(--ds-text-secondary)] dark:bg-white/10">
+                            {tr(targetKindLabelKey(intelReport.exit_evidence.target.kind))}
+                          </span>
+                        )}
                       </div>
+                      {(() => {
+                        const cov = extractCoverageParts(intelReport.exit_evidence?.coverage);
+                        const regDiff = registrationDiffInfo(intelReport.exit_evidence);
+                        if (!cov && !regDiff) return null;
+                        return (
+                          <div className="mt-1 flex flex-wrap items-center gap-2 text-[10.5px] text-[var(--ds-text-secondary)]">
+                            {cov && (
+                              <span className="mono">
+                                {tr("证据覆盖")}: {tr("已应答 {0}/{1}", cov.answered, cov.total)}
+                              </span>
+                            )}
+                            {regDiff && (
+                              <span>
+                                {tr("部署地 {0} 与注册地 {1} 不同（仅作归属说明，不构成漂移）", regDiff.observed, regDiff.registered)}
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })()}
                       <div className="mt-1 text-[12px] text-[var(--ds-text-secondary)]">
                         {[
                           intelReport.geo?.country,

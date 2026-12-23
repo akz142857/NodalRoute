@@ -51,7 +51,8 @@ impl Drop for RunningGuard {
 }
 
 fn mark_eval_failed(data: &mut OrchestratorData, err: &RouteError) {
-    if let Some(previous) = data.cached_ai_report.take() {
+    if let Some(mut previous) = data.cached_ai_report.take() {
+        previous.mark_evidence_stale();
         data.previous_ai_report = Some(previous);
     }
     data.service_detail_cache.clear();
@@ -146,8 +147,8 @@ impl Orchestrator {
         .await
     }
 
-    /// Capture permissions and route generation under one lock. Never reuse a permission
-    /// granted before a settings change with a newer generation.
+    /// Capture permissions and route/auth generations under one lock. Never reuse a permission
+    /// granted before a settings or credential change with a newer generation.
     pub(super) async fn run_checked_diagnostic<T, C, Fut>(
         &self,
         check: impl FnOnce(&OrchestratorData, Option<u16>) -> RouteResult<C>,
@@ -156,17 +157,35 @@ impl Orchestrator {
     where
         Fut: Future<Output = RouteResult<T>>,
     {
-        let (route, port, context) = {
+        self.run_checked_diagnostic_with_gen(check, |port, ctx, _, _| probe(port, ctx))
+            .await
+    }
+
+    pub(super) async fn run_checked_diagnostic_with_gen<T, C, Fut>(
+        &self,
+        check: impl FnOnce(&OrchestratorData, Option<u16>) -> RouteResult<C>,
+        probe: impl FnOnce(Option<u16>, C, u64, u64) -> Fut,
+    ) -> RouteResult<T>
+    where
+        Fut: Future<Output = RouteResult<T>>,
+    {
+        let (route, auth_generation, port, context) = {
             let data = self.data.read().await;
             let port = self.active_mixed_port_nonblocking();
-            (data.eval_route, port, check(&data, port)?)
+            (
+                data.eval_route,
+                data.intel_auth_generation,
+                port,
+                check(&data, port)?,
+            )
         };
         let result = tokio::select! {
             biased;
             _ = self.route_changed(route) => return Err(route_error()),
-            result = probe(port, context) => result,
+            result = probe(port, context, route, auth_generation) => result,
         };
-        if self.data.read().await.eval_route != route {
+        let data = self.data.read().await;
+        if data.eval_route != route || data.intel_auth_generation != auth_generation {
             return Err(route_error());
         }
         result
@@ -308,13 +327,14 @@ impl Orchestrator {
             let result = if route != data.eval_route || auth_generation != data.intel_auth_generation {
                 Err(route_error())
             } else if let Ok((mut report, path)) = result {
+                report.stamp_evidence_generation(route, auth_generation);
                 let samples = ai_guard::samples(&report, path.as_ref());
                 if let Some(prev) = &data.cached_ai_report {
                     net_probe::scoring::ScoringEngine::with_policy_and_mode(policy, mode)
                         .stabilize_same_ip_report(prev, &mut report);
                 }
                 drop(data);
-                app.record_history_and_run_guard(&report, route, path, samples)
+                app.record_history_and_run_guard(&report, route, auth_generation, path, samples)
                     .await;
                 data = app.data.write().await;
                 if data.eval_route == route && data.intel_auth_generation == auth_generation {
@@ -553,6 +573,83 @@ mod tests {
         drop(reader);
         let _next = app.eval_inflight.lock().await;
         assert!(!app.latest_eval_state().running);
+    }
+
+    #[tokio::test]
+    async fn e06_network_profile_and_auth_changes_block_stale_history_cache_and_mark_previous_stale() {
+        let (_dir, app) = fixture();
+        let mut r = report();
+        r.exit_evidence = Some(core_model::ExitEvidenceSummary {
+            schema_version: core_model::EXIT_EVIDENCE_SCHEMA_VERSION,
+            target: core_model::ObservationTarget {
+                kind: core_model::ObservationTargetKind::DefaultProbe,
+                service_id: None,
+                host: None,
+                ip: Some("203.0.113.12".into()),
+                address_family: core_model::AddressFamily::Ipv4,
+                probe_method: "test".into(),
+                route_generation: Some(0),
+                auth_generation: Some(0),
+                proves_live_exit: true,
+            },
+            sources: vec![],
+            coverage: Default::default(),
+            verdict: core_model::MergedEvidenceVerdict {
+                network_type: core_model::NetworkTypeVerdict {
+                    kind: core_model::MergedNetworkType::Unknown,
+                    label: "类型未知".into(),
+                    conflict: false,
+                    supporting_sources: vec![],
+                    coverage: Default::default(),
+                },
+                proxy_attribute: Default::default(),
+                location: Default::default(),
+                reputation: Default::default(),
+                service_response: None,
+            },
+            stale: false,
+        });
+
+        let (route0, auth0) = {
+            let mut data = app.data.write().await;
+            data.cached_ai_report = Some(r.clone());
+            (data.eval_route, data.intel_auth_generation)
+        };
+
+        // 1) Profile switch invalidates route and marks previous report's evidence stale
+        {
+            let mut data = app.data.write().await;
+            data.snapshot.active_profile_id = Some("profile-b".into());
+            app.publish_locked(&mut data);
+            assert_ne!(data.eval_route, route0);
+            assert!(data.cached_ai_report.is_none());
+            assert!(
+                data.previous_ai_report
+                    .as_ref()
+                    .and_then(|p| p.exit_evidence.as_ref())
+                    .is_some_and(|ev| ev.stale)
+            );
+        }
+
+        // 2) Stale route cannot record history or guard advice
+        app.record_history_and_run_guard(&r, route0, auth0, None, vec![])
+            .await;
+        assert!(app.data.read().await.eval_history.points.is_empty());
+        assert!(app.data.read().await.ai_guard.advice.is_none());
+
+        // 3) Auth generation bump alone blocks stale history/guard write even on matching route
+        let (route1, auth1) = {
+            let data = app.data.read().await;
+            (data.eval_route, data.intel_auth_generation)
+        };
+        {
+            let mut data = app.data.write().await;
+            data.intel_auth_generation = data.intel_auth_generation.wrapping_add(1);
+        }
+        app.record_history_and_run_guard(&r, route1, auth1, None, vec![])
+            .await;
+        assert!(app.data.read().await.eval_history.points.is_empty());
+        assert!(app.data.read().await.ai_guard.advice.is_none());
     }
 
     #[tokio::test]

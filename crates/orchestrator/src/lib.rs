@@ -3269,7 +3269,7 @@ impl Orchestrator {
     }
 
     pub async fn probe_exit_summary(&self) -> RouteResult<core_model::ExitSummaryReport> {
-        self.run_checked_diagnostic(
+        self.run_checked_diagnostic_with_gen(
             |data, port| {
                 data.check_ai_probe(None, port)?;
                 Ok((
@@ -3277,8 +3277,16 @@ impl Orchestrator {
                     data.state.settings.external_intel_enabled,
                 ))
             },
-            |port, (direct, intel)| {
-                net_probe::exit::probe_exit_summary_with_options(port, direct, intel)
+            |port, (direct, intel), route, auth| async move {
+                let mut report =
+                    net_probe::exit::probe_exit_summary_with_options(port, direct, intel).await?;
+                if let Some(ev) = &mut report.proxy_evidence {
+                    ev.stamp_generation(route, auth);
+                }
+                if let Some(ev) = &mut report.direct_evidence {
+                    ev.stamp_generation(route, auth);
+                }
+                Ok(report)
             },
         )
         .await
@@ -3472,9 +3480,16 @@ impl Orchestrator {
         &self,
         query: Option<String>,
     ) -> RouteResult<core_model::IpIntelReport> {
-        self.run_checked_diagnostic(Self::check_external_intel, |port, ()| {
-            net_probe::intel::probe_ip_intel(query.as_deref(), port)
-        })
+        self.run_checked_diagnostic_with_gen(
+            Self::check_external_intel,
+            |port, (), route, auth| async move {
+                let mut report = net_probe::intel::probe_ip_intel(query.as_deref(), port).await?;
+                if let Some(ev) = &mut report.exit_evidence {
+                    ev.stamp_generation(route, auth);
+                }
+                Ok(report)
+            },
+        )
         .await
     }
 
@@ -3785,7 +3800,8 @@ impl Orchestrator {
         guard.consecutive_guard_breaches = 0;
         guard.service_detail_cache.clear();
         // Keep exactly one display-only result, even across a burst of changes.
-        if let Some(report) = guard.cached_ai_report.take() {
+        if let Some(mut report) = guard.cached_ai_report.take() {
+            report.mark_evidence_stale();
             guard.previous_ai_report = Some(report);
         }
         guard.eval_completed_at = None;
@@ -3841,6 +3857,7 @@ impl Orchestrator {
                 guard.local_cache.invalidate();
             }
             let changed = health_changed || prev.routing_mode != guard.snapshot.routing_mode
+                || prev.active_profile_id != guard.snapshot.active_profile_id
                 || prev.system_proxy != guard.snapshot.system_proxy
                 || prev.kernel_ready != guard.snapshot.kernel_ready
                 || (prev.kernel_ready && prev.kernel != guard.snapshot.kernel)

@@ -202,3 +202,19 @@
 - **仅性能平滑与风险复查未确认（E08）**　`stabilize_same_ip_report` 移除旧整分平滑，改为仅在同 IP、同路径、同 `route_generation`/`auth_generation`、同评分版本、同模式、同服务代表主机与地址族且非性能风控状态一致时，对延迟与抖动做 EMA 平滑，并按共享的 `ScoringEngine::service_status` 与 `ScoringEngine::overall_risk_score` 维持与首次计算一致的 `Warning`（`<75`、`cf_challenged` 等不再被旧 `>=70/45` 覆盖为 `Ok`）和四服务均值（不再被改写为含网络的五项最小值）。同 IP 的滥用、黑名单、地理冲突、WAF、保护状态或出口变化立即重算不平滑。同上下文下前次明确命中而本次来源超时/失败时，在 `ReputationVerdict` 标记 `prior_risk_unconfirmed=true` 与 `prior_risk_sources`，清除伪“无风险”状态并在中英文界面展示“上次命中，本次未能确认”，不误报解除，也不跨路径/代次/版本/地址族沿用。
 - **纯传输控制隔离与代次边界（E09、E10）**　`orchestrator/src/evaluation.rs` 保持在性能平滑前提取原始传输样本 `ai_guard::samples`。`ai_guard` 的触发、候选排序、连续计数、阻断/保护门禁与回滚均只消费 `transport_score` 与传输阶段，固定传输下改变信誉、`shadow_score` 或 `prior_risk_unconfirmed` 均不改变控制决策；真实传输故障在满足授权、对照服务与路径验证时仍按原策略触发。`control_epoch` 纳入 `intel_auth_generation`（叠加网络 UUID、证据版本、策略与模式），且失效/失败/清空历史时同步清零 `ai_guard.streak`，确保切换策略、模式、网络、授权与重启均不跨代次累计。
 - **验证与剩余边界**　已执行 Z3 不变量（覆盖去重上限、状态/均值回归、上下文隔离与纯传输模型）、Rust 工作区与 `service-tun-preview` 编译测试、Clippy、桌面端生产构建、前端单测、隐私与工作流检查，以及 Chromium/WebKit 合成桌面冒烟验收。本轮未提前实施 PR 4 的历史明文迁移或托盘数据收窄；模拟验证与本地回环夹具不涵盖 Windows WebView2、系统托盘原生权限、真实运营商双栈/RPKI 与真实网络接管。
+
+### 8.7 PR 4 精简收敛决策与不实施项标记
+
+本轮按投入产出比与实际隐私/安全风险，仅实施 PR 4 中**确有必要**的核心收敛项，其余低收益或超范围设计明确标记为**暂不做 / 不实施**：
+
+- **已实施（必做收敛项）**
+  - **历史去明文 IP 与清除并发隔离（E12）**　[ai_guard.rs](../crates/orchestrator/src/ai_guard.rs) 停止向 `eval_history.json` 写入明文 `exit_ip`（恒为 `None`）；[eval_engine.rs](../crates/orchestrator/src/eval_engine.rs) 在启动加载和定期清理时自动清除历史文件中的旧明文 `exit_ip` 并即时落盘；引入 `eval_history_generation`，确保 `clear_eval_history` 后在途评估无法将清除前的记录写回。
+  - **自动快速评估外发收敛与深度查询缓存/退避（E11）**　[ai.rs](../crates/net-probe/src/ai.rs) 新增 `AiProbeControl::deep_intel_enabled`（默认 `false`），自动/常规快速评估不再主动外发 `proxycheck.io` 与 13 源 DNSBL，仅在用户主动触发服务详情深查或 IP 情报页时执行；[service_detail.rs](../crates/orchestrator/src/service_detail.rs) 将成功缓存 TTL 提升至 15 分钟并增加 60 秒失败退避，结合既有 `OnceCell` 并发合并与路由/授权变更即刻失效，避免重复点击与 429 重试风暴。
+  - **托盘权限与数据脱敏收窄（E13）**　[probe.rs](../crates/core-model/src/probe.rs) 新增 `EvalStateSnapshot::redact_for_tray` / `AiReadinessReport::redact_for_tray`，[main.rs](../apps/desktop/src-tauri/src/main.rs) 对 `tray-popover` 窗口的 `get_eval_state`、`probe_ai_readiness` 及 `nodalroute://eval-state` 事件推送统一脱敏（仅保留掩码 IP、国家码、Colo、分数与链路摘要，剥离直连 IP、PTR、原始服务 IP、完整证据与守护建议）；[offline_ipc.rs](../apps/desktop/src-tauri/src/offline_ipc.rs) 核对托盘禁止调用深度查询与策略修改命令。
+  - **Windows 环境一致性检测补齐（§8.2）**　[net-probe/src/lib.rs](../crates/net-probe/src/lib.rs) 补齐 Windows 下 `detect_local_timezone`（`tzutil /g` + CLDR-to-IANA 映射）与 `detect_local_locale`（`LocaleName` 读取与规范化），并附跨平台映射单测。
+
+- **明确标记不做 / 延后（避免过度设计）**
+  - **不做：跨会话本地哈希历史数据库**　已彻底禁止 `eval_history.json` 落盘明文 IP，当前产品无跨会话漂移回溯界面与多设备同步需求，不再另建带设备密钥轮换与独立版本的哈希历史库。
+  - **暂不做：前端会话漂移下沉至 `orchestrator`**　当前 [serviceExit.ts](../apps/desktop/src/serviceExit.ts) 的会话内漂移检测逻辑简洁、单测完备且不参与控制决策，无多窗口强一致需求前不增加额外 IPC 状态复杂度。
+  - **暂不转正：旁路评分替换正式展示分**　维持 `shadow_score` 旁路对比，待线上/实测对照评审后再单独决定是否切换。
+  - **不做 / 延后：第 6 节远期 P1/P2 项**　地图与区域延迟、自建服务器额外体检扩展暂不排期；邻居枚举、人机流量比例、账号受限概率预测永久不做。

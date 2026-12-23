@@ -445,18 +445,23 @@ impl Orchestrator {
         report: &AiReadinessReport,
         route: u64,
         auth_generation: u64,
+        history_generation: u64,
         path: Option<GuardPath>,
         samples: Vec<ServiceSample>,
     ) {
         let mut data = self.data.write().await;
-        if data.eval_route != route || data.intel_auth_generation != auth_generation {
+        if data.eval_route != route
+            || data.intel_auth_generation != auth_generation
+            || data.eval_history_generation != history_generation
+        {
             return;
         }
         let now = Utc::now();
         let attributed = path.as_ref().filter(|_| samples.iter().any(|s| s.verified));
         let point = EvalHistoryPoint {
             timestamp: report.generated_at.clone(),
-            exit_ip: report.exit_geo.as_ref().map(|g| g.ip.clone()),
+            // E12: Never persist plaintext exit IPs into eval_history.json.
+            exit_ip: None,
             country_code: report
                 .exit_geo
                 .as_ref()

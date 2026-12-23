@@ -1,6 +1,19 @@
 # NodalRoute 深度审查与不变量
 
-最新的[评估刷新、连接连续性与 I31–I40 检查](REVIEW-2026-12-16-EVALUATION.md)以 `c3d20e1` 和本地修复为基线。另见[12 月 15 日的审查、形式化检查和实测](REVIEW-2026-12-15.md)。下方保留早期结果，便于核对不同基线。
+## 流量统计与应用详情 T10–T16
+
+[模型脚本](../scripts/check-invariants.py)按查询分别核对预期反例和修复后的性质。当前数量以 `--summary` 为准。历史章节中的总数对应各自的提交。模型只验证给定假设，实际实现见[验证矩阵](VALIDATION.md)。
+
+| 编号 | 要保持的性质 | 实现与证据 |
+| --- | --- | --- |
+| T10、T11 | 无连接或样本年龄超过 7 秒时速率归零。跨天、重置或归属改变后，下一次有效增量重新计连接。 | [流量模块](../crates/orchestrator/src/traffic_stats.rs)的 LIVE_STALE_AFTER、ingest_at 和 t10_t11_t14 测试。模型使用整数毫秒，生产计时使用单调时钟。 |
+| T12、T13 | 详情共享扫描预算时写回进程归属。迟到的旧写入不能覆盖较新的重置。 | 同模块的 get_traffic_app_detail、disk_write_mu 与 write_seq。模型覆盖时序假设，真实 macOS 进程扫描和写盘取消交错仍需单独观测。 |
+| T14 | 合并到其他应用的记录不继承原应用包路径。 | 同模块的 daily_app_overflow_into_other 测试。 |
+| T15、T16 | 手动刷新在自动请求交错后仍能结束。离开实时页后旧列表失效。 | [应用详情](../apps/desktop/src/components/TrafficAppDetailView.tsx)的手动请求计数和实时快照，配合[模拟回包顺序测试](../scripts/desktop-smoke.py)中的 check_detail_refresh。 |
+
+## 历史审查基线
+
+[评估刷新、连接连续性与 I31–I40 检查](REVIEW-2026-12-16-EVALUATION.md)以 `c3d20e1` 和本地修复为基线。另见[12 月 15 日的审查、形式化检查和实测](REVIEW-2026-12-15.md)。下方保留早期结果，便于核对不同基线。
 
 上一轮审查基线为 `3ded582`。范围覆盖 Tauri 主窗口和菜单栏、IPC、编排与进程生命周期、编译与 Rule Lab、订阅和覆写、macOS 系统代理恢复、TUN 权限边界及本地网络操作。以下结论区分代码可推出的性质、自动化反例和仍需要真机验收的行为。
 

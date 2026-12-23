@@ -1,0 +1,3 @@
+interface:
+  display_name: "Verify Desktop UI"
+  short_description: "Exercise desktop interactions with synthetic IPC"

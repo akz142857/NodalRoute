@@ -1,0 +1,3 @@
+interface:
+  display_name: "Benchmark NodalRoute"
+  short_description: "Compare traffic latency and serialized payloads"

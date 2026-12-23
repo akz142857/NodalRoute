@@ -2,6 +2,7 @@
 
 All network requests are fulfilled from dist or denied. IPC uses synthetic fixtures.
 Pass a directory to retain screenshots for manual review. Set BROWSER=webkit for WebKit.
+NODALROUTE_SMOKE=critical runs the CI subset without the full workspace tour.
 For B5 experiments, set B5_DESKTOP_VARIANT to A, B or C after running compare.mjs.
 """
 import os
@@ -258,6 +259,28 @@ window.__TAURI_INTERNALS__ = {
       }
       case "get_connection_count": return snap.tun_proxy_ready ? 12 : 0;
       case "get_connections": return {connections:[], upload_total:0, download_total:0};
+      case "get_traffic_app_detail": {
+        const live = !window.trafficIdle;
+        if (arg.refresh) await new Promise(resolve => window.finishRefresh = resolve);
+        if (arg.includeConnections && !live) await new Promise(resolve => window.finishLive = resolve);
+        const totals = {upload:700_000,download:3_000_000};
+        return {
+          target:arg.target, range:arg.range, ledger_revision:1, today_date:"2026-12-18",
+          ...totals, today:totals, last_30d:totals, active_days_30d:1, bundle_path:null,
+          proxy_bytes:3_700_000, direct_bytes:0, unattributed_bytes:0, tcp_bytes:3_700_000,
+          udp_bytes:0, connections:12, period_total_bytes:5_000_000, rank:1,
+          live_count:+live, live_proxy_count:+live, live_direct_count:0,
+          live_down_bps:0, live_up_bps:0, live_series:[],
+          daily_30d:[{key:"2026-12-18",...totals}], today_hourly:[],
+          hosts:[], hosts_other:null, outbounds:[], outbounds_other:null,
+          rules:[], rules_other:null, processes:[], processes_other:null,
+          active_connections:arg.includeConnections && live ? [{
+            id:"test", host:"traffic.example", destination_ip:"192.0.2.1", destination_port:"443",
+            network:"tcp", process:"Safari", rule:"", rule_payload:"", chains:["Proxy"],
+            direct:false, ...totals, up_bps:0, down_bps:0, start:"2026-12-18T01:00:00Z"
+          }] : []
+        };
+      }
       case "get_traffic_stats": {
         const range = arg?.range || "today";
         if (!["today", "last_3d", "last_7d", "last_14d", "last_30d", "all"].includes(range)) {
@@ -1894,7 +1917,16 @@ def smoke(page):
     page.evaluate("localStorage.setItem('nodalroute_hide_ip','0'); dispatchEvent(new StorageEvent('storage'))")
     expect(privacy).to_have_attribute("aria-pressed", "false")
     capture("overview")
-    check_scroll(page, page.locator("main > div.overflow-y-auto:visible"), expect_scroll=False)
+    # The local network card extends below the minimum window. Check it is
+    # reachable without horizontal drift and still fits at desktop height.
+    panel = page.locator("main > div.overflow-y-auto:visible")
+    check_scroll(page, panel)
+    panel.evaluate("el => el.scrollTop = el.scrollHeight")
+    expect(panel.get_by_text("本机隐身", exact=True)).to_be_in_viewport()
+    page.set_viewport_size({"width": 1200, "height": 980})
+    expect(panel).to_have_js_property("scrollTop", 0)
+    check_scroll(page, panel, expect_scroll=False)
+    page.set_viewport_size({"width": 880, "height": 600})
     # Automatic kernel selection arrives before the installed-kernel list.
     page.evaluate("publish('snapshot', {...snap, revision:2, active_kernel_id:'background'})")
     expect(download).to_have_count(0)
@@ -2090,7 +2122,13 @@ def smoke(page):
         capture(f"overview-{w}-{h}" if h == 890 else f"overview-{w}")
         bounds = page.locator(".overview-scroll").evaluate("""el => [
           el.scrollWidth-el.clientWidth, el.scrollHeight-el.clientHeight]""")
-        assert bounds == [0, 0], (w, h, bounds)
+        # Only the final local network section may extend below a short viewport.
+        # Keep assessment and protection controls in view at every supported size.
+        local = page.locator('section[aria-labelledby="sec-local-net"]')
+        expect(local).to_be_visible()
+        assert bounds[0] == 0 and bounds[1] <= local.bounding_box()["height"], (w, h, bounds)
+        if h == 1050:
+            assert bounds[1] == 0, (w, h, bounds)
         summary = page.locator(".path-summary")
         top = summary.bounding_box()["y"]
         for expanded in ("true", "false"):
@@ -2514,6 +2552,38 @@ def smoke(page):
     expect(footer).to_be_in_viewport(ratio=1)
 
 
+def check_detail_refresh(page):
+    page.set_viewport_size({"width": 880, "height": 600})
+    page.goto("https://app.test/")
+    page.get_by_role("button", name="流量统计").click()
+    page.get_by_role("button", name="查看 Safari 的流量详情").click()
+    page.evaluate("""publish("snapshot", {...snap, revision:2, kernel_ready:true,
+        kernel:{status:"running",pid:6,started_at:"t",kernel_version:"1.14.9",mixed_port:7890}})""")
+    live = page.get_by_role("tab", name=re.compile("^实时连接"))
+    refresh = page.get_by_role("button", name="立即刷新应用详情")
+    expect(live).to_contain_text("1")
+    # T15: a newer automatic load must not strand an older manual refresh.
+    refresh.click()
+    page.wait_for_function("!!window.finishRefresh")
+    expect(refresh).to_be_disabled()
+    live.click()
+    table = page.locator(".tstats-live-table")
+    expect(table).to_contain_text("traffic.example")
+    page.evaluate("finishRefresh()")
+    expect(refresh).to_be_enabled()
+    # T16: keep the returning live request in flight while inspecting the DOM.
+    page.evaluate("window.trafficIdle = true")
+    live.press("ArrowLeft")
+    expect(page.get_by_role("tab", name="流量分析")).to_be_focused()
+    expect(live).to_contain_text("0")
+    live.click()
+    page.wait_for_function("!!window.finishLive")
+    expect(table).to_be_visible()
+    expect(table.locator("tbody tr")).to_have_count(0)
+    page.evaluate("finishLive()")
+    expect(page.get_by_text("该应用当前暂无活跃连接", exact=True)).to_be_visible()
+
+
 def check_traffic_page(page):
     page.set_viewport_size({"width": 880, "height": 600})
     page.goto("https://app.test/index.html")
@@ -2572,27 +2642,37 @@ def check_traffic_page(page):
 
 
 if __name__ == "__main__":
+    suite = os.environ.get("NODALROUTE_SMOKE", "full")
+    if suite not in ("critical", "full"):
+        raise ValueError("Expected NODALROUTE_SMOKE=critical or full")
+    if not __debug__:
+        raise RuntimeError("Run without Python optimization so assertions are enabled")
     assert (DIST / "index.html").is_file()
     if len(sys.argv) > 1:
         Path(sys.argv[1]).mkdir(exist_ok=True, parents=True)
     with sync_playwright() as pw:
         browser = pw[os.environ.get("BROWSER", "chromium")].launch()
-        context = browser.new_context(viewport={"width": 880, "height": 600})
+        context = browser.new_context(viewport={"width": 880, "height": 600}, service_workers="block")
+        context.route("**/*", serve)
         page = context.new_page()
         page.set_default_timeout(4500)
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
-        page.route("**/*", serve)
         page.add_init_script(MOCK + ACTIVITY)
         try:
-            smoke(page)
+            if suite == "critical":
+                check_service_guard(page, lambda _: None)
+                check_service_routing(page, lambda _: None)
+            else:
+                smoke(page)
+            check_detail_refresh(page)
             check_traffic_page(page)
             check_tailscale_guard(page)
             check_tun_controls(page)
             check_smooth_traffic(page)
             check_traffic_continuity(page)
             assert not errors, errors
-            print("Desktop smoke passed with mocked IPC")
+            print(f"Desktop smoke passed with mocked IPC ({suite}, {browser.browser_type.name})")
         finally:
             if errors:
                 print(errors)

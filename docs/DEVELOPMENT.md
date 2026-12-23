@@ -1,10 +1,10 @@
-# 自用 macOS 网络代理客户端开发方案（NodalRoute）
+# NodalRoute 开发方案与早期 macOS 设计
 
-状态为开发基准方案。技术栈采用 **Tauri 2 + Rust + `sing-box`**，首个目标平台为 Apple Silicon macOS。
+早期方案以 Apple Silicon macOS 为目标。下文保留当时的阶段规划、接口设想和验收目标。当前双平台实现见[架构与功能边界](ARCHITECTURE.md)，开发检查见[验证矩阵](VALIDATION.md)。
 
-## 当前产品优先级
+## 服务路由与后续提案
 
-**优先推进 [Service Routing · 服务路由](SERVICE-ROUTING.md)**。先让用户从不同订阅为各项服务指定固定出口，验证实际路径、失效阻断和全机断线保护的兼容性，再增加可选中转。P0 单节点主流程已完成开发和代码评审，尚未发布。**服务路由与 TUN、Kill Switch 共存默认关闭**。仅 macOS 显式启用 `service-tun-preview` 的验证构建可复用已有保护范围。隔离环境实机验收待完成，暂缓搭建本机虚拟机。参见[验收记录](SERVICE-ROUTING-VALIDATION.md)和[开发顺序](SERVICE-ROUTING.md#9-开发顺序)。
+[服务路由](SERVICE-ROUTING.md)的普通代理单节点出口已随 [1.2.12](releases/1.2.12.md) 发布。**服务路由与 TUN、Kill Switch 共存默认关闭**。仅 macOS 显式启用 `service-tun-preview` 的验证构建可复用已有保护范围。隔离环境实机验收待完成，暂缓搭建本机虚拟机。参见[验收记录](SERVICE-ROUTING-VALIDATION.md)和[开发顺序](SERVICE-ROUTING.md#9-开发顺序)。
 
 **暂缓开发[跨订阅服务出口的显式安全授权](SERVICE-ROUTING-AUTHORIZATION.md)，保留技术研究。** [可行性评审](SERVICE-ROUTING-AUTHORIZATION-REVIEW.md)记录了拨号权限隔离、服务归属和独立撤销方面的缺口。该提案不进入当前排期，不作为 Service Routing P0 的前置条件。现有保护会话不追加例外。
 
@@ -49,7 +49,7 @@
 
 | 组件 | 职责 |
 | --- | --- |
-| **Tauri 窗口与原生托盘** | 薄展示层，通过 `tauri-specta` 强类型 IPC 渲染状态与发送操作。严格区分并独立展示「内核运行态」「系统代理态」「TUN 态」与真实网络连通性 |
+| **Tauri 窗口与原生托盘** | 薄展示层，通过 [TypeScript invoke 封装](../apps/desktop/src/api.ts)与 [Rust 命令注册](../apps/desktop/src-tauri/src/main.rs)渲染状态与发送操作。严格区分并独立展示「内核运行态」「系统代理态」「TUN 态」与真实网络连通性 |
 | **Rust 应用编排层（Single-Writer）** | 串行处理启停、订阅刷新与配置切换指令；维护 `core-model` 类型状态机；统筹回滚事务与系统设置恢复账本 |
 | **配置编译器（`singbox-compiler`）** | 将 Clash YAML / 节点 URI / 原生 `sing-box` JSON 编译为规范 `config.json`；执行全局与单订阅覆写、版本 Schema 适配（如 1.11+ Rule Actions、1.12+ DNS 格式）、语义 Diff 与规则溯源 |
 | **`sing-box` 子进程（`singbox-manager`）** | 执行分流、DNS、代理协议与 `rule_set` 解析；通过 `experimental.clash_api` 提供策略组、测速、连接、规则命中与流量数据 |

@@ -61,3 +61,23 @@ jobs:
           cargo test --locked -p orchestrator --lib --features service-tun-preview
       - name: Verify signed app update and reject tampered packages with a disposable key
         run: python3 -B scripts/update-smoke.py
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+      - name: Check shared instructions, skill entries and Z3 models
+        run: |
+          python3 -m venv target/workflow-env
+          source target/workflow-env/bin/activate
+          python -m pip install --only-binary=:all: -r scripts/requirements-workflow.txt
+          python -B scripts/check-workflow.py
+          python -B scripts/test_workflow.py
+          python -B scripts/check-invariants.py --summary
+      - name: Exercise service guards, TUN controls and traffic with synthetic IPC
+        env:
+          NODALROUTE_SMOKE: critical
+        run: |
+          source target/workflow-env/bin/activate
+          python -m playwright install chromium --only-shell
+          python -B scripts/desktop-smoke.py
+      - name: Measure synthetic traffic and check conservation
+        run: python3 -B scripts/benchmark-traffic.py

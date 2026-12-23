@@ -757,6 +757,8 @@ export interface ReputationVerdict {
   abuseipdb_confidence?: number | null;
   rpki_state?: RpkiValidationState | null;
   conflict: boolean;
+  prior_risk_unconfirmed?: boolean;
+  prior_risk_sources?: string[];
   supporting_sources: string[];
   coverage: EvidenceCoverage;
 }
@@ -1046,6 +1048,27 @@ export interface ScoreBreakdown {
   deductions: string[];
 }
 
+export interface ShadowCategoryPenalty {
+  category: string;
+  applied_penalty: number;
+  cap: number;
+  sources: string[];
+}
+
+export interface ShadowScoreComparison {
+  algorithm_version: string;
+  policy_version: string;
+  scoring_mode?: ScoringProfileMode;
+  legacy_score: number;
+  shadow_score: number;
+  delta: number;
+  ip_purity_score?: number | null;
+  gate_waf_score: number;
+  link_quality_score?: number | null;
+  categories: ShadowCategoryPenalty[];
+  display_only_signals?: string[];
+}
+
 export interface LinkCheck {
   status: "reachable" | "port_unavailable" | "proxy_failed" | "direct_failed" | "both_failed";
   since: string;
@@ -1145,6 +1168,8 @@ export interface AiServiceReadiness {
   official_indicator: string | null;
   endpoints: AiEndpointProbe[];
   exit_evidence?: ExitEvidenceSummary | null;
+  shadow_score?: ShadowScoreComparison | null;
+  smoothed_latency_ms?: number | null;
 }
 
 export interface EnvConsistencyCheck {
@@ -1192,6 +1217,7 @@ export interface AiReadinessReport {
   exit_evidence?: ExitEvidenceSummary | null;
   direct_evidence?: ExitEvidenceSummary | null;
   dual_stack_exit?: DualStackExitObservation | null;
+  shadow_score?: ShadowScoreComparison | null;
   generated_at: string;
 }
 

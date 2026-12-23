@@ -1,8 +1,10 @@
-import { measuredExit, missingExitReason } from "../serviceExit";
+import { measuredExit, missingExitReason, visibleIpScore } from "../serviceExit";
 import {
   addressFamilyLabel,
   extractCoverageParts,
+  hasEvidenceConflict,
   normalizeRpkiState,
+  priorRiskUnconfirmedSources,
   registrationDiffInfo,
   rpkiLabelKey,
   rpkiTone,
@@ -926,7 +928,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
               {svc?.breakdown && (
                 <div className="mt-3 flex flex-wrap items-center justify-center gap-1.5 text-[10px]">
                   <span className="mono rounded-md bg-black/5 px-1.5 py-0.5 text-[var(--ds-text-secondary)] dark:bg-white/8">
-                    IP {exitIp ? svc.breakdown.ip_purity_score : "—"}
+                    IP {visibleIpScore(svc) ?? "—"}
                   </span>
                   <span className="mono rounded-md bg-black/5 px-1.5 py-0.5 text-[var(--ds-text-secondary)] dark:bg-white/8">
                     {tr("门禁 ")}{svc.breakdown.gate_waf_score}
@@ -1052,7 +1054,9 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                 const activeEv = detail?.exit_evidence ?? svc?.exit_evidence ?? null;
                 const cov = extractCoverageParts(activeEv?.coverage);
                 const regDiff = registrationDiffInfo(activeEv);
-                if (!cov && !regDiff && !activeEv?.stale) return null;
+                const priorUnconfirmed = priorRiskUnconfirmedSources(svc?.exit_evidence ?? activeEv);
+                const conflict = hasEvidenceConflict(activeEv) || hasEvidenceConflict(svc?.exit_evidence);
+                if (!cov && !regDiff && !activeEv?.stale && !priorUnconfirmed && !conflict) return null;
                 return (
                   <div className="space-y-1 py-1.5 text-[10.5px] text-[var(--ds-text-secondary)]">
                     {cov && (
@@ -1068,6 +1072,17 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                     {regDiff && (
                       <div className="text-[10px]">
                         {tr("部署地 {0} 与注册地 {1} 不同（仅作归属说明，不构成漂移）", regDiff.observed, regDiff.registered)}
+                      </div>
+                    )}
+                    {priorUnconfirmed && (
+                      <div className="text-[10px] font-medium text-[var(--ds-amber)]">
+                        {tr("上次命中，本次未能确认")}
+                        {priorUnconfirmed.length > 0 ? ` (${priorUnconfirmed.join(", ")})` : ""}
+                      </div>
+                    )}
+                    {conflict && (
+                      <div className="text-[10px] text-[var(--ds-amber)]">
+                        {tr("多源结论存在分歧，请核对下方来源")}
                       </div>
                     )}
                     {activeEv?.stale && (

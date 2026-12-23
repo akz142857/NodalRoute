@@ -263,6 +263,57 @@ def check_activity(page, capture):
             expect(root.get_by_text("没有该服务的独立出口样本", exact=True).first).to_be_visible()
             expect(root.get_by_text("Claude 出口 IP 安全检测", exact=True)).to_have_count(0)
             check("ai-detail")
+            # E08 synthetic IPC: prior confirmed hit whose recheck timed out shows
+            # "上次命中，本次未能确认", hides IP score (IP —), and displays conflict notice.
+            page.evaluate("""() => {
+              const at = new Date().toISOString();
+              const cov = {total_sources:2,answered_sources:0,positive_sources:0,negative_sources:0,failed_sources:1,timeout_sources:1,disabled_sources:1,unsupported_sources:0};
+              const ev = {
+                schema_version:1, stale:false,
+                target:{kind:"service_host",service_id:"claude",host:"claude.ai",ip:"198.51.100.7",address_family:"ipv4",probe_method:"service_cf_trace",route_generation:1,auth_generation:1,proves_live_exit:true},
+                sources:[{source:"dnsbl",granularity:"ip",origin:"provider",outcome:"timeout",observed_at:at,stale:false,reason_code:"timeout"}],
+                coverage:cov,
+                verdict:{
+                  network_type:{kind:"unknown",label:"类型未知",conflict:false,supporting_sources:[],coverage:cov},
+                  proxy_attribute:{conflict:false,supporting_sources:[],coverage:cov},
+                  location:{observed_country_code:"US",observed_location_conflict:true,supporting_sources:[],coverage:cov},
+                  reputation:{has_risk_signal:null,prior_risk_unconfirmed:true,prior_risk_sources:["dnsbl"],conflict:false,supporting_sources:[],coverage:cov}
+                }
+              };
+              publish("eval-state", {
+                route:1, revision:15, running:false, interval_mins:5, engine_version:"v3.1",
+                report:{
+                  generated_at:at, via_proxy:true, scoring_version:"v3.1",
+                  network_score:85, claude_score:80, gpt_score:80, gemini_score:80, antigravity_score:80,
+                  risk_score:80, risk_label:"良好", risk_reasons:[],
+                  avg_latency_ms:210, jitter_ms:20, cloudflare_colo:"SFO",
+                  dnsbl_hits:0, dnsbl_total:0, tor_exit:false,
+                  exit_geo:{ip:"198.51.100.7",country:"US",country_code:"US",is_hosting:null,is_proxy:null,source:"ipwho.is"},
+                  network_breakdown:{ip_purity_score:100,gate_waf_score:100,link_quality_score:100,deductions:[]},
+                  network_reasons:["上次命中，本次未能确认"], evidence_items:[], action_hints:[],
+                  env_consistency:{notes:[]},
+                  exit_evidence:{...ev, target:{...ev.target, kind:"default_probe", service_id:null, host:"www.cloudflare.com", probe_method:"ai_eval_default_proxy"}},
+                  services:[{
+                    id:"claude", name:"Claude · Code", score:80, score_label:"良好",
+                    exit_trace:{host:"claude.ai", checked_at:at, country_code:"US", address_family:"ipv4", error:null},
+                    exit_ip:"198.51.100.7", exit_country_code:"US", exit_colo:"SFO",
+                    ip_type:"类型未知", risk_source_score:null, subnet_devices:null, cf_challenged:false,
+                    dnsbl_hits:0, dnsbl_total:0, tor_exit:false, ptr_hostname:null,
+                    evidence_items:[], score_reasons:["上次命中，本次未能确认"],
+                    breakdown:{ip_purity_score:100, gate_waf_score:100, link_quality_score:100, deductions:[]},
+                    region_supported:true, region_note:"US", status:"warning",
+                    official_status:null, official_indicator:null, endpoints:[], exit_evidence:ev
+                  }]
+                }
+              });
+            }""")
+            expect(root.get_by_text("上次命中，本次未能确认", exact=False).first).to_be_visible()
+            expect(root.get_by_text("多源结论存在分歧，请核对下方来源", exact=True)).to_be_visible()
+            expect(root.get_by_text("IP —", exact=True)).to_be_visible()
+            root.get_by_role("button", name="返回", exact=True).click()
+            expect(root.get_by_text("上次命中，本次未能确认 (dnsbl)", exact=True)).to_be_visible()
+            expect(root.get_by_text("多源结论存在分歧，请核对下方来源", exact=True)).to_be_visible()
+            expect(root.get_by_text("IP —", exact=True).first).to_be_visible()
         if section=="intel":
             root.get_by_label("查询 IP、域名或 ASN").fill("example.org")
             root.get_by_role("button",name="RDAP / WHOIS").click()

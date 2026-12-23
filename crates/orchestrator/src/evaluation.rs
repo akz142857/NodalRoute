@@ -57,6 +57,7 @@ fn mark_eval_failed(data: &mut OrchestratorData, err: &RouteError) {
     }
     data.service_detail_cache.clear();
     data.ai_guard.advice = None;
+    data.ai_guard.streak = None;
     data.consecutive_guard_breaches = 0;
     data.last_eval_error = Some(err.message.clone());
 }
@@ -516,6 +517,50 @@ mod tests {
             })
             .await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn e10_policy_rejection_preserves_custom_weights_and_current_epoch() {
+        use core_model::ScoringProfileMode::{AiRiskFirst, Balanced, LowLatencyDev};
+        let (_dir, app) = fixture();
+        let mut policy = core_model::ScoringPolicy::builtin_v3();
+        policy.version = "v3.1".into();
+        policy.jitter_max_penalty = 19;
+        app.update_scoring_policy_json(serde_json::to_string(&policy).unwrap())
+            .await
+            .unwrap();
+        let path = app.data.read().await.paths.scoring_policy_file.clone();
+        let saved = std::fs::read(&path).unwrap();
+        policy.version = "v99.0".into();
+        for mode in [AiRiskFirst, LowLatencyDev, Balanced] {
+            let before = app.data.read().await.eval_route;
+            app.set_scoring_profile_mode(mode).await.unwrap();
+            let current = app.data.read().await.eval_route;
+            assert_ne!(before, current);
+            let result = app
+                .update_scoring_policy_json(serde_json::to_string(&policy).unwrap())
+                .await;
+            assert!(result.is_err());
+            assert_eq!(app.data.read().await.eval_route, current);
+            assert_eq!(app.get_scoring_policy().await.policy.jitter_max_penalty, 19);
+            assert_eq!(app.get_scoring_policy().await.policy.version, "v3.1");
+            assert_eq!(std::fs::read(&path).unwrap(), saved);
+        }
+    }
+
+    #[tokio::test]
+    async fn e10_policy_requires_explicit_version_and_bounded_penalties() {
+        let (_dir, app) = fixture();
+        assert!(app.update_scoring_policy_json("{}".into()).await.is_err());
+        let policy = serde_json::to_value(core_model::ScoringPolicy::builtin_v3()).unwrap();
+        for key in policy.as_object().unwrap().keys().filter(|k| k.ends_with("_penalty")) {
+            for invalid in [-1, 101] {
+                let mut input = policy.clone();
+                input[key] = invalid.into();
+                assert!(app.update_scoring_policy_json(input.to_string()).await.is_err(), "{key}");
+            }
+        }
+        assert_eq!(app.get_scoring_policy().await.source, "builtin");
     }
 
     #[tokio::test]

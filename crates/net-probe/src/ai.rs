@@ -1073,21 +1073,71 @@ pub async fn probe_ai_readiness_with_control(
     };
     let jitter_ms = cf_default.as_ref().and_then(|c| c.jitter_ms);
 
+    let generated_at = Utc::now().to_rfc3339();
     let default_trace = cf_default
         .as_ref()
         .filter(|c| default_ip.is_none() || Some(&c.ip) == default_ip.as_ref());
-    let (network_score, network_label, network_breakdown, network_reasons, net_evidence) =
-        evaluate_network_score(
-            &engine,
-            proxy_port.is_some(),
-            exit_geo.as_ref(),
-            direct_exit.as_ref(),
-            default_trace,
-            avg_latency_ms,
-            jitter_ms,
-            default_bundle,
-            &services,
-        );
+    let default_extra_hosting = exit_geo
+        .as_ref()
+        .is_some_and(|g| engine.matches_extra_hosting_keyword(g.asn.as_deref(), g.org.as_deref()));
+    let default_evidence_ip = default_ip
+        .clone()
+        .or_else(|| default_trace.map(|t| t.ip.clone()));
+    let exit_evidence = Some(build_exit_evidence(
+        ObservationTarget {
+            kind: ObservationTargetKind::DefaultProbe,
+            service_id: None,
+            host: default_trace.map(|_| "www.cloudflare.com".to_string()),
+            ip: default_evidence_ip.clone(),
+            address_family: default_evidence_ip
+                .as_deref()
+                .map(AddressFamily::from_ip_str)
+                .unwrap_or_default(),
+            probe_method: if proxy_port.is_some() {
+                "ai_eval_default_proxy".into()
+            } else {
+                "ai_eval_default_direct".into()
+            },
+            route_generation: None,
+            auth_generation: None,
+            proves_live_exit: default_evidence_ip.is_some(),
+        },
+        &generated_at,
+        exit_geo.as_ref(),
+        (exit_geo_outcome, exit_geo_reason.clone()),
+        default_trace.map(|t| {
+            SourceObservation::value(
+                "cf_trace",
+                TraceSignal {
+                    country_code: t.loc.clone(),
+                    colo: t.colo.clone(),
+                },
+            )
+        }),
+        default_bundle,
+        default_extra_hosting,
+        None,
+    ));
+
+    let (
+        network_score,
+        network_label,
+        network_breakdown,
+        network_reasons,
+        net_evidence,
+        network_shadow,
+    ) = evaluate_network_score(
+        &engine,
+        proxy_port.is_some(),
+        exit_geo.as_ref(),
+        direct_exit.as_ref(),
+        default_trace,
+        avg_latency_ms,
+        jitter_ms,
+        default_bundle,
+        &services,
+        exit_evidence.as_ref(),
+    );
 
     // Build actionable network strengthening hints driven strictly by observed real evidence
     let mut action_hints = Vec::new();
@@ -1132,11 +1182,12 @@ pub async fn probe_ai_readiness_with_control(
         ));
     }
 
-    let risk_score = ((u16::from(claude_score)
-        + u16::from(gpt_score)
-        + u16::from(gemini_score)
-        + u16::from(antigravity_score))
-        / 4) as u8;
+    let risk_score = ScoringEngine::overall_risk_score(
+        claude_score,
+        gpt_score,
+        gemini_score,
+        antigravity_score,
+    );
     let risk_label = ScoringEngine::tier_label(risk_score, "核心 AI 环境");
     let mut risk_reasons = Vec::new();
     for s in &services {
@@ -1144,49 +1195,6 @@ pub async fn probe_ai_readiness_with_control(
             risk_reasons.push(format!("{}: {}", s.name, first));
         }
     }
-
-    let generated_at = Utc::now().to_rfc3339();
-    let default_extra_hosting = exit_geo
-        .as_ref()
-        .is_some_and(|g| engine.matches_extra_hosting_keyword(g.asn.as_deref(), g.org.as_deref()));
-    let default_evidence_ip = default_ip
-        .clone()
-        .or_else(|| default_trace.map(|t| t.ip.clone()));
-    let exit_evidence = Some(build_exit_evidence(
-        ObservationTarget {
-            kind: ObservationTargetKind::DefaultProbe,
-            service_id: None,
-            host: default_trace.map(|_| "www.cloudflare.com".to_string()),
-            ip: default_evidence_ip.clone(),
-            address_family: default_evidence_ip
-                .as_deref()
-                .map(AddressFamily::from_ip_str)
-                .unwrap_or_default(),
-            probe_method: if proxy_port.is_some() {
-                "ai_eval_default_proxy".into()
-            } else {
-                "ai_eval_default_direct".into()
-            },
-            route_generation: None,
-            auth_generation: None,
-            proves_live_exit: default_evidence_ip.is_some(),
-        },
-        &generated_at,
-        exit_geo.as_ref(),
-        (exit_geo_outcome, exit_geo_reason.clone()),
-        default_trace.map(|t| {
-            SourceObservation::value(
-                "cf_trace",
-                TraceSignal {
-                    country_code: t.loc.clone(),
-                    colo: t.colo.clone(),
-                },
-            )
-        }),
-        default_bundle,
-        default_extra_hosting,
-        None,
-    ));
 
     let direct_evidence = Some(merge_exit_evidence(&EvidenceMergeInput {
         target: ObservationTarget {
@@ -1269,6 +1277,7 @@ pub async fn probe_ai_readiness_with_control(
         exit_evidence,
         direct_evidence,
         dual_stack_exit,
+        shadow_score: Some(network_shadow),
         generated_at,
     })
 }
@@ -1389,7 +1398,15 @@ fn evaluate_network_score(
     jitter_ms: Option<u64>,
     bundle: &IpThreatBundle,
     services: &[AiServiceReadiness],
-) -> (u8, String, ScoreBreakdown, Vec<String>, Vec<EvidenceItem>) {
+    exit_evidence: Option<&core_model::ExitEvidenceSummary>,
+) -> (
+    u8,
+    String,
+    ScoreBreakdown,
+    Vec<String>,
+    Vec<EvidenceItem>,
+    core_model::ShadowScoreComparison,
+) {
     let mut evidence: Vec<EvidenceItem> = Vec::new();
 
     if let Some(ref pc) = bundle.proxycheck {
@@ -1547,7 +1564,7 @@ fn evaluate_network_score(
         .is_some_and(|g| engine.matches_extra_hosting_keyword(g.asn.as_deref(), g.org.as_deref()));
     let net_classification = classify_ip_signals(exit_geo, bundle, net_extra_hosting);
 
-    let outcome = engine.score_network(&NetworkScoreInput {
+    let score_input = NetworkScoreInput {
         via_proxy,
         proxycheck_risk: bundle
             .proxycheck
@@ -1572,7 +1589,9 @@ fn evaluate_network_score(
         cf_trace_ok: cf_trace.is_some(),
         failed_endpoints: total_eps.saturating_sub(ok_eps),
         total_endpoints: total_eps,
-    });
+    };
+    let outcome = engine.score_network(&score_input);
+    let shadow = engine.score_network_shadow(&score_input, exit_evidence, outcome.score);
 
     (
         outcome.score,
@@ -1580,6 +1599,7 @@ fn evaluate_network_score(
         outcome.breakdown,
         outcome.reasons,
         evidence,
+        shadow,
     )
 }
 
@@ -1835,7 +1855,7 @@ fn build_ai_service_with_geo_status(
         .map(|s| s.indicator != "none" && s.indicator != "unknown")
         .unwrap_or(false);
 
-    let outcome = engine.score_service(&ServiceScoreInput {
+    let score_input = ServiceScoreInput {
         service_id: id,
         service_name: name,
         any_geo_blocked,
@@ -1856,18 +1876,21 @@ fn build_ai_service_with_geo_status(
         avg_reachable_latency_ms,
         official_degraded,
         official_desc: official.map(|s| s.description.as_str()),
-    });
+    };
+    let outcome = engine.score_service(&score_input);
 
     let final_score = outcome.score;
     let any_ok = endpoints.iter().any(|e| e.reachable);
     let all_ok = endpoints.iter().all(|e| e.reachable);
-    let status = if region_supported == Some(false) || any_geo_blocked || !any_ok || final_score < 50 {
-        CheckStatus::Error
-    } else if !all_ok || cf_challenged || official_degraded || region_supported.is_none() || final_score < 75 {
-        CheckStatus::Warning
-    } else {
-        CheckStatus::Ok
-    };
+    let status = ScoringEngine::service_status(
+        region_supported,
+        any_geo_blocked,
+        any_ok,
+        all_ok,
+        cf_challenged,
+        official_degraded,
+        final_score,
+    );
 
     let observed_at = observation
         .map(|o| o.source.checked_at.clone())
@@ -1936,6 +1959,11 @@ fn build_ai_service_with_geo_status(
             official_indicator: official.map(|s| s.indicator.clone()),
         }),
     ));
+    let shadow_score = Some(engine.score_service_shadow(
+        &score_input,
+        exit_evidence.as_ref(),
+        final_score,
+    ));
 
     AiServiceReadiness {
         id: id.to_string(),
@@ -1964,6 +1992,8 @@ fn build_ai_service_with_geo_status(
         official_indicator: official.map(|s| s.indicator.clone()),
         endpoints,
         exit_evidence,
+        shadow_score,
+        smoothed_latency_ms: None,
     }
 }
 
@@ -2379,130 +2409,196 @@ mod tests {
     }
 
     #[test]
-    fn same_ip_stabilizer_dampens_wobble_without_hiding_real_changes() {
-        let make_report = |ip: &str, net: u8, claude: u8, challenged: bool| AiReadinessReport {
-            scoring_version: SCORING_ENGINE_VERSION.to_string(),
-            scoring_mode: ScoringProfileMode::Balanced,
-            via_proxy: true,
-            network_score: net,
-            network_label: ScoringEngine::tier_label(net, "网络链路"),
-            network_breakdown: None,
-            network_reasons: Vec::new(),
-            claude_score: claude,
-            gpt_score: claude,
-            gemini_score: claude,
-            antigravity_score: claude,
-            exit_geo: Some(IpGeoSummary {
-                ip: ip.into(),
-                country: Some("Singapore".into()),
-                country_code: Some("SG".into()),
-                region: None,
-                city: None,
-                asn: None,
-                org: None,
-                timezone: None,
-                is_hosting: Some(true),
-                is_proxy: Some(false),
-                source: "test".into(),
-            }),
-            direct_exit: None,
-            cloudflare_colo: Some("SIN".into()),
-            avg_latency_ms: Some(900),
-            jitter_ms: Some(40),
-            ptr_hostname: None,
-            proxycheck_risk: Some(33),
-            proxycheck_type: Some("Hosting".into()),
-            subnet_devices: None,
-            ipapi_abuser: None,
-            abuseipdb_confidence: None,
-            dnsbl_hits: 0,
-            dnsbl_total: 13,
-            tor_exit: false,
-            evidence_items: Vec::new(),
-            action_hints: Vec::new(),
-            risk_score: claude,
-            risk_label: String::new(),
-            risk_reasons: Vec::new(),
-            env_consistency: EnvConsistencyCheck {
-                local_timezone: None,
-                exit_timezone: None,
-                timezone_match: None,
-                local_locale: None,
-                exit_country_code: Some("SG".into()),
-                notes: Vec::new(),
-            },
-            services: vec![AiServiceReadiness {
-                id: "claude".into(),
-                name: "Claude".into(),
-                score: claude,
-                score_label: String::new(),
-                breakdown: None,
-                exit_trace: Some(ServiceExitTrace {
-                    host: "claude.ai".into(),
-                    country_code: Some("SG".into()),
-                    address_family: Some(AddressFamily::Ipv4),
-                    checked_at: Utc::now().to_rfc3339(),
-                    error: None,
+    fn same_ip_stabilizer_dampens_rtt_wobble_without_hiding_risk_or_regressing_status() {
+        let engine = ScoringEngine::default();
+        let make_report = |ip: &str,
+                           latency_ms: u64,
+                           jitter_ms: u64,
+                           challenged: bool,
+                           abuser: Option<bool>|
+         -> AiReadinessReport {
+            let p = engine.effective_policy();
+            let net_lat_pen = engine.smooth_latency_penalty(latency_ms, p.network_latency_max_penalty);
+            let net_jit_pen = engine.smooth_jitter_penalty_with_max(jitter_ms, p.jitter_max_penalty);
+            let svc_lat_pen = engine.smooth_latency_penalty(latency_ms, p.service_latency_max_penalty);
+            let abuse_pen = if abuser == Some(true) { 20 } else { 0 };
+            let net_score = (100 - 14 - abuse_pen - net_lat_pen - net_jit_pen).clamp(0, 100) as u8;
+            let waf_pen = if challenged { p.cf_waf_challenge_penalty } else { 0 };
+            let claude_score = (100 - p.claude_hosting_penalty - waf_pen - svc_lat_pen).clamp(0, 100) as u8;
+            let claude_status = ScoringEngine::service_status(
+                Some(true),
+                false,
+                true,
+                true,
+                challenged,
+                false,
+                claude_score,
+            );
+            let risk_score = ScoringEngine::overall_risk_score(claude_score, 90, 88, 92);
+            AiReadinessReport {
+                scoring_version: SCORING_ENGINE_VERSION.to_string(),
+                scoring_mode: ScoringProfileMode::Balanced,
+                via_proxy: true,
+                network_score: net_score,
+                network_label: ScoringEngine::tier_label(net_score, "网络链路"),
+                network_breakdown: Some(ScoreBreakdown {
+                    ip_purity_score: (100 - 14 - abuse_pen) as u8,
+                    gate_waf_score: 100,
+                    link_quality_score: (100 - net_lat_pen - net_jit_pen) as u8,
+                    deductions: vec![],
                 }),
-                exit_ip: Some(ip.into()),
-                exit_country_code: Some("SG".into()),
-                exit_colo: Some("SIN".into()),
-                ip_type: "机房".into(),
-                cf_challenged: challenged,
+                network_reasons: Vec::new(),
+                claude_score,
+                gpt_score: 90,
+                gemini_score: 88,
+                antigravity_score: 92,
+                exit_geo: Some(IpGeoSummary {
+                    ip: ip.into(),
+                    country: Some("Singapore".into()),
+                    country_code: Some("SG".into()),
+                    region: None,
+                    city: None,
+                    asn: None,
+                    org: None,
+                    timezone: None,
+                    is_hosting: Some(true),
+                    is_proxy: Some(false),
+                    source: "test".into(),
+                }),
+                direct_exit: None,
+                cloudflare_colo: Some("SIN".into()),
+                avg_latency_ms: Some(latency_ms),
+                jitter_ms: Some(jitter_ms),
                 ptr_hostname: None,
-                risk_source_score: Some(33),
+                proxycheck_risk: None,
+                proxycheck_type: Some("Hosting".into()),
                 subnet_devices: None,
+                ipapi_abuser: abuser,
+                abuseipdb_confidence: None,
                 dnsbl_hits: 0,
                 dnsbl_total: 13,
                 tor_exit: false,
                 evidence_items: Vec::new(),
-                score_reasons: Vec::new(),
-                region_supported: Some(true),
-                region_note: String::new(),
-                status: CheckStatus::Warning,
-                official_status: None,
-                official_indicator: None,
-                endpoints: vec![AiEndpointProbe {
-                    name: "Claude Web".into(),
-                    host: "claude.ai".into(),
-                    reachable: true,
-                    status_code: Some(200),
-                    latency_ms: Some(900),
-                    cf_mitigated: None,
-                    geo_blocked: false,
-                    error: None,
+                action_hints: Vec::new(),
+                risk_score,
+                risk_label: ScoringEngine::tier_label(risk_score, "核心 AI 环境"),
+                risk_reasons: Vec::new(),
+                env_consistency: EnvConsistencyCheck {
+                    local_timezone: None,
+                    exit_timezone: None,
+                    timezone_match: None,
+                    local_locale: None,
+                    exit_country_code: Some("SG".into()),
+                    notes: Vec::new(),
+                },
+                services: vec![AiServiceReadiness {
+                    id: "claude".into(),
+                    name: "Claude".into(),
+                    score: claude_score,
+                    score_label: ScoringEngine::tier_label(claude_score, "Claude"),
+                    breakdown: Some(ScoreBreakdown {
+                        ip_purity_score: (100 - p.claude_hosting_penalty) as u8,
+                        gate_waf_score: (100 - waf_pen) as u8,
+                        link_quality_score: (100 - svc_lat_pen) as u8,
+                        deductions: vec![],
+                    }),
+                    exit_trace: Some(ServiceExitTrace {
+                        host: "claude.ai".into(),
+                        country_code: Some("SG".into()),
+                        address_family: Some(AddressFamily::Ipv4),
+                        checked_at: Utc::now().to_rfc3339(),
+                        error: None,
+                    }),
+                    exit_ip: Some(ip.into()),
+                    exit_country_code: Some("SG".into()),
+                    exit_colo: Some("SIN".into()),
+                    ip_type: "机房 / 数据中心".into(),
+                    cf_challenged: challenged,
+                    ptr_hostname: None,
+                    risk_source_score: None,
+                    subnet_devices: None,
+                    dnsbl_hits: 0,
+                    dnsbl_total: 13,
+                    tor_exit: false,
+                    evidence_items: Vec::new(),
+                    score_reasons: Vec::new(),
+                    region_supported: Some(true),
+                    region_note: String::new(),
+                    status: claude_status,
+                    official_status: None,
+                    official_indicator: None,
+                    endpoints: vec![AiEndpointProbe {
+                        name: "Claude Web".into(),
+                        host: "claude.ai".into(),
+                        reachable: true,
+                        status_code: Some(200),
+                        latency_ms: Some(latency_ms),
+                        cf_mitigated: challenged.then(|| "challenge".into()),
+                        geo_blocked: false,
+                        error: None,
+                    }],
+                    exit_evidence: None,
+                    shadow_score: None,
+                    smoothed_latency_ms: None,
                 }],
                 exit_evidence: None,
-            }],
-            exit_evidence: None,
-            direct_evidence: None,
-            dual_stack_exit: None,
-            generated_at: String::new(),
+                direct_evidence: None,
+                dual_stack_exit: None,
+                shadow_score: None,
+                generated_at: String::new(),
+            }
         };
 
-        // 1) Same IP + identical security state -> small RTT wobble is smoothly damped
-        let prev = make_report("149.28.155.247", 54, 52, true);
-        let mut curr = make_report("149.28.155.247", 50, 48, true);
+        // 1) Same IP + identical security state -> ONLY RTT/jitter wobble is smoothed;
+        //    Warning status (<75 or cf_challenged) and 4-service mean risk_score are preserved.
+        let prev = make_report("149.28.155.247", 400, 40, false, Some(false));
+        let mut curr = make_report("149.28.155.247", 2200, 260, false, Some(false));
+        let raw_net = curr.network_score;
+        let raw_claude = curr.claude_score;
+        assert_eq!(curr.services[0].status, CheckStatus::Warning); // score 70 < 75 => Warning
         stabilize_same_ip_report(&prev, &mut curr);
-        assert_eq!(curr.network_score, 51);
-        assert_eq!(curr.claude_score, 49);
+        assert!(curr.avg_latency_ms.unwrap() < 2200 && curr.avg_latency_ms.unwrap() > 400);
+        assert!(curr.jitter_ms.unwrap() < 260 && curr.jitter_ms.unwrap() > 40);
+        assert!(curr.network_score > raw_net);
+        assert!(curr.claude_score > raw_claude);
+        // Score is 74 (< 75) -> must remain Warning (NOT overwritten to Ok by old >=70 bug)
+        assert_eq!(curr.services[0].score, 74);
+        assert_eq!(curr.services[0].status, CheckStatus::Warning);
+        // risk_score must remain the 4-service mean, never 5-way min with network_score
+        assert_eq!(
+            curr.risk_score,
+            ScoringEngine::overall_risk_score(curr.claude_score, 90, 88, 92)
+        );
+        // IP purity & gate subscores are never altered by performance smoothing
+        assert_eq!(curr.services[0].breakdown.as_ref().unwrap().ip_purity_score, 80);
+        assert_eq!(curr.services[0].breakdown.as_ref().unwrap().gate_waf_score, 100);
 
+        // 2) Missing exit_trace on previous report prevents service smoothing
         let mut legacy = prev.clone();
         legacy.services[0].exit_trace = None;
-        let mut fresh = make_report("149.28.155.247", 50, 48, true);
+        let mut fresh = make_report("149.28.155.247", 2200, 260, false, Some(false));
+        let expected_fresh_claude = fresh.claude_score;
         stabilize_same_ip_report(&legacy, &mut fresh);
-        assert_eq!(fresh.claude_score, 48);
+        assert_eq!(fresh.claude_score, expected_fresh_claude);
 
-        // 2) Different exit IP (node switched) -> NO smoothing, reflects new IP immediately
-        let mut switched = make_report("73.15.20.1", 96, 98, false);
+        // 3) Different exit IP (node switched) -> NO smoothing, reflects new IP immediately
+        let mut switched = make_report("73.15.20.1", 2200, 260, false, Some(false));
+        let expected_switched = (switched.network_score, switched.claude_score);
         stabilize_same_ip_report(&prev, &mut switched);
-        assert_eq!(switched.network_score, 96);
-        assert_eq!(switched.claude_score, 98);
+        assert_eq!((switched.network_score, switched.claude_score), expected_switched);
 
-        // 3) Same IP but WAF challenge newly disappeared -> NO smoothing on Claude
-        let mut waf_changed = make_report("149.28.155.247", 54, 70, false);
+        // 4) Same IP but new ipapi_abuser flag -> NO smoothing, immediate reflection
+        let mut abused = make_report("149.28.155.247", 2200, 260, false, Some(true));
+        let expected_abused_net = abused.network_score;
+        stabilize_same_ip_report(&prev, &mut abused);
+        assert_eq!(abused.network_score, expected_abused_net);
+        assert_eq!(abused.avg_latency_ms, Some(2200));
+
+        // 5) Same IP but WAF challenge newly appeared -> NO smoothing on Claude
+        let mut waf_changed = make_report("149.28.155.247", 2200, 260, true, Some(false));
+        let expected_waf_claude = waf_changed.claude_score;
         stabilize_same_ip_report(&prev, &mut waf_changed);
-        assert_eq!(waf_changed.claude_score, 70);
+        assert_eq!(waf_changed.claude_score, expected_waf_claude);
     }
 
     #[test]

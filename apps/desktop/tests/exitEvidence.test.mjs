@@ -8,7 +8,9 @@ import {
   addressFamilyLabel,
   dualStackNoteKey,
   extractCoverageParts,
+  hasEvidenceConflict,
   normalizeRpkiState,
+  priorRiskUnconfirmedSources,
   registrationDiffInfo,
   rpkiLabelKey,
   rpkiTone,
@@ -90,5 +92,38 @@ test("E04/E05/E10 helpers preserve target isolation, single-stack neutrality, re
   // Legacy reports without exit_evidence return null cleanly
   assert.equal(extractCoverageParts(undefined), null);
   assert.equal(registrationDiffInfo(null), null);
+  assert.equal(priorRiskUnconfirmedSources(null), null);
+  assert.equal(hasEvidenceConflict(null), false);
   assert.equal(measuredExit({ id: "gemini", exit_ip: "1.1.1.1", exit_trace: null }), null);
+
+  // E08 prior risk unconfirmed and cross-source conflict helpers
+  const baseEv = {
+    schema_version: 1,
+    target: { kind: "service_host", address_family: "ipv4", probe_method: "test", proves_live_exit: true },
+    sources: [],
+    coverage: {
+      total_sources: 2, answered_sources: 0, positive_sources: 0, negative_sources: 0,
+      failed_sources: 1, timeout_sources: 1, disabled_sources: 1, unsupported_sources: 0,
+    },
+    verdict: {
+      network_type: { kind: "unknown", label: "类型未知", conflict: false, supporting_sources: [], coverage: { total_sources: 0, answered_sources: 0, positive_sources: 0, negative_sources: 0, failed_sources: 0, timeout_sources: 0, disabled_sources: 0, unsupported_sources: 0 } },
+      proxy_attribute: { conflict: false, supporting_sources: [], coverage: { total_sources: 0, answered_sources: 0, positive_sources: 0, negative_sources: 0, failed_sources: 0, timeout_sources: 0, disabled_sources: 0, unsupported_sources: 0 } },
+      location: { observed_location_conflict: true, supporting_sources: [], coverage: { total_sources: 0, answered_sources: 0, positive_sources: 0, negative_sources: 0, failed_sources: 0, timeout_sources: 0, disabled_sources: 0, unsupported_sources: 0 } },
+      reputation: { has_risk_signal: null, conflict: false, prior_risk_unconfirmed: true, prior_risk_sources: ["dnsbl"], supporting_sources: [], coverage: { total_sources: 1, answered_sources: 0, positive_sources: 0, negative_sources: 0, failed_sources: 1, timeout_sources: 1, disabled_sources: 0, unsupported_sources: 0 } },
+    },
+    stale: false,
+  };
+  assert.deepEqual(priorRiskUnconfirmedSources(baseEv), ["dnsbl"]);
+  assert.equal(hasEvidenceConflict(baseEv), true);
+  // Current confirmed hit supersedes prior_risk_unconfirmed
+  assert.equal(
+    priorRiskUnconfirmedSources({
+      ...baseEv,
+      verdict: { ...baseEv.verdict, reputation: { ...baseEv.verdict.reputation, has_risk_signal: true } },
+    }),
+    null,
+  );
+  // Stale evidence never surfaces active unconfirmed or conflict badges
+  assert.equal(priorRiskUnconfirmedSources({ ...baseEv, stale: true }), null);
+  assert.equal(hasEvidenceConflict({ ...baseEv, stale: true }), false);
 });

@@ -1,11 +1,13 @@
 import { ServiceHealth, useServiceHealth } from "./ServiceHealth";
 import { dimensions } from "../privacyAssessment";
 import { PrivacyCheck } from "./PrivacyCheck";
-import { measuredExit, missingExitReason } from "../serviceExit";
+import { measuredExit, missingExitReason, visibleIpScore } from "../serviceExit";
 import {
   dualStackNoteKey,
   extractCoverageParts,
   hasDualStackData,
+  hasEvidenceConflict,
+  priorRiskUnconfirmedSources,
   registrationDiffInfo,
   sourceOutcomeLabelKey,
   targetKindLabelKey,
@@ -813,7 +815,9 @@ export const NetworkProbePanel: React.FC<Props> = ({
                     {(() => {
                       const cov = extractCoverageParts(aiReport.exit_evidence?.coverage);
                       const ds = aiReport.dual_stack_exit;
-                      if (!cov && !hasDualStackData(ds) && !aiReport.exit_evidence?.stale) return null;
+                      const priorUnconfirmed = priorRiskUnconfirmedSources(aiReport.exit_evidence);
+                      const conflict = hasEvidenceConflict(aiReport.exit_evidence);
+                      if (!cov && !hasDualStackData(ds) && !aiReport.exit_evidence?.stale && !priorUnconfirmed && !conflict) return null;
                       return (
                         <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[10.5px] text-[var(--ds-text-secondary)]">
                           {cov && (
@@ -836,6 +840,17 @@ export const NetworkProbePanel: React.FC<Props> = ({
                           {dualStackNoteKey(ds?.single_stack_note) && (
                             <span className="rounded-full bg-black/5 px-2 py-0.5 dark:bg-white/8">
                               {tr(dualStackNoteKey(ds?.single_stack_note)!)}
+                            </span>
+                          )}
+                          {priorUnconfirmed && (
+                            <span className="rounded-full bg-[var(--ds-amber)]/15 px-2 py-0.5 text-[var(--ds-amber)]">
+                              {tr("上次命中，本次未能确认")}
+                              {priorUnconfirmed.length > 0 ? ` (${priorUnconfirmed.join(", ")})` : ""}
+                            </span>
+                          )}
+                          {conflict && (
+                            <span className="rounded-full bg-[var(--ds-amber)]/15 px-2 py-0.5 text-[var(--ds-amber)]">
+                              {tr("多源结论存在分歧，请核对下方来源")}
                             </span>
                           )}
                           {aiReport.exit_evidence?.stale && (
@@ -913,12 +928,14 @@ export const NetworkProbePanel: React.FC<Props> = ({
                         />
                       </div>
                       <div className="mt-1.5 truncate text-[11px] text-[var(--ds-text-secondary)]">
-                        {statusLabel(card.svc?.score_reasons[0] ?? card.svc?.score_label ?? tr("实证评估完成"))}
+                        {priorRiskUnconfirmedSources(card.svc?.exit_evidence)
+                          ? tr("上次命中，本次未能确认")
+                          : statusLabel(card.svc?.score_reasons[0] ?? card.svc?.score_label ?? tr("实证评估完成"))}
                       </div>
                       {card.svc?.breakdown && (
                         <div className="mono mt-1.5 flex items-center justify-between gap-2 text-[10px] text-[var(--ds-text-secondary)]/90">
                           <span className="flex items-center gap-2">
-                            <span>IP {measuredExit(card.svc) ? card.svc.breakdown.ip_purity_score : "—"}</span>
+                            <span>IP {visibleIpScore(card.svc) ?? "—"}</span>
                             <span className="opacity-40">·</span>
                             <span>{tr("门禁 ")}{card.svc.breakdown.gate_waf_score}</span>
                             <span className="opacity-40">·</span>

@@ -41,10 +41,10 @@ pub use probe::{
     LeakDiagnosticsReport, LocationVerdict, MergedEvidenceVerdict, MergedNetworkType,
     NetworkTypeVerdict, NodeEvalStats, ObservationTarget, ObservationTargetKind, PolicyEndpointDef,
     ProxyAttributeVerdict, RdapLookupReport, ReputationVerdict, RpkiValidationState,
-    RuleLabLiveProbe, ScoreBreakdown, ScoringPolicy, ScoringPolicyDocument, ScoringProfileMode,
-    ServiceExitTrace, ServiceIncidentItem, ServicePolicyDef, ServiceResponseVerdict,
-    ServiceStatusBoardReport, SiteProbeResult, SourceOutcome, SpeedTestResult, SplitExitEntry,
-    StunObservation, TraceFailure,
+    RuleLabLiveProbe, SHADOW_SCORING_VERSION, ScoreBreakdown, ScoringPolicy, ScoringPolicyDocument,
+    ScoringProfileMode, ServiceExitTrace, ServiceIncidentItem, ServicePolicyDef,
+    ServiceResponseVerdict, ServiceStatusBoardReport, ShadowCategoryPenalty, ShadowScoreComparison,
+    SiteProbeResult, SourceOutcome, SpeedTestResult, SplitExitEntry, StunObservation, TraceFailure,
 };
 pub use profile::{
     AppRouteAction, AppRouteRule, AppSettings, ChainProxyRule, CompilationOutput, ConfigDiffItem,

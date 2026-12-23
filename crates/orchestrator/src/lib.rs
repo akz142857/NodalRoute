@@ -3797,6 +3797,7 @@ impl Orchestrator {
         guard.eval_route = guard.eval_route.wrapping_add(1);
         guard.route_changed_at = Utc::now();
         guard.ai_guard.advice = None;
+        guard.ai_guard.streak = None;
         guard.consecutive_guard_breaches = 0;
         guard.service_detail_cache.clear();
         // Keep exactly one display-only result, even across a burst of changes.

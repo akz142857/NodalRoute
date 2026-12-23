@@ -686,7 +686,7 @@ export const EvalEngineV3Panel: React.FC<Props> = React.memo(({ hideIp, onNotify
       <AppleSheet
         open={policySheetOpen}
         title={tr("评分策略包热更新 (scoring-policy.json)")}
-        subtitle={tr("修改或拉取远程 JSON 后即时生效并触发复测，无需重启应用")}
+        subtitle={tr("本地和远程 JSON 均须声明版本 v3.1。校验失败时保留当前策略。")}
         maxWidthClass="w-[min(620px,calc(100vw-2rem))]"
         onClose={() => setPolicySheetOpen(false)}
         footer={

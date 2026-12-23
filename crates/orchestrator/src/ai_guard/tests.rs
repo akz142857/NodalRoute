@@ -944,3 +944,333 @@ async fn e10_scoring_version_and_restart_invalidate_candidate_and_streak() {
     assert_ne!(path.scope, prior);
     assert_eq!(run(&mut data, &path).reason, "observe");
 }
+
+#[tokio::test]
+async fn e09_shadow_score_prior_risk_and_display_smoothing_never_alter_guard_control() {
+    let (_dir, app) = fixture();
+    let now = Utc::now();
+    let mut path = fake_path();
+    for host in ["chatgpt.com", "api.openai.com", "gemini.google.com"] {
+        path.targets.insert(host.into(), format!("https://{host}"));
+        let conn = core_model::ConnectionRecord {
+            host: host.into(),
+            source_ip: String::new(),
+            source_port: String::new(),
+            destination_port: "443".into(),
+            network: "tcp".into(),
+            id: format!("id-{host}"),
+            start: now.to_rfc3339(),
+            chains: vec!["A".into(), "dedicated".into()],
+            rule: String::new(),
+            rule_payload: String::new(),
+            process: None,
+            destination_ip: String::new(),
+            upload: 0,
+            download: 0,
+        };
+        assert!(path.observe_connection(conn, now, now));
+    }
+
+    let make_report = |openai_eps: Vec<AiEndpointProbe>,
+                       shadow_score: u8,
+                       prior_unconfirmed: bool,
+                       bad_reputation: bool|
+     -> AiReadinessReport {
+        let ip_purity = if prior_unconfirmed {
+            serde_json::Value::Null
+        } else {
+            json!(shadow_score)
+        };
+        let net_shadow = json!({
+            "algorithm_version": core_model::SHADOW_SCORING_VERSION,
+            "policy_version": "v3.1",
+            "scoring_mode": "balanced",
+            "legacy_score": if bad_reputation { 20 } else { 96 },
+            "shadow_score": shadow_score,
+            "delta": i16::from(shadow_score) - if bad_reputation { 20 } else { 96 },
+            "ip_purity_score": ip_purity,
+            "gate_waf_score": 100,
+            "link_quality_score": 90,
+            "categories": [],
+            "display_only_signals": ["proxycheck.io 综合风险分 88/100（未知口径，仅展示不与细项叠加）"]
+        });
+        let svc_shadow = json!({
+            "algorithm_version": core_model::SHADOW_SCORING_VERSION,
+            "policy_version": "v3.1",
+            "scoring_mode": "balanced",
+            "legacy_score": if bad_reputation { 15 } else { 92 },
+            "shadow_score": shadow_score,
+            "delta": i16::from(shadow_score) - if bad_reputation { 15 } else { 92 },
+            "ip_purity_score": ip_purity,
+            "gate_waf_score": 100,
+            "link_quality_score": 90,
+            "categories": [],
+            "display_only_signals": []
+        });
+        let prior_sources: Vec<&str> = if prior_unconfirmed {
+            vec!["dnsbl"]
+        } else {
+            vec![]
+        };
+        let svc_evidence = json!({
+            "schema_version": core_model::EXIT_EVIDENCE_SCHEMA_VERSION,
+            "target": {
+                "kind": "service_host",
+                "service_id": "openai",
+                "host": "chatgpt.com",
+                "ip": "198.51.100.10",
+                "address_family": "ipv4",
+                "probe_method": "service_cf_trace",
+                "route_generation": 1,
+                "auth_generation": 1,
+                "proves_live_exit": true
+            },
+            "sources": [],
+            "coverage": {
+                "total_sources": 1, "answered_sources": 1, "positive_sources": 1,
+                "negative_sources": 0, "failed_sources": 0, "timeout_sources": 0,
+                "disabled_sources": 0, "unsupported_sources": 0
+            },
+            "verdict": {
+                "network_type": { "kind": "unknown", "label": "类型未知", "conflict": false, "supporting_sources": [] },
+                "proxy_attribute": { "conflict": false, "supporting_sources": [] },
+                "location": { "observed_location_conflict": false, "supporting_sources": [] },
+                "reputation": {
+                    "has_risk_signal": if bad_reputation { Some(true) } else { None },
+                    "prior_risk_unconfirmed": prior_unconfirmed,
+                    "prior_risk_sources": prior_sources,
+                    "conflict": false,
+                    "supporting_sources": []
+                }
+            },
+            "stale": false
+        });
+        serde_json::from_value(json!({
+            "via_proxy": true,
+            "scoring_version": "v3.1",
+            "scoring_mode": "balanced",
+            "network_score": if bad_reputation { 20 } else { 96 },
+            "risk_score": if bad_reputation { 20 } else { 96 },
+            "risk_label": "",
+            "risk_reasons": [],
+            "avg_latency_ms": 2200,
+            "jitter_ms": 200,
+            "shadow_score": net_shadow,
+            "env_consistency": { "notes": [] },
+            "services": [
+                {
+                    "id": "openai",
+                    "name": "ChatGPT",
+                    "score": if bad_reputation { 15 } else { 92 },
+                    "ip_type": if bad_reputation { "机房 / 数据中心" } else { "类型未知" },
+                    "dnsbl_hits": if bad_reputation { 4 } else { 0 },
+                    "dnsbl_total": 13,
+                    "tor_exit": bad_reputation,
+                    "cf_challenged": false,
+                    "region_note": "",
+                    "status": if bad_reputation || prior_unconfirmed { "warning" } else { "ok" },
+                    "shadow_score": svc_shadow,
+                    "exit_evidence": svc_evidence,
+                    "endpoints": openai_eps
+                },
+                {
+                    "id": "gemini",
+                    "name": "Gemini",
+                    "score": 90,
+                    "region_note": "",
+                    "status": "ok",
+                    "endpoints": [{
+                        "name": "Gemini Web",
+                        "host": "gemini.google.com",
+                        "reachable": true,
+                        "status_code": 200,
+                        "latency_ms": 150,
+                        "cf_mitigated": null,
+                        "geo_blocked": false,
+                        "error": null
+                    }]
+                }
+            ],
+            "generated_at": now.to_rfc3339()
+        }))
+        .unwrap()
+    };
+
+    // 1) Fixed healthy transport: extreme shadow_score (0 vs 100), prior_risk_unconfirmed, and bad reputation
+    //    produce identical pure transport samples and identical "stable" guard decisions.
+    let healthy_eps = vec![
+        AiEndpointProbe {
+            name: "ChatGPT Web".into(),
+            host: "chatgpt.com".into(),
+            reachable: true,
+            status_code: Some(200),
+            latency_ms: Some(180),
+            cf_mitigated: None,
+            geo_blocked: false,
+            error: None,
+        },
+        AiEndpointProbe {
+            name: "OpenAI API".into(),
+            host: "api.openai.com".into(),
+            reachable: true,
+            status_code: Some(401),
+            latency_ms: Some(200),
+            cf_mitigated: None,
+            geo_blocked: false,
+            error: None,
+        },
+    ];
+    let mut data = app.data.write().await;
+    data.eval_history.points = [30, 120, 300].map(|age| history(&path, age)).into();
+    data.state.settings.ai_guard.auto_switch = true;
+    Gate {
+        authorized: Some(path.group_id.clone()),
+        attempts: HashMap::new(),
+    }
+    .save(&data)
+    .unwrap();
+
+    for (shadow, prior_unc, bad_rep) in [
+        (100, false, false),
+        (0, false, true),
+        (0, true, false),
+        (45, true, true),
+    ] {
+        let rep = make_report(healthy_eps.clone(), shadow, prior_unc, bad_rep);
+        let batch = samples(&rep, Some(&path));
+        assert_eq!(batch[0].transport_score, Some(100));
+        assert_eq!(batch[0].phase, "auth");
+        let advice = plan(&mut data, Some(&path), batch, now);
+        assert_eq!(advice.reason, "stable");
+        assert!(advice.candidate.is_none());
+        assert_eq!(data.consecutive_guard_breaches, 0);
+    }
+
+    // 2) Fixed real transport failure (1/2 connect timeout -> transport_score=50 < 60):
+    //    shadow_score=100 vs shadow_score=0 and prior_risk_unconfirmed yield byte-for-byte
+    //    identical breach counts, candidate selection, and authorized "verify" trigger.
+    let failing_eps = vec![
+        AiEndpointProbe {
+            name: "ChatGPT Web".into(),
+            host: "chatgpt.com".into(),
+            reachable: false,
+            status_code: None,
+            latency_ms: Some(2500),
+            cf_mitigated: None,
+            geo_blocked: false,
+            error: Some("Timeout".into()),
+        },
+        AiEndpointProbe {
+            name: "OpenAI API".into(),
+            host: "api.openai.com".into(),
+            reachable: true,
+            status_code: Some(200),
+            latency_ms: Some(2400),
+            cf_mitigated: None,
+            geo_blocked: false,
+            error: None,
+        },
+    ];
+    let mut outcomes = Vec::new();
+    for (shadow, prior_unc, bad_rep) in [(100, false, false), (0, true, true)] {
+        data.consecutive_guard_breaches = 0;
+        data.ai_guard.streak = None;
+        let rep = make_report(failing_eps.clone(), shadow, prior_unc, bad_rep);
+        // Extract raw transport samples BEFORE display performance smoothing (mirrors evaluation.rs).
+        let raw_samples = samples(&rep, Some(&path));
+        let mut smoothed = rep.clone();
+        net_probe::scoring::ScoringEngine::default().stabilize_same_ip_report(&rep, &mut smoothed);
+        assert_eq!(raw_samples[0].transport_score, Some(39));
+        let step1 = plan(&mut data, Some(&path), raw_samples.clone(), now);
+        let breaches_after_1 = data.consecutive_guard_breaches;
+        let step2 = plan(&mut data, Some(&path), raw_samples, now);
+        let breaches_after_2 = data.consecutive_guard_breaches;
+        outcomes.push((
+            step1.reason,
+            breaches_after_1,
+            step2.reason,
+            step2.candidate,
+            step2.candidate_score,
+            breaches_after_2,
+        ));
+    }
+    assert_eq!(outcomes[0], outcomes[1]);
+    assert_eq!(outcomes[0].0, "observe");
+    assert_eq!(outcomes[0].1, 1);
+    assert_eq!(outcomes[0].2, "verify");
+    assert_eq!(outcomes[0].3.as_deref(), Some("B"));
+    assert_eq!(outcomes[0].5, 2);
+}
+
+#[tokio::test]
+async fn e10_policy_mode_network_auth_and_restart_never_accumulate_guard_streaks() {
+    use core_model::ScoringProfileMode::{AiRiskFirst, LowLatencyDev};
+    let (_dir, app) = fixture();
+    let mut path = fake_path();
+    let breach = || vec![sample("openai", "tls"), sample("gemini", "http")];
+
+    let mut data = app.data.write().await;
+    path.scope = path::control_epoch(&data);
+    data.eval_history.points = [30, 120, 300].map(|age| history(&path, age)).into();
+    assert_eq!(plan(&mut data, Some(&path), breach(), Utc::now()).reason, "observe");
+    assert_eq!(data.consecutive_guard_breaches, 1);
+    let epoch_initial = path.scope.clone();
+    drop(data);
+
+    // 1) Switching scoring profile mode changes epoch & clears streak
+    app.set_scoring_profile_mode(AiRiskFirst).await.unwrap();
+    let mut data = app.data.write().await;
+    let epoch_mode = path::control_epoch(&data);
+    assert_ne!(epoch_mode, epoch_initial);
+    assert_eq!(data.consecutive_guard_breaches, 0);
+    assert!(data.ai_guard.streak.is_none());
+    path.scope = epoch_mode.clone();
+    assert_eq!(plan(&mut data, Some(&path), breach(), Utc::now()).reason, "observe");
+    assert_eq!(data.consecutive_guard_breaches, 1);
+    drop(data);
+
+    // 2) Updating policy weights changes epoch & clears streak
+    let mut custom = core_model::ScoringPolicy::builtin_v3();
+    custom.claude_hosting_penalty = 24;
+    app.update_scoring_policy_json(serde_json::to_string(&custom).unwrap())
+        .await
+        .unwrap();
+    let mut data = app.data.write().await;
+    let epoch_policy = path::control_epoch(&data);
+    assert_ne!(epoch_policy, epoch_mode);
+    assert_eq!(data.consecutive_guard_breaches, 0);
+    assert!(data.ai_guard.streak.is_none());
+    path.scope = epoch_policy.clone();
+    assert_eq!(plan(&mut data, Some(&path), breach(), Utc::now()).reason, "observe");
+    assert_eq!(data.consecutive_guard_breaches, 1);
+
+    // 3) Switching authorization (intel auth generation) changes epoch & clears streak
+    app.invalidate_intel_auth(&mut data);
+    let epoch_auth = path::control_epoch(&data);
+    assert_ne!(epoch_auth, epoch_policy);
+    assert_eq!(data.consecutive_guard_breaches, 0);
+    assert!(data.ai_guard.streak.is_none());
+    path.scope = epoch_auth.clone();
+    assert_eq!(plan(&mut data, Some(&path), breach(), Utc::now()).reason, "observe");
+    assert_eq!(data.consecutive_guard_breaches, 1);
+
+    // 4) Switching network changes epoch & clears streak
+    app.invalidate_eval_network(&mut data);
+    let epoch_net = path::control_epoch(&data);
+    assert_ne!(epoch_net, epoch_auth);
+    assert_eq!(data.consecutive_guard_breaches, 0);
+    assert!(data.ai_guard.streak.is_none());
+    path.scope = epoch_net.clone();
+    assert_eq!(plan(&mut data, Some(&path), breach(), Utc::now()).reason, "observe");
+    assert_eq!(data.consecutive_guard_breaches, 1);
+    drop(data);
+
+    // 5) Switching to LowLatencyDev & restarting (fresh GuardState) also changes epoch
+    app.set_scoring_profile_mode(LowLatencyDev).await.unwrap();
+    let mut data = app.data.write().await;
+    let epoch_dev = path::control_epoch(&data);
+    assert_ne!(epoch_dev, epoch_net);
+    data.ai_guard = GuardState::default();
+    let epoch_restart = path::control_epoch(&data);
+    assert_ne!(epoch_restart, epoch_dev);
+}

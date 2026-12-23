@@ -296,7 +296,7 @@ async fn main() {
                     | ProbeAction::Ip { .. }
                     | ProbeAction::Rdap { .. }
             );
-            if (external || matches!(action, ProbeAction::Matrix | ProbeAction::Status))
+            if !matches!(action, ProbeAction::Leaks)
                 && let Err(err) =
                     orchestrator::exit_protection::check_cli_probe(proxy_port, external)
             {

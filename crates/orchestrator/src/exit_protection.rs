@@ -383,7 +383,7 @@ impl OrchestratorData {
             return false;
         }
         let state = &self.exit;
-        if state.uncertain || state.tun_unverified {
+        if state.uncertain || state.tun_unverified || state.tun.is_none() {
             return false;
         }
         if self.service_routing.recovery_required
@@ -448,16 +448,16 @@ impl OrchestratorData {
             }
         }
 
+        let tun_active = matches!(self.snapshot.tun, TunState::Active { .. });
         let protection_uncertain = state.uncertain
             || state.tun_unverified
+            || (tun_active && state.tun.is_none())
             || self.snapshot.tun_issue.is_some()
             || matches!(
                 self.snapshot.tun,
                 TunState::ResidualDetected { .. } | TunState::Installing | TunState::Error { .. }
             );
-        if port.is_none()
-            && (self.snapshot.kernel_ready || matches!(self.snapshot.tun, TunState::Active { .. }))
-        {
+        if port.is_none() && (self.snapshot.kernel_ready || tun_active) {
             return Err(error("代理端口尚未就绪，已暂停直连探测。"));
         }
         if self.service_routing.kill_switch_active() || protection_uncertain {
@@ -921,7 +921,19 @@ mod tests {
         data.snapshot.tun_issue = None;
         assert!(!data.allow_direct_comparison(Some(7890)));
         assert!(!data.direct_path_allowed(Some(7890)));
-        // Verified active TUN still allows explicit leak verification (system path traverses TUN)
+        // Active TUN without an installed Plan is uncertain -> fail closed for leak & direct probes
+        assert!(data.exit.tun.is_none());
+        assert!(!data.allow_leak_probe(Some(7890)));
+        assert!(
+            data.check_ai_probe(Some("example.org"), Some(7890))
+                .is_err()
+        );
+        // Once the TUN Plan is verified/installed, explicit leak verification is allowed
+        data.exit.tun = Some(Plan::prepare(
+            &serde_json::json!({ "route": { "rules": [] } }),
+            Policy::default(),
+            true,
+        ));
         assert!(data.allow_leak_probe(Some(7890)));
         // Missing proxy port, unverified TUN, or TUN issue must still fail closed for leak checks
         assert!(!data.allow_leak_probe(None));

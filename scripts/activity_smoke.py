@@ -80,6 +80,35 @@ if (location.search === "?activity") {
       await new Promise(resolve => window.releaseIntel = resolve);
       return {...fixtures.probe_ip_intel, geo:{...geo, country:"stale-route"}};
     }
+    if (cmd === "probe_ai_service_detail") {
+      calls.push(cmd);
+      const sid = arg?.serviceId ?? "claude";
+      const activeIp = window.__activeDetailExitIp ?? ip;
+      return {
+        service_id: sid,
+        dnsbl: [],
+        dnsbl_listed_count: 0,
+        dnsbl_total_count: 0,
+        exit_ip: activeIp,
+        is_bogon: false,
+        geo_sources: [],
+        exit_evidence: activeIp.includes(":")
+          ? null
+          : {
+              schema_version: 1,
+              stale: false,
+              target: { kind: "service_host", service_id: sid, host: "claude.ai", ip: activeIp, address_family: "ipv4", probe_method: "service_detail_shallow", proves_live_exit: true },
+              sources: [{ source: "dnsbl", granularity: "ip", origin: "provider", outcome: "disabled", observed_at: new Date().toISOString(), stale: false, reason_code: "deferred_to_deep_mode" }],
+              coverage: { total_sources: 1, answered_sources: 0, positive_sources: 0, negative_sources: 0, failed_sources: 0, timeout_sources: 0, disabled_sources: 1, unsupported_sources: 0 },
+              verdict: {
+                network_type: { kind: "unknown", label: "类型未知", conflict: false, supporting_sources: [], coverage: { total_sources: 0, answered_sources: 0, positive_sources: 0, negative_sources: 0, failed_sources: 0, timeout_sources: 0, disabled_sources: 0, unsupported_sources: 0 } },
+                proxy_attribute: { conflict: false, supporting_sources: [], coverage: { total_sources: 0, answered_sources: 0, positive_sources: 0, negative_sources: 0, failed_sources: 0, timeout_sources: 0, disabled_sources: 0, unsupported_sources: 0 } },
+                location: { observed_location_conflict: false, supporting_sources: [], coverage: { total_sources: 0, answered_sources: 0, positive_sources: 0, negative_sources: 0, failed_sources: 0, timeout_sources: 0, disabled_sources: 0, unsupported_sources: 0 } },
+                reputation: { conflict: false, supporting_sources: [], coverage: { total_sources: 1, answered_sources: 0, positive_sources: 0, negative_sources: 0, failed_sources: 0, timeout_sources: 0, disabled_sources: 1, unsupported_sources: 0 } }
+              }
+            }
+      };
+    }
     if (!(cmd in fixtures)) return invoke(cmd,arg);
     calls.push(cmd);
     return fixtures[cmd];
@@ -266,6 +295,7 @@ def check_activity(page, capture):
             # E08 synthetic IPC: prior confirmed hit whose recheck timed out shows
             # "上次命中，本次未能确认", hides IP score (IP —), and displays conflict notice.
             page.evaluate("""() => {
+              window.__activeDetailExitIp = "198.51.100.7";
               const at = new Date().toISOString();
               const cov = {total_sources:2,answered_sources:0,positive_sources:0,negative_sources:0,failed_sources:1,timeout_sources:1,disabled_sources:1,unsupported_sources:0};
               const ev = {
@@ -310,6 +340,8 @@ def check_activity(page, capture):
             expect(root.get_by_text("上次命中，本次未能确认", exact=False).first).to_be_visible()
             expect(root.get_by_text("多源结论存在分歧，请核对下方来源", exact=True)).to_be_visible()
             expect(root.get_by_text("IP —", exact=True)).to_be_visible()
+            expect(root.get_by_text("待深度检测", exact=True).first).to_be_visible()
+            expect(root.get_by_text("不适用 (IPv6)", exact=True)).to_have_count(0)
             root.get_by_role("button", name="返回", exact=True).click()
             expect(root.get_by_text("上次命中，本次未能确认 (dnsbl)", exact=True)).to_be_visible()
             expect(root.get_by_text("多源结论存在分歧，请核对下方来源", exact=True)).to_be_visible()

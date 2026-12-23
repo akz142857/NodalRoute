@@ -63,22 +63,9 @@ pub fn validate_scoring_policy(policy: &ScoringPolicy) -> Result<(), String> {
         for ep in &svc.endpoints {
             let url = url::Url::parse(&ep.url)
                 .map_err(|_| format!("端点 {} URL 格式非法: {}", ep.name, ep.url))?;
-            if url.scheme() != "https" {
-                return Err(format!("端点 {} 必须使用 https:// 协议", ep.name));
-            }
-            let Some(host) = url.host_str() else {
-                return Err(format!("端点 {} 缺少主机名", ep.name));
-            };
-            let lower = host.to_ascii_lowercase();
-            if lower == "localhost"
-                || lower.ends_with(".local")
-                || host
-                    .trim_matches(['[', ']'])
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(crate::is_bogon_ip)
-            {
-                return Err(format!("端点 {} 不允许指向本地或保留地址", ep.name));
-            }
+            crate::validate_https_public_redirect_url(&url).map_err(|reason| {
+                format!("端点 {} URL 安全校验未通过 ({reason}): {}", ep.name, ep.url)
+            })?;
         }
     }
     Ok(())
@@ -213,7 +200,8 @@ fn same_evidence_context(
                 && c.schema_version == EXIT_EVIDENCE_SCHEMA_VERSION
                 && p.target.kind == c.target.kind
                 && p.target.service_id == c.target.service_id
-                && p.target.host == c.target.host
+                && (p.target.kind != ObservationTargetKind::ServiceHost
+                    || p.target.host == c.target.host)
                 && p.target.ip.is_some()
                 && p.target.ip == c.target.ip
                 && p.target.address_family != AddressFamily::Unknown
@@ -268,6 +256,11 @@ fn prior_confirmed_risk_sources(ev: &ExitEvidenceSummary) -> BTreeSet<String> {
     let mut sources = BTreeSet::new();
     let rep = &ev.verdict.reputation;
     let proxy = &ev.verdict.proxy_attribute;
+    let proxy_pos = if !proxy.positive_sources.is_empty() {
+        &proxy.positive_sources
+    } else {
+        &proxy.supporting_sources
+    };
     if rep.dnsbl_hits.is_some_and(|h| h > 0)
         || (proxy.tor_exit == Some(true)
             && ev
@@ -278,10 +271,8 @@ fn prior_confirmed_risk_sources(ev: &ExitEvidenceSummary) -> BTreeSet<String> {
         sources.insert("dnsbl".to_string());
     }
     if rep.ipapi_abuser == Some(true)
-        || (proxy.vpn_or_proxy == Some(true)
-            && proxy.supporting_sources.iter().any(|s| s == "ipapi.is"))
-        || (proxy.tor_exit == Some(true)
-            && proxy.supporting_sources.iter().any(|s| s == "ipapi.is"))
+        || ((proxy.vpn_or_proxy == Some(true) || proxy.tor_exit == Some(true))
+            && proxy_pos.iter().any(|s| s == "ipapi.is"))
     {
         sources.insert("ipapi.is".to_string());
     }
@@ -289,8 +280,7 @@ fn prior_confirmed_risk_sources(ev: &ExitEvidenceSummary) -> BTreeSet<String> {
         sources.insert("abuseipdb".to_string());
     }
     if rep.proxycheck_risk.is_some_and(|r| r >= 33)
-        || (proxy.vpn_or_proxy == Some(true)
-            && proxy.supporting_sources.iter().any(|s| s == "proxycheck.io"))
+        || (proxy.vpn_or_proxy == Some(true) && proxy_pos.iter().any(|s| s == "proxycheck.io"))
     {
         sources.insert("proxycheck.io".to_string());
     }
@@ -375,7 +365,7 @@ fn evidence_hosting_sources(ev: &ExitEvidenceSummary) -> Vec<String> {
                 (src == "proxycheck.io"
                     && !summary.contains("hosting")
                     && !summary.contains("datacenter"))
-                    || (src == "ipapi.is" && summary == "isp")
+                    || (src == "ipapi.is" && summary == "isp" && !summary.contains("datacenter"))
             });
             if !is_non_hosting {
                 out.insert(src.clone());
@@ -621,10 +611,12 @@ impl ScoringEngine {
         if ev.verdict.proxy_attribute.vpn_or_proxy == Some(true)
             || ev.verdict.proxy_attribute.tor_exit == Some(true)
         {
-            let sources = if ev.verdict.proxy_attribute.supporting_sources.is_empty() {
-                vec!["merged_evidence".to_string()]
-            } else {
+            let sources = if !ev.verdict.proxy_attribute.positive_sources.is_empty() {
+                ev.verdict.proxy_attribute.positive_sources.clone()
+            } else if !ev.verdict.proxy_attribute.supporting_sources.is_empty() {
                 ev.verdict.proxy_attribute.supporting_sources.clone()
+            } else {
+                vec!["merged_evidence".to_string()]
             };
             for src in sources {
                 facts.push(PenaltyFact {
@@ -1343,29 +1335,32 @@ impl ScoringEngine {
                     self.smooth_latency_penalty(smoothed_ms, p.network_latency_max_penalty);
                 curr.avg_latency_ms = Some(smoothed_ms);
 
-                let (raw_jit_pen, smoothed_jit_pen) =
+                let (jitter_smoothed, raw_jit_pen, smoothed_jit_pen) =
                     if let (Some(old_j), Some(new_j)) = (prev.jitter_ms, curr.jitter_ms) {
                         let raw_j = self.smooth_jitter_penalty_with_max(new_j, p.jitter_max_penalty);
                         let smoothed_j = ema_u64(old_j, new_j);
                         let sm_j =
                             self.smooth_jitter_penalty_with_max(smoothed_j, p.jitter_max_penalty);
                         curr.jitter_ms = Some(smoothed_j);
-                        (raw_j, sm_j)
+                        (true, raw_j, sm_j)
                     } else {
-                        (0, 0)
+                        (false, 0, 0)
                     };
 
                 let perf_delta = (raw_lat_pen + raw_jit_pen) - (smoothed_lat_pen + smoothed_jit_pen);
                 if let Some(b) = curr.network_breakdown.as_mut() {
                     let new_link = (i32::from(b.link_quality_score) + perf_delta).clamp(0, 100);
                     b.link_quality_score = new_link as u8;
-                    b.deductions
-                        .retain(|d| !d.starts_with("平均延迟 ") && !d.starts_with("链路抖动 "));
+                    b.deductions.retain(|d| {
+                        !d.starts_with("平均延迟 ")
+                            && (!jitter_smoothed || !d.starts_with("链路抖动 "))
+                    });
                     if smoothed_lat_pen > 0 {
                         b.deductions
                             .push(format!("平均延迟 {smoothed_ms}ms -{smoothed_lat_pen}"));
                     }
-                    if smoothed_jit_pen > 0
+                    if jitter_smoothed
+                        && smoothed_jit_pen > 0
                         && let Some(sj) = curr.jitter_ms
                     {
                         b.deductions
@@ -1391,7 +1386,7 @@ impl ScoringEngine {
                         p.network_latency_max_penalty,
                         "endpoint_latency",
                     );
-                    if curr.jitter_ms.is_some() {
+                    if jitter_smoothed {
                         update_shadow_category(
                             sh,
                             "link_jitter",
@@ -1407,6 +1402,7 @@ impl ScoringEngine {
 
         // 2) Per-service prior-risk preservation & performance-only smoothing
         let mut any_service_updated = false;
+        let mut any_service_reason_updated = false;
         for svc in &mut curr.services {
             let Some(p_svc) = prev.services.iter().find(|s| s.id == svc.id) else {
                 continue;
@@ -1435,6 +1431,7 @@ impl ScoringEngine {
                 && reconcile_prior_risk_unconfirmed(prev_ev, curr_ev)
             {
                 prepend_prior_risk_reason(&mut svc.score_reasons);
+                any_service_reason_updated = true;
                 if let Some(sh) = svc.shadow_score.as_mut() {
                     sh.ip_purity_score = None;
                 }
@@ -1561,6 +1558,13 @@ impl ScoringEngine {
                 curr.antigravity_score,
             );
             curr.risk_label = Self::tier_label(curr.risk_score, "核心 AI 环境");
+        }
+        if any_service_reason_updated {
+            curr.risk_reasons = curr
+                .services
+                .iter()
+                .filter_map(|s| s.score_reasons.first().map(|r| format!("{}: {r}", s.name)))
+                .collect();
         }
     }
 }
@@ -2272,5 +2276,315 @@ mod tests {
         engine.stabilize_same_ip_report(&prev_clean, &mut conflict_curr);
         assert_eq!(conflict_curr.services[0].score, raw_conflict_score);
         assert_eq!(conflict_curr.avg_latency_ms, Some(2200));
+    }
+
+    #[test]
+    fn validate_scoring_policy_blocks_ssrf_bypasses() {
+        let base = ScoringPolicy::builtin_v3();
+        for bad_url in [
+            "http://example.com/",
+            "https://user:pass@example.com/",
+            "https://localhost./",
+            "https://api.localhost/",
+            "https://meta.internal/",
+            "https://router.lan/",
+            "https://box.home.arpa/",
+            "https://host.localdomain/",
+            "https://0.1.2.3/",
+            "https://[64:ff9b::127.0.0.1]/",
+            "https://[::ffff:169.254.169.254]/",
+        ] {
+            let mut bad = base.clone();
+            bad.services[0].endpoints[0].url = bad_url.into();
+            assert!(
+                validate_scoring_policy(&bad).is_err(),
+                "policy validator must reject {bad_url}"
+            );
+        }
+    }
+
+    #[test]
+    fn stabilize_preserves_unsmoothed_jitter_and_rebuilds_risk_reasons() {
+        use crate::evidence::{
+            DnsblSignal, EvidenceMergeInput, IpApiIsSignal, ProxyCheckSignal, SourceObservation,
+            merge_exit_evidence,
+        };
+        use core_model::{
+            AiServiceReadiness, EnvConsistencyCheck, IpGeoSummary, ObservationTarget,
+            ServiceExitTrace,
+        };
+
+        let engine = ScoringEngine::default();
+        let make_ev = |kind, svc: Option<&str>, host: Option<&str>, ip: &str, pc: SourceObservation<ProxyCheckSignal>, ipapi: SourceObservation<IpApiIsSignal>, dnsbl: SourceObservation<DnsblSignal>| {
+            let mut ev = merge_exit_evidence(&EvidenceMergeInput {
+                target: ObservationTarget {
+                    kind,
+                    service_id: svc.map(String::from),
+                    host: host.map(String::from),
+                    ip: Some(ip.into()),
+                    address_family: AddressFamily::from_ip_str(ip),
+                    probe_method: if svc.is_some() { "service_trace" } else { "default_probe" }.into(),
+                    route_generation: None,
+                    auth_generation: None,
+                    proves_live_exit: true,
+                },
+                observed_at: "2026-12-24T00:00:00Z".into(),
+                geo: None,
+                trace: svc.map(|_| SourceObservation::value("service_trace", crate::evidence::TraceSignal {
+                    country_code: Some("US".into()),
+                    colo: Some("SFO".into()),
+                })),
+                ptr: None,
+                dnsbl: Some(dnsbl),
+                proxycheck: Some(pc),
+                ipapi_is: Some(ipapi),
+                abuseipdb: None,
+                rdap: None,
+                rpki: None,
+                extra_hosting_keyword_matched: false,
+                service_endpoints: None,
+            });
+            ev.stamp_generation(9, 1);
+            ev
+        };
+
+        // 1) Mixed proxy sources: proxycheck negative, ipapi positive -> only ipapi is a prior risk source.
+        let pc_neg = SourceObservation::value("proxycheck.io", ProxyCheckSignal {
+            is_proxy: Some(false),
+            ip_type: Some("Residential".into()),
+            risk_score: Some(0),
+            organisation: None,
+            subnet_devices: None,
+        });
+        let ipapi_pos = SourceObservation::value("ipapi.is", IpApiIsSignal {
+            is_datacenter: Some(false),
+            is_vpn: Some(true),
+            is_proxy: Some(false),
+            is_tor: Some(false),
+            is_abuser: Some(false),
+            asn_type: Some("isp".into()),
+        });
+        let clean_dnsbl = SourceObservation::value("dnsbl", DnsblSignal {
+            queried: 13,
+            answered: 13,
+            hits: 0,
+            tor_zone_answered: true,
+            tor_zone_hit: false,
+        });
+        let mixed_ev = make_ev(
+            ObservationTargetKind::ServiceHost,
+            Some("claude"),
+            Some("claude.ai"),
+            "198.51.100.42",
+            pc_neg.clone(),
+            ipapi_pos.clone(),
+            clean_dnsbl.clone(),
+        );
+        let prior = prior_confirmed_risk_sources(&mixed_ev);
+        assert!(prior.contains("ipapi.is"));
+        assert!(!prior.contains("proxycheck.io"), "negative source must not be blamed");
+
+        // 2) Jitter preservation when prev.jitter_ms is None and curr.jitter_ms is Some(300)
+        //    + DefaultProbe host difference (Some("www.cloudflare.com") vs None) still matches context
+        //    + Service prior_risk_unconfirmed rebuilds curr.risk_reasons
+        let prev_net_ev = make_ev(
+            ObservationTargetKind::DefaultProbe,
+            None,
+            Some("www.cloudflare.com"),
+            "198.51.100.42",
+            pc_neg.clone(),
+            ipapi_pos.clone(),
+            clean_dnsbl.clone(),
+        );
+        let curr_net_ev = make_ev(
+            ObservationTargetKind::DefaultProbe,
+            None,
+            None,
+            "198.51.100.42",
+            pc_neg.clone(),
+            ipapi_pos,
+            clean_dnsbl.clone(),
+        );
+        let curr_svc_ev = make_ev(
+            ObservationTargetKind::ServiceHost,
+            Some("claude"),
+            Some("claude.ai"),
+            "198.51.100.42",
+            pc_neg,
+            SourceObservation::status("ipapi.is", SourceOutcome::Timeout, Some("timeout".into())),
+            clean_dnsbl,
+        );
+        let mut prev = AiReadinessReport {
+            scoring_version: SCORING_ENGINE_VERSION.into(),
+            scoring_mode: ScoringProfileMode::Balanced,
+            via_proxy: true,
+            exit_geo: Some(IpGeoSummary {
+                ip: "198.51.100.42".into(),
+                country: Some("United States".into()),
+                country_code: Some("US".into()),
+                region: None,
+                city: None,
+                asn: None,
+                org: None,
+                timezone: None,
+                is_hosting: Some(false),
+                is_proxy: Some(false),
+                source: "ipwho.is".into(),
+            }),
+            direct_exit: None,
+            cloudflare_colo: Some("SFO".into()),
+            avg_latency_ms: Some(200),
+            jitter_ms: None,
+            dnsbl_hits: 0,
+            dnsbl_total: 13,
+            tor_exit: false,
+            proxycheck_risk: Some(0),
+            proxycheck_type: Some("Residential".into()),
+            subnet_devices: None,
+            ptr_hostname: None,
+            ipapi_abuser: Some(false),
+            abuseipdb_confidence: None,
+            evidence_items: vec![],
+            action_hints: vec![],
+            network_score: 100,
+            network_label: String::new(),
+            network_breakdown: Some(ScoreBreakdown {
+                ip_purity_score: 100,
+                gate_waf_score: 100,
+                link_quality_score: 100,
+                deductions: vec![],
+            }),
+            network_reasons: vec![],
+            claude_score: 100,
+            gpt_score: 100,
+            gemini_score: 100,
+            antigravity_score: 100,
+            risk_score: 100,
+            risk_label: String::new(),
+            risk_reasons: vec!["Claude: ok".into()],
+            services: vec![AiServiceReadiness {
+                id: "claude".into(),
+                name: "Claude".into(),
+                exit_ip: Some("198.51.100.42".into()),
+                exit_country_code: Some("US".into()),
+                exit_colo: Some("SFO".into()),
+                ip_type: "住宅".into(),
+                dnsbl_hits: 0,
+                dnsbl_total: 13,
+                tor_exit: false,
+                risk_source_score: Some(0),
+                subnet_devices: None,
+                ptr_hostname: None,
+                evidence_items: vec![],
+                region_supported: Some(true),
+                region_note: String::new(),
+                cf_challenged: false,
+                status: CheckStatus::Ok,
+                score: 100,
+                score_label: String::new(),
+                breakdown: Some(ScoreBreakdown {
+                    ip_purity_score: 100,
+                    gate_waf_score: 100,
+                    link_quality_score: 100,
+                    deductions: vec![],
+                }),
+                score_reasons: vec!["ok".into()],
+                official_status: None,
+                official_indicator: None,
+                endpoints: vec![AiEndpointProbe {
+                    name: "api".into(),
+                    host: "claude.ai".into(),
+                    reachable: true,
+                    status_code: Some(200),
+                    latency_ms: Some(200),
+                    cf_mitigated: None,
+                    geo_blocked: false,
+                    error: None,
+                }],
+                exit_trace: Some(ServiceExitTrace {
+                    host: "claude.ai".into(),
+                    country_code: Some("US".into()),
+                    address_family: Some(AddressFamily::Ipv4),
+                    checked_at: "2026-12-24T00:00:00Z".into(),
+                    error: None,
+                }),
+                exit_evidence: Some(mixed_ev),
+                shadow_score: None,
+                smoothed_latency_ms: None,
+            }],
+            env_consistency: EnvConsistencyCheck {
+                local_timezone: None,
+                exit_timezone: None,
+                timezone_match: None,
+                local_locale: None,
+                exit_country_code: Some("US".into()),
+                notes: vec![],
+            },
+            exit_evidence: Some(prev_net_ev),
+            direct_evidence: None,
+            dual_stack_exit: None,
+            shadow_score: None,
+            generated_at: "2026-12-24T00:00:00Z".into(),
+        };
+
+        let jit_pen = engine.smooth_jitter_penalty(300);
+        assert!(jit_pen > 0);
+        let mut curr = prev.clone();
+        curr.avg_latency_ms = Some(600);
+        curr.jitter_ms = Some(300);
+        curr.network_score = (100 - jit_pen) as u8;
+        curr.network_breakdown = Some(ScoreBreakdown {
+            ip_purity_score: 100,
+            gate_waf_score: 100,
+            link_quality_score: (100 - jit_pen) as u8,
+            deductions: vec![format!("链路抖动 ±300ms -{jit_pen}")],
+        });
+        curr.shadow_score = Some(ShadowScoreComparison {
+            algorithm_version: SHADOW_SCORING_VERSION.into(),
+            policy_version: SCORING_ENGINE_VERSION.into(),
+            scoring_mode: ScoringProfileMode::Balanced,
+            legacy_score: curr.network_score,
+            shadow_score: curr.network_score,
+            delta: 0,
+            ip_purity_score: Some(100),
+            gate_waf_score: 100,
+            link_quality_score: Some((100 - jit_pen) as u8),
+            categories: vec![ShadowCategoryPenalty {
+                category: "link_jitter".into(),
+                applied_penalty: jit_pen as u8,
+                cap: 12,
+                sources: vec!["cf_trace_jitter".into()],
+            }],
+            display_only_signals: vec![],
+        });
+        curr.exit_evidence = Some(curr_net_ev);
+        curr.services[0].exit_evidence = Some(curr_svc_ev);
+        curr.risk_reasons = vec!["Claude: 本次实测未见 WAF 挑战或额外风险信号".into()];
+
+        engine.stabilize_same_ip_report(&prev, &mut curr);
+
+        // Unsmoothed jitter deduction & shadow category must remain intact!
+        let b = curr.network_breakdown.as_ref().unwrap();
+        assert!(
+            b.deductions.iter().any(|d| d.starts_with("链路抖动 ±300ms")),
+            "existing jitter deduction must not be stripped when prev.jitter_ms was None: {:?}",
+            b.deductions
+        );
+        let sh = curr.shadow_score.as_ref().unwrap();
+        assert!(
+            sh.categories.iter().any(|c| c.category == "link_jitter" && c.applied_penalty == jit_pen as u8),
+            "shadow link_jitter category must not be zeroed when prev.jitter_ms was None: {:?}",
+            sh.categories
+        );
+        // Service prior_risk_unconfirmed must rebuild curr.risk_reasons
+        assert!(
+            curr.risk_reasons
+                .iter()
+                .any(|r| r.contains(PRIOR_RISK_UNCONFIRMED_MSG)),
+            "curr.risk_reasons must reflect updated prior_risk_unconfirmed: {:?}",
+            curr.risk_reasons
+        );
+        // Silence unused mut warning on prev
+        let _ = &mut prev;
     }
 }

@@ -200,6 +200,9 @@ pub struct ProxyAttributeVerdict {
     pub tor_exit: Option<bool>,
     #[serde(default)]
     pub conflict: bool,
+    /// Sources that positively flagged VPN/proxy/Tor (strict subset of `supporting_sources`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub positive_sources: Vec<String>,
     #[serde(default)]
     pub supporting_sources: Vec<String>,
     #[serde(default)]
@@ -1261,7 +1264,22 @@ impl AiReadinessReport {
             svc.ptr_hostname = None;
             svc.evidence_items.clear();
             svc.score_reasons.clear();
-            svc.endpoints.clear();
+            // Keep minimal sanitized status stubs so TrayPopover can render reachability /
+            // geo-block / HTTP status without exposing hosts, URLs, timings, or raw errors.
+            svc.endpoints = svc
+                .endpoints
+                .iter()
+                .map(|ep| AiEndpointProbe {
+                    name: String::new(),
+                    host: String::new(),
+                    reachable: ep.reachable,
+                    status_code: ep.status_code,
+                    latency_ms: None,
+                    cf_mitigated: None,
+                    geo_blocked: ep.geo_blocked,
+                    error: None,
+                })
+                .collect();
             svc.exit_evidence = None;
             svc.shadow_score = None;
             svc.smoothed_latency_ms = None;
@@ -1297,6 +1315,9 @@ impl EvalStateSnapshot {
             .previous_report
             .as_ref()
             .map(AiReadinessReport::redact_for_tray);
+        if let Some(health) = &mut out.link_health {
+            health.observed = None;
+        }
         out.guard_advice = None;
         out.last_guard_event = None;
         out
@@ -1733,7 +1754,26 @@ mod tests {
             report: Some(report),
             previous_report: None,
             link_check: None,
-            link_health: None,
+            link_health: Some(LinkHealth {
+                condition: LinkCondition::Healthy,
+                checked_at: chrono::Utc::now(),
+                mode: crate::RoutingMode::Rule,
+                source: LinkSource::Kernel {
+                    pid: 1,
+                    started_at: chrono::Utc::now(),
+                },
+                port: 7890,
+                host: Some("www.gstatic.com".into()),
+                observed: Some(ObservedPath {
+                    host: "www.gstatic.com".into(),
+                    steps: vec![LinkStep {
+                        tag: "Node-198.51.100.42".into(),
+                        kind: LinkStepKind::Proxy,
+                    }],
+                    country_code: Some("SG".into()),
+                }),
+                samples: vec![],
+            }),
             link_monitor_enabled: true,
             last_error: None,
         };
@@ -1743,6 +1783,7 @@ mod tests {
         assert!(!wire.contains("203.0.113.99"));
         assert!(!wire.contains("host-198-51-100-42.example.net"));
         assert!(!wire.contains("SecretNode"));
+        assert!(!wire.contains("claude.ai"));
         let rep = redacted.report.unwrap();
         assert_eq!(rep.exit_geo.as_ref().unwrap().ip, "198.51.*.*");
         assert_eq!(rep.exit_geo.as_ref().unwrap().country_code.as_deref(), Some("SG"));
@@ -1750,6 +1791,12 @@ mod tests {
         assert_eq!(rep.claude_score, 84);
         assert!(rep.direct_exit.is_none());
         assert!(rep.services[0].exit_ip.is_none());
+        // Sanitized endpoint status stub is retained so TrayPopover does not show "待检测".
+        assert_eq!(rep.services[0].endpoints.len(), 1);
+        assert!(rep.services[0].endpoints[0].reachable);
+        assert_eq!(rep.services[0].endpoints[0].status_code, Some(200));
+        assert!(rep.services[0].endpoints[0].host.is_empty());
+        assert!(redacted.link_health.as_ref().unwrap().observed.is_none());
         assert!(redacted.guard_advice.is_none());
         assert!(redacted.last_guard_event.is_none());
         assert_eq!(mask_ip_for_tray("2001:db8:abcd::1"), "2001:db8::*");

@@ -613,21 +613,27 @@ check("I46 old detail view attributed default exit metadata to split-route servi
 check("I46 split-route service never inherits mismatched default exit metadata", attr,
       "(and hasDefault hasSvc (distinct svcIp defaultIp) newUsesDefault)")
 
-# I48. DNSBL classification over (queried, answered, hits). queried = 0 means the
-# exit is IPv6 or absent (zones cover IPv4 only). A timed-out IPv4 check is
-# incomplete, never "IPv6", and never clean.
-dnsbl = variables("Int", "queried answered hits") + """
-(assert (and (or (= queried 0) (= queried 13)) (<= 0 hits answered queried)))
-(define-fun oldSaysIpv6 () Bool (= answered 0))
-(define-fun newSaysIpv6 () Bool (= queried 0))
-(define-fun newIncomplete () Bool (and (> queried 0) (< answered queried)))
-(define-fun newClean () Bool (and (= hits 0) (> queried 0) (= answered queried)))
+# I48. DNSBL classification over (isIpv6, deferred, queried, answered, hits).
+# IPv6 exits are unsupported ("IPv6"), deferred shallow IPv4 checks are pending deep
+# mode (never "IPv6" and never clean), and timed-out IPv4 checks are incomplete.
+dnsbl = variables("Int", "queried answered hits") + variables("Bool", "isIpv6 deferred") + """
+(assert (=> isIpv6 (= queried 0)))
+(assert (=> deferred (= queried 0)))
+(assert (=> (not (or isIpv6 deferred)) (= queried 13)))
+(assert (<= 0 hits answered queried))
+(define-fun oldSaysIpv6 () Bool (= queried 0))
+(define-fun newSaysIpv6 () Bool isIpv6)
+(define-fun newDeferred () Bool (and (not isIpv6) deferred))
+(define-fun newIncomplete () Bool (and (not isIpv6) (not deferred) (< answered queried)))
+(define-fun newClean () Bool (and (not isIpv6) (not deferred) (= hits 0) (= answered queried)))
 """
-check("I48 old label called a fully timed-out IPv4 check IPv6", dnsbl,
-      "(and (= queried 13) oldSaysIpv6)", True)
-check("I48 IPv6 label iff not applicable; clean only with every source answering", dnsbl, """
-  (or (and newSaysIpv6 (> queried 0)) (and (= queried 0) (not newSaysIpv6))
-      (and newClean (< answered 13)) (and newIncomplete newClean))""")
+check("I48 old queried=0 check mislabeled deferred IPv4 passive open as IPv6", dnsbl,
+      "(and (not isIpv6) deferred oldSaysIpv6)", True)
+check("I48 IPv6 iff unsupported; deferred IPv4 never claims IPv6 or clean; clean requires all 13", dnsbl, """
+  (or (and newSaysIpv6 (not isIpv6))
+      (and newDeferred (or newSaysIpv6 newClean newIncomplete))
+      (and newClean (or isIpv6 deferred (< answered 13)))
+      (and newIncomplete newClean))""")
 
 # I49. Detail post-check. Evidence e (IP, geo source, colo) may change on the same
 # route when a periodic report lands. Only route/port changes invalidate. The view
@@ -1419,9 +1425,11 @@ guard_model = variables("Int", "reach total latPen repPen shadowPen altReach alt
 (define-fun streak ((s Int)) Int
   (ite (and eligible (< s threshold)) (ite same_epoch (+ prev 1) 1) 0))
 (define-fun winner ((a Int) (b Int)) Int (ite (> a b) 1 2))
-(define-fun cur_t () Int (pure_transport reach total latPen))
-(define-fun alt_a () Int (pure_transport altReach total altLatPen))
-(define-fun alt_b () Int (pure_transport altBReach total altBLatPen))
+(define-fun guard_score ((r Int) (t Int) (lp Int) (rp Int) (sp Int)) Int
+  (pure_transport r t lp))
+(define-fun cur_t () Int (guard_score reach total latPen repPen shadowPen))
+(define-fun alt_a () Int (guard_score altReach total altLatPen altRepPen shadowPen))
+(define-fun alt_b () Int (guard_score altBReach total altBLatPen 0 0))
 (define-fun policy_accept () Bool (and verOk penaltiesOk))
 """
 check("E09 display reputation penalty can cause a false breach and invert candidate order", guard_model,
@@ -1434,7 +1442,11 @@ check("E09/E10 pure transport guard ignores reputation/shadow, resets streak acr
                   same_epoch)
              (and (not verOk) policy_accept)
              (and (not penaltiesOk) policy_accept)
-             (distinct (winner alt_a alt_b) (winner (pure_transport altReach total altLatPen) (pure_transport altBReach total altBLatPen))))""")
+             (distinct (guard_score reach total latPen repPen shadowPen)
+                       (guard_score reach total latPen 0 0))
+             (distinct (winner alt_a alt_b)
+                       (winner (guard_score altReach total altLatPen 0 0)
+                               (guard_score altBReach total altBLatPen repPen shadowPen))))""")
 check("E09 eligible real transport regression can still accumulate and select better candidate", guard_model,
       "(and (> (streak cur_t) 1) (> alt_a (+ cur_t 10)) (>= alt_a threshold))", True)
 

@@ -735,6 +735,7 @@ export interface ProxyAttributeVerdict {
   tor_exit?: boolean | null;
   conflict: boolean;
   supporting_sources: string[];
+  positive_sources?: string[];
   coverage: EvidenceCoverage;
 }
 

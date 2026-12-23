@@ -14,12 +14,45 @@ pub(super) struct DetailKey {
     route: u64,
     auth_generation: u64,
     port: Option<u16>,
+    external_intel_enabled: bool,
     deep_intel: bool,
     include_leaks: bool,
     ip: Option<String>,
     geo: Option<IpGeoSummary>,
     country: Option<String>,
     colo: Option<String>,
+}
+
+fn canonical_ip_opt(ip: Option<&str>) -> Option<String> {
+    let raw = ip?.trim();
+    raw.parse::<std::net::IpAddr>()
+        .ok()
+        .map(|addr| addr.to_canonical().to_string())
+        .or_else(|| Some(raw.to_string()))
+}
+
+fn is_backoff_eligible(result: &RouteResult<AiServiceDetailReport>) -> bool {
+    match result {
+        Err(_) => true,
+        Ok(report) => report.exit_evidence.as_ref().is_some_and(|ev| {
+            let deep_sources: Vec<_> = ev
+                .sources
+                .iter()
+                .filter(|s| {
+                    matches!(
+                        s.source.as_str(),
+                        "doh_ptr" | "dnsbl" | "rdap" | "ripestat_rpki" | "ipwho.is" | "ipinfo.io"
+                    )
+                })
+                .collect();
+            let any_rate_limited = deep_sources
+                .iter()
+                .any(|s| s.outcome == core_model::SourceOutcome::RateLimited);
+            let any_failed = deep_sources.iter().any(|s| s.outcome.is_failure());
+            let any_answered = deep_sources.iter().any(|s| s.outcome.is_answered());
+            any_rate_limited || (any_failed && !any_answered)
+        }),
+    }
 }
 
 impl DetailKey {
@@ -32,16 +65,18 @@ impl DetailKey {
         let ip = svc.and_then(|s| s.exit_ip.clone());
         let geo = report
             .and_then(|r| r.exit_geo.as_ref())
-            .filter(|g| Some(&g.ip) == ip.as_ref())
+            .filter(|g| canonical_ip_opt(Some(&g.ip)) == canonical_ip_opt(ip.as_deref()))
             .cloned();
         let country = svc.and_then(|s| s.exit_trace.as_ref()?.country_code.clone());
         let colo = svc.and_then(|s| s.exit_colo.clone());
-        let deep_intel = force && data.state.settings.external_intel_enabled;
+        let external_intel_enabled = data.state.settings.external_intel_enabled;
+        let deep_intel = force && external_intel_enabled;
         let include_leaks = deep_intel && data.allow_leak_probe(port);
         Self {
             route: data.eval_route,
             auth_generation: data.intel_auth_generation,
             port,
+            external_intel_enabled,
             deep_intel,
             include_leaks,
             ip,
@@ -84,8 +119,8 @@ fn reserve(cache: &mut DetailCache, key: &DetailKey, force: bool) -> Option<Entr
     cache.retain(|_, cell| match cell.get() {
         None => Arc::strong_count(cell) > 1,
         Some((at, result)) => match result {
-            Ok(r) => at.elapsed() < TTL && r.exit_ip.is_some(),
-            Err(_) => at.elapsed() < FAILURE_BACKOFF,
+            Ok(r) if !is_backoff_eligible(result) => at.elapsed() < TTL && r.exit_ip.is_some(),
+            _ => at.elapsed() < FAILURE_BACKOFF,
         },
     });
     if let Some(entry) = cache.get(key)
@@ -93,7 +128,7 @@ fn reserve(cache: &mut DetailCache, key: &DetailKey, force: bool) -> Option<Entr
             || !force
             || entry
                 .get()
-                .is_some_and(|(at, res)| res.is_err() && at.elapsed() < FAILURE_BACKOFF))
+                .is_some_and(|(at, res)| is_backoff_eligible(res) && at.elapsed() < FAILURE_BACKOFF))
     {
         return Some(entry.clone());
     }
@@ -120,7 +155,7 @@ impl Orchestrator {
         force: bool,
     ) -> RouteResult<AiServiceDetailReport> {
         self.detail_with(service_id, force, |key, service| async move {
-            net_probe::intel::probe_ai_service_detail_with_options(
+            net_probe::intel::probe_ai_service_detail_with_mode(
                 &service,
                 key.ip.as_deref(),
                 key.geo.as_ref(),
@@ -129,6 +164,7 @@ impl Orchestrator {
                 key.port,
                 key.include_leaks,
                 key.deep_intel,
+                key.external_intel_enabled,
             )
             .await
         })
@@ -167,7 +203,9 @@ impl Orchestrator {
             } else if deep_key != shallow_key
                 && let Some(existing_deep) = data.service_detail_cache.get(&deep_key).filter(|cell| {
                     cell.get().is_some_and(|(at, res)| {
-                        at.elapsed() < TTL && res.as_ref().is_ok_and(|r| r.exit_ip.is_some())
+                        !is_backoff_eligible(res)
+                            && at.elapsed() < TTL
+                            && res.as_ref().is_ok_and(|r| r.exit_ip.is_some())
                     })
                 })
             {
@@ -184,7 +222,13 @@ impl Orchestrator {
             _ = self.route_changed(key.route) => return Err(route_error()),
             result = entry.get_or_init(|| async {
                 let result = fetch(key.clone(), service.clone()).await.and_then(|report| {
-                    if report.exit_ip == key.ip { Ok(report) } else { Err(route_error()) }
+                    if canonical_ip_opt(report.exit_ip.as_deref())
+                        == canonical_ip_opt(key.ip.as_deref())
+                    {
+                        Ok(report)
+                    } else {
+                        Err(route_error())
+                    }
                 });
                 (Instant::now(), result)
             }) => result,
@@ -597,5 +641,114 @@ mod tests {
             .unwrap();
         assert_eq!(recovered.service_id, "claude");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn degraded_ok_detail_report_triggers_backoff_and_short_ttl() {
+        let (_dir, app) = fixture();
+        app.data.write().await.set_current_report(sample());
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let make_rate_limited_report = |id: &str| {
+            let mut r = result(id);
+            r.exit_evidence = Some(core_model::ExitEvidenceSummary {
+                schema_version: core_model::EXIT_EVIDENCE_SCHEMA_VERSION,
+                target: core_model::ObservationTarget {
+                    kind: core_model::ObservationTargetKind::ServiceHost,
+                    service_id: Some(id.to_string()),
+                    host: Some("claude.ai".into()),
+                    ip: Some("203.0.113.12".into()),
+                    address_family: core_model::AddressFamily::Ipv4,
+                    probe_method: "service_detail_deep".into(),
+                    route_generation: None,
+                    auth_generation: None,
+                    proves_live_exit: true,
+                },
+                sources: vec![core_model::EvidenceSourceRecord {
+                    source: "rdap".into(),
+                    granularity: core_model::EvidenceGranularity::Prefix,
+                    origin: core_model::EvidenceOrigin::Provider,
+                    outcome: core_model::SourceOutcome::RateLimited,
+                    observed_at: "2026-12-24T00:00:00Z".into(),
+                    data_window_days: None,
+                    ttl_secs: None,
+                    stale: false,
+                    reason_code: Some("rate_limited".into()),
+                    summary: None,
+                }],
+                coverage: core_model::EvidenceCoverage::default(),
+                verdict: core_model::MergedEvidenceVerdict {
+                    network_type: core_model::NetworkTypeVerdict {
+                        kind: core_model::MergedNetworkType::Unknown,
+                        label: "类型未知".into(),
+                        conflict: false,
+                        supporting_sources: vec![],
+                        coverage: core_model::EvidenceCoverage::default(),
+                    },
+                    proxy_attribute: core_model::ProxyAttributeVerdict {
+                        vpn_or_proxy: None,
+                        tor_exit: None,
+                        conflict: false,
+                        supporting_sources: vec![],
+                        positive_sources: vec![],
+                        coverage: core_model::EvidenceCoverage::default(),
+                    },
+                    location: core_model::LocationVerdict {
+                        observed_country_code: None,
+                        registered_country_code: None,
+                        registration_differs: None,
+                        observed_location_conflict: false,
+                        supporting_sources: vec![],
+                        coverage: core_model::EvidenceCoverage::default(),
+                    },
+                    reputation: core_model::ReputationVerdict {
+                        has_risk_signal: None,
+                        dnsbl_hits: None,
+                        dnsbl_answered: None,
+                        dnsbl_queried: None,
+                        proxycheck_risk: None,
+                        ipapi_abuser: None,
+                        abuseipdb_confidence: None,
+                        rpki_state: None,
+                        conflict: false,
+                        prior_risk_unconfirmed: false,
+                        prior_risk_sources: vec![],
+                        supporting_sources: vec![],
+                        coverage: core_model::EvidenceCoverage::default(),
+                    },
+                    service_response: None,
+                },
+                stale: false,
+            });
+            r
+        };
+
+        for _ in 0..3 {
+            let calls_bg = Arc::clone(&calls);
+            let res = app
+                .detail_with("claude".into(), true, move |_, id| async move {
+                    calls_bg.fetch_add(1, Ordering::SeqCst);
+                    Ok(make_rate_limited_report(&id))
+                })
+                .await
+                .unwrap();
+            assert_eq!(res.service_id, "claude");
+        }
+        // Rapid forced retries within FAILURE_BACKOFF must not hammer the rate-limited upstream.
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Passive open must not pin the degraded deep report as a healthy 15m deep cache.
+        let passive_calls = Arc::new(AtomicUsize::new(0));
+        let passive_calls_bg = Arc::clone(&passive_calls);
+        let passive = app
+            .detail_with("claude".into(), false, move |key, id| async move {
+                assert!(!key.deep_intel);
+                passive_calls_bg.fetch_add(1, Ordering::SeqCst);
+                Ok(result(&id))
+            })
+            .await
+            .unwrap();
+        assert_eq!(passive.service_id, "claude");
+        assert_eq!(passive_calls.load(Ordering::SeqCst), 1);
     }
 }

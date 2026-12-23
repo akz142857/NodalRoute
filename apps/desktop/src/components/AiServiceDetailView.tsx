@@ -458,9 +458,35 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
     const svcAbuseConfidence = sameExitAsDefault ? aiReport?.abuseipdb_confidence : undefined;
     const dnsblHits = detail?.dnsbl_listed_count ?? svc?.dnsbl_hits ?? 0;
     const dnsblAnswers = detail?.dnsbl_total_count ?? svc?.dnsbl_total ?? 0;
-    // DNSBL zones cover IPv4 only. An IPv6 exit is not applicable, not incomplete.
-    const dnsblApplicable = detail ? detail.dnsbl.length > 0 : !!exitIp && !exitIp.includes(":");
-    const incomplete = dnsblApplicable && (!dnsblAnswers || dnsblAnswers < (detail?.dnsbl.length ?? 13));
+    const activeEvidence = detail?.exit_evidence ?? svc?.exit_evidence ?? null;
+    const dnsblRecord = activeEvidence?.sources.find((s) => s.source === "dnsbl") ?? null;
+    const dnsblIsIpv4 = !!exitIp && !exitIp.includes(":");
+    const dnsblDisabled = dnsblRecord?.outcome === "disabled";
+    const dnsblDisabledReason = dnsblRecord?.reason_code ?? null;
+    // DNSBL zones cover IPv4 only. Separate IPv6/bogon (unsupported) from deferred shallow IPv4 checks.
+    const dnsblApplicable = dnsblIsIpv4 && dnsblRecord?.outcome !== "unsupported" && !detail?.is_bogon;
+    const dnsblQueried = detail && detail.dnsbl.length > 0
+      ? detail.dnsbl.length
+      : activeEvidence?.verdict.reputation.dnsbl_queried ?? (dnsblDisabled ? 0 : 13);
+    const dnsblDeferred = dnsblApplicable && (
+      dnsblDisabled ||
+      (detail != null &&
+        detail.dnsbl.length === 0 &&
+        dnsblAnswers === 0 &&
+        dnsblRecord?.outcome !== "failed" &&
+        dnsblRecord?.outcome !== "timeout")
+    );
+    const incomplete =
+      dnsblApplicable &&
+      !dnsblDeferred &&
+      (!dnsblAnswers || dnsblAnswers < (dnsblQueried || 13));
+    const torVerdict = activeEvidence?.verdict.proxy_attribute.tor_exit;
+    const torDetected = svc?.tor_exit === true || torVerdict === true;
+    const torChecked =
+      torDetected ||
+      torVerdict === false ||
+      (dnsblApplicable && !dnsblDeferred && dnsblAnswers > 0 && !incomplete);
+    const anyEndpointReachable = (svc?.endpoints ?? []).some((e) => e.reachable);
     const requestGenRef = React.useRef(0);
     const mountedRef = React.useRef(true);
     const refreshingAllRef = React.useRef(false);
@@ -679,7 +705,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
       const pts = history?.points ?? [];
       const seen: Array<{
         timestamp: string;
-        ip: string;
+        ip: string | null;
         country: string | null;
         score: number;
         node: string | null;
@@ -696,7 +722,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                 : p.antigravity_score;
         seen.push({
           timestamp: p.timestamp,
-          ip: p.exit_ip ?? "-",
+          ip: p.exit_ip ?? null,
           country: p.country_code,
           score,
           node: p.samples?.some(s => s.verified && s.service === serviceId) ? p.active_ai_node : null,
@@ -1124,12 +1150,22 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                 <span className="text-[var(--ds-text-secondary)]">{tr("Tor 退出节点")}</span>
                 <span
                   className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
-                    svc?.tor_exit
+                    torDetected
                       ? "bg-[var(--ds-red)]/14 text-[var(--ds-red)]"
-                      : "bg-[var(--ds-green)]/14 text-[var(--ds-green)]"
+                      : torChecked
+                        ? "bg-[var(--ds-green)]/14 text-[var(--ds-green)]"
+                        : "bg-black/6 text-[var(--ds-text-secondary)] dark:bg-white/10"
                   }`}
                 >
-                  {svc?.tor_exit ? tr("命中 Tor") : tr("未检测到")}
+                  {torDetected
+                    ? tr("命中 Tor")
+                    : torChecked
+                      ? tr("未检测到")
+                      : dnsblDeferred
+                        ? dnsblDisabledReason === "external_intel_disabled"
+                          ? tr("未启用外部情报")
+                          : tr("待深度检测")
+                        : tr("待确认")}
                 </span>
               </div>
               <div className="flex items-center justify-between py-1.5">
@@ -1138,21 +1174,29 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                   className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
                     svc?.cf_challenged
                       ? "bg-[var(--ds-amber)]/15 text-[var(--ds-amber)]"
-                      : "bg-[var(--ds-green)]/14 text-[var(--ds-green)]"
+                      : anyEndpointReachable
+                        ? "bg-[var(--ds-green)]/14 text-[var(--ds-green)]"
+                        : "bg-black/6 text-[var(--ds-text-secondary)] dark:bg-white/10"
                   }`}
                 >
-                  {svc?.cf_challenged ? tr("触发人机挑战") : tr("直接放行")}
+                  {svc?.cf_challenged
+                    ? tr("触发人机挑战")
+                    : anyEndpointReachable
+                      ? tr("直接放行")
+                      : tr("待确认")}
                 </span>
               </div>
               <div className="flex items-center justify-between py-1.5">
                 <span className="text-[var(--ds-text-secondary)]">{tr("ProxyCheck 风险分")}</span>
                 <span
                   className={`mono rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
-                    (svc?.risk_source_score ?? 0) >= 66
-                      ? "bg-[var(--ds-red)]/14 text-[var(--ds-red)]"
-                      : (svc?.risk_source_score ?? 0) >= 33
-                        ? "bg-[var(--ds-amber)]/15 text-[var(--ds-amber)]"
-                        : "bg-[var(--ds-green)]/14 text-[var(--ds-green)]"
+                    svc?.risk_source_score == null
+                      ? "bg-black/6 text-[var(--ds-text-secondary)] dark:bg-white/10"
+                      : svc.risk_source_score >= 66
+                        ? "bg-[var(--ds-red)]/14 text-[var(--ds-red)]"
+                        : svc.risk_source_score >= 33
+                          ? "bg-[var(--ds-amber)]/15 text-[var(--ds-amber)]"
+                          : "bg-[var(--ds-green)]/14 text-[var(--ds-green)]"
                   }`}
                 >
                   {svc?.risk_source_score !== null && svc?.risk_source_score !== undefined
@@ -1166,16 +1210,26 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                   className={`mono rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
                     dnsblHits > 0
                       ? "bg-[var(--ds-red)]/14 text-[var(--ds-red)]"
-                      : !dnsblApplicable
+                      : !dnsblApplicable || dnsblDeferred
                         ? "bg-black/6 text-[var(--ds-text-secondary)] dark:bg-white/10"
-                      : incomplete
-                        ? "bg-[var(--ds-amber)]/15 text-[var(--ds-amber)]"
-                        : "bg-[var(--ds-green)]/14 text-[var(--ds-green)]"
+                        : incomplete
+                          ? "bg-[var(--ds-amber)]/15 text-[var(--ds-amber)]"
+                          : "bg-[var(--ds-green)]/14 text-[var(--ds-green)]"
                   }`}
                 >
                   {dnsblHits > 0
                     ? tr("命中 {0} 项", dnsblHits)
-                    : !dnsblApplicable ? tr("不适用 (IPv6)") : incomplete ? tr("检查未完成") : tr("0/{0} 纯净", dnsblAnswers)}
+                    : !dnsblApplicable
+                      ? !dnsblIsIpv4
+                        ? tr("不适用 (IPv6)")
+                        : tr("待确认")
+                      : dnsblDeferred
+                        ? dnsblDisabledReason === "external_intel_disabled"
+                          ? tr("未启用外部情报")
+                          : tr("待深度检测")
+                        : incomplete
+                          ? tr("检查未完成")
+                          : tr("0/{0} 纯净", dnsblAnswers)}
                 </span>
               </div>
               <div className="flex items-center justify-between py-1.5">
@@ -1184,7 +1238,10 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                   className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
                     svcIpapiAbuser || (svcAbuseConfidence ?? 0) >= 15
                       ? "bg-[var(--ds-red)]/14 text-[var(--ds-red)]"
-                      : "bg-[var(--ds-green)]/14 text-[var(--ds-green)]"
+                      : svcIpapiAbuser === false ||
+                          (svcAbuseConfidence !== null && svcAbuseConfidence !== undefined)
+                        ? "bg-[var(--ds-green)]/14 text-[var(--ds-green)]"
+                        : "bg-black/6 text-[var(--ds-text-secondary)] dark:bg-white/10"
                   }`}
                 >
                   {svcIpapiAbuser
@@ -1555,12 +1612,15 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                     <div className="mt-1 flex items-center gap-1.5 font-semibold">
                       <span>{countryFlag(gs.country_code)}</span>
                       <span className="truncate">
-                        {[gs.country ?? gs.country_code, gs.city].filter(Boolean).join(" / ") || "-"}
+                        {scrubIpAddresses(
+                          [gs.country ?? gs.country_code, gs.city].filter(Boolean).join(" / ") || "-",
+                          hideIp,
+                        )}
                       </span>
                     </div>
                     {gs.note && (
                       <div className="mono mt-0.5 truncate text-[10px] text-[var(--ds-text-secondary)]">
-                        {gs.note}
+                        {scrubIpAddresses(gs.note, hideIp)}
                       </div>
                     )}
                   </div>
@@ -1682,7 +1742,9 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                         {formatRelativeTime(row.timestamp)}
                       </span>
                       <span>{countryFlag(row.country)}</span>
-                      <span className="mono truncate font-medium">{maskIp(row.ip, hideIp)}</span>
+                      <span className="mono truncate font-medium">
+                        {row.ip ? maskIp(row.ip, hideIp) : "-"}
+                      </span>
                       {row.node && row.node !== row.ip && (
                         <span className="truncate text-[10.5px] text-[var(--ds-text-secondary)]">
                           · {maskNodeName(row.node, hideIp)}

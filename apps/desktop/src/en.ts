@@ -1161,7 +1161,7 @@ export const english = {
   "支持免重启热更新 AI 探测端点、受限地区表、机房 ASN 关键词与评分扣分权重（scoring-policy.json）": "Update AI endpoints, restricted regions, hosting ASN keywords and penalties without restarting.",
   "编辑 / 热更新策略": "Edit Policy",
   "评分策略包热更新 (scoring-policy.json)": "Scoring Policy (scoring-policy.json)",
-  "修改或拉取远程 JSON 后即时生效并触发复测，无需重启应用": "Apply changes immediately and retest without restarting.",
+  "本地和远程 JSON 均须声明版本 v3.1。校验失败时保留当前策略。": "Local and remote JSON must specify version v3.1. Failed validation keeps the current policy.",
   "恢复内置默认": "Restore Defaults",
   "校验并热生效": "Validate and Apply",
   "从远程 HTTPS 地址热更新策略包": "Download policy over HTTPS",
@@ -3229,5 +3229,7 @@ export const english = {
   " · 超时 {0}": " · {0} timed out",
   " · 失败 {0}": " · {0} failed",
   "部署地 {0} 与注册地 {1} 不同（仅作归属说明，不构成漂移）": "Observed location {0} differs from registered {1} (informational only, not drift)",
-  "历史证据已过期，仅供参考": "Historical evidence is stale and shown for reference only"
+  "历史证据已过期，仅供参考": "Historical evidence is stale and shown for reference only",
+  "上次命中，本次未能确认": "Previously flagged; could not be confirmed this time",
+  "多源结论存在分歧，请核对下方来源": "Sources disagree; review individual sources below"
 } as const;

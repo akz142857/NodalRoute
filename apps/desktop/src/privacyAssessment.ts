@@ -47,7 +47,9 @@ export function assess(state?: PrivacyState, browser?: BrowserReport, native?: L
 export function dimensions(report: AiReadinessReport) {
   const b = report.network_breakdown;
   const ip = report.exit_geo;
-  const reputation = ip && (ip.is_proxy != null || ip.is_hosting != null || report.proxycheck_risk != null ||
+  const rep = report.exit_evidence?.verdict?.reputation;
+  const priorUnconfirmed = Boolean(rep?.prior_risk_unconfirmed && rep.has_risk_signal !== true);
+  const reputation = !priorUnconfirmed && ip && (ip.is_proxy != null || ip.is_hosting != null || report.proxycheck_risk != null ||
     report.dnsbl_total > 0 || report.abuseipdb_confidence != null || report.ipapi_abuser != null || report.tor_exit);
   return {
     quality: report.avg_latency_ms != null || report.services.some(s => s.endpoints?.length)

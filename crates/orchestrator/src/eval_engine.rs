@@ -349,7 +349,15 @@ impl Orchestrator {
             }
             body.extend_from_slice(&chunk);
         }
-        let policy: ScoringPolicy = serde_json::from_slice(&body).map_err(|e| {
+        self.apply_remote_policy_bytes(trimmed, &body).await
+    }
+
+    pub(crate) async fn apply_remote_policy_bytes(
+        &self,
+        trimmed: String,
+        body: &[u8],
+    ) -> RouteResult<ScoringPolicyDocument> {
+        let policy: ScoringPolicy = serde_json::from_slice(body).map_err(|e| {
             RouteError::new(FailureStage::SchemaGuard, "远程策略包 JSON 结构无效")
                 .with_detail(e.to_string())
         })?;
@@ -474,6 +482,7 @@ impl Orchestrator {
         guard.previous_ai_report = None;
         guard.last_guard_event = None;
         guard.ai_guard.advice = None;
+        guard.ai_guard.streak = None;
         guard.consecutive_guard_breaches = 0;
         self.invalidate_eval_history_cache();
         self.publish_eval_locked(&mut guard);
@@ -748,6 +757,110 @@ mod tests {
         }
         let ok = url::Url::parse("https://cdn.example.com/policy.json").unwrap();
         assert!(validate_remote_policy_url(&ok).is_ok());
+    }
+
+    #[tokio::test]
+    async fn e10_remote_policy_bytes_and_startup_load_enforce_v3_1_and_preserve_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = vault::VaultPaths::from_root(dir.path().into()).unwrap();
+
+        // 1) Startup fallback on invalid on-disk policies (missing version, old v3.0, v99.0, bad penalty, corrupt JSON)
+        for bad_doc in [
+            r#"{"policy":{"jitter_max_penalty":12},"source":"local_custom","remote_url":null,"updated_at":null}"#.to_string(),
+            serde_json::json!({
+                "policy": { "version": "v3.0", "jitter_max_penalty": 12 },
+                "source": "local_custom",
+                "remote_url": null,
+                "updated_at": null
+            })
+            .to_string(),
+            serde_json::json!({
+                "policy": { "version": "v99.0", "jitter_max_penalty": 12 },
+                "source": "remote_updated",
+                "remote_url": "https://cdn.example.com/p.json",
+                "updated_at": null
+            })
+            .to_string(),
+            serde_json::json!({
+                "policy": { "version": "v3.1", "proxy_or_tor_penalty": 101 },
+                "source": "local_custom",
+                "remote_url": null,
+                "updated_at": null
+            })
+            .to_string(),
+            "{not-valid-json".to_string(),
+        ] {
+            std::fs::write(&paths.scoring_policy_file, &bad_doc).unwrap();
+            let app = Orchestrator::open_with_paths(paths.clone()).unwrap();
+            let active = app.get_scoring_policy().await;
+            assert_eq!(active.source, "builtin");
+            assert_eq!(active.policy.version, net_probe::scoring::SCORING_ENGINE_VERSION);
+            assert_eq!(
+                active.policy.jitter_max_penalty,
+                ScoringPolicy::builtin_v3().jitter_max_penalty
+            );
+            // Startup fallback must not clobber the existing file on disk.
+            assert_eq!(
+                std::fs::read_to_string(&paths.scoring_policy_file).unwrap(),
+                bad_doc
+            );
+        }
+
+        // 2) Valid v3.1 custom weights survive startup load intact
+        let mut custom = ScoringPolicy::builtin_v3();
+        custom.claude_hosting_penalty = 23;
+        let custom_doc = ScoringPolicyDocument {
+            policy: custom.clone(),
+            source: "local_custom".into(),
+            remote_url: None,
+            updated_at: Some("2026-12-23T10:00:00Z".into()),
+        };
+        vault::save_json_atomic(&paths.scoring_policy_file, &custom_doc).unwrap();
+        let app = Orchestrator::open_with_paths(paths.clone()).unwrap();
+        let loaded = app.get_scoring_policy().await;
+        assert_eq!(loaded.source, "local_custom");
+        assert_eq!(loaded.policy.claude_hosting_penalty, 23);
+        let saved_bytes = std::fs::read(&paths.scoring_policy_file).unwrap();
+
+        // 3) Remote JSON equivalent path rejects invalid version/missing version/bad penalty without overwriting
+        let before_route = app.data.read().await.eval_route;
+        for bad_remote in [
+            r#"{"claude_hosting_penalty":15}"#.to_string(),
+            serde_json::json!({"version": "v3.0", "claude_hosting_penalty": 15}).to_string(),
+            serde_json::json!({"version": "v99.0", "claude_hosting_penalty": 15}).to_string(),
+            serde_json::json!({"version": "v3.1", "timezone_mismatch_penalty": -1}).to_string(),
+        ] {
+            let err = app
+                .apply_remote_policy_bytes(
+                    "https://cdn.example.com/bad-policy.json".into(),
+                    bad_remote.as_bytes(),
+                )
+                .await;
+            assert!(err.is_err());
+            assert_eq!(app.data.read().await.eval_route, before_route);
+            assert_eq!(app.get_scoring_policy().await.source, "local_custom");
+            assert_eq!(app.get_scoring_policy().await.policy.claude_hosting_penalty, 23);
+            assert_eq!(std::fs::read(&paths.scoring_policy_file).unwrap(), saved_bytes);
+            assert!(app.get_settings().await.scoring_policy_url.is_none());
+        }
+
+        // 4) Valid remote v3.1 JSON updates active policy, file, settings URL, and advances route
+        let mut remote_policy = ScoringPolicy::builtin_v3();
+        remote_policy.claude_hosting_penalty = 27;
+        let updated = app
+            .apply_remote_policy_bytes(
+                "https://cdn.example.com/v3.1.json".into(),
+                serde_json::to_vec(&remote_policy).unwrap().as_slice(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.source, "remote_updated");
+        assert_eq!(updated.policy.claude_hosting_penalty, 27);
+        assert_ne!(app.data.read().await.eval_route, before_route);
+        assert_eq!(
+            app.get_settings().await.scoring_policy_url.as_deref(),
+            Some("https://cdn.example.com/v3.1.json")
+        );
     }
 
     #[tokio::test]

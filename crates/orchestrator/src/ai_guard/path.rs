@@ -11,13 +11,14 @@ use singbox_manager::ClashApiClient;
 use super::digest;
 use crate::Orchestrator;
 
-/// Never combine samples from incompatible evidence or scoring versions.
+/// Never combine samples from incompatible evidence, auth, or scoring versions.
 /// The network UUID is fresh on launch and after a network change.
 pub(super) fn control_epoch(data: &crate::OrchestratorData) -> String {
     digest((
         "transport-control-v2",
         core_model::EXIT_EVIDENCE_SCHEMA_VERSION,
         data.ai_guard.network.as_bytes(),
+        data.intel_auth_generation,
         &data.scoring_policy.policy,
         data.state.settings.scoring_profile_mode,
     ))

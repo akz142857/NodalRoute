@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::observability::CheckStatus;
 
 pub const EXIT_EVIDENCE_SCHEMA_VERSION: u32 = 1;
+pub const SHADOW_SCORING_VERSION: &str = "shadow-dedup-v1";
 
 /// No other service has a verified representative trace endpoint.
 pub fn service_trace_host(service_id: &str) -> Option<&'static str> {
@@ -242,6 +243,13 @@ pub struct ReputationVerdict {
     pub rpki_state: Option<RpkiValidationState>,
     #[serde(default)]
     pub conflict: bool,
+    /// Set when a risk source confirmed a hit in the previous sample on the same
+    /// IP, path, epoch, and scoring version, but failed to reconfirm on recheck.
+    #[serde(default)]
+    pub prior_risk_unconfirmed: bool,
+    /// Risk sources whose prior confirmed hit could not be reconfirmed on recheck.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prior_risk_sources: Vec<String>,
     #[serde(default)]
     pub supporting_sources: Vec<String>,
     #[serde(default)]
@@ -561,6 +569,12 @@ pub struct AiServiceReadiness {
     pub endpoints: Vec<AiEndpointProbe>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_evidence: Option<ExitEvidenceSummary>,
+    /// Shadow deduplicated score comparison (parallel to live display score; never used for auto-guard).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_score: Option<ShadowScoreComparison>,
+    /// Smoothed performance-only latency across same-path/same-epoch samples (raw endpoint timings stay untouched).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smoothed_latency_ms: Option<u64>,
 }
 
 impl AiServiceReadiness {
@@ -625,6 +639,8 @@ pub struct ServicePolicyDef {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ScoringPolicy {
+    // Missing wire versions must not inherit the built-in policy's version.
+    #[serde(default)]
     pub version: String,
     pub restricted_ai_countries: Vec<String>,
     pub extra_hosting_keywords: Vec<String>,
@@ -923,6 +939,38 @@ pub struct ScoreBreakdown {
     pub deductions: Vec<String>,
 }
 
+/// One fact-deduplicated penalty category produced by the PR 3 shadow scorer.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShadowCategoryPenalty {
+    pub category: String,
+    pub applied_penalty: u8,
+    pub cap: u8,
+    #[serde(default)]
+    pub sources: Vec<String>,
+}
+
+/// Parallel shadow-score comparison computed from merged evidence without altering
+/// live display scores or automatic control decisions.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShadowScoreComparison {
+    pub algorithm_version: String,
+    pub policy_version: String,
+    #[serde(default)]
+    pub scoring_mode: ScoringProfileMode,
+    pub legacy_score: u8,
+    pub shadow_score: u8,
+    pub delta: i16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip_purity_score: Option<u8>,
+    pub gate_waf_score: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_quality_score: Option<u8>,
+    #[serde(default)]
+    pub categories: Vec<ShadowCategoryPenalty>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub display_only_signals: Vec<String>,
+}
+
 /// A reachability comparison, independent of AI scoring and routing decisions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1145,6 +1193,9 @@ pub struct AiReadinessReport {
     pub direct_evidence: Option<ExitEvidenceSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dual_stack_exit: Option<DualStackExitObservation>,
+    /// Shadow deduplicated network score comparison (parallel to live display score).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_score: Option<ShadowScoreComparison>,
     pub generated_at: String,
 }
 
@@ -1425,8 +1476,20 @@ mod tests {
         assert!(legacy_ai.exit_evidence.is_none());
         assert!(legacy_ai.direct_evidence.is_none());
         assert!(legacy_ai.dual_stack_exit.is_none());
+        assert!(legacy_ai.shadow_score.is_none());
         assert!(legacy_ai.services[0].exit_evidence.is_none());
+        assert!(legacy_ai.services[0].shadow_score.is_none());
+        assert!(legacy_ai.services[0].smoothed_latency_ms.is_none());
         assert!(legacy_ai.services[0].exit_trace.as_ref().unwrap().address_family.is_none());
+
+        let legacy_rep: ReputationVerdict = serde_json::from_value(serde_json::json!({
+            "has_risk_signal": false,
+            "conflict": false,
+            "supporting_sources": ["dnsbl"]
+        }))
+        .unwrap();
+        assert!(!legacy_rep.prior_risk_unconfirmed);
+        assert!(legacy_rep.prior_risk_sources.is_empty());
 
         let legacy_exit: ExitSummaryReport = serde_json::from_value(serde_json::json!({
             "proxy_running": true,

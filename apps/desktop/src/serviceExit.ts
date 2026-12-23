@@ -40,6 +40,15 @@ export function measuredExit(service?: Sample | null) {
   return ip;
 }
 
+// A Trace proves the address, but a successful Trace alone says nothing about reputation.
+export function visibleIpScore(service: AiServiceReadiness): number | null {
+  if (!measuredExit(service)) return null;
+  const rep = service.exit_evidence?.verdict?.reputation;
+  if (rep?.prior_risk_unconfirmed && rep.has_risk_signal !== true) return null;
+  if (rep?.has_risk_signal == null || !(rep.coverage?.answered_sources > 0)) return null;
+  return service.breakdown?.ip_purity_score ?? null;
+}
+
 export function missingExitReason(service?: Sample | null) {
   switch (service?.exit_trace?.error) {
     case "timeout": return "出口检测超时，请重新检测";

@@ -849,6 +849,8 @@ pub fn merge_exit_evidence(input: &EvidenceMergeInput) -> ExitEvidenceSummary {
         abuseipdb_confidence,
         rpki_state,
         conflict: rep_conflict,
+        prior_risk_unconfirmed: false,
+        prior_risk_sources: Vec::new(),
         supporting_sources: rep_support.into_iter().collect(),
         coverage: coverage_from_records(&reputation_records),
     };

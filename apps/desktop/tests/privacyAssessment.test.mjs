@@ -65,4 +65,13 @@ test("no apparent 100 for an unmeasured dimension", () => {
   assert.deepEqual(dimensions(score),{quality:undefined,reputation:undefined});
   assert.deepEqual(dimensions({...score,avg_latency_ms:10}),{quality:100,reputation:undefined});
   assert.deepEqual(dimensions({...score,exit_geo:{is_hosting:false}}),{quality:undefined,reputation:100});
+  assert.deepEqual(dimensions({
+    ...score,
+    exit_geo:{is_hosting:false},
+    exit_evidence:{
+      schema_version:1,
+      stale:false,
+      verdict:{reputation:{has_risk_signal:null,prior_risk_unconfirmed:true,prior_risk_sources:["dnsbl"]}},
+    },
+  }),{quality:undefined,reputation:undefined});
 });

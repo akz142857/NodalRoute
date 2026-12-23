@@ -25,7 +25,7 @@ pub(crate) use path::observe;
 pub(crate) struct GuardState {
     network: Uuid,
     pub(crate) advice: Option<GuardAdvice>,
-    streak: Option<(String, String)>,
+    pub(crate) streak: Option<(String, String)>,
 }
 
 impl Default for GuardState {

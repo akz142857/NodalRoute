@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { measuredExit, observeExit } from "../src/serviceExit.ts";
+import { measuredExit, observeExit, visibleIpScore } from "../src/serviceExit.ts";
 import { containsAddress, maskNodeName } from "../src/ipPrivacy.ts";
 
 test("route labels and guard messages mask embedded addresses without changing normal names", () => {
@@ -94,4 +94,35 @@ test("stale, incompatible and misbound evidence cannot replace a service baselin
   }
   assert.equal(measuredExit({ ...next, exit_trace: { ...next.exit_trace, address_family: "ipv6" } }), null);
   assert.equal(observeExit(history, { ...next, exit_evidence: evidence }), true);
+});
+
+test("a live address or a successful geo lookup cannot supply a missing reputation score", () => {
+  const svc = { ...sample("192.0.2.4"), breakdown: { ip_purity_score: 100 } };
+  assert.equal(visibleIpScore(svc), null);
+  const reputation = { coverage: { answered_sources: 0 }, has_risk_signal: null };
+  svc.exit_evidence = {
+    schema_version: 1, verdict: { reputation }, coverage: { answered_sources: 3 },
+    target: { kind: "service_host", service_id: svc.id, host: "claude.ai",
+      ip: svc.exit_ip, address_family: "ipv4", proves_live_exit: true },
+  };
+  assert.equal(measuredExit(svc), svc.exit_ip);
+  assert.equal(visibleIpScore(svc), null);
+  reputation.coverage.answered_sources = 1;
+  assert.equal(visibleIpScore(svc), null);
+  reputation.has_risk_signal = false;
+  assert.equal(visibleIpScore(svc), 100);
+  reputation.has_risk_signal = true;
+  svc.breakdown.ip_purity_score = 0;
+  assert.equal(visibleIpScore(svc), 0);
+  // Failed recheck after a prior confirmed hit must hide a clean IP score rather than claim 100.
+  reputation.has_risk_signal = false;
+  reputation.prior_risk_unconfirmed = true;
+  svc.breakdown.ip_purity_score = 100;
+  assert.equal(visibleIpScore(svc), null);
+  reputation.has_risk_signal = true;
+  svc.breakdown.ip_purity_score = 20;
+  assert.equal(visibleIpScore(svc), 20);
+  reputation.prior_risk_unconfirmed = false;
+  svc.exit_evidence.stale = true;
+  assert.equal(visibleIpScore(svc), null);
 });

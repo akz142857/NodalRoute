@@ -1345,6 +1345,99 @@ check("T16 stale liveState after tab switch shows non-zero total alongside 0 pro
 check("T16 invalidating liveState on tab exit eliminates contradictory live counts", t16,
       "(and reenteredLive (or (> newShownItems 0) (distinct newShownTotal (+ freshProxy freshDirect))))")
 
+# Exit intelligence E07–E10.
+# E07: Fact-deduplicated shadow scoring — capped max per category, unknown composite
+# risk score display-only (never stacked on top of itemized facts).
+facts = variables("Int", "a b composite cap") + """
+(assert (and (<= 0 a 100) (<= 0 b 100) (<= 0 composite 100) (<= 0 cap 100)))
+(define-fun merge ((x Int) (y Int)) Int
+  (let ((m (ite (> x y) x y))) (ite (> m cap) cap m)))
+(define-fun shadow_pen ((x Int) (y Int) (comp Int)) Int (merge x y))
+"""
+check("E07 additive penalties double-count a repeated fact", facts,
+      "(and (> a 0) (< (+ a a) cap) (> (+ a a) (merge a a)))", True)
+check("E07 capped maximum is order, duplicate and composite independent; absent contributes zero", facts,
+      """(or (distinct (merge a b) (merge b a))
+             (distinct (merge a b) (merge (merge a b) a))
+             (distinct (merge a b) (merge (merge a b) 0))
+             (distinct (shadow_pen a b composite) (shadow_pen a b 0))
+             (> (merge a b) cap))""")
+
+# E08: Prior confirmed risk followed by failed recheck vs fresh hit vs explicit clean,
+# scoped to matching path, route/auth generation, scoring version, address family, and fresh evidence.
+# 0 = no active warning, 1 = current hit, 2 = previous hit unconfirmed.
+signals = variables("Bool", "samePath sameRouteGen sameAuthGen sameVersion sameFamily notStale oldHit hit failed") + """
+(assert (not (and hit failed)))
+(define-fun reuse () Bool (and samePath sameRouteGen sameAuthGen sameVersion sameFamily notStale))
+(define-fun warning () Int (ite hit 1 (ite (and reuse oldHit failed) 2 0)))
+"""
+check("E08 a failed recheck can erase the previous hit if only current positives count",
+      signals, "(and reuse oldHit failed (not hit) (= warning 2))", True)
+check("E08/E10 current risk immediate, prior warning scoped to matching context, explicit clean clears",
+      signals, """(or (and hit (distinct warning 1))
+                      (and reuse oldHit failed (= warning 0))
+                      (and (not reuse) (= warning 2))
+                      (and (not hit) (not failed) (distinct warning 0)))""")
+
+# E08: Status and 4-service mean regressions in stabilize_same_ip_report.
+# Status codes: 0 = Error, 1 = Warning, 2 = Ok.
+stab = variables("Int", "score net s1 s2 s3 s4") + variables(
+    "Bool", "regionBlocked geoBlocked anyOk allOk cfChallenged officialDegraded regionUnknown priorUnconfirmed") + """
+(assert (and (<= 0 score 100) (<= 0 net 100) (<= 0 s1 100) (<= 0 s2 100) (<= 0 s3 100) (<= 0 s4 100)))
+(define-fun old_status () Int (ite (>= score 70) 2 (ite (>= score 45) 1 0)))
+(define-fun new_status () Int
+  (ite (or regionBlocked geoBlocked (not anyOk) (< score 50)) 0
+    (ite (or (not allOk) cfChallenged officialDegraded regionUnknown (< score 75) priorUnconfirmed) 1 2)))
+(define-fun min2 ((x Int) (y Int)) Int (ite (<= x y) x y))
+(define-fun max2 ((x Int) (y Int)) Int (ite (>= x y) x y))
+(define-fun old_risk () Int (min2 net (min2 (min2 s1 s2) (min2 s3 s4))))
+(define-fun mean4 () Int (div (+ s1 s2 s3 s4) 4))
+"""
+check("E08 old 70/45 status rewrite turns Warning (score 70..74 or cf_challenged) into Ok", stab,
+      "(and anyOk (not regionBlocked) (not geoBlocked) (= new_status 1) (= old_status 2))", True)
+check("E08 canonical service status never reports Ok on <75, challenge, missing region, or unconfirmed prior risk", stab,
+      "(and (= new_status 2) (or (< score 75) cfChallenged (not allOk) officialDegraded regionUnknown priorUnconfirmed (not anyOk) regionBlocked geoBlocked))")
+check("E08 old 5-way min risk_score diverges from 4-service mean when network_score is lower", stab,
+      "(and (< net s1) (< net s2) (< net s3) (< net s4) (distinct old_risk mean4))", True)
+check("E08 4-service mean risk_score is independent of network_score and bounded by service scores", stab,
+      """(let ((lo (min2 (min2 s1 s2) (min2 s3 s4)))
+               (hi (max2 (max2 s1 s2) (max2 s3 s4))))
+           (or (< mean4 lo) (> mean4 hi)))""")
+
+# E09/E10: Pure transport guard model, epoch boundary (network, auth, policy, mode), and strict v3.1 policy validation.
+guard_model = variables("Int", "reach total latPen repPen shadowPen altReach altLatPen altRepPen altBReach altBLatPen threshold prev netId1 netId2 auth1 auth2 policy1 policy2 mode1 mode2") + variables(
+    "Bool", "eligible verOk penaltiesOk") + """
+(assert (and (<= 0 total 8) (<= 0 reach total) (<= 0 altReach total) (<= 0 altBReach total)
+             (<= 0 latPen 12) (<= 0 altLatPen 12) (<= 0 altBLatPen 12)
+             (<= 0 repPen 100) (<= 0 shadowPen 100) (<= 0 altRepPen 100)
+             (<= 30 threshold 90) (<= 0 prev 254)))
+(define-fun clamp100 ((v Int)) Int (ite (< v 0) 0 (ite (> v 100) 100 v)))
+(define-fun pure_transport ((r Int) (t Int) (lp Int)) Int
+  (ite (or (<= t 0) (<= r 0)) 0 (clamp100 (- (div (* r 100) t) lp))))
+(define-fun same_epoch () Bool
+  (and (= netId1 netId2) (= auth1 auth2) (= policy1 policy2) (= mode1 mode2)))
+(define-fun streak ((s Int)) Int
+  (ite (and eligible (< s threshold)) (ite same_epoch (+ prev 1) 1) 0))
+(define-fun winner ((a Int) (b Int)) Int (ite (> a b) 1 2))
+(define-fun cur_t () Int (pure_transport reach total latPen))
+(define-fun alt_a () Int (pure_transport altReach total altLatPen))
+(define-fun alt_b () Int (pure_transport altBReach total altBLatPen))
+(define-fun policy_accept () Bool (and verOk penaltiesOk))
+"""
+check("E09 display reputation penalty can cause a false breach and invert candidate order", guard_model,
+      """(and (= (streak cur_t) 0) (> (streak (clamp100 (- cur_t repPen))) 0)
+              (> alt_a alt_b) (< (clamp100 (- alt_a altRepPen)) alt_b))""", True)
+check("E09/E10 pure transport guard ignores reputation/shadow, resets streak across epoch changes, and rejects invalid policies", guard_model,
+      """(or (and (not same_epoch) (> (streak cur_t) 1))
+             (and (or (distinct netId1 netId2) (distinct auth1 auth2)
+                      (distinct policy1 policy2) (distinct mode1 mode2))
+                  same_epoch)
+             (and (not verOk) policy_accept)
+             (and (not penaltiesOk) policy_accept)
+             (distinct (winner alt_a alt_b) (winner (pure_transport altReach total altLatPen) (pure_transport altBReach total altBLatPen))))""")
+check("E09 eligible real transport regression can still accumulate and select better candidate", guard_model,
+      "(and (> (streak cur_t) 1) (> alt_a (+ cur_t 10)) (>= alt_a threshold))", True)
+
 print(f"Z3: {sum(counts.values())} queries matched expectations "
       f"({counts['sat']} SAT witnesses, {counts['unsat']} UNSAT checks)")
 

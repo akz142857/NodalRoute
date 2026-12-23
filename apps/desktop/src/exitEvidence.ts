@@ -185,3 +185,23 @@ export function registrationDiffInfo(evidence?: ExitEvidenceSummary | null): {
     registered: loc.registered_country_code,
   };
 }
+
+export function priorRiskUnconfirmedSources(
+  evidence?: ExitEvidenceSummary | null,
+): string[] | null {
+  if (!evidence || evidence.stale) return null;
+  const rep = evidence.verdict?.reputation;
+  if (!rep?.prior_risk_unconfirmed || rep.has_risk_signal === true) return null;
+  return Array.isArray(rep.prior_risk_sources) ? rep.prior_risk_sources : [];
+}
+
+export function hasEvidenceConflict(evidence?: ExitEvidenceSummary | null): boolean {
+  if (!evidence || evidence.stale || !evidence.verdict) return false;
+  const v = evidence.verdict;
+  return Boolean(
+    v.network_type?.conflict ||
+      v.proxy_attribute?.conflict ||
+      v.location?.observed_location_conflict ||
+      v.reputation?.conflict,
+  );
+}

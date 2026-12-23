@@ -50,8 +50,8 @@ if (location.search === "?activity") {
       http_version:"HTTP/2",tls_version:"TLS 1.3",ok:true,latency_ms:60}]},
     probe_leaks:{system_dns_servers:[ip],dns_observations:[],dns_verdict:"ok",dns_summary:"DNS 检查完成",
       stun_observations:[],udp_verdict:"warning",udp_summary:"暂无 UDP 响应"},
-    probe_ip_intel:{resolved_ip:ip,trust_score:72,geo,trust_label:"示例",dnsbl:[],dnsbl_total_count:0,dnsbl_listed_count:0},
-    probe_rdap:{name:"example.org",kind:"domain",nameservers:[long],statuses:[],raw_json:JSON.stringify({test:long})},
+    probe_ip_intel:{resolved_ip:ip,trust_score:null,geo:{...geo,is_hosting:null},trust_label:"证据不足",dnsbl:[],dnsbl_total_count:0,dnsbl_listed_count:0},
+    probe_rdap:{name:"example.org",kind:"domain",nameservers:[long],statuses:[],raw_json:JSON.stringify({test:long,ip})},
     probe_ai_service_detail:{dnsbl:[],exit_ip:ip,geo_sources:[]},
     verify_rule_lab_live:{direct_reachable:false,direct_error:long,proxy_running:true,proxy_reachable:true,proxy_latency_ms:120,proxy_status_code:200},
     get_eval_state:{running:false,interval_mins:5,report:{
@@ -234,7 +234,15 @@ def check_activity(page, capture):
     for section in ["exit","cloudflare","matrix","ai","intel","leaks"]:
         picker.select_option(section)
         if section=="intel":
+            page.evaluate("localStorage.setItem('nodalroute_hide_ip','0'); dispatchEvent(new StorageEvent('storage'))")
             root.get_by_role("button",name="IP 情报 + DNSBL").click()
+            expect(root.get_by_title("复制 IP")).to_be_visible()
+            expect(root.locator('a[href*="abuseipdb.com/check/"]')).to_be_visible()
+            page.evaluate("localStorage.setItem('nodalroute_hide_ip','1'); dispatchEvent(new StorageEvent('storage'))")
+            expect(root.get_by_title("复制 IP")).to_have_count(0)
+            expect(root.locator('a[href*="abuseipdb.com/check/"]')).to_have_count(0)
+            expect(root.get_by_text("证据不足",exact=True).first).to_be_visible()
+            expect(root.get_by_text("类型未知",exact=True).first).to_be_visible()
         check("probe-" + section)
         if section=="ai":
             root.get_by_title("点击查看 Claude · Code 风险详情与一键修复").click()
@@ -247,7 +255,11 @@ def check_activity(page, capture):
             root.get_by_label("查询 IP、域名或 ASN").fill("example.org")
             root.get_by_role("button",name="RDAP / WHOIS").click()
             root.get_by_role("button",name="查看原始 JSON").click()
+            expect(root.get_by_role("button",name="复制 JSON")).to_have_count(0)
+            expect(root.locator(".act-probe")).not_to_contain_text("2001:db8:abcd:aaaa:bbbb:cccc:dddd:eeee")
             check("rdap")
+            page.evaluate("localStorage.setItem('nodalroute_hide_ip','0'); dispatchEvent(new StorageEvent('storage'))")
+            expect(root.get_by_role("button",name="复制 JSON")).to_be_visible()
     tab("实时连接")
     root.get_by_role("button", name="查询目标 IP 情报").first.click()
     expect(picker).to_have_value("intel")

@@ -134,6 +134,7 @@ struct OrchestratorData {
     config_revision: u64,
     // A node switch can change the exit without changing the kernel PID or port.
     eval_route: u64,
+    intel_auth_generation: u64,
     route_changed_at: chrono::DateTime<Utc>,
     pending_repair: Option<diagnostics::PendingRepair>,
     eval_running: bool,
@@ -445,6 +446,7 @@ impl Orchestrator {
             eval_completed_at: None,
             config_revision: 0,
             eval_route: 0,
+            intel_auth_generation: 0,
             route_changed_at: Utc::now(),
             pending_repair: None,
             eval_running: false,
@@ -1022,20 +1024,23 @@ impl Orchestrator {
             let bypass = old.system_proxy_bypass != settings.system_proxy_bypass;
             let scoring = old.scoring_profile_mode != settings.scoring_profile_mode;
             let guard = old.ai_guard != settings.ai_guard;
+            let intel = old.external_intel_enabled != settings.external_intel_enabled;
             data.edit_settings(|current| current.clone_from(&settings))?;
             launch::sync_session(&mut data);
             // The settings commit is durable even if applying the bypass later fails.
             if monitor {
                 data.reset_link();
             }
-            if scoring || guard {
+            if intel {
+                self.invalidate_intel_auth(&mut data);
+            } else if scoring || guard {
                 self.invalidate_ai_report(&mut data);
             } else if interval || monitor {
                 self.publish_eval_locked(&mut data);
             }
             if interval {
                 self.eval_trigger.notify_one();
-            } else if scoring || guard {
+            } else if scoring || guard || intel {
                 self.notify_eval_auto_locked(&data);
             }
             bypass
@@ -3264,8 +3269,19 @@ impl Orchestrator {
     }
 
     pub async fn probe_exit_summary(&self) -> RouteResult<core_model::ExitSummaryReport> {
-        self.run_diagnostic(true, net_probe::exit::probe_exit_summary)
-            .await
+        self.run_checked_diagnostic(
+            |data, port| {
+                data.check_ai_probe(None, port)?;
+                Ok((
+                    data.allow_direct_comparison(port),
+                    data.state.settings.external_intel_enabled,
+                ))
+            },
+            |port, (direct, intel)| {
+                net_probe::exit::probe_exit_summary_with_options(port, direct, intel)
+            },
+        )
+        .await
     }
 
     pub async fn verify_rule_lab_live(
@@ -3313,7 +3329,7 @@ impl Orchestrator {
 
     pub async fn get_intel_api_keys_status(&self) -> IntelApiKeysStatus {
         let root = self.data.read().await.paths.root.clone();
-        IntelApiKeysStatus {
+        tokio::task::spawn_blocking(move || IntelApiKeysStatus {
             has_ipapi_is_key: sync_backup::load_secret(&root, "intel-ipapi-is-key")
                 .ok()
                 .flatten()
@@ -3322,7 +3338,12 @@ impl Orchestrator {
                 .ok()
                 .flatten()
                 .is_some_and(|s| !s.trim().is_empty()),
-        }
+        })
+        .await
+        .unwrap_or(IntelApiKeysStatus {
+            has_ipapi_is_key: false,
+            has_abuseipdb_key: false,
+        })
     }
 
     pub async fn set_intel_api_keys(
@@ -3330,24 +3351,51 @@ impl Orchestrator {
         ipapi_is_key: Option<String>,
         abuseipdb_key: Option<String>,
     ) -> RouteResult<IntelApiKeysStatus> {
-        let root = self.data.read().await.paths.root.clone();
-        if let Some(k) = ipapi_is_key {
-            let trimmed = k.trim();
-            if trimmed.is_empty() {
-                sync_backup::delete_secret(&root, "intel-ipapi-is-key");
-            } else {
-                sync_backup::store_secret(&root, "intel-ipapi-is-key", trimmed)?;
-            }
-        }
-        if let Some(k) = abuseipdb_key {
-            let trimmed = k.trim();
-            if trimmed.is_empty() {
-                sync_backup::delete_secret(&root, "intel-abuseipdb-key");
-            } else {
-                sync_backup::store_secret(&root, "intel-abuseipdb-key", trimmed)?;
-            }
+        if ipapi_is_key.is_some() || abuseipdb_key.is_some() {
+            let _op = self.op_lock.lock().await;
+            let root = {
+                let mut data = self.data.write().await;
+                // Revoke previous authorization before touching OS credential stores, and
+                // never hold `self.data` across blocking Keychain / DPAPI I/O.
+                self.invalidate_intel_auth(&mut data);
+                data.paths.root.clone()
+            };
+            let io_result = tokio::task::spawn_blocking(move || -> RouteResult<()> {
+                for (name, key) in [
+                    ("intel-ipapi-is-key", ipapi_is_key),
+                    ("intel-abuseipdb-key", abuseipdb_key),
+                ] {
+                    let Some(key) = key else { continue };
+                    if key.trim().is_empty() {
+                        sync_backup::delete_secret(&root, name);
+                        if sync_backup::load_secret(&root, name)?.is_some() {
+                            return Err(RouteError::new(
+                                FailureStage::StorageIo,
+                                "情报密钥删除未完成",
+                            ));
+                        }
+                    } else {
+                        sync_backup::store_secret(&root, name, key.trim())?;
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| RouteError::new(FailureStage::StorageIo, e.to_string()))?;
+            // Also revoke any probe that started while credential I/O was in flight.
+            let mut data = self.data.write().await;
+            self.invalidate_intel_auth(&mut data);
+            drop(data);
+            io_result?;
         }
         Ok(self.get_intel_api_keys_status().await)
+    }
+
+    fn invalidate_intel_auth(&self, data: &mut OrchestratorData) {
+        data.intel_auth_generation = data.intel_auth_generation.wrapping_add(1);
+        data.previous_ai_report = None;
+        data.cached_ai_report = None;
+        self.invalidate_ai_report(data);
     }
 
     /// Legacy booleans never authorize a selector change.
@@ -3394,23 +3442,47 @@ impl Orchestrator {
     }
 
     pub async fn probe_leaks(&self) -> RouteResult<core_model::LeakDiagnosticsReport> {
-        self.run_diagnostic(false, net_probe::leaks::probe_leaks)
-            .await
+        self.run_checked_diagnostic(
+            |data, port| {
+                Self::check_external_intel(data, port)?;
+                if !data.allow_leak_probe(port) {
+                    return Err(RouteError::new(
+                        FailureStage::NetProbe,
+                        "当前保护状态不允许直连泄漏检测。",
+                    ));
+                }
+                Ok(())
+            },
+            |port, ()| net_probe::leaks::probe_leaks(port),
+        )
+        .await
+    }
+
+    fn check_external_intel(data: &OrchestratorData, port: Option<u16>) -> RouteResult<()> {
+        if !data.state.settings.external_intel_enabled {
+            return Err(RouteError::new(
+                FailureStage::NetProbe,
+                "已关闭外部 IP 情报查询，未发送第三方请求。可在设置中开启。",
+            ));
+        }
+        data.check_ai_probe(None, port)
     }
 
     pub async fn probe_ip_intel(
         &self,
         query: Option<String>,
     ) -> RouteResult<core_model::IpIntelReport> {
-        self.run_diagnostic(false, |port| {
+        self.run_checked_diagnostic(Self::check_external_intel, |port, ()| {
             net_probe::intel::probe_ip_intel(query.as_deref(), port)
         })
         .await
     }
 
     pub async fn probe_rdap(&self, query: String) -> RouteResult<core_model::RdapLookupReport> {
-        self.run_diagnostic(false, |port| net_probe::intel::probe_rdap(&query, port))
-            .await
+        self.run_checked_diagnostic(Self::check_external_intel, |port, ()| {
+            net_probe::intel::probe_rdap(&query, port)
+        })
+        .await
     }
 
     pub async fn export_redacted_diagnostics(&self) -> RouteResult<DiagnosticBundle> {
@@ -3705,6 +3777,7 @@ impl Orchestrator {
     }
 
     fn invalidate_ai_report(&self, guard: &mut OrchestratorData) {
+        net_probe::reset_geo_rate_limit();
         guard.pending_repair = None;
         guard.eval_route = guard.eval_route.wrapping_add(1);
         guard.route_changed_at = Utc::now();

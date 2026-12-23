@@ -195,6 +195,12 @@ export function EvaluationSettings({ settings, change, keys, setKeys, status, se
       </Row>
     </Group>
     <Group title={tr("IP 威胁情报")} note={tr("可选。保存设置时更新密钥，留空则保留已有密钥。")}>
+      <Toggle
+        title={tr("外部 IP 情报查询")}
+        hint={tr("开启后向第三方 HTTPS 地理、信誉、PTR、DNSBL 与 RDAP 服务查询出口属性；关闭后不发出第三方情报请求。隐藏 IP 仅影响界面显示。")}
+        value={settings.external_intel_enabled ?? true}
+        onChange={external_intel_enabled => change({ external_intel_enabled })}
+      />
       {(["ipapi.is", "AbuseIPDB"] as const).map((provider, i) => {
         const stored = i === 0 ? status?.has_ipapi_is_key : status?.has_abuseipdb_key;
         return <Row key={provider} title={provider} hint={status ? (stored ? tr("已配置") : tr("未配置")) : tr("状态未知")}>

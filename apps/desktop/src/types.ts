@@ -593,6 +593,7 @@ export interface AppSettings {
   app_route_rules: AppRouteRule[];
   tailscale: TailscaleCoexistenceSettings;
   auto_eval_interval_mins: number;
+  external_intel_enabled?: boolean;
   link_monitor_enabled: boolean;
   scoring_profile_mode?: ScoringProfileMode;
   scoring_policy_url?: string | null;
@@ -815,6 +816,7 @@ export interface GuardAdvice {
   samples: {
     service: string;
     score: number;
+    transport_score?: number | null;
     phase: string;
     reachable: number;
     total: number;
@@ -1132,7 +1134,7 @@ export interface IpIntelReport {
   geo: IpGeoSummary | null;
   ptr: string | null;
   is_bogon: boolean;
-  trust_score: number;
+  trust_score: number | null;
   trust_label: string;
   dnsbl_listed_count: number;
   dnsbl_total_count: number;

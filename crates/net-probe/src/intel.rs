@@ -10,7 +10,10 @@ use core_model::{
 use futures_util::future::join_all;
 use serde_json::Value;
 
-use crate::{build_http_client, fetch_ip_geo, is_bogon_ip};
+use crate::{
+    build_rdap_https_client, build_strict_https_client, detect_hosting_ptr, fetch_ip_geo,
+    is_public_routable_ip,
+};
 
 struct DnsblSource {
     name: &'static str,
@@ -40,7 +43,9 @@ pub async fn probe_ip_intel(
     query: Option<&str>,
     proxy_port: Option<u16>,
 ) -> RouteResult<IpIntelReport> {
-    let client = build_http_client(proxy_port, 10)?;
+    let client = build_strict_https_client(proxy_port, 10)?;
+    let geo_client = build_strict_https_client(proxy_port, 4)?;
+    let rdap_client = build_rdap_https_client(proxy_port, 10)?;
 
     let (raw_query, resolved_ip, preloaded_geo) = match query.map(str::trim).filter(|s| !s.is_empty()) {
         Some(q) => {
@@ -69,7 +74,7 @@ pub async fn probe_ip_intel(
             }
         }
         None => {
-            let geo = fetch_ip_geo(&client, None).await.ok_or_else(|| {
+            let geo = fetch_ip_geo(&geo_client, None).await.ok_or_else(|| {
                 RouteError::new(FailureStage::NetProbe, "无法获取当前出口 IP")
             })?;
             let ip = IpAddr::from_str(&geo.ip).map_err(|e| {
@@ -81,7 +86,7 @@ pub async fn probe_ip_intel(
     };
 
     let ip_str = resolved_ip.to_string();
-    let bogon = is_bogon_ip(resolved_ip);
+    let bogon = !is_public_routable_ip(resolved_ip);
 
     let geo_fut = async {
         if let Some(g) = preloaded_geo {
@@ -89,7 +94,7 @@ pub async fn probe_ip_intel(
         } else if bogon {
             None
         } else {
-            fetch_ip_geo(&client, Some(&ip_str)).await
+            fetch_ip_geo(&geo_client, Some(&ip_str)).await
         }
     };
     let ptr_fut = async {
@@ -103,7 +108,7 @@ pub async fn probe_ip_intel(
         if bogon {
             None
         } else {
-            probe_rdap_with_client(&client, &ip_str).await.ok()
+            probe_rdap_with_client(&rdap_client, &ip_str).await.ok()
         }
     };
     let dnsbl_fut = async {
@@ -113,37 +118,26 @@ pub async fn probe_ip_intel(
         }
     };
 
-    let (geo, ptr, rdap, dnsbl) = tokio::join!(geo_fut, ptr_fut, rdap_fut, dnsbl_fut);
+    let (mut geo, ptr, rdap, dnsbl) = tokio::join!(geo_fut, ptr_fut, rdap_fut, dnsbl_fut);
+    if ptr.as_deref().is_some_and(detect_hosting_ptr)
+        && let Some(ref mut g) = geo
+    {
+        g.is_hosting = Some(true);
+    }
 
     let dnsbl_listed_count = dnsbl.iter().filter(|d| d.listed).count();
     let dnsbl_total_count = answered(&dnsbl);
 
-    let mut score: i32 = 92;
-    if bogon {
-        score = 50;
-    } else {
-        if geo.as_ref().and_then(|g| g.is_hosting) == Some(true) {
-            score -= 22;
-        }
-        if geo.as_ref().and_then(|g| g.is_proxy) == Some(true) {
-            score -= 25;
-        }
-        score -= (dnsbl_listed_count as i32 * 15).min(55);
-        if ptr.is_some() {
-            score += 4;
-        }
-    }
-    let trust_score = score.clamp(0, 100) as u8;
+    // A PTR, an unlisted DNSBL result or missing data cannot certify trust.
+    let trust_score = None;
     let trust_label = if bogon {
         "内网 / 保留地址"
-    } else if trust_score >= 80 {
-        "纯净可信"
-    } else if trust_score >= 60 {
-        "良好"
-    } else if trust_score >= 40 {
-        "中等风险"
+    } else if dnsbl_listed_count > 0 || geo.as_ref().and_then(|g| g.is_proxy) == Some(true) {
+        "发现风险信号"
+    } else if dnsbl_total_count > 0 {
+        "已响应的黑名单未命中"
     } else {
-        "高危"
+        "证据不足"
     }
     .to_string();
 
@@ -168,7 +162,7 @@ pub async fn probe_ip_intel(
 
 /// Queries standard IANA RDAP (`rdap.org`) for a domain, IPv4/IPv6 address, or ASN (e.g. `AS15169`).
 pub async fn probe_rdap(query: &str, proxy_port: Option<u16>) -> RouteResult<RdapLookupReport> {
-    let client = build_http_client(proxy_port, 12)?;
+    let client = build_rdap_https_client(proxy_port, 12)?;
     probe_rdap_with_client(&client, query).await
 }
 
@@ -185,15 +179,31 @@ async fn probe_rdap_with_client(
     }
 
     let (kind, url) = classify_rdap_query(trimmed);
+    probe_rdap_url_with_client(client, trimmed, kind, &url).await
+}
+
+async fn probe_rdap_url_with_client(
+    client: &reqwest::Client,
+    trimmed: &str,
+    kind: &str,
+    url: &str,
+) -> RouteResult<RdapLookupReport> {
     let resp = client
-        .get(&url)
+        .get(url)
         .header("Accept", "application/rdap+json, application/json")
         .send()
         .await
         .map_err(|e| {
             RouteError::new(FailureStage::NetProbe, format!("RDAP 请求失败 ({trimmed})"))
-                .with_detail(e.to_string())
+                .with_detail(e.without_url().to_string())
         })?;
+
+    if resp.url().scheme() != "https" {
+        return Err(RouteError::new(
+            FailureStage::NetProbe,
+            "RDAP 响应必须保持在 HTTPS 传输",
+        ));
+    }
 
     if !resp.status().is_success() {
         return Err(RouteError::new(
@@ -757,19 +767,46 @@ pub async fn probe_ai_service_detail(
     proxy_port: Option<u16>,
     include_leaks: bool,
 ) -> RouteResult<AiServiceDetailReport> {
-    let client = build_http_client(proxy_port, 10)?;
+    probe_ai_service_detail_with_options(
+        service_id,
+        exit_ip,
+        cached_geo,
+        cf_country_code,
+        cf_colo,
+        proxy_port,
+        include_leaks,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn probe_ai_service_detail_with_options(
+    service_id: &str,
+    exit_ip: Option<&str>,
+    cached_geo: Option<&IpGeoSummary>,
+    cf_country_code: Option<&str>,
+    cf_colo: Option<&str>,
+    proxy_port: Option<u16>,
+    include_leaks: bool,
+    external_intel_enabled: bool,
+) -> RouteResult<AiServiceDetailReport> {
+    let client = build_strict_https_client(proxy_port, 10)?;
+    let geo_client = build_strict_https_client(proxy_port, 4)?;
+    let rdap_client = build_rdap_https_client(proxy_port, 10)?;
 
     // A missing per-host sample must not trigger a lookup of the generic exit.
     let resolved_geo = match exit_ip {
         Some(ip) => match cached_geo.filter(|g| g.ip == ip) {
             Some(g) => Some(g.clone()),
-            None => fetch_ip_geo(&client, Some(ip)).await,
+            None if external_intel_enabled => fetch_ip_geo(&geo_client, Some(ip)).await,
+            None => None,
         },
         None => None,
     };
     let effective_ip = exit_ip.map(String::from);
     let parsed_ip = effective_ip.as_deref().and_then(|s| IpAddr::from_str(s).ok());
-    let bogon = parsed_ip.is_some_and(is_bogon_ip);
+    let bogon = !parsed_ip.is_some_and(is_public_routable_ip);
 
     let ip_for_net = effective_ip.clone();
     let fallback_asn = parse_asn_number(resolved_geo.as_ref().and_then(|g| g.asn.as_deref()));
@@ -777,25 +814,29 @@ pub async fn probe_ai_service_detail(
 
     let ptr_fut = async {
         match parsed_ip {
-            Some(addr) if !bogon => doh_lookup_ptr(&client, addr).await,
+            Some(addr) if !bogon && external_intel_enabled => doh_lookup_ptr(&client, addr).await,
             _ => None,
         }
     };
     let dnsbl_fut = async {
         match parsed_ip {
-            Some(IpAddr::V4(v4)) if !bogon => check_all_dnsbl(&client, v4).await,
+            Some(IpAddr::V4(v4)) if !bogon && external_intel_enabled => {
+                check_all_dnsbl(&client, v4).await
+            }
             _ => Vec::new(),
         }
     };
     let rdap_fut = async {
         match ip_for_net.as_deref() {
-            Some(ip_s) if !bogon => probe_rdap_with_client(&client, ip_s).await.ok(),
+            Some(ip_s) if !bogon && external_intel_enabled => {
+                probe_rdap_with_client(&rdap_client, ip_s).await.ok()
+            }
             _ => None,
         }
     };
     let bgp_fut = async {
         match ip_for_net.as_deref() {
-            Some(ip_s) if !bogon => {
+            Some(ip_s) if !bogon && external_intel_enabled => {
                 fetch_ripestat_bgp_topology(&client, ip_s, fallback_asn, fallback_org.as_deref())
                     .await
             }
@@ -803,7 +844,7 @@ pub async fn probe_ai_service_detail(
         }
     };
     let leaks_fut = async {
-        if include_leaks {
+        if include_leaks && external_intel_enabled {
             crate::leaks::probe_leaks(proxy_port).await.ok()
         } else {
             None
@@ -887,6 +928,28 @@ pub async fn probe_ai_service_detail(
 mod tests {
     use super::*;
 
+    // The fan-out test checks all eight process-wide permits. A simultaneous IP query
+    // would legitimately hold some of them at its final assertion.
+    static DNSBL_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn unavailable_sources_never_yield_a_trust_score() {
+        let _guard = DNSBL_TEST_LOCK.lock().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let reject = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                drop(socket);
+            }
+        });
+        let report = probe_ip_intel(Some("1.1.1.1"), Some(port)).await.unwrap();
+        reject.abort();
+        assert!(report.geo.is_none() && report.ptr.is_none());
+        assert_eq!(report.dnsbl_total_count, 0);
+        assert_eq!(report.trust_score, None);
+        assert_eq!(report.trust_label, "证据不足");
+    }
+
     #[tokio::test]
     async fn missing_exit_never_adopts_default_geo_or_colo() {
         let geo: IpGeoSummary = serde_json::from_value(serde_json::json!({
@@ -912,6 +975,7 @@ mod tests {
     #[tokio::test]
     async fn dnsbl_fanout_is_bounded_and_timeouts_release_slots() {
         use std::cell::Cell;
+        let _guard = DNSBL_TEST_LOCK.lock().await;
         let active = Cell::new(0);
         let peak = Cell::new(0);
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
@@ -975,5 +1039,76 @@ mod tests {
         assert!(is_tier1_asn(1299));
         assert!(is_tier1_asn(3356));
         assert!(!is_tier1_asn(20473));
+    }
+
+    #[tokio::test]
+    async fn rdap_follows_https_bootstrap_redirect_and_blocks_http_downgrade() {
+        let fx = crate::test_tls::LoopbackTlsFixture::start();
+        let redirect = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("too many redirects");
+            }
+            if attempt.url().scheme() != "https" {
+                return attempt.error("https only");
+            }
+            attempt.follow()
+        });
+        let client = reqwest::Client::builder()
+            .add_root_certificate(fx.cert.clone())
+            .https_only(true)
+            .redirect(redirect)
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let ok = probe_rdap_url_with_client(
+            &client,
+            "1.1.1.1",
+            "ip",
+            &format!("{}/rdap-bootstrap/1.1.1.1", fx.trusted_base),
+        )
+        .await
+        .expect("RDAP 302 bootstrap to HTTPS authority should succeed");
+        assert_eq!(ok.handle.as_deref(), Some("APNIC-1-1-1-0"));
+        assert_eq!(ok.country.as_deref(), Some("AU"));
+        assert_eq!(ok.cidr.as_deref(), Some("1.1.1.0/24"));
+
+        let err = probe_rdap_url_with_client(
+            &client,
+            "1.1.1.1",
+            "ip",
+            &format!("{}/rdap-downgrade/1.1.1.1", fx.trusted_base),
+        )
+        .await;
+        assert!(err.is_err(), "RDAP HTTP downgrade redirect must be rejected");
+        assert!(
+            fx.traps_log().is_empty(),
+            "HTTP downgrade trap must receive 0 requests, got: {}",
+            fx.traps_log()
+        );
+    }
+
+    #[tokio::test]
+    async fn e03_external_intel_disabled_skips_third_party_lookups_for_public_exit() {
+        let detail = probe_ai_service_detail_with_options(
+            "claude",
+            Some("1.1.1.1"),
+            None,
+            Some("US"),
+            Some("SFO"),
+            None,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(detail.exit_ip.as_deref(), Some("1.1.1.1"));
+        assert!(detail.ptr.is_none());
+        assert!(detail.dnsbl.is_empty());
+        assert!(detail.rdap_rir.is_none());
+        assert!(detail.bgp_topology.is_none());
+        assert!(detail.leaks.is_none());
+        assert_eq!(detail.geo_sources.len(), 1);
+        assert_eq!(detail.geo_sources[0].source, "Cloudflare Trace");
     }
 }

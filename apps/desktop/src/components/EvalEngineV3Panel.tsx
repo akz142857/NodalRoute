@@ -38,12 +38,12 @@ const MODE_OPTIONS: {
   {
     id: "balanced",
     get label() { return tr("均衡标准"); },
-    get desc() { return tr("兼顾住宅 IP 纯净度、WAF 门禁与跨境链路延迟"); },
+    get desc() { return tr("兼顾出口属性、WAF 门禁与跨境链路延迟"); },
   },
   {
     id: "ai_risk_first",
     get label() { return tr("AI 风控优先"); },
-    get desc() { return tr("强化 IP 纯净度、机房识别与 Cloudflare WAF 扣分，弱化延迟权重（保号推荐）"); },
+    get desc() { return tr("强化出口风险信号、机房识别与 Cloudflare WAF 扣分，弱化延迟权重"); },
   },
   {
     id: "low_latency_dev",

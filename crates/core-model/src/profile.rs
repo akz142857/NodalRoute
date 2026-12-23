@@ -483,6 +483,10 @@ pub struct AppSettings {
     /// Periodic background Network/Claude/GPT evaluation interval in minutes (0 = manual only, default = 5).
     #[serde(default = "default_auto_eval_interval_mins")]
     pub auto_eval_interval_mins: u32,
+    /// Enables optional third-party IP geolocation, reputation, PTR, DNSBL, and RDAP queries.
+    /// Separate from the UI-only IP masking setting.
+    #[serde(default = "default_true")]
+    pub external_intel_enabled: bool,
     /// Absent on older installations. Resolve their previous opt-out once on load.
     #[serde(default)]
     pub link_monitor_enabled: Option<bool>,
@@ -530,6 +534,7 @@ impl Default for AppSettings {
             app_route_rules: Vec::new(),
             tailscale: TailscaleCoexistenceSettings::default(),
             auto_eval_interval_mins: default_auto_eval_interval_mins(),
+            external_intel_enabled: true,
             link_monitor_enabled: Some(true),
             scoring_profile_mode: ScoringProfileMode::default(),
             scoring_policy_url: None,

@@ -239,6 +239,32 @@ pub(super) struct State {
     pub uncertain: bool,
 }
 
+/// A standalone process cannot attest a running desktop session or its proxy ownership.
+/// Read policy without opening the orchestrator (which could perform recovery).
+pub fn check_cli_probe(port: Option<u16>, external: bool) -> RouteResult<()> {
+    if port.is_none_or(|p| p == 0) {
+        return Err(error(
+            "独立探测无法确认直连授权，请指定 --proxy-port 或使用桌面端。",
+        ));
+    }
+    let paths = VaultPaths::resolve()?;
+    let settings: AppSettings = vault::load_json_or_default(&paths.settings_file)?;
+    if external && !settings.external_intel_enabled {
+        return Err(error("外部 IP 情报查询已关闭。"));
+    }
+    let routing = service_routing::State::load(&paths);
+    if State::load(&paths)?.policy.mode != Mode::Notify
+        || routing.has_active_bindings()
+        || routing.recovery_required
+        || routing.kill_switch_active()
+    {
+        return Err(error(
+            "存在出口保护或待恢复策略，请通过桌面端验证当前路径。",
+        ));
+    }
+    Ok(())
+}
+
 impl State {
     pub fn load(paths: &VaultPaths) -> RouteResult<Self> {
         let policy: Policy = vault::load_json_or_default(&paths.root.join(FILE))?;
@@ -279,8 +305,98 @@ pub struct Status {
 }
 
 impl OrchestratorData {
+    fn service_routing_runtime_verified(&self) -> bool {
+        if !self.service_routing.has_active_bindings() {
+            return true;
+        }
+        if self.service_routing.recovery_required || self.service_routing.store.pending.is_some() {
+            return false;
+        }
+        if matches!(self.snapshot.tun, TunState::Active { .. }) {
+            return self.tun_service_plan_active();
+        }
+        self.snapshot.kernel_ready
+            && self
+                .service_routing
+                .applied_plan
+                .as_ref()
+                .is_some_and(|plan| {
+                    plan.owner == service_routing::AppliedPlanOwner::UserKernel
+                        && plan.store_revision == self.service_routing.store.revision
+                        && self
+                            .active_kernel
+                            .as_ref()
+                            .is_some_and(|k| k.profile_id == plan.profile_id)
+                })
+    }
+
+    /// Direct comparison probes (`no_proxy`) can expose the host's public IP.
+    /// Fail closed: allow direct comparison ONLY when the user-mode proxy is verified
+    /// and no exit protection, service routing, TUN, or Kill Switch policy is active or uncertain.
+    pub(super) fn allow_direct_comparison(&self, port: Option<u16>) -> bool {
+        port.is_some() && self.direct_path_allowed(port)
+    }
+
+    /// Manual leak checks may run without a proxy only on a known idle, unprotected path.
+    pub(super) fn direct_path_allowed(&self, port: Option<u16>) -> bool {
+        if port.is_some() != self.snapshot.kernel_ready {
+            return false;
+        }
+        let state = &self.exit;
+        if state.policy.mode != Mode::Notify
+            || state.uncertain
+            || state.tun_unverified
+            || state
+                .user
+                .as_ref()
+                .is_some_and(|p| p.policy.mode != Mode::Notify)
+            || state
+                .tun
+                .as_ref()
+                .is_some_and(|p| p.policy.mode != Mode::Notify)
+        {
+            return false;
+        }
+        if self.service_routing.has_active_bindings()
+            || self.service_routing.recovery_required
+            || self.service_routing.store.pending.is_some()
+            || self.service_routing.kill_switch_active()
+        {
+            return false;
+        }
+        matches!(self.snapshot.tun, TunState::Disabled) && self.snapshot.tun_issue.is_none()
+    }
+
+    /// Explicit DNS/UDP leak checks compare the system default path against the proxy path.
+    /// In addition to verified unprotected user-mode paths, allow this check under a verified
+    /// active TUN session (where system default sockets traverse TUN and are the exact subject
+    /// of leak verification), while still failing closed on unverified TUN or pending recovery.
+    pub(super) fn allow_leak_probe(&self, port: Option<u16>) -> bool {
+        if self.direct_path_allowed(port) {
+            return true;
+        }
+        if !matches!(self.snapshot.tun, TunState::Active { .. })
+            || !self.snapshot.tun_proxy_ready
+            || port.is_none()
+            || self.snapshot.tun_issue.is_some()
+        {
+            return false;
+        }
+        let state = &self.exit;
+        if state.uncertain || state.tun_unverified {
+            return false;
+        }
+        if self.service_routing.recovery_required
+            || self.service_routing.store.pending.is_some()
+            || !self.service_routing_runtime_verified()
+        {
+            return false;
+        }
+        true
+    }
+
     // Never let the app's own AI diagnostics fall back to direct networking
-    // when the user expects enforcement, even while restarting or on failure.
+    // when the user expects enforcement, even while restarting, offline, or on uncertain status.
     pub(super) fn check_ai_probe(
         &self,
         direct_host: Option<&str>,
@@ -296,17 +412,63 @@ impl OrchestratorData {
             policy.mode != Mode::Notify
                 && direct_host.is_none_or(|host| policy.services.iter().any(|s| s.matches(host)))
         };
-        if !protected(&state.policy) && !active.is_some_and(|p| protected(&p.policy)) {
-            return Ok(());
+        if protected(&state.policy) || active.is_some_and(|p| protected(&p.policy)) {
+            if direct_host.is_some() {
+                return Err(error("出口保护已暂停该域名的直连对比测试。"));
+            }
+            if port.is_none() || state.uncertain || active.is_none_or(|p| p.policy != state.policy)
+            {
+                return Err(error(
+                    "出口保护已暂停直连检测，请先启动内核并应用保护策略。",
+                ));
+            }
         }
-        if direct_host.is_some() {
-            return Err(error("出口保护已暂停该域名的直连对比测试。"));
-        }
-        if port.is_none() || state.uncertain || active.is_none_or(|p| p.policy != state.policy) {
+
+        if self.service_routing.recovery_required || self.service_routing.store.pending.is_some() {
             return Err(error(
-                "出口保护已暂停直连检测，请先启动内核并应用保护策略。",
+                "服务路由存在未完成的恢复记录，已暂停旁路直连与外部探测。",
             ));
         }
+
+        if self.service_routing.has_active_bindings() {
+            if let Some(host) = direct_host {
+                let host_bound = self.service_routing.store.bindings.values().any(|b| {
+                    singbox_compiler::service_routing::host_matches_domains(
+                        host,
+                        &b.approved_domains,
+                    )
+                });
+                if host_bound {
+                    return Err(error("服务固定出口或阻止策略已暂停该域名的直连对比测试。"));
+                }
+            } else if port.is_none() || !self.service_routing_runtime_verified() {
+                return Err(error(
+                    "服务固定出口或阻止策略处于离线或未核实状态，已暂停旁路探测，原有阻断保持有效。",
+                ));
+            }
+        }
+
+        let protection_uncertain = state.uncertain
+            || state.tun_unverified
+            || self.snapshot.tun_issue.is_some()
+            || matches!(
+                self.snapshot.tun,
+                TunState::ResidualDetected { .. } | TunState::Installing | TunState::Error { .. }
+            );
+        if port.is_none()
+            && (self.snapshot.kernel_ready || matches!(self.snapshot.tun, TunState::Active { .. }))
+        {
+            return Err(error("代理端口尚未就绪，已暂停直连探测。"));
+        }
+        if self.service_routing.kill_switch_active() || protection_uncertain {
+            if direct_host.is_some() {
+                return Err(error("保护或虚拟网卡状态未确认，已暂停直连对比测试。"));
+            }
+            if port.is_none() {
+                return Err(error("保护或虚拟网卡状态未确认，已暂停直连探测。"));
+            }
+        }
+
         Ok(())
     }
 
@@ -625,5 +787,173 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn e03_direct_comparison_and_probes_fail_closed_under_protection_or_uncertainty() {
+        use core_model::{
+            SERVICE_CATALOG_VERSION, ServiceBinding, ServiceBindingTarget, ServiceRouteId, TunIssue,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = Orchestrator::open_with_paths(VaultPaths::from_root(dir.path().into()).unwrap())
+            .unwrap();
+        let mut data = app.data.write().await;
+
+        // 1) Baseline verified unprotected user kernel: direct comparison allowed
+        data.snapshot.kernel_ready = true;
+        data.snapshot.tun = TunState::Disabled;
+        data.snapshot.tun_issue = None;
+        data.exit.policy.mode = Mode::Notify;
+        data.exit.uncertain = false;
+        data.exit.tun_unverified = false;
+        assert!(data.allow_direct_comparison(Some(7890)));
+        assert!(!data.allow_direct_comparison(None));
+        assert!(data.check_ai_probe(None, Some(7890)).is_ok());
+
+        // 2) Exit protection active (Confirm / Block) blocks bypass-direct comparison
+        data.exit.policy.mode = Mode::Block;
+        assert!(!data.allow_direct_comparison(Some(7890)));
+        assert!(!data.direct_path_allowed(Some(7890)));
+        assert!(data.check_ai_probe(Some("claude.ai"), Some(7890)).is_err());
+        assert!(data.check_ai_probe(None, None).is_err());
+        data.exit.policy.mode = Mode::Notify;
+
+        // 3) Offline or unverified service routing binding fails closed and preserves block
+        let binding = ServiceBinding {
+            service: ServiceRouteId::Claude,
+            target: ServiceBindingTarget::Blocked {
+                reason: Some("policy".into()),
+            },
+            approved_domains: vec!["claude.ai".into(), "api.anthropic.com".into()],
+            catalog_version: SERVICE_CATALOG_VERSION,
+            revision: 1,
+            updated_at: Utc::now(),
+        };
+        data.service_routing
+            .store
+            .bindings
+            .insert(ServiceRouteId::Claude, binding);
+        data.service_routing.applied_plan = None;
+        data.snapshot.kernel_ready = false;
+        assert!(!data.allow_direct_comparison(Some(7890)));
+        assert!(data.check_ai_probe(None, None).is_err());
+        assert!(data.check_ai_probe(None, Some(7890)).is_err());
+        assert!(
+            data.check_ai_probe(Some("api.anthropic.com"), Some(7890))
+                .is_err()
+        );
+        assert!(
+            data.service_routing
+                .store
+                .bindings
+                .contains_key(&ServiceRouteId::Claude),
+            "existing service block must remain intact"
+        );
+        data.service_routing.store.bindings.clear();
+        data.snapshot.kernel_ready = true;
+
+        // 4) Pending service routing recovery fails closed
+        data.service_routing.recovery_required = true;
+        assert!(!data.allow_direct_comparison(Some(7890)));
+        assert!(data.check_ai_probe(None, Some(7890)).is_err());
+        assert!(
+            data.check_ai_probe(Some("example.org"), Some(7890))
+                .is_err()
+        );
+        data.service_routing.recovery_required = false;
+
+        // 5) Kill Switch active blocks direct comparison and offline direct probes
+        data.service_routing.kill_switch_override = Some(true);
+        assert!(!data.allow_direct_comparison(Some(7890)));
+        assert!(
+            data.check_ai_probe(Some("example.org"), Some(7890))
+                .is_err()
+        );
+        assert!(data.check_ai_probe(None, None).is_err());
+        data.service_routing.kill_switch_override = None;
+
+        // 6) Uncertain exit / TUN states fail closed
+        data.exit.uncertain = true;
+        assert!(!data.allow_direct_comparison(Some(7890)));
+        assert!(
+            data.check_ai_probe(Some("example.org"), Some(7890))
+                .is_err()
+        );
+        assert!(data.check_ai_probe(None, None).is_err());
+        data.exit.uncertain = false;
+
+        data.exit.tun_unverified = true;
+        assert!(!data.allow_direct_comparison(Some(7890)));
+        assert!(
+            data.check_ai_probe(Some("example.org"), Some(7890))
+                .is_err()
+        );
+        data.exit.tun_unverified = false;
+
+        data.snapshot.tun_issue = Some(TunIssue::Identity);
+        assert!(!data.allow_direct_comparison(Some(7890)));
+        assert!(
+            data.check_ai_probe(Some("example.org"), Some(7890))
+                .is_err()
+        );
+        data.snapshot.tun_issue = None;
+
+        data.snapshot.tun = TunState::ResidualDetected {
+            detail: "leftover".into(),
+        };
+        assert!(!data.allow_direct_comparison(Some(7890)));
+        assert!(
+            data.check_ai_probe(Some("example.org"), Some(7890))
+                .is_err()
+        );
+
+        data.snapshot.tun = TunState::Active {
+            interface_name: "utun9".into(),
+            stack: "mixed".into(),
+            provider: "launchd".into(),
+            pid: Some(42),
+            mixed_port: Some(7890),
+            profile_id: Some("p1".into()),
+        };
+        data.snapshot.kernel_ready = false;
+        data.snapshot.tun_proxy_ready = true;
+        data.snapshot.tun_issue = None;
+        assert!(!data.allow_direct_comparison(Some(7890)));
+        assert!(!data.direct_path_allowed(Some(7890)));
+        // Verified active TUN still allows explicit leak verification (system path traverses TUN)
+        assert!(data.allow_leak_probe(Some(7890)));
+        // Missing proxy port, unverified TUN, or TUN issue must still fail closed for leak checks
+        assert!(!data.allow_leak_probe(None));
+        data.snapshot.tun_proxy_ready = false;
+        assert!(!data.allow_leak_probe(Some(7890)));
+        data.snapshot.tun_proxy_ready = true;
+        data.exit.tun_unverified = true;
+        assert!(!data.allow_leak_probe(Some(7890)));
+        data.exit.tun_unverified = false;
+        data.snapshot.tun_issue = Some(TunIssue::Identity);
+        assert!(!data.allow_leak_probe(Some(7890)));
+    }
+
+    #[tokio::test]
+    async fn e03_external_intel_toggle_is_independent_and_blocks_third_party_lookups() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = Orchestrator::open_with_paths(VaultPaths::from_root(dir.path().into()).unwrap())
+            .unwrap();
+        let mut settings = app.get_settings().await;
+        assert!(settings.external_intel_enabled);
+        settings.external_intel_enabled = false;
+        let saved = app.update_settings(settings).await.unwrap();
+        assert!(!saved.external_intel_enabled);
+
+        let intel_err = app
+            .probe_ip_intel(Some("1.1.1.1".into()))
+            .await
+            .unwrap_err();
+        assert!(intel_err.message.contains("外部 IP 情报查询"));
+        let rdap_err = app.probe_rdap("1.1.1.1".into()).await.unwrap_err();
+        assert!(rdap_err.message.contains("外部 IP 情报查询"));
+        let leak_err = app.probe_leaks().await.unwrap_err();
+        assert!(leak_err.message.contains("外部 IP 情报查询"));
     }
 }

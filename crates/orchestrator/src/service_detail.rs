@@ -11,7 +11,10 @@ const MAX_KEYS: usize = 16;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct DetailKey {
     route: u64,
+    auth_generation: u64,
     port: Option<u16>,
+    deep_intel: bool,
+    include_leaks: bool,
     ip: Option<String>,
     geo: Option<IpGeoSummary>,
     country: Option<String>,
@@ -19,7 +22,7 @@ pub(super) struct DetailKey {
 }
 
 impl DetailKey {
-    fn new(data: &OrchestratorData, port: Option<u16>, service: &str) -> Self {
+    fn new(data: &OrchestratorData, port: Option<u16>, service: &str, force: bool) -> Self {
         let report = data.cached_ai_report.as_ref();
         // Default metadata can enrich a measured address, never supply the address.
         let svc = report
@@ -32,9 +35,14 @@ impl DetailKey {
             .cloned();
         let country = svc.and_then(|s| s.exit_trace.as_ref()?.country_code.clone());
         let colo = svc.and_then(|s| s.exit_colo.clone());
+        let deep_intel = force && data.state.settings.external_intel_enabled;
+        let include_leaks = deep_intel && data.allow_leak_probe(port);
         Self {
             route: data.eval_route,
+            auth_generation: data.intel_auth_generation,
             port,
+            deep_intel,
+            include_leaks,
             ip,
             geo,
             country,
@@ -59,7 +67,12 @@ impl OrchestratorData {
             .cached_ai_report
             .iter()
             .flat_map(|report| &report.services)
-            .map(|service| DetailKey::new(self, port, &service.id))
+            .flat_map(|service| {
+                [
+                    DetailKey::new(self, port, &service.id, false),
+                    DetailKey::new(self, port, &service.id, true),
+                ]
+            })
             .collect();
         self.service_detail_cache
             .retain(|key, _| current.contains(key));
@@ -101,14 +114,15 @@ impl Orchestrator {
         force: bool,
     ) -> RouteResult<AiServiceDetailReport> {
         self.detail_with(service_id, force, |key, service| async move {
-            net_probe::intel::probe_ai_service_detail(
+            net_probe::intel::probe_ai_service_detail_with_options(
                 &service,
                 key.ip.as_deref(),
                 key.geo.as_ref(),
                 key.country.as_deref(),
                 key.colo.as_deref(),
                 key.port,
-                force,
+                key.include_leaks,
+                key.deep_intel,
             )
             .await
         })
@@ -125,14 +139,39 @@ impl Orchestrator {
         F: FnOnce(DetailKey, String) -> Fut,
         Fut: Future<Output = RouteResult<AiServiceDetailReport>>,
     {
-        let (key, entry) = {
+        let (key, entry, key_force) = {
             let mut data = self.data.write().await;
             let port = data.proxy_port();
             data.check_ai_probe(None, port)?;
-            let key = DetailKey::new(&data, port, &service);
-            let entry =
-                reserve(&mut data.service_detail_cache, &key, force).ok_or_else(route_error)?;
-            (key, entry)
+            let shallow_key = DetailKey::new(&data, port, &service, false);
+            let deep_key = DetailKey::new(&data, port, &service, true);
+            if force {
+                // Evict any completed shallow entry so a failed forced check won't fall back to it.
+                if shallow_key != deep_key
+                    && data
+                        .service_detail_cache
+                        .get(&shallow_key)
+                        .is_some_and(|cell| cell.get().is_some())
+                {
+                    data.service_detail_cache.remove(&shallow_key);
+                }
+                let entry = reserve(&mut data.service_detail_cache, &deep_key, true)
+                    .ok_or_else(route_error)?;
+                (deep_key, entry, true)
+            } else if deep_key != shallow_key
+                && let Some(existing_deep) = data.service_detail_cache.get(&deep_key).filter(|cell| {
+                    cell.get().is_some_and(|(at, res)| {
+                        at.elapsed() < TTL && res.as_ref().is_ok_and(|r| r.exit_ip.is_some())
+                    })
+                })
+            {
+                // Reuse an unexpired completed deep result on passive open without hitting the network.
+                (deep_key, existing_deep.clone(), true)
+            } else {
+                let entry = reserve(&mut data.service_detail_cache, &shallow_key, false)
+                    .ok_or_else(route_error)?;
+                (shallow_key, entry, false)
+            }
         };
         let (_, result) = tokio::select! {
             biased;
@@ -149,7 +188,7 @@ impl Orchestrator {
             let data = self.data.read().await;
             let port = data.proxy_port();
             data.check_ai_probe(None, port)?;
-            if DetailKey::new(&data, port, &service) != key
+            if DetailKey::new(&data, port, &service, key_force) != key
                 || !data
                     .service_detail_cache
                     .get(&key)
@@ -203,7 +242,7 @@ mod tests {
         let (_dir, app) = fixture();
         let mut data = app.data.write().await;
         data.cached_ai_report = Some(sample());
-        let key = DetailKey::new(&data, None, "claude");
+        let key = DetailKey::new(&data, None, "claude", false);
         assert_eq!(key.ip.as_deref(), Some("203.0.113.12"));
         assert_eq!(key.country.as_deref(), Some("US"));
         assert!(key.geo.is_none() && key.colo.is_none());
@@ -214,7 +253,7 @@ mod tests {
             .unwrap()
             .country_code = None;
         data.cached_ai_report = Some(fallback);
-        assert!(DetailKey::new(&data, None, "claude").country.is_none());
+        assert!(DetailKey::new(&data, None, "claude", false).country.is_none());
         let mut legacy = serde_json::to_value(sample()).unwrap();
         legacy["services"][0]
             .as_object_mut()
@@ -222,7 +261,7 @@ mod tests {
             .remove("exit_trace");
         data.cached_ai_report = Some(serde_json::from_value(legacy).unwrap());
         for name in ["claude", "gemini"] {
-            let key = DetailKey::new(&data, None, name);
+            let key = DetailKey::new(&data, None, name, false);
             assert!(
                 key.ip.is_none()
                     && key.country.is_none()
@@ -394,7 +433,7 @@ mod tests {
     async fn expiry_port_and_colo_are_independent_boundaries() {
         let (_dir, app) = fixture();
         let data = app.data.read().await;
-        let key = DetailKey::new(&data, Some(7890), "openai");
+        let key = DetailKey::new(&data, Some(7890), "openai", false);
         let mut cache = DetailCache::new();
         let old = reserve(&mut cache, &key, false).unwrap();
         old.set((Instant::now() - TTL, Ok(result("openai"))))
@@ -422,7 +461,7 @@ mod tests {
     async fn full_cache_joins_pending_work_without_starting_untracked_requests() {
         let (_dir, app) = fixture();
         let data = app.data.read().await;
-        let base = DetailKey::new(&data, Some(7890), "claude");
+        let base = DetailKey::new(&data, Some(7890), "claude", false);
         let mut cache = DetailCache::new();
         let active: Vec<_> = (0..MAX_KEYS)
             .map(|i| {
@@ -443,7 +482,7 @@ mod tests {
     async fn force_overwrite_at_capacity_preserves_unrelated_entries() {
         let (_dir, app) = fixture();
         let data = app.data.read().await;
-        let base = DetailKey::new(&data, Some(7890), "openai");
+        let base = DetailKey::new(&data, Some(7890), "openai", false);
         let mut cache = DetailCache::new();
         let keys: Vec<_> = (0..MAX_KEYS)
             .map(|i| DetailKey {
@@ -461,5 +500,51 @@ mod tests {
         assert_eq!(cache.len(), MAX_KEYS);
         assert!(cache.contains_key(&keys[0]));
         assert!(Arc::ptr_eq(&replaced, &cache[&keys[MAX_KEYS - 1]]));
+    }
+
+    #[tokio::test]
+    async fn forced_deep_request_never_coalesces_onto_inflight_shallow_request() {
+        let (_dir, app) = fixture();
+        app.data.write().await.set_current_report(sample());
+        let shallow_started = Arc::new(tokio::sync::Notify::new());
+        let release_shallow = Arc::new(tokio::sync::Notify::new());
+        let shallow_started_bg = Arc::clone(&shallow_started);
+        let release_shallow_bg = Arc::clone(&release_shallow);
+
+        let shallow_fut = app.detail_with("claude".into(), false, move |key, id| async move {
+            assert!(!key.deep_intel);
+            shallow_started_bg.notify_one();
+            release_shallow_bg.notified().await;
+            let mut r = result(&id);
+            r.rdap_rir = None;
+            Ok(r)
+        });
+        let deep_fut = async {
+            shallow_started.notified().await;
+            let deep = app
+                .detail_with("claude".into(), true, |key, id| async move {
+                    assert!(key.deep_intel);
+                    let mut r = result(&id);
+                    r.rdap_rir = Some("APNIC".into());
+                    Ok(r)
+                })
+                .await
+                .unwrap();
+            release_shallow.notify_one();
+            deep
+        };
+
+        let (shallow_res, deep_res) = tokio::join!(shallow_fut, deep_fut);
+        assert!(shallow_res.unwrap().rdap_rir.is_none());
+        assert_eq!(deep_res.rdap_rir.as_deref(), Some("APNIC"));
+
+        // A subsequent passive open (force=false) reuses the completed deep result without refetching.
+        let reused = app
+            .detail_with("claude".into(), false, |_, _| async {
+                panic!("must reuse completed deep cache without refetching")
+            })
+            .await
+            .unwrap();
+        assert_eq!(reused.rdap_rir.as_deref(), Some("APNIC"));
     }
 }

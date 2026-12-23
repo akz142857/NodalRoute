@@ -1,4 +1,10 @@
 import { measuredExit, missingExitReason } from "../serviceExit";
+import {
+  classifyIpTypeCategory,
+  ipTypeTone,
+  isHostingOrRiskType,
+  proxyDetectionState,
+} from "../ipClassification";
 import { statusLabel, tr, useLanguage } from "../interface";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
@@ -559,19 +565,22 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
         });
       }
 
-      if (svc && (svc.cf_challenged || (exitIp && (svc.ip_type.includes("机房") || svc.ip_type.includes("代理"))))) {
+      const ipTypeCategory = classifyIpTypeCategory(svc?.ip_type);
+      if (svc && (svc.cf_challenged || (exitIp && isHostingOrRiskType(svc.ip_type)))) {
         items.push({
           id: "waf-hosting",
           severity: svc.cf_challenged ? "error" : "warning",
           title: svc.cf_challenged
             ? tr("CF 挑战拦截")
-            : tr("出口 IP 为{0}（非纯净住宅宽带）", statusLabel(svc.ip_type)),
+            : ipTypeCategory === "conflict"
+              ? tr("出口 IP 类型存在多源分歧（{0}）", statusLabel(svc.ip_type))
+              : tr("出口 IP 属性为{0}", statusLabel(svc.ip_type)),
           reason: svc.cf_challenged
-            ? tr("实测网页端返回 cf-mitigated: challenge（常见于共享机房/VPS 段），建议使用住宅落地或切换低风险节点。")
-            : tr("共享数据中心 IP 容易在高峰期触发人机验证；可通过链式代理将高速中转与住宅落地叠加。"),
+            ? tr("实测网页端返回 cf-mitigated: challenge，建议切换其他节点或通过链式代理对照复测。")
+            : tr("数据中心或共享出口更易触发人机验证；可切换节点或通过链式代理组合中转与落地进行复测。"),
           actions: [
             {
-              label: tr("配置链式住宅落地"),
+              label: tr("配置链式代理"),
               onClick: onJumpToChainHardening,
             },
           ],
@@ -768,12 +777,21 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
             </div>
             <div className="mono mt-2 flex items-center gap-2 text-[16px] font-bold tracking-tight">
               <span>{countryFlag(aiReport?.direct_exit?.country_code)}</span>
-              <span className="truncate">{maskIp(aiReport?.direct_exit?.ip, hideIp)}</span>
+              <span className="truncate">
+                {aiReport?.direct_exit
+                  ? maskIp(aiReport.direct_exit.ip, hideIp)
+                  : aiReport?.via_proxy
+                    ? tr("无直连对照结果")
+                    : maskIp(undefined, hideIp)}
+              </span>
             </div>
             <div className="mt-1 truncate text-[11px] text-[var(--ds-text-secondary)]">
               {[aiReport?.direct_exit?.country, aiReport?.direct_exit?.city, aiReport?.direct_exit?.org]
                 .filter(Boolean)
-                .join(" · ") || tr("未检测到直连归属")}
+                .join(" · ") ||
+                (aiReport?.via_proxy && !aiReport?.direct_exit
+                  ? tr("直连对照未执行或查询失败")
+                  : tr("未检测到直连归属"))}
             </div>
           </div>
 
@@ -971,14 +989,16 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                 <span className="text-[var(--ds-text-secondary)]">{tr("IP 属性")}</span>
                 <span
                   className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
-                    svc?.ip_type.includes("住宅")
+                    ipTypeTone(svc?.ip_type) === "green"
                       ? "bg-[var(--ds-green)]/14 text-[var(--ds-green)]"
-                      : svc?.ip_type.includes("机房")
+                      : ipTypeTone(svc?.ip_type) === "amber"
                         ? "bg-[var(--ds-amber)]/15 text-[var(--ds-amber)]"
-                        : "bg-black/6 text-[var(--ds-text-secondary)] dark:bg-white/10"
+                        : ipTypeTone(svc?.ip_type) === "red"
+                          ? "bg-[var(--ds-red)]/14 text-[var(--ds-red)]"
+                          : "bg-black/6 text-[var(--ds-text-secondary)] dark:bg-white/10"
                   }`}
                 >
-                  {statusLabel(svc?.ip_type ?? "-")}
+                  {statusLabel(svc?.ip_type || "类型未知")}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2 py-1.5">
@@ -1014,12 +1034,18 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                 <span className="text-[var(--ds-text-secondary)]">{tr("VPN / 公开代理")}</span>
                 <span
                   className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
-                    svc?.ip_type.includes("代理") || svc?.ip_type.includes("VPN")
+                    proxyDetectionState(svc?.ip_type) === "detected"
                       ? "bg-[var(--ds-red)]/14 text-[var(--ds-red)]"
-                      : "bg-[var(--ds-green)]/14 text-[var(--ds-green)]"
+                      : proxyDetectionState(svc?.ip_type) === "unknown"
+                        ? "bg-black/6 text-[var(--ds-text-secondary)] dark:bg-white/10"
+                        : "bg-[var(--ds-green)]/14 text-[var(--ds-green)]"
                   }`}
                 >
-                  {svc?.ip_type.includes("代理") || svc?.ip_type.includes("VPN") ? tr("已检出") : tr("未检测到")}
+                  {proxyDetectionState(svc?.ip_type) === "detected"
+                    ? tr("已检出")
+                    : proxyDetectionState(svc?.ip_type) === "unknown"
+                      ? tr("待确认")
+                      : tr("未检测到")}
                 </span>
               </div>
               <div className="flex items-center justify-between py-1.5">

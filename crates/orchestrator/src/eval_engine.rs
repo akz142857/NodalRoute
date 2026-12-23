@@ -781,6 +781,7 @@ mod tests {
                             .map(|svc| core_model::probe::ServiceSample {
                                 service: svc.into(),
                                 score: 87,
+                                transport_score: Some(87),
                                 phase: if i % 17 == 0 { "challenge" } else { "http" }.into(),
                                 reachable: 3,
                                 total: 3,

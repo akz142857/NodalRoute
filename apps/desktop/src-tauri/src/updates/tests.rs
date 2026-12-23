@@ -35,6 +35,25 @@ fn build_updater(
     source::stable(builder).unwrap()
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn manual_quit_only_refreshes_a_successfully_restored_session() {
+    let updates = Updates::new("1.2.14".into());
+    assert_eq!(updates.pending_manual_restart(), None);
+    for (error, expected) in [
+        (None, None),
+        (Some(Failure::RestartRecovery), None),
+        (Some(Failure::Restart), Some("1.2.15")),
+    ] {
+        {
+            let mut session = updates.0.lock().unwrap();
+            session.status.version = Some("1.2.15".into());
+            session.transition(Phase::Installed, error);
+        }
+        assert_eq!(updates.pending_manual_restart().as_deref(), expected);
+    }
+}
+
 #[test]
 fn stable_only_and_no_untrusted_download_locations() {
     let client = updater(
@@ -94,12 +113,32 @@ fn concurrent_checks_do_not_replace_a_download_or_install() {
         Phase::Verifying,
         Phase::Ready,
         Phase::Installing,
+        Phase::Restoring,
         Phase::Installed,
     ] {
         s.transition(phase, None);
         assert!(s.begin_check(false).is_err());
         assert_eq!(s.status.phase, phase);
     }
+}
+
+#[test]
+fn restoring_network_blocks_exit_and_keeps_distinct_failure_reasons() {
+    let updates = Updates::default();
+    updates.0.lock().unwrap().transition(Phase::Restoring, None);
+    assert!(matches!(updates.exit_action(), ExitAction::Cancel));
+    assert_eq!(
+        Failure::from(orchestrator::UpdateBlock::ProxyRestored),
+        Failure::ProxyRestored
+    );
+    assert_eq!(
+        Failure::from(orchestrator::UpdateBlock::TunStop),
+        Failure::TunStop
+    );
+    assert_eq!(
+        Failure::from(orchestrator::UpdateBlock::Recovery),
+        Failure::Recovery
+    );
 }
 
 #[test]
@@ -166,6 +205,7 @@ fn periodic_background_check_is_non_disruptive_and_respects_revisions() {
         Phase::Verifying,
         Phase::Ready,
         Phase::Installing,
+        Phase::Restoring,
         Phase::Installed,
     ] {
         s.transition(phase, None);

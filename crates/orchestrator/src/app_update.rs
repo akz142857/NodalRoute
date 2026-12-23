@@ -15,6 +15,19 @@ pub(super) struct UpdateSession {
     route: Option<launch::Session>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum UpdateBlock {
+    Busy,
+    Protection,
+    Network,
+    Storage,
+    ProxyRestored,
+    ProxyAuth,
+    StopRestored,
+    TunStop,
+    Recovery,
+}
+
 pub struct AppUpdateGuard {
     _operation: OwnedMutexGuard<()>,
     app: Orchestrator,
@@ -24,12 +37,54 @@ pub struct AppUpdateGuard {
 }
 
 impl AppUpdateGuard {
-    /// Installation failed before handoff. Resume in this process under the same lock.
-    pub async fn rollback(self) {
-        if let Err(err) = std::fs::remove_file(&self.path) {
-            tracing::warn!("Could not clear update session: {err}");
+    /// The installed version still owns the next launch, even if its first
+    /// launch failed. Keep its marker and restore service in this process.
+    pub async fn recover_after_restart_failure(self, installed_exe: PathBuf) -> bool {
+        let refresh = {
+            let data = self.app.data.read().await;
+            data.state
+                .kernels
+                .first()
+                .filter(|k| k.source == KernelSource::Bundled)
+                .map(|_| (data.paths.cores_dir.clone(), data.state.kernels.clone()))
+        };
+        // Installation may have replaced sing-box at the same path. Use the
+        // normal authenticated discovery path before starting a privileged TUN.
+        if let Some((cores, known)) = refresh {
+            let discovered = tokio::task::spawn_blocking(move || {
+                kernels::discover(&cores, known, Some(&installed_exe))
+            })
+            .await;
+            match discovered {
+                Ok(Some(records)) => {
+                    let mut data = self.app.data.write().await;
+                    if let Err(error) = data.commit_kernels(records) {
+                        data.snapshot.last_error = Some(error);
+                        self.app.publish_locked(&mut data);
+                        return false;
+                    }
+                }
+                Err(_) => return false,
+                Ok(None) => {}
+            }
         }
-        self.app.resume_update_locked(self.session, self.cancel).await;
+        self.app
+            .rollback_update_locked(self.session, self.cancel)
+            .await
+    }
+
+    /// Installation failed before handoff. Resume in this process under the same lock.
+    pub async fn rollback(self) -> bool {
+        clear_session(&self.path);
+        self.app
+            .rollback_update_locked(self.session, self.cancel)
+            .await
+    }
+}
+
+fn clear_session(path: &Path) {
+    if let Err(err) = std::fs::remove_file(path) {
+        tracing::warn!("Could not clear update session: {err}");
     }
 }
 
@@ -83,12 +138,24 @@ fn capture(data: &OrchestratorData, version: &str) -> Option<UpdateSession> {
 
 impl Orchestrator {
     pub async fn reserve_app_update(&self, version: &str) -> Option<AppUpdateGuard> {
+        self.reserve_app_update_checked(version).await.ok()
+    }
+
+    pub async fn reserve_app_update_checked(
+        &self,
+        version: &str,
+    ) -> Result<AppUpdateGuard, UpdateBlock> {
         self.prepare_update_with(version, |pid| {
-            LaunchdTunProvider.stop_owned(pid)?;
+            let result = LaunchdTunProvider.stop_owned(pid);
             for _ in 0..30 {
                 let status = LaunchdTunProvider.status();
                 if status.running_pid.is_none() && status.active_utun.is_empty() {
-                    return Ok(());
+                    // Even if the helper reported an error the daemon may have
+                    // exited. Never reconnect system proxies to a dead port.
+                    return result.map_err(|err| err.with_code("tun_stopped"));
+                }
+                if result.is_err() && status.running_pid.is_some() {
+                    return result;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
@@ -101,33 +168,91 @@ impl Orchestrator {
         &self,
         version: &str,
         stop: impl FnOnce(u32) -> RouteResult<()> + Send + 'static,
-    ) -> Option<AppUpdateGuard> {
+    ) -> Result<AppUpdateGuard, UpdateBlock> {
         let cancel = self.cancel_launch.subscribe();
-        let operation = self.op_lock.clone().try_lock_owned().ok()?;
-        let (session, path) = {
+        let operation = self
+            .op_lock
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| UpdateBlock::Busy)?;
+        let (mut session, path, ledger_path, pid) = {
             let data = self.data.read().await;
-            (capture(&data, version)?, data.paths.root.join(FILE))
-        };
-        if let Err(error) = self.stop_for_update(&session, stop).await {
-            let mut data = self.data.write().await;
-            data.snapshot.last_error = Some(error);
-            self.publish_locked(&mut data);
-            return None;
-        }
-        // Windows NSIS can terminate the process inside install(), so commit first.
-        if let Err(error) = vault::save_json_atomic(&path, &session) {
-            let restored = self.resume_update_locked(session, cancel).await;
-            if restored.last_error.as_ref().is_some_and(launch::port_in_use) {
-                // Keep the actionable retry ticket when rollback itself is blocked.
-                tracing::warn!("Could not save update session: {error}");
-                return None;
+            if data.service_routing.kill_switch_active() || data.service_routing.recovery_required {
+                return Err(UpdateBlock::Protection);
             }
-            let mut data = self.data.write().await;
-            data.snapshot.last_error = Some(error);
-            self.publish_locked(&mut data);
-            return None;
+            let session = capture(&data, version).ok_or(UpdateBlock::Network)?;
+            let pid = if session.route.as_ref().is_some_and(|route| route.tun) {
+                Some(data.automatic_tun_stop_pid().ok_or(UpdateBlock::Network)?)
+            } else {
+                None
+            };
+            (
+                session,
+                data.paths.root.join(FILE),
+                data.paths.recovery_ledger.clone(),
+                pid,
+            )
+        };
+        let mut ledger = None;
+        if let Some(route) = session.route.as_mut().filter(|r| !r.service_ids.is_empty()) {
+            let saved = macos_net::ledger::load_ledger(&ledger_path)
+                .map_err(|_| UpdateBlock::Storage)?
+                .ok_or(UpdateBlock::Network)?;
+            if saved.services.len() != route.service_ids.len()
+                || saved
+                    .services
+                    .iter()
+                    .any(|r| !route.service_ids.contains(&r.service_id))
+            {
+                return Err(UpdateBlock::Network);
+            }
+            route.released_proxy = Some(macos_net::ledger::proxy_fingerprint(
+                saved.services.iter().map(|r| &r.original),
+            ));
+            ledger = Some(saved);
         }
-        Some(AppUpdateGuard {
+
+        // Fail before any system changes if we cannot persist restart intent.
+        // NSIS can terminate this process from inside install().
+        vault::save_json_atomic(&path, &session).map_err(|_| UpdateBlock::Storage)?;
+        if let Some(saved) = ledger
+            && let Err(reason) = self.pause_update_proxy(ledger_path, saved).await
+        {
+            clear_session(&path);
+            return Err(reason);
+        }
+
+        let stopped = if let Some(pid) = pid {
+            self.stop_tun_locked(false, move || stop(pid)).await
+        } else if session.route.is_some() {
+            self.finish_kernel_stop_locked(Ok(())).await
+        } else {
+            Ok(self.get_snapshot().await)
+        };
+        if let Err(error) = stopped {
+            clear_session(&path);
+            return Err(self.recover_failed_stop(session, cancel, error).await);
+        }
+        let safe = {
+            let data = self.data.read().await;
+            data.active_kernel.is_none()
+                && matches!(
+                    data.snapshot.kernel,
+                    KernelState::Stopped | KernelState::Error { .. }
+                )
+                && matches!(data.snapshot.tun, TunState::Disabled)
+                && matches!(data.snapshot.system_proxy, SystemProxyState::Disabled)
+                && matches!(data.paths.recovery_ledger.try_exists(), Ok(false))
+        };
+        if !safe || cancel.has_changed().unwrap_or(true) {
+            clear_session(&path);
+            return Err(if self.rollback_update_locked(session, cancel).await {
+                UpdateBlock::Network
+            } else {
+                UpdateBlock::Recovery
+            });
+        }
+        Ok(AppUpdateGuard {
             _operation: operation,
             app: self.clone(),
             path,
@@ -136,72 +261,126 @@ impl Orchestrator {
         })
     }
 
-    async fn stop_for_update(
+    async fn pause_update_proxy(
         &self,
-        session: &UpdateSession,
-        stop: impl FnOnce(u32) -> RouteResult<()> + Send + 'static,
-    ) -> RouteResult<()> {
-        let unsafe_route = || {
-            RouteError::new(
-                FailureStage::SystemProxyRestore,
-                "网络接管尚未安全解除，已取消安装",
-            )
+        ledger_path: PathBuf,
+        saved: core_model::RecoveryLedger,
+    ) -> Result<(), UpdateBlock> {
+        let backend = self.proxy_backend.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            SystemProxyController::new(backend).suspend_for_update(&ledger_path, &saved)
+        })
+        .await
+        .map_err(|e| RouteError::new(FailureStage::SystemProxyRestore, e.to_string()))
+        .and_then(|r| r);
+        let mut data = self.data.write().await;
+        let failure = match result {
+            Ok(conflicts) if conflicts.is_empty() => {
+                data.snapshot.system_proxy = SystemProxyState::Disabled;
+                None
+            }
+            Ok(conflicts) => {
+                data.snapshot.system_proxy = SystemProxyState::Conflict { conflicts };
+                Some((
+                    UpdateBlock::Network,
+                    RouteError::new(
+                        FailureStage::SystemProxyRestore,
+                        "代理设置已变化，已保留当前设置并取消安装。",
+                    ),
+                ))
+            }
+            // Admission errors precede the first write. Keep the working
+            // route visible and retryable. Confirmed conflicts are handled above.
+            Err(error) if error.code.as_deref() == Some("proxy_preflight") => {
+                let reason = if error.stage == FailureStage::StorageIo {
+                    UpdateBlock::Storage
+                } else {
+                    UpdateBlock::Network
+                };
+                Some((reason, error))
+            }
+            Err(error) if error.rolled_back && error.stage == FailureStage::SystemProxyAuth => {
+                Some((UpdateBlock::ProxyAuth, error))
+            }
+            Err(error) if error.rolled_back => Some((UpdateBlock::ProxyRestored, error)),
+            Err(error) => {
+                data.snapshot.system_proxy = SystemProxyState::Error {
+                    message: error.message.clone(),
+                };
+                Some((UpdateBlock::Recovery, error))
+            }
         };
-        if let Some(route) = &session.route {
-            // Avoid stopping TUN before discovering a proxy takeover by another app.
-            // restore_from_ledger checks ownership again after the authorization prompt.
-            if route.tun && !route.service_ids.is_empty() {
-                let path = self.data.read().await.paths.recovery_ledger.clone();
-                let ledger = macos_net::ledger::load_ledger(&path)?.ok_or_else(unsafe_route)?;
-                let backend = self.proxy_backend.clone();
-                let live = tokio::task::spawn_blocking(move || backend.list_services())
-                    .await
-                    .map_err(|_| unsafe_route())??;
-                let plan = macos_net::ledger::compute_recovery_plan(&ledger, &live);
-                if !plan.conflicts.is_empty() {
-                    self.data.write().await.snapshot.system_proxy = SystemProxyState::Conflict {
-                        conflicts: plan.conflicts,
-                    };
-                    return Err(unsafe_route());
-                }
-            }
-            if route.tun {
-                // Unlike the Overview toggle, don't start a replacement user-mode core.
-                let pid = self
-                    .data
-                    .read()
-                    .await
-                    .automatic_tun_stop_pid()
-                    .ok_or_else(|| {
-                        RouteError::new(
-                            FailureStage::TunStop,
-                            "无法确认当前 TUN 进程的归属，已取消安装。请检查 TUN 状态。",
-                        )
-                    })?;
-                self.stop_tun_locked(false, move || stop(pid)).await?;
-            } else {
-                if !route.service_ids.is_empty() {
-                    let report = self.restore_proxy_locked().await?;
-                    if !report.conflicts.is_empty() || report.remaining_ledger.is_some() {
-                        return Err(unsafe_route());
-                    }
-                }
-                self.finish_kernel_stop_locked(Ok(())).await?;
-            }
+        if let Some((reason, error)) = failure {
+            data.snapshot.last_error = Some(error);
+            self.publish_locked(&mut data);
+            return Err(reason);
         }
-        let data = self.data.read().await;
-        if data.active_kernel.is_some()
-            || !matches!(
-                data.snapshot.kernel,
-                KernelState::Stopped | KernelState::Error { .. }
-            )
-            || !matches!(data.snapshot.tun, TunState::Disabled)
-            || !matches!(data.snapshot.system_proxy, SystemProxyState::Disabled)
-            || !matches!(data.paths.recovery_ledger.try_exists(), Ok(false))
-        {
-            return Err(unsafe_route());
-        }
+        self.publish_locked(&mut data);
         Ok(())
+    }
+
+    async fn recover_failed_stop(
+        &self,
+        session: UpdateSession,
+        cancel: watch::Receiver<()>,
+        error: RouteError,
+    ) -> UpdateBlock {
+        if let Some(route) = session.route.as_ref().filter(|r| r.tun) {
+            if error.code.as_deref() != Some("tun_stopped") {
+                // A cancelled prompt leaves the old TUN running. Probe its
+                // authenticated inbound before reconnecting the saved services.
+                let (reason, error) = if !route.service_ids.is_empty()
+                    && let Err(err) = self
+                        .enable_system_proxy_locked(
+                            route.service_ids.clone(),
+                            true,
+                            route.released_proxy.clone(),
+                        )
+                        .await
+                {
+                    (UpdateBlock::Recovery, err)
+                } else {
+                    (UpdateBlock::TunStop, error)
+                };
+                let mut data = self.data.write().await;
+                data.snapshot.last_error = Some(error);
+                self.publish_locked(&mut data);
+                return reason;
+            }
+            // The helper reported failure after the daemon actually exited.
+            let mut data = self.data.write().await;
+            data.snapshot.tun = TunState::Disabled;
+            data.paths.purge_tun_configs();
+            self.publish_locked(&mut data);
+        }
+        if self.rollback_update_locked(session, cancel).await {
+            UpdateBlock::StopRestored
+        } else {
+            UpdateBlock::Recovery
+        }
+    }
+
+    async fn rollback_update_locked(
+        &self,
+        session: UpdateSession,
+        cancel: watch::Receiver<()>,
+    ) -> bool {
+        let expected = session.route.clone();
+        let mode = session.mode;
+        let snap = self.resume_update_locked(session, cancel).await;
+        let Some(route) = expected else { return true };
+        let data = self.data.read().await;
+        let Some(actual) = capture(&data, "").and_then(|s| s.route) else {
+            return false;
+        };
+        snap.routing_mode == mode
+            && route.profile_id == actual.profile_id
+            && route.tun == actual.tun
+            && route.service_ids.len() == actual.service_ids.len()
+            && route
+                .service_ids
+                .iter()
+                .all(|id| actual.service_ids.contains(id))
     }
 
     pub(super) async fn resume_update_locked(

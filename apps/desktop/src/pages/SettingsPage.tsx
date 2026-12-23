@@ -95,7 +95,7 @@ function SettingsPage({ hideIp, entry, onClose, profiles, snapshot, update, onPr
   const search = useRef<HTMLInputElement>(null);
   const panel = useRef<HTMLDivElement>(null);
   const title = useRef<HTMLHeadingElement>(null);
-  const busy = saving || syncBusy || update.status?.phase === "installing";
+  const busy = saving || syncBusy || update.status?.phase === "installing" || update.status?.phase === "restoring";
 
   const [dictLoaded, setDictLoaded] = useState(() => getEnglishDict() !== null);
   useEffect(() => {

@@ -16,9 +16,19 @@ const messages = {
   too_large: "更新文件超出大小限制，已停止下载。",
   verification: "签名、版本或应用包校验失败，未安装任何内容。请重新下载。",
   location: isWindows ? "请从安装目录打开 NodalRoute 后再更新。" : "请将 NodalRoute 移到可写的「应用程序」文件夹，重新打开后再更新。",
-  busy: "网络状态尚未就绪，请稍后重试。如果仍无法安装，请在「全局概览」检查代理状态。",
-  install: "安装失败。请检查可用空间和写入权限，或从发布页面手动安装。",
-  restart: "更新已安装。请退出并重新打开 NodalRoute。",
+  busy: "另一项网络操作正在进行，请在完成后重试安装。",
+  protection: "网络保护正在生效或等待恢复，更新已暂停。请在「全局概览」检查保护状态。",
+  route_changed: "网络状态发生变化，已取消安装。请在「全局概览」确认当前配置、系统代理和 TUN 状态。",
+  session_storage: "无法读写网络恢复记录，未暂停代理。请检查可用空间和文件权限后重试。",
+  proxy_auth: "未获得系统代理授权，已恢复原设置。请重试并允许授权。",
+  proxy_restored: "未能安全暂停系统代理，已恢复更新前的设置。请稍后重试安装。",
+  stop_restored: "暂停网络时出现错误，已恢复更新前的网络状态。请稍后重试安装。",
+  tun_stop: "未能关闭 TUN，更新已暂停。请重试并允许管理员授权。",
+  recovery: "已取消安装，未能确认网络已完全恢复。请在「全局概览」检查系统代理和 TUN。",
+  install: "安装失败，已恢复更新前的网络状态。请检查可用空间和写入权限后重试。",
+  install_recovery: "安装失败，网络未完全恢复。请在「全局概览」检查端口、系统代理和 TUN 授权。",
+  restart: "更新已安装，自动重启失败。已恢复更新前的网络状态，请退出并重新打开 NodalRoute。",
+  restart_recovery: "更新已安装，自动重启失败，网络未完全恢复。请检查「全局概览」并重新打开 NodalRoute。",
 } as const satisfies Record<NonNullable<AppUpdateStatus["error"]>, string>;
 
 type Props = SettingsEditor & {
@@ -54,14 +64,15 @@ export function AppUpdates({ settings, change, update, dirty, snapshot, appBusy,
   const { status, failed, reconnect } = update;
   const phase = status?.phase;
   const block = installBlock(snapshot, dirty, appBusy);
-  const error = status?.error === "busy" && block ? null : status?.error;
-  const tunStopFailed = error === "busy" && snapshot.tun.status === "active" && snapshot.last_error?.stage === "tun_stop";
-  const working = phase === "checking" || phase === "verifying" || phase === "installing";
+  const error = block && (status?.error === "busy" || status?.error === "route_changed") ? null : status?.error;
+  const inspect = error && ["protection", "route_changed", "recovery", "install_recovery", "restart_recovery"].includes(error);
+  const working = phase === "checking" || phase === "verifying" || phase === "installing" || phase === "restoring";
   const summary = phase === "checking" ? tr("检查中…")
     : phase === "current" ? tr("已是最新版本。")
     : phase === "ready" ? tr("{0} 已通过签名验证", status?.version)
     : phase === "verifying" ? tr("正在验证签名和应用包…")
     : phase === "installing" ? tr("正在安装更新…")
+    : phase === "restoring" ? tr("正在恢复更新前的网络状态…")
     : phase === "installed" ? tr("更新已安装")
     : phase === "downloading" ? tr("正在下载 {0}", status?.version)
     : status?.version ? tr("可更新至 {0}", status.version) : "";
@@ -122,10 +133,11 @@ export function AppUpdates({ settings, change, update, dirty, snapshot, appBusy,
       </div>}
       {(failed || actionError || error) && <p role="alert" className="px-4 py-3 text-xs text-[var(--ds-red)]">
         {failed || actionError ? tr("更新操作未完成，请重试。")
-          : tunStopFailed ? tr("未能关闭 TUN，更新已暂停。请重试并允许管理员授权。")
           : error && tr(messages[error])}
+        {inspect && (!block?.action || phase === "installed") &&
+          <button className="pref-button ml-2" onClick={onOverview}>{tr("前往全局概览")}</button>}
       </p>}
-      {(phase === "available" || phase === "ready") && !block && <p className="pref-hint px-4 py-3">
+      {(phase === "available" || phase === "ready") && !block && !error && <p className="pref-hint px-4 py-3">
         {tr("请先保存编辑。安装时会暂停代理，重启后恢复原状态。")}
         {!isWindows && tr("TUN 可能需要管理员授权。")}
       </p>}

@@ -2,7 +2,7 @@ pub use net_probe::ai::service_status_url;
 pub use net_probe::{browser::{BrowserReport, zone as privacy_zone}, privacy::Routes as PrivacyRoutes};
 mod ai_guard;
 mod app_update;
-pub use app_update::AppUpdateGuard;
+pub use app_update::{AppUpdateGuard, UpdateBlock};
 pub mod chain;
 pub mod exit_protection;
 mod backup;
@@ -287,6 +287,9 @@ impl OrchestratorData {
     }
 }
 
+#[cfg(test)]
+type TestTunLaunch = Arc<dyn Fn(&Path, &Path, &Path) -> RouteResult<TunState> + Send + Sync>;
+
 /// Thread-safe, non-blocking-read, single-writer application orchestrator.
 /// - `snapshot_rx` reads the last published snapshot independently of kernel and OS I/O.
 /// - `op_lock` strictly serializes write mutations (Invariant I4).
@@ -294,6 +297,8 @@ impl OrchestratorData {
 #[derive(Clone)]
 pub struct Orchestrator {
     proxy_backend: Arc<dyn SystemProxyBackend>,
+    #[cfg(test)]
+    test_tun_launch: Option<TestTunLaunch>,
     op_lock: Arc<Mutex<()>>,
     cancel_launch: watch::Sender<()>,
     chain_lock: Arc<Mutex<()>>,
@@ -463,6 +468,8 @@ impl Orchestrator {
 
         Ok(Self {
             proxy_backend: Arc::new(NativeSystemProxyBackend),
+            #[cfg(test)]
+            test_tun_launch: None,
             op_lock: Arc::new(Mutex::new(())),
             cancel_launch: watch::Sender::new(()),
             chain_lock: Default::default(),
@@ -2006,13 +2013,14 @@ impl Orchestrator {
 
     pub async fn enable_system_proxy(&self, services: Vec<String>) -> RouteResult<RuntimeSnapshot> {
         let _op = self.op_lock.lock().await;
-        self.enable_system_proxy_locked(services, false).await
+        self.enable_system_proxy_locked(services, false, None).await
     }
 
     async fn enable_system_proxy_locked(
         &self,
         services: Vec<String>,
         resume: bool,
+        released_proxy: Option<String>,
     ) -> RouteResult<RuntimeSnapshot> {
         self.revoke_exit_locked().await?;
         let (ledger_path, mixed_port, bypass_domains, tun) = {
@@ -2041,7 +2049,15 @@ impl Orchestrator {
         let backend = self.proxy_backend.clone();
         let res = tokio::task::spawn_blocking(move || {
             let controller = SystemProxyController::new(backend);
-            if resume {
+            if let Some(expected) = released_proxy {
+                controller.resume_update_proxy(
+                    &ledger_path,
+                    &services,
+                    mixed_port,
+                    &bypass_domains,
+                    &expected,
+                )
+            } else if resume {
                 controller.resume_system_proxy(&ledger_path, &services, mixed_port, &bypass_domains)
             } else {
                 controller.enable_system_proxy_with_bypass(
@@ -2077,7 +2093,9 @@ impl Orchestrator {
                 Ok(self.publish_locked(guard))
             }
             Err(err) => {
-                if !resume {
+                // A verified rollback kept the previous state. Do not block
+                // updates by turning it into an unresolved proxy error.
+                if !err.rolled_back && (!resume || guard.paths.recovery_ledger.exists()) {
                     guard.snapshot.system_proxy = if err.stage == FailureStage::SystemProxyAuth {
                         SystemProxyState::AuthCancelled {
                             message: err.to_string(),
@@ -2246,6 +2264,12 @@ impl Orchestrator {
             }
             _ => {}
         }
+        #[cfg(test)]
+        if let Some(launch) = self.test_tun_launch.clone() {
+            return self
+                .enable_tun_with(None, move |bin, cfg, run| launch(bin, cfg, run))
+                .await;
+        }
         // A cached report may predate an exit-node change in the external client.
         // Reject before creating a snapshot, prompting for privileges or touching routes.
         let (report, egress) = self.fresh_tailscale().await?;
@@ -2284,6 +2308,18 @@ impl Orchestrator {
         }
         self.revoke_exit_locked().await?;
         let result = self.start_tun_locked(egress, launch).await;
+        // Cancellation happens before the privileged script runs. For other
+        // failures only clear a rolled-back TUN after checking for residuals.
+        let inactive = match &result {
+            Err(err) if err.code.as_deref() == Some("authorization_cancelled") => true,
+            Err(err) if err.rolled_back => tokio::task::spawn_blocking(|| {
+                let status = LaunchdTunProvider.status();
+                status.running_pid.is_none() && status.active_utun.is_empty()
+            })
+            .await
+            .unwrap_or(false),
+            _ => false,
+        };
         let mut guard = self.data.write().await;
         match result {
             Ok(mut tun) => {
@@ -2334,8 +2370,12 @@ impl Orchestrator {
                     conflict.tun = true;
                     conflict.profile_id = guard.state.active_profile_id.clone();
                 }
-                guard.snapshot.tun = TunState::Error {
-                    message: err.to_string(),
+                guard.snapshot.tun = if inactive {
+                    TunState::Disabled
+                } else {
+                    TunState::Error {
+                        message: err.to_string(),
+                    }
                 };
                 guard.snapshot.last_error = Some(err.clone());
                 self.publish_locked(&mut guard);
@@ -3639,7 +3679,8 @@ impl Orchestrator {
                 self.start_profile_locked(&profile_id).await
             }
             ContextAction::EnableSystemProxy => {
-                self.enable_system_proxy_locked(Vec::new(), false).await
+                self.enable_system_proxy_locked(Vec::new(), false, None)
+                    .await
             }
             ContextAction::DisableSystemProxy => {
                 self.disable_system_proxy_locked().await.map(|(s, _)| s)

@@ -1334,6 +1334,26 @@ def check_interface(page, capture):
 
 def check_app_updates(page, capture):
     page.goto("https://app.test/")
+    expect(page.get_by_role("button", name=re.compile("^当前版本 · 1[.]0[.]0"))).to_be_visible()
+    page.evaluate("""publish("snapshot", {...snap, revision:2, last_error:{
+        stage:"system_proxy_restore",message:"未能确认系统代理已还原。",detail:"Wi-Fi",rolled_back:true}})""")
+    banner = page.get_by_role("alert").filter(has_text="已自动恢复原设置")
+    expect(banner).to_be_visible()
+    expect(banner).not_to_contain_text("Panic Reset")
+    expect(banner.locator("pre")).to_be_hidden()
+    banner.get_by_text("技术详情").click()
+    expect(banner.locator("pre")).to_contain_text("Wi-Fi")
+    page.evaluate("""publish("snapshot", {...snap, revision:3, last_error:{
+        stage:"system_proxy_write",message:"系统代理写入后未通过验证。",rolled_back:false}})""")
+    expect(page.get_by_role("alert").get_by_role("button", name="打开网络医生")).to_be_visible()
+    for revision, stage in enumerate(("SystemProxyAuth", "system_proxy_auth"), start=4):
+        page.evaluate("""([revision,stage]) => publish("snapshot", {...snap, revision, last_error:{
+            stage,message:"Denied",rolled_back:true}})""", [revision, stage])
+        expect(page.get_by_role("alert")).to_contain_text("未获得系统代理授权，已恢复原设置")
+    page.evaluate("""publish("snapshot", {...snap,revision:6,last_error:{
+        stage:"TunStart",message:"Denied",code:"authorization_cancelled",rolled_back:true}})""")
+    expect(page.get_by_role("alert")).to_contain_text("已取消 TUN 授权，普通代理内核已恢复")
+    page.reload()
     version = page.get_by_role("button", name=re.compile("^当前版本 · 1[.]0[.]0"))
     expect(version).to_have_text("v1.0.0")
     expect(version.locator('[aria-hidden="true"]')).to_have_count(0)
@@ -1416,6 +1436,20 @@ def check_app_updates(page, capture):
     install.click()
     expect(panel.get_by_role("alert")).to_contain_text("安装失败")
     assert page.evaluate("calls.filter(c => c === 'install_app_update').length") == 1
+    expect(panel.get_by_role("alert")).to_contain_text("已恢复更新前的网络状态")
+    page.evaluate("setUpdate({phase:'restoring'})")
+    expect(panel.get_by_text("正在恢复更新前的网络状态…")).to_be_visible()
+    expect(install).to_have_count(0)
+    for reason, text in [("proxy_auth", "未获得系统代理授权"), ("proxy_restored", "已恢复更新前的设置"), ("tun_stop", "允许管理员授权"),
+                         ("session_storage", "未暂停代理"), ("install_recovery", "网络未完全恢复")]:
+        page.evaluate("error => setUpdate({phase:'ready',error})", reason)
+        expect(panel.get_by_role("alert")).to_contain_text(text)
+    expect(panel.get_by_role("button", name="前往全局概览")).to_be_visible()
+    expect(install).to_be_enabled()
+    assert not page.evaluate("calls.includes('panic_reset')")
+    page.evaluate("setUpdate({phase:'installed',error:'restart_recovery'})")
+    expect(panel.get_by_role("alert")).to_contain_text("自动重启失败，网络未完全恢复")
+    expect(install).to_have_count(0)
     page.evaluate("setUpdate({phase:'available'})")
     panel.get_by_role("button", name="更新并重启").click()
     expect(panel.get_by_role("button", name="取消下载")).to_be_visible()

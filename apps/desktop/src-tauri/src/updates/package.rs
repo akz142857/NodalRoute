@@ -1,8 +1,9 @@
+#[cfg(target_os = "macos")]
+use std::process::{Command, Stdio};
 use std::{
     collections::HashSet,
     io::{self, Read},
     path::{Component, Path, PathBuf},
-    process::{Command, Stdio},
 };
 
 use serde::Deserialize;
@@ -91,16 +92,79 @@ pub(super) fn installed_bundle(exe: &Path) -> Result<PathBuf, Failure> {
     Ok(bundle.to_owned())
 }
 
-pub(super) fn relaunch(bundle: &Path) -> io::Result<()> {
-    // LaunchServices must see the old process exit before it opens the replacement.
-    // Pass the path as argv, never as shell source.
-    Command::new("/bin/sh")
-        .args(["-c", r#"while kill -0 "$1" 2>/dev/null; do /bin/sleep 0.1; done; exec /usr/bin/open -n "$2""#, "nodalroute-update"])
-        .arg(std::process::id().to_string())
+// The replacement holds .desktop.handoff while waiting for our vault lock.
+// Wait for that version-bound acknowledgement, not just a successful open(1).
+#[cfg(any(target_os = "macos", test))]
+fn wait_for_handoff(
+    timeout: std::time::Duration,
+    mut launcher_finished: impl FnMut() -> io::Result<bool>,
+    mut acknowledged: impl FnMut() -> bool,
+) -> io::Result<()> {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut opened = false;
+    loop {
+        opened = opened || launcher_finished()?;
+        if opened && acknowledged() {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn relaunch(bundle: &Path, root: &Path, version: &str) -> io::Result<()> {
+    let exe = bundle.join("Contents/MacOS/NodalRoute");
+    if !crate::instance::installed(&exe, version) {
+        return Err(io::Error::other("Installed bundle does not match update"));
+    }
+    let mut open = Command::new("/usr/bin/open")
+        .arg("-n")
         .arg(bundle)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
-    Ok(())
+    // The acquiring instance waits up to 20 seconds for the old owner.
+    let result = wait_for_handoff(
+        std::time::Duration::from_secs(12),
+        || match open.try_wait()? {
+            None => Ok(false),
+            Some(status) if status.success() => Ok(true),
+            Some(_) => Err(io::Error::other("LaunchServices rejected update")),
+        },
+        || crate::instance::waiting_version(root, &exe).as_deref() == Some(version),
+    );
+    if result.is_err() && matches!(open.try_wait(), Ok(None)) {
+        // Only reap our open(1) child, never signal either desktop process.
+        std::thread::spawn(move || {
+            let _ = open.wait();
+        });
+    }
+    result
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn relaunch(_: &Path, _: &Path, _: &str) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(test)]
+#[test]
+fn opening_the_bundle_alone_is_not_a_handoff() {
+    use std::time::Duration;
+    let err = wait_for_handoff(Duration::ZERO, || Ok(true), || false).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    assert!(
+        wait_for_handoff(
+            Duration::ZERO,
+            || Err(io::ErrorKind::PermissionDenied.into()),
+            || true
+        )
+        .is_err()
+    );
+    assert!(wait_for_handoff(Duration::ZERO, || Ok(false), || true).is_err());
+    assert!(wait_for_handoff(Duration::ZERO, || Ok(true), || true).is_ok());
 }

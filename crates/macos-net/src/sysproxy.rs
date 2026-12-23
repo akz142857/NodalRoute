@@ -23,6 +23,11 @@ pub const DEFAULT_BYPASS_DOMAINS: &[&str] = &[
 
 pub trait SystemProxyBackend: Send + Sync {
     fn list_services(&self) -> RouteResult<Vec<NetworkServiceProxy>>;
+    /// Independent committed view, when live notifications may lag a write.
+    fn committed_services(&self) -> RouteResult<Option<Vec<NetworkServiceProxy>>> {
+        Ok(None)
+    }
+
     fn apply_service_proxy(
         &self,
         current: Option<&NetworkServiceProxy>,
@@ -33,6 +38,10 @@ pub trait SystemProxyBackend: Send + Sync {
 impl<B: SystemProxyBackend + ?Sized> SystemProxyBackend for std::sync::Arc<B> {
     fn list_services(&self) -> RouteResult<Vec<NetworkServiceProxy>> {
         (**self).list_services()
+    }
+
+    fn committed_services(&self) -> RouteResult<Option<Vec<NetworkServiceProxy>>> {
+        (**self).committed_services()
     }
 
     fn apply_service_proxy(

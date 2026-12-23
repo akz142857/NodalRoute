@@ -555,14 +555,16 @@ export interface EvidenceItem {
 
 export interface AppUpdateStatus {
   revision: number;
-  phase: "idle" | "checking" | "current" | "available" | "downloading" | "verifying" | "ready" | "installing" | "installed";
+  phase: "idle" | "checking" | "current" | "available" | "downloading" | "verifying" | "ready" | "installing" | "restoring" | "installed";
   current: string;
   version: string | null;
   notes: string | null;
   checked_at: string | null;
   downloaded: number;
   total: number | null;
-  error: "missing" | "network" | "manifest" | "platform" | "too_large" | "verification" | "location" | "busy" | "install" | "restart" | null;
+  error: "missing" | "network" | "manifest" | "platform" | "too_large" | "verification" | "location" | "busy"
+    | "protection" | "route_changed" | "session_storage" | "proxy_auth" | "proxy_restored" | "stop_restored" | "tun_stop" | "recovery"
+    | "install" | "install_recovery" | "restart" | "restart_recovery" | null;
 }
 
 export interface AppSettings {

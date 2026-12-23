@@ -30,6 +30,14 @@ async fn automatic_shutdown_requires_ownership_of_current_tun() {
     assert_eq!(data.exit.owned_tun_pid, None);
 }
 
+// The TCP-only allocator is for Clash API. A mixed inbound also needs UDP.
+fn available_mixed_port() -> u16 {
+    (0..32)
+        .map(|_| allocate_loopback_port().unwrap())
+        .find(|port| singbox_manager::check_mixed_port(*port, false).is_ok())
+        .expect("free TCP and UDP loopback port")
+}
+
 #[derive(Default)]
 struct Services(StdMutex<NetworkServiceProxy>);
 
@@ -303,7 +311,7 @@ async fn normal_quit_resumes_only_the_last_selected_proxy() {
     let mut settings = app.get_settings().await;
     settings.auto_start_kernel = true;
     settings.resume_traffic_on_launch = true;
-    settings.mixed_port = allocate_loopback_port().unwrap();
+    settings.mixed_port = available_mixed_port();
     app.update_settings(settings).await.unwrap();
     let raw = json!({"outbounds":[{"type":"direct","tag":"direct"}]});
     let profile = app
@@ -512,80 +520,88 @@ async fn start_isolated(
     dns: bool,
     service_ports: Option<[u16; 2]>,
 ) -> (RuntimeSnapshot, TestDaemon, u16) {
-    let (tx, rx) = tokio::sync::oneshot::channel();
+    let (tx, rx) = std::sync::mpsc::channel();
     let snap = app
-        .enable_tun_with(None, move |bin, config, run| {
-            let mut doc: Value = vault::load_json_or_default(config)?;
-            let tun = doc["inbounds"]
-                .as_array_mut()
-                .unwrap()
-                .iter_mut()
-                .find(|v| v["type"] == "tun")
-                .unwrap();
-            let listen = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = listen.local_addr().unwrap().port();
-            let (address, destination) = if dns {
-                ("127.0.0.1", 53)
-            } else {
-                ("192.0.2.15", 443)
-            };
-            *tun = json!({
-                "type":"direct", "tag":"tun-in", "network":"tcp",
-                "listen":"127.0.0.1", "listen_port":port,
-                "override_address":address, "override_port":destination
-            });
-            // The staged file uses a documentation address to opt into the
-            // managed DNS check. Only local UDP fixtures may receive packets.
-            if let Some(servers) = doc["dns"]["servers"].as_array_mut() {
-                for server in servers {
-                    if server["server"] == "192.0.2.53" {
-                        server["server"] = json!("127.0.0.1");
-                    }
-                }
-            }
-            if let Some([a, b]) = service_ports {
-                // PF planning sees the preflighted public peer fixtures. Only
-                // the separate unprivileged child gets loopback sinks.
-                for outbound in doc["outbounds"].as_array_mut().unwrap() {
-                    if outbound.get("server").is_some() {
-                        let port = match outbound["server"].as_str().unwrap() {
-                            "1.1.1.1" => a,
-                            "8.8.8.8" => b,
-                            _ => panic!("unexpected dial target"),
-                        };
-                        outbound["server"] = json!("127.0.0.1");
-                        outbound["server_port"] = json!(port);
-                    }
-                }
-                doc["dns"] = json!({"servers":[{"type":"hosts","tag":"fixture","predefined":{
-                    "api.anthropic.com":"1.0.0.1","api.openai.com":"8.8.4.4"}}]});
-            }
-            let path = run.join("loopback.json");
-            vault::save_json_atomic(&path, &doc)?;
-            drop(listen);
-            let child = std::process::Command::new(bin)
-                .args(["run", "-c"])
-                .arg(path)
-                .current_dir(run)
-                .stdout(std::process::Stdio::null())
-                .spawn()
-                .unwrap();
-            let pid = child.id();
-            assert!(tx.send((TestDaemon(child), port)).is_ok());
-            Ok(TunState::Active {
-                pid: Some(pid),
-                interface_name: "utun-test".into(),
-                provider: "loopback".into(),
-                stack: "mixed".into(),
-                mixed_port: None,
-                profile_id: None,
-            })
-        })
+        .enable_tun_with(None, loopback_launch(tx, dns, service_ports))
         .await
         .unwrap();
     assert!(snap.tun_proxy_ready && !snap.kernel_ready && snap.traffic_routed);
-    let (daemon, port) = rx.await.unwrap();
+    let (daemon, port) = rx.try_recv().unwrap();
     (snap, daemon, port)
+}
+
+fn loopback_launch(
+    tx: std::sync::mpsc::Sender<(TestDaemon, u16)>,
+    dns: bool,
+    service_ports: Option<[u16; 2]>,
+) -> impl Fn(&Path, &Path, &Path) -> RouteResult<TunState> {
+    move |bin, config, run| {
+        let mut doc: Value = vault::load_json_or_default(config)?;
+        let tun = doc["inbounds"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|v| v["type"] == "tun")
+            .unwrap();
+        let listen = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listen.local_addr().unwrap().port();
+        let (address, destination) = if dns {
+            ("127.0.0.1", 53)
+        } else {
+            ("192.0.2.15", 443)
+        };
+        *tun = json!({
+            "type":"direct", "tag":"tun-in", "network":"tcp",
+            "listen":"127.0.0.1", "listen_port":port,
+            "override_address":address, "override_port":destination
+        });
+        // The staged file uses a documentation address to opt into the
+        // managed DNS check. Only local UDP fixtures may receive packets.
+        if let Some(servers) = doc["dns"]["servers"].as_array_mut() {
+            for server in servers {
+                if server["server"] == "192.0.2.53" {
+                    server["server"] = json!("127.0.0.1");
+                }
+            }
+        }
+        if let Some([a, b]) = service_ports {
+            // PF planning sees the preflighted public peer fixtures. Only
+            // the separate unprivileged child gets loopback sinks.
+            for outbound in doc["outbounds"].as_array_mut().unwrap() {
+                if outbound.get("server").is_some() {
+                    let port = match outbound["server"].as_str().unwrap() {
+                        "1.1.1.1" => a,
+                        "8.8.8.8" => b,
+                        _ => panic!("unexpected dial target"),
+                    };
+                    outbound["server"] = json!("127.0.0.1");
+                    outbound["server_port"] = json!(port);
+                }
+            }
+            doc["dns"] = json!({"servers":[{"type":"hosts","tag":"fixture","predefined":{
+                "api.anthropic.com":"1.0.0.1","api.openai.com":"8.8.4.4"}}]});
+        }
+        let path = run.join("loopback.json");
+        vault::save_json_atomic(&path, &doc)?;
+        drop(listen);
+        let child = std::process::Command::new(bin)
+            .args(["run", "-c"])
+            .arg(path)
+            .current_dir(run)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        assert!(tx.send((TestDaemon(child), port)).is_ok());
+        Ok(TunState::Active {
+            pid: Some(pid),
+            interface_name: "utun-test".into(),
+            provider: "loopback".into(),
+            stack: "mixed".into(),
+            mixed_port: None,
+            profile_id: None,
+        })
+    }
 }
 
 async fn query_dns(port: u16, id: u8, zone: &[u8; 7]) -> (TcpStream, Vec<u8>) {
@@ -691,12 +707,6 @@ async fn real_tun_proxy_modes_dns_and_handoff() {
     )
     .await
     .unwrap();
-    let mut settings = app.get_settings().await;
-    settings.mixed_port = allocate_loopback_port().unwrap();
-    settings.sniff.enabled = false;
-    settings.ai_core_stability = false;
-    settings.tailscale.enabled = false;
-    app.update_settings(settings).await.unwrap();
     let listener = || TcpListener::bind("127.0.0.1:0");
     let sinks = [
         listener().await.unwrap(),
@@ -706,6 +716,12 @@ async fn real_tun_proxy_modes_dns_and_handoff() {
     let sink = |i: usize, tag: &str| json!({"type":"http","tag":tag,"server":"127.0.0.1","server_port":sinks[i].local_addr().unwrap().port()});
     let local = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut settings = app.get_settings().await;
+    settings.mixed_port = available_mixed_port();
+    settings.sniff.enabled = false;
+    settings.ai_core_stability = false;
+    settings.tailscale.enabled = false;
+    app.update_settings(settings).await.unwrap();
     let raw = json!({
         "outbounds":[sink(0,"rule-node"),sink(1,"GLOBAL"),sink(2,"direct")],
         "route":{"final":"rule-node","rules":[]},
@@ -905,7 +921,7 @@ async fn real_tun_proxy_managed_dns_and_fake_ip() {
     let local = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let mut settings = app.get_settings().await;
-    settings.mixed_port = allocate_loopback_port().unwrap();
+    settings.mixed_port = available_mixed_port();
     settings.sniff.enabled = false;
     settings.tailscale.enabled = false;
     settings.dns_override.enabled = true;
@@ -984,7 +1000,7 @@ async fn real_tun_policy_reload_preserves_open_streams() {
     let mut settings = app.get_settings().await;
     settings.sniff.enabled = false;
     settings.ai_core_stability = false;
-    settings.mixed_port = allocate_loopback_port().unwrap();
+    settings.mixed_port = available_mixed_port();
     app.update_settings(settings).await.unwrap();
     let sink = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let raw = json!({"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct","rules":[
@@ -1231,7 +1247,7 @@ async fn app_update_round_trip_and_rollback() {
     settings.auto_start_kernel = false;
     settings.resume_traffic_on_launch = false;
     settings.auto_restore_on_exit = false;
-    settings.mixed_port = allocate_loopback_port().unwrap();
+    settings.mixed_port = available_mixed_port();
     app.update_settings(settings).await.unwrap();
     let raw = json!({"outbounds":[{"type":"direct","tag":"direct"}]});
     let profile = app
@@ -1242,166 +1258,335 @@ async fn app_update_round_trip_and_rollback() {
     app.set_routing_mode(RoutingMode::Direct).await.unwrap();
     app.enable_system_proxy(vec!["Wi-Fi".into()]).await.unwrap();
 
-    let pending = app.reserve_app_update(version).await.unwrap();
-    let stopped = app.get_snapshot().await;
-    assert!(!stopped.kernel_ready && !stopped.traffic_routed);
-    assert_eq!(live(), original);
-    assert!(marker.is_file() && !paths.recovery_ledger.exists());
-    assert!(app.reserve_app_update(version).await.is_none());
-    pending.rollback().await;
-    assert!(!marker.exists());
-    assert!(app.get_snapshot().await.traffic_routed);
+    let mut reopened = Box::pin(async {
+        // A failed read or renamed service before any write cannot turn a
+        // working proxy into Error and lock out the next installation attempt.
+        struct FailedRead;
+        impl SystemProxyBackend for FailedRead {
+            fn list_services(&self) -> RouteResult<Vec<NetworkServiceProxy>> {
+                Err(RouteError::new(FailureStage::SystemProxyRead, "temporary"))
+            }
+            fn apply_service_proxy(
+                &self,
+                _: Option<&NetworkServiceProxy>,
+                _: &NetworkServiceProxy,
+            ) -> RouteResult<()> {
+                panic!("preflight must not write")
+            }
+        }
+        let mut unavailable = app.clone();
+        unavailable.proxy_backend = Arc::new(FailedRead);
+        assert!(matches!(
+            unavailable.reserve_app_update_checked(version).await,
+            Err(UpdateBlock::Network)
+        ));
+        assert!(app.get_snapshot().await.traffic_routed && !marker.exists());
+        services.0.lock().unwrap().service_name = "Renamed".into();
+        assert!(matches!(
+            app.reserve_app_update_checked(version).await,
+            Err(UpdateBlock::Network)
+        ));
+        assert!(app.get_snapshot().await.traffic_routed && !marker.exists());
+        services.0.lock().unwrap().service_name = "Wi-Fi".into();
 
-    drop(app.reserve_app_update(version).await.unwrap());
-    let reopened = open();
-    // The old process has stopped, but the same address cannot be rebound yet.
-    // No intermediate error should reach the desktop and open the conflict sheet.
-    let port = app.effective_mixed_port().await;
-    let lingering = tokio::net::TcpSocket::new_v4().unwrap();
-    lingering.bind(([127, 0, 0, 1], port).into()).unwrap();
-    let mut events = reopened.subscribe_snapshots();
-    let mut progress = reopened.watch_snapshots();
-    let release = tokio::spawn(async move {
-        progress
-            .wait_for(|s| matches!(s.kernel, KernelState::WaitingForPort { port: p } if p == port))
+        // No interruption on protected sessions or failed marker persistence.
+        app.data.write().await.service_routing.kill_switch_override = Some(true);
+        assert!(matches!(
+            app.reserve_app_update_checked(version).await,
+            Err(UpdateBlock::Protection)
+        ));
+        app.data.write().await.service_routing.kill_switch_override = Some(false);
+        std::fs::create_dir(&marker).unwrap();
+        let before = live();
+        assert!(matches!(
+            app.reserve_app_update_checked(version).await,
+            Err(UpdateBlock::Storage)
+        ));
+        assert!(app.get_snapshot().await.traffic_routed);
+        assert_eq!(live(), before);
+        std::fs::remove_dir(&marker).unwrap();
+
+        let pending = app.reserve_app_update(version).await.unwrap();
+        let stopped = app.get_snapshot().await;
+        assert!(!stopped.kernel_ready && !stopped.traffic_routed);
+        assert_eq!(live(), original);
+        assert!(marker.is_file() && !paths.recovery_ledger.exists());
+        assert!(app.reserve_app_update(version).await.is_none());
+        assert!(pending.rollback().await);
+        assert!(!marker.exists());
+        assert!(app.get_snapshot().await.traffic_routed);
+
+        // Bundle swap succeeded but the new process never acquired the handoff.
+        let installed = app.reserve_app_update_checked(version).await.unwrap();
+        let intent = std::fs::read(&marker).unwrap();
+        assert!(
+            installed
+                .recover_after_restart_failure(paths.root.join("NodalRoute"))
+                .await
+        );
+        assert_eq!(std::fs::read(&marker).unwrap(), intent);
+        assert!(app.get_snapshot().await.traffic_routed);
+
+        // Quitting the old version refreshes the intent for a manual launch.
+        drop(app.reserve_app_update(version).await.unwrap());
+        let reopened = open();
+        // The old process has stopped, but the same address cannot be rebound yet.
+        // No intermediate error should reach the desktop and open the conflict sheet.
+        let port = app.effective_mixed_port().await;
+        let lingering = tokio::net::TcpSocket::new_v4().unwrap();
+        lingering.bind(([127, 0, 0, 1], port).into()).unwrap();
+        let mut events = reopened.subscribe_snapshots();
+        let mut progress = reopened.watch_snapshots();
+        let release = tokio::spawn(async move {
+            progress
+                .wait_for(
+                    |s| matches!(s.kernel, KernelState::WaitingForPort { port: p } if p == port),
+                )
+                .await
+                .unwrap();
+            sleep(Duration::from_millis(300)).await;
+            drop(lingering);
+        });
+        let snap = reopened.initialize_with_tun(inspect).await.unwrap();
+        assert!(snap.kernel_ready, "{:?}", snap.last_error);
+        release.await.unwrap();
+        while let Ok(event) = events.try_recv() {
+            assert!(
+                event
+                    .last_error
+                    .as_ref()
+                    .is_none_or(|e| !launch::port_in_use(e))
+            );
+        }
+        assert!(
+            snap.kernel_ready && snap.traffic_routed,
+            "{:?}",
+            snap.last_error
+        );
+        assert_eq!(snap.routing_mode, RoutingMode::Direct);
+        assert_eq!(snap.active_profile_id.as_deref(), Some(profile.id.as_str()));
+        assert_eq!(snap.active_kernel_id, Some(kernel.id));
+        assert!(!marker.exists() && !reopened.get_settings().await.auto_start_kernel);
+        assert_eq!(
+            live().http_port,
+            Some(reopened.effective_mixed_port().await)
+        );
+
+        // A real listener survives the bounded wait. Retrying the same profile
+        // after release must still restore only the saved service, exactly once.
+        drop(reopened.reserve_app_update(version).await.unwrap());
+        let busy = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let reopened = open();
+        tokio::time::pause();
+        let failed = reopened.initialize_with_tun(inspect).await.unwrap();
+        tokio::time::resume();
+        let conflict = failed.last_error.unwrap().port_conflict.unwrap();
+        assert_eq!(conflict.port, port);
+        assert_eq!(conflict.profile_id.as_deref(), Some(profile.id.as_str()));
+        assert_eq!(live(), original);
+        assert!(!marker.exists());
+        let err = reopened
+            .start_or_reload_profile(&profile.id)
             .await
-            .unwrap();
-        sleep(Duration::from_millis(300)).await;
-        drop(lingering);
-    });
-    let snap = reopened.initialize_with_tun(inspect).await.unwrap();
-    assert!(snap.kernel_ready, "{:?}", snap.last_error);
-    release.await.unwrap();
-    while let Ok(event) = events.try_recv() {
-        assert!(event.last_error.as_ref().is_none_or(|e| !launch::port_in_use(e)));
-    }
-    assert!(
-        snap.kernel_ready && snap.traffic_routed,
-        "{:?}",
-        snap.last_error
-    );
-    assert_eq!(snap.routing_mode, RoutingMode::Direct);
-    assert_eq!(snap.active_profile_id.as_deref(), Some(profile.id.as_str()));
-    assert_eq!(snap.active_kernel_id, Some(kernel.id));
-    assert!(!marker.exists() && !reopened.get_settings().await.auto_start_kernel);
-    assert_eq!(
-        live().http_port,
-        Some(reopened.effective_mixed_port().await)
-    );
+            .unwrap_err();
+        assert!(launch::port_in_use(&err));
+        drop(busy);
+        let retried = reopened.start_or_reload_profile(&profile.id).await.unwrap();
+        assert!(retried.kernel_ready && retried.traffic_routed);
+        assert_eq!(retried.routing_mode, RoutingMode::Direct);
+        assert_eq!(live().http_port, Some(port));
+        assert!(reopened.data.read().await.pending_resume.is_none());
 
-    // A real listener survives the bounded wait. Retrying the same profile
-    // after release must still restore only the saved service, exactly once.
-    drop(reopened.reserve_app_update(version).await.unwrap());
-    let busy = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
-    let reopened = open();
-    tokio::time::pause();
-    let failed = reopened.initialize_with_tun(inspect).await.unwrap();
-    tokio::time::resume();
-    let conflict = failed.last_error.unwrap().port_conflict.unwrap();
-    assert_eq!(conflict.port, port);
-    assert_eq!(conflict.profile_id.as_deref(), Some(profile.id.as_str()));
-    assert_eq!(live(), original);
-    assert!(!marker.exists());
-    let err = reopened.start_or_reload_profile(&profile.id).await.unwrap_err();
-    assert!(launch::port_in_use(&err));
-    drop(busy);
-    let retried = reopened.start_or_reload_profile(&profile.id).await.unwrap();
-    assert!(retried.kernel_ready && retried.traffic_routed);
-    assert_eq!(retried.routing_mode, RoutingMode::Direct);
-    assert_eq!(live().http_port, Some(port));
-    assert!(reopened.data.read().await.pending_resume.is_none());
-
-    // Stop must cancel a pending automatic restart without waiting for the
-    // socket deadline or replaying the saved takeover on a later manual start.
-    drop(reopened.reserve_app_update(version).await.unwrap());
-    let busy = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
-    let cancelled = open();
-    let mut snapshots = cancelled.watch_snapshots();
-    let stop = async {
-        snapshots.wait_for(|s| matches!(s.kernel, KernelState::WaitingForPort { .. })).await.unwrap();
-        cancelled.stop_kernel().await.unwrap()
-    };
-    let (startup, stopped) = timeout(Duration::from_secs(5), async {
-        tokio::join!(cancelled.initialize_with_tun(inspect), stop)
-    }).await.unwrap();
-    assert!(matches!(startup.unwrap().kernel, KernelState::Stopped));
-    assert!(stopped.last_error.is_none() && !marker.exists());
-    assert_eq!(live(), original);
-    drop(busy);
-    let manual = cancelled.start_or_reload_profile(&profile.id).await.unwrap();
-    assert!(manual.kernel_ready && !manual.traffic_routed);
-    cancelled.enable_system_proxy(vec!["Wi-Fi".into()]).await.unwrap();
-
-    // Stop queued while discovery holds op_lock must also interrupt startup,
-    // even before the first WaitingForPort snapshot has been published.
-    drop(cancelled.reserve_app_update(version).await.unwrap());
-    let busy = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
-    let reopened = open();
-    let (startup, stopped) = timeout(Duration::from_secs(5), async {
-        tokio::join!(biased; reopened.initialize_with_tun(inspect), reopened.stop_kernel())
-    })
-    .await
-    .expect("stop during discovery must not wait for the port deadline");
-    assert!(matches!(startup.unwrap().kernel, KernelState::Stopped));
-    assert!(stopped.unwrap().last_error.is_none() && !marker.exists());
-    assert_eq!(live(), original);
-    drop(busy);
-    let manual = reopened.start_or_reload_profile(&profile.id).await.unwrap();
-    assert!(manual.kernel_ready && !manual.traffic_routed);
-    reopened.enable_system_proxy(vec!["Wi-Fi".into()]).await.unwrap();
-
-    // The privileged inbound is a real sing-box loopback fixture. No system changes.
-    let (_, daemon, _) = start(&reopened, false).await;
-    let before = live();
-    let external = macos_net::sysproxy::build_managed_proxy_target(&original, 7891, &[]);
-    *services.0.lock().unwrap() = external.clone();
-    assert!(
-        reopened
-            .prepare_update_with(version, |_| panic!("must not stop TUN"))
-            .await
-            .is_none()
-    );
-    let conflict = reopened.get_snapshot().await;
-    assert!(matches!(
-        conflict.system_proxy,
-        SystemProxyState::Conflict { .. }
-    ));
-    assert!(conflict.tun_proxy_ready && !marker.exists());
-    assert_eq!(live(), external);
-    reopened.abandon_system_proxy_conflict().await.unwrap();
-    *services.0.lock().unwrap() = original.clone();
-    reopened
-        .enable_system_proxy(vec!["Wi-Fi".into()])
-        .await
-        .unwrap();
-    assert!(
-        reopened
-            .prepare_update_with(version, |_| {
-                Err(RouteError::new(FailureStage::TunStop, "cancelled"))
-            })
-            .await
-            .is_none()
-    );
-    assert!(reopened.get_snapshot().await.tun_proxy_ready);
-    assert_eq!(live(), before);
-    assert!(!marker.exists());
-    let guard = reopened
-        .prepare_update_with(version, move |pid| {
-            assert_eq!(pid, daemon.0.id());
-            drop(daemon);
-            Ok(())
+        // Stop must cancel a pending automatic restart without waiting for the
+        // socket deadline or replaying the saved takeover on a later manual start.
+        drop(reopened.reserve_app_update(version).await.unwrap());
+        let busy = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let cancelled = open();
+        let mut snapshots = cancelled.watch_snapshots();
+        let stop = async {
+            snapshots
+                .wait_for(|s| matches!(s.kernel, KernelState::WaitingForPort { .. }))
+                .await
+                .unwrap();
+            cancelled.stop_kernel().await.unwrap()
+        };
+        let (startup, stopped) = timeout(Duration::from_secs(5), async {
+            tokio::join!(cancelled.initialize_with_tun(inspect), stop)
         })
         .await
         .unwrap();
-    assert_eq!(live(), original);
-    let snap = reopened.get_snapshot().await;
-    assert!(!snap.kernel_ready && !snap.tun_proxy_ready && !snap.traffic_routed);
-    let saved: Value = vault::load_json_or_default(&marker).unwrap();
-    assert_eq!(saved["route"]["tun"], true);
-    assert_eq!(saved["route"]["service_ids"], json!(["wifi-id"]));
-    drop(guard);
-    // Do not request real administrator authorization in this test.
-    std::fs::remove_file(&marker).unwrap();
+        assert!(matches!(startup.unwrap().kernel, KernelState::Stopped));
+        assert!(stopped.last_error.is_none() && !marker.exists());
+        assert_eq!(live(), original);
+        drop(busy);
+        let manual = cancelled
+            .start_or_reload_profile(&profile.id)
+            .await
+            .unwrap();
+        assert!(manual.kernel_ready && !manual.traffic_routed);
+        cancelled
+            .enable_system_proxy(vec!["Wi-Fi".into()])
+            .await
+            .unwrap();
+
+        // Stop queued while discovery holds op_lock must also interrupt startup,
+        // even before the first WaitingForPort snapshot has been published.
+        drop(cancelled.reserve_app_update(version).await.unwrap());
+        let busy = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let reopened = open();
+        let (startup, stopped) = timeout(Duration::from_secs(5), async {
+            tokio::join!(biased; reopened.initialize_with_tun(inspect), reopened.stop_kernel())
+        })
+        .await
+        .expect("stop during discovery must not wait for the port deadline");
+        assert!(matches!(startup.unwrap().kernel, KernelState::Stopped));
+        assert!(stopped.unwrap().last_error.is_none() && !marker.exists());
+        assert_eq!(live(), original);
+        drop(busy);
+        let manual = reopened.start_or_reload_profile(&profile.id).await.unwrap();
+        assert!(manual.kernel_ready && !manual.traffic_routed);
+        reopened
+            .enable_system_proxy(vec!["Wi-Fi".into()])
+            .await
+            .unwrap();
+        reopened
+    })
+    .await;
+
+    Box::pin(async {
+        // The privileged inbound is a real sing-box loopback fixture. No system changes.
+        let (_, daemon, _) = start(&reopened, false).await;
+        let before = live();
+        let external = macos_net::sysproxy::build_managed_proxy_target(&original, 7891, &[]);
+        *services.0.lock().unwrap() = external.clone();
+        assert!(
+            reopened
+                .prepare_update_with(version, |_| panic!("must not stop TUN"))
+                .await
+                .is_err()
+        );
+        let conflict = reopened.get_snapshot().await;
+        assert!(matches!(
+            conflict.system_proxy,
+            SystemProxyState::Conflict { .. }
+        ));
+        assert!(conflict.tun_proxy_ready && !marker.exists());
+        assert_eq!(live(), external);
+        reopened.abandon_system_proxy_conflict().await.unwrap();
+        *services.0.lock().unwrap() = original.clone();
+        reopened
+            .enable_system_proxy(vec!["Wi-Fi".into()])
+            .await
+            .unwrap();
+        assert!(
+            reopened
+                .prepare_update_with(version, |_| {
+                    Err(RouteError::new(FailureStage::TunStop, "cancelled"))
+                })
+                .await
+                .is_err()
+        );
+        assert!(reopened.get_snapshot().await.tun_proxy_ready);
+        assert_eq!(live(), before);
+        assert!(!marker.exists());
+        let (tx, rx) = std::sync::mpsc::channel();
+        reopened.test_tun_launch = Some(Arc::new(loopback_launch(tx, false, None)));
+        let guard = reopened
+            .prepare_update_with(version, move |pid| {
+                assert_eq!(pid, daemon.0.id());
+                drop(daemon);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(live(), original);
+        let snap = reopened.get_snapshot().await;
+        assert!(!snap.kernel_ready && !snap.tun_proxy_ready && !snap.traffic_routed);
+        let saved: Value = vault::load_json_or_default(&marker).unwrap();
+        assert_eq!(saved["route"]["tun"], true);
+        assert_eq!(saved["route"]["service_ids"], json!(["wifi-id"]));
+        // Installer failure must restart the saved TUN as well as the system proxy.
+        assert!(
+            guard.rollback().await,
+            "{:?}",
+            reopened.get_snapshot().await.last_error
+        );
+        let (daemon, _) = rx.try_recv().unwrap();
+        let resumed = reopened.get_snapshot().await;
+        assert!(resumed.tun_proxy_ready && !resumed.kernel_ready && !marker.exists());
+        assert_eq!(resumed.routing_mode, RoutingMode::Direct);
+        assert!(
+            matches!(resumed.system_proxy, SystemProxyState::Active { mixed_port, .. }
+            if live().http_port == Some(mixed_port))
+        );
+
+        // A replacement process must consume the same intent once with login resume off.
+        drop(
+            reopened
+                .prepare_update_with(version, move |_| {
+                    drop(daemon);
+                    Ok(())
+                })
+                .await
+                .unwrap(),
+        );
+        let mut reopened = open();
+        let (tx, rx) = std::sync::mpsc::channel();
+        reopened.test_tun_launch = Some(Arc::new(loopback_launch(tx, false, None)));
+        let restored = reopened.initialize_with_tun(inspect).await.unwrap();
+        assert!(restored.tun_proxy_ready && !marker.exists());
+        assert_eq!(restored.routing_mode, RoutingMode::Direct);
+        assert!(
+            matches!(restored.system_proxy, SystemProxyState::Active { mixed_port, .. }
+            if live().http_port == Some(mixed_port))
+        );
+        let (daemon, _) = rx.try_recv().unwrap();
+
+        // The stop helper can report failure after bootout. Recover a TUN-only
+        // session without opting the user into the system proxy.
+        reopened.disable_system_proxy().await.unwrap();
+        let aborted = reopened
+            .prepare_update_with(version, move |_| {
+                drop(daemon);
+                Err(RouteError::new(FailureStage::TunStop, "late failure").with_code("tun_stopped"))
+            })
+            .await;
+        assert!(matches!(aborted, Err(UpdateBlock::StopRestored)));
+        let tun_only = reopened.get_snapshot().await;
+        assert!(tun_only.tun_proxy_ready && !marker.exists());
+        assert!(matches!(tun_only.system_proxy, SystemProxyState::Disabled));
+        assert_eq!(live(), original);
+        let (daemon, _) = rx.try_recv().unwrap();
+        reopened
+            .enable_system_proxy(vec!["Wi-Fi".into()])
+            .await
+            .unwrap();
+
+        // If authorization is denied during recovery, keep the working user-mode proxy.
+        reopened.test_tun_launch = Some(Arc::new(|_, _, _| {
+            Err(RouteError::new(FailureStage::TunStart, "denied")
+                .with_code("authorization_cancelled"))
+        }));
+        let guard = reopened
+            .prepare_update_with(version, move |_| {
+                drop(daemon);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(!guard.rollback().await);
+        let partial = reopened.get_snapshot().await;
+        assert!(partial.kernel_ready && partial.traffic_routed && !marker.exists());
+        assert_eq!(partial.last_error.unwrap().stage, FailureStage::TunStart);
+        assert!(matches!(partial.tun, TunState::Disabled));
+        // The next install must not require a manual reset or TUN toggle.
+        let retry = reopened.reserve_app_update_checked(version).await.unwrap();
+        assert!(retry.rollback().await);
+        assert!(reopened.get_snapshot().await.traffic_routed);
+        reopened.stop_kernel().await.unwrap();
+        assert_eq!(live(), original);
+    })
+    .await;
 
     let app = open();
     app.start_or_reload_profile(&profile.id).await.unwrap();
@@ -1438,7 +1623,7 @@ async fn service_tun_real_core_handoff_scope_and_drift() {
     .await
     .unwrap();
     let mut settings = app.get_settings().await;
-    settings.mixed_port = allocate_loopback_port().unwrap();
+    settings.mixed_port = available_mixed_port();
     settings.sniff.enabled = false;
     settings.tailscale.enabled = false;
     settings.ai_core_stability = false;

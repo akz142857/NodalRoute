@@ -31,6 +31,7 @@ enum Phase {
     Verifying,
     Ready,
     Installing,
+    Restoring,
     Installed,
 }
 
@@ -45,8 +46,35 @@ enum Failure {
     Verification,
     Location,
     Busy,
+    Protection,
+    RouteChanged,
+    SessionStorage,
+    ProxyRestored,
+    ProxyAuth,
+    StopRestored,
+    TunStop,
+    Recovery,
     Install,
+    InstallRecovery,
     Restart,
+    RestartRecovery,
+}
+
+impl From<orchestrator::UpdateBlock> for Failure {
+    fn from(block: orchestrator::UpdateBlock) -> Self {
+        use orchestrator::UpdateBlock;
+        match block {
+            UpdateBlock::Busy => Self::Busy,
+            UpdateBlock::Protection => Self::Protection,
+            UpdateBlock::Network => Self::RouteChanged,
+            UpdateBlock::Storage => Self::SessionStorage,
+            UpdateBlock::ProxyRestored => Self::ProxyRestored,
+            UpdateBlock::ProxyAuth => Self::ProxyAuth,
+            UpdateBlock::StopRestored => Self::StopRestored,
+            UpdateBlock::TunStop => Self::TunStop,
+            UpdateBlock::Recovery => Self::Recovery,
+        }
+    }
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -220,9 +248,21 @@ impl Updates {
         self.0.lock().expect("update state").exit_guard = Some(guard);
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn pending_manual_restart(&self) -> Option<String> {
+        let session = self.0.lock().expect("update state");
+        if session.status.phase == Phase::Installed
+            && session.status.error == Some(Failure::Restart)
+        {
+            session.status.version.clone()
+        } else {
+            None
+        }
+    }
+
     pub fn exit_action(&self) -> ExitAction {
         let session = self.0.lock().expect("update state");
-        if session.status.phase == Phase::Installing {
+        if matches!(session.status.phase, Phase::Installing | Phase::Restoring) {
             return ExitAction::Cancel;
         }
         tray::mark_quitting();
@@ -402,31 +442,51 @@ pub async fn install_app_update(window: WebviewWindow) -> Result<(), &'static st
         let guard = app
             .state::<AppState>()
             .orch
-            .reserve_app_update(&update.version)
-            .await
-            .ok_or(Failure::Busy)?;
+            .reserve_app_update_checked(&update.version)
+            .await?;
         // Tauri re-verifies the payload, then swaps the bundle or hands off to NSIS.
-        let installed = tokio::task::spawn_blocking(move || update.install(bytes.as_slice()))
-            .await;
-        if !matches!(installed, Ok(Ok(()))) {
-            guard.rollback().await;
-            return Err(Failure::Install);
+        let version = update.version.clone();
+        let installed = tokio::task::spawn_blocking(move || update.install(bytes.as_slice())).await;
+        let replaced = matches!(installed, Ok(Ok(())));
+        if replaced {
+            let root = app.state::<AppState>().orch.data_dir().await;
+            let launched =
+                tokio::task::spawn_blocking(move || package::relaunch(&bundle, &root, &version))
+                    .await;
+            if matches!(launched, Ok(Ok(()))) {
+                return Ok::<_, Failure>(guard);
+            }
         }
-        Ok::<_, Failure>((package::relaunch(&bundle), guard))
+        let _ = updates.change(app, |s| {
+            s.transition(Phase::Restoring, None);
+            Ok(())
+        });
+        Err(if replaced {
+            if guard.recover_after_restart_failure(exe).await {
+                Failure::Restart
+            } else {
+                Failure::RestartRecovery
+            }
+        } else if guard.rollback().await {
+            Failure::Install
+        } else {
+            Failure::InstallRecovery
+        })
     }
     .await;
 
     let restart = updates.change(app, |s| {
         match result {
-            Err(error) => s.transition(Phase::Ready, Some(error)),
-            Ok((relaunch, guard)) => {
+            Err(error @ (Failure::Restart | Failure::RestartRecovery)) => {
                 s.verified = None;
-                if relaunch.is_ok() {
-                    s.exit_guard = Some(guard);
-                    s.transition(Phase::Installed, None);
-                    return Ok(true);
-                }
-                s.transition(Phase::Installed, Some(Failure::Restart));
+                s.transition(Phase::Installed, Some(error));
+            }
+            Err(error) => s.transition(Phase::Ready, Some(error)),
+            Ok(guard) => {
+                s.verified = None;
+                s.exit_guard = Some(guard);
+                s.transition(Phase::Installed, None);
+                return Ok(true);
             }
         }
         Ok(false)

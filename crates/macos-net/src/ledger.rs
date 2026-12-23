@@ -202,6 +202,57 @@ pub fn detect_service_conflicts(
     conflicts
 }
 
+/// Bind a one-shot upgrade to the settings we released, without copying PAC URLs
+/// or proxy addresses into the update marker. Ignore dormant macOS endpoints.
+pub fn proxy_fingerprint<'a>(services: impl Iterator<Item = &'a NetworkServiceProxy>) -> String {
+    use sha2::{Digest, Sha256};
+    let mut entries = services
+        .map(|s| {
+            (
+                &s.service_id,
+                fmt_endpoint(s.http_enabled, &s.http_host, s.http_port),
+                fmt_endpoint(s.https_enabled, &s.https_host, s.https_port),
+                fmt_endpoint(s.socks_enabled, &s.socks_host, s.socks_port),
+                fmt_pac(s.pac_enabled, &s.pac_url),
+                normalized_bypass(&s.bypass_domains),
+                #[cfg(windows)]
+                (&s.wininet, &s.pac_url),
+            )
+        })
+        .collect::<Vec<_>>();
+    entries.sort_by_key(|entry| entry.0);
+    let bytes = serde_json::to_vec(&entries).expect("serializable proxy fields");
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// networksetup writes one protocol at a time. A partial write may contain a
+/// mix of the two states, but no third value belongs to this transaction.
+pub(crate) fn can_undo(
+    before: &NetworkServiceProxy,
+    target: &NetworkServiceProxy,
+    live: &NetworkServiceProxy,
+) -> bool {
+    #[cfg(windows)]
+    if !before.windows_matches(live) && !target.windows_matches(live) {
+        return false;
+    }
+    let record = ServiceRecoveryRecord {
+        service_id: before.service_id.clone(),
+        service_name: before.service_name.clone(),
+        original: before.clone(),
+        written: target.clone(),
+    };
+    detect_service_conflicts(&record, live)
+        .iter()
+        .all(|field| match field.field.as_str() {
+            "bypass_domains" => {
+                normalized_bypass(&before.bypass_domains) == normalized_bypass(&live.bypass_domains)
+            }
+            "windows_proxy" => true, // raw values checked above
+            _ => field.current_value == field.original_value,
+        })
+}
+
 pub(crate) fn proxy_settings_match(a: &NetworkServiceProxy, b: &NetworkServiceProxy) -> bool {
     endpoints_match(a, b)
         && normalized_bypass(&a.bypass_domains) == normalized_bypass(&b.bypass_domains)

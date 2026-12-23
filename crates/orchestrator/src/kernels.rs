@@ -138,6 +138,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_restart_refreshes_the_bundled_digest_even_when_idle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = VaultPaths::from_root(tmp.path().join("data")).unwrap();
+        let bin = tmp.path().join("NodalRoute.app/Contents/MacOS");
+        let exe = bin.join("NodalRoute");
+        fixture(&bin, "1.0.0");
+        let first = discover(&vault.cores_dir, vec![], Some(&exe)).unwrap();
+        let original = first[0].clone();
+        let app = Orchestrator::open_with_paths(vault.clone()).unwrap();
+        app.data.write().await.commit_kernels(first).unwrap();
+        let guard = app.reserve_app_update("1.2.16").await.unwrap();
+        fixture(&bin, "1.1.0");
+        assert!(guard.recover_after_restart_failure(exe).await);
+        let data = app.data.read().await;
+        let refreshed = &data.state.kernels[0];
+        assert_eq!(refreshed.id, original.id);
+        assert_ne!(refreshed.sha256, original.sha256);
+        assert_eq!(refreshed.version, "1.1.0");
+        assert!(vault.root.join("update-session.json").is_file());
+    }
+
+    #[tokio::test]
     async fn bundled_core_tracks_app_upgrades_without_replacing_custom_or_downloaded_choices() {
         let tmp = tempfile::tempdir().unwrap();
         let vault = VaultPaths::from_root(tmp.path().join("data")).unwrap();

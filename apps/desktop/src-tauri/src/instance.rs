@@ -185,16 +185,20 @@ impl Instance {
     // An obsolete request left by a crashed contender cannot turn a normal
     // quit into an update. Check the live lock and actual replacement bundle.
     pub fn replacement_version(&self) -> Option<String> {
-        let mut request = open(&self.root, REQUEST).ok()?;
-        if !matches!(request.try_lock(), Err(TryLockError::WouldBlock)) {
-            return None;
-        }
-        let (target, version) = read(&mut request)?;
-        (target == std::process::id() as i32
-            && newer(&version, VERSION)
-            && installed(&self.executable, &version))
-        .then_some(version)
+        waiting_version(&self.root, &self.executable)
     }
+}
+
+pub(crate) fn waiting_version(root: &Path, executable: &Path) -> Option<String> {
+    let mut request = open(root, REQUEST).ok()?;
+    // Avoid racing the new process for the lock while the request is empty.
+    let (target, version) = read(&mut request)?;
+    (target == std::process::id() as i32
+        && newer(&version, VERSION)
+        && installed(executable, &version)
+        && matches!(request.try_lock(), Err(TryLockError::WouldBlock))
+        && read(&mut request).is_some_and(|(pid, v)| pid == target && v == version))
+    .then_some(version)
 }
 
 fn blocked() {

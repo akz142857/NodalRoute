@@ -225,17 +225,20 @@ impl LaunchdTunProvider {
 
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(RouteError::new(
-                stage,
-                if stderr.contains("-128") || stderr.to_lowercase().contains("cancel") {
-                    "Administrator authorization cancelled by user"
-                } else {
-                    "Privileged TUN operation failed"
-                },
-            )
-            .with_detail(stderr));
+            return Err(Self::privileged_error(stage, stderr));
         }
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
+    fn privileged_error(stage: FailureStage, stderr: String) -> RouteError {
+        let cancelled = stderr.ends_with("(-128)") || stderr.eq_ignore_ascii_case("user canceled");
+        let error = if cancelled {
+            RouteError::new(stage, "Administrator authorization cancelled by user")
+                .with_code("authorization_cancelled")
+        } else {
+            RouteError::new(stage, "Privileged TUN operation failed")
+        };
+        error.with_detail(stderr)
     }
 
     fn start_script(staged_q: &str, dest_q: &str) -> String {
@@ -566,6 +569,21 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         std::fs::remove_file(other).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn only_prompt_cancellation_implies_the_script_never_ran() {
+        let error =
+            |text: &str| LaunchdTunProvider::privileged_error(FailureStage::TunStart, text.into());
+        for message in ["执行错误：用户已取消。 (-128)", "User canceled"] {
+            assert_eq!(
+                error(message).code.as_deref(),
+                Some("authorization_cancelled")
+            );
+        }
+        for message in ["launchctl failed (-1280)", "user canceled transfer (1)"] {
+            assert!(error(message).code.is_none());
+        }
     }
 
     #[test]

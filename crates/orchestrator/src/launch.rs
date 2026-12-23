@@ -8,6 +8,9 @@ pub(super) struct Session {
     pub(super) profile_id: String,
     pub(super) tun: bool,
     pub(super) service_ids: Vec<String>,
+    // Only an update that released these exact settings may reclaim a prior PAC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) released_proxy: Option<String>,
 }
 
 fn enabled(data: &OrchestratorData) -> bool {
@@ -92,6 +95,7 @@ pub(super) fn capture(data: &OrchestratorData, profile_id: String) -> RouteResul
         profile_id,
         tun,
         service_ids,
+        released_proxy: None,
     })
 }
 
@@ -100,7 +104,10 @@ pub(super) fn take_session(data: &OrchestratorData) -> Option<Session> {
     let saved = vault::load_json_or_default::<Option<Session>>(&path);
     // Consume even if disabled, invalid, or a previous TUN is still running.
     std::fs::remove_file(path).ok()?;
-    saved.ok().flatten().filter(|_| enabled(data))
+    let mut session = saved.ok().flatten().filter(|_| enabled(data))?;
+    // A normal launch never has authority to replace a configured proxy.
+    session.released_proxy = None;
+    Some(session)
 }
 
 pub(super) fn port_in_use(err: &RouteError) -> bool {
@@ -207,7 +214,7 @@ impl Orchestrator {
         }
     }
 
-    async fn wait_for_saved_services(&self, service_ids: &[String]) {
+    async fn wait_for_saved_services(&self, service_ids: &[String], released_proxy: Option<&str>) {
         let until = std::time::Instant::now() + NETWORK_READY_WAIT;
         loop {
             let backend = self.proxy_backend.clone();
@@ -222,14 +229,21 @@ impl Orchestrator {
                 .iter()
                 .filter(|s| service_ids.contains(&s.service_id))
                 .collect();
-            // Stop waiting immediately if the saved services no longer exist, already have a
-            // third-party proxy configured, or are all active and ready to resume.
-            let all_exist = matched.len() == service_ids.len();
-            let any_proxy = matched
-                .iter()
-                .any(|s| s.http_enabled || s.https_enabled || s.socks_enabled || s.pac_enabled);
-            let all_active = matched.iter().all(|s| s.is_active);
-            if !all_exist || any_proxy || all_active || std::time::Instant::now() >= until {
+            // A PAC restored by this specific upgrade is expected. Ordinary
+            // launches must still stop waiting on any enabled proxy.
+            let changed = match released_proxy {
+                Some(expected) => {
+                    macos_net::ledger::proxy_fingerprint(matched.iter().copied()) != expected
+                }
+                None => matched
+                    .iter()
+                    .any(|s| s.http_enabled || s.https_enabled || s.socks_enabled || s.pac_enabled),
+            };
+            if matched.len() != service_ids.len()
+                || changed
+                || matched.iter().all(|s| s.is_active)
+                || std::time::Instant::now() >= until
+            {
                 return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -243,9 +257,10 @@ impl Orchestrator {
         // not prevent TUN from resuming.
         let mut proxy_error = None;
         if !session.service_ids.is_empty() {
-            self.wait_for_saved_services(&session.service_ids).await;
+            self.wait_for_saved_services(&session.service_ids, session.released_proxy.as_deref())
+                .await;
             if let Err(error) = self
-                .enable_system_proxy_locked(session.service_ids, true)
+                .enable_system_proxy_locked(session.service_ids, true, session.released_proxy)
                 .await
             {
                 proxy_error = Some(error);
@@ -530,6 +545,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn update_waits_for_its_own_pac_but_not_a_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = VaultPaths::from_root(dir.path().to_owned()).unwrap();
+        let mut app = Orchestrator::open_with_paths(paths).unwrap();
+        let service = NetworkServiceProxy {
+            service_id: "wifi".into(),
+            service_name: "Wi-Fi".into(),
+            pac_enabled: true,
+            pac_url: Some("https://expected.test/proxy.pac".into()),
+            ..Default::default()
+        };
+        let fingerprint = macos_net::ledger::proxy_fingerprint(std::iter::once(&service));
+        let services = Arc::new(StaticBackend(StdMutex::new(vec![service])));
+        app.proxy_backend = services.clone();
+        let ids = ["wifi".into()];
+        let wait = app.wait_for_saved_services(&ids, Some(&fingerprint));
+        tokio::pin!(wait);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut wait)
+                .await
+                .is_err()
+        );
+        services.0.lock().unwrap()[0].is_active = true;
+        tokio::time::timeout(Duration::from_secs(2), wait)
+            .await
+            .unwrap();
+        {
+            let mut live = services.0.lock().unwrap();
+            live[0].is_active = false;
+            live[0].pac_url = Some("https://other.test/proxy.pac".into());
+        }
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            app.wait_for_saved_services(&ids, Some(&fingerprint)),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn wait_for_saved_services_waits_for_boot_wifi_and_aborts_on_third_party_proxy() {
         let dir = tempfile::tempdir().unwrap();
         let paths = VaultPaths::from_root(dir.path().to_owned()).unwrap();
@@ -549,7 +604,7 @@ mod tests {
             b2.0.lock().unwrap()[0].is_active = true;
         });
         let started = std::time::Instant::now();
-        app.wait_for_saved_services(&["wifi-1".into()]).await;
+        app.wait_for_saved_services(&["wifi-1".into()], None).await;
         activator.join().unwrap();
         assert!(started.elapsed() >= std::time::Duration::from_millis(300));
         assert!(started.elapsed() < std::time::Duration::from_secs(3));
@@ -561,7 +616,7 @@ mod tests {
             list[0].http_enabled = true;
         }
         let started = std::time::Instant::now();
-        app.wait_for_saved_services(&["wifi-1".into()]).await;
+        app.wait_for_saved_services(&["wifi-1".into()], None).await;
         assert!(started.elapsed() < std::time::Duration::from_millis(250));
     }
 }

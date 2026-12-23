@@ -565,6 +565,33 @@ function translatePreflightMessage(message: string): string {
   return prefix + rest.split(/(?<=。) /).map(statusLabel).join(" ");
 }
 
+export function networkErrorSummary(e: { stage?: string; message: string; rolled_back?: boolean; code?: string | null }) {
+  // Commands serialize ApiError using Rust variant names. Snapshots use snake_case.
+  const stage = e.stage?.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase();
+  if (stage?.startsWith("system_proxy_")) {
+    if (stage === "system_proxy_auth") return e.rolled_back
+      ? tr("未获得系统代理授权，已恢复原设置。请重试并允许授权。")
+      : tr("未获得修改系统代理的授权，请重试并允许授权。");
+    if (e.rolled_back) return tr("系统代理更改未完成，已自动恢复原设置。");
+    if (e.message === "系统代理写入后未通过验证。" || e.message === "未能确认系统代理已还原。")
+      return statusLabel(e.message) + tr("请打开网络医生检查代理状态。");
+    if (stage === "system_proxy_read") return tr("无法读取系统代理设置，请稍后重试。");
+    if (/^[A-Za-z]/.test(e.message)) return tr("系统代理更改未完成，请打开网络医生检查代理状态。");
+    return statusLabel(e.message);
+  }
+  if (stage === "tun_start" && e.code === "authorization_cancelled") {
+    return e.rolled_back ? tr("已取消 TUN 授权，普通代理内核已恢复。可重新开启 TUN。")
+      : tr("已取消 TUN 授权，可重新开启 TUN。");
+  }
+  if (stage === "tun_start" && e.rolled_back) {
+    return tr("TUN 启动失败，已恢复普通代理内核。请检查管理员授权后重试。");
+  }
+  if (stage === "tun_stop" && /^[A-Za-z]/.test(e.message)) {
+    return tr("未能关闭 TUN，请检查运行状态和管理员授权。");
+  }
+  return null;
+}
+
 export function formatError(err: unknown): string {
   if (typeof err === "object" && err !== null && "message" in err) {
     const e = err as { stage?: string; message: string; detail?: string; rolled_back?: boolean; code?: string | null };
@@ -603,6 +630,8 @@ export function formatError(err: unknown): string {
         /^(出口保护|请至少选择一项 AI|网络状态已变化|请先关闭 TUN 再修改保护|修改保护规则|当前网络或策略|内核未确认|无法确认临时放行|无法确认当前选中的节点|请重新启动 TUN)/.test(e.message)) {
       return statusLabel(e.message);
     }
+    const network = networkErrorSummary(e);
+    if (network) return network;
     const rb = e.rolled_back ? tr(" (已自动回滚至上一可用版)") : "";
     const detail = e.detail ? `\n${e.detail}` : "";
     return `[${e.stage ?? "Error"}] ${e.message}${rb}${detail}`;

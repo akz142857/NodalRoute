@@ -290,7 +290,6 @@ export default function App() {
     setResetError(null);
     setPanicOpen(true);
   }, []);
-  const confirmPanicReset = useCallback(() => requestPanicReset(), [requestPanicReset]);
   useEffect(() => {
     if (snapshot.system_proxy.status !== "conflict") setProxyOptionsOpen(false);
   }, [snapshot.system_proxy.status]);
@@ -1042,7 +1041,6 @@ export default function App() {
                 onToggleSystemProxy={handleToggleSystemProxy}
                 onToggleTun={handleToggleTun}
                 onModeChange={handleMode}
-                onPanicReset={confirmPanicReset}
                 onPortConflict={clearDismissedPort}
                 onDownloadKernel={handleDownloadKernel}
                 onGoProfiles={goSubscriptions}

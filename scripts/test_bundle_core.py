@@ -1,4 +1,5 @@
 """macOS acceptance: rebuild both targets with a clean offline module cache."""
+import argparse
 import os
 from pathlib import Path
 import subprocess
@@ -9,7 +10,17 @@ import zipfile
 import bundle_core as core
 
 
-def test_bundle():
+def check_update_recovery(binary):
+    # Use the verified core while it still exists. The test substitutes
+    # loopback inbounds and an in-memory proxy backend for privileged changes.
+    subprocess.run(
+        ["cargo", "test", "--locked", "-p", "orchestrator", "--lib",
+         "tun_session::tests::app_update_round_trip_and_rollback", "--", "--ignored", "--exact"],
+        cwd=core.ROOT, env=dict(os.environ, NODAL_ROUTE_TEST_SING_BOX=str(binary)), check=True,
+    )
+
+
+def test_bundle(*, update_recovery=False):
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory).resolve()
         kit = work / core.SOURCE
@@ -29,6 +40,8 @@ def test_bundle():
         config = work / "check.json"
         config.write_text('{"outbounds":[{"type":"direct"}],"experimental":{"clash_api":{"external_controller":"127.0.0.1:9090"}}}')
         subprocess.run([mac, "check", "-c", config], check=True)
+        if update_recovery:
+            check_update_recovery(mac)
         win = work / "windows/sing-box.exe"
         with win.open("rb") as f:
             f.seek(60)
@@ -67,4 +80,6 @@ def test_bundle():
 
 
 if __name__ == "__main__":
-    test_bundle()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check-update-recovery", action="store_true")
+    test_bundle(update_recovery=parser.parse_args().check_update_recovery)

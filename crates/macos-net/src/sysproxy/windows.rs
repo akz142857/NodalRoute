@@ -208,6 +208,10 @@ impl SystemProxyBackend for NativeSystemProxyBackend {
         Ok(vec![query()?])
     }
 
+    fn committed_services(&self) -> RouteResult<Option<Vec<NetworkServiceProxy>>> {
+        self.list_services().map(Some)
+    }
+
     fn apply_service_proxy(
         &self,
         current: Option<&NetworkServiceProxy>,

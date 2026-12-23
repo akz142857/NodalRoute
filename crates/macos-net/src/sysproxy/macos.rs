@@ -13,7 +13,8 @@ use system_configuration::dynamic_store::SCDynamicStoreBuilder;
 use system_configuration::network_configuration::SCNetworkService;
 use system_configuration::preferences::SCPreferences;
 use system_configuration::sys::network_configuration::{
-    SCNetworkServiceGetEnabled, SCNetworkServiceGetName,
+    SCNetworkProtocolGetConfiguration, SCNetworkServiceCopyProtocol, SCNetworkServiceGetEnabled,
+    SCNetworkServiceGetName,
 };
 
 #[derive(Debug, Default)]
@@ -22,6 +23,10 @@ pub struct MacOsSystemProxyBackend;
 impl SystemProxyBackend for MacOsSystemProxyBackend {
     fn list_services(&self) -> RouteResult<Vec<NetworkServiceProxy>> {
         read_macos_services_via_sc()
+    }
+
+    fn committed_services(&self) -> RouteResult<Option<Vec<NetworkServiceProxy>>> {
+        read_services(true).map(Some)
     }
 
     fn apply_service_proxy(
@@ -69,6 +74,10 @@ pub fn read_primary_dns_via_sc() -> Option<String> {
 /// Reads macOS NetworkServices and their current Proxy setup dictionaries purely via
 /// `SCPreferences` + `SCDynamicStore` native FFI (zero subprocess spawns, <1ms).
 pub fn read_macos_services_via_sc() -> RouteResult<Vec<NetworkServiceProxy>> {
+    read_services(false)
+}
+
+fn read_services(committed: bool) -> RouteResult<Vec<NetworkServiceProxy>> {
     let app_name = CFString::new("NodalRoute");
     let prefs = SCPreferences::default(&app_name);
     let store = SCDynamicStoreBuilder::new("NodalRoute-read").build().ok_or_else(|| {
@@ -116,10 +125,36 @@ pub fn read_macos_services_via_sc() -> RouteResult<Vec<NetworkServiceProxy>> {
             ..Default::default()
         };
 
-        if let Some(plist) = store.get(CFString::new(&setup_key))
-            && let Some(dict) = plist.downcast::<CFDictionary>() {
-                populate_from_cf_dict(&dict, &mut entry);
+        if committed {
+            // A fresh preferences session reads the committed protocol even
+            // before configd publishes Setup:/... in the dynamic store.
+            let key = CFString::new("Proxies");
+            // SAFETY: svc and key remain live. Copy returns an owned CF object.
+            let protocol = unsafe {
+                SCNetworkServiceCopyProtocol(svc.as_concrete_TypeRef(), key.as_concrete_TypeRef())
+            };
+            if protocol.is_null() {
+                // Never use an absent protocol as proof that a service is clean.
+                continue;
             }
+            // SAFETY: the protocol owns the borrowed configuration until
+            // after wrap_under_get_rule retains it. Drop balances Copy.
+            unsafe {
+                let _owner =
+                    system_configuration::core_foundation::base::CFType::wrap_under_create_rule(
+                        protocol,
+                    );
+                let config = SCNetworkProtocolGetConfiguration(protocol);
+                if !config.is_null() {
+                    let dict = CFDictionary::wrap_under_get_rule(config);
+                    populate_from_cf_dict(&dict, &mut entry);
+                }
+            }
+        } else if let Some(plist) = store.get(CFString::new(&setup_key))
+            && let Some(dict) = plist.downcast::<CFDictionary>()
+        {
+            populate_from_cf_dict(&dict, &mut entry);
+        }
 
         results.push(entry);
     }
@@ -327,4 +362,29 @@ fn run_networksetup(args: &[&str]) -> RouteResult<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "read-only comparison against the host's active primary network service"]
+fn committed_and_live_primary_proxy_agree() {
+    let iface = read_primary_interface_via_sc().expect("primary interface");
+    let live = MacOsSystemProxyBackend.list_services().unwrap();
+    let saved = MacOsSystemProxyBackend
+        .committed_services()
+        .unwrap()
+        .unwrap();
+    let primary = live
+        .iter()
+        .find(|s| s.is_active && s.interface_name.as_ref() == Some(&iface))
+        .or_else(|| {
+            live.iter()
+                .find(|s| s.is_active && s.service_name == "Wi-Fi")
+        })
+        .expect("primary service");
+    let prefs = saved
+        .iter()
+        .find(|s| s.service_id == primary.service_id)
+        .expect("committed service");
+    assert!(crate::ledger::proxy_settings_match(primary, prefs));
 }

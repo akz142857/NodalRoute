@@ -12,7 +12,6 @@ import {
   Globe,
   ShieldCheck,
   Sparkles,
-  RotateCcw,
   RotateCw,
   ChevronRight,
   Bot,
@@ -29,7 +28,7 @@ import type {
   StealthAuditReport,
   TailscaleStatusReport,
 } from "../types";
-import { formatBytes, maskIp, maskNodeName } from "../api";
+import { networkErrorSummary, formatBytes, maskIp, maskNodeName } from "../api";
 import { useActivityConnectionCount } from "../activityStore";
 import { proxyChangeSummary, routingModes, serviceRouteSummary, runningSession, runtimeTitle, serviceStatus, tailscaleStateLabel, telemetrySession, tunWarning } from "../runtime";
 import { summarizeLink, timingAdvice } from "../quality";
@@ -179,7 +178,6 @@ interface Props {
   onToggleSystemProxy: () => void;
   onToggleTun: () => void;
   onModeChange: (m: RoutingMode) => void;
-  onPanicReset: () => void;
   onPortConflict: () => void;
   onDownloadKernel: () => void;
   onGoProfiles: () => void;
@@ -208,7 +206,6 @@ export const OverviewPage: React.FC<Props> = React.memo(({
   onToggleSystemProxy,
   onToggleTun,
   onModeChange,
-  onPanicReset,
   onPortConflict,
   onDownloadKernel,
   onGoProfiles,
@@ -246,6 +243,8 @@ export const OverviewPage: React.FC<Props> = React.memo(({
   const tunActive = snapshot.tun.status === "active";
   const tunNeedsStop = tunActive || snapshot.tun.status === "residual_detected";
   const session = runningSession(snapshot);
+  const error = snapshot.last_error;
+  const networkSummary = error && networkErrorSummary(error);
   const guard = useProtection(visible, hideIp, session ?? undefined);
   const locked = guard.busy || guard.armed;
   // A background installation publishes the selected ID before the lists refresh.
@@ -412,29 +411,30 @@ export const OverviewPage: React.FC<Props> = React.memo(({
       ))}
 
       {/* Operation errors */}
-      {snapshot.last_error && (
-        <div className="rounded-xl border border-[var(--ds-amber)]/40 bg-[var(--ds-amber)]/10 p-4 text-[13px]">
+      {error && (
+        <div role="alert" className="rounded-xl border border-[var(--ds-amber)]/40 bg-[var(--ds-amber)]/10 p-4 text-[13px]">
           <div className="flex items-center justify-between">
             <span className="font-medium">
-              {!snapshot.last_error.port_conflict && `[${snapshot.last_error.stage}] `}{statusLabel(snapshot.last_error.message)}
-              {snapshot.last_error.rolled_back && tr("（已自动回滚至上一可用版）")}
+              {networkSummary ?? statusLabel(error.message)}
+              {!networkSummary && error.rolled_back && tr("（已自动回滚至上一可用版）")}
             </span>
-            {snapshot.last_error.port_conflict?.profile_id ? (
+            {error.port_conflict?.profile_id ? (
               <button className="hig-bezel ml-3 shrink-0 rounded-lg px-3 py-1.5 text-xs" onClick={onPortConflict}>
                 {tr("处理冲突")}
               </button>
-            ) : <button
-              onClick={onPanicReset}
-              className="flex items-center gap-1 rounded-md border hig-hairline px-2.5 py-1 text-xs"
-            >
-              <RotateCcw className="h-3 w-3" />
-              Panic Reset
-            </button>}
+            ) : !error.rolled_back && (networkSummary || error.stage.startsWith("tun_")) && (
+              <button onClick={onGoDoctor} className="hig-bezel ml-3 shrink-0 rounded-lg px-3 py-1.5 text-xs">
+                {tr("打开网络医生")}
+              </button>
+            )}
           </div>
-          {snapshot.last_error.detail && (
-            <pre className="mono mt-2 max-h-28 overflow-auto rounded-lg bg-black/10 p-2.5 text-[11px] dark:bg-black/30">
-              {snapshot.last_error.detail}
-            </pre>
+          {(error.detail || networkSummary) && (
+            <details className="mt-2 text-xs">
+              <summary className="cursor-pointer">{tr("技术详情")}</summary>
+              <pre className="mono mt-1 max-h-28 overflow-auto rounded-lg bg-black/10 p-2.5 text-[11px] dark:bg-black/30">
+                {[`[${error.stage}] ${error.message}`, error.detail].filter(Boolean).join("\n")}
+              </pre>
+            </details>
           )}
         </div>
       )}

@@ -2269,6 +2269,19 @@ impl Shutdown {
             recovery::sync();
             return false;
         }
+        // After a failed automatic restart the user may have changed or
+        // stopped the restored route. Hand off that latest choice on quit.
+        #[cfg(target_os = "macos")]
+        if let Some(version) = updates.pending_manual_restart()
+            && let Some(guard) = tauri::async_runtime::block_on(async {
+                ai.prepare_exit().await;
+                o.reserve_app_update(&version).await
+            })
+        {
+            updates.hold_handoff(guard);
+            *finished = true;
+            return true;
+        }
         let clean = tauri::async_runtime::block_on(async {
             tokio::time::timeout(std::time::Duration::from_secs(4), async {
                 ai.prepare_exit().await;

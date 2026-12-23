@@ -29,6 +29,6 @@ pub(super) fn installed_bundle(exe: &Path) -> Result<PathBuf, Failure> {
 
 // The Windows updater exits after handing restart to NSIS. Never launch
 // a second instance ourselves if that handoff unexpectedly returns.
-pub(super) fn relaunch(_: &Path) -> io::Result<()> {
+pub(super) fn relaunch(_: &Path, _: &Path, _: &str) -> io::Result<()> {
     Err(io::Error::other("Windows installer did not take over"))
 }

@@ -42,6 +42,9 @@ if (location.search === "?activity") {
       http_enabled:true,http_host:"127.0.0.1",http_port:7891,https_enabled:true,https_host:ip,https_port:7891,
       socks_enabled:false,pac_enabled:true,pac_url:"https://network.example.org/pac?secret=hidden"}],
     probe_exit_summary:{proxy_running:true,mixed_port:7891,direct_exit:geo,proxy_exit:{...geo,ip:"203.0.113.9"},
+      dual_stack_exit:{path:"proxy",single_stack_note:"ipv6_unavailable",
+        ipv4:{family:"ipv4",host:"api.ipify.org",path:"proxy",outcome:"value",ip:"192.0.2.83",checked_at:stamp(400)},
+        ipv6:{family:"ipv6",host:"api6.ipify.org",path:"proxy",outcome:"timeout",checked_at:stamp(400)}},
       unique_exit_ips:[ip],split_checks:[{id:"1",label:"示例站点",path:"proxy",exit_ip:ip,country:"SG",org:long,latency_ms:155,ok:true}]},
     probe_connectivity_matrix:{total_tested:1,total_reachable:1,via_proxy:true,groups:[{
       group:"常用站点",total:1,reachable:1,avg_latency_ms:129,items:[{id:"1",name:long,url:long,reachable:true,tier:"good",latency_ms:129}]
@@ -72,6 +75,11 @@ if (location.search === "?activity") {
           preview:"abc",applied:"def",status:"ambiguous",chains:[],managed_digest:null}};
     }
     if (cmd === "list_network_services" && window.failServices) throw {message:"服务读取失败"};
+    if (cmd === "probe_ip_intel" && window.deferIntel) {
+      window.deferIntel = false;
+      await new Promise(resolve => window.releaseIntel = resolve);
+      return {...fixtures.probe_ip_intel, geo:{...geo, country:"stale-route"}};
+    }
     if (!(cmd in fixtures)) return invoke(cmd,arg);
     calls.push(cmd);
     return fixtures[cmd];
@@ -243,6 +251,10 @@ def check_activity(page, capture):
             expect(root.locator('a[href*="abuseipdb.com/check/"]')).to_have_count(0)
             expect(root.get_by_text("证据不足",exact=True).first).to_be_visible()
             expect(root.get_by_text("类型未知",exact=True).first).to_be_visible()
+        if section=="exit":
+            expect(root.get_by_text("IPv6 未响应（不推断泄露）",exact=True)).to_be_visible()
+            expect(root.get_by_text("IPv4 · api.ipify.org",exact=True)).to_be_visible()
+            expect(root.get_by_text("IPv6 · api6.ipify.org",exact=True)).to_be_visible()
         check("probe-" + section)
         if section=="ai":
             root.get_by_title("点击查看 Claude · Code 风险详情与一键修复").click()
@@ -260,6 +272,19 @@ def check_activity(page, capture):
             check("rdap")
             page.evaluate("localStorage.setItem('nodalroute_hide_ip','0'); dispatchEvent(new StorageEvent('storage'))")
             expect(root.get_by_role("button",name="复制 JSON")).to_be_visible()
+            # E06. Reuse the same IP after a route change. Completing the old IPC
+            # request last must not replace evidence from the new route.
+            query = root.get_by_role("button", name="IP 情报 + DNSBL")
+            page.evaluate("window.deferIntel = true")
+            query.click()
+            page.wait_for_function("typeof window.releaseIntel === 'function'")
+            page.evaluate('publish("eval-state", {route:7, revision:20, interval_mins:5, running:false, report:null})')
+            expect(query).to_be_enabled()
+            query.click()
+            expect(root.get_by_text("证据不足", exact=True).first).to_be_visible()
+            page.evaluate("async () => { releaseIntel(); await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))); }")
+            expect(root.locator(".act-probe")).not_to_contain_text("stale-route")
+            expect(root.get_by_text("类型未知", exact=True).first).to_be_visible()
     tab("实时连接")
     root.get_by_role("button", name="查询目标 IP 情报").first.click()
     expect(picker).to_have_value("intel")

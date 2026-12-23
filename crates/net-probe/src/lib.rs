@@ -3,6 +3,7 @@ pub mod browser;
 pub mod cloudflare;
 pub mod colo;
 pub mod connectivity;
+pub mod evidence;
 pub mod exit;
 pub mod intel;
 pub mod leaks;
@@ -11,9 +12,13 @@ pub mod scoring;
 
 use std::net::IpAddr;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use core_model::{FailureStage, IpGeoSummary, RouteError, RouteResult};
+use chrono::Utc;
+use core_model::{
+    AddressFamily, DualStackExitObservation, FailureStage, FamilyExitObservation, IpGeoSummary,
+    RouteError, RouteResult, SourceOutcome,
+};
 use serde_json::Value;
 
 #[cfg(windows)]
@@ -330,6 +335,80 @@ pub fn reset_geo_rate_limit() {
 
 /// Validates and sends a strict HTTPS JSON request to a fixed expected host with size limits
 /// and post-response URL/status/header verification (rejecting downgrades, redirects, partial
+/// responses, WAF challenges, and oversized bodies), returning a typed failure outcome.
+pub(crate) async fn fetch_verified_https_json_detailed(
+    client: &reqwest::Client,
+    url_str: &str,
+    expected_host: &str,
+    headers: &[(&str, &str)],
+    max_bytes: usize,
+) -> Result<Value, (SourceOutcome, &'static str)> {
+    let parsed = url::Url::parse(url_str).map_err(|_| (SourceOutcome::InvalidResponse, "invalid_url"))?;
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err((SourceOutcome::InvalidResponse, "invalid_scheme_or_credentials"));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or((SourceOutcome::InvalidResponse, "missing_host"))?;
+    if !host.eq_ignore_ascii_case(expected_host) {
+        return Err((SourceOutcome::InvalidResponse, "host_mismatch"));
+    }
+    let quota = expected_host == "ipwho.is";
+    if quota
+        && GEO_RESUME
+            .lock()
+            .ok()
+            .is_some_and(|slot| slot.is_some_and(|t| t > std::time::Instant::now()))
+    {
+        return Err((SourceOutcome::RateLimited, "rate_limit_backoff"));
+    }
+    let mut req = client.get(parsed.as_str());
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let resp = req.send().await.map_err(|e| {
+        if e.is_timeout() {
+            (SourceOutcome::Timeout, "timeout")
+        } else {
+            (SourceOutcome::Failed, "transport_error")
+        }
+    })?;
+    if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        if quota {
+            let delay = geo_retry_delay(resp.headers().get(reqwest::header::RETRY_AFTER));
+            let until = std::time::Instant::now() + delay;
+            if let Ok(mut resume) = GEO_RESUME.lock() {
+                *resume = Some(resume.map_or(until, |old| old.max(until)));
+            }
+        }
+        return Err((SourceOutcome::RateLimited, "http_429"));
+    }
+    if resp.status() != reqwest::StatusCode::OK {
+        return Err((SourceOutcome::Failed, "http_status"));
+    }
+    if resp.headers().contains_key("cf-mitigated")
+        || resp.headers().contains_key(reqwest::header::CONTENT_RANGE)
+    {
+        return Err((SourceOutcome::InvalidResponse, "challenged_or_partial"));
+    }
+    if resp.url().scheme() != "https"
+        || !resp
+            .url()
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case(expected_host))
+    {
+        return Err((SourceOutcome::InvalidResponse, "redirected_or_downgraded"));
+    }
+    let bytes = probe_body(resp, max_bytes).await.map_err(|err| match err {
+        ProbeBodyError::TooLarge => (SourceOutcome::InvalidResponse, "oversized_body"),
+        ProbeBodyError::Read(e) if e.is_timeout() => (SourceOutcome::Timeout, "body_timeout"),
+        ProbeBodyError::Read(_) => (SourceOutcome::Failed, "body_read_error"),
+    })?;
+    serde_json::from_slice(&bytes).map_err(|_| (SourceOutcome::InvalidResponse, "invalid_json"))
+}
+
+/// Validates and sends a strict HTTPS JSON request to a fixed expected host with size limits
+/// and post-response URL/status/header verification (rejecting downgrades, redirects, partial
 /// responses, WAF challenges, and oversized bodies).
 pub(crate) async fn fetch_verified_https_json(
     client: &reqwest::Client,
@@ -338,53 +417,9 @@ pub(crate) async fn fetch_verified_https_json(
     headers: &[(&str, &str)],
     max_bytes: usize,
 ) -> Option<Value> {
-    let parsed = url::Url::parse(url_str).ok()?;
-    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
-        return None;
-    }
-    let host = parsed.host_str()?;
-    if !host.eq_ignore_ascii_case(expected_host) {
-        return None;
-    }
-    let quota = expected_host == "ipwho.is";
-    if quota
-        && GEO_RESUME
-            .lock()
-            .ok()?
-            .is_some_and(|t| t > std::time::Instant::now())
-    {
-        return None;
-    }
-    let mut req = client.get(parsed.as_str());
-    for (k, v) in headers {
-        req = req.header(*k, *v);
-    }
-    let resp = req.send().await.ok()?;
-    if quota && resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        let delay = geo_retry_delay(resp.headers().get(reqwest::header::RETRY_AFTER));
-        let until = std::time::Instant::now() + delay;
-        let mut resume = GEO_RESUME.lock().ok()?;
-        *resume = Some(resume.map_or(until, |old| old.max(until)));
-        return None;
-    }
-    if resp.status() != reqwest::StatusCode::OK {
-        return None;
-    }
-    if resp.headers().contains_key("cf-mitigated")
-        || resp.headers().contains_key(reqwest::header::CONTENT_RANGE)
-    {
-        return None;
-    }
-    if resp.url().scheme() != "https"
-        || !resp
-            .url()
-            .host_str()
-            .is_some_and(|h| h.eq_ignore_ascii_case(expected_host))
-    {
-        return None;
-    }
-    let bytes = probe_body(resp, max_bytes).await.ok()?;
-    serde_json::from_slice(&bytes).ok()
+    fetch_verified_https_json_detailed(client, url_str, expected_host, headers, max_bytes)
+        .await
+        .ok()
 }
 
 fn geo_retry_delay(value: Option<&reqwest::header::HeaderValue>) -> Duration {
@@ -446,6 +481,168 @@ pub(crate) async fn fetch_ip_geo(
         Duration::from_secs(3),
     )
     .await
+}
+
+/// GeoIP lookup returning explicit source outcome & reason code without fabricating defaults.
+pub(crate) async fn fetch_ip_geo_detailed(
+    client: &reqwest::Client,
+    ip: Option<&str>,
+) -> (Option<IpGeoSummary>, SourceOutcome, Option<String>) {
+    let endpoint = default_geo_endpoint();
+    let normalized_target = match ip {
+        Some(raw) => match raw.trim().parse::<IpAddr>().ok().map(|a| a.to_canonical()) {
+            Some(parsed) if is_public_routable_ip(parsed) => Some(parsed.to_string()),
+            _ => {
+                return (
+                    None,
+                    SourceOutcome::Unsupported,
+                    Some("non_public_ip".into()),
+                );
+            }
+        },
+        None => None,
+    };
+    let target_ref = normalized_target.as_deref();
+    let url = endpoint.request_url(target_ref);
+    let res = tokio::time::timeout(
+        Duration::from_secs(3),
+        fetch_verified_https_json_detailed(
+            client,
+            &url,
+            &endpoint.expected_host,
+            &[],
+            GEO_MAX_BODY_BYTES,
+        ),
+    )
+    .await;
+    match res {
+        Err(_) => (None, SourceOutcome::Timeout, Some("timeout".into())),
+        Ok(Err((outcome, reason))) => (None, outcome, Some(reason.into())),
+        Ok(Ok(val)) => match parse_ipwhois_summary(&val, target_ref, &endpoint.source) {
+            Some(mut summary) => {
+                if detect_hosting_by_asn_or_org(summary.asn.as_deref(), summary.org.as_deref()) {
+                    summary.is_hosting = Some(true);
+                }
+                (Some(summary), SourceOutcome::Value, None)
+            }
+            None => (
+                None,
+                SourceOutcome::InvalidResponse,
+                Some("invalid_geo_payload".into()),
+            ),
+        },
+    }
+}
+
+pub(crate) const IPIFY_V4_URL: &str = "https://api.ipify.org?format=json";
+pub(crate) const IPIFY_V4_HOST: &str = "api.ipify.org";
+pub(crate) const IPIFY_V6_URL: &str = "https://api6.ipify.org?format=json";
+pub(crate) const IPIFY_V6_HOST: &str = "api6.ipify.org";
+
+/// Probes general dual-stack exit addresses using ipify's existing dedicated IPv4 and IPv6
+/// HTTPS hosts (`api.ipify.org` and `api6.ipify.org`) strictly over the supplied client.
+/// Never initiates an extra direct connection and never adds a new third-party provider.
+pub(crate) async fn probe_dual_stack_exit(
+    client: &reqwest::Client,
+    path: &str,
+) -> DualStackExitObservation {
+    probe_dual_stack_exit_with_endpoints(
+        client,
+        path,
+        IPIFY_V4_URL,
+        IPIFY_V4_HOST,
+        IPIFY_V6_URL,
+        IPIFY_V6_HOST,
+    )
+    .await
+}
+
+pub(crate) async fn probe_dual_stack_exit_with_endpoints(
+    client: &reqwest::Client,
+    path: &str,
+    v4_url: &str,
+    v4_host: &str,
+    v6_url: &str,
+    v6_host: &str,
+) -> DualStackExitObservation {
+    let (ipv4, ipv6) = tokio::join!(
+        probe_family_exit(client, path, AddressFamily::Ipv4, v4_url, v4_host),
+        probe_family_exit(client, path, AddressFamily::Ipv6, v6_url, v6_host),
+    );
+    let single_stack_note = match (ipv4.ip.is_some(), ipv6.ip.is_some()) {
+        (true, true) => None,
+        (true, false) => Some("ipv6_unavailable".to_string()),
+        (false, true) => Some("ipv4_unavailable".to_string()),
+        (false, false) => Some("both_families_unavailable".to_string()),
+    };
+    DualStackExitObservation {
+        path: path.to_string(),
+        ipv4: Some(ipv4),
+        ipv6: Some(ipv6),
+        single_stack_note,
+    }
+}
+
+async fn probe_family_exit(
+    client: &reqwest::Client,
+    path: &str,
+    expected_family: AddressFamily,
+    url: &str,
+    expected_host: &str,
+) -> FamilyExitObservation {
+    let start = Instant::now();
+    let res = tokio::time::timeout(
+        Duration::from_secs(3),
+        fetch_verified_https_json_detailed(client, url, expected_host, &[], 4096),
+    )
+    .await;
+    let latency_ms = Some(start.elapsed().as_millis() as u64);
+    let checked_at = Utc::now().to_rfc3339();
+    let (outcome, ip, reason_code) = match res {
+        Err(_) => (SourceOutcome::Timeout, None, Some("timeout".to_string())),
+        Ok(Err((outcome, reason))) => (outcome, None, Some(reason.to_string())),
+        Ok(Ok(val)) => {
+            let raw = val.get("ip").and_then(|v| v.as_str()).map(str::trim);
+            match raw.and_then(|s| s.parse::<IpAddr>().ok().map(|a| a.to_canonical())) {
+                Some(addr) if is_public_routable_ip(addr) => {
+                    let actual_family = match addr {
+                        IpAddr::V4(_) => AddressFamily::Ipv4,
+                        IpAddr::V6(_) => AddressFamily::Ipv6,
+                    };
+                    if actual_family == expected_family {
+                        (SourceOutcome::Value, Some(addr.to_string()), None)
+                    } else {
+                        (
+                            SourceOutcome::InvalidResponse,
+                            None,
+                            Some("family_mismatch".to_string()),
+                        )
+                    }
+                }
+                Some(_) => (
+                    SourceOutcome::InvalidResponse,
+                    None,
+                    Some("non_public_ip".to_string()),
+                ),
+                None => (
+                    SourceOutcome::InvalidResponse,
+                    None,
+                    Some("invalid_ip".to_string()),
+                ),
+            }
+        }
+    };
+    FamilyExitObservation {
+        family: expected_family,
+        host: expected_host.to_string(),
+        path: path.to_string(),
+        outcome,
+        ip,
+        latency_ms,
+        checked_at,
+        reason_code,
+        geo: None,
+    }
 }
 
 pub(crate) async fn fetch_ip_geo_with_endpoints(
@@ -1255,5 +1452,66 @@ mod geo_transport_tests {
             assert!(parse(&response, Some("2606:4700::2"), "fixture").is_none());
             assert!(parse(&response, Some("2606:4700:0::1"), "fixture").is_some());
         }
+    }
+
+    #[tokio::test]
+    async fn e05_dual_stack_probes_v4_v6_independently_and_rejects_family_mismatch() {
+        let fx = crate::test_tls::LoopbackTlsFixture::start();
+        let client = fx.strict_client();
+
+        // Both IPv4 and IPv6 succeed cleanly
+        let both = probe_dual_stack_exit_with_endpoints(
+            &client,
+            "proxy",
+            &format!("{}/ipify-v4", fx.trusted_base),
+            "127.0.0.1",
+            &format!("{}/ipify-v6", fx.trusted_base),
+            "127.0.0.1",
+        )
+        .await;
+        assert_eq!(both.path, "proxy");
+        assert_eq!(both.ipv4.as_ref().unwrap().ip.as_deref(), Some("1.1.1.1"));
+        assert_eq!(both.ipv4.as_ref().unwrap().outcome, SourceOutcome::Value);
+        assert_eq!(
+            both.ipv6.as_ref().unwrap().ip.as_deref(),
+            Some("2606:4700:4700::1111")
+        );
+        assert_eq!(both.ipv6.as_ref().unwrap().outcome, SourceOutcome::Value);
+        assert!(both.single_stack_note.is_none());
+
+        // Single-stack failure (IPv6 fails): IPv4 preserved, missing family has neutral note (no leak inferred)
+        let single = probe_dual_stack_exit_with_endpoints(
+            &client,
+            "proxy",
+            &format!("{}/ipify-v4", fx.trusted_base),
+            "127.0.0.1",
+            &format!("{}/ipify-v6-fail", fx.trusted_base),
+            "127.0.0.1",
+        )
+        .await;
+        assert_eq!(single.ipv4.as_ref().unwrap().ip.as_deref(), Some("1.1.1.1"));
+        assert!(single.ipv6.as_ref().unwrap().ip.is_none());
+        assert_eq!(single.ipv6.as_ref().unwrap().outcome, SourceOutcome::Failed);
+        assert_eq!(single.single_stack_note.as_deref(), Some("ipv6_unavailable"));
+
+        // Family mismatch on IPv6 endpoint returning IPv4 must be rejected as InvalidResponse
+        let mismatch = probe_dual_stack_exit_with_endpoints(
+            &client,
+            "proxy",
+            &format!("{}/ipify-v4", fx.trusted_base),
+            "127.0.0.1",
+            &format!("{}/ipify-v6-wrong-family", fx.trusted_base),
+            "127.0.0.1",
+        )
+        .await;
+        assert_eq!(
+            mismatch.ipv6.as_ref().unwrap().outcome,
+            SourceOutcome::InvalidResponse
+        );
+        assert_eq!(
+            mismatch.ipv6.as_ref().unwrap().reason_code.as_deref(),
+            Some("family_mismatch")
+        );
+        assert!(mismatch.ipv6.as_ref().unwrap().ip.is_none());
     }
 }

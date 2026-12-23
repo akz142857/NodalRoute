@@ -2,10 +2,17 @@ use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 
 use chrono::Utc;
-use core_model::{ExitSummaryReport, IpGeoSummary, RouteResult, RuleLabLiveProbe, SplitExitEntry};
+use core_model::{
+    AddressFamily, ExitSummaryReport, IpGeoSummary, ObservationTarget, ObservationTargetKind,
+    RouteResult, RuleLabLiveProbe, SourceOutcome, SplitExitEntry,
+};
 use futures_util::future::join_all;
 
-use crate::{build_strict_https_client, colo::lookup_cf_colo, fetch_ip_geo, parse_cf_trace_body};
+use crate::{
+    IPIFY_V4_URL, IPIFY_V6_URL, build_strict_https_client, colo::lookup_cf_colo,
+    evidence::{EvidenceMergeInput, SourceObservation, TraceSignal, merge_exit_evidence},
+    fetch_ip_geo, fetch_ip_geo_detailed, parse_cf_trace_body, probe_dual_stack_exit,
+};
 
 struct SplitTarget {
     id: &'static str,
@@ -20,7 +27,6 @@ struct SplitTarget {
 enum TargetParseKind {
     CfTrace,
     PlainIp,
-    IpifyJson,
     IpipJson,
 }
 
@@ -74,14 +80,6 @@ const SPLIT_TARGETS: &[SplitTarget] = &[
         use_proxy_if_available: true,
     },
     SplitTarget {
-        id: "ipify-intl",
-        label: "国际通用 (ipify)",
-        category: "国际通用",
-        url: "https://api.ipify.org?format=json",
-        kind: TargetParseKind::IpifyJson,
-        use_proxy_if_available: true,
-    },
-    SplitTarget {
         id: "ipsb-intl",
         label: "国际通用 (ip.sb)",
         category: "国际通用",
@@ -123,17 +121,56 @@ pub async fn probe_exit_summary_with_options(
         _ => None,
     };
 
-    // Run primary direct geo (only when allowed), primary proxy geo, and split targets concurrently
+    // Run primary direct geo (only when allowed), primary proxy geo, dual-stack ipify (only on
+    // the active path, never adding an extra direct connection), and split targets concurrently.
     let direct_geo_fut = async {
         match &direct_geo_client {
-            Some(c) => fetch_ip_geo(c, None).await,
-            None => None,
+            Some(c) => fetch_ip_geo_detailed(c, None).await,
+            None => (
+                None,
+                SourceOutcome::Disabled,
+                Some(
+                    if !external_intel_enabled {
+                        "external_intel_disabled"
+                    } else {
+                        "direct_comparison_disabled"
+                    }
+                    .into(),
+                ),
+            ),
         }
     };
     let proxy_geo_fut = async {
         match &proxy_geo_client {
-            Some(c) => fetch_ip_geo(c, None).await,
-            None => None,
+            Some(c) => fetch_ip_geo_detailed(c, None).await,
+            None => (
+                None,
+                if proxy_port.is_none() {
+                    SourceOutcome::Unsupported
+                } else {
+                    SourceOutcome::Disabled
+                },
+                Some(
+                    if proxy_port.is_none() {
+                        "proxy_not_running"
+                    } else {
+                        "external_intel_disabled"
+                    }
+                    .into(),
+                ),
+            ),
+        }
+    };
+    let dual_stack_fut = async {
+        if !external_intel_enabled {
+            return None;
+        }
+        if let Some(c) = proxy_client.as_ref() {
+            Some(probe_dual_stack_exit(c, "proxy").await)
+        } else if let Some(c) = direct_client.as_ref() {
+            Some(probe_dual_stack_exit(c, "direct").await)
+        } else {
+            None
         }
     };
 
@@ -157,8 +194,39 @@ pub async fn probe_exit_summary_with_options(
             Some(async move { run_split_target(t, &client, path).await })
         });
 
-    let (direct_exit, proxy_exit, mut split_checks) =
-        tokio::join!(direct_geo_fut, proxy_geo_fut, join_all(split_futs));
+    let (
+        (direct_exit, direct_geo_outcome, direct_geo_reason),
+        (proxy_exit, proxy_geo_outcome, proxy_geo_reason),
+        mut dual_stack_exit,
+        mut split_checks,
+    ) = tokio::join!(direct_geo_fut, proxy_geo_fut, dual_stack_fut, join_all(split_futs));
+
+    // Reuse the single dual-stack ipify probe in split_checks without duplicating HTTP calls.
+    if let Some(ref ds) = dual_stack_exit {
+        for (id, label, url, obs) in [
+            ("ipify-intl", "国际通用 (ipify IPv4)", IPIFY_V4_URL, ds.ipv4.as_ref()),
+            ("ipify-v6", "国际通用 (ipify IPv6)", IPIFY_V6_URL, ds.ipv6.as_ref()),
+        ] {
+            if let Some(f) = obs {
+                let ok = f.outcome == SourceOutcome::Value && f.ip.is_some();
+                split_checks.push(SplitExitEntry {
+                    id: id.to_string(),
+                    label: label.to_string(),
+                    category: "国际通用".to_string(),
+                    target: url.to_string(),
+                    path: f.path.clone(),
+                    exit_ip: f.ip.clone(),
+                    country: None,
+                    country_code: None,
+                    org: None,
+                    colo: None,
+                    latency_ms: f.latency_ms,
+                    ok,
+                    error: if ok { None } else { f.reason_code.clone() },
+                });
+            }
+        }
+    }
 
     // Cache GeoIP lookups for any unique exit IP discovered by split checks
     let mut geo_cache: HashMap<String, IpGeoSummary> = HashMap::new();
@@ -232,6 +300,113 @@ pub async fn probe_exit_summary_with_options(
         }
     }
 
+    if let Some(ref mut ds) = dual_stack_exit {
+        for slot in [&mut ds.ipv4, &mut ds.ipv6] {
+            if let Some(f) = slot
+                && let Some(ref ip) = f.ip
+                && let Some(g) = geo_cache.get(ip)
+            {
+                f.geo = Some(g.clone());
+            }
+        }
+    }
+
+    let generated_at = Utc::now().to_rfc3339();
+    let cf_proxy_entry = split_checks.iter().find(|e| e.id == "cf-proxy" && e.ok);
+    let cf_direct_entry = split_checks.iter().find(|e| e.id == "cf-direct" && e.ok);
+
+    let proxy_evidence = proxy_port.map(|_| {
+        let proxy_ip = proxy_exit.as_ref().map(|g| g.ip.clone());
+        let trace_matches = cf_proxy_entry
+            .filter(|e| e.exit_ip.as_deref() == proxy_ip.as_deref() || proxy_ip.is_none());
+        merge_exit_evidence(&EvidenceMergeInput {
+            target: ObservationTarget {
+                kind: ObservationTargetKind::DefaultProbe,
+                service_id: None,
+                host: None,
+                ip: proxy_ip.clone().or_else(|| trace_matches.and_then(|e| e.exit_ip.clone())),
+                address_family: proxy_ip
+                    .as_deref()
+                    .or_else(|| trace_matches.and_then(|e| e.exit_ip.as_deref()))
+                    .map(AddressFamily::from_ip_str)
+                    .unwrap_or_default(),
+                probe_method: "exit_summary_proxy".into(),
+                route_generation: None,
+                auth_generation: None,
+                proves_live_exit: proxy_ip.is_some() || trace_matches.is_some(),
+            },
+            observed_at: generated_at.clone(),
+            geo: Some(match proxy_exit.clone() {
+                Some(g) => SourceObservation::value(g.source.clone(), g),
+                None => SourceObservation::status("ipwho.is", proxy_geo_outcome, proxy_geo_reason),
+            }),
+            trace: trace_matches.map(|e| {
+                SourceObservation::value(
+                    "cf_trace",
+                    TraceSignal {
+                        country_code: e.country_code.clone(),
+                        colo: e.colo.clone(),
+                    },
+                )
+            }),
+            ptr: None,
+            dnsbl: None,
+            proxycheck: None,
+            ipapi_is: None,
+            abuseipdb: None,
+            rdap: None,
+            rpki: None,
+            extra_hosting_keyword_matched: false,
+            service_endpoints: None,
+        })
+    });
+
+    let direct_ip = direct_exit.as_ref().map(|g| g.ip.clone());
+    let direct_trace_matches = cf_direct_entry
+        .filter(|e| e.exit_ip.as_deref() == direct_ip.as_deref() || direct_ip.is_none());
+    let direct_resolved_ip = direct_ip
+        .clone()
+        .or_else(|| direct_trace_matches.and_then(|e| e.exit_ip.clone()));
+    let direct_evidence = Some(merge_exit_evidence(&EvidenceMergeInput {
+        target: ObservationTarget {
+            kind: ObservationTargetKind::DirectComparison,
+            service_id: None,
+            host: None,
+            ip: direct_resolved_ip.clone(),
+            address_family: direct_resolved_ip
+                .as_deref()
+                .map(AddressFamily::from_ip_str)
+                .unwrap_or_default(),
+            probe_method: "exit_summary_direct".into(),
+            route_generation: None,
+            auth_generation: None,
+            proves_live_exit: direct_resolved_ip.is_some(),
+        },
+        observed_at: generated_at.clone(),
+        geo: Some(match direct_exit.clone() {
+            Some(g) => SourceObservation::value(g.source.clone(), g),
+            None => SourceObservation::status("ipwho.is", direct_geo_outcome, direct_geo_reason),
+        }),
+        trace: direct_trace_matches.map(|e| {
+            SourceObservation::value(
+                "cf_trace",
+                TraceSignal {
+                    country_code: e.country_code.clone(),
+                    colo: e.colo.clone(),
+                },
+            )
+        }),
+        ptr: None,
+        dnsbl: None,
+        proxycheck: None,
+        ipapi_is: None,
+        abuseipdb: None,
+        rdap: None,
+        rpki: None,
+        extra_hosting_keyword_matched: false,
+        service_endpoints: None,
+    }));
+
     Ok(ExitSummaryReport {
         proxy_running: proxy_port.is_some(),
         mixed_port: proxy_port,
@@ -240,7 +415,10 @@ pub async fn probe_exit_summary_with_options(
         cloudflare_colo: primary_cf_colo,
         split_checks,
         unique_exit_ips: unique_set.into_iter().collect(),
-        generated_at: Utc::now().to_rfc3339(),
+        dual_stack_exit,
+        proxy_evidence,
+        direct_evidence,
+        generated_at,
     })
 }
 
@@ -342,12 +520,6 @@ fn parse_target_body(
             } else {
                 (None, None, None, None)
             }
-        }
-        TargetParseKind::IpifyJson => {
-            let ip = serde_json::from_str::<serde_json::Value>(body)
-                .ok()
-                .and_then(|v| v.get("ip").and_then(|x| x.as_str()).map(|s| s.to_string()));
-            (ip, None, None, None)
         }
         TargetParseKind::IpipJson => {
             let val = serde_json::from_str::<serde_json::Value>(body).ok();

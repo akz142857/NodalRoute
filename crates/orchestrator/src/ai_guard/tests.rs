@@ -920,3 +920,27 @@ async fn display_reputation_cannot_arm_a_switch_or_change_candidate_selection() 
         }
     }
 }
+
+#[tokio::test]
+async fn e10_scoring_version_and_restart_invalidate_candidate_and_streak() {
+    let (_dir, app) = fixture();
+    let mut data = app.data.write().await;
+    let mut path = fake_path();
+    path.scope = path::control_epoch(&data);
+    data.eval_history.points = [30, 120, 300].map(|age| history(&path, age)).into();
+    let run = |d: &mut OrchestratorData, p: &GuardPath| {
+        plan(d, Some(p), vec![sample("openai", "tls"), sample("gemini", "http")], Utc::now())
+    };
+    assert_eq!(run(&mut data, &path).reason, "observe");
+    let old = path.scope.clone();
+    data.scoring_policy.policy.version.push_str("-next");
+    path.scope = path::control_epoch(&data);
+    assert_ne!(path.scope, old);
+    assert_eq!(run(&mut data, &path).reason, "observe");
+    assert_eq!(run(&mut data, &path).reason, "insufficient");
+    let prior = path.scope.clone();
+    data.ai_guard = GuardState::default();
+    path.scope = path::control_epoch(&data);
+    assert_ne!(path.scope, prior);
+    assert_eq!(run(&mut data, &path).reason, "observe");
+}

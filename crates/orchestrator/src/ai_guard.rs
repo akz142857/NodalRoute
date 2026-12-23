@@ -444,11 +444,12 @@ impl Orchestrator {
         &self,
         report: &AiReadinessReport,
         route: u64,
+        auth_generation: u64,
         path: Option<GuardPath>,
         samples: Vec<ServiceSample>,
     ) {
         let mut data = self.data.write().await;
-        if data.eval_route != route {
+        if data.eval_route != route || data.intel_auth_generation != auth_generation {
             return;
         }
         let now = Utc::now();

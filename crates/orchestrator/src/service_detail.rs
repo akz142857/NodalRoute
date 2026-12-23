@@ -198,7 +198,12 @@ impl Orchestrator {
             }
         }
         let mut report = result.clone()?;
-        report.service_id = service;
+        report.service_id = service.clone();
+        if let Some(ev) = &mut report.exit_evidence {
+            ev.stamp_generation(key.route, key.auth_generation);
+            ev.target.service_id = Some(service.clone());
+            ev.target.host = core_model::probe::service_trace_host(&service).map(str::to_owned);
+        }
         Ok(report)
     }
 }

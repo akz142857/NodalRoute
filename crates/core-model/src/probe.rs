@@ -2,6 +2,334 @@ use serde::{Deserialize, Serialize};
 
 use crate::observability::CheckStatus;
 
+pub const EXIT_EVIDENCE_SCHEMA_VERSION: u32 = 1;
+
+/// No other service has a verified representative trace endpoint.
+pub fn service_trace_host(service_id: &str) -> Option<&'static str> {
+    match service_id {
+        "claude" => Some("claude.ai"),
+        "openai" => Some("chatgpt.com"),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservationTargetKind {
+    DefaultProbe,
+    DirectComparison,
+    ServiceHost,
+    ManualQuery,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AddressFamily {
+    Ipv4,
+    Ipv6,
+    #[default]
+    Unknown,
+}
+
+impl AddressFamily {
+    pub fn from_ip_str(ip: &str) -> Self {
+        match ip.trim().parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V4(_)) => Self::Ipv4,
+            Ok(std::net::IpAddr::V6(v6)) => {
+                if v6.to_ipv4_mapped().is_some() {
+                    Self::Ipv4
+                } else {
+                    Self::Ipv6
+                }
+            }
+            Err(_) => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceGranularity {
+    Ip,
+    Prefix,
+    Asn,
+    ServiceEndpoint,
+    OfficialStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceOrigin {
+    Provider,
+    LocalHeuristic,
+    DirectObservation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceOutcome {
+    Value,
+    ExplicitNegative,
+    Disabled,
+    Unsupported,
+    Timeout,
+    RateLimited,
+    InvalidResponse,
+    Failed,
+}
+
+impl SourceOutcome {
+    pub fn is_answered(self) -> bool {
+        matches!(self, Self::Value | Self::ExplicitNegative)
+    }
+
+    pub fn is_failure(self) -> bool {
+        matches!(
+            self,
+            Self::Timeout | Self::RateLimited | Self::InvalidResponse | Self::Failed
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RpkiValidationState {
+    Valid,
+    Invalid,
+    NotFound,
+    MissingPrefix,
+    RequestFailed,
+    Unknown,
+}
+
+impl RpkiValidationState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Valid => "valid",
+            Self::Invalid => "invalid",
+            Self::NotFound => "not_found",
+            Self::MissingPrefix => "missing_prefix",
+            Self::RequestFailed => "request_failed",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservationTarget {
+    pub kind: ObservationTargetKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<String>,
+    #[serde(default)]
+    pub address_family: AddressFamily,
+    pub probe_method: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_generation: Option<u64>,
+    #[serde(default)]
+    pub proves_live_exit: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceSourceRecord {
+    pub source: String,
+    pub granularity: EvidenceGranularity,
+    pub origin: EvidenceOrigin,
+    pub outcome: SourceOutcome,
+    pub observed_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_window_days: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub stale: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceCoverage {
+    pub total_sources: usize,
+    pub answered_sources: usize,
+    pub positive_sources: usize,
+    pub negative_sources: usize,
+    pub failed_sources: usize,
+    pub timeout_sources: usize,
+    pub disabled_sources: usize,
+    pub unsupported_sources: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MergedNetworkType {
+    #[default]
+    Unknown,
+    UnconfirmedNonHosting,
+    IspUnconfirmed,
+    Residential,
+    Hosting,
+    Conflict,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkTypeVerdict {
+    #[serde(default)]
+    pub kind: MergedNetworkType,
+    pub label: String,
+    #[serde(default)]
+    pub conflict: bool,
+    #[serde(default)]
+    pub supporting_sources: Vec<String>,
+    #[serde(default)]
+    pub coverage: EvidenceCoverage,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyAttributeVerdict {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpn_or_proxy: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tor_exit: Option<bool>,
+    #[serde(default)]
+    pub conflict: bool,
+    #[serde(default)]
+    pub supporting_sources: Vec<String>,
+    #[serde(default)]
+    pub coverage: EvidenceCoverage,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocationVerdict {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_country_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registered_country_code: Option<String>,
+    /// Registration country differing from deployment country is informational only, never drift.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration_differs: Option<bool>,
+    #[serde(default)]
+    pub observed_location_conflict: bool,
+    #[serde(default)]
+    pub supporting_sources: Vec<String>,
+    #[serde(default)]
+    pub coverage: EvidenceCoverage,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReputationVerdict {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_risk_signal: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dnsbl_hits: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dnsbl_answered: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dnsbl_queried: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxycheck_risk: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipapi_abuser: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abuseipdb_confidence: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpki_state: Option<RpkiValidationState>,
+    #[serde(default)]
+    pub conflict: bool,
+    #[serde(default)]
+    pub supporting_sources: Vec<String>,
+    #[serde(default)]
+    pub coverage: EvidenceCoverage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceResponseVerdict {
+    pub endpoints_total: usize,
+    pub endpoints_reachable: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cf_challenged: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geo_blocked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub official_indicator: Option<String>,
+    #[serde(default)]
+    pub exit_observed: bool,
+    #[serde(default)]
+    pub exit_address_family: AddressFamily,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergedEvidenceVerdict {
+    pub network_type: NetworkTypeVerdict,
+    pub proxy_attribute: ProxyAttributeVerdict,
+    pub location: LocationVerdict,
+    pub reputation: ReputationVerdict,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_response: Option<ServiceResponseVerdict>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitEvidenceSummary {
+    #[serde(default)]
+    pub schema_version: u32,
+    pub target: ObservationTarget,
+    #[serde(default)]
+    pub sources: Vec<EvidenceSourceRecord>,
+    #[serde(default)]
+    pub coverage: EvidenceCoverage,
+    pub verdict: MergedEvidenceVerdict,
+    #[serde(default)]
+    pub stale: bool,
+}
+
+impl ExitEvidenceSummary {
+    pub fn stamp_generation(&mut self, route: u64, auth: u64) {
+        self.target.route_generation = Some(route);
+        self.target.auth_generation = Some(auth);
+    }
+
+    pub fn mark_stale(&mut self) {
+        self.stale = true;
+        for src in &mut self.sources {
+            src.stale = true;
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FamilyExitObservation {
+    pub family: AddressFamily,
+    pub host: String,
+    pub path: String, // "proxy" | "direct"
+    pub outcome: SourceOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    pub checked_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geo: Option<IpGeoSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DualStackExitObservation {
+    pub path: String, // "proxy" | "direct"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv4: Option<FamilyExitObservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6: Option<FamilyExitObservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub single_stack_note: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct IpGeoSummary {
     pub ip: String,
@@ -43,6 +371,12 @@ pub struct ExitSummaryReport {
     pub cloudflare_colo: Option<String>,
     pub split_checks: Vec<SplitExitEntry>,
     pub unique_exit_ips: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dual_stack_exit: Option<DualStackExitObservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_evidence: Option<ExitEvidenceSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_evidence: Option<ExitEvidenceSummary>,
     pub generated_at: String,
 }
 
@@ -174,6 +508,9 @@ pub struct ServiceExitTrace {
     /// Raw trace location, independent of any geolocation fallback.
     #[serde(default)]
     pub country_code: Option<String>,
+    /// Actually observed address family for this representative host (never fabricated).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address_family: Option<AddressFamily>,
     pub error: Option<TraceFailure>,
 }
 
@@ -222,16 +559,33 @@ pub struct AiServiceReadiness {
     pub official_status: Option<String>,
     pub official_indicator: Option<String>,
     pub endpoints: Vec<AiEndpointProbe>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_evidence: Option<ExitEvidenceSummary>,
 }
 
 impl AiServiceReadiness {
     pub fn measured_exit(&self) -> Option<&str> {
         let trace = self.exit_trace.as_ref()?;
-        let expected = match self.id.as_str() {
-            "claude" => "claude.ai",
-            "openai" => "chatgpt.com",
-            _ => return None,
-        };
+        let expected = service_trace_host(&self.id)?;
+        let ip = self.exit_ip.as_deref()?;
+        let family = AddressFamily::from_ip_str(ip);
+        if trace.address_family.is_some_and(|v| v != family) {
+            return None;
+        }
+        if let Some(evidence) = &self.exit_evidence {
+            let target = &evidence.target;
+            if evidence.stale
+                || evidence.schema_version != EXIT_EVIDENCE_SCHEMA_VERSION
+                || target.kind != ObservationTargetKind::ServiceHost
+                || !target.proves_live_exit
+                || target.service_id.as_deref() != Some(self.id.as_str())
+                || target.host.as_deref() != Some(expected)
+                || target.ip.as_deref() != Some(ip)
+                || target.address_family != family
+            {
+                return None;
+            }
+        }
         if trace.error.is_some() || trace.host != expected
             || chrono::DateTime::parse_from_rfc3339(&trace.checked_at).is_err()
         {
@@ -785,7 +1139,43 @@ pub struct AiReadinessReport {
     pub risk_reasons: Vec<String>,
     pub services: Vec<AiServiceReadiness>,
     pub env_consistency: EnvConsistencyCheck,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_evidence: Option<ExitEvidenceSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_evidence: Option<ExitEvidenceSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dual_stack_exit: Option<DualStackExitObservation>,
     pub generated_at: String,
+}
+
+impl AiReadinessReport {
+    pub fn stamp_evidence_generation(&mut self, route: u64, auth: u64) {
+        if let Some(ev) = &mut self.exit_evidence {
+            ev.stamp_generation(route, auth);
+        }
+        if let Some(ev) = &mut self.direct_evidence {
+            ev.stamp_generation(route, auth);
+        }
+        for svc in &mut self.services {
+            if let Some(ev) = &mut svc.exit_evidence {
+                ev.stamp_generation(route, auth);
+            }
+        }
+    }
+
+    pub fn mark_evidence_stale(&mut self) {
+        if let Some(ev) = &mut self.exit_evidence {
+            ev.mark_stale();
+        }
+        if let Some(ev) = &mut self.direct_evidence {
+            ev.mark_stale();
+        }
+        for svc in &mut self.services {
+            if let Some(ev) = &mut svc.exit_evidence {
+                ev.mark_stale();
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -892,6 +1282,8 @@ pub struct IpIntelReport {
     pub rdap_cidr: Option<String>,
     pub rdap_rir: Option<String>,
     pub rdap_abuse_email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_evidence: Option<ExitEvidenceSummary>,
     pub generated_at: String,
 }
 
@@ -946,8 +1338,12 @@ pub struct BgpTopologyReport {
     pub source_asn: u32,
     pub source_name: String,
     pub prefix: Option<String>,
-    /// "valid" | "invalid" | "unknown"
+    /// "valid" | "invalid" | "not_found" | "missing_prefix" | "request_failed" (legacy: "unknown")
     pub rpki_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpki_state: Option<RpkiValidationState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpki_reason: Option<String>,
     pub observed_paths: u32,
     pub upstreams: Vec<BgpUpstreamPeer>,
     pub peers_count: usize,
@@ -991,5 +1387,130 @@ pub struct AiServiceDetailReport {
     /// Successful answers only. The full list also includes failed queries.
     pub dnsbl_total_count: usize,
     pub leaks: Option<LeakDiagnosticsReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_evidence: Option<ExitEvidenceSummary>,
     pub generated_at: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn e10_legacy_reports_deserialize_with_unknown_optional_evidence() {
+        let legacy_ai: AiReadinessReport = serde_json::from_value(serde_json::json!({
+            "via_proxy": true,
+            "network_score": 82,
+            "risk_score": 80,
+            "risk_label": "良好",
+            "risk_reasons": [],
+            "services": [{
+                "id": "claude",
+                "name": "Claude",
+                "exit_ip": "198.51.100.10",
+                "exit_country_code": "US",
+                "region_note": "",
+                "status": "ok",
+                "endpoints": [],
+                "exit_trace": {
+                    "host": "claude.ai",
+                    "checked_at": "2026-12-16T06:34:10Z",
+                    "error": null
+                }
+            }],
+            "env_consistency": { "notes": [] },
+            "generated_at": "2026-12-16T06:34:11Z"
+        }))
+        .unwrap();
+        assert!(legacy_ai.exit_evidence.is_none());
+        assert!(legacy_ai.direct_evidence.is_none());
+        assert!(legacy_ai.dual_stack_exit.is_none());
+        assert!(legacy_ai.services[0].exit_evidence.is_none());
+        assert!(legacy_ai.services[0].exit_trace.as_ref().unwrap().address_family.is_none());
+
+        let legacy_exit: ExitSummaryReport = serde_json::from_value(serde_json::json!({
+            "proxy_running": true,
+            "mixed_port": 7890,
+            "direct_exit": null,
+            "proxy_exit": null,
+            "cloudflare_colo": null,
+            "split_checks": [],
+            "unique_exit_ips": [],
+            "generated_at": "2026-12-16T06:34:11Z"
+        }))
+        .unwrap();
+        assert!(legacy_exit.dual_stack_exit.is_none());
+        assert!(legacy_exit.proxy_evidence.is_none());
+        assert!(legacy_exit.direct_evidence.is_none());
+
+        let legacy_detail: AiServiceDetailReport = serde_json::from_value(serde_json::json!({
+            "service_id": "claude",
+            "exit_ip": "198.51.100.10",
+            "is_bogon": false,
+            "ip_native": null,
+            "rdap_country": null,
+            "rdap_handle": null,
+            "rdap_name": null,
+            "rdap_cidr": null,
+            "rdap_rir": null,
+            "rdap_created_at": null,
+            "rdap_abuse_email": null,
+            "ptr": null,
+            "rpki_status": "unknown",
+            "bgp_topology": {
+                "source_asn": 20473,
+                "source_name": "Vultr",
+                "prefix": null,
+                "rpki_status": "unknown",
+                "observed_paths": 0,
+                "upstreams": [],
+                "peers_count": 0,
+                "queried_at": "2026-12-16T06:34:11Z"
+            },
+            "geo_sources": [],
+            "dnsbl": [],
+            "dnsbl_listed_count": 0,
+            "dnsbl_total_count": 0,
+            "leaks": null,
+            "generated_at": "2026-12-16T06:34:11Z"
+        }))
+        .unwrap();
+        assert!(legacy_detail.exit_evidence.is_none());
+        assert!(legacy_detail.bgp_topology.as_ref().unwrap().rpki_state.is_none());
+        assert_eq!(legacy_detail.rpki_status.as_deref(), Some("unknown"));
+
+        let legacy_intel: IpIntelReport = serde_json::from_value(serde_json::json!({
+            "query": "1.1.1.1",
+            "resolved_ip": "1.1.1.1",
+            "geo": null,
+            "ptr": null,
+            "is_bogon": false,
+            "trust_score": null,
+            "trust_label": "证据不足",
+            "dnsbl_listed_count": 0,
+            "dnsbl_total_count": 0,
+            "dnsbl": [],
+            "rdap_handle": null,
+            "rdap_cidr": null,
+            "rdap_rir": null,
+            "rdap_abuse_email": null,
+            "generated_at": "2026-12-16T06:34:11Z"
+        }))
+        .unwrap();
+        assert!(legacy_intel.exit_evidence.is_none());
+    }
+
+    #[test]
+    fn address_family_canonicalizes_ipv4_ipv6_and_unknown() {
+        assert_eq!(AddressFamily::from_ip_str("1.1.1.1"), AddressFamily::Ipv4);
+        assert_eq!(
+            AddressFamily::from_ip_str("::ffff:1.1.1.1"),
+            AddressFamily::Ipv4
+        );
+        assert_eq!(
+            AddressFamily::from_ip_str("2606:4700:4700::1111"),
+            AddressFamily::Ipv6
+        );
+        assert_eq!(AddressFamily::from_ip_str("not-an-ip"), AddressFamily::Unknown);
+    }
 }

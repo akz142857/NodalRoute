@@ -4,15 +4,21 @@ use std::time::Instant;
 
 use chrono::Utc;
 use core_model::{
-    AiServiceDetailReport, BgpTopologyReport, BgpUpstreamPeer, DnsblEntry, FailureStage,
-    GeoSourcePoint, IpGeoSummary, IpIntelReport, RdapLookupReport, RouteError, RouteResult,
+    AddressFamily, AiServiceDetailReport, BgpTopologyReport, BgpUpstreamPeer, DnsblEntry,
+    FailureStage, GeoSourcePoint, IpGeoSummary, IpIntelReport, ObservationTarget,
+    ObservationTargetKind, RdapLookupReport, RouteError, RouteResult, RpkiValidationState,
+    SourceOutcome,
 };
 use futures_util::future::join_all;
 use serde_json::Value;
 
 use crate::{
-    build_rdap_https_client, build_strict_https_client, detect_hosting_ptr, fetch_ip_geo,
-    is_public_routable_ip,
+    INTEL_MAX_BODY_BYTES, build_rdap_https_client, build_strict_https_client, detect_hosting_ptr,
+    evidence::{
+        DnsblSignal, EvidenceMergeInput, RdapSignal, SourceObservation, TraceSignal,
+        merge_exit_evidence,
+    },
+    fetch_ip_geo_detailed, fetch_verified_https_json_detailed, is_public_routable_ip,
 };
 
 struct DnsblSource {
@@ -47,6 +53,7 @@ pub async fn probe_ip_intel(
     let geo_client = build_strict_https_client(proxy_port, 4)?;
     let rdap_client = build_rdap_https_client(proxy_port, 10)?;
 
+    let is_manual_query = query.map(str::trim).is_some_and(|s| !s.is_empty());
     let (raw_query, resolved_ip, preloaded_geo) = match query.map(str::trim).filter(|s| !s.is_empty()) {
         Some(q) => {
             if let Ok(ip) = IpAddr::from_str(q) {
@@ -74,7 +81,8 @@ pub async fn probe_ip_intel(
             }
         }
         None => {
-            let geo = fetch_ip_geo(&geo_client, None).await.ok_or_else(|| {
+            let (geo_opt, _, _) = fetch_ip_geo_detailed(&geo_client, None).await;
+            let geo = geo_opt.ok_or_else(|| {
                 RouteError::new(FailureStage::NetProbe, "无法获取当前出口 IP")
             })?;
             let ip = IpAddr::from_str(&geo.ip).map_err(|e| {
@@ -90,18 +98,18 @@ pub async fn probe_ip_intel(
 
     let geo_fut = async {
         if let Some(g) = preloaded_geo {
-            Some(g)
+            (Some(g), SourceOutcome::Value, None)
         } else if bogon {
-            None
+            (None, SourceOutcome::Unsupported, Some("non_public_ip".into()))
         } else {
-            fetch_ip_geo(&geo_client, Some(&ip_str)).await
+            fetch_ip_geo_detailed(&geo_client, Some(&ip_str)).await
         }
     };
     let ptr_fut = async {
         if bogon {
-            None
+            (None, SourceOutcome::Unsupported, Some("non_public_ip".into()))
         } else {
-            doh_lookup_ptr(&client, resolved_ip).await
+            doh_lookup_ptr_detailed(&client, resolved_ip).await
         }
     };
     let rdap_fut = async {
@@ -118,7 +126,8 @@ pub async fn probe_ip_intel(
         }
     };
 
-    let (mut geo, ptr, rdap, dnsbl) = tokio::join!(geo_fut, ptr_fut, rdap_fut, dnsbl_fut);
+    let ((mut geo, geo_outcome, geo_reason), (ptr, ptr_outcome, ptr_reason), rdap, dnsbl) =
+        tokio::join!(geo_fut, ptr_fut, rdap_fut, dnsbl_fut);
     if ptr.as_deref().is_some_and(detect_hosting_ptr)
         && let Some(ref mut g) = geo
     {
@@ -127,6 +136,86 @@ pub async fn probe_ip_intel(
 
     let dnsbl_listed_count = dnsbl.iter().filter(|d| d.listed).count();
     let dnsbl_total_count = answered(&dnsbl);
+    let tor_entry = dnsbl.iter().find(|d| d.zone.contains("tor"));
+    let generated_at = Utc::now().to_rfc3339();
+
+    let exit_evidence = Some(merge_exit_evidence(&EvidenceMergeInput {
+        target: ObservationTarget {
+            kind: if is_manual_query {
+                ObservationTargetKind::ManualQuery
+            } else {
+                ObservationTargetKind::DefaultProbe
+            },
+            service_id: None,
+            host: None,
+            ip: Some(ip_str.clone()),
+            address_family: AddressFamily::from_ip_str(&ip_str),
+            probe_method: if is_manual_query {
+                "manual_ip_intel".into()
+            } else {
+                "default_ip_intel".into()
+            },
+            route_generation: None,
+            auth_generation: None,
+            proves_live_exit: !is_manual_query && !bogon,
+        },
+        observed_at: generated_at.clone(),
+        geo: Some(match geo.clone() {
+            Some(g) => SourceObservation::value(g.source.clone(), g),
+            None => SourceObservation::status("ipwho.is", geo_outcome, geo_reason),
+        }),
+        trace: None,
+        ptr: Some(match ptr.as_ref() {
+            Some(p) => SourceObservation::value("doh_ptr", p.clone()),
+            None => SourceObservation::status("doh_ptr", ptr_outcome, ptr_reason),
+        }),
+        dnsbl: Some(if bogon {
+            SourceObservation::status("dnsbl", SourceOutcome::Unsupported, Some("non_public_ip".into()))
+        } else if matches!(resolved_ip, IpAddr::V6(_)) {
+            SourceObservation::status("dnsbl", SourceOutcome::Unsupported, Some("ipv6_unsupported".into()))
+        } else {
+            SourceObservation {
+                source: "dnsbl".into(),
+                outcome: if dnsbl_total_count == 0 {
+                    SourceOutcome::Failed
+                } else if dnsbl_listed_count > 0 {
+                    SourceOutcome::Value
+                } else {
+                    SourceOutcome::ExplicitNegative
+                },
+                value: Some(DnsblSignal {
+                    queried: dnsbl.len(),
+                    answered: dnsbl_total_count,
+                    hits: dnsbl_listed_count,
+                    tor_zone_answered: tor_entry.is_some_and(|e| e.error.is_none()),
+                    tor_zone_hit: tor_entry.is_some_and(|e| e.listed),
+                }),
+                reason_code: (dnsbl_total_count == 0).then(|| "all_dnsbl_failed".into()),
+                data_window_days: None,
+                ttl_secs: Some(crate::evidence::DEFAULT_TTL_SECS),
+            }
+        }),
+        proxycheck: None,
+        ipapi_is: None,
+        abuseipdb: None,
+        rdap: Some(if bogon {
+            SourceObservation::status("rdap", SourceOutcome::Unsupported, Some("non_public_ip".into()))
+        } else if let Some(ref r) = rdap {
+            SourceObservation::value(
+                "rdap",
+                RdapSignal {
+                    country_code: r.country.clone(),
+                    rir: r.registrar_or_rir.clone(),
+                    cidr: r.cidr.clone(),
+                },
+            )
+        } else {
+            SourceObservation::status("rdap", SourceOutcome::Failed, Some("rdap_failed".into()))
+        }),
+        rpki: None,
+        extra_hosting_keyword_matched: false,
+        service_endpoints: None,
+    }));
 
     // A PTR, an unlisted DNSBL result or missing data cannot certify trust.
     let trust_score = None;
@@ -156,7 +245,8 @@ pub async fn probe_ip_intel(
         rdap_cidr: rdap.as_ref().and_then(|r| r.cidr.clone()),
         rdap_rir: rdap.as_ref().and_then(|r| r.registrar_or_rir.clone()),
         rdap_abuse_email: rdap.as_ref().and_then(|r| r.abuse_email.clone()),
-        generated_at: Utc::now().to_rfc3339(),
+        exit_evidence,
+        generated_at,
     })
 }
 
@@ -492,7 +582,10 @@ async fn doh_resolve_host(client: &reqwest::Client, host: &str) -> Option<IpAddr
     None
 }
 
-pub(crate) async fn doh_lookup_ptr(client: &reqwest::Client, ip: IpAddr) -> Option<String> {
+pub(crate) async fn doh_lookup_ptr_detailed(
+    client: &reqwest::Client,
+    ip: IpAddr,
+) -> (Option<String>, SourceOutcome, Option<String>) {
     let qname = match ip {
         IpAddr::V4(v4) => format!("{}.in-addr.arpa", reverse_ipv4(v4)),
         IpAddr::V6(v6) => {
@@ -505,11 +598,22 @@ pub(crate) async fn doh_lookup_ptr(client: &reqwest::Client, ip: IpAddr) -> Opti
             format!("{}.ip6.arpa", nibbles.join("."))
         }
     };
-    let answers = doh_query_json(client, &qname, "PTR").await.ok()?;
-    answers
-        .into_iter()
-        .next()
-        .map(|s| s.trim_end_matches('.').to_string())
+    match doh_query_json_detailed(client, &qname, "PTR").await {
+        Ok(answers) => match answers
+            .into_iter()
+            .next()
+            .map(|s| s.trim_end_matches('.').to_string())
+            .filter(|s| !s.is_empty())
+        {
+            Some(ptr) => (Some(ptr), SourceOutcome::Value, None),
+            None => (
+                None,
+                SourceOutcome::ExplicitNegative,
+                Some("no_ptr_record".into()),
+            ),
+        },
+        Err((outcome, reason)) => (None, outcome, Some(reason)),
+    }
 }
 
 /// Performs a FakeIP-immune DNS-over-HTTPS JSON query (Cloudflare DoH with Google DoH fallback).
@@ -518,11 +622,22 @@ async fn doh_query_json(
     name: &str,
     rrtype: &str,
 ) -> Result<Vec<String>, String> {
+    doh_query_json_detailed(client, name, rrtype)
+        .await
+        .map_err(|(_, reason)| reason)
+}
+
+async fn doh_query_json_detailed(
+    client: &reqwest::Client,
+    name: &str,
+    rrtype: &str,
+) -> Result<Vec<String>, (SourceOutcome, String)> {
     let endpoints = [
         "https://cloudflare-dns.com/dns-query",
         "https://dns.google/resolve",
     ];
 
+    let mut last_outcome = SourceOutcome::Failed;
     let mut last_err = "DoH 查询失败".to_string();
     for endpoint in endpoints {
         match client
@@ -541,6 +656,7 @@ async fn doh_query_json(
                         return Ok(Vec::new());
                     }
                     if status != 0 {
+                        last_outcome = SourceOutcome::Failed;
                         last_err = format!("DoH DNS status {status}");
                         continue;
                     }
@@ -556,17 +672,30 @@ async fn doh_query_json(
                         })
                         .unwrap_or_default();
                     return Ok(answers);
+                } else {
+                    last_outcome = SourceOutcome::InvalidResponse;
+                    last_err = "DoH invalid JSON".to_string();
                 }
             }
             Ok(resp) => {
+                last_outcome = if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    SourceOutcome::RateLimited
+                } else {
+                    SourceOutcome::Failed
+                };
                 last_err = format!("HTTP {}", resp.status().as_u16());
             }
             Err(e) => {
+                last_outcome = if e.is_timeout() {
+                    SourceOutcome::Timeout
+                } else {
+                    SourceOutcome::Failed
+                };
                 last_err = e.without_url().to_string();
             }
         }
     }
-    Err(last_err)
+    Err((last_outcome, last_err))
 }
 
 pub fn reverse_ipv4(v4: Ipv4Addr) -> String {
@@ -631,49 +760,139 @@ async fn fetch_ripestat_as_holder(client: &reqwest::Client, asn: u32) -> Option<
         .map(String::from)
 }
 
+/// Maps RIPEstat `rpki-validation` JSON (`/data/status`) into explicit states so
+/// `valid`, `invalid`, `not_found`, and malformed responses are never collapsed together.
+/// Note: RIPEstat returns `"unknown"` (RFC 6811 NotFound) when no covering ROA exists.
+pub(crate) fn parse_ripestat_rpki_status(val: &Value) -> (String, RpkiValidationState, Option<String>) {
+    let raw = val
+        .pointer("/data/status")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match raw.map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("valid") => ("valid".to_string(), RpkiValidationState::Valid, None),
+        Some("invalid") => ("invalid".to_string(), RpkiValidationState::Invalid, Some("invalid".into())),
+        Some("invalid_asn") => (
+            "invalid".to_string(),
+            RpkiValidationState::Invalid,
+            Some("invalid_asn".into()),
+        ),
+        Some("invalid_length") => (
+            "invalid".to_string(),
+            RpkiValidationState::Invalid,
+            Some("invalid_length".into()),
+        ),
+        Some("unknown" | "not-found" | "not_found") => (
+            "not_found".to_string(),
+            RpkiValidationState::NotFound,
+            Some("no_covering_roa".into()),
+        ),
+        _ => (
+            "request_failed".to_string(),
+            RpkiValidationState::RequestFailed,
+            Some("invalid_rpki_payload".into()),
+        ),
+    }
+}
+
+fn ripe_asn(value: &Value) -> Option<u32> {
+    let parsed = if let Some(n) = value.as_u64() {
+        u32::try_from(n).ok()?
+    } else {
+        let raw = value.as_str()?.trim();
+        raw.strip_prefix("AS")
+            .or_else(|| raw.strip_prefix("as"))
+            .unwrap_or(raw)
+            .parse()
+            .ok()?
+    };
+    (parsed > 0).then_some(parsed)
+}
+
+fn ripe_announcement(value: &Value, ip: &str) -> Result<(ipnet::IpNet, u32), RpkiValidationState> {
+    use RpkiValidationState::{MissingPrefix, RequestFailed};
+    let data = value.get("data").and_then(Value::as_object).ok_or(RequestFailed)?;
+    if value.get("status").is_some_and(|v| v != "ok") {
+        return Err(RequestFailed);
+    }
+    let prefix = data.get("prefix").filter(|v| !v.is_null()).ok_or(MissingPrefix)?;
+    let net = prefix.as_str().ok_or(RequestFailed)?.parse::<ipnet::IpNet>().map_err(|_| RequestFailed)?;
+    let address = ip.parse::<IpAddr>().map_err(|_| RequestFailed)?;
+    if net != net.trunc() || !net.contains(&address) {
+        return Err(RequestFailed);
+    }
+    // A provider's organization ASN is not evidence of a BGP origin.
+    let asn = data.get("asns").and_then(|v| v.get(0)).and_then(ripe_asn).ok_or(RequestFailed)?;
+    Ok((net, asn))
+}
+
+pub(crate) async fn fetch_ripestat_rpki_from(
+    client: &reqwest::Client,
+    base_url: &str,
+    expected_host: &str,
+    source_asn: u32,
+    prefix: Option<&str>,
+) -> (String, RpkiValidationState, Option<String>) {
+    let Some(pfx) = prefix.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (
+            "missing_prefix".to_string(),
+            RpkiValidationState::MissingPrefix,
+            Some("bgp_prefix_missing".to_string()),
+        );
+    };
+    let Ok(network) = pfx.parse::<ipnet::IpNet>() else {
+        return ("request_failed".into(), RpkiValidationState::RequestFailed, Some("invalid_prefix".into()));
+    };
+    let url = format!(
+        "{}/data/rpki-validation/data.json?resource=AS{source_asn}&prefix={pfx}",
+        base_url.trim_end_matches('/')
+    );
+    match fetch_verified_https_json_detailed(
+        client,
+        &url,
+        expected_host,
+        &[],
+        INTEL_MAX_BODY_BYTES,
+    )
+    .await
+    {
+        Ok(val) if val.get("status").is_none_or(|v| v == "ok")
+            && val.pointer("/data/resource").and_then(ripe_asn) == Some(source_asn)
+            && val.pointer("/data/prefix").and_then(Value::as_str)
+                .and_then(|p| p.parse::<ipnet::IpNet>().ok()) == Some(network) =>
+        {
+            parse_ripestat_rpki_status(&val)
+        }
+        Ok(_) => ("request_failed".into(), RpkiValidationState::RequestFailed, Some("invalid_rpki_binding".into())),
+        Err((_, reason)) => (
+            "request_failed".to_string(),
+            RpkiValidationState::RequestFailed,
+            Some(reason.to_string()),
+        ),
+    }
+}
+
 async fn fetch_ripestat_bgp_topology(
     client: &reqwest::Client,
     ip: &str,
     fallback_asn: Option<u32>,
     fallback_name: Option<&str>,
-) -> Option<BgpTopologyReport> {
+) -> Result<BgpTopologyReport, RpkiValidationState> {
     let net_url = format!("https://stat.ripe.net/data/network-info/data.json?resource={ip}");
-    let net_val: Option<Value> = match client.get(&net_url).send().await {
-        Ok(resp) if resp.status().is_success() => crate::probe_json(resp).await.ok(),
-        _ => None,
-    };
+    let value = fetch_verified_https_json_detailed(
+        client, &net_url, "stat.ripe.net", &[], INTEL_MAX_BODY_BYTES,
+    ).await.map_err(|_| RpkiValidationState::RequestFailed)?;
+    let (network, source_asn) = ripe_announcement(&value, ip)?;
+    let prefix = Some(network.to_string());
+    let fallback_name = fallback_name.filter(|_| fallback_asn == Some(source_asn));
 
-    let prefix = net_val
-        .as_ref()
-        .and_then(|v| v.pointer("/data/prefix"))
-        .and_then(|v| v.as_str())
-        .map(String::from);
-    let source_asn = net_val
-        .as_ref()
-        .and_then(|v| v.pointer("/data/asns/0"))
-        .and_then(|v| {
-            v.as_u64()
-                .map(|n| n as u32)
-                .or_else(|| v.as_str().and_then(|s| s.parse::<u32>().ok()))
-        })
-        .or(fallback_asn)?;
-
-    let rpki_fut = async {
-        let Some(ref pfx) = prefix else {
-            return "unknown".to_string();
-        };
-        let url = format!(
-            "https://stat.ripe.net/data/rpki-validation/data.json?resource=AS{source_asn}&prefix={pfx}"
-        );
-        match client.get(&url).send().await {
-            Ok(resp) if resp.status().is_success() => crate::probe_json(resp)
-                .await
-                .ok()
-                .and_then(|v| v.pointer("/data/status").and_then(|s| s.as_str()).map(String::from))
-                .unwrap_or_else(|| "unknown".to_string()),
-            _ => "unknown".to_string(),
-        }
-    };
+    let rpki_fut = fetch_ripestat_rpki_from(
+        client,
+        "https://stat.ripe.net",
+        "stat.ripe.net",
+        source_asn,
+        prefix.as_deref(),
+    );
 
     let neigh_fut = async {
         let url =
@@ -686,7 +905,8 @@ async fn fetch_ripestat_bgp_topology(
 
     let holder_fut = fetch_ripestat_as_holder(client, source_asn);
 
-    let (rpki_status, neigh_val, holder_name) = tokio::join!(rpki_fut, neigh_fut, holder_fut);
+    let ((rpki_status, rpki_state, rpki_reason), neigh_val, holder_name) =
+        tokio::join!(rpki_fut, neigh_fut, holder_fut);
     let source_name = holder_name
         .or_else(|| fallback_name.map(String::from))
         .unwrap_or_else(|| format!("AS{source_asn}"));
@@ -743,11 +963,13 @@ async fn fetch_ripestat_bgp_topology(
         })
         .collect();
 
-    Some(BgpTopologyReport {
+    Ok(BgpTopologyReport {
         source_asn,
         source_name,
         prefix,
         rpki_status,
+        rpki_state: Some(rpki_state),
+        rpki_reason,
         observed_paths,
         upstreams,
         peers_count,
@@ -796,13 +1018,21 @@ pub async fn probe_ai_service_detail_with_options(
     let rdap_client = build_rdap_https_client(proxy_port, 10)?;
 
     // A missing per-host sample must not trigger a lookup of the generic exit.
-    let resolved_geo = match exit_ip {
+    let (resolved_geo, geo_outcome, geo_reason) = match exit_ip {
         Some(ip) => match cached_geo.filter(|g| g.ip == ip) {
-            Some(g) => Some(g.clone()),
-            None if external_intel_enabled => fetch_ip_geo(&geo_client, Some(ip)).await,
-            None => None,
+            Some(g) => (Some(g.clone()), SourceOutcome::Value, None),
+            None if external_intel_enabled => fetch_ip_geo_detailed(&geo_client, Some(ip)).await,
+            None => (
+                None,
+                SourceOutcome::Disabled,
+                Some("external_intel_disabled".into()),
+            ),
         },
-        None => None,
+        None => (
+            None,
+            SourceOutcome::Unsupported,
+            Some("no_measured_service_exit".into()),
+        ),
     };
     let effective_ip = exit_ip.map(String::from);
     let parsed_ip = effective_ip.as_deref().and_then(|s| IpAddr::from_str(s).ok());
@@ -814,8 +1044,16 @@ pub async fn probe_ai_service_detail_with_options(
 
     let ptr_fut = async {
         match parsed_ip {
-            Some(addr) if !bogon && external_intel_enabled => doh_lookup_ptr(&client, addr).await,
-            _ => None,
+            Some(addr) if !bogon && external_intel_enabled => {
+                doh_lookup_ptr_detailed(&client, addr).await
+            }
+            Some(_) if !external_intel_enabled => (
+                None,
+                SourceOutcome::Disabled,
+                Some("external_intel_disabled".into()),
+            ),
+            Some(_) => (None, SourceOutcome::Unsupported, Some("non_public_ip".into())),
+            None => (None, SourceOutcome::Unsupported, None),
         }
     };
     let dnsbl_fut = async {
@@ -840,7 +1078,7 @@ pub async fn probe_ai_service_detail_with_options(
                 fetch_ripestat_bgp_topology(&client, ip_s, fallback_asn, fallback_org.as_deref())
                     .await
             }
-            _ => None,
+            _ => Err(RpkiValidationState::Unknown),
         }
     };
     let leaks_fut = async {
@@ -851,7 +1089,7 @@ pub async fn probe_ai_service_detail_with_options(
         }
     };
 
-    let (ptr, dnsbl, rdap, bgp_topology, leaks) =
+    let ((ptr, ptr_outcome, ptr_reason), dnsbl, rdap, bgp_topology, leaks) =
         tokio::join!(ptr_fut, dnsbl_fut, rdap_fut, bgp_fut, leaks_fut);
 
     let rdap_country = rdap.as_ref().and_then(|r| r.country.clone());
@@ -898,7 +1136,183 @@ pub async fn probe_ai_service_detail_with_options(
 
     let dnsbl_listed_count = dnsbl.iter().filter(|d| d.listed).count();
     let dnsbl_total_count = answered(&dnsbl);
-    let rpki_status = bgp_topology.as_ref().map(|b| b.rpki_status.clone());
+    let (bgp_topology, lookup_failure) = match bgp_topology {
+        Ok(report) => (Some(report), None),
+        Err(RpkiValidationState::Unknown) => (None, None),
+        Err(state) => (None, Some(state)),
+    };
+    let rpki_status = bgp_topology.as_ref().map(|b| b.rpki_status.clone())
+        .or_else(|| lookup_failure.map(|s| s.as_str().to_string()));
+    let generated_at = Utc::now().to_rfc3339();
+    let tor_entry = dnsbl.iter().find(|d| d.zone.contains("tor"));
+    let expected_host = core_model::probe::service_trace_host(service_id).map(str::to_owned);
+    let rpki_obs = if !external_intel_enabled {
+        Some(SourceObservation::status(
+            "ripestat_rpki",
+            SourceOutcome::Disabled,
+            Some("external_intel_disabled".into()),
+        ))
+    } else if effective_ip.is_none() || bogon {
+        None
+    } else if let Some(ref bgp) = bgp_topology {
+        let state = bgp.rpki_state.unwrap_or(RpkiValidationState::Unknown);
+        let outcome = match state {
+            RpkiValidationState::Valid | RpkiValidationState::Invalid => SourceOutcome::Value,
+            RpkiValidationState::NotFound => SourceOutcome::ExplicitNegative,
+            RpkiValidationState::MissingPrefix => SourceOutcome::Unsupported,
+            RpkiValidationState::RequestFailed | RpkiValidationState::Unknown => {
+                SourceOutcome::Failed
+            }
+        };
+        Some(SourceObservation {
+            source: "ripestat_rpki".into(),
+            outcome,
+            value: Some(state),
+            reason_code: bgp.rpki_reason.clone(),
+            data_window_days: None,
+            ttl_secs: Some(crate::evidence::DEFAULT_TTL_SECS),
+        })
+    } else {
+        lookup_failure.map(|state| {
+            let missing = state == RpkiValidationState::MissingPrefix;
+            let mut obs = SourceObservation::status(
+                "ripestat_rpki",
+                if missing { SourceOutcome::Unsupported } else { SourceOutcome::Failed },
+                Some(if missing { "bgp_prefix_missing" } else { "bgp_lookup_failed" }.into()),
+            );
+            obs.value = Some(state);
+            obs
+        })
+    };
+
+    let exit_evidence = Some(merge_exit_evidence(&EvidenceMergeInput {
+        target: ObservationTarget {
+            kind: ObservationTargetKind::ServiceHost,
+            service_id: Some(service_id.to_string()),
+            host: expected_host,
+            ip: effective_ip.clone(),
+            address_family: effective_ip
+                .as_deref()
+                .map(AddressFamily::from_ip_str)
+                .unwrap_or_default(),
+            probe_method: if effective_ip.is_none() {
+                "service_detail_no_exit".into()
+            } else if external_intel_enabled {
+                "service_detail_deep".into()
+            } else {
+                "service_detail_shallow".into()
+            },
+            route_generation: None,
+            auth_generation: None,
+            proves_live_exit: effective_ip.is_some() && !bogon,
+        },
+        observed_at: generated_at.clone(),
+        geo: Some(match resolved_geo.clone() {
+            Some(g) => SourceObservation::value(g.source.clone(), g),
+            None => SourceObservation::status("ipwho.is", geo_outcome, geo_reason),
+        }),
+        trace: if effective_ip.is_some() {
+            Some(SourceObservation::value(
+                "cf_trace",
+                TraceSignal {
+                    country_code: cf_country_code.map(String::from),
+                    colo: cf_colo.map(String::from),
+                },
+            ))
+        } else {
+            Some(SourceObservation::status(
+                "service_trace",
+                SourceOutcome::Unsupported,
+                Some("no_measured_service_exit".into()),
+            ))
+        },
+        ptr: if effective_ip.is_none() {
+            None
+        } else {
+            Some(match ptr.as_ref() {
+                Some(p) => SourceObservation::value("doh_ptr", p.clone()),
+                None => SourceObservation::status("doh_ptr", ptr_outcome, ptr_reason),
+            })
+        },
+        dnsbl: if effective_ip.is_none() {
+            None
+        } else if !external_intel_enabled {
+            Some(SourceObservation::status(
+                "dnsbl",
+                SourceOutcome::Disabled,
+                Some("external_intel_disabled".into()),
+            ))
+        } else if bogon {
+            Some(SourceObservation::status(
+                "dnsbl",
+                SourceOutcome::Unsupported,
+                Some("non_public_ip".into()),
+            ))
+        } else if matches!(parsed_ip, Some(IpAddr::V6(_))) {
+            Some(SourceObservation::status(
+                "dnsbl",
+                SourceOutcome::Unsupported,
+                Some("ipv6_unsupported".into()),
+            ))
+        } else {
+            Some(SourceObservation {
+                source: "dnsbl".into(),
+                outcome: if dnsbl_total_count == 0 {
+                    SourceOutcome::Failed
+                } else if dnsbl_listed_count > 0 {
+                    SourceOutcome::Value
+                } else {
+                    SourceOutcome::ExplicitNegative
+                },
+                value: Some(DnsblSignal {
+                    queried: dnsbl.len(),
+                    answered: dnsbl_total_count,
+                    hits: dnsbl_listed_count,
+                    tor_zone_answered: tor_entry.is_some_and(|e| e.error.is_none()),
+                    tor_zone_hit: tor_entry.is_some_and(|e| e.listed),
+                }),
+                reason_code: (dnsbl_total_count == 0).then(|| "all_dnsbl_failed".into()),
+                data_window_days: None,
+                ttl_secs: Some(crate::evidence::DEFAULT_TTL_SECS),
+            })
+        },
+        proxycheck: None,
+        ipapi_is: None,
+        abuseipdb: None,
+        rdap: if effective_ip.is_none() {
+            None
+        } else if !external_intel_enabled {
+            Some(SourceObservation::status(
+                "rdap",
+                SourceOutcome::Disabled,
+                Some("external_intel_disabled".into()),
+            ))
+        } else if bogon {
+            Some(SourceObservation::status(
+                "rdap",
+                SourceOutcome::Unsupported,
+                Some("non_public_ip".into()),
+            ))
+        } else if let Some(ref r) = rdap {
+            Some(SourceObservation::value(
+                "rdap",
+                RdapSignal {
+                    country_code: r.country.clone(),
+                    rir: r.registrar_or_rir.clone(),
+                    cidr: r.cidr.clone(),
+                },
+            ))
+        } else {
+            Some(SourceObservation::status(
+                "rdap",
+                SourceOutcome::Failed,
+                Some("rdap_failed".into()),
+            ))
+        },
+        rpki: rpki_obs,
+        extra_hosting_keyword_matched: false,
+        service_endpoints: None,
+    }));
 
     Ok(AiServiceDetailReport {
         service_id: service_id.to_string(),
@@ -920,7 +1334,8 @@ pub async fn probe_ai_service_detail_with_options(
         dnsbl_listed_count,
         dnsbl_total_count,
         leaks,
-        generated_at: Utc::now().to_rfc3339(),
+        exit_evidence,
+        generated_at,
     })
 }
 
@@ -948,6 +1363,14 @@ mod tests {
         assert_eq!(report.dnsbl_total_count, 0);
         assert_eq!(report.trust_score, None);
         assert_eq!(report.trust_label, "证据不足");
+        let ev = report.exit_evidence.as_ref().unwrap();
+        assert_eq!(ev.coverage.answered_sources, 0);
+        assert!(
+            ev.sources
+                .iter()
+                .any(|s| s.source == "doh_ptr" && s.outcome.is_failure()),
+            "failed DoH PTR lookup must be recorded as a failure, not ExplicitNegative"
+        );
     }
 
     #[tokio::test]
@@ -1110,5 +1533,97 @@ mod tests {
         assert!(detail.leaks.is_none());
         assert_eq!(detail.geo_sources.len(), 1);
         assert_eq!(detail.geo_sources[0].source, "Cloudflare Trace");
+        let ev = detail.exit_evidence.as_ref().unwrap();
+        assert_eq!(ev.target.kind, ObservationTargetKind::ServiceHost);
+        assert_eq!(ev.target.probe_method, "service_detail_shallow");
+        assert!(ev.target.proves_live_exit);
+        assert!(ev.coverage.disabled_sources >= 4);
+    }
+
+    #[test]
+    fn announcement_must_cover_target_and_have_a_real_origin() {
+        use serde_json::json;
+        let validate = |v| ripe_announcement(&v, "192.0.2.17");
+        assert_eq!(validate(json!({"data":{"prefix":null}})), Err(RpkiValidationState::MissingPrefix));
+        for value in [
+            json!({"status":"error", "data":{}}),
+            json!({"data":{"prefix":"198.51.100.0/24","asns":[64512]}}),
+            json!({"data":{"prefix":"192.0.2.0/24","asns":[4294967297u64]}}),
+            json!({"data":{"prefix":"192.0.2.0/24","asns":[]}}),
+        ] {
+            assert_eq!(validate(value), Err(RpkiValidationState::RequestFailed));
+        }
+        assert_eq!(validate(json!({"data":{"prefix":"192.0.2.0/24","asns":["AS64512"]}})).unwrap().1, 64512);
+    }
+
+    #[tokio::test]
+    async fn ripestat_rpki_distinguishes_valid_invalid_not_found_missing_prefix_and_failure() {
+        let fx = crate::test_tls::LoopbackTlsFixture::start();
+        let client = fx.strict_client();
+
+        let (s, st, _) = fetch_ripestat_rpki_from(
+            &client,
+            &format!("{}/rpki-valid", fx.trusted_base),
+            "127.0.0.1",
+            13335,
+            Some("1.1.1.0/24"),
+        )
+        .await;
+        assert_eq!((s.as_str(), st), ("valid", RpkiValidationState::Valid));
+
+        let (s, st, reason) = fetch_ripestat_rpki_from(
+            &client,
+            &format!("{}/rpki-invalid", fx.trusted_base),
+            "127.0.0.1",
+            13335,
+            Some("1.1.1.0/24"),
+        )
+        .await;
+        assert_eq!((s.as_str(), st), ("invalid", RpkiValidationState::Invalid));
+        assert_eq!(reason.as_deref(), Some("invalid_asn"));
+
+        for (asn, prefix) in [(64512, "1.1.1.0/24"), (13335, "1.1.1.0/25")] {
+            let (_, state, _) = fetch_ripestat_rpki_from(
+                &client, &format!("{}/rpki-valid", fx.trusted_base), "127.0.0.1", asn, Some(prefix),
+            ).await;
+            assert_eq!(state, RpkiValidationState::RequestFailed);
+        }
+        for path in ["rpki-notfound", "rpki-notfound-dash"] {
+            let (s, st, _) = fetch_ripestat_rpki_from(
+                &client,
+                &format!("{}/{path}", fx.trusted_base),
+                "127.0.0.1",
+                13335,
+                Some("1.1.1.0/24"),
+            )
+            .await;
+            assert_eq!((s.as_str(), st), ("not_found", RpkiValidationState::NotFound));
+        }
+
+        let (s, st, _) = fetch_ripestat_rpki_from(
+            &client,
+            &format!("{}/rpki-valid", fx.trusted_base),
+            "127.0.0.1",
+            13335,
+            None,
+        )
+        .await;
+        assert_eq!(
+            (s.as_str(), st),
+            ("missing_prefix", RpkiValidationState::MissingPrefix)
+        );
+
+        let (s, st, _) = fetch_ripestat_rpki_from(
+            &client,
+            &format!("{}/rpki-error", fx.trusted_base),
+            "127.0.0.1",
+            13335,
+            Some("1.1.1.0/24"),
+        )
+        .await;
+        assert_eq!(
+            (s.as_str(), st),
+            ("request_failed", RpkiValidationState::RequestFailed)
+        );
     }
 }

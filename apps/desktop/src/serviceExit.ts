@@ -1,6 +1,6 @@
 import type { AiServiceReadiness } from "./types";
 
-type Sample = Pick<AiServiceReadiness, "id" | "exit_trace" | "exit_ip">;
+type Sample = Pick<AiServiceReadiness, "id" | "exit_trace" | "exit_ip" | "exit_evidence">;
 
 // The backend supplies a bare address. Reject malformed legacy IPC data
 // before it can reach the display or replace a valid notification baseline.
@@ -24,7 +24,20 @@ export function measuredExit(service?: Sample | null) {
     !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(trace.checked_at) ||
     !Number.isFinite(Date.parse(trace.checked_at))) return null;
   const ip = service?.exit_ip;
-  return typeof ip === "string" && validAddress(ip) ? ip : null;
+  if (typeof ip !== "string" || !validAddress(ip)) return null;
+  const family = !ip.includes(":") || new URL(`http://[${ip}]/`).hostname.startsWith("[::ffff:") ? "ipv4" : "ipv6";
+  if (trace.address_family != null && trace.address_family !== family) return null;
+  // Older reports have no evidence envelope. A present envelope must confirm
+  // the same service, family and IP before it may update a drift baseline.
+  const evidence = service?.exit_evidence;
+  if (evidence) {
+    const target = evidence.target;
+    if (evidence.schema_version !== 1 || evidence.stale ||
+        target?.kind !== "service_host" || !target.proves_live_exit ||
+        target.service_id !== service.id || target.host !== expected ||
+        target.ip !== ip || target.address_family !== family) return null;
+  }
+  return ip;
 }
 
 export function missingExitReason(service?: Sample | null) {

@@ -1,5 +1,14 @@
 import { measuredExit, missingExitReason } from "../serviceExit";
 import {
+  addressFamilyLabel,
+  extractCoverageParts,
+  normalizeRpkiState,
+  registrationDiffInfo,
+  rpkiLabelKey,
+  rpkiTone,
+  sourceOutcomeLabelKey,
+} from "../exitEvidence";
+import {
   classifyIpTypeCategory,
   ipTypeTone,
   isHostingOrRiskType,
@@ -231,17 +240,23 @@ const BgpTopologyGraph: React.FC<{ topology: BgpTopologyReport; hideIp: boolean 
             {topology.peers_count > 0 ? tr(" · {0} 邻居", topology.peers_count) : ""}
           </span>
         </div>
-        <span
-          className={`mono rounded-full px-2 py-0.5 text-[10px] font-medium ${
-            topology.rpki_status === "valid"
+        {(() => {
+          const rpkiState = normalizeRpkiState(topology.rpki_status, topology.rpki_state);
+          const tone = rpkiTone(rpkiState);
+          const cls =
+            tone === "green"
               ? "bg-[var(--ds-green)]/14 text-[var(--ds-green)]"
-              : topology.rpki_status === "invalid"
+              : tone === "red"
                 ? "bg-[var(--ds-red)]/14 text-[var(--ds-red)]"
-                : "bg-black/6 text-[var(--ds-text-secondary)] dark:bg-white/10"
-          }`}
-        >
-          RPKI: {topology.rpki_status === "valid" ? "✓ Valid" : topology.rpki_status}
-        </span>
+                : tone === "amber"
+                  ? "bg-[var(--ds-amber)]/15 text-[var(--ds-amber)]"
+                  : "bg-black/6 text-[var(--ds-text-secondary)] dark:bg-white/10";
+          return (
+            <span className={`mono rounded-full px-2 py-0.5 text-[10px] font-medium ${cls}`}>
+              {tr(rpkiLabelKey(rpkiState))}
+            </span>
+          );
+        })()}
       </div>
 
       {upstreams.length === 0 ? (
@@ -859,8 +874,11 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                 .join(" · ") || "—" : tr(missingExitReason(svc))}
             </div>
             {trace && <div className="mt-1 text-[11px] text-[var(--ds-text-secondary)]">
-              {[exitIp && (exitIp.includes(":") ? "IPv6" : "IPv4"), formatRelativeTime(trace.checked_at),
-                tr("仅代表该主机")].filter(Boolean).join(" · ")}
+              {[
+                addressFamilyLabel(trace.address_family) ?? (exitIp && (exitIp.includes(":") ? "IPv6" : "IPv4")),
+                formatRelativeTime(trace.checked_at),
+                tr("仅代表该主机"),
+              ].filter(Boolean).join(" · ")}
             </div>}
           </div>
         </div>
@@ -1017,10 +1035,49 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
               <div className="flex items-center justify-between gap-2 py-1.5">
                 <span className="shrink-0 text-[var(--ds-text-secondary)]">RPKI / PTR</span>
                 <span className="mono truncate text-[10.5px]" title={ptr}>
-                  {detail?.rpki_status === "valid" ? "RPKI ✓" : detail?.rpki_status ?? "-"}
+                  {detail?.rpki_status || detail?.bgp_topology?.rpki_state
+                    ? tr(
+                        rpkiLabelKey(
+                          normalizeRpkiState(
+                            detail?.rpki_status,
+                            detail?.bgp_topology?.rpki_state,
+                          ),
+                        ),
+                      )
+                    : "-"}
                   {ptr ? ` · ${ptr}` : ""}
                 </span>
               </div>
+              {(() => {
+                const activeEv = detail?.exit_evidence ?? svc?.exit_evidence ?? null;
+                const cov = extractCoverageParts(activeEv?.coverage);
+                const regDiff = registrationDiffInfo(activeEv);
+                if (!cov && !regDiff && !activeEv?.stale) return null;
+                return (
+                  <div className="space-y-1 py-1.5 text-[10.5px] text-[var(--ds-text-secondary)]">
+                    {cov && (
+                      <div className="flex flex-wrap items-center justify-between gap-1">
+                        <span>{tr("证据覆盖")}</span>
+                        <span className="mono">
+                          {tr("已应答 {0}/{1}", cov.answered, cov.total)}
+                          {cov.timeout > 0 ? tr(" · 超时 {0}", cov.timeout) : ""}
+                          {cov.failed - cov.timeout > 0 ? tr(" · 失败 {0}", cov.failed - cov.timeout) : ""}
+                        </span>
+                      </div>
+                    )}
+                    {regDiff && (
+                      <div className="text-[10px]">
+                        {tr("部署地 {0} 与注册地 {1} 不同（仅作归属说明，不构成漂移）", regDiff.observed, regDiff.registered)}
+                      </div>
+                    )}
+                    {activeEv?.stale && (
+                      <div className="text-[10px] text-[var(--ds-amber)]">
+                        {tr("历史证据已过期，仅供参考")}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
           </div>
 
@@ -1463,36 +1520,50 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
           </div>
         )}
 
-        {/* Multi-Source Geolocation Comparison */}
-        {detail && detail.geo_sources.length > 0 && (
+        {/* Multi-Source Geolocation Comparison & Evidence Sources */}
+        {detail && (detail.geo_sources.length > 0 || (detail.exit_evidence?.sources.length ?? 0) > 0) && (
           <div className="hig-card rounded-2xl p-4">
             <div className="mb-2.5 flex items-center gap-2 text-[13px] font-semibold">
               <Network className="h-4 w-4 text-[var(--ds-accent)]" />
               {tr("地理位置与归属（多源实证对比）")}
             </div>
-            <div className="grid grid-cols-1 gap-2 @min-[560px]:grid-cols-3">
-              {detail.geo_sources.map((gs) => (
-                <div
-                  key={gs.source}
-                  className="rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-surface)]/75 px-3 py-2.5 text-[11.5px]"
-                >
-                  <div className="text-[10.5px] font-medium text-[var(--ds-text-secondary)]">
-                    {gs.source}
-                  </div>
-                  <div className="mt-1 flex items-center gap-1.5 font-semibold">
-                    <span>{countryFlag(gs.country_code)}</span>
-                    <span className="truncate">
-                      {[gs.country ?? gs.country_code, gs.city].filter(Boolean).join(" / ") || "-"}
-                    </span>
-                  </div>
-                  {gs.note && (
-                    <div className="mono mt-0.5 truncate text-[10px] text-[var(--ds-text-secondary)]">
-                      {gs.note}
+            {detail.geo_sources.length > 0 && (
+              <div className="grid grid-cols-1 gap-2 @min-[560px]:grid-cols-3">
+                {detail.geo_sources.map((gs) => (
+                  <div
+                    key={gs.source}
+                    className="rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-surface)]/75 px-3 py-2.5 text-[11.5px]"
+                  >
+                    <div className="text-[10.5px] font-medium text-[var(--ds-text-secondary)]">
+                      {gs.source}
                     </div>
-                  )}
-                </div>
-              ))}
-            </div>
+                    <div className="mt-1 flex items-center gap-1.5 font-semibold">
+                      <span>{countryFlag(gs.country_code)}</span>
+                      <span className="truncate">
+                        {[gs.country ?? gs.country_code, gs.city].filter(Boolean).join(" / ") || "-"}
+                      </span>
+                    </div>
+                    {gs.note && (
+                      <div className="mono mt-0.5 truncate text-[10px] text-[var(--ds-text-secondary)]">
+                        {gs.note}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+            {detail.exit_evidence && detail.exit_evidence.sources.length > 0 && (
+              <div className={`${detail.geo_sources.length > 0 ? "mt-3 border-t border-[var(--ds-separator)] pt-2.5 " : ""}flex flex-wrap gap-1.5 text-[10.5px]`}>
+                {detail.exit_evidence.sources.map((src, i) => (
+                  <span
+                    key={`${src.source}-${i}`}
+                    className="mono rounded-full bg-black/5 px-2 py-0.5 text-[var(--ds-text-secondary)] dark:bg-white/8"
+                  >
+                    {src.source}: {tr(sourceOutcomeLabelKey(src.outcome))}
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
         )}
 

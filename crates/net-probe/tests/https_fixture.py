@@ -147,6 +147,37 @@ class TrustedHandler(http.server.BaseHTTPRequestHandler):
                 "status": ["active"],
             })
             return
+        if path == "/ipify-v4":
+            self.send_json({"ip": "1.1.1.1"})
+            return
+        if path == "/ipify-v6":
+            self.send_json({"ip": "2606:4700:4700::1111"})
+            return
+        if path == "/ipify-v6-fail":
+            self.send_response(503)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if path == "/ipify-v6-wrong-family":
+            self.send_json({"ip": "1.1.1.1"})
+            return
+        if path == "/rpki-valid/data/rpki-validation/data.json":
+            self.send_json({"data": {"resource":"AS13335", "prefix":"1.1.1.0/24", "status": "valid"}})
+            return
+        if path == "/rpki-invalid/data/rpki-validation/data.json":
+            self.send_json({"data": {"resource":"AS13335", "prefix":"1.1.1.0/24", "status": "invalid_asn"}})
+            return
+        if path == "/rpki-notfound/data/rpki-validation/data.json":
+            self.send_json({"data": {"resource":"AS13335", "prefix":"1.1.1.0/24", "status": "unknown"}})
+            return
+        if path == "/rpki-notfound-dash/data/rpki-validation/data.json":
+            self.send_json({"data": {"resource":"AS13335", "prefix":"1.1.1.0/24", "status": "not-found"}})
+            return
+        if path == "/rpki-error/data/rpki-validation/data.json":
+            self.send_response(502)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         self.send_response(404)
         self.send_header("Content-Length", "0")
         self.end_headers()

@@ -281,18 +281,23 @@ async fn fetch_cf_trace(client: &reqwest::Client, url: &str) -> Result<CfTraceIn
 }
 
 /// Warm up the client, then measure the difference between two HTTP HEAD timings.
-async fn fetch_cf_trace_with_jitter(client: &reqwest::Client, url: &str) -> Option<CfTraceInfo> {
+async fn fetch_cf_trace_with_jitter(
+    client: &reqwest::Client,
+    url: &str,
+) -> Option<(CfTraceInfo, &'static str)> {
     // Only the generic network probe may use a different host as fallback.
-    let mut first = match fetch_cf_trace(client, url).await {
-        Ok(info) => info,
-        Err(_) => fetch_cf_trace_once(client, "https://1.1.1.1/cdn-cgi/trace")
-            .await
-            .ok()?,
+    let (mut first, active_url, active_host) = match fetch_cf_trace(client, url).await {
+        Ok(info) => (info, url, "www.cloudflare.com"),
+        Err(_) => {
+            let fallback = "https://1.1.1.1/cdn-cgi/trace";
+            let info = fetch_cf_trace_once(client, fallback).await.ok()?;
+            (info, fallback, "1.1.1.1")
+        }
     };
     let mut warm_samples = Vec::with_capacity(2);
     for _ in 0..2 {
         let t0 = Instant::now();
-        if client.head(url).send().await.is_ok() {
+        if client.head(active_url).send().await.is_ok() {
             warm_samples.push(t0.elapsed().as_millis() as u64);
         }
     }
@@ -302,7 +307,7 @@ async fn fetch_cf_trace_with_jitter(client: &reqwest::Client, url: &str) -> Opti
         first.jitter_ms = Some(hi - lo);
         first.latency_ms = (warm_samples[0] + warm_samples[1]) / 2;
     }
-    Some(first)
+    Some((first, active_host))
 }
 
 /// Queries `proxycheck.io` (zero-key public tier) for real IP risk score (0-100),
@@ -636,18 +641,25 @@ pub async fn probe_ai_readiness_with_control(
 ) -> RouteResult<AiReadinessReport> {
     // Keep the shared pool for endpoint checks. A second connection to the
     // same host can make live route attribution ambiguous for the guard.
+    // Enforce public HTTPS-only redirects (max 5 hops) and PublicOnlyResolver against SSRF.
     let redirects = reqwest::redirect::Policy::custom(|attempt| {
         if attempt
             .previous()
             .first()
             .is_some_and(|u| matches!(u.path(), "/cdn-cgi/trace" | "/api/v2/summary.json"))
         {
-            attempt.stop()
+            return attempt.stop();
+        }
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many redirects");
+        }
+        if crate::validate_https_public_redirect_url(attempt.url()).is_ok() {
+            attempt.follow()
         } else {
-            reqwest::redirect::Policy::default().redirect(attempt)
+            attempt.error("disallowed redirect target")
         }
     });
-    let client = crate::build_http_client_with_redirect(proxy_port, 10, redirects)?;
+    let client = crate::build_public_http_client(proxy_port, 10, redirects)?;
     let geo_client = if control.external_intel_enabled {
         Some(build_strict_https_client(proxy_port, 4)?)
     } else {
@@ -873,7 +885,9 @@ pub async fn probe_ai_readiness_with_control(
             let dnsbl_total = crate::intel::answered(&dnsbl_entries);
             let dnsbl_queried = dnsbl_entries.len();
             let dnsbl_hits = dnsbl_entries.iter().filter(|d| d.listed).count();
-            let tor_entry = dnsbl_entries.iter().find(|d| d.zone.contains("tor"));
+            let tor_entry = dnsbl_entries
+                .iter()
+                .find(|d| d.zone == crate::intel::TOR_EXIT_DNSBL_ZONE);
             let dnsbl_tor_answered = tor_entry.is_some_and(|e| e.error.is_none());
             let dnsbl_tor_hit = tor_entry.is_some_and(|e| e.listed);
             let tor_exit = dnsbl_tor_hit
@@ -1087,16 +1101,18 @@ pub async fn probe_ai_readiness_with_control(
         .filter_map(|e| e.latency_ms)
         .collect();
     let avg_latency_ms = if latencies.is_empty() {
-        cf_default.as_ref().map(|c| c.latency_ms)
+        cf_default.as_ref().map(|(c, _)| c.latency_ms)
     } else {
         Some(latencies.iter().sum::<u64>() / latencies.len() as u64)
     };
-    let jitter_ms = cf_default.as_ref().and_then(|c| c.jitter_ms);
+    let jitter_ms = cf_default.as_ref().and_then(|(c, _)| c.jitter_ms);
 
     let generated_at = Utc::now().to_rfc3339();
-    let default_trace = cf_default
+    let default_trace_pair = cf_default
         .as_ref()
-        .filter(|c| default_ip.is_none() || Some(&c.ip) == default_ip.as_ref());
+        .filter(|(c, _)| default_ip.is_none() || Some(&c.ip) == default_ip.as_ref());
+    let default_trace = default_trace_pair.map(|(c, _)| c);
+    let default_trace_host = default_trace_pair.map(|(_, h)| (*h).to_string());
     let default_extra_hosting = exit_geo
         .as_ref()
         .is_some_and(|g| engine.matches_extra_hosting_keyword(g.asn.as_deref(), g.org.as_deref()));
@@ -1107,7 +1123,7 @@ pub async fn probe_ai_readiness_with_control(
         ObservationTarget {
             kind: ObservationTargetKind::DefaultProbe,
             service_id: None,
-            host: default_trace.map(|_| "www.cloudflare.com".to_string()),
+            host: default_trace_host,
             ip: default_evidence_ip.clone(),
             address_family: default_evidence_ip
                 .as_deref()
@@ -1469,41 +1485,45 @@ fn evaluate_network_score(
         });
     }
 
-    evidence.push(EvidenceItem {
-        label: "国际 DNSBL / Tor 黑名单".to_string(),
-        value: if bundle.dnsbl_queried == 0 {
-            if bundle.tor_exit {
-                "IPv6 / 未覆盖 DNSBL · 含 Tor 出口".to_string()
-            } else {
-                "IPv6 / 未覆盖 DNSBL".to_string()
-            }
-        } else if bundle.dnsbl_total == 0 {
-            format!(
-                "{} 个源均未应答，检查未完成{}",
-                bundle.dnsbl_queried,
-                if bundle.tor_exit { " · 含 Tor 出口" } else { "" }
-            )
-        } else {
-            format!(
-                "命中 {}/{} 项{}",
-                bundle.dnsbl_hits,
-                bundle.dnsbl_total,
+    if bundle.dnsbl_outcome != SourceOutcome::Disabled || bundle.tor_exit {
+        evidence.push(EvidenceItem {
+            label: "国际 DNSBL / Tor 黑名单".to_string(),
+            value: if bundle.dnsbl_outcome == SourceOutcome::Disabled {
+                "含 Tor 出口（DNSBL 待深度检测）".to_string()
+            } else if bundle.dnsbl_outcome == SourceOutcome::Unsupported {
                 if bundle.tor_exit {
-                    " · 含 Tor 出口"
+                    "IPv6 / 未覆盖 DNSBL · 含 Tor 出口".to_string()
                 } else {
-                    ""
+                    "IPv6 / 未覆盖 DNSBL".to_string()
                 }
-            )
-        },
-        status: if bundle.dnsbl_hits > 0 || bundle.tor_exit {
-            CheckStatus::Error
-        } else if bundle.dnsbl_total < crate::intel::DNSBL_COUNT {
-            CheckStatus::Warning
-        } else {
-            CheckStatus::Ok
-        },
-        source: "13-source DNSBL".to_string(),
-    });
+            } else if bundle.dnsbl_total == 0 {
+                format!(
+                    "{} 个源均未应答，检查未完成{}",
+                    bundle.dnsbl_queried,
+                    if bundle.tor_exit { " · 含 Tor 出口" } else { "" }
+                )
+            } else {
+                format!(
+                    "命中 {}/{} 项{}",
+                    bundle.dnsbl_hits,
+                    bundle.dnsbl_total,
+                    if bundle.tor_exit {
+                        " · 含 Tor 出口"
+                    } else {
+                        ""
+                    }
+                )
+            },
+            status: if bundle.dnsbl_hits > 0 || bundle.tor_exit {
+                CheckStatus::Error
+            } else if bundle.dnsbl_total < crate::intel::DNSBL_COUNT {
+                CheckStatus::Warning
+            } else {
+                CheckStatus::Ok
+            },
+            source: "13-source DNSBL".to_string(),
+        });
+    }
 
     if let Some(ref ipapi) = bundle.ipapi_is {
         let abuser = ipapi.is_abuser == Some(true);

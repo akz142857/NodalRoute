@@ -1056,12 +1056,37 @@ pub(crate) fn normalize_windows_locale(raw: &str) -> Option<String> {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn windows_system32_binary(name: &str) -> std::path::PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    root.join("System32").join(name)
+}
+
+pub(crate) fn is_usable_locale_env(val: &str) -> bool {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    !matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "c" | "posix" | "utf-8" | "utf8" | "c.utf-8" | "c.utf8" | "posix.utf-8" | "posix.utf8"
+    )
+}
+
 /// Reads the local OS IANA timezone name (e.g. `Asia/Shanghai`).
 pub fn detect_local_timezone() -> Option<String> {
     if let Ok(tz) = std::env::var("TZ") {
-        let trimmed = tz.trim();
+        let trimmed = tz.trim().trim_start_matches(':');
         if !trimmed.is_empty() {
-            return Some(trimmed.trim_start_matches(':').to_string());
+            if let Some(iana) = windows_tz_id_to_iana(trimmed) {
+                return Some(iana);
+            }
+            if trimmed.contains('/') {
+                return Some(trimmed.to_string());
+            }
         }
     }
     #[cfg(unix)]
@@ -1075,19 +1100,25 @@ pub fn detect_local_timezone() -> Option<String> {
     }
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        if let Ok(out) = std::process::Command::new("tzutil")
-            .arg("/g")
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            && out.status.success()
-        {
-            let raw = String::from_utf8_lossy(&out.stdout);
-            if let Some(iana) = windows_tz_id_to_iana(&raw) {
-                return Some(iana);
-            }
-        }
+        static CACHED_WIN_TZ: OnceLock<Option<String>> = OnceLock::new();
+        return CACHED_WIN_TZ
+            .get_or_init(|| {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                if let Ok(out) = std::process::Command::new(windows_system32_binary("tzutil.exe"))
+                    .arg("/g")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                    && out.status.success()
+                {
+                    let raw = String::from_utf8_lossy(&out.stdout);
+                    if let Some(iana) = windows_tz_id_to_iana(&raw) {
+                        return Some(iana);
+                    }
+                }
+                None
+            })
+            .clone();
     }
     None
 }
@@ -1101,7 +1132,7 @@ pub fn detect_local_locale() -> Option<String> {
             for key in ["LC_ALL", "LANG", "LC_CTYPE"] {
                 if let Ok(val) = std::env::var(key) {
                     let trimmed = val.trim();
-                    if !trimmed.is_empty() && trimmed != "C" && trimmed != "POSIX" {
+                    if is_usable_locale_env(trimmed) {
                         return Some(trimmed.to_string());
                     }
                 }
@@ -1123,7 +1154,7 @@ pub fn detect_local_locale() -> Option<String> {
             {
                 use std::os::windows::process::CommandExt;
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                if let Ok(out) = std::process::Command::new("reg")
+                if let Ok(out) = std::process::Command::new(windows_system32_binary("reg.exe"))
                     .args(["query", r"HKCU\Control Panel\International", "/v", "LocaleName"])
                     .creation_flags(CREATE_NO_WINDOW)
                     .output()
@@ -1632,5 +1663,10 @@ mod geo_transport_tests {
         assert_eq!(normalize_windows_locale("zh-CN").as_deref(), Some("zh_CN"));
         assert_eq!(normalize_windows_locale("en-US").as_deref(), Some("en_US"));
         assert_eq!(normalize_windows_locale("bad;locale"), None);
+        for non_locale in ["", "C", "POSIX", "UTF-8", "C.UTF-8", "C.utf8", "POSIX.UTF-8"] {
+            assert!(!is_usable_locale_env(non_locale), "should skip {non_locale}");
+        }
+        assert!(is_usable_locale_env("zh_CN.UTF-8"));
+        assert!(is_usable_locale_env("en_US"));
     }
 }

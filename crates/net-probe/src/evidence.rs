@@ -418,9 +418,9 @@ pub fn merge_exit_evidence(input: &EvidenceMergeInput) -> ExitEvidenceSummary {
                 .value
                 .as_ref()
                 .filter(|_| pc_obs.outcome == SourceOutcome::Value);
-            let mut type_outcome = pc_obs.outcome;
-            let mut proxy_outcome = pc_obs.outcome;
-            let mut rep_outcome = pc_obs.outcome;
+            let mut type_outcome = (pc_obs.outcome != SourceOutcome::Value).then_some(pc_obs.outcome);
+            let mut proxy_outcome = (pc_obs.outcome != SourceOutcome::Value).then_some(pc_obs.outcome);
+            let mut rep_outcome = (pc_obs.outcome != SourceOutcome::Value).then_some(pc_obs.outcome);
             if let Some(p) = pc {
                 proxycheck_risk = p.risk_score;
                 let ty = p.ip_type.as_deref().map(|s| s.trim().to_ascii_lowercase());
@@ -430,28 +430,28 @@ pub fn merge_exit_evidence(input: &EvidenceMergeInput) -> ExitEvidenceSummary {
                         .is_some_and(|t| t.contains("vpn") || t.contains("proxy"));
                 if flagged_proxy {
                     proxy_pos_sources.insert(pc_obs.source.clone());
-                    proxy_outcome = SourceOutcome::Value;
+                    proxy_outcome = Some(SourceOutcome::Value);
                 } else if p.is_proxy == Some(false) {
                     proxy_neg_sources.insert(pc_obs.source.clone());
-                    proxy_outcome = SourceOutcome::ExplicitNegative;
+                    proxy_outcome = Some(SourceOutcome::ExplicitNegative);
                 }
                 if ty
                     .as_deref()
                     .is_some_and(|t| t.contains("hosting") || t.contains("datacenter"))
                 {
                     hosting_sources.insert(pc_obs.source.clone());
-                    type_outcome = SourceOutcome::Value;
+                    type_outcome = Some(SourceOutcome::Value);
                 } else if p.is_proxy != Some(true) && ty.as_deref() == Some("residential") {
                     residential_sources.insert(pc_obs.source.clone());
-                    type_outcome = SourceOutcome::Value;
+                    type_outcome = Some(SourceOutcome::Value);
                 }
                 if let Some(r) = p.risk_score {
                     if r >= 33 || flagged_proxy {
                         risk_pos_sources.insert(pc_obs.source.clone());
-                        rep_outcome = SourceOutcome::Value;
+                        rep_outcome = Some(SourceOutcome::Value);
                     } else {
                         risk_clean_sources.insert(pc_obs.source.clone());
-                        rep_outcome = SourceOutcome::ExplicitNegative;
+                        rep_outcome = Some(SourceOutcome::ExplicitNegative);
                     }
                 }
             }
@@ -465,22 +465,28 @@ pub fn merge_exit_evidence(input: &EvidenceMergeInput) -> ExitEvidenceSummary {
                 ttl_secs: pc_obs.ttl_secs,
                 stale: false,
                 reason_code: pc_obs.reason_code.clone(),
-                summary: pc.and_then(|p| {
-                    p.risk_score.map(|r| {
-                        format!("risk={r} type={}", p.ip_type.as_deref().unwrap_or("unknown"))
-                    })
+                summary: pc.and_then(|p| match (p.risk_score, p.ip_type.as_deref()) {
+                    (Some(r), ty) => Some(format!("risk={r} type={}", ty.unwrap_or("unknown"))),
+                    (None, Some(ty)) => Some(format!("type={ty}")),
+                    (None, None) => None,
                 }),
             };
             all_sources.push(base_rec.clone());
-            let mut t_rec = base_rec.clone();
-            t_rec.outcome = type_outcome;
-            type_records.push(t_rec);
-            let mut p_rec = base_rec.clone();
-            p_rec.outcome = proxy_outcome;
-            proxy_records.push(p_rec);
-            let mut r_rec = base_rec;
-            r_rec.outcome = rep_outcome;
-            reputation_records.push(r_rec);
+            if let Some(out) = type_outcome {
+                let mut t_rec = base_rec.clone();
+                t_rec.outcome = out;
+                type_records.push(t_rec);
+            }
+            if let Some(out) = proxy_outcome {
+                let mut p_rec = base_rec.clone();
+                p_rec.outcome = out;
+                proxy_records.push(p_rec);
+            }
+            if let Some(out) = rep_outcome {
+                let mut r_rec = base_rec;
+                r_rec.outcome = out;
+                reputation_records.push(r_rec);
+            }
         }
 
         // 6. ipapi.is (BYOK)
@@ -489,15 +495,20 @@ pub fn merge_exit_evidence(input: &EvidenceMergeInput) -> ExitEvidenceSummary {
                 .value
                 .as_ref()
                 .filter(|_| ipapi_obs.outcome == SourceOutcome::Value);
-            let mut type_outcome = ipapi_obs.outcome;
-            let mut proxy_outcome = ipapi_obs.outcome;
-            let mut rep_outcome = ipapi_obs.outcome;
+            let mut type_outcome =
+                (ipapi_obs.outcome != SourceOutcome::Value).then_some(ipapi_obs.outcome);
+            let mut proxy_outcome =
+                (ipapi_obs.outcome != SourceOutcome::Value).then_some(ipapi_obs.outcome);
+            let mut rep_outcome =
+                (ipapi_obs.outcome != SourceOutcome::Value).then_some(ipapi_obs.outcome);
+            let mut ipapi_is_dc = false;
             if let Some(i) = ipapi {
                 ipapi_abuser = i.is_abuser;
                 let is_dc = i.is_datacenter == Some(true)
                     || i.asn_type
                         .as_deref()
                         .is_some_and(|t| t.eq_ignore_ascii_case("hosting"));
+                ipapi_is_dc = is_dc;
                 let is_vpn_or_proxy = i.is_vpn == Some(true) || i.is_proxy == Some(true);
                 let is_isp = i
                     .asn_type
@@ -507,39 +518,42 @@ pub fn merge_exit_evidence(input: &EvidenceMergeInput) -> ExitEvidenceSummary {
                     && !is_vpn_or_proxy;
                 if is_dc {
                     hosting_sources.insert(ipapi_obs.source.clone());
-                    type_outcome = SourceOutcome::Value;
+                    type_outcome = Some(SourceOutcome::Value);
                 } else if is_isp {
                     isp_sources.insert(ipapi_obs.source.clone());
-                    type_outcome = SourceOutcome::Value;
+                    type_outcome = Some(SourceOutcome::Value);
                 } else if i.is_datacenter == Some(false) {
                     hosting_explicit_negative = true;
-                    type_outcome = SourceOutcome::ExplicitNegative;
+                    type_outcome = Some(SourceOutcome::ExplicitNegative);
                 }
                 if is_vpn_or_proxy {
                     proxy_pos_sources.insert(ipapi_obs.source.clone());
-                    proxy_outcome = SourceOutcome::Value;
+                    proxy_outcome = Some(SourceOutcome::Value);
                 } else if i.is_vpn == Some(false) && i.is_proxy == Some(false) {
                     proxy_neg_sources.insert(ipapi_obs.source.clone());
-                    proxy_outcome = SourceOutcome::ExplicitNegative;
+                    proxy_outcome = Some(SourceOutcome::ExplicitNegative);
                 }
                 match i.is_tor {
                     Some(true) => {
                         tor_pos_sources.insert(ipapi_obs.source.clone());
-                        proxy_outcome = SourceOutcome::Value;
+                        proxy_outcome = Some(SourceOutcome::Value);
                     }
                     Some(false) => {
                         tor_neg_sources.insert(ipapi_obs.source.clone());
+                        if proxy_outcome.is_none() {
+                            proxy_outcome = Some(SourceOutcome::ExplicitNegative);
+                        }
                     }
                     None => {}
                 }
                 match i.is_abuser {
                     Some(true) => {
                         risk_pos_sources.insert(ipapi_obs.source.clone());
-                        rep_outcome = SourceOutcome::Value;
+                        rep_outcome = Some(SourceOutcome::Value);
                     }
                     Some(false) => {
                         risk_clean_sources.insert(ipapi_obs.source.clone());
-                        rep_outcome = SourceOutcome::ExplicitNegative;
+                        rep_outcome = Some(SourceOutcome::ExplicitNegative);
                     }
                     None => {}
                 }
@@ -554,18 +568,31 @@ pub fn merge_exit_evidence(input: &EvidenceMergeInput) -> ExitEvidenceSummary {
                 ttl_secs: ipapi_obs.ttl_secs,
                 stale: false,
                 reason_code: ipapi_obs.reason_code.clone(),
-                summary: ipapi.and_then(|i| i.asn_type.clone()),
+                summary: ipapi.and_then(|i| match (i.asn_type.as_deref(), ipapi_is_dc) {
+                    (Some(ty), true) if !ty.eq_ignore_ascii_case("hosting") => {
+                        Some(format!("{ty} datacenter"))
+                    }
+                    (Some(ty), _) => Some(ty.to_string()),
+                    (None, true) => Some("datacenter".to_string()),
+                    (None, false) => None,
+                }),
             };
             all_sources.push(base_rec.clone());
-            let mut t_rec = base_rec.clone();
-            t_rec.outcome = type_outcome;
-            type_records.push(t_rec);
-            let mut p_rec = base_rec.clone();
-            p_rec.outcome = proxy_outcome;
-            proxy_records.push(p_rec);
-            let mut r_rec = base_rec;
-            r_rec.outcome = rep_outcome;
-            reputation_records.push(r_rec);
+            if let Some(out) = type_outcome {
+                let mut t_rec = base_rec.clone();
+                t_rec.outcome = out;
+                type_records.push(t_rec);
+            }
+            if let Some(out) = proxy_outcome {
+                let mut p_rec = base_rec.clone();
+                p_rec.outcome = out;
+                proxy_records.push(p_rec);
+            }
+            if let Some(out) = rep_outcome {
+                let mut r_rec = base_rec;
+                r_rec.outcome = out;
+                reputation_records.push(r_rec);
+            }
         }
 
         // 7. AbuseIPDB (BYOK, 90-day reporting window distinct from cache TTL)
@@ -786,6 +813,9 @@ pub fn merge_exit_evidence(input: &EvidenceMergeInput) -> ExitEvidenceSummary {
     };
     let proxy_conflict = (!proxy_pos_sources.is_empty() && !proxy_neg_sources.is_empty())
         || (!tor_pos_sources.is_empty() && !tor_neg_sources.is_empty());
+    let mut proxy_positive: BTreeSet<String> = BTreeSet::new();
+    proxy_positive.extend(proxy_pos_sources.iter().cloned());
+    proxy_positive.extend(tor_pos_sources.iter().cloned());
     let mut proxy_support: BTreeSet<String> = BTreeSet::new();
     proxy_support.extend(proxy_pos_sources);
     proxy_support.extend(proxy_neg_sources);
@@ -797,6 +827,7 @@ pub fn merge_exit_evidence(input: &EvidenceMergeInput) -> ExitEvidenceSummary {
         tor_exit,
         conflict: proxy_conflict,
         supporting_sources: proxy_support.into_iter().collect(),
+        positive_sources: proxy_positive.into_iter().collect(),
         coverage: coverage_from_records(&proxy_records),
     };
 
@@ -1170,5 +1201,74 @@ mod tests {
             service_endpoints: None,
         });
         assert!(!manual.target.proves_live_exit);
+    }
+
+    #[test]
+    fn missing_provider_fields_do_not_inflate_dimension_coverage_and_positive_proxy_sources_stay_isolated() {
+        let input = EvidenceMergeInput {
+            target: base_target(ObservationTargetKind::DefaultProbe, Some("198.51.100.77")),
+            observed_at: "2026-12-24T00:00:00Z".into(),
+            geo: None,
+            trace: None,
+            ptr: None,
+            dnsbl: None,
+            // ProxyCheck answered with unrecognized ip_type="Business", is_proxy=Some(false), risk_score=None
+            proxycheck: Some(SourceObservation::value(
+                "proxycheck.io",
+                ProxyCheckSignal {
+                    is_proxy: Some(false),
+                    ip_type: Some("Business".into()),
+                    risk_score: None,
+                    organisation: None,
+                    subnet_devices: None,
+                },
+            )),
+            // ipapi.is answered with is_vpn=Some(true), is_datacenter=Some(true), asn_type=Some("isp"), is_abuser=None
+            ipapi_is: Some(SourceObservation::value(
+                "ipapi.is",
+                IpApiIsSignal {
+                    is_datacenter: Some(true),
+                    is_vpn: Some(true),
+                    is_proxy: Some(false),
+                    is_tor: None,
+                    is_abuser: None,
+                    asn_type: Some("isp".into()),
+                },
+            )),
+            abuseipdb: None,
+            rdap: None,
+            rpki: None,
+            extra_hosting_keyword_matched: false,
+            service_endpoints: None,
+        };
+        let merged = merge_exit_evidence(&input);
+        // Neither provider had a reputation verdict (risk_score=None, is_abuser=None)
+        assert_eq!(merged.verdict.reputation.coverage.answered_sources, 0);
+        assert_eq!(merged.verdict.reputation.has_risk_signal, None);
+        // Only ipapi.is produced a network_type verdict (ProxyCheck's "Business" did not inflate coverage)
+        assert_eq!(merged.verdict.network_type.coverage.answered_sources, 1);
+        assert_eq!(merged.verdict.network_type.kind, MergedNetworkType::Hosting);
+        let ipapi_rec = merged.sources.iter().find(|s| s.source == "ipapi.is").unwrap();
+        assert!(
+            ipapi_rec
+                .summary
+                .as_deref()
+                .is_some_and(|s| s.contains("datacenter")),
+            "ipapi.is summary should retain datacenter flag even when asn_type is isp"
+        );
+        // Proxy positive_sources contains ONLY ipapi.is, never the negative proxycheck.io
+        assert_eq!(merged.verdict.proxy_attribute.vpn_or_proxy, Some(true));
+        assert!(merged.verdict.proxy_attribute.conflict);
+        assert_eq!(
+            merged.verdict.proxy_attribute.positive_sources,
+            vec!["ipapi.is"]
+        );
+        assert!(
+            merged
+                .verdict
+                .proxy_attribute
+                .supporting_sources
+                .contains(&"proxycheck.io".to_string())
+        );
     }
 }

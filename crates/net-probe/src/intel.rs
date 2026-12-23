@@ -27,6 +27,8 @@ struct DnsblSource {
     category: &'static str,
 }
 
+pub const TOR_EXIT_DNSBL_ZONE: &str = "torexit.dan.me.uk";
+
 const DNSBL_SOURCES: &[DnsblSource] = &[
     DnsblSource { name: "Spamhaus ZEN", zone: "zen.spamhaus.org", category: "垃圾邮件" },
     DnsblSource { name: "SpamCop BL", zone: "bl.spamcop.net", category: "垃圾邮件" },
@@ -40,7 +42,7 @@ const DNSBL_SOURCES: &[DnsblSource] = &[
     DnsblSource { name: "JunkEmailFilter", zone: "hostkarma.junkemailfilter.com", category: "声誉" },
     DnsblSource { name: "S5h All", zone: "all.s5h.net", category: "垃圾邮件" },
     DnsblSource { name: "Manitu ixHash", zone: "ix.manitu.net", category: "僵尸网络" },
-    DnsblSource { name: "Dan.me.uk Tor", zone: "torexit.dan.me.uk", category: "Tor 出口" },
+    DnsblSource { name: "Dan.me.uk Tor", zone: TOR_EXIT_DNSBL_ZONE, category: "Tor 出口" },
 ];
 
 /// Runs deep open-protocol IP intelligence for an IP or hostname (defaults to current exit IP):
@@ -57,7 +59,7 @@ pub async fn probe_ip_intel(
     let (raw_query, resolved_ip, preloaded_geo) = match query.map(str::trim).filter(|s| !s.is_empty()) {
         Some(q) => {
             if let Ok(ip) = IpAddr::from_str(q) {
-                (q.to_string(), ip, None)
+                (q.to_string(), ip.to_canonical(), None)
             } else {
                 // Resolve domain to IPv4/IPv6 via DoH so FakeIP doesn't poison the target IP
                 let host = q
@@ -76,7 +78,8 @@ pub async fn probe_ip_intel(
                             FailureStage::NetProbe,
                             format!("无法解析域名 {host} 对应的公网 IP"),
                         )
-                    })?;
+                    })?
+                    .to_canonical();
                 (host.to_string(), resolved, None)
             }
         }
@@ -85,10 +88,12 @@ pub async fn probe_ip_intel(
             let geo = geo_opt.ok_or_else(|| {
                 RouteError::new(FailureStage::NetProbe, "无法获取当前出口 IP")
             })?;
-            let ip = IpAddr::from_str(&geo.ip).map_err(|e| {
-                RouteError::new(FailureStage::NetProbe, "出口 IP 格式无效")
-                    .with_detail(e.to_string())
-            })?;
+            let ip = IpAddr::from_str(&geo.ip)
+                .map(|addr| addr.to_canonical())
+                .map_err(|e| {
+                    RouteError::new(FailureStage::NetProbe, "出口 IP 格式无效")
+                        .with_detail(e.to_string())
+                })?;
             (geo.ip.clone(), ip, Some(geo))
         }
     };
@@ -136,7 +141,7 @@ pub async fn probe_ip_intel(
 
     let dnsbl_listed_count = dnsbl.iter().filter(|d| d.listed).count();
     let dnsbl_total_count = answered(&dnsbl);
-    let tor_entry = dnsbl.iter().find(|d| d.zone.contains("tor"));
+    let tor_entry = dnsbl.iter().find(|d| d.zone == TOR_EXIT_DNSBL_ZONE);
     let generated_at = Utc::now().to_rfc3339();
 
     let exit_evidence = Some(merge_exit_evidence(&EvidenceMergeInput {
@@ -815,7 +820,14 @@ fn ripe_announcement(value: &Value, ip: &str) -> Result<(ipnet::IpNet, u32), Rpk
     if value.get("status").is_some_and(|v| v != "ok") {
         return Err(RequestFailed);
     }
-    let prefix = data.get("prefix").filter(|v| !v.is_null()).ok_or(MissingPrefix)?;
+    let prefix = data
+        .get("prefix")
+        .and_then(|v| match v {
+            Value::Null => None,
+            Value::String(s) if s.trim().is_empty() => None,
+            other => Some(other),
+        })
+        .ok_or(MissingPrefix)?;
     let net = prefix.as_str().ok_or(RequestFailed)?.parse::<ipnet::IpNet>().map_err(|_| RequestFailed)?;
     let address = ip.parse::<IpAddr>().map_err(|_| RequestFailed)?;
     if net != net.trunc() || !net.contains(&address) {
@@ -1013,20 +1025,70 @@ pub async fn probe_ai_service_detail_with_options(
     include_leaks: bool,
     external_intel_enabled: bool,
 ) -> RouteResult<AiServiceDetailReport> {
+    probe_ai_service_detail_with_mode(
+        service_id,
+        exit_ip,
+        cached_geo,
+        cf_country_code,
+        cf_colo,
+        proxy_port,
+        include_leaks,
+        external_intel_enabled,
+        external_intel_enabled,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn probe_ai_service_detail_with_mode(
+    service_id: &str,
+    exit_ip: Option<&str>,
+    cached_geo: Option<&IpGeoSummary>,
+    cf_country_code: Option<&str>,
+    cf_colo: Option<&str>,
+    proxy_port: Option<u16>,
+    include_leaks: bool,
+    deep_intel_enabled: bool,
+    external_intel_enabled: bool,
+) -> RouteResult<AiServiceDetailReport> {
     let client = build_strict_https_client(proxy_port, 10)?;
     let geo_client = build_strict_https_client(proxy_port, 4)?;
     let rdap_client = build_rdap_https_client(proxy_port, 10)?;
 
+    let run_deep_intel = deep_intel_enabled && external_intel_enabled;
+    let disabled_reason = if external_intel_enabled {
+        "deferred_to_deep_mode"
+    } else {
+        "external_intel_disabled"
+    };
+
+    let parsed_ip = exit_ip
+        .and_then(|s| IpAddr::from_str(s.trim()).ok())
+        .map(|addr| addr.to_canonical());
+    let effective_ip = parsed_ip
+        .map(|ip| ip.to_string())
+        .or_else(|| exit_ip.map(|s| s.trim().to_string()));
+    let bogon = !parsed_ip.is_some_and(is_public_routable_ip);
+
     // A missing per-host sample must not trigger a lookup of the generic exit.
-    let (resolved_geo, geo_outcome, geo_reason) = match exit_ip {
-        Some(ip) => match cached_geo.filter(|g| g.ip == ip) {
+    let (resolved_geo, geo_outcome, geo_reason) = match effective_ip.as_deref() {
+        Some(ip) => match cached_geo.filter(|g| {
+            g.ip == ip
+                || parsed_ip.is_some_and(|p| {
+                    IpAddr::from_str(g.ip.trim())
+                        .ok()
+                        .map(|addr| addr.to_canonical())
+                        == Some(p)
+                })
+        }) {
             Some(g) => (Some(g.clone()), SourceOutcome::Value, None),
-            None if external_intel_enabled => fetch_ip_geo_detailed(&geo_client, Some(ip)).await,
-            None => (
+            None if run_deep_intel && !bogon => fetch_ip_geo_detailed(&geo_client, Some(ip)).await,
+            None if !run_deep_intel => (
                 None,
                 SourceOutcome::Disabled,
-                Some("external_intel_disabled".into()),
+                Some(disabled_reason.into()),
             ),
+            None => (None, SourceOutcome::Unsupported, Some("non_public_ip".into())),
         },
         None => (
             None,
@@ -1034,9 +1096,6 @@ pub async fn probe_ai_service_detail_with_options(
             Some("no_measured_service_exit".into()),
         ),
     };
-    let effective_ip = exit_ip.map(String::from);
-    let parsed_ip = effective_ip.as_deref().and_then(|s| IpAddr::from_str(s).ok());
-    let bogon = !parsed_ip.is_some_and(is_public_routable_ip);
 
     let ip_for_net = effective_ip.clone();
     let fallback_asn = parse_asn_number(resolved_geo.as_ref().and_then(|g| g.asn.as_deref()));
@@ -1044,13 +1103,13 @@ pub async fn probe_ai_service_detail_with_options(
 
     let ptr_fut = async {
         match parsed_ip {
-            Some(addr) if !bogon && external_intel_enabled => {
+            Some(addr) if !bogon && run_deep_intel => {
                 doh_lookup_ptr_detailed(&client, addr).await
             }
-            Some(_) if !external_intel_enabled => (
+            Some(_) if !run_deep_intel => (
                 None,
                 SourceOutcome::Disabled,
-                Some("external_intel_disabled".into()),
+                Some(disabled_reason.into()),
             ),
             Some(_) => (None, SourceOutcome::Unsupported, Some("non_public_ip".into())),
             None => (None, SourceOutcome::Unsupported, None),
@@ -1058,7 +1117,7 @@ pub async fn probe_ai_service_detail_with_options(
     };
     let dnsbl_fut = async {
         match parsed_ip {
-            Some(IpAddr::V4(v4)) if !bogon && external_intel_enabled => {
+            Some(IpAddr::V4(v4)) if !bogon && run_deep_intel => {
                 check_all_dnsbl(&client, v4).await
             }
             _ => Vec::new(),
@@ -1066,7 +1125,7 @@ pub async fn probe_ai_service_detail_with_options(
     };
     let rdap_fut = async {
         match ip_for_net.as_deref() {
-            Some(ip_s) if !bogon && external_intel_enabled => {
+            Some(ip_s) if !bogon && run_deep_intel => {
                 probe_rdap_with_client(&rdap_client, ip_s).await.ok()
             }
             _ => None,
@@ -1074,7 +1133,7 @@ pub async fn probe_ai_service_detail_with_options(
     };
     let bgp_fut = async {
         match ip_for_net.as_deref() {
-            Some(ip_s) if !bogon && external_intel_enabled => {
+            Some(ip_s) if !bogon && run_deep_intel => {
                 fetch_ripestat_bgp_topology(&client, ip_s, fallback_asn, fallback_org.as_deref())
                     .await
             }
@@ -1082,7 +1141,7 @@ pub async fn probe_ai_service_detail_with_options(
         }
     };
     let leaks_fut = async {
-        if include_leaks && external_intel_enabled {
+        if include_leaks && run_deep_intel {
             crate::leaks::probe_leaks(proxy_port).await.ok()
         } else {
             None
@@ -1144,13 +1203,13 @@ pub async fn probe_ai_service_detail_with_options(
     let rpki_status = bgp_topology.as_ref().map(|b| b.rpki_status.clone())
         .or_else(|| lookup_failure.map(|s| s.as_str().to_string()));
     let generated_at = Utc::now().to_rfc3339();
-    let tor_entry = dnsbl.iter().find(|d| d.zone.contains("tor"));
+    let tor_entry = dnsbl.iter().find(|d| d.zone == TOR_EXIT_DNSBL_ZONE);
     let expected_host = core_model::probe::service_trace_host(service_id).map(str::to_owned);
-    let rpki_obs = if !external_intel_enabled {
+    let rpki_obs = if !run_deep_intel {
         Some(SourceObservation::status(
             "ripestat_rpki",
             SourceOutcome::Disabled,
-            Some("external_intel_disabled".into()),
+            Some(disabled_reason.into()),
         ))
     } else if effective_ip.is_none() || bogon {
         None
@@ -1197,7 +1256,7 @@ pub async fn probe_ai_service_detail_with_options(
                 .unwrap_or_default(),
             probe_method: if effective_ip.is_none() {
                 "service_detail_no_exit".into()
-            } else if external_intel_enabled {
+            } else if run_deep_intel {
                 "service_detail_deep".into()
             } else {
                 "service_detail_shallow".into()
@@ -1236,11 +1295,11 @@ pub async fn probe_ai_service_detail_with_options(
         },
         dnsbl: if effective_ip.is_none() {
             None
-        } else if !external_intel_enabled {
+        } else if !run_deep_intel {
             Some(SourceObservation::status(
                 "dnsbl",
                 SourceOutcome::Disabled,
-                Some("external_intel_disabled".into()),
+                Some(disabled_reason.into()),
             ))
         } else if bogon {
             Some(SourceObservation::status(
@@ -1281,11 +1340,11 @@ pub async fn probe_ai_service_detail_with_options(
         abuseipdb: None,
         rdap: if effective_ip.is_none() {
             None
-        } else if !external_intel_enabled {
+        } else if !run_deep_intel {
             Some(SourceObservation::status(
                 "rdap",
                 SourceOutcome::Disabled,
-                Some("external_intel_disabled".into()),
+                Some(disabled_reason.into()),
             ))
         } else if bogon {
             Some(SourceObservation::status(
@@ -1545,6 +1604,8 @@ mod tests {
         use serde_json::json;
         let validate = |v| ripe_announcement(&v, "192.0.2.17");
         assert_eq!(validate(json!({"data":{"prefix":null}})), Err(RpkiValidationState::MissingPrefix));
+        assert_eq!(validate(json!({"data":{"prefix":""}})), Err(RpkiValidationState::MissingPrefix));
+        assert_eq!(validate(json!({"data":{"prefix":"  "}})), Err(RpkiValidationState::MissingPrefix));
         for value in [
             json!({"status":"error", "data":{}}),
             json!({"data":{"prefix":"198.51.100.0/24","asns":[64512]}}),
@@ -1554,6 +1615,70 @@ mod tests {
             assert_eq!(validate(value), Err(RpkiValidationState::RequestFailed));
         }
         assert_eq!(validate(json!({"data":{"prefix":"192.0.2.0/24","asns":["AS64512"]}})).unwrap().1, 64512);
+    }
+
+    #[tokio::test]
+    async fn ipv4_mapped_v6_canonicalizes_to_ipv4_and_deferred_reason_is_distinct() {
+        let cached = IpGeoSummary {
+            ip: "1.1.1.1".into(),
+            country: Some("US".into()),
+            country_code: Some("US".into()),
+            region: None,
+            city: None,
+            asn: Some("AS13335".into()),
+            org: Some("Cloudflare".into()),
+            timezone: None,
+            is_hosting: None,
+            is_proxy: None,
+            source: "ipwho.is".into(),
+        };
+        let detail = probe_ai_service_detail_with_mode(
+            "claude",
+            Some("::ffff:1.1.1.1"),
+            Some(&cached),
+            Some("US"),
+            Some("SFO"),
+            None,
+            false,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(detail.exit_ip.as_deref(), Some("1.1.1.1"));
+        assert!(!detail.is_bogon);
+        let ev = detail.exit_evidence.as_ref().unwrap();
+        assert_eq!(ev.target.address_family, AddressFamily::Ipv4);
+        let dnsbl_rec = ev.sources.iter().find(|s| s.source == "dnsbl").unwrap();
+        assert_eq!(dnsbl_rec.outcome, SourceOutcome::Disabled);
+        assert_eq!(dnsbl_rec.reason_code.as_deref(), Some("deferred_to_deep_mode"));
+        // Cached geo matched canonically without hitting external network
+        assert!(detail.geo_sources.iter().any(|g| g.source == "ipwho.is"));
+    }
+
+    #[test]
+    fn tor_exit_dnsbl_zone_matches_dan_me_uk_not_tornevall() {
+        let entries: Vec<DnsblEntry> = DNSBL_SOURCES
+            .iter()
+            .map(|src| DnsblEntry {
+                name: src.name.into(),
+                zone: src.zone.into(),
+                category: src.category.into(),
+                listed: src.zone == TOR_EXIT_DNSBL_ZONE,
+                return_code: (src.zone == TOR_EXIT_DNSBL_ZONE).then(|| "127.0.0.100".into()),
+                latency_ms: 10,
+                error: None,
+            })
+            .collect();
+        let tor_entry = entries
+            .iter()
+            .find(|d| d.zone == TOR_EXIT_DNSBL_ZONE)
+            .expect("TOR_EXIT_DNSBL_ZONE must exist in DNSBL_SOURCES");
+        assert_eq!(tor_entry.name, "Dan.me.uk Tor");
+        assert!(tor_entry.listed);
+        // opm.tornevall.org precedes torexit.dan.me.uk and must not hijack Tor detection
+        let tornevall = entries.iter().find(|d| d.zone == "opm.tornevall.org").unwrap();
+        assert!(!tornevall.listed);
     }
 
     #[tokio::test]

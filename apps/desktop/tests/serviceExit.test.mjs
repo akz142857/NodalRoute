@@ -125,4 +125,35 @@ test("a live address or a successful geo lookup cannot supply a missing reputati
   reputation.prior_risk_unconfirmed = false;
   svc.exit_evidence.stale = true;
   assert.equal(visibleIpScore(svc), null);
+
+  // Confirmed hosting or proxy/Tor penalty stays visible even when deep reputation is deferred.
+  const hostingSvc = {
+    ...sample("192.0.2.5"),
+    breakdown: { ip_purity_score: 80 },
+    exit_evidence: {
+      schema_version: 1,
+      stale: false,
+      target: {
+        kind: "service_host",
+        service_id: "claude",
+        host: "claude.ai",
+        ip: "192.0.2.5",
+        address_family: "ipv4",
+        proves_live_exit: true,
+      },
+      verdict: {
+        network_type: { kind: "hosting", label: "机房 / 数据中心", conflict: false, supporting_sources: ["local_hosting_heuristic"] },
+        proxy_attribute: { vpn_or_proxy: null, tor_exit: null, conflict: false, supporting_sources: [] },
+        reputation: { coverage: { answered_sources: 0 }, has_risk_signal: null },
+      },
+    },
+  };
+  assert.equal(visibleIpScore(hostingSvc), 80);
+  hostingSvc.exit_evidence.verdict.network_type.kind = "unknown";
+  assert.equal(visibleIpScore(hostingSvc), null);
+  hostingSvc.exit_evidence.verdict.proxy_attribute.vpn_or_proxy = true;
+  assert.equal(visibleIpScore(hostingSvc), 80);
+  // Prior unconfirmed risk still hides score until confirmed.
+  hostingSvc.exit_evidence.verdict.reputation.prior_risk_unconfirmed = true;
+  assert.equal(visibleIpScore(hostingSvc), null);
 });

@@ -41,11 +41,20 @@ export function measuredExit(service?: Sample | null) {
 }
 
 // A Trace proves the address, but a successful Trace alone says nothing about reputation.
+// Confirmed hosting/proxy/Tor penalties remain visible even when deep reputation lookups are deferred.
 export function visibleIpScore(service: AiServiceReadiness): number | null {
   if (!measuredExit(service)) return null;
-  const rep = service.exit_evidence?.verdict?.reputation;
+  const verdict = service.exit_evidence?.verdict;
+  const rep = verdict?.reputation;
   if (rep?.prior_risk_unconfirmed && rep.has_risk_signal !== true) return null;
-  if (rep?.has_risk_signal == null || !(rep.coverage?.answered_sources > 0)) return null;
+  const hasAnsweredReputation =
+    rep?.has_risk_signal != null && (rep.coverage?.answered_sources ?? 0) > 0;
+  const hasConfirmedIpPenalty =
+    verdict?.network_type?.kind === "hosting" ||
+    verdict?.network_type?.kind === "conflict" ||
+    verdict?.proxy_attribute?.vpn_or_proxy === true ||
+    verdict?.proxy_attribute?.tor_exit === true;
+  if (!hasAnsweredReputation && !hasConfirmedIpPenalty) return null;
   return service.breakdown?.ip_purity_score ?? null;
 }
 

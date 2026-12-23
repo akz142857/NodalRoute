@@ -632,9 +632,10 @@ export function formatError(err: unknown): string {
     }
     const network = networkErrorSummary(e);
     if (network) return network;
+    const msg = typeof e.message === "string" ? statusLabel(e.message) : String(e.message);
     const rb = e.rolled_back ? tr(" (已自动回滚至上一可用版)") : "";
     const detail = e.detail ? `\n${e.detail}` : "";
-    return `[${e.stage ?? "Error"}] ${e.message}${rb}${detail}`;
+    return `[${e.stage ?? "Error"}] ${msg}${rb}${detail}`;
   }
   return String(err);
 }

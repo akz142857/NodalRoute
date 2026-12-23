@@ -3231,5 +3231,14 @@ export const english = {
   "部署地 {0} 与注册地 {1} 不同（仅作归属说明，不构成漂移）": "Observed location {0} differs from registered {1} (informational only, not drift)",
   "历史证据已过期，仅供参考": "Historical evidence is stale and shown for reference only",
   "上次命中，本次未能确认": "Previously flagged; could not be confirmed this time",
-  "多源结论存在分歧，请核对下方来源": "Sources disagree; review individual sources below"
+  "多源结论存在分歧，请核对下方来源": "Sources disagree; review individual sources below",
+  "国际通用 (ipify IPv4)": "Global (ipify IPv4)",
+  "国际通用 (ipify IPv6)": "Global (ipify IPv6)",
+  "待深度检测": "Pending deep check",
+  "未启用外部情报": "External intel disabled",
+  "含 Tor 出口（DNSBL 待深度检测）": "Tor exit detected (DNSBL pending deep check)",
+  "代理端口尚未就绪，已暂停直连探测。": "Proxy port is not ready; direct probe paused.",
+  "RDAP 响应必须保持在 HTTPS 传输": "RDAP responses must stay on HTTPS.",
+  "存在出口保护或待恢复策略，请通过桌面端验证当前路径。": "Exit protection or pending recovery is active; verify the current path in the desktop app.",
+  "独立探测无法确认直连授权，请指定 --proxy-port 或使用桌面端。": "Standalone probes cannot verify direct-path authorization; pass --proxy-port or use the desktop app."
 } as const;

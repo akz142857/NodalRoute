@@ -494,6 +494,11 @@ async fn run_split_target(
     }
 }
 
+fn validated_public_ip(raw: &str) -> Option<String> {
+    let ip = raw.trim().parse::<std::net::IpAddr>().ok()?.to_canonical();
+    crate::is_public_routable_ip(ip).then(|| ip.to_string())
+}
+
 fn parse_target_body(
     kind: TargetParseKind,
     body: &str,
@@ -507,26 +512,19 @@ fn parse_target_body(
         TargetParseKind::CfTrace => {
             let map = parse_cf_trace_body(body);
             (
-                map.get("ip").cloned(),
+                map.get("ip").and_then(|s| validated_public_ip(s)),
                 map.get("loc").cloned(),
                 map.get("colo").cloned(),
                 None,
             )
         }
-        TargetParseKind::PlainIp => {
-            let trimmed = body.trim();
-            if trimmed.parse::<std::net::IpAddr>().is_ok() {
-                (Some(trimmed.to_string()), None, None, None)
-            } else {
-                (None, None, None, None)
-            }
-        }
+        TargetParseKind::PlainIp => (validated_public_ip(body), None, None, None),
         TargetParseKind::IpipJson => {
             let val = serde_json::from_str::<serde_json::Value>(body).ok();
             let ip = val
                 .as_ref()
                 .and_then(|v| v.pointer("/data/ip").and_then(|x| x.as_str()))
-                .map(|s| s.to_string());
+                .and_then(validated_public_ip);
             let loc = val
                 .as_ref()
                 .and_then(|v| v.pointer("/data/location").and_then(|x| x.as_array()))
@@ -635,6 +633,40 @@ fn comparison_rejects_private_names_and_authority_confusion() {
     assert_eq!(
         comparison_host("2606:4700:4700::1111").unwrap(),
         "[2606:4700:4700::1111]"
+    );
+}
+
+#[test]
+fn parse_target_body_rejects_bogon_fakeip_and_garbage() {
+    assert_eq!(
+        parse_target_body(TargetParseKind::CfTrace, "ip=198.18.0.1\nloc=US\ncolo=SFO\n").0,
+        None
+    );
+    assert_eq!(
+        parse_target_body(TargetParseKind::CfTrace, "ip=::ffff:1.1.1.1\nloc=US\n").0.as_deref(),
+        Some("1.1.1.1")
+    );
+    assert_eq!(parse_target_body(TargetParseKind::PlainIp, "127.0.0.1\n").0, None);
+    assert_eq!(
+        parse_target_body(TargetParseKind::PlainIp, "1.1.1.1\n").0.as_deref(),
+        Some("1.1.1.1")
+    );
+    assert_eq!(
+        parse_target_body(
+            TargetParseKind::IpipJson,
+            r#"{"data":{"ip":"10.0.0.1","location":["Private"]}}"#,
+        )
+        .0,
+        None
+    );
+    assert_eq!(
+        parse_target_body(
+            TargetParseKind::IpipJson,
+            r#"{"data":{"ip":"8.8.8.8","location":["US"]}}"#,
+        )
+        .0
+        .as_deref(),
+        Some("8.8.8.8")
     );
 }
 

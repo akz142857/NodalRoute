@@ -280,7 +280,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
     setSelectedAiService(initialServiceId ?? null);
     if (initialIntelQuery) {
       setSection("intel");
-      setIntelQuery(initialIntelQuery);
+      setIntelQuery(hideIp ? maskNodeName(initialIntelQuery, true) : initialIntelQuery);
       runIpIntel(initialIntelQuery);
     }
   }, [initialSection, initialServiceId, initialIntelQuery, navNonce]);
@@ -1094,9 +1094,13 @@ export const NetworkProbePanel: React.FC<Props> = ({
                             <span className="rounded-full bg-[var(--ds-amber)]/15 px-2 py-0.5 text-[10.5px] font-medium text-[var(--ds-amber)]">
                               {tr("CF 挑战拦截")}
                             </span>
-                          ) : (
+                          ) : svc.endpoints.some((e) => e.reachable) ? (
                             <span className="rounded-full bg-[var(--ds-green)]/14 px-2 py-0.5 text-[10.5px] font-medium text-[var(--ds-green)]">
                               {tr("WAF 放行")}
+                            </span>
+                          ) : (
+                            <span className="rounded-full bg-black/6 px-2 py-0.5 text-[10.5px] font-medium text-[var(--ds-text-secondary)] dark:bg-white/10">
+                              {tr("待确认")}
                             </span>
                           )}
                           {measuredExit(svc) && svc.risk_source_score !== null && (
@@ -1239,7 +1243,9 @@ export const NetworkProbePanel: React.FC<Props> = ({
                               </span>
                             </div>
                             <div className="mono mt-0.5 break-all text-[11px] text-[var(--ds-text-secondary)]">
-                              {maskNodeName(ev.value, hideIp)}
+                              {hideIp && (ev.source === "DoH PTR" || ev.label === "PTR 反向域名")
+                                ? tr("地址已隐藏")
+                                : scrubIpAddresses(maskNodeName(ev.value, hideIp), hideIp)}
                             </div>
                           </div>
                         </div>
@@ -1758,7 +1764,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
                     <div className="rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-surface)]/75 p-2.5">
                       <div className="text-[10.5px] text-[var(--ds-text-secondary)]">{tr("RDAP 网段 / RIR")}</div>
                       <div className="mono mt-0.5 truncate font-medium">
-                        {intelReport.rdap_cidr ?? "-"} {intelReport.rdap_rir ? `(${intelReport.rdap_rir})` : ""}
+                        {intelReport.rdap_cidr ? scrubIpAddresses(intelReport.rdap_cidr, hideIp) : "-"} {intelReport.rdap_rir ? `(${intelReport.rdap_rir})` : ""}
                       </div>
                     </div>
                     <div className="rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-surface)]/75 p-2.5">

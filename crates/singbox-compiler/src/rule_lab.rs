@@ -949,6 +949,7 @@ mod prepared_tests {
         });
         let lab = RuleLabPreview::new(CompilationOutput {
             generated_global: None,
+            isolated_chain_tags: Default::default(),
             compiled_json: doc,
             compiled_pretty: String::new(),
             sha256: String::new(),

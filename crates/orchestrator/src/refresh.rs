@@ -171,12 +171,21 @@ fn check_compiled_change(
     } else {
         policy_route(old) == policy_route(new)
     };
-    check_policy(&old.compiled_json, &new.compiled_json, settings, same_route)
+    check_policy(
+        &old.compiled_json,
+        &new.compiled_json,
+        &old.isolated_chain_tags,
+        &new.isolated_chain_tags,
+        settings,
+        same_route,
+    )
 }
 
 fn check_policy(
     old: &Value,
     new: &Value,
+    old_isolated: &std::collections::BTreeMap<String, String>,
+    new_isolated: &std::collections::BTreeMap<String, String>,
     settings: &AppSettings,
     same_route: bool,
 ) -> RouteResult<()> {
@@ -244,6 +253,11 @@ fn check_policy(
     // Scoped chain preservation (I55): only block when a chain that was active
     // in `old` would be broken by `after`. Unrelated global rules for other
     // profiles must not brick refreshing this profile.
+    for landing in old_isolated.keys() {
+        if !new_isolated.contains_key(landing) {
+            return Err(fail("An enabled proxy chain would be broken"));
+        }
+    }
     for chain in settings.chain_proxies.iter().filter(|c| c.enabled) {
         let was_applied = before.contains_key(chain.transit_tag.as_str())
             && before
@@ -260,13 +274,20 @@ fn check_policy(
             return Err(fail("An enabled proxy chain would be broken"));
         }
     }
+    let old_clones: std::collections::HashSet<&str> =
+        old_isolated.values().map(String::as_str).collect();
+    let new_clones: std::collections::HashSet<&str> =
+        new_isolated.values().map(String::as_str).collect();
     let mut by_server: HashMap<(&str, u64), ServerSlot<'_>> = HashMap::with_capacity(before.len());
     // Track both global TLS floor and per-protocol TLS floor (I55) so a renamed,
     // port-changed node in a mixed subscription cannot silently strip TLS from
     // protocols whose prior nodes all required TLS.
     let mut all_tls = true;
     let mut proto_tls: HashMap<&str, bool> = HashMap::new();
-    for &v in before.values() {
+    for (&name, &v) in &before {
+        if old_clones.contains(name) {
+            continue;
+        }
         if let Some(srv) = v["server"].as_str() {
             let has_tls = v["tls"]["enabled"] == true;
             if !has_tls {
@@ -287,13 +308,16 @@ fn check_policy(
         }
     }
     for (name, ob) in &after {
+        if new_clones.contains(name) {
+            continue;
+        }
         let tls = &ob["tls"];
         if ob["type"] == "socks" && ob.get("tls").is_some() {
             return Err(fail(
                 "Refresh weakens TLS, a proxy chain or routing. Review as a new profile.",
             ));
         }
-        if let Some(prev) = before.get(name) {
+        if let Some(prev) = before.get(name).filter(|_| !old_clones.contains(name)) {
             if weakens_prior(prev, ob) {
                 return Err(fail(
                     "Refresh weakens TLS, a proxy chain or routing. Review as a new profile.",
@@ -561,7 +585,7 @@ impl Orchestrator {
                     Some(&old.compiled_json),
                 )?;
                 let mut scoped = settings;
-                scoped.chain_proxies = scoped.effective_chains(&pid);
+                scoped.chain_proxies = scoped.effective_in_place_chains(&pid);
                 check_compiled_change(&old, &output, &scoped)?;
                 let old = old.compiled_json;
                 Ok(Prepared::Changed {
@@ -985,7 +1009,8 @@ mod tests {
     use serde_json::json;
 
     fn check_change(old: &Value, new: &Value, settings: &AppSettings) -> RouteResult<()> {
-        check_policy(old, new, settings, old["route"] == new["route"])
+        let empty = std::collections::BTreeMap::new();
+        check_policy(old, new, &empty, &empty, settings, old["route"] == new["route"])
     }
 
     #[test]
@@ -1160,5 +1185,69 @@ mod tests {
             {"tag":"socks-1","type":"socks","server":"2.2.2.2","server_port":1080}
         ]});
         assert!(check_change(&old, &downgraded, &settings).is_err());
+    }
+
+    #[test]
+    fn isolated_chain_allows_new_cdn_peer_on_same_host_and_blocks_broken_chain() {
+        let mut settings = AppSettings {
+            ai_core_stability: false,
+            ..Default::default()
+        };
+        settings.sniff.enabled = false;
+        settings.profile_chains.insert(
+            "p1".into(),
+            std::collections::BTreeMap::from([(
+                "US-01".into(),
+                core_model::profile::ScopedChain {
+                    group: "Proxy".into(),
+                    rule: Some(core_model::ChainProxyRule {
+                        id: "chain-US-01".into(),
+                        enabled: true,
+                        landing_tag: "US-01".into(),
+                        transit_tag: "HK-01".into(),
+                    }),
+                    isolated: true,
+                },
+            )]),
+        );
+        let old_raw = json!({"route":{"final":"Proxy"},"outbounds":[
+            {"tag":"Proxy","type":"selector","outbounds":["HK-01","US-01"]},
+            {"tag":"HK-01","type":"vless","server":"hk.example.com","server_port":443,"tls":{"enabled":true}},
+            {"tag":"US-01","type":"vless","server":"cdn.example.com","server_port":443,"tls":{"enabled":true}}
+        ]});
+        let added_cdn_peer = json!({"route":{"final":"Proxy"},"outbounds":[
+            {"tag":"Proxy","type":"selector","outbounds":["HK-01","US-01","US-02"]},
+            {"tag":"HK-01","type":"vless","server":"hk.example.com","server_port":443,"tls":{"enabled":true}},
+            {"tag":"US-01","type":"vless","server":"cdn.example.com","server_port":443,"tls":{"enabled":true}},
+            {"tag":"US-02","type":"vless","server":"cdn.example.com","server_port":443,"tls":{"enabled":true}}
+        ]});
+        let old = singbox_compiler::compile_profile(
+            "p1",
+            &old_raw.to_string(),
+            SourceKind::SingBoxJson,
+            &[],
+            &settings,
+            None,
+            None,
+        )
+        .unwrap();
+        let new = singbox_compiler::compile_profile(
+            "p1",
+            &added_cdn_peer.to_string(),
+            SourceKind::SingBoxJson,
+            &[],
+            &settings,
+            None,
+            Some(&old.compiled_json),
+        )
+        .unwrap();
+        let mut scoped = settings.clone();
+        scoped.chain_proxies = scoped.effective_in_place_chains("p1");
+        check_compiled_change(&old, &new, &scoped).unwrap();
+
+        // Dropping the isolated clone from new must be rejected.
+        let mut broken = new.clone();
+        broken.isolated_chain_tags.clear();
+        assert!(check_compiled_change(&old, &broken, &scoped).is_err());
     }
 }

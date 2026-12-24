@@ -1,6 +1,7 @@
-use core_model::ChainProxyRule;
+use core_model::profile::ScopedChain;
+use core_model::{ChainProxyRule, RouteResult};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 // Each tag has at most one outgoing detour. A shortcut points to a reachable
 // descendant and is safe to follow when looking for a sink. Replacing an
@@ -125,6 +126,185 @@ pub(super) fn apply(outbounds: &mut [Value], rules: &[ChainProxyRule]) {
             ob["detour"] = Value::String(transit.to_string());
         }
     }
+}
+
+pub fn isolated_tag(existing: &HashSet<String>, landing: &str, transit: &str) -> String {
+    let base = format!("{transit} → {landing}");
+    if !existing.contains(&base) {
+        return base;
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{base} ({n})");
+        if !existing.contains(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn matches_landing_template(candidate: &Value, landing: &Value) -> bool {
+    let (Some(c), Some(l)) = (candidate.as_object(), landing.as_object()) else {
+        return false;
+    };
+    let same_key = |k: &String| k == "tag" || k == "detour";
+    c.iter()
+        .filter(|(k, _)| !same_key(k))
+        .all(|(k, v)| l.get(k) == Some(v))
+        && l.iter()
+            .filter(|(k, _)| !same_key(k))
+            .all(|(k, v)| c.get(k) == Some(v))
+}
+
+/// Finds the compiled isolated clone tag for `(group, landing, transit)` inside `doc`.
+pub fn find_isolated_tag(doc: &Value, group: &str, landing: &str, transit: &str) -> Option<String> {
+    let base = format!("{transit} → {landing}");
+    let prefix = format!("{base} (");
+    let landing_ob = node(doc, landing)?;
+    let members = node(doc, group)?["outbounds"].as_array()?;
+    // Clones are always appended last; scanning in reverse avoids matching a
+    // pre-existing user outbound with the same display name and detour.
+    for tag in members.iter().rev().filter_map(Value::as_str) {
+        let matches_name = if tag == base {
+            true
+        } else if let Some(rest) = tag.strip_prefix(&prefix).and_then(|s| s.strip_suffix(')')) {
+            rest.parse::<usize>()
+                .ok()
+                .is_some_and(|n| n >= 2 && n.to_string() == rest)
+        } else {
+            false
+        };
+        if matches_name
+            && tag != landing
+            && node(doc, tag).is_some_and(|ob| {
+                ob["detour"].as_str() == Some(transit)
+                    && !matches!(
+                        ob["type"].as_str(),
+                        None | Some("" | "direct" | "block" | "dns" | "selector" | "urltest")
+                    )
+                    && matches_landing_template(ob, landing_ob)
+            })
+        {
+            return Some(tag.to_owned());
+        }
+    }
+    None
+}
+
+/// Validates that an isolated chain (`transit → landing` cloned into `group`)
+/// is acyclic and references valid outbounds without mutating `landing`.
+pub fn validate_isolated(doc: &Value, landing: &str, transit: &str, group: &str) -> RouteResult<()> {
+    let outbounds = doc["outbounds"]
+        .as_array()
+        .ok_or_else(|| crate::source::invalid("当前配置缺少出站节点"))?;
+    let mut by_tag = HashMap::with_capacity(outbounds.len());
+    for (i, ob) in outbounds.iter().enumerate() {
+        if let Some(tag) = ob.get("tag").and_then(Value::as_str) {
+            by_tag.entry(tag.to_owned()).or_insert(i);
+        }
+    }
+    for tag in [landing, transit, group] {
+        if tag.is_empty() || tag.trim() != tag || !by_tag.contains_key(tag) {
+            return Err(crate::source::invalid("当前配置中缺少节点或策略组，请刷新后重试"));
+        }
+    }
+    if landing == transit {
+        return Err(crate::source::invalid("中转节点和落地节点不能相同"));
+    }
+    let landing_idx = by_tag[landing];
+    let transit_idx = by_tag[transit];
+    let group_idx = by_tag[group];
+    let landing_ty = outbounds[landing_idx].get("type").and_then(Value::as_str);
+    if matches!(
+        landing_ty,
+        None | Some("" | "direct" | "block" | "dns" | "selector" | "urltest")
+    ) {
+        return Err(crate::source::invalid("落地必须是独立代理节点"));
+    }
+    if crate::source::pending_pin(&outbounds[landing_idx]).is_some() {
+        return Err(crate::source::invalid(
+            "该落地节点启用了证书固定，暂不支持作为链式代理落地节点",
+        ));
+    }
+    if outbounds[landing_idx]
+        .get("domain_resolver")
+        .and_then(Value::as_str)
+        == Some("nodalroute-internal-dns")
+    {
+        return Err(crate::source::invalid(
+            "该落地节点绑定了内网 DNS 解析，暂不支持作为链式代理落地节点",
+        ));
+    }
+    let transit_ty = outbounds[transit_idx].get("type").and_then(Value::as_str);
+    if transit == "direct" || matches!(transit_ty, None | Some("" | "direct" | "block" | "dns")) {
+        return Err(crate::source::invalid("中转节点类型不受支持"));
+    }
+    if outbounds[group_idx].get("type").and_then(Value::as_str) != Some("selector") {
+        return Err(crate::source::invalid("目标策略组必须是可手动切换的选择组"));
+    }
+    if reaches_node(outbounds, &by_tag, transit_idx, group_idx) {
+        return Err(crate::source::invalid("中转节点与目标策略组形成循环，请更换节点或策略组"));
+    }
+    Ok(())
+}
+
+/// Applies all enabled `isolated == true` profile chains by cloning each landing
+/// outbound with `detour = transit_tag` and appending it only to `entry.group`.
+/// Returns a deterministic map of `landing_tag -> cloned_tag`.
+pub(super) fn apply_isolated(
+    doc: &mut Value,
+    local: &BTreeMap<String, ScopedChain>,
+) -> RouteResult<BTreeMap<String, String>> {
+    let mut created = BTreeMap::new();
+    let has_any = local
+        .values()
+        .any(|e| e.isolated && e.rule.as_ref().is_some_and(|r| r.enabled));
+    if !has_any {
+        return Ok(created);
+    }
+    let mut existing: HashSet<String> = ["outbounds", "endpoints"]
+        .into_iter()
+        .flat_map(|k| doc[k].as_array().into_iter().flatten())
+        .filter_map(|ob| ob.get("tag").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    for (landing_key, entry) in local {
+        if !entry.isolated {
+            continue;
+        }
+        let Some(rule) = entry.rule.as_ref().filter(|r| r.enabled) else {
+            continue;
+        };
+        if rule.landing_tag != *landing_key {
+            return Err(crate::source::invalid("链式代理规则与落地节点不匹配"));
+        }
+        validate_isolated(doc, &rule.landing_tag, &rule.transit_tag, &entry.group)?;
+        let clone_tag = isolated_tag(&existing, &rule.landing_tag, &rule.transit_tag);
+        existing.insert(clone_tag.clone());
+        let outbounds = doc["outbounds"]
+            .as_array_mut()
+            .ok_or_else(|| crate::source::invalid("当前配置缺少出站节点"))?;
+        let mut cloned = outbounds
+            .iter()
+            .find(|ob| ob.get("tag").and_then(Value::as_str) == Some(rule.landing_tag.as_str()))
+            .cloned()
+            .ok_or_else(|| crate::source::invalid("当前配置中缺少落地节点"))?;
+        cloned["tag"] = Value::String(clone_tag.clone());
+        cloned["detour"] = Value::String(rule.transit_tag.clone());
+        outbounds.push(cloned);
+        let group_ob = outbounds
+            .iter_mut()
+            .find(|ob| ob.get("tag").and_then(Value::as_str) == Some(entry.group.as_str()))
+            .ok_or_else(|| crate::source::invalid("当前配置中缺少目标策略组"))?;
+        let members = group_ob
+            .get_mut("outbounds")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| crate::source::invalid("目标策略组缺少成员列表"))?;
+        if !members.iter().any(|m| m.as_str() == Some(clone_tag.as_str())) {
+            members.push(Value::String(clone_tag.clone()));
+        }
+        created.insert(rule.landing_tag.clone(), clone_tag);
+    }
+    Ok(created)
 }
 
 pub(super) fn check_result(doc: &Value, rules: &[ChainProxyRule], warnings: &mut Vec<String>) {

@@ -129,6 +129,10 @@ pub struct CompilationOutput {
     /// compilation. Never take this provenance from a profile or IPC input.
     #[serde(skip)]
     pub generated_global: Option<(usize, String)>,
+    /// Exact `landing_tag -> clone_tag` mapping for isolated chains emitted by
+    /// this compilation. Never inferred from outbound display names.
+    #[serde(skip)]
+    pub isolated_chain_tags: std::collections::BTreeMap<String, String>,
     pub compiled_json: serde_json::Value,
     pub compiled_pretty: String,
     pub sha256: String,
@@ -363,6 +367,10 @@ pub fn default_system_proxy_bypass() -> Vec<String> {
 pub struct ScopedChain {
     pub group: String,
     pub rule: Option<ChainProxyRule>,
+    /// When true, compiles as a cloned outbound (`detour = transit_tag`) added
+    /// exclusively to `group`, leaving the original `landing_tag` untouched.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub isolated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -569,5 +577,23 @@ impl AppSettings {
         };
         self.chain_proxies.iter().filter(|r| !local.contains_key(r.landing_tag.trim()))
             .cloned().chain(local.values().filter_map(|c| c.rule.clone())).collect()
+    }
+
+    /// In-place chains that mutate `landing_tag.detour` directly (excludes isolated clones).
+    pub fn effective_in_place_chains(&self, profile: &str) -> Vec<ChainProxyRule> {
+        let Some(local) = self.profile_chains.get(profile) else {
+            return self.chain_proxies.clone();
+        };
+        self.chain_proxies
+            .iter()
+            .filter(|r| !local.contains_key(r.landing_tag.trim()))
+            .cloned()
+            .chain(
+                local
+                    .values()
+                    .filter(|c| !c.isolated)
+                    .filter_map(|c| c.rule.clone()),
+            )
+            .collect()
     }
 }

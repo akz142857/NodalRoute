@@ -617,6 +617,7 @@ impl Orchestrator {
             let base_sha = hex::encode(Sha256::digest(base_pretty.as_bytes()));
             let base_out = CompilationOutput {
                 generated_global: None,
+                isolated_chain_tags: Default::default(),
                 compiled_json: doc,
                 compiled_pretty: base_pretty,
                 sha256: base_sha,

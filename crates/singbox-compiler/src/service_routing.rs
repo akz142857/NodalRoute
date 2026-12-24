@@ -34,7 +34,7 @@ pub fn is_service_outbound_tag(tag: &str) -> bool {
 // The prefix is reserved when compiling new bindings. Legacy subscriptions
 // may already use it. Only the complete compiler format marks a private alias
 // during recovery or projection, and never grants authority to adopt a plan.
-pub(crate) fn is_generated_alias(tag: &str) -> bool {
+pub fn is_generated_alias(tag: &str) -> bool {
     let Some((slug, suffix)) = tag
         .strip_prefix(SERVICE_OUTBOUND_PREFIX)
         .and_then(|s| s.rsplit_once('_'))
@@ -1043,16 +1043,9 @@ pub fn source_settings_conflict(
         return Some("来源订阅有本机证书固定要求，不能跨订阅借用。".into());
     }
     if settings
-        .chain_proxies
+        .effective_in_place_chains(profile_id)
         .iter()
-        .chain(
-            settings
-                .profile_chains
-                .get(profile_id)
-                .into_iter()
-                .flat_map(|groups| groups.values().filter_map(|entry| entry.rule.as_ref())),
-        )
-        .any(|chain| chain.enabled && chain.landing_tag == tag)
+        .any(|chain| chain.enabled && chain.landing_tag.trim() == tag)
     {
         return Some("节点已有前置中转，不能拆链借用。".into());
     }
@@ -1549,6 +1542,7 @@ fn apply_service_routes_inner(
     Ok(ServiceRouteCompilation {
         output: CompilationOutput {
             generated_global,
+            isolated_chain_tags: base.isolated_chain_tags.clone(),
             compiled_json: doc,
             compiled_pretty,
             sha256,

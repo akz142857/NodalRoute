@@ -1,43 +1,79 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, RefreshCw } from "lucide-react";
 import { api, formatError, maskNodeName } from "../api";
-import { chainChoices, chainNodes, chainScope, isGroup, reachable, type ChainAction, type ChainChange, type ChainPreview } from "../chain";
-import { tr } from "../interface";
+import { scrubIpAddresses } from "../ipPrivacy";
+import {
+  chainChoices,
+  chainNodes,
+  chainScope,
+  isolatedChainScope,
+  isGroup,
+  type ChainAction,
+  type ChainChange,
+  type ChainPreview,
+  type ChainRuleItem,
+} from "../chain";
+import { tr, useLanguage } from "../interface";
 import type { RuntimeSnapshot } from "../types";
 import { ConfirmSheet } from "./ConfirmSheet";
 import { Group, Row } from "./settings/Controls";
 import "./settings/settings.css";
 
-function resultText(status: string) {
-  const messages: Record<string, string> = {
-    draft: tr("草稿保存在本机，启动时不会自动应用。"),
-    pending: tr("规则已保存。下次启动后请手动选择目标组并复测。"),
-    removed: tr("已删除当前订阅的规则。"),
-    tun_pending: tr("规则已保存。请重新开启 TUN 并检查目标组。"),
-    verified: tr("新连接经过目标组和落地，目标与对照均有响应。出口 IP 未确认。"),
-    verified_after_error: tr("写入返回异常，回读和新连接已确认目标线路。出口 IP 未确认。"),
-    unverified: tr("已回读选择，未能验证新连接或独立对照。请检查网络活动。"),
-    http_only: tr("已观察到目标线路和 HTTP 响应，服务可用性与出口 IP 未确认。"),
-    updated: tr("规则已更新，已核对策略组选择。"),
-    rolled_back: tr("目标复测失败，已恢复原规则并回读原选择。"),
-    reload_restored: tr("重载失败，已恢复原配置和选择。"),
-    reload_unknown: tr("重载未完成，请检查内核和当前规则。"),
-    reload_mismatch: tr("重载后的组选择已变化，已停止切换。"),
-    write_failed: tr("未切换到落地，请检查内核连接。"),
-    write_unknown: tr("写入结果不明，已停止重试。请核对当前选择。"),
-    read_failed: tr("无法回读，请检查内核连接并刷新。"),
-    mismatch: tr("回读与预期不符，已停止写入，请核对当前选择。"),
-    rollback_failed: tr("无法确认回滚结果，请核对规则和当前选择。"),
-    superseded: tr("线路或网络已变化，已停止自动回滚，保留当前选择。"),
-    acknowledged: tr("已保留当前状态。"),
+function resultInfo(status: string): { text: string; tone: "ok" | "warn" | "error" } {
+  const messages: Record<string, { text: string; tone: "ok" | "warn" | "error" }> = {
+    draft: { text: tr("草稿保存在本机，启动时不会自动应用。"), tone: "warn" },
+    pending: { text: tr("链式代理规则已保存，启动内核后即可生效。"), tone: "ok" },
+    removed: { text: tr("已删除该链式代理规则，原节点不受影响。"), tone: "ok" },
+    tun_pending: { text: tr("链式代理规则已保存，请重新开启 TUN 使其生效。"), tone: "warn" },
+    verified: {
+      text: tr("链式代理已生效并验证通过，目标流量已确认经由新链路。"),
+      tone: "ok",
+    },
+    verified_after_error: {
+      text: tr("链式代理已生效并验证通过（写入曾短暂超时，回读与新连接均已确认）。"),
+      tone: "ok",
+    },
+    unverified: {
+      text: tr("链式代理已应用并切换到目标策略组。当前组未匹配自动公网对照，可在「网络检测」核对出口。"),
+      tone: "ok",
+    },
+    http_only: {
+      text: tr("链式代理已生效并观测到目标链路，但测试站点返回了非 200 状态或人机验证。"),
+      tone: "warn",
+    },
+    updated: { text: tr("规则状态已更新，策略组已同步核对。"), tone: "ok" },
+    rolled_back: { text: tr("目标链路复测失败，已自动恢复原规则和原选择。"), tone: "error" },
+    reload_restored: { text: tr("重载内核失败，已自动恢复原配置和选择。"), tone: "error" },
+    reload_unknown: { text: tr("重载未完成，请检查内核状态与下方规则。"), tone: "error" },
+    reload_mismatch: { text: tr("重载后的策略组选择已变化，已停止自动切换。"), tone: "warn" },
+    write_failed: { text: tr("未能切换到链式节点，请检查内核连接。"), tone: "error" },
+    write_unknown: { text: tr("切换结果不明，已停止重试，请核对当前选择。"), tone: "warn" },
+    read_failed: { text: tr("无法回读策略组状态，请检查内核连接并刷新。"), tone: "error" },
+    mismatch: { text: tr("回读结果与预期不符，请核对当前策略组选择。"), tone: "warn" },
+    rollback_failed: { text: tr("无法确认回滚结果，请核对规则和当前选择。"), tone: "error" },
+    superseded: { text: tr("线路或网络已变化，已停止自动回滚并保留当前选择。"), tone: "warn" },
+    acknowledged: { text: tr("已确认并保留当前状态。"), tone: "ok" },
   };
-  return messages[status] ?? tr("无法检查当前配置");
+  return messages[status] ?? { text: tr("无法检查当前配置"), tone: "error" };
 }
 
-export function ChainEditor({profileId, onApplied, title, hideIp}: {
+function consumerLabel(tag: string, display: (t: string) => string) {
+  if (tag === "dns") return tr("远程 DNS 解析");
+  if (tag === "rule_set") return tr("规则集下载");
+  if (tag === "GLOBAL") return tr("全局模式");
+  if (tag === "独立路由或默认出口") return tr("默认路由");
+  return display(tag);
+}
+
+export function ChainEditor({ profileId, onApplied, title, hideIp, active = true, revision }: {
   hideIp: boolean;
-  profileId?: string | null; title?: string; onApplied?: (snapshot: RuntimeSnapshot) => void;
+  profileId?: string | null;
+  title?: string;
+  active?: boolean;
+  revision?: number;
+  onApplied?: (snapshot: RuntimeSnapshot) => void;
 }) {
+  const language = useLanguage();
   const [preview, setPreview] = useState<ChainPreview | null>(null);
   const [transit, setTransit] = useState("");
   const [landing, setLanding] = useState("");
@@ -45,14 +81,21 @@ export function ChainEditor({profileId, onApplied, title, hideIp}: {
   const [confirm, setConfirm] = useState<ChainChange | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [result, setResult] = useState("");
+  const [feedback, setFeedback] = useState<{ text: string; tone: "ok" | "warn" | "error" } | null>(null);
   const generation = useRef(0);
-  function choose(exit: string, relay: string) {
+  const mountedRef = useRef(false);
+  const busyRef = useRef(false);
+  const confirmRef = useRef<ChainChange | null>(null);
+  busyRef.current = busy;
+  confirmRef.current = confirm;
+
+  function choose(exit: string, relay: string, nextGroup?: string) {
     setLanding(exit);
     setTransit(relay);
-    setTarget("");
-    setResult("");
+    if (nextGroup !== undefined) setTarget(nextGroup);
+    setFeedback(null);
   }
+
   async function refresh(initial = false) {
     if (!profileId) return;
     const seq = ++generation.current;
@@ -62,7 +105,9 @@ export function ChainEditor({profileId, onApplied, title, hideIp}: {
       const data = await api.chainPreview(profileId);
       if (seq !== generation.current) return;
       setPreview(data);
-      if (initial && data.draft) choose(data.draft.landing, data.draft.transit);
+      if (initial && data.draft) {
+        choose(data.draft.landing, data.draft.transit, "");
+      }
     } catch (reason) {
       if (seq === generation.current) {
         setPreview(null);
@@ -72,10 +117,20 @@ export function ChainEditor({profileId, onApplied, title, hideIp}: {
       if (seq === generation.current) setBusy(false);
     }
   }
+
   useEffect(() => {
-    void refresh(true);
+    mountedRef.current = false;
+    void refresh(true).finally(() => {
+      mountedRef.current = true;
+    });
     return () => { generation.current++; };
   }, [profileId]);
+
+  useEffect(() => {
+    if (!mountedRef.current || !active || !profileId) return;
+    if (busyRef.current || confirmRef.current) return;
+    void refresh(false);
+  }, [active, revision]);
 
   const nodes = useMemo(() => chainNodes(preview ?? {}), [preview]);
   // Distinguish two masked nodes on the same subnet without changing their IPC tags.
@@ -90,125 +145,519 @@ export function ChainEditor({profileId, onApplied, title, hideIp}: {
     return labels;
   }, [hideIp, nodes]);
   const display = (tag: string) => names.get(tag) ?? maskNodeName(tag, hideIp);
+
   const choices = useMemo(() => chainChoices(nodes, new Map(), []), [nodes]);
-  const { exits, relays, forward, reverse } = choices;
-  const blockedExits = reachable(forward, transit), blockedRelays = reachable(reverse, landing);
-  const { group, groups, conflicts } = chainScope(nodes, choices, landing, transit, target);
-  const valid = exits.some(n => n.tag === landing) && relays.some(n => n.tag === transit) && !blockedExits.has(landing);
-  const saved = preview?.rules.find(r => r.landing_tag === landing && r.transit_tag === transit);
+  const { exits, relays } = choices;
+  const scope = useMemo(
+    () => isolatedChainScope(nodes, choices, landing, transit, target),
+    [nodes, choices, landing, transit, target],
+  );
+  const { groups, group, groupConsumers, hasAnySelector, cycleBlocked } = scope;
+
+  const pairValid =
+    !!transit &&
+    !!landing &&
+    transit !== landing &&
+    relays.some(n => n.tag === transit) &&
+    exits.some(n => n.tag === landing);
   const recovery = preview?.recovery;
-  const scopeBlocked = !group || conflicts.length > 0;
-  const otherRefs = chainScope(nodes, choices, landing, "", group).conflicts;
   const locked = busy || !!recovery || !!preview?.repair_only;
-  const removable = new Set(preview?.offline_removals);
-  const hint = !profileId ? tr("请先选择订阅配置") : !preview ? (error ? "" : tr("正在检查当前配置…"))
-    : preview.repair_only ? tr("已保存的链路无法编译。请先停止内核和 TUN，在下方删除失效规则，或恢复原节点。")
-    : !exits.length || relays.length < 2 ? tr("当前配置没有可搭配的节点")
-    : (landing && !nodes.has(landing)) || (transit && !nodes.has(transit)) ? tr("当前配置中缺少节点，请核对名称")
-    : (landing && transit && !valid) || (transit && exits.every(n => blockedExits.has(n.tag))) || (landing && relays.every(n => blockedRelays.has(n.tag)))
-      ? tr("没有可搭配的节点，请更换选择以避免循环。")
-    : !valid ? "" : !groups.length ? tr("没有包含该落地的选择组，只能保存草稿。")
-    : !group ? tr("请选择目标策略组。未选择时只保存草稿。")
-    : conflicts.length ? tr("还会影响 {0}。请拆分独立落地或取消。", conflicts.map(v => v === "独立路由或默认出口" ? tr("独立路由或默认出口") : display(v)).join("、"))
-    : preview.running ? tr("当前选择为 {0}。应用时只切换 {1}。", display(preview.selections[group] ?? "—"), display(group))
-    : preview.tun ? tr("保存后请重新开启 TUN。") : tr("内核未运行，保存后待应用。");
+  const canApply = !locked && pairValid && !!group;
+  const removable = useMemo(() => new Set(preview?.offline_removals ?? []), [preview]);
+
+  const listSep = language === "en" ? ", " : "、";
+  const formatConsumers = (consumers: string[]) =>
+    consumers.map(tag => consumerLabel(tag, display)).join(listSep);
+
+  const consumersText = useMemo(
+    () => formatConsumers(groupConsumers),
+    [groupConsumers, names, hideIp, language],
+  );
+
+  const inPlaceConflicts = (r: ChainRuleItem) =>
+    chainScope(nodes, choices, r.landing_tag, "", r.group ?? "").conflicts;
+
+  const missingSelection =
+    (!!transit && !relays.some(n => n.tag === transit)) ||
+    (!!landing && !exits.some(n => n.tag === landing));
+
+  const guidance = !profileId
+    ? tr("请先在左侧或顶部选择一个订阅配置。")
+    : !preview
+      ? (error ? "" : tr("正在读取当前订阅节点…"))
+      : preview.repair_only
+        ? tr("已保存的链式规则无法编译。请先停止内核和 TUN，在下方删除失效规则，或恢复原节点。")
+        : !exits.length || relays.length < 2
+          ? tr("当前订阅至少需要 2 个代理节点才能组合链式代理。")
+          : !hasAnySelector
+            ? tr("当前订阅缺少可切换的策略组（selector），无法挂载链式节点。")
+            : cycleBlocked
+              ? tr("所选中转节点会与策略组形成循环，请更换中转节点。")
+              : missingSelection
+                ? tr("当前配置中缺少节点，请核对名称")
+                : !transit && !landing
+                  ? tr("依次选择中转节点和落地节点，系统会在所选策略组中创建独立链式节点。")
+                  : !transit
+                    ? tr("请选择第 1 步的中转节点。")
+                    : !landing
+                      ? tr("请选择第 2 步的落地节点。")
+                      : transit === landing
+                        ? tr("中转节点和落地节点不能相同，请重新选择。")
+                        : !group
+                          ? tr("请选择第 3 步的生效策略组，然后点击右侧按钮应用。")
+                          : "";
 
   async function submit(change: ChainChange) {
     const seq = generation.current;
     setBusy(true);
-    setResult("");
+    setFeedback(null);
     setError("");
     try {
       const response = await api.changeChain(change);
       if (seq !== generation.current) return;
       const v = response.verification;
-      setResult(resultText(response.status) + (v?.host ? " " + tr("{0} · HTTP {1} · 对照 {2}", v.host, v.http ?? "—", v.control_http ?? "—") : ""));
+      const info = resultInfo(response.status);
+      const detail = v?.host
+        ? " " + tr("（{0} · HTTP {1} · 对照 {2}）", v.host, v.http ?? "—", v.control_http ?? "—")
+        : "";
+      setFeedback({ text: info.text + detail, tone: info.tone });
       if (change.action !== "draft") await onApplied?.(response.snapshot);
     } catch (reason) {
-      if (seq === generation.current) setResult(formatError(reason));
+      if (seq === generation.current) setFeedback({ text: formatError(reason), tone: "error" });
     } finally {
       if (seq === generation.current) await refresh();
     }
   }
-  function prepare(action: ChainAction) {
-    if (!profileId || !preview || busy) return;
-    const change = { profile: profileId, version: preview.version, action, landing, transit, group };
-    if (action === "draft") void submit(change);
-    else setConfirm(change);
-  }
-  const label = (action: ChainAction) => action === "acknowledge" ? tr("保留当前状态")
-    : action === "remove" ? tr("删除") : action === "disable" ? tr("停用规则")
-    : preview?.running ? tr("应用并复测") : tr("保存规则");
 
-  return <div className="min-w-0 space-y-3 text-[13px]">
-    <Group title={title ?? tr("链式代理")} note={tr("流量先经中转节点，再从落地节点访问网站。")}>
-      {recovery && <Row title={tr("上次操作尚未核实")} hint={
-        (recovery.profile === profileId ? "" : tr("请切换到订阅「{0}」核对恢复记录。", display(recovery.profile_name ?? recovery.profile))) + tr("{0} · 原选择 {1} · 预期 {2} · 当前 {3} · {4}",
-        display(recovery.group) + " → " + display(recovery.landing), display(recovery.previous), display(recovery.expected), display(recovery.current ?? "—"),
-        recovery.state === "before" ? tr("原规则") : recovery.state === "after" ? tr("新规则") : tr("规则已变化"))}>
-        <button disabled={busy || recovery.profile !== profileId} className="pref-button" onClick={() => prepare("acknowledge")}>{label("acknowledge")}</button>
-      </Row>}
-      <div className="pref-commands pref-chain">
-        <label className="min-w-0 flex-1">
-          <span className="mb-1.5 block text-[11px] text-[var(--ds-text-secondary)]">{tr("中转节点")}</span>
-          <select className="pref-field w-full truncate" aria-label={tr("中转节点")} value={transit}
-            disabled={locked || !relays.length} onChange={e => choose(landing, e.target.value)}>
-            <option value="">{tr("选择中转节点")}</option>
-            {relays.map(n => <option key={n.tag} value={n.tag} disabled={blockedRelays.has(n.tag)}>
-              {isGroup(n) ? tr("{0}（策略组）", display(n.tag)) : display(n.tag)}
-            </option>)}
-          </select>
-        </label>
-        <ArrowRight aria-hidden className="h-[29px] w-4 shrink-0 text-[var(--ds-text-secondary)]" />
-        <label className="min-w-0 flex-1">
-          <span className="mb-1.5 block text-[11px] text-[var(--ds-text-secondary)]">{tr("落地节点")}</span>
-          <select className="pref-field w-full truncate" aria-label={tr("落地节点")} value={landing}
-            disabled={locked || !exits.length} onChange={e => choose(e.target.value, transit)}>
-            <option value="">{tr("选择落地节点")}</option>
-            {exits.map(n => <option key={n.tag} value={n.tag} disabled={blockedExits.has(n.tag)}>{display(n.tag)}</option>)}
-          </select>
-        </label>
-        <button className="pref-button" disabled={busy || !profileId} onClick={() => {setResult(""); void refresh();}}
-          aria-label={tr("刷新")} title={tr("刷新")}><RefreshCw className="size-3.5" /></button>
-      </div>
-      {(valid || hint || result || error) && <div className="pref-commands">
-        {valid && groups.length > 0 && <select className="pref-field flex-1 truncate" aria-label={tr("目标策略组")} value={group}
-          disabled={locked} onChange={e => {setTarget(e.target.value); setResult("");}}>
-          <option value="">{tr("目标策略组")}</option>
-          {groups.map(n => <option key={n.tag} value={n.tag}>{display(n.tag)}</option>)}
-        </select>}
-        {valid && !recovery && !preview?.repair_only && <>
-          {saved && group && !otherRefs.length && !removable.has(saved.landing_tag) && <>
-            <button className="pref-button" disabled={busy} onClick={() => prepare("remove")}>{tr("删除")}</button>
-            {saved.enabled && <button className="pref-button" disabled={busy} onClick={() => prepare("disable")}>{tr("停用规则")}</button>}
-          </>}
-          <button className="pref-button" disabled={busy} onClick={() => prepare(scopeBlocked ? "draft" : "apply")}>
-            {scopeBlocked ? tr("保存草稿") : label("apply")}</button>
-        </>}
-        {hint && <p className="pref-hint w-full">{hint}</p>}
-        {result && <p className="w-full break-words" role="status">{maskNodeName(result, hideIp)}</p>}
-        {error && <p role="alert" className="w-full break-words text-[var(--ds-red)]">{maskNodeName(error, hideIp)}</p>}
-      </div>}
-    </Group>
-    {!!preview?.rules.length && <Group title={tr("转发规则")}>
-      {preview.rules.map(r => <Row key={r.id} title={display(r.transit_tag) + " → " + display(r.landing_tag)}
-        hint={preview.repair_only ? tr("未写入当前配置，请检查节点类型、循环引用和覆写规则") : !r.enabled ? tr("已停用") : !nodes.has(r.landing_tag) || !nodes.has(r.transit_tag) ? tr("当前配置中缺少节点，请核对名称")
-          : nodes.get(r.landing_tag)?.detour === r.transit_tag ? tr("已写入配置预览，启动或重载内核后使用")
-          : tr("未写入当前配置，请检查节点类型、循环引用和覆写规则")}>
-        {removable.has(r.landing_tag) ?
-          <button className="pref-button" disabled={busy} onClick={() => profileId && setConfirm({
-            profile: profileId, version: preview.version, action: "remove", group: "",
-            landing: r.landing_tag, transit: r.transit_tag,
-          })}>{tr("删除")}</button>
-          : !preview.repair_only && <button className="pref-button" disabled={locked} onClick={() => choose(r.landing_tag, r.transit_tag)}>{tr("检查规则")}</button>}
-      </Row>)}
-    </Group>}
-    {confirm && <ConfirmSheet title={label(confirm.action)} action={label(confirm.action)}
-      destructive={confirm.action === "remove"} onCancel={() => setConfirm(null)} onConfirm={() => submit(confirm)}
-      message={confirm.action === "acknowledge" ? tr("请先核对当前规则和节点。确认后清除本次恢复记录，不会重新写入或切组。")
-        : confirm.action === "remove" && !confirm.group ? tr("仅删除当前订阅的规则 {0} → {1}，不会启动内核。", display(confirm.transit), display(confirm.landing))
-        : tr("仅当前订阅 · {0} · {1} → {2}。", display(confirm.group), display(confirm.transit), display(confirm.landing))
-          + (preview?.running ? tr("重载可能断开所有现有连接。") + (confirm.action === "apply" ? tr("将通过内核向匹配的服务和 Cloudflare 发起一次检测。") : "")
-            : preview?.tun ? tr("保存后请重新开启 TUN。") : tr("内核未运行，保存后待应用。"))} />}
-  </div>;
+  function prepare(change: Omit<ChainChange, "profile" | "version">) {
+    if (!profileId || !preview || busy) return;
+    const full: ChainChange = { profile: profileId, version: preview.version, ...change };
+    if (full.action === "draft") void submit(full);
+    else setConfirm(full);
+  }
+
+  function ruleBadge(r: ChainRuleItem) {
+    if (preview?.repair_only || !nodes.has(r.landing_tag) || !nodes.has(r.transit_tag)) {
+      return { text: tr("配置已失效"), cls: "bg-[var(--ds-red)]/14 text-[var(--ds-red)]" };
+    }
+    if (!r.enabled) {
+      return { text: tr("已停用"), cls: "bg-[var(--ds-text-secondary)]/14 text-[var(--ds-text-secondary)]" };
+    }
+    if (preview?.running && r.active_in_group) {
+      return { text: tr("生效中"), cls: "bg-[var(--ds-green)]/14 text-[var(--ds-green)]" };
+    }
+    if (r.active_in_config && preview?.running) {
+      return { text: tr("已就绪 · 未选中"), cls: "bg-[var(--ds-amber)]/14 text-[var(--ds-amber)]" };
+    }
+    if (r.active_in_config) {
+      return { text: tr("待启动生效"), cls: "bg-[var(--ds-accent)]/14 text-[var(--ds-accent)]" };
+    }
+    return { text: tr("未生效"), cls: "bg-[var(--ds-amber)]/14 text-[var(--ds-amber)]" };
+  }
+
+  const actionTitle = (action: ChainAction) =>
+    action === "acknowledge" ? tr("保留当前状态")
+      : action === "remove" ? tr("删除链式代理")
+      : action === "disable" ? tr("停用链式代理")
+      : preview?.running ? tr("应用链式代理") : tr("保存链式代理");
+
+  const confirmMessage = (c: ChainChange) => {
+    if (c.action === "acknowledge") {
+      return tr("请先核对当前规则和节点。确认后清除本次恢复记录，不会重新写入或切组。");
+    }
+    if (c.action === "remove") {
+      return tr("确定删除链式代理「{0} → {1}」？原节点不受影响。", display(c.transit), display(c.landing))
+        + (preview?.running ? tr("重载内核可能短暂断开现有连接。") : "");
+    }
+    if (c.action === "disable") {
+      return tr("确定停用链式代理「{0} → {1}」？停用后可在下方随时重新启用。", display(c.transit), display(c.landing))
+        + (preview?.running ? tr("重载内核可能短暂断开现有连接。") : "");
+    }
+    const base = c.isolated
+      ? tr("将在策略组「{0}」中创建并切换到独立链式节点「{1} → {2}」，原节点及其他策略组不受影响。",
+          display(c.group), display(c.transit), display(c.landing))
+      : tr("仅当前订阅 · {0} · {1} → {2}。", display(c.group), display(c.transit), display(c.landing));
+    const actionConsumers = c.isolated
+      ? isolatedChainScope(nodes, choices, c.landing, c.transit, c.group).groupConsumers
+      : [];
+    const sharedNote = c.isolated && actionConsumers.length > 0
+      ? tr("注意：「{0}」同时承载 {1}。", display(c.group), formatConsumers(actionConsumers))
+      : "";
+    const runtimeNote = preview?.running
+      ? tr("应用时会重载内核（可能短暂断开现有连接），并自动核对策略组切换结果。")
+      : preview?.tun
+        ? tr("保存后请重新开启 TUN 使其生效。")
+        : tr("当前内核未运行，保存后将在下次启动时生效。");
+    return base + sharedNote + runtimeNote;
+  };
+
+  return (
+    <div className="min-w-0 space-y-3 text-[13px]">
+      <Group
+        title={title ?? tr("链式代理")}
+        note={tr("流量路径：本机 → 中转节点 → 落地节点 → 目标网站。网站看到的是落地节点的出口 IP，多一跳可能增加延迟。")}
+      >
+        {recovery && (
+          <Row
+            title={tr("上次操作尚未核实")}
+            hint={
+              (recovery.profile === profileId
+                ? ""
+                : tr("请切换到订阅「{0}」核对恢复记录。", display(recovery.profile_name ?? recovery.profile)))
+              + tr(
+                "{0} · 原选择 {1} · 预期 {2} · 当前 {3} · {4}",
+                display(recovery.group) + " → " + display(recovery.landing),
+                display(recovery.previous),
+                display(recovery.expected),
+                display(recovery.current ?? "—"),
+                recovery.state === "before" ? tr("原规则") : recovery.state === "after" ? tr("新规则") : tr("规则已变化"),
+              )
+            }
+          >
+            <button
+              type="button"
+              disabled={busy || recovery.profile !== profileId}
+              className="pref-button"
+              onClick={() => prepare({ action: "acknowledge", landing, transit, group })}
+            >
+              {tr("保留当前状态")}
+            </button>
+          </Row>
+        )}
+
+        {/* Step 1 & Step 2: Relay -> Landing */}
+        <div className="pref-commands pref-chain">
+          <label className="min-w-0 flex-1">
+            <span className="mb-1.5 block text-[11px] text-[var(--ds-text-secondary)]">
+              {tr("1. 中转节点（第一跳）")}
+            </span>
+            <select
+              className="pref-field w-full truncate"
+              aria-label={tr("中转节点")}
+              value={transit}
+              disabled={locked || !relays.length}
+              onChange={e => {
+                const nextTransit = e.target.value;
+                const nextScope = isolatedChainScope(nodes, choices, landing, nextTransit, target);
+                choose(landing, nextTransit, target && !nextScope.groups.some(g => g.tag === target) ? "" : undefined);
+              }}
+            >
+              <option value="">{tr("选择中转节点")}</option>
+              {relays.map(n => (
+                <option key={n.tag} value={n.tag} disabled={n.tag === landing}>
+                  {isGroup(n) ? tr("{0}（策略组）", display(n.tag)) : display(n.tag)}
+                </option>
+              ))}
+            </select>
+          </label>
+          <ArrowRight aria-hidden className="h-[29px] w-4 shrink-0 text-[var(--ds-text-secondary)]" />
+          <label className="min-w-0 flex-1">
+            <span className="mb-1.5 block text-[11px] text-[var(--ds-text-secondary)]">
+              {tr("2. 落地节点（最终出口）")}
+            </span>
+            <select
+              className="pref-field w-full truncate"
+              aria-label={tr("落地节点")}
+              value={landing}
+              disabled={locked || !exits.length}
+              onChange={e => choose(e.target.value, transit)}
+            >
+              <option value="">{tr("选择落地节点")}</option>
+              {exits.map(n => (
+                <option key={n.tag} value={n.tag} disabled={n.tag === transit}>
+                  {display(n.tag)}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+
+        {/* Step 3: Target Strategy Group + Primary Action */}
+        <div className="pref-commands pref-chain">
+          <label className="min-w-0 flex-1">
+            <span className="mb-1.5 block text-[11px] text-[var(--ds-text-secondary)]">
+              {tr("3. 生效策略组")}
+            </span>
+            <select
+              className="pref-field w-full truncate"
+              aria-label={tr("目标策略组")}
+              value={group}
+              disabled={locked || !groups.length}
+              onChange={e => {
+                setTarget(e.target.value);
+                setFeedback(null);
+              }}
+            >
+              {!groups.length ? (
+                <option value="">{tr("当前配置没有可用策略组")}</option>
+              ) : (
+                <>
+                  {groups.length > 1 && <option value="">{tr("选择生效策略组")}</option>}
+                  {groups.map(n => (
+                    <option key={n.tag} value={n.tag}>
+                      {display(n.tag)}
+                    </option>
+                  ))}
+                </>
+              )}
+            </select>
+          </label>
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              className="pref-button"
+              disabled={busy || !profileId}
+              onClick={() => {
+                setFeedback(null);
+                void refresh();
+              }}
+            >
+              <RefreshCw aria-hidden="true" className={`size-3.5 ${busy ? "motion-safe:animate-spin" : ""}`} />
+              <span>{tr("刷新")}</span>
+            </button>
+            <button
+              type="button"
+              className="pref-button pref-primary"
+              disabled={!canApply}
+              onClick={() =>
+                prepare({
+                  action: "apply",
+                  landing,
+                  transit,
+                  group,
+                  isolated: true,
+                })
+              }
+            >
+              {preview?.running ? tr("应用链式代理") : tr("保存链式代理")}
+            </button>
+          </div>
+        </div>
+
+        {/* Live Preview Summary, Guidance, and Feedback */}
+        {(guidance || canApply || feedback || error) && (
+          <div className="pref-commands flex-col items-start gap-1.5">
+            {guidance && <p className="pref-hint w-full">{guidance}</p>}
+            {canApply && (
+              <>
+                <p className="pref-hint w-full text-[var(--ds-text-primary)]/90">
+                  {preview?.running
+                    ? tr(
+                        "将在「{0}」中创建独立链式节点「{1} → {2}」并切换（当前选择：{3}），原节点不受影响。",
+                        display(group),
+                        display(transit),
+                        display(landing),
+                        display(preview.selections[group] ?? "—"),
+                      )
+                    : preview?.tun
+                      ? tr(
+                          "将在「{0}」中创建独立链式节点「{1} → {2}」，保存后请重新开启 TUN 生效。",
+                          display(group),
+                          display(transit),
+                          display(landing),
+                        )
+                      : tr(
+                          "将在「{0}」中创建独立链式节点「{1} → {2}」，内核启动后即可使用。",
+                          display(group),
+                          display(transit),
+                          display(landing),
+                        )}
+                </p>
+                {groupConsumers.length > 0 && (
+                  <p className="pref-hint w-full text-[var(--ds-amber)]">
+                    {tr(
+                      "提示：「{0}」同时承载 {1}，切换该组时这些流量也会经由新链路。",
+                      display(group),
+                      consumersText,
+                    )}
+                  </p>
+                )}
+              </>
+            )}
+            {feedback && (
+              <p
+                role="status"
+                className={`w-full break-words text-[12px] ${
+                  feedback.tone === "error"
+                    ? "text-[var(--ds-red)]"
+                    : feedback.tone === "warn"
+                      ? "text-[var(--ds-amber)]"
+                      : "text-[var(--ds-green)]"
+                }`}
+              >
+                {scrubIpAddresses(feedback.text, hideIp)}
+              </p>
+            )}
+            {error && (
+              <p role="alert" className="w-full break-words text-[12px] text-[var(--ds-red)]">
+                {scrubIpAddresses(error, hideIp)}
+              </p>
+            )}
+          </div>
+        )}
+      </Group>
+
+      {preview && (
+        <Group title={tr("已配置的链式代理")}>
+          {preview.rules.length === 0 ? (
+            <Row
+              title={tr("尚未添加链式代理规则")}
+              hint={tr("在上方依次选择中转节点、落地节点与生效策略组，点击应用即可自动创建独立链式节点。")}
+            >
+              <span />
+            </Row>
+          ) : (
+            preview.rules.map(r => {
+              const badge = ruleBadge(r);
+              const ruleGroup = r.group ?? "";
+              const isIsolated = !!r.isolated;
+              const offlineRemovable = removable.has(r.landing_tag);
+              const canOperateDirectly =
+                !preview.repair_only &&
+                !!ruleGroup &&
+                (isIsolated || inPlaceConflicts(r).length === 0);
+              const ruleNodesPresent =
+                relays.some(n => n.tag === r.transit_tag) &&
+                exits.some(n => n.tag === r.landing_tag) &&
+                r.transit_tag !== r.landing_tag;
+              const canActivate =
+                canOperateDirectly &&
+                ruleNodesPresent &&
+                (isIsolated
+                  ? isolatedChainScope(nodes, choices, r.landing_tag, r.transit_tag, ruleGroup).groups.some(
+                      g => g.tag === ruleGroup,
+                    )
+                  : chainScope(nodes, choices, r.landing_tag, r.transit_tag, ruleGroup).group === ruleGroup);
+              const detailParts = [
+                ruleGroup ? tr("策略组：{0}", display(ruleGroup)) : tr("未指定策略组"),
+                isIsolated ? tr("独立链式节点") : tr("直接绑定原节点"),
+              ];
+              if (preview.repair_only) {
+                detailParts.push(tr("未写入当前配置，请检查节点类型、循环引用和覆写规则"));
+              } else if (!nodes.has(r.landing_tag) || !nodes.has(r.transit_tag)) {
+                detailParts.push(tr("当前配置中缺少节点，请核对名称"));
+              } else if (r.enabled && preview.running && r.active_in_config && !r.active_in_group) {
+                detailParts.push(tr("节点已就绪，点击「切换使用」或在节点页选择即可生效"));
+              }
+
+              return (
+                <div key={r.id} className="pref-row">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2 font-medium">
+                      <span className="truncate">
+                        {display(r.transit_tag)} → {display(r.landing_tag)}
+                      </span>
+                      <span className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${badge.cls}`}>
+                        {badge.text}
+                      </span>
+                    </div>
+                    <p className="pref-hint">{detailParts.join(" · ")}</p>
+                  </div>
+                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                    {!r.enabled && canActivate && (
+                      <button
+                        type="button"
+                        className="pref-button"
+                        disabled={locked}
+                        onClick={() =>
+                          prepare({
+                            action: "apply",
+                            landing: r.landing_tag,
+                            transit: r.transit_tag,
+                            group: ruleGroup,
+                            isolated: isIsolated,
+                          })
+                        }
+                      >
+                        {tr("启用")}
+                      </button>
+                    )}
+                    {r.enabled &&
+                      preview.running &&
+                      r.active_in_config &&
+                      !r.active_in_group &&
+                      canActivate && (
+                        <button
+                          type="button"
+                          className="pref-button"
+                          disabled={locked}
+                          onClick={() =>
+                            prepare({
+                              action: "apply",
+                              landing: r.landing_tag,
+                              transit: r.transit_tag,
+                              group: ruleGroup,
+                              isolated: isIsolated,
+                            })
+                          }
+                        >
+                          {tr("切换使用")}
+                        </button>
+                      )}
+                    {r.enabled && canOperateDirectly && (
+                      <button
+                        type="button"
+                        className="pref-button"
+                        disabled={locked}
+                        onClick={() =>
+                          prepare({
+                            action: "disable",
+                            landing: r.landing_tag,
+                            transit: r.transit_tag,
+                            group: ruleGroup,
+                            isolated: isIsolated,
+                          })
+                        }
+                      >
+                        {tr("停用")}
+                      </button>
+                    )}
+                    {!preview.repair_only && (
+                      <button
+                        type="button"
+                        className="pref-button"
+                        disabled={locked}
+                        onClick={() => choose(r.landing_tag, r.transit_tag, ruleGroup)}
+                      >
+                        {tr("编辑")}
+                      </button>
+                    )}
+                    {(offlineRemovable || canOperateDirectly) && (
+                      <button
+                        type="button"
+                        className="pref-button pref-danger"
+                        disabled={busy || !!recovery}
+                        onClick={() =>
+                          prepare({
+                            action: "remove",
+                            landing: r.landing_tag,
+                            transit: r.transit_tag,
+                            group: offlineRemovable ? "" : ruleGroup,
+                            isolated: isIsolated,
+                          })
+                        }
+                      >
+                        {tr("删除")}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </Group>
+      )}
+
+      {confirm && (
+        <ConfirmSheet
+          title={actionTitle(confirm.action)}
+          action={actionTitle(confirm.action)}
+          destructive={confirm.action === "remove"}
+          onCancel={() => setConfirm(null)}
+          onConfirm={() => submit(confirm)}
+          message={confirmMessage(confirm)}
+        />
+      )}
+    </div>
+  );
 }

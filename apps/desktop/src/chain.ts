@@ -1,14 +1,21 @@
 import type { ChainProxyRule, RuntimeSnapshot } from "./types";
 
-export type ChainNode = { tag: string; type: string; detour?: string; outbounds?: string[]; refs?: string[] | null };
+export type ChainNode = {
+  tag: string;
+  type: string;
+  detour?: string;
+  outbounds?: string[];
+  refs?: string[] | null;
+  chain_clone?: boolean;
+};
 export const isGroup = (node: ChainNode) => node.type === "selector" || node.type === "urltest";
 
 // Retain only the topology, even if the compiled preview contains credentials.
 export function chainNodes(config: unknown) {
   const { outbounds } = config as { outbounds?: ChainNode[] };
   const nodes = new Map<string, ChainNode>();
-  for (const { tag, type, detour, refs, outbounds: members } of outbounds ?? []) {
-    if (tag) nodes.set(tag, { tag, type, detour, refs, outbounds: members });
+  for (const { tag, type, detour, refs, outbounds: members, chain_clone } of outbounds ?? []) {
+    if (tag) nodes.set(tag, { tag, type, detour, refs, outbounds: members, chain_clone });
   }
   return nodes;
 }
@@ -20,9 +27,9 @@ export function chainChoices(nodes: Map<string, ChainNode> | null, saved: Map<st
   const relays: ChainNode[] = [], exits: ChainNode[] = [];
   const draft = new Map(rules.filter(r => r.enabled).map(r => [r.landing_tag, r.transit_tag]));
   for (const node of nodes?.values() ?? []) {
-    const { tag, type, detour } = node;
+    const { tag, type, detour, chain_clone } = node;
     // Even an ineligible parent may depend on the landing.
-    if (type && tag.trim() === tag && !["direct", "block", "dns"].includes(type)) {
+    if (!chain_clone && type && tag.trim() === tag && !["direct", "block", "dns"].includes(type)) {
       if (tag !== "direct") relays.push(node);
       if (!isGroup(node)) exits.push(node);
     }
@@ -39,6 +46,7 @@ export function chainChoices(nodes: Map<string, ChainNode> | null, saved: Map<st
 
 export function reachable(graph: Map<string, string[]>, start: string) {
   const visited = new Set<string>();
+  if (!start) return visited;
   const stack = [start];
   while (stack.length) {
     const tag = stack.pop()!;
@@ -52,9 +60,17 @@ export function reachable(graph: Map<string, string[]>, start: string) {
 export type ChainAction = "apply" | "draft" | "remove" | "disable" | "acknowledge";
 export type ChainChange = {
   profile: string; version: string; group: string; landing: string; transit: string; action: ChainAction;
+  isolated?: boolean;
+};
+export type ChainRuleItem = ChainProxyRule & {
+  group?: string;
+  isolated?: boolean;
+  applied_tag?: string | null;
+  active_in_group?: boolean;
+  active_in_config?: boolean;
 };
 export type ChainPreview = {
-  version: string; repair_only?: boolean; outbounds: ChainNode[]; rules: ChainProxyRule[];
+  version: string; repair_only?: boolean; outbounds: ChainNode[]; rules: ChainRuleItem[];
   offline_removals?: string[];
   selections: Record<string, string>; running: boolean; tun: boolean;
   draft: { landing: string; transit: string } | null;
@@ -81,4 +97,48 @@ export function chainScope(nodes: Map<string, ChainNode>, choices: ReturnType<ty
     if (ref !== "独立路由或默认出口") affected.add(ref);
   }
   return { groups, group, conflicts: [...affected].filter(Boolean).sort() };
+}
+
+/**
+ * Scope helper for isolated chain clones (`isolated: true`).
+ * The landing node is cloned rather than mutated, so other groups referencing
+ * `landing` are untouched. A selector `g` is eligible as long as `transit`
+ * cannot reach `g` (preserving DAG / I6 / I69).
+ */
+export function isolatedChainScope(
+  nodes: Map<string, ChainNode>,
+  choices: ReturnType<typeof chainChoices>,
+  landing: string,
+  transit: string,
+  target: string,
+) {
+  const fromTransit = reachable(choices.forward, transit);
+  const allSelectors = choices.relays.filter(n => n.type === "selector");
+  const eligible = allSelectors.filter(g => !fromTransit.has(g.tag));
+  // Prefer groups that already include the landing node so defaults feel natural.
+  const groups = [...eligible].sort((a, b) => {
+    const aHas = landing && a.outbounds?.includes(landing) ? 0 : 1;
+    const bHas = landing && b.outbounds?.includes(landing) ? 0 : 1;
+    return aHas - bHas;
+  });
+  const matched = groups.find(g => g.tag === target)?.tag ?? "";
+  const autoSelected = !matched && groups.length === 1;
+  const group = matched || (autoSelected ? groups[0].tag : "");
+  const consumers = new Set<string>();
+  if (group) {
+    const parents = reachable(choices.reverse, group);
+    parents.delete(group);
+    for (const parent of parents) consumers.add(parent);
+    for (const ref of nodes.get(group)?.refs ?? []) {
+      if (ref !== "独立路由或默认出口") consumers.add(ref);
+    }
+  }
+  return {
+    groups,
+    group,
+    autoSelected,
+    groupConsumers: [...consumers].filter(Boolean).sort(),
+    hasAnySelector: allSelectors.length > 0,
+    cycleBlocked: !!transit && allSelectors.length > 0 && eligible.length === 0,
+  };
 }

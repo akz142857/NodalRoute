@@ -21,6 +21,7 @@ fn members(ob: &Value) -> impl Iterator<Item = &str> + Clone {
 fn global(
     doc: &Value,
     injected: &[(String, ProvenanceOrigin)],
+    isolated_tags: &HashSet<String>,
 ) -> Option<(usize, usize, Value, Value)> {
     let mut rules = doc["route"]["rules"]
         .as_array()?
@@ -58,15 +59,29 @@ fn global(
     // so its cached choice is still followed on first use.
     let allowed: HashSet<_> = members(original).collect();
     // Never introduce another consumer of an already scoped landing.
+    // Isolated chain clones are appended only to their chosen group and excluded
+    // from GLOBAL below, so they must not destabilize GLOBAL topology on reload.
     if !original["detour"].is_null()
         || obs.iter().any(|o| {
-            !o["detour"].is_null() && o["tag"].as_str().is_some_and(|n| allowed.contains(n))
+            !o["detour"].is_null()
+                && !o["tag"]
+                    .as_str()
+                    .is_some_and(|t| isolated_tags.contains(t))
+                && o["tag"].as_str().is_some_and(|n| allowed.contains(n))
         })
     {
         return None;
     }
     let grouped: HashSet<_> = obs.iter().flat_map(members).collect();
-    let transits: HashSet<_> = obs.iter().filter_map(|o| o["detour"].as_str()).collect();
+    let transits: HashSet<_> = obs
+        .iter()
+        .filter(|o| {
+            !o["tag"]
+                .as_str()
+                .is_some_and(|t| isolated_tags.contains(t))
+        })
+        .filter_map(|o| o["detour"].as_str())
+        .collect();
     let refs = crate::chain_references(doc);
     let mut nodes = Vec::new();
     for ob in obs {
@@ -103,8 +118,9 @@ fn global(
 pub(super) fn install(
     doc: &mut Value,
     injected: &mut [(String, ProvenanceOrigin)],
+    isolated_tags: &HashSet<String>,
 ) -> RouteResult<Option<(usize, String)>> {
-    let global = global(doc, injected);
+    let global = global(doc, injected, isolated_tags);
     let mut rewritten = None;
     let mut tags: HashSet<String> = ["outbounds", "endpoints"]
         .into_iter()

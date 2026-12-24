@@ -29,6 +29,7 @@ export default function BuddiesPage({ buddy, pats, onChoose }: {
   const { name, lines } = characters[buddy];
   return (
     <section aria-label={tr("路由伙伴")} className="flex min-h-full select-none flex-col items-center justify-center pb-8">
+      <h2 className="sr-only">{tr("选择伙伴")}</h2>
       <button
         type="button"
         aria-label={tr("摸摸{0}", tr(name))}

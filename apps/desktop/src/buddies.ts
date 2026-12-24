@@ -15,22 +15,22 @@ function lastBuddy(): Buddy {
 }
 
 export function useRouteBuddy() {
-  // Only the character is remembered. Each new window starts with the entry hidden.
-  const [buddy, setBuddy] = useState<{ id: Buddy; pats: number } | null>(null);
-  const reveal = useCallback(() => {
-    setBuddy(current => current ?? { id: lastBuddy(), pats: 0 });
-  }, []);
+  const [buddy, setBuddy] = useState<{ id: Buddy; pats: number }>(() => ({
+    id: lastBuddy(),
+    pats: 0,
+  }));
   const choose = useCallback((id: Buddy) => {
-    if (buddy?.id === id) {
-      setBuddy(current => current && { ...current, pats: current.pats + 1 });
-      return;
-    }
-    setBuddy({ id, pats: 0 });
-    try {
-      localStorage.setItem(storageKey, id);
-    } catch {
-      // Keep the choice in this window if storage is unavailable.
-    }
-  }, [buddy?.id]);
-  return { buddy, reveal, choose };
+    setBuddy(current => {
+      if (current.id === id) {
+        return { ...current, pats: current.pats + 1 };
+      }
+      try {
+        localStorage.setItem(storageKey, id);
+      } catch {
+        // Keep the choice in this window if storage is unavailable.
+      }
+      return { id, pats: 0 };
+    });
+  }, []);
+  return { buddy, choose };
 }

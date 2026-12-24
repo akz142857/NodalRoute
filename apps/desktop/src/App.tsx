@@ -13,6 +13,7 @@ import {
   FileText,
   Layers,
   LayoutDashboard,
+  Link2,
   Network,
   Radar,
   RotateCcw,
@@ -45,7 +46,6 @@ import {
 import { OverviewPage } from "./pages/OverviewPage";
 import { useExitProtection } from "./exitProtection";
 import { useAppUpdate } from "./hooks/useAppUpdate";
-import { useRouteBuddy } from "./buddies";
 import { DesktopLayout } from "./components/DesktopLayout";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { SidebarLogo } from "./components/SidebarLogo";
@@ -100,8 +100,7 @@ const TrafficPage = lazy(() =>
   import("./pages/TrafficPage").then((m) => ({ default: m.TrafficPage })),
 );
 const ExitProtectionPage = lazy(() => import("./pages/ExitProtectionPage"));
-const BuddiesPage = lazy(() => import("./pages/BuddiesPage"));
-const BuddyIcon = lazy(() => import("./components/BuddyIcon"));
+const ChainProxyPage = lazy(() => import("./pages/ChainProxyPage"));
 const SettingsPage = lazy(() => import("./pages/SettingsPage"));
 
 const HeaderTelemetryPill: React.FC = React.memo(() => {
@@ -122,36 +121,27 @@ const PageLoadingFallback = () => (
 );
 
 const mainNavItems = ([
-  { key: "overview", label: "全局概览", kbd: "⌘1", icon: <LayoutDashboard className="h-4 w-4" /> },
-  { key: "proxies", label: "代理节点", kbd: "⌘2", icon: <Network className="h-4 w-4" /> },
-  { key: "subscriptions", label: "订阅服务", kbd: "⌘3", icon: <FileText className="h-4 w-4" /> },
-  { key: "overrides", label: "分流覆写", kbd: "⌘4", icon: <Layers className="h-4 w-4" /> },
-  { key: "diagnostics", label: "网络检测", kbd: "⌘5", icon: <ShieldCheck className="h-4 w-4" /> },
-  { key: "local", label: "本地网络", kbd: "⌘6", icon: <Radar className="h-4 w-4" /> },
-  { key: "activity", label: "网络活动", kbd: "⌘7", icon: <Activity className="h-4 w-4" /> },
-  { key: "traffic", label: "流量统计", kbd: "⌘0", icon: <BarChart3 className="h-4 w-4" /> },
-  { key: "exit", label: "出口保护", kbd: "⌘9", icon: <ShieldHalf className="h-4 w-4" /> },
-] as const).filter(item => !isWindows || item.key !== "local");
+  { key: "overview", label: "全局概览", icon: <LayoutDashboard className="h-4 w-4" /> },
+  { key: "proxies", label: "代理节点", icon: <Network className="h-4 w-4" /> },
+  { key: "subscriptions", label: "订阅服务", icon: <FileText className="h-4 w-4" /> },
+  { key: "overrides", label: "分流覆写", icon: <Layers className="h-4 w-4" /> },
+  { key: "diagnostics", label: "网络检测", icon: <ShieldCheck className="h-4 w-4" /> },
+  { key: "local", label: "本地网络", icon: <Radar className="h-4 w-4" /> },
+  { key: "activity", label: "网络活动", icon: <Activity className="h-4 w-4" /> },
+  { key: "traffic", label: "流量统计", icon: <BarChart3 className="h-4 w-4" /> },
+  { key: "exit", label: "出口保护", icon: <ShieldHalf className="h-4 w-4" /> },
+  { key: "chain", label: "链式代理", icon: <Link2 className="h-4 w-4" /> },
+] as const)
+  .filter(item => !isWindows || item.key !== "local")
+  .map((item, idx) => ({ ...item, kbd: `⌘${(idx + 1) % 10}` }));
 
-const buddyTab = { key: "buddies", label: "路由伙伴", kbd: "⌘8" } as const;
-const navShortcuts = [...mainNavItems, buddyTab];
-type NavKey = typeof navShortcuts[number]["key"];
+type NavKey = typeof mainNavItems[number]["key"];
 
 const MAX_LOGS = 400;
 
 export default function App() {
   const language = useLanguage();
-  const { buddy, reveal, choose } = useRouteBuddy();
-  const navItems = useMemo(() => buddy ? [...mainNavItems, {
-    ...buddyTab,
-    icon: (
-      <span className="grid size-4 place-content-center">
-        <Suspense fallback={null}>
-          <BuddyIcon key={buddy.id + buddy.pats} buddy={buddy.id} variant="nav" />
-        </Suspense>
-      </span>
-    ),
-  }] : mainNavItems, [buddy]);
+  const navItems = mainNavItems;
   const [nav, setNav] = useState<NavKey>("overview");
   const [visitedTabs, setVisitedTabs] = useState<Record<NavKey, boolean>>({
     overview: true,
@@ -163,7 +153,7 @@ export default function App() {
     activity: false,
     traffic: false,
     exit: false,
-    buddies: false,
+    chain: false,
   });
   const goTab = useCallback((next: NavKey) => {
     setNav(next);
@@ -498,10 +488,9 @@ export default function App() {
       if (!primaryKey(e) || e.repeat || e.altKey || e.shiftKey) return;
 
       const lower = e.key.toLowerCase();
-      const target = navShortcuts.find(item => item.kbd === `⌘${lower}`);
+      const target = mainNavItems.find(item => item.kbd === `⌘${lower}`);
       if (target) {
         e.preventDefault();
-        if (target.key === "buddies") reveal();
         goTab(target.key);
       } else if (lower === "k") {
         e.preventDefault();
@@ -838,10 +827,7 @@ export default function App() {
               return (
                 <button
                   key={item.key}
-                  onClick={() => {
-                    if (item.key === "buddies" && active && buddy) choose(buddy.id);
-                    else goTab(item.key);
-                  }}
+                  onClick={() => goTab(item.key)}
                   aria-keyshortcuts={`${modifier}+${item.kbd.slice(1)}`}
                   aria-current={active ? "page" : undefined}
                   className={`flex h-8 w-full items-center justify-between rounded-lg px-2.5 text-[13px] font-medium transition ${
@@ -882,7 +868,7 @@ export default function App() {
               </button>}
             <div className="rounded-xl border hig-hairline bg-[var(--ds-surface)]/55 px-2.5 py-2 text-[11px]">
               <div className="mb-1 flex items-center gap-2">
-                <SidebarLogo onReveal={reveal} />
+                <SidebarLogo />
                 <span aria-hidden="true" className="text-[13px] font-semibold tracking-[-0.015em]">
                   NodalRoute
                 </span>
@@ -1159,10 +1145,18 @@ export default function App() {
               </div>
             )}
 
-            {visitedTabs.buddies && buddy && (
-              <div className={nav === "buddies" ? pageScrollClass : "hidden"}>
-                <ErrorBoundary scope="buddies">
-                  <BuddiesPage buddy={buddy.id} pats={buddy.pats} onChoose={choose} />
+            {visitedTabs.chain && (
+              <div className={nav === "chain" ? pageScrollClass : "hidden"}>
+                <ErrorBoundary scope="chain">
+                  <ChainProxyPage
+                    active={nav === "chain" && !settingsOpen}
+                    kernelRunning={snapshot.kernel.status === "running"}
+                    revision={snapshot.revision}
+                    profiles={profiles}
+                    activeProfileId={snapshot.active_profile_id}
+                    hideIp={hideIp}
+                    onApplied={setSnapshot}
+                  />
                 </ErrorBoundary>
               </div>
             )}
@@ -1378,6 +1372,13 @@ export default function App() {
               keywords: tr("settings preferences 设置"),
               shortcut: shortcut("⌘,"),
               run: openSettings,
+            },
+            {
+              id: "open-buddies",
+              section: tr("系统与应急"),
+              label: tr("路由伙伴"),
+              keywords: "路由伙伴 route buddies ninja alchemist wizard",
+              run: () => showSettings("buddies"),
             },
             {
               id: "open-app-updates",

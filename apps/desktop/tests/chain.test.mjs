@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { chainChoices, chainNodes, chainScope, reachable } from "../src/chain.ts";
+import { chainChoices, chainNodes, chainScope, isolatedChainScope, reachable } from "../src/chain.ts";
 
 const nodes = chainNodes({ outbounds: [
   { tag: "Office", type: "selector", outbounds: ["Auto", "A"] },
@@ -74,4 +74,40 @@ test("preview includes hidden parents, group detours and non-group consumers", (
   assert.ok(!choices.relays.some(n => n.tag === "Other "));
   assert.deepEqual(chainScope(map, choices, "Exit", "A", "AI").conflicts, ["dns"]);
   assert.deepEqual(chainScope(map, choices, "Exit", "B", "AI").conflicts, ["Other ", "dns", "独立路由或默认出口"]);
+});
+
+test("isolatedChainScope hides generated clones, auto-selects single group, and reports group consumers without blocking", () => {
+  const map = chainNodes({ outbounds: [
+    { tag: "Proxy", type: "selector", outbounds: ["HK", "US", "HK → US"], refs: ["独立路由或默认出口", "dns"] },
+    { tag: "HK", type: "socks" },
+    { tag: "US", type: "socks" },
+    { tag: "HK → US", type: "socks", detour: "HK", chain_clone: true },
+  ] });
+  const choices = chainChoices(map, new Map(), []);
+  assert.deepEqual(choices.exits.map(n => n.tag), ["HK", "US"]);
+  assert.deepEqual(choices.relays.map(n => n.tag), ["Proxy", "HK", "US"]);
+  const scope = isolatedChainScope(map, choices, "US", "HK", "");
+  assert.equal(scope.group, "Proxy");
+  assert.equal(scope.autoSelected, true);
+  assert.deepEqual(scope.groupConsumers, ["dns"]);
+  assert.equal(scope.cycleBlocked, false);
+});
+
+test("isolatedChainScope prevents cycles into target selectors and prefers groups containing landing", () => {
+  const map = chainNodes({ outbounds: [
+    { tag: "Other", type: "selector", outbounds: ["HK"] },
+    { tag: "AI", type: "selector", outbounds: ["US"] },
+    { tag: "Parent", type: "selector", outbounds: ["AI", "Other"] },
+    { tag: "HK", type: "socks" },
+    { tag: "US", type: "socks" },
+  ] });
+  const choices = chainChoices(map, new Map(), []);
+  // Transit HK does not reach any selector; AI contains US so AI comes first.
+  const normal = isolatedChainScope(map, choices, "US", "HK", "");
+  assert.equal(normal.groups[0].tag, "AI");
+  assert.equal(normal.cycleBlocked, false);
+  // Transit Parent reaches Parent, AI, and Other -> all selectors would form cycles!
+  const blocked = isolatedChainScope(map, choices, "US", "Parent", "");
+  assert.equal(blocked.groups.length, 0);
+  assert.equal(blocked.cycleBlocked, true);
 });

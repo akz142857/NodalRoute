@@ -1,5 +1,7 @@
 mod chain;
-pub use chain::{chain_consumers, chain_references};
+pub use chain::{
+    chain_consumers, chain_references, find_isolated_tag, isolated_tag, validate_isolated,
+};
 pub mod clash_translator;
 pub mod diff_and_guard;
 mod global_lan;
@@ -122,7 +124,7 @@ pub fn compile_profile(
     let mut scoped;
     let settings = if settings.profile_chains.contains_key(profile_id) {
         scoped = settings.clone();
-        scoped.chain_proxies = settings.effective_chains(profile_id);
+        scoped.chain_proxies = settings.effective_in_place_chains(profile_id);
         &scoped
     } else {
         settings
@@ -274,24 +276,42 @@ pub fn compile_profile(
     // Apply locally verified trusted leaf SHA-256 pins for self-hosted Hysteria2 nodes
     // strictly after untrusted JSON and override guards have passed (fail-closed).
     apply_local_trusted_cert_pins(&mut doc, profile_id, settings)?;
+    let mut isolated_chain_tags = std::collections::BTreeMap::new();
+    let mut isolated_tags = std::collections::HashSet::new();
     if let Some(local) = settings.profile_chains.get(profile_id)
         && local.values().any(|e| e.rule.as_ref().is_some_and(|r| r.enabled))
     {
-        let refs = chain::chain_references(&doc);
-        let parents = chain::outbound_parents(&doc);
-        for (landing, entry) in local {
-            if let Some(rule) = entry.rule.as_ref().filter(|r| r.enabled) {
-                let consumers =
-                    chain::chain_consumers_indexed(&doc, landing, &entry.group, &parents, &refs);
-                if rule.landing_tag != *landing
-                    || !consumers.is_empty()
-                    || !chain::applied(&doc, landing, &rule.transit_tag)
-                {
-                    return Err(source::invalid(format!(
-                        "链路无法限定到 {}，请核对成员、覆写或共享引用 {}",
-                        entry.group,
-                        consumers.join("、")
-                    )));
+        let created = chain::apply_isolated(&mut doc, local)?;
+        if !created.is_empty() {
+            if let Some(outbounds) = doc["outbounds"].as_array() {
+                source::validate_graph(outbounds)?;
+            }
+            isolated_tags.extend(created.values().cloned());
+            isolated_chain_tags = created;
+        }
+        let has_in_place = local
+            .values()
+            .any(|e| !e.isolated && e.rule.as_ref().is_some_and(|r| r.enabled));
+        if has_in_place {
+            let refs = chain::chain_references(&doc);
+            let parents = chain::outbound_parents(&doc);
+            for (landing, entry) in local {
+                if entry.isolated {
+                    continue;
+                }
+                if let Some(rule) = entry.rule.as_ref().filter(|r| r.enabled) {
+                    let consumers =
+                        chain::chain_consumers_indexed(&doc, landing, &entry.group, &parents, &refs);
+                    if rule.landing_tag != *landing
+                        || !consumers.is_empty()
+                        || !chain::applied(&doc, landing, &rule.transit_tag)
+                    {
+                        return Err(source::invalid(format!(
+                            "链路无法限定到 {}，请核对成员、覆写或共享引用 {}",
+                            entry.group,
+                            consumers.join("、")
+                        )));
+                    }
                 }
             }
         }
@@ -304,7 +324,7 @@ pub fn compile_profile(
         ));
     }
     // Validate source references before creating any internal tags.
-    let generated_global = selection::install(&mut doc, &mut injected_rules)?;
+    let generated_global = selection::install(&mut doc, &mut injected_rules, &isolated_tags)?;
     warnings.extend(diff_and_guard::schema_warnings(&doc));
 
     let provenance = diff_and_guard::build_rule_provenance(&doc, &default_origin, &injected_rules);
@@ -333,6 +353,7 @@ pub fn compile_profile(
 
     Ok(CompilationOutput {
         generated_global,
+        isolated_chain_tags,
         compiled_json: doc,
         compiled_pretty,
         sha256,

@@ -21,6 +21,7 @@ fn main() {
         let names: Vec<String> = (0..size).map(|n| format!("zone-{n}.example")).collect();
         let lab = RuleLabPreview::new(CompilationOutput {
             generated_global: None,
+            isolated_chain_tags: Default::default(),
             compiled_json: json!({"route":{"rules":[{"domain_suffix":names,"outbound":"private"}],"final":"other"}}),
             compiled_pretty: String::new(),
             sha256: String::new(),
@@ -73,6 +74,7 @@ fn main() {
         .collect();
     let regex_lab = RuleLabPreview::new(CompilationOutput {
         generated_global: None,
+        isolated_chain_tags: Default::default(),
         compiled_json: json!({"route":{"rules":regex_rules,"final":"direct"}}),
         compiled_pretty: String::new(),
         sha256: String::new(),

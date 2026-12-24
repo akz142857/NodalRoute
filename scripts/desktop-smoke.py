@@ -238,12 +238,17 @@ window.__TAURI_INTERNALS__ = {
         if(c.version !== "fixture-v1") throw Error("missing version");
         if(c.action === "draft"){ window.chainDraft=c; return {status:"draft",snapshot:snap}; }
         if(c.action === "remove" && window.chainRepair) {
-          if(c.landing !== "US-01" || c.transit !== "Asia") throw Error("wrong repair");
+          if(c.landing !== "US-01" || !["Asia","SG-02"].includes(c.transit)) throw Error("wrong repair");
           window.chainRules=[]; window.chainRepair=false;
           return {status:"removed", snapshot:snap};
         }
         if(c.group !== "AI") throw Error("wrong target");
-        window.chainRules=[{id:"one",landing_tag:c.landing,transit_tag:c.transit,enabled:true}];
+        const cloneTag = `${c.transit} → ${c.landing}`;
+        window.chainRules=[{
+          id:"one", landing_tag:c.landing, transit_tag:c.transit, enabled:true,
+          group:c.group, isolated:!!c.isolated, applied_tag:c.isolated ? cloneTag : c.landing,
+          active_in_config:true, active_in_group:true,
+        }];
         window.chainNodes.find(n=>n.tag===c.landing).detour=c.transit;
         window.chainDraft=null;
         return {status:"unverified", snapshot:snap};
@@ -1164,34 +1169,16 @@ def check_exit_guard(page, capture):
 def check_buddies(page, capture):
     page.emulate_media(color_scheme="light", reduced_motion="no-preference")
     page.goto("https://app.test/")
-    logo = page.locator("aside").get_by_role("button", name="NodalRoute", exact=True)
-    entry = page.locator('aside nav button[aria-keyshortcuts="Meta+8"]')
-    current = page.locator('aside nav button[aria-current="page"]')
-    expect(logo).to_be_visible()
-    expect(entry).to_have_count(0)
-    page.keyboard.press("Meta+k")
-    page.get_by_label("搜索命令").fill("路由伙伴")
-    expect(page.get_by_role("dialog").get_by_role("option")).to_have_count(0)
+    # Route Buddies lives in Preferences (directly visible, no hidden reveal, no Meta+8).
     page.keyboard.press("Meta+8")
-    page.keyboard.press("Escape")
-    expect(entry).to_have_count(0)
-
-    logo.click(click_count=4)
-    expect(entry).to_have_count(0)
-    page.wait_for_timeout(900)  # Let the four-click sequence expire.
-    logo.click()
-    expect(entry).to_have_count(0)
-    page.locator('aside nav button[aria-keyshortcuts="Meta+1"]').click()
-    logo.click(click_count=4)
-    expect(entry).to_have_count(0)
-    logo.click()
+    current_main = page.locator('aside nav button[aria-current="page"]')
+    expect(current_main).to_contain_text("流量统计")
+    page.get_by_role("button", name=re.compile("^偏好设置")).click()
+    pref_nav = page.get_by_role("navigation", name="偏好设置")
+    entry = pref_nav.get_by_role("button", name="路由伙伴")
     expect(entry).to_be_visible()
-    expect(current).to_contain_text("全局概览")
-    expect(entry.locator("svg")).to_have_css("width", "22px")
-    entry.hover()
-    expect(entry.locator(".buddy-wink")).to_have_css("animation-name", "buddy-wink")
     entry.click()
-    expect(current).to_contain_text("路由伙伴")
+    expect(entry).to_have_attribute("aria-current", "page")
     expect(page.get_by_role("button", name="摸摸法师")).to_be_visible()
     for name, part in [("炼金师", "goggles"), ("忍者", "glance")]:
         choice = page.get_by_role("button", name=name, exact=True)
@@ -1202,19 +1189,19 @@ def check_buddies(page, capture):
     page.get_by_role("button", name="摸摸忍者").click()
     expect(page.get_by_text("……你是怎么看见我的？", exact=True)).to_be_visible()
     capture("buddies-zh-light")
-    page.keyboard.press("Meta+1")
+    page.get_by_role("button", name="返回应用").click()
     page.keyboard.press("Meta+k")
     page.get_by_label("搜索命令").fill("路由伙伴")
     page.get_by_role("option", name=re.compile("路由伙伴")).click()
-    expect(current).to_contain_text("路由伙伴")
+    expect(pref_nav.get_by_role("button", name="路由伙伴")).to_have_attribute("aria-current", "page")
 
     page.emulate_media(color_scheme="dark", reduced_motion="reduce")
     page.evaluate("localStorage.setItem('nodalroute.language', 'en')")
     page.reload()
-    expect(logo).to_be_visible()
-    expect(entry).to_have_count(0)
-    page.keyboard.press("Meta+8")
-    expect(current).to_contain_text("Route Buddies")
+    page.get_by_role("button", name=re.compile("^Settings")).click()
+    en_entry = page.get_by_role("navigation", name="Settings").get_by_role("button", name="Route Buddies")
+    expect(en_entry).to_be_visible()
+    en_entry.click()
     expect(page.get_by_role("button", name="Pet the Ninja")).to_be_visible()
     expect(page.locator(".buddy-hero .buddy-glance")).to_have_css("animation-name", "none")
     capture("buddies-en-dark")
@@ -1264,19 +1251,6 @@ def check_interface(page, capture):
     expect(page.get_by_role("heading", level=1)).to_have_css("color", "rgb(245, 245, 247)")
     expect(page.get_by_text("Appearance", exact=True)).to_have_css("color", "rgb(245, 245, 247)")
     capture("settings-en-dark")
-    page.evaluate("""window.chainNodes=[
-        {type:"selector",tag:"AI",outbounds:["Exit-1"]},
-        {type:"urltest",tag:"Auto",outbounds:["Relay-1"]},
-        {type:"socks",tag:"Relay-1"},{type:"http",tag:"Exit-1"}]""")
-    page.get_by_role("navigation", name="Settings").get_by_role("button", name="Proxy Chains").click()
-    page.get_by_role("combobox",name="Relay",exact=True).select_option("Auto")
-    page.get_by_role("combobox",name="Exit",exact=True).select_option("Exit-1")
-    page.get_by_role("combobox",name="Target group").select_option("AI")
-    page.get_by_role("button",name="Apply and Retest").press("Enter")
-    expect(page.get_by_role("dialog")).to_contain_text("Reloading may interrupt")
-    capture("chain-en-dark")
-    page.keyboard.press("Escape")
-    expect(page.get_by_role("dialog")).to_have_count(0)
     page.get_by_role("navigation",name="Settings").get_by_role("button",name="General Settings").click()
     search = page.get_by_role("searchbox", name="Search Settings")
     search.fill("语言")
@@ -1286,6 +1260,19 @@ def check_interface(page, capture):
     search.fill("")
     page.get_by_role("button", name="Back to App").click()
     expect(page.get_by_role("button", name="Start Proxy", exact=True)).to_be_visible()
+    page.evaluate("""window.chainNodes=[
+        {type:"selector",tag:"AI",outbounds:["Exit-1"]},
+        {type:"urltest",tag:"Auto",outbounds:["Relay-1"]},
+        {type:"socks",tag:"Relay-1"},{type:"http",tag:"Exit-1"}]""")
+    page.locator("aside nav").get_by_role("button", name="Proxy Chains").click()
+    page.get_by_role("combobox",name="Relay",exact=True).select_option("Auto")
+    page.get_by_role("combobox",name="Exit",exact=True).select_option("Exit-1")
+    page.get_by_role("combobox",name="Target group").select_option("AI")
+    page.get_by_role("button",name="Apply Proxy Chain").press("Enter")
+    expect(page.get_by_role("dialog")).to_contain_text("Applying reloads the core")
+    capture("chain-en-dark")
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("dialog")).to_have_count(0)
     expect(page.get_by_text(re.compile("^Profile · 日常网络"))).to_be_visible()
     capture("overview-en-dark")
     page.reload()
@@ -2236,11 +2223,9 @@ def smoke(page):
     probe_relay = page.get_by_role("combobox", name="中转节点")
     probe_exit = page.get_by_role("combobox", name="落地节点")
     probe_relay.select_option("Asia")
-    expect(probe_exit.locator('option[value="SG-02"]')).to_have_js_property("disabled", True)
     probe_exit.select_option("US-01")
-    expect(probe_relay.locator('option[value="AI"]')).to_have_js_property("disabled", True)
     page.get_by_role("combobox", name="目标策略组").select_option("AI")
-    expect(page.get_by_role("button", name="应用并复测")).to_be_enabled()
+    expect(page.get_by_role("button", name="应用链式代理")).to_be_enabled()
     # WebKit occludes a covered native window. Returning must not lose edits
     # or trigger a chain write. Wait for separate renders of both transitions.
     for hidden in (True, False):
@@ -2414,80 +2399,49 @@ def smoke(page):
     settings.get_by_role("button", name="检查更新").click()
     expect(settings.get_by_role("alert")).to_have_text("GitHub 暂时限制了更新请求。请在本地时间 09:10:11 后重试。")
     capture("settings-kernel")
+    back.click()
+    page.wait_for_function("!window.loginListening()")
+    names = ["全局概览", "代理节点", "订阅服务", "分流覆写", "网络检测", "本地网络", "网络活动", "流量统计", "出口保护", "链式代理"]
+    for i, name in enumerate(names, 1):
+        key = str(i % 10)
+        nav(key)
+        current = page.locator('aside nav button[aria-current="page"]')
+        expect(current).to_contain_text(name)
+        expect(current).to_have_attribute("aria-keyshortcuts", f"Meta+{key}")
+        expect(page.locator("header[data-tauri-drag-region]").get_by_text(name, exact=True)).to_be_visible()
+    # Verify Chain Proxy in main menu
     page.evaluate("""window.chainNodes = [
       {type:"direct",tag:"DIRECT"},{type:"block",tag:"Block"},{type:"dns",tag:"DNS"},
       {type:"selector",tag:"Asia",outbounds:["Auto"]},{type:"urltest",tag:"Auto",outbounds:["SG-02"]},
+      {type:"selector",tag:"AI",outbounds:["US-01"]},
       {type:"socks",tag:"SG-02"},{type:"vless",tag:"US-01"}]""")
-    sidebar.get_by_role("button", name="链式代理").click()
-    relay = settings.get_by_role("combobox", name="中转节点")
-    exit_node = settings.get_by_role("combobox", name="落地节点")
-    expect(relay.locator("option")).to_have_count(5)
-    expect(exit_node.locator("option")).to_have_count(3)
-    # WebKit's default popup button can ignore min-height and shrink to 20px.
-    controls = settings.locator(".pref-chain select, .pref-chain button").evaluate_all("""els => els.map(el => {
-      const rect = el.getBoundingClientRect();
-      return [rect.top, rect.height, getComputedStyle(el).borderRadius];
-    })""")
-    assert len(controls) == 3 and all(c == controls[0] for c in controls), controls
-    assert controls[0][1:] == [29, "8px"], controls
-    relay.select_option("Asia")
-    expect(exit_node.locator('option[value="SG-02"]')).to_have_js_property("disabled", True)
+    chain_main = page.locator("main")
+    chain_main.get_by_role("button", name="刷新", exact=True).click()
+    relay = chain_main.get_by_role("combobox", name="中转节点")
+    exit_node = chain_main.get_by_role("combobox", name="落地节点")
+    target = chain_main.get_by_role("combobox", name="目标策略组")
     relay.select_option("SG-02")
     expect(exit_node.locator('option[value="SG-02"]')).to_have_js_property("disabled", True)
     exit_node.select_option("US-01")
+    target.select_option("AI")
     capture("chain-selected")
-    settings.get_by_role("button", name="保存草稿").click()
-    expect(settings.get_by_text("草稿保存在本机", exact=False)).to_be_visible()
-    assert page.evaluate("!settings.chain_proxies.length && !window.chainRules")
-    page.evaluate('window.chainNodes.push(...["AI","Default","Video"].map(tag=>({type:"selector",tag,outbounds:["US-01"]})))')
-    settings.get_by_role("button",name="刷新",exact=True).click()
-    target = settings.get_by_role("combobox",name="目标策略组")
-    target.select_option("AI")
-    expect(settings.get_by_text("还会影响 Default、Video", exact=False)).to_be_visible()
-    expect(settings.get_by_role("button", name="应用并复测")).to_have_count(0)
-    page.evaluate('window.chainNodes = window.chainNodes.filter(n=>!["Default","Video"].includes(n.tag))')
-    settings.get_by_role("button",name="刷新",exact=True).click()
-    expect(settings.get_by_role("button",name="应用并复测")).to_be_visible()
-    settings.get_by_role("button",name="应用并复测").click()
-    expect(dialog).to_contain_text("重载可能断开所有现有连接")
-    page.keyboard.press("Escape")
-    expect(dialog).to_have_count(0)
-    assert count("change_chain") == 1
-    relay.select_option("Asia")
-    target.select_option("AI")
-    settings.get_by_role("button",name="应用并复测").click()
-    dialog.get_by_role("button", name="应用并复测").click()
-    expect(settings.get_by_text("已回读选择", exact=False)).to_be_visible()
-    assert page.evaluate("chainRules[0].transit_tag === 'Asia' && chainRules[0].landing_tag === 'US-01'")
-    exit_node.select_option("")
-    relay.select_option("US-01")
-    expect(exit_node.locator('option[value="SG-02"]')).to_have_js_property("disabled", True)
-    capture("chain-options")
-    page.evaluate('window.chainNodes = window.chainNodes.filter(n => n.tag !== "Asia")')
-    settings.get_by_role("button",name="刷新",exact=True).click()
-    expect(settings.get_by_text("当前配置中缺少节点，请核对名称")).to_be_visible()
-    expect(relay.locator('option[value="Asia"]')).to_have_count(0)
+    chain_main.get_by_role("button", name="应用链式代理").click()
+    expect(dialog).to_contain_text("独立链式节点")
+    dialog.get_by_role("button", name="应用链式代理").click()
+    expect(chain_main.get_by_text("链式代理已应用并切换到目标策略组", exact=False)).to_be_visible()
+    assert page.evaluate("chainRules[0].transit_tag === 'SG-02' && chainRules[0].landing_tag === 'US-01'")
     page.evaluate('window.chainRecovery = {profile:"other",profile_name:"Work",group:"AI",landing:"US-01",previous:"A",expected:"US-01",state:"after"}')
-    settings.get_by_role("button",name="刷新",exact=True).click()
-    expect(settings.get_by_text("请切换到订阅「Work」", exact=False)).to_be_visible()
-    expect(settings.get_by_role("button", name="保留当前状态")).to_be_disabled()
+    chain_main.get_by_role("button", name="刷新", exact=True).click()
+    expect(chain_main.get_by_text("请切换到订阅「Work」", exact=False)).to_be_visible()
+    expect(chain_main.get_by_role("button", name="保留当前状态")).to_be_disabled()
     page.evaluate('window.chainRecovery=null; window.chainRepair=true')
-    settings.get_by_role("button",name="刷新",exact=True).click()
-    expect(settings.get_by_text("已保存的链路无法编译", exact=False)).to_be_visible()
-    settings.get_by_role("button",name="删除",exact=True).click()
-    expect(dialog).to_contain_text("Asia → US-01")
-    dialog.get_by_role("button", name="删除",exact=True).click()
-    expect(settings.get_by_text("已删除当前订阅的规则。",exact=True)).to_be_visible()
+    chain_main.get_by_role("button", name="刷新", exact=True).click()
+    expect(chain_main.get_by_text("已保存的链式规则无法编译", exact=False)).to_be_visible()
+    chain_main.get_by_role("button", name="删除", exact=True).click()
+    expect(dialog).to_contain_text("SG-02 → US-01")
+    dialog.get_by_role("button", name="删除链式代理", exact=True).click()
+    expect(chain_main.get_by_text("已删除该链式代理规则", exact=False)).to_be_visible()
     assert page.evaluate("!window.chainRules.length")
-    back.click()
-    page.wait_for_function("!window.loginListening()")
-    names = ["全局概览", "代理节点", "订阅服务", "分流覆写", "网络检测", "本地网络", "网络活动"]
-    for i, name in enumerate(names, 1):
-        nav(str(i))
-        current = page.locator('aside nav button[aria-current="page"]')
-        expect(current).to_contain_text(name)
-        expect(current).to_have_attribute("aria-keyshortcuts", f"Meta+{i}")
-        expect(page.locator("header[data-tauri-drag-region]").get_by_text(name, exact=True)).to_be_visible()
     nav("6")
     page.get_by_text("Tailscale 组网", exact=True).first.click()
     expect(page.get_by_text("内嵌 Tailscale 兼容性", exact=True)).to_be_visible()

@@ -2,9 +2,18 @@ import { useRef } from "react";
 
 const clickGapMs = 800;
 
-export function SidebarLogo({ onReveal }: { onReveal: () => void }) {
+export function SidebarLogo({ onReveal }: { onReveal?: () => void }) {
   const clicks = useRef({ count: 0, last: 0 });
   const reset = () => { clicks.current.count = 0; };
+  const icon = <img src="/nodalroute.svg" alt="" draggable={false} className="pointer-events-none size-[17px]" />;
+
+  if (!onReveal) {
+    return (
+      <span aria-hidden="true" className="-mx-1 grid size-[25px] shrink-0 place-items-center rounded-md">
+        {icon}
+      </span>
+    );
+  }
 
   return (
     <button
@@ -24,7 +33,7 @@ export function SidebarLogo({ onReveal }: { onReveal: () => void }) {
         }
       }}
     >
-      <img src="/nodalroute.svg" alt="" draggable={false} className="pointer-events-none size-[17px]" />
+      {icon}
     </button>
   );
 }

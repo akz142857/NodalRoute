@@ -1,11 +1,10 @@
-import { ChainEditor } from "../components/ChainEditor";
 import { isWindows, modifier, primaryKey, shortcut } from "../platform";
 import { experiences } from "../experience";
 import { ensureEnglishLoaded, getEnglishDict, tr, useLanguage } from "../interface";
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity, ArrowDownCircle, ArrowLeft, Cloud, Cpu, Globe, Layers, LoaderCircle, Network, Radar,
-  Route, Search, Settings2, ShieldCheck, Wifi, X,
+  Activity, ArrowDownCircle, ArrowLeft, Cloud, Cpu, Globe, LoaderCircle, Network, Radar,
+  Route, Search, Settings2, ShieldCheck, Sparkles, Wifi, X,
 } from "lucide-react";
 import { api, formatError } from "../api";
 import type { AppSettings, IntelApiKeysStatus, ProfileMeta, RuntimeSnapshot } from "../types";
@@ -16,9 +15,13 @@ import { BackupSettings, WifiSettings } from "../components/settings/Data";
 import { AppUpdates } from "../components/settings/AppUpdates";
 import type { AppUpdateController } from "../hooks/useAppUpdate";
 import { BypassSettings, ConnectionSettings, DnsSettings, SniffSettings, TunSettings } from "../components/settings/Network";
+import { useRouteBuddy } from "../buddies";
 import "../components/settings/settings.css";
 
-export type SettingsEntry = "general" | "connection" | "kernel" | "manual" | "updates";
+const BuddiesPage = lazy(() => import("./BuddiesPage"));
+const BuddyIcon = lazy(() => import("../components/BuddyIcon"));
+
+export type SettingsEntry = "general" | "connection" | "kernel" | "manual" | "updates" | "buddies";
 type Props = KernelProps & {
   update: AppUpdateController; snapshot: RuntimeSnapshot; appBusy: boolean; hideIp: boolean;
   entry: SettingsEntry; profiles: ProfileMeta[];
@@ -30,12 +33,12 @@ const categories = ([
   { group: "应用", id: "updates", title: "应用更新", icon: ArrowDownCircle, keywords: "NodalRoute 升级 版本 关于 下载 检查更新 自动更新 安装 重启 GitHub" },
   { group: "应用", id: "kernel", title: "内核管理", icon: Cpu, keywords: "sing-box singbox 版本 下载 检查更新 自动更新 回退 注册 手动指定 本地路径 kernel" },
   { group: "应用", id: "evaluation", title: "网络评估", icon: Activity, keywords: "连接健康监测 圆环 AI 自动评估周期 测速地址 URL 超时时间 IP 威胁情报 密钥 API Key ipapi.is AbuseIPDB" },
+  { group: "应用", id: "buddies", title: "路由伙伴", icon: Sparkles, keywords: "路由伙伴 忍者 炼金师 法师 伙伴 吉祥物 route buddies ninja alchemist wizard" },
   { group: "网络", id: "connection", title: "连接选项", icon: Network, keywords: "混合端口 允许局域网连接 LAN HTTP SOCKS IPv6 QUIC TCP Fast Open AI 策略组 广告 遥测" },
   { group: "网络", id: "tun", title: "虚拟网卡 TUN", icon: ShieldCheck, keywords: "协议栈 路由 MTU 网卡名称 排除网段 CIDR Tailscale 辅助程序 卸载 断线保护 防漂移 Kill Switch 区域锁定" },
   { group: "网络", id: "dns", title: "DNS 设置", icon: Globe, keywords: "域名解析 加密 防泄漏 覆写 Bootstrap 引导 DoH 直连 代理 FakeIP Fake-IP 例外 缓存 自定义 Hosts 内网 办公 家庭 域名后缀 分流 场景" },
   { group: "网络", id: "sniff", title: "域名嗅探", icon: Radar, keywords: "流量识别 排除网段 域名 SNI sniff TLS QUIC CIDR" },
   { group: "网络", id: "bypass", title: "代理绕过", icon: Route, keywords: "绕过系统代理 直连 Bypass 例外 域名 网段" },
-  { group: "网络", id: "chain", title: "链式代理", icon: Layers, keywords: "转发规则 落地节点 中转节点 detour" },
   { group: "数据与自动化", id: "backup", title: "同步与备份", icon: Cloud, keywords: "WebDAV 服务器 用户名 密码 端到端 加密口令 上传 恢复配置" },
   { group: "数据与自动化", id: "wifi", title: "Wi-Fi 场景", icon: Wifi, keywords: "WiFi 网络名称 SSID 切换路由 切换配置 系统代理 自动化" },
 ] as const).filter(c => !isWindows || (c.id !== "tun" && c.id !== "wifi"));
@@ -74,7 +77,7 @@ function validate(s: AppSettings): { page: Category; message: string } | null {
 
 function SettingsPage({ hideIp, entry, onClose, profiles, snapshot, update, onProxyOptions, onOverview, appBusy, ...kernelProps }: Props) {
   useLanguage();
-  const activeProfileId = snapshot.active_profile_id;
+  const { buddy, choose } = useRouteBuddy();
   const tunActive = snapshot.tun.status === "active";
   const proxyActive = snapshot.system_proxy.status === "active";
   const { onNotify, onRefreshData } = kernelProps;
@@ -260,12 +263,18 @@ function SettingsPage({ hideIp, entry, onClose, profiles, snapshot, update, onPr
       onProxyOptions={onProxyOptions} onOverview={onOverview} />,
     kernel: <KernelSettings {...editor} {...kernelProps} showRegistration={entry === "manual"} />,
     evaluation: <EvaluationSettings {...editor} keys={keys} setKeys={setKeys} status={intel} setStatus={setIntel} />,
+    buddies: (
+      <div className="py-6">
+        <Suspense fallback={null}>
+          <BuddiesPage buddy={buddy.id} pats={buddy.pats} onChoose={choose} />
+        </Suspense>
+      </div>
+    ),
     connection: <ConnectionSettings {...editor} />,
     tun: <TunSettings hideIp={hideIp} {...editor} active={tunActive} />,
     dns: <DnsSettings {...editor} />,
     sniff: <SniffSettings {...editor} />,
     bypass: <BypassSettings {...editor} active={proxyActive} />,
-    chain: <ChainEditor hideIp={hideIp} title={tr("添加转发规则")} key={activeProfileId} profileId={activeProfileId} onApplied={onRefreshData} />,
     backup: <BackupSettings {...editor} password={password} setPassword={setPassword} dirty={dirty}
       busy={busy} setBusy={setSyncBusy} onNotify={onNotify} onRestore={async () => {
         const fresh = await api.getSettings();
@@ -312,8 +321,20 @@ function SettingsPage({ hideIp, entry, onClose, profiles, snapshot, update, onPr
               <div className="mb-1 px-[11px] text-xs font-medium text-[var(--ds-text-secondary)]">{tr(group)}</div>
               {items.map(({ id, title: label, icon: Icon }) => (
                 <button key={id} type="button" className="pref-nav-item" aria-current={active === id ? "page" : undefined}
-                  onClick={() => select(id)}>
-                  <Icon className="size-[16px] shrink-0" strokeWidth={1.75} aria-hidden />{tr(label)}
+                  onClick={() => {
+                    if (id === "buddies" && active === "buddies") choose(buddy.id);
+                    else select(id);
+                  }}>
+                  {id === "buddies" ? (
+                    <span className="grid size-[16px] shrink-0 place-content-center" aria-hidden>
+                      <Suspense fallback={<Icon className="size-[16px] shrink-0" strokeWidth={1.75} aria-hidden />}>
+                        <BuddyIcon key={buddy.id + buddy.pats} buddy={buddy.id} variant="nav" />
+                      </Suspense>
+                    </span>
+                  ) : (
+                    <Icon className="size-[16px] shrink-0" strokeWidth={1.75} aria-hidden />
+                  )}
+                  {tr(label)}
                 </button>
               ))}
             </div>;
@@ -336,7 +357,14 @@ function SettingsPage({ hideIp, entry, onClose, profiles, snapshot, update, onPr
             <Search className="size-7" aria-hidden />{tr("没有找到匹配的设置")}
             <button className="pref-button" onClick={() => { setQuery(""); search.current?.focus(); }}>{tr("清除搜索")}</button>
           </div>}
-          {!pages && !error && <div role="status" className="inline-flex items-center gap-2 text-[var(--ds-text-secondary)]">
+          {!pages && active === "buddies" && (
+            <div className="py-6">
+              <Suspense fallback={null}>
+                <BuddiesPage buddy={buddy.id} pats={buddy.pats} onChoose={choose} />
+              </Suspense>
+            </div>
+          )}
+          {!pages && active !== "buddies" && !error && <div role="status" className="inline-flex items-center gap-2 text-[var(--ds-text-secondary)]">
             <LoaderCircle className="size-4 motion-safe:animate-spin" />{tr("正在读取偏好设置…")}
           </div>}
           {pages && <fieldset disabled={busy} className="min-w-0">

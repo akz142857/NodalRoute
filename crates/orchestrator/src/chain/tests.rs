@@ -48,6 +48,7 @@ async fn request(app: &Orchestrator, id: &str, action: Action) -> Change {
         transit: "Asia".into(),
         version: app.chain_preview(id).await.unwrap().version,
         action,
+        isolated: false,
     }
 }
 
@@ -627,4 +628,410 @@ async fn invalid_scoped_rule_can_be_removed_without_applying_the_fallback_graph(
     let unaffected = app.chain_preview(&other).await.unwrap();
     assert_eq!(unaffected.rules.len(), 1);
     assert!(unaffected.rules[0].enabled && unaffected.offline_removals.is_empty());
+}
+
+#[tokio::test]
+async fn isolated_chain_works_on_uri_subscription_with_dns_and_preserves_global() {
+    let uri_sub = "socks5://127.0.0.1:10001#HK-Relay\nsocks5://127.0.0.1:10002#US-Exit\n";
+    let dir = tempfile::tempdir().unwrap();
+    let app =
+        Orchestrator::open_with_paths(VaultPaths::from_root(dir.path().into()).unwrap()).unwrap();
+    let mut settings = app.get_settings().await;
+    settings.ai_core_stability = false;
+    settings.sniff.enabled = false;
+    app.update_settings(settings).await.unwrap();
+    let p = app
+        .import_profile_text("uri".into(), uri_sub.into(), None)
+        .await
+        .unwrap();
+
+    let preview = app.chain_preview(&p.id).await.unwrap();
+    // In-place apply on URI subscription's Proxy group is still blocked by dns consumer (I61).
+    let blocked = app
+        .change_chain(Change {
+            profile: p.id.clone(),
+            version: preview.version.clone(),
+            group: "Proxy".into(),
+            landing: "US-Exit".into(),
+            transit: "HK-Relay".into(),
+            action: Action::Apply,
+            isolated: false,
+        })
+        .await;
+    assert!(blocked.is_err());
+
+    // Isolated mode clones US-Exit into Proxy without mutating original US-Exit or breaking GLOBAL.
+    let outcome = app
+        .change_chain(Change {
+            profile: p.id.clone(),
+            version: preview.version,
+            group: "Proxy".into(),
+            landing: "US-Exit".into(),
+            transit: "HK-Relay".into(),
+            action: Action::Apply,
+            isolated: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome.status, "pending");
+
+    let doc = app.preview_compile(&p.id).await.unwrap().compiled_json;
+    let clone_tag = "HK-Relay → US-Exit";
+    assert_eq!(node(&doc, clone_tag).unwrap()["detour"], "HK-Relay");
+    assert!(node(&doc, "US-Exit").unwrap()["detour"].is_null());
+    assert!(
+        node(&doc, "Proxy").unwrap()["outbounds"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(clone_tag))
+    );
+    // Generated GLOBAL remains intact and does not include the isolated chain clone.
+    let global_members = node(&doc, "GLOBAL").unwrap()["outbounds"]
+        .as_array()
+        .unwrap();
+    assert!(!global_members.contains(&json!(clone_tag)));
+
+    let after_preview = app.chain_preview(&p.id).await.unwrap();
+    assert_eq!(after_preview.rules.len(), 1);
+    assert!(after_preview.rules[0].isolated);
+    assert_eq!(after_preview.rules[0].group, "Proxy");
+    assert_eq!(
+        after_preview.rules[0].applied_tag.as_deref(),
+        Some(clone_tag)
+    );
+    assert!(
+        after_preview
+            .outbounds
+            .iter()
+            .find(|o| o["tag"] == clone_tag)
+            .unwrap()["chain_clone"]
+            == json!(true)
+    );
+
+    // Disable and then remove cleanly offline.
+    app.change_chain(Change {
+        profile: p.id.clone(),
+        version: after_preview.version,
+        group: "Proxy".into(),
+        landing: "US-Exit".into(),
+        transit: "HK-Relay".into(),
+        action: Action::Disable,
+        isolated: true,
+    })
+    .await
+    .unwrap();
+    let disabled_preview = app.chain_preview(&p.id).await.unwrap();
+    assert!(!disabled_preview.rules[0].enabled);
+    assert!(disabled_preview.rules[0].applied_tag.is_none());
+
+    app.change_chain(Change {
+        profile: p.id.clone(),
+        version: disabled_preview.version,
+        group: "".into(),
+        landing: "US-Exit".into(),
+        transit: "HK-Relay".into(),
+        action: Action::Remove,
+        isolated: true,
+    })
+    .await
+    .unwrap();
+    assert!(app.chain_preview(&p.id).await.unwrap().rules.is_empty());
+    assert!(app.get_settings().await.profile_chains.is_empty());
+}
+
+#[tokio::test]
+async fn isolated_chain_works_on_shared_clash_profile_and_rejects_cycles() {
+    let clash = r#"
+proxies:
+  - { name: HK-01, type: socks5, server: 127.0.0.1, port: 10001 }
+  - { name: SG-01, type: socks5, server: 127.0.0.1, port: 10002 }
+  - { name: US-Res, type: socks5, server: 127.0.0.1, port: 10003 }
+proxy-groups:
+  - { name: Proxy, type: select, proxies: [Auto, HK-01, SG-01, US-Res] }
+  - { name: Auto, type: url-test, proxies: [HK-01, SG-01, US-Res], url: "https://www.gstatic.com/generate_204", interval: 300 }
+  - { name: AI, type: select, proxies: [HK-01, SG-01, US-Res] }
+  - { name: ParentOfAI, type: select, proxies: [AI, HK-01] }
+rules:
+  - DOMAIN-SUFFIX,openai.com,AI
+  - MATCH,Proxy
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let app =
+        Orchestrator::open_with_paths(VaultPaths::from_root(dir.path().into()).unwrap()).unwrap();
+    let mut settings = app.get_settings().await;
+    settings.ai_core_stability = false;
+    settings.sniff.enabled = false;
+    app.update_settings(settings).await.unwrap();
+    let p = app
+        .import_profile_text("clash".into(), clash.into(), None)
+        .await
+        .unwrap();
+
+    // Cycle check: transit ParentOfAI reaches group AI -> must be rejected!
+    let preview = app.chain_preview(&p.id).await.unwrap();
+    let cyclic = app
+        .change_chain(Change {
+            profile: p.id.clone(),
+            version: preview.version.clone(),
+            group: "AI".into(),
+            landing: "US-Res".into(),
+            transit: "ParentOfAI".into(),
+            action: Action::Apply,
+            isolated: true,
+        })
+        .await;
+    assert!(cyclic.is_err());
+
+    // Acyclic isolated chain: Auto (contains US-Res) -> cloned US-Res inside AI!
+    let ok = app
+        .change_chain(Change {
+            profile: p.id.clone(),
+            version: preview.version,
+            group: "AI".into(),
+            landing: "US-Res".into(),
+            transit: "Auto".into(),
+            action: Action::Apply,
+            isolated: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(ok.status, "pending");
+
+    let doc = app.preview_compile(&p.id).await.unwrap().compiled_json;
+    let clone_tag = "Auto → US-Res";
+    assert_eq!(node(&doc, clone_tag).unwrap()["detour"], "Auto");
+    assert!(node(&doc, "US-Res").unwrap()["detour"].is_null());
+    assert!(
+        node(&doc, "AI").unwrap()["outbounds"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(clone_tag))
+    );
+    assert!(
+        !node(&doc, "Proxy").unwrap()["outbounds"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(clone_tag))
+    );
+}
+
+#[tokio::test]
+async fn isolated_chain_disambiguates_colliding_tag() {
+    let mut doc = profile(false);
+    doc["outbounds"].as_array_mut().unwrap().push(json!({
+        "type": "http",
+        "tag": "Asia → exit",
+        "server": "127.0.0.1",
+        "server_port": 10099
+    }));
+    let (_dir, app, id) = fixture(doc).await;
+    let preview = app.chain_preview(&id).await.unwrap();
+    app.change_chain(Change {
+        profile: id.clone(),
+        version: preview.version,
+        group: "AI".into(),
+        landing: "exit".into(),
+        transit: "Asia".into(),
+        action: Action::Apply,
+        isolated: true,
+    })
+    .await
+    .unwrap();
+    let compiled = app.preview_compile(&id).await.unwrap().compiled_json;
+    assert_eq!(node(&compiled, "Asia → exit (2)").unwrap()["detour"], "Asia");
+    assert!(node(&compiled, "Asia → exit").unwrap()["detour"].is_null());
+    assert!(node(&compiled, "exit").unwrap()["detour"].is_null());
+}
+
+#[tokio::test]
+async fn isolated_chain_rejects_pinned_landing_and_allows_isolated_draft() {
+    let pin = "aa".repeat(32);
+    let uri = format!(
+        "socks5://127.0.0.1:10001#HK\nhy2://secret@127.0.0.1:8443?pinSHA256={pin}#PinnedExit\n"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let app =
+        Orchestrator::open_with_paths(VaultPaths::from_root(dir.path().into()).unwrap()).unwrap();
+    let mut settings = app.get_settings().await;
+    settings.ai_core_stability = false;
+    settings.sniff.enabled = false;
+    app.update_settings(settings).await.unwrap();
+    let p = app
+        .import_profile_text("pinned".into(), uri, None)
+        .await
+        .unwrap();
+    let preview = app.chain_preview(&p.id).await.unwrap();
+    let err = app
+        .change_chain(Change {
+            profile: p.id.clone(),
+            version: preview.version,
+            group: "Proxy".into(),
+            landing: "PinnedExit".into(),
+            transit: "HK".into(),
+            action: Action::Apply,
+            isolated: true,
+        })
+        .await
+        .err()
+        .unwrap();
+    assert!(err.message.contains("证书固定"), "{err:?}");
+
+    // Isolated draft with a transit group containing landing must succeed.
+    let clash = r#"
+proxies:
+  - { name: HK-01, type: socks5, server: 127.0.0.1, port: 10001 }
+  - { name: US-Res, type: socks5, server: 127.0.0.1, port: 10002 }
+proxy-groups:
+  - { name: Auto, type: url-test, proxies: [HK-01, US-Res], url: "https://www.gstatic.com/generate_204", interval: 300 }
+  - { name: AI, type: select, proxies: [HK-01, US-Res] }
+rules:
+  - MATCH,AI
+"#;
+    let p2 = app
+        .import_profile_text("clash-draft".into(), clash.into(), None)
+        .await
+        .unwrap();
+    let preview2 = app.chain_preview(&p2.id).await.unwrap();
+    let draft = app
+        .change_chain(Change {
+            profile: p2.id.clone(),
+            version: preview2.version,
+            group: "AI".into(),
+            landing: "US-Res".into(),
+            transit: "Auto".into(),
+            action: Action::Draft,
+            isolated: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(draft.status, "draft");
+}
+
+#[tokio::test]
+async fn two_broken_isolated_chains_can_be_removed_one_by_one_in_repair_only() {
+    let (_dir, app, id) = fixture(profile(false)).await;
+    for landing in ["exit", "base"] {
+        let preview = app.chain_preview(&id).await.unwrap();
+        app.change_chain(Change {
+            profile: id.clone(),
+            version: preview.version,
+            group: "AI".into(),
+            landing: landing.into(),
+            transit: "Asia".into(),
+            action: Action::Apply,
+            isolated: true,
+        })
+        .await
+        .unwrap();
+    }
+    // Break both chains simultaneously by renaming their shared transit.
+    let mut broken = profile(false);
+    broken["outbounds"][3]["tag"] = json!("RenamedAsia");
+    let raw = app.data.read().await.paths.profile_raw_path(&id);
+    std::fs::write(raw, broken.to_string()).unwrap();
+
+    let p1 = app.chain_preview(&id).await.unwrap();
+    assert!(p1.repair_only);
+    assert_eq!(p1.offline_removals.len(), 2);
+
+    // Removing the first broken chain must succeed instead of deadlocking on the second.
+    app.change_chain(Change {
+        profile: id.clone(),
+        version: p1.version,
+        group: "".into(),
+        landing: "exit".into(),
+        transit: "Asia".into(),
+        action: Action::Remove,
+        isolated: true,
+    })
+    .await
+    .unwrap();
+
+    let p2 = app.chain_preview(&id).await.unwrap();
+    assert!(p2.repair_only);
+    assert_eq!(p2.offline_removals, vec!["base".to_string()]);
+
+    app.change_chain(Change {
+        profile: id.clone(),
+        version: p2.version,
+        group: "".into(),
+        landing: "base".into(),
+        transit: "Asia".into(),
+        action: Action::Remove,
+        isolated: true,
+    })
+    .await
+    .unwrap();
+
+    let p3 = app.chain_preview(&id).await.unwrap();
+    assert!(!p3.repair_only && p3.rules.is_empty());
+}
+
+#[tokio::test]
+async fn find_isolated_tag_ignores_preexisting_same_name_detour_and_empty_parens() {
+    let mut doc = profile(false);
+    doc["outbounds"].as_array_mut().unwrap().extend([
+        json!({
+            "type": "http",
+            "tag": "Asia → exit",
+            "server": "127.0.0.1",
+            "server_port": 10099,
+            "detour": "Asia"
+        }),
+        json!({
+            "type": "http",
+            "tag": "Asia → exit ()",
+            "server": "127.0.0.1",
+            "server_port": 10002,
+            "detour": "Asia"
+        }),
+    ]);
+    doc["outbounds"][2]["outbounds"]
+        .as_array_mut()
+        .unwrap()
+        .extend([json!("Asia → exit"), json!("Asia → exit ()")]);
+    let (_dir, app, id) = fixture(doc).await;
+    let preview = app.chain_preview(&id).await.unwrap();
+    app.change_chain(Change {
+        profile: id.clone(),
+        version: preview.version,
+        group: "AI".into(),
+        landing: "exit".into(),
+        transit: "Asia".into(),
+        action: Action::Apply,
+        isolated: true,
+    })
+    .await
+    .unwrap();
+    let compiled = app.preview_compile(&id).await.unwrap();
+    assert_eq!(
+        compiled.isolated_chain_tags.get("exit").map(String::as_str),
+        Some("Asia → exit (2)")
+    );
+    assert_eq!(
+        singbox_compiler::find_isolated_tag(&compiled.compiled_json, "AI", "exit", "Asia")
+            .as_deref(),
+        Some("Asia → exit (2)")
+    );
+    let after = app.chain_preview(&id).await.unwrap();
+    assert_eq!(
+        after.rules[0].applied_tag.as_deref(),
+        Some("Asia → exit (2)")
+    );
+    assert_eq!(
+        after
+            .outbounds
+            .iter()
+            .find(|o| o["tag"] == "Asia → exit")
+            .unwrap()["chain_clone"],
+        json!(false)
+    );
+    assert_eq!(
+        after
+            .outbounds
+            .iter()
+            .find(|o| o["tag"] == "Asia → exit (2)")
+            .unwrap()["chain_clone"],
+        json!(true)
+    );
 }

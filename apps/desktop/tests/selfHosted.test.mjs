@@ -25,7 +25,9 @@ import {
   validateSshForm,
   worstPatrolHealth,
 } from "../src/selfHosted.ts";
+import { readFileSync } from "node:fs";
 import { english } from "../src/en.ts";
+import { coreEnglish, translateCore } from "../src/enCore.ts";
 
 test("validateSshForm accepts valid targets and blocks injection or loopback hosts", () => {
   const ok = validateSshForm(" admin_01 ", " [2001:db8::10] ", "2222");
@@ -625,4 +627,48 @@ test("rollback follow-up releases the wait without confirming a different backup
     const current = { latest_backup_id: "current", latest_backup_restored: restored };
     assert.equal(rollbackFollowUp(100, 101, "current", current), restored ? "confirmed" : "unverified");
   }
+});
+
+test("every self-hosted message the core can compose has an English version", () => {
+  const dir = new URL("../../../crates/orchestrator/src/self_hosted/", import.meta.url);
+  const source = ["audit", "diagnose", "guardian", "maintenance", "mod", "monitor", "patrol", "ssh", "upgrade_plan"]
+    .map((name) => readFileSync(new URL(`${name}.rs`, dir), "utf8").split(/#\[cfg\(test\)\]\s*mod \w+ \{/)[0])
+    .join("\n")
+    .replace(/^\s*\/\/.*$/gm, "");
+  const fragments = ["已保存", "已撤销", "、", "；", " · 同机共 {} 个入站"];
+  const messages = [...source.matchAll(/"((?:[^"\\]|\\.)*)"/g)]
+    .map((m) => m[1])
+    .filter((text) => /[\u4e00-\u9fff]/.test(text) && !fragments.includes(text) && !text.includes("{change}"));
+  assert.ok(messages.length > 380);
+  for (const change of ["已保存", "已撤销"])
+    messages.push(`指纹${change}，但自动重载运行内核失败（{}）；重启内核后将生效。`, `指纹${change}；当前由 TUN 接管流量，请重新开启 TUN 使更改生效。`);
+  const missing = messages.filter((message) => {
+    const sample = message.replace(/\{[^{}]*\}/g, "value-1");
+    const text = translateCore(sample);
+    return !text || /[\u4e00-\u9fff]/.test(text) || text.split("value-1").length !== sample.split("value-1").length;
+  });
+  assert.deepEqual(missing, []);
+  assert.ok(Object.values(coreEnglish).every((text) => !/[\u4e00-\u9fff]/.test(text)));
+});
+
+test("lists, labels and nested values inside a message are translated too", () => {
+  assert.equal(
+    translateCore("服务器侧直连 api.example.com（HTTP 401 未经授权（需认证））、www.example.com（可达） 均正常响应（2xx/3xx 或 401 需认证），未见服务器出口阻断。"),
+    "The server gets normal responses from api.example.com (HTTP 401 unauthorized (sign-in required)), www.example.com (reachable) (2xx/3xx, or 401 needing sign-in). Its exit does not look blocked.",
+  );
+  assert.equal(
+    translateCore("目标入站端口未监听或未匹配（入站端口 443（hysteria2）当前未监听）；服务器资源负载过高（内存 95.0% · 1m 负载 8.00 · CPU 97.0%）"),
+    "The inbound port is not listening or not configured (Inbound port 443 (hysteria2) is not listening); The server is overloaded (Memory 95.0% · 1m load 8.00 · CPU 97.0%)",
+  );
+  assert.equal(translateCore("hysteria2 :443 (udp) · 同机共 2 个入站"), "hysteria2 :443 (udp) · 2 inbounds on this server");
+  assert.equal(translateCore("我的节点（备用）"), null);
+});
+
+test("joined maintenance messages translate whole and keep inserted names", () => {
+  assert.equal(
+    translateCore("变更后复测未通过，已通过 SSH 立即回滚至备份状态并恢复 sing-box.service。已恢复原出口 东京 01。 和维护前的断线保护设置。"),
+    "The retest after the change failed. The backup was restored over SSH and sing-box.service is back. The original exit 东京 01。 and the earlier kill switch setting are restored.",
+  );
+  assert.match(translateCore("备用线路预检失败，未写服务器。防火墙启用后，备用节点不可达。"), /not changed\. The backup node is unreachable/);
+  assert.equal(translateCore("请重新体检以核实服务器备份。未知文案"), null);
 });

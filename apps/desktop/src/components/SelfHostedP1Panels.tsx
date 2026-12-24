@@ -17,7 +17,8 @@ import {
   Stethoscope,
 } from "lucide-react";
 import { api, formatError, formatRelativeTime } from "../api";
-import { tr, useLanguage } from "../interface";
+import { coreText, tr, useLanguage } from "../interface";
+import { scrubIpAddresses } from "../ipPrivacy";
 import {
   formatByteRate,
   formatDurationCompact,
@@ -43,6 +44,7 @@ import type {
 import { InlineBanner, SshPrereqNotice, StatusPill, type BadgeTone } from "./SelfHostedUi";
 
 export interface MonitorPanelProps {
+  hideIp: boolean;
   profileId: string;
   nodeTag: string;
   status: SelfHostedNodeStatus | null;
@@ -55,6 +57,7 @@ export interface MonitorPanelProps {
 const INTERVAL_OPTIONS_MS = [5000, 10000, 15000, 30000] as const;
 
 export const SelfHostedMonitorPanel: React.FC<MonitorPanelProps> = ({
+  hideIp,
   profileId,
   nodeTag,
   status,
@@ -429,7 +432,7 @@ export const SelfHostedMonitorPanel: React.FC<MonitorPanelProps> = ({
         )}
       />
 
-      {error && <InlineBanner tone="error">{error}</InlineBanner>}
+      {error && <InlineBanner tone="error">{scrubIpAddresses(error, hideIp)}</InlineBanner>}
 
       {expanded && sample && proc && res && net && conn && (
         <div className="space-y-3">
@@ -623,7 +626,7 @@ export const SelfHostedMonitorPanel: React.FC<MonitorPanelProps> = ({
             </div>
             {conn.udp_metric_note && (
               <div className="text-[10.5px] text-[var(--ds-text-secondary)]">
-                {conn.udp_metric_note}
+                {coreText(conn.udp_metric_note)}
               </div>
             )}
           </div>
@@ -631,7 +634,7 @@ export const SelfHostedMonitorPanel: React.FC<MonitorPanelProps> = ({
           {sample.notes.length > 0 && (
             <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-[var(--ds-text-secondary)]">
               {sample.notes.map((n, i) => (
-                <li key={i}>{n}</li>
+                <li key={i}>{coreText(n)}</li>
               ))}
             </ul>
           )}
@@ -652,6 +655,7 @@ export const SelfHostedMonitorPanel: React.FC<MonitorPanelProps> = ({
 // ---------------------------------------------------------------------------
 
 export interface DiagnosisPanelProps {
+  hideIp: boolean;
   profileId: string;
   nodeTag: string;
   status: SelfHostedNodeStatus | null;
@@ -720,8 +724,10 @@ function renderEndpointLine(ep: EndpointProbeObservation): React.ReactNode {
 const ServiceDiagnosisCard: React.FC<{
   svc: LlmJointServiceDiagnosis;
   language: string;
+  hideIp: boolean;
   onNotify: (msg: string) => void;
-}> = ({ svc, language, onNotify }) => {
+}> = ({ svc, language, hideIp, onNotify }) => {
+  const scrub = (text: string) => scrubIpAddresses(coreText(text), hideIp);
   const meta = verdictMeta(svc.verdict);
   const openOfficial = (id: string) => {
     void api.openServiceStatus(id).catch((e) => onNotify(formatError(e)));
@@ -748,9 +754,9 @@ const ServiceDiagnosisCard: React.FC<{
         </span>
       </div>
 
-      <p className="text-[11.5px] text-[var(--ds-text-primary)]">{svc.summary}</p>
+      <p className="text-[11.5px] text-[var(--ds-text-primary)]">{scrub(svc.summary)}</p>
 
-      {svc.suggestions.length > 0 && <p className="text-[var(--ds-accent)]">{svc.suggestions[0]}</p>}
+      {svc.suggestions.length > 0 && <p className="text-[var(--ds-accent)]">{scrub(svc.suggestions[0])}</p>}
       <details>
       <summary className="mb-2 cursor-pointer text-[var(--ds-text-secondary)]">{tr("技术详情")}</summary>
       <div className="grid grid-cols-1 gap-2 lg:grid-cols-3">
@@ -763,7 +769,7 @@ const ServiceDiagnosisCard: React.FC<{
             </span>
           </div>
           <div className="text-[11px] text-[var(--ds-text-secondary)] break-words">
-            {svc.official.description}
+            {coreText(svc.official.description)}
           </div>
           {svc.official.active_incidents.length > 0 && (
             <div className="text-[10.5px] text-[var(--ds-amber)] break-words">
@@ -772,7 +778,7 @@ const ServiceDiagnosisCard: React.FC<{
           )}
           {svc.official.coverage_note && (
             <div className="text-[10.5px] text-[var(--ds-text-secondary)]/90">
-              {svc.official.coverage_note}
+              {coreText(svc.official.coverage_note)}
             </div>
           )}
           <div className="flex flex-wrap gap-2 pt-0.5">
@@ -813,7 +819,7 @@ const ServiceDiagnosisCard: React.FC<{
           </div>
           {svc.server_probe.note && (
             <div className="text-[10.5px] text-[var(--ds-text-secondary)]">
-              {svc.server_probe.note}
+              {scrub(svc.server_probe.note)}
             </div>
           )}
         </div>
@@ -828,7 +834,7 @@ const ServiceDiagnosisCard: React.FC<{
           </div>
           {svc.local_probe.observed_chain.length > 0 && (
             <div className="mono text-[10.5px] text-[var(--ds-text-secondary)] break-words">
-              {tr("观察链路")}：{svc.local_probe.observed_chain.join(" → ")}
+              {tr("观察链路")}：{scrubIpAddresses(svc.local_probe.observed_chain.join(" → "), hideIp)}
             </div>
           )}
           <div className="text-[10.5px] text-[var(--ds-text-secondary)]">
@@ -842,7 +848,7 @@ const ServiceDiagnosisCard: React.FC<{
           </div>
           {svc.local_probe.note && (
             <div className="text-[10.5px] text-[var(--ds-text-secondary)]">
-              {svc.local_probe.note}
+              {scrub(svc.local_probe.note)}
             </div>
           )}
         </div>
@@ -857,7 +863,7 @@ const ServiceDiagnosisCard: React.FC<{
               <div className="font-medium text-[var(--ds-text-primary)]">{tr("可能原因")}</div>
               <ul className="list-disc pl-4 space-y-0.5 text-[var(--ds-text-secondary)]">
                 {svc.possible_causes.map((c, i) => (
-                  <li key={i}>{c}</li>
+                  <li key={i}>{scrub(c)}</li>
                 ))}
               </ul>
             </div>
@@ -867,7 +873,7 @@ const ServiceDiagnosisCard: React.FC<{
               <div className="font-medium text-[var(--ds-text-primary)]">{tr("排查建议")}</div>
               <ul className="list-disc pl-4 space-y-0.5 text-[var(--ds-text-secondary)]">
                 {svc.suggestions.slice(1).map((s, i) => (
-                  <li key={i}>{s}</li>
+                  <li key={i}>{scrub(s)}</li>
                 ))}
               </ul>
             </div>
@@ -879,6 +885,7 @@ const ServiceDiagnosisCard: React.FC<{
 };
 
 export const SelfHostedLlmDiagnosisPanel: React.FC<DiagnosisPanelProps> = ({
+  hideIp,
   profileId,
   nodeTag,
   status,
@@ -971,14 +978,14 @@ export const SelfHostedLlmDiagnosisPanel: React.FC<DiagnosisPanelProps> = ({
         )}
       />
 
-      {error && <InlineBanner tone="error">{error}</InlineBanner>}
+      {error && <InlineBanner tone="error">{scrubIpAddresses(error, hideIp)}</InlineBanner>}
 
       {report && (
         <div className="space-y-3">
           {/* Per-service cards */}
           <div className="space-y-2.5">
             {report.services.map((svc) => (
-              <ServiceDiagnosisCard
+              <ServiceDiagnosisCard hideIp={hideIp}
                 key={svc.service_id}
                 svc={svc}
                 language={language}
@@ -1012,7 +1019,7 @@ export const SelfHostedLlmDiagnosisPanel: React.FC<DiagnosisPanelProps> = ({
                 </>
               ) : (
                 <div className="text-[var(--ds-amber)] break-words">
-                  {tr("SSH 不可达")}：{report.server.ssh_error ?? tr("未知")}
+                  {tr("SSH 不可达")}：{scrubIpAddresses(coreText(report.server.ssh_error ?? tr("未知")), hideIp)}
                 </div>
               )}
             </div>

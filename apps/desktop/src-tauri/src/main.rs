@@ -848,13 +848,6 @@ async fn probe_ai_readiness<R: tauri::Runtime>(
 }
 
 #[tauri::command]
-async fn get_cached_ai_readiness(
-    state: State<'_, AppState>,
-) -> CmdResult<Option<AiReadinessReport>> {
-    Ok(state.orch.get_cached_ai_readiness().await)
-}
-
-#[tauri::command]
 async fn exit_protection(state: State<'_, AppState>) -> CmdResult<ExitStatus> {
     Ok(state.orch.exit_protection().await)
 }
@@ -1388,8 +1381,8 @@ async fn release_port_conflict(
 }
 
 #[tauri::command]
-async fn kill_local_process(state: State<'_, AppState>, pid: u32) -> CmdResult<()> {
-    state.orch.kill_local_process(pid).await.map_err(Into::into)
+async fn kill_local_process(state: State<'_, AppState>, pid: u32, name: String) -> CmdResult<()> {
+    state.orch.kill_local_process(pid, &name).await.map_err(Into::into)
 }
 
 #[tauri::command]
@@ -1861,7 +1854,6 @@ fn main() {
             probe_cloudflare_diagnostics,
             run_cloudflare_speedtest,
             probe_ai_readiness,
-            get_cached_ai_readiness,
             exit_protection,
             set_exit_protection,
             allow_exit,

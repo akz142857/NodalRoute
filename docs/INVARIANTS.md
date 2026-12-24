@@ -11,6 +11,10 @@
 | T14 | 合并到其他应用的记录不继承原应用包路径。 | 同模块的 daily_app_overflow_into_other 测试。 |
 | T15、T16 | 手动刷新在自动请求交错后仍能结束。离开实时页后旧列表失效。 | [应用详情](../apps/desktop/src/components/TrafficAppDetailView.tsx)的手动请求计数和实时快照，配合[模拟回包顺序测试](../scripts/desktop-smoke.py)中的 check_detail_refresh。 |
 
+## 2026-12-24 隔离式链式代理 I73–I76，TUN 与 PF I77–I81，自建节点 I82–I87，已移除链路 I88，应用规则与多进程 I89–I91，独立复审 I92–I93
+
+陈述、反例、证据范围和剩余风险见[评审方案与结果](REVIEW-PLAN-2026-12-24.md)。
+
 ## 历史审查基线
 
 [评估刷新、连接连续性与 I31–I40 检查](REVIEW-2026-12-16-EVALUATION.md)以 `c3d20e1` 和本地修复为基线。另见[12 月 15 日的审查、形式化检查和实测](REVIEW-2026-12-15.md)。下方保留早期结果，便于核对不同基线。

@@ -8,10 +8,10 @@ use std::collections::HashSet;
 fn fail(msg: &str) -> RouteError {
     RouteError::new(FailureStage::SubscriptionFetch, msg)
 }
-const CHANGED: &str = "Subscription, settings or network changed during refresh. Retry.";
-const CHOOSE: &str = "Choose a download path before refreshing this subscription.";
+const CHANGED: &str = "刷新期间订阅、设置或网络已变化，请重试。";
+const CHOOSE: &str = "请先选择下载方式，再刷新此订阅。";
 const RECOVERY: &str =
-    "Refresh recovery is incomplete. Preserve the vault and restart to recover.";
+    "刷新恢复未完成。请保留数据目录并重启应用以恢复。";
 
 struct Flight<'a>(&'a std::sync::Mutex<HashSet<String>>, String);
 impl Drop for Flight<'_> {
@@ -181,6 +181,68 @@ fn check_compiled_change(
     )
 }
 
+/// Names of the profile's disabled chains that have their own copy of the exit.
+fn disabled_names(settings: &AppSettings, profile: &str) -> Vec<String> {
+    settings
+        .profile_chains
+        .get(profile)
+        .into_iter()
+        .flat_map(|chains| chains.values())
+        .filter(|c| c.isolated)
+        .filter_map(|c| c.rule.as_ref().filter(|r| !r.enabled))
+        .map(|r| crate::chain::clone_name(&r.transit_tag, &r.landing_tag))
+        .collect()
+}
+
+/// Whether `check_released_names` can refuse anything. Avoids a compilation.
+pub(super) fn reserves_names(
+    settings: &AppSettings,
+    profile: &str,
+    removed: &std::collections::BTreeSet<(String, String)>,
+) -> bool {
+    !removed.is_empty() || !disabled_names(settings, profile).is_empty()
+}
+
+// A chain disabled or removed while the kernel was stopped leaves its name in
+// the kernel's stored selections. A new node must not take that name over.
+pub(super) fn check_released_names(
+    old: &Value,
+    new: &Value,
+    settings: &AppSettings,
+    profile: &str,
+    removed: &std::collections::BTreeSet<(String, String)>,
+) -> RouteResult<()> {
+    let disabled = disabled_names(settings, profile);
+    if disabled.is_empty() && removed.is_empty() {
+        return Ok(());
+    }
+    let before = tags(old);
+    let after = tags(new);
+    let reuses = |tag: &str, name: &str| {
+        tag.strip_prefix(name)
+            .is_some_and(|rest| rest.is_empty() || (rest.starts_with(" (") && rest.ends_with(')')))
+    };
+    // Only a new member of the same group can take over its stored selection.
+    let has = |nodes: &HashMap<&str, &Value>, group: &str, tag: &Value| {
+        nodes.get(group).and_then(|g| g["outbounds"].as_array()).is_some_and(|m| m.contains(tag))
+    };
+    if removed.iter().any(|(group, name)| {
+        after.get(group.as_str()).and_then(|g| g["outbounds"].as_array()).is_some_and(|members| {
+            members.iter().any(|tag| {
+                tag.as_str().is_some_and(|t| reuses(t, name)) && !has(&before, group, tag)
+            })
+        })
+    }) {
+        return Err(fail("配置中有节点与已移除的链式代理同名，已保留原配置。请启动内核，在原策略组中切换一次节点后重试。"));
+    }
+    if after.keys().any(|tag| {
+        !before.contains_key(tag) && disabled.iter().any(|name| reuses(tag, name))
+    }) {
+        return Err(fail("配置中有节点与链式代理同名，已保留原配置。请移除该链路后重试。"));
+    }
+    Ok(())
+}
+
 fn check_policy(
     old: &Value,
     new: &Value,
@@ -190,7 +252,7 @@ fn check_policy(
     same_route: bool,
 ) -> RouteResult<()> {
     if source::proxy_count(new) == 0 {
-        return Err(fail("No valid proxy nodes"));
+        return Err(fail("没有有效的代理节点。"));
     }
     if !same_route
         || old["dns"] != new["dns"]
@@ -200,7 +262,7 @@ fn check_policy(
         || old["services"] != new["services"]
     {
         return Err(fail(
-            "Routing, DNS or runtime configuration changed. Review as a new profile.",
+            "路由、DNS 或运行配置已变化，请作为新配置导入并核对。",
         ));
     }
     let before = tags(old);
@@ -230,7 +292,7 @@ fn check_policy(
     };
     if pinned(old) != pinned(new) {
         return Err(fail(
-            "Pinned certificate or probe target changed. Review as a new profile.",
+            "证书固定或探测目标已变化，请作为新配置导入并核对。",
         ));
     }
     for defaults in [false, true] {
@@ -246,16 +308,22 @@ fn check_policy(
             || (defaults && implicit_direct(new, &proposed) && !implicit_direct(old, &current))
         {
             return Err(fail(
-                "Refresh introduces a direct route. Review as a new profile.",
+                "刷新会引入直连线路，请作为新配置导入并核对。",
             ));
         }
     }
     // Scoped chain preservation (I55): only block when a chain that was active
     // in `old` would be broken by `after`. Unrelated global rules for other
     // profiles must not brick refreshing this profile.
-    for landing in old_isolated.keys() {
-        if !new_isolated.contains_key(landing) {
-            return Err(fail("An enabled proxy chain would be broken"));
+    // The kernel also stores the selected chain by its generated name. If a
+    // source node takes that name, the selection silently moves to that node.
+    for (landing, tag) in old_isolated {
+        match new_isolated.get(landing) {
+            None => return Err(fail("刷新会破坏已启用的链式代理，已保留原配置。")),
+            Some(now) if now != tag => {
+                return Err(fail("配置中有节点与链式代理同名，已保留原配置。请移除该链路后重试。"));
+            }
+            _ => {}
         }
     }
     for chain in settings.chain_proxies.iter().filter(|c| c.enabled) {
@@ -271,7 +339,7 @@ fn check_policy(
                 .get(chain.landing_tag.as_str())
                 .is_none_or(|o| o["detour"] != chain.transit_tag)
         {
-            return Err(fail("An enabled proxy chain would be broken"));
+            return Err(fail("刷新会破坏已启用的链式代理，已保留原配置。"));
         }
     }
     let old_clones: std::collections::HashSet<&str> =
@@ -314,13 +382,13 @@ fn check_policy(
         let tls = &ob["tls"];
         if ob["type"] == "socks" && ob.get("tls").is_some() {
             return Err(fail(
-                "Refresh weakens TLS, a proxy chain or routing. Review as a new profile.",
+                "刷新会削弱 TLS、链式代理或路由，请作为新配置导入并核对。",
             ));
         }
         if let Some(prev) = before.get(name).filter(|_| !old_clones.contains(name)) {
             if weakens_prior(prev, ob) {
                 return Err(fail(
-                    "Refresh weakens TLS, a proxy chain or routing. Review as a new profile.",
+                    "刷新会削弱 TLS、链式代理或路由，请作为新配置导入并核对。",
                 ));
             }
             continue;
@@ -331,7 +399,7 @@ fn check_policy(
         {
             if slot.as_slice().iter().any(|prev| weakens_prior(prev, ob)) {
                 return Err(fail(
-                    "Refresh weakens TLS, a proxy chain or routing. Review as a new profile.",
+                    "刷新会削弱 TLS、链式代理或路由，请作为新配置导入并核对。",
                 ));
             }
             continue;
@@ -347,7 +415,7 @@ fn check_policy(
                 && (all_tls || proto_requires_tls))
         {
             return Err(fail(
-                "Refresh weakens TLS, a proxy chain or routing. Review as a new profile.",
+                "刷新会削弱 TLS、链式代理或路由，请作为新配置导入并核对。",
             ));
         }
     }
@@ -465,7 +533,7 @@ impl Orchestrator {
         confirmation: Option<String>,
     ) -> RouteResult<RefreshOutcome> {
         if !self.refreshes.lock().unwrap().insert(id.into()) {
-            return Err(fail("Refresh already in progress"));
+            return Err(fail("正在刷新，请稍候。"));
         }
         let _flight = Flight(&self.refreshes, id.into());
         let (
@@ -482,7 +550,7 @@ impl Orchestrator {
             let g = self.data.read().await;
             let p = g.profile(id)?.clone();
             if !p.has_remote_url {
-                return Err(fail("No remote subscription"));
+                return Err(fail("此配置没有远程订阅。"));
             }
             if scheduled
                 && (p.refresh_paused
@@ -514,24 +582,25 @@ impl Orchestrator {
         let account = format!("sub-url-{id}");
         let prepared = async {
             let url = sync_backup::load_secret(&paths.root, &account)?
-                .ok_or_else(|| fail("Missing private source"))?;
+                .ok_or_else(|| fail("缺少订阅地址。"))?;
             if source::is_wrapped(&url) && profile.download_via_proxy.is_none() {
                 return Err(fail(CHOOSE));
             }
             let raw_path = paths.profile_raw_path(id);
             let old_raw = tokio::task::spawn_blocking(move || std::fs::read_to_string(raw_path))
                 .await
-                .map_err(|_| fail("Missing old profile"))?
-                .map_err(|_| fail("Missing old profile"))?;
+                .map_err(|_| fail("缺少原配置。"))?
+                .map_err(|_| fail("缺少原配置。"))?;
             let fetched = subscription::fetch_profile(&url, proxy?.as_deref()).await?;
             let pid = id.to_owned();
             let kind = profile.source_kind;
             let skip = profile.skip_unsupported;
+            let removed_chains = crate::chain::removed_names(&paths, id)?;
             let can_fast_path = profile.source_checked && profile.migration_notice.is_none();
             let mut result = tokio::task::spawn_blocking(move || {
                 if singbox_compiler::detect_source_kind(&fetched.body)? != kind {
                     return Err(fail(
-                        "Subscription format changed. Review as a new profile.",
+                        "订阅格式已变化，请作为新配置导入并核对。",
                     ));
                 }
                 let raw = imports::clean(fetched.body, kind, skip)?;
@@ -584,6 +653,7 @@ impl Orchestrator {
                     None,
                     Some(&old.compiled_json),
                 )?;
+                check_released_names(&old.compiled_json, &output.compiled_json, &settings, &pid, &removed_chains)?;
                 let mut scoped = settings;
                 scoped.chain_proxies = scoped.effective_in_place_chains(&pid);
                 check_compiled_change(&old, &output, &scoped)?;
@@ -601,7 +671,7 @@ impl Orchestrator {
                 })
             })
             .await
-            .map_err(|_| fail("Subscription compilation failed"))??;
+            .map_err(|_| fail("订阅编译失败。"))??;
             // Never probe inactive sources. Bind network evidence to the candidate
             // before acquiring the writer lock and rechecking the route epoch.
             if was_active
@@ -644,7 +714,7 @@ impl Orchestrator {
                         ..
                     }
             ) {
-                return Err(fail("Unable to establish active TUN ownership"));
+                return Err(fail("无法确认当前 TUN 的归属。"));
             }
             let tun =
                 matches!(&g.snapshot.tun, TunState::Active { profile_id: Some(pid), .. } if pid == id);
@@ -797,7 +867,7 @@ impl Orchestrator {
                     }
                 } else {
                     let _ = g.edit_profile(&pid, |p| {
-                        record_failure(p, "Subscription check or activation failed")
+                        record_failure(p, "订阅核对或启用失败。")
                     });
                 }
                 orch.publish_locked(&mut g);
@@ -860,12 +930,12 @@ impl Orchestrator {
             )
         })
         .await
-        .map_err(|_| fail("Runtime compilation failed"))??;
+        .map_err(|_| fail("运行配置编译失败。"))??;
         let output = managed_rules::resolve(paths, id, output, None)?;
         let output = pinning::offline_check(output)?;
         let mut plan = exit_protection::Plan::prepare(&output.compiled_json, policy, tun);
         let temp =
-            tempfile::tempdir_in(&paths.run_dir).map_err(|_| fail("Cannot stage preflight"))?;
+            tempfile::tempdir_in(&paths.run_dir).map_err(|_| fail("无法准备配置预检。"))?;
         if tun {
             plan.stage_live(temp.path(), &output.compiled_json, &secret)?
         }
@@ -878,7 +948,7 @@ impl Orchestrator {
         )?;
         preflight_check_config(bin, staged.path())
             .await
-            .map_err(|_| fail("Kernel rejected the candidate configuration"))
+            .map_err(|_| fail("内核拒绝了新配置，已保留原配置。"))
     }
 
     async fn commit_refresh(
@@ -914,7 +984,7 @@ impl Orchestrator {
                         {
                             fail(&err.message)
                         } else {
-                            fail("Candidate preflight or activation failed")
+                            fail("新配置预检或启用失败。")
                         };
                         e.rolled_back = err.rolled_back;
                         e
@@ -1244,6 +1314,50 @@ mod tests {
         let mut scoped = settings.clone();
         scoped.chain_proxies = scoped.effective_in_place_chains("p1");
         check_compiled_change(&old, &new, &scoped).unwrap();
+
+        // The kernel persists selections by tag. A source node taking over the
+        // clone's name must not inherit the user's selection.
+        let mut squatting = old_raw.clone();
+        squatting["outbounds"].as_array_mut().unwrap().push(json!(
+            {"tag":"HK-01 → US-01","type":"vless","server":"other.example.com","server_port":443,"tls":{"enabled":true}}
+        ));
+        let squatted = singbox_compiler::compile_profile(
+            "p1",
+            &squatting.to_string(),
+            SourceKind::SingBoxJson,
+            &[],
+            &settings,
+            None,
+            Some(&old.compiled_json),
+        )
+        .unwrap();
+        assert_eq!(squatted.isolated_chain_tags["US-01"], "HK-01 → US-01 (2)");
+        assert!(check_compiled_change(&old, &squatted, &scoped).is_err());
+        // The reverse rename would silently drop the selection to the default.
+        assert!(check_compiled_change(&squatted, &old, &scoped).is_err());
+
+        // The same name stays reserved while the chain is only disabled.
+        let mut disabled = settings.clone();
+        let chain = disabled.profile_chains.get_mut("p1").unwrap().get_mut("US-01").unwrap();
+        chain.rule.as_mut().unwrap().enabled = false;
+        let reserved = |settings: &AppSettings, from: &Value, to: &Value| {
+            check_released_names(from, to, settings, "p1", &Default::default()).is_ok()
+        };
+        assert!(!reserved(&disabled, &old_raw, &squatting));
+        assert!(reserved(&disabled, &old_raw, &added_cdn_peer));
+        assert!(reserved(&disabled, &squatting, &squatting));
+        assert!(reserved(&settings, &old_raw, &squatting));
+        // Nor once it was removed without a running kernel.
+        let gone = AppSettings::default();
+        let removed = |group: &str| [(group.to_string(), "HK-01 → US-01".to_string())].into();
+        let mut joined = squatting.clone();
+        joined["outbounds"][0]["outbounds"].as_array_mut().unwrap().push(json!("HK-01 → US-01"));
+        assert!(check_released_names(&old_raw, &joined, &gone, "p1", &removed("Proxy")).is_err());
+        // Joining the group later counts too. Other groups and names do not.
+        assert!(check_released_names(&squatting, &joined, &gone, "p1", &removed("Proxy")).is_err());
+        assert!(check_released_names(&old_raw, &squatting, &gone, "p1", &removed("Proxy")).is_ok());
+        assert!(check_released_names(&old_raw, &joined, &gone, "p1", &removed("Other")).is_ok());
+        assert!(check_released_names(&old_raw, &added_cdn_peer, &gone, "p1", &removed("Proxy")).is_ok());
 
         // Dropping the isolated clone from new must be rejected.
         let mut broken = new.clone();

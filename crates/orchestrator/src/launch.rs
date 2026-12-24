@@ -309,7 +309,11 @@ mod tests {
 
     #[tokio::test]
     async fn launch_waits_for_a_quitting_process_to_free_the_port() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // Outside the ephemeral range, so no parallel process takes the UDP side.
+        let first = 10_000 + (std::process::id() % 7_000) as u16;
+        let listener = (first..first + 100)
+            .find_map(|port| std::net::TcpListener::bind(("127.0.0.1", port)).ok())
+            .unwrap();
         let port = listener.local_addr().unwrap().port();
         let release = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(600));
@@ -321,16 +325,45 @@ mod tests {
         release.join().unwrap();
     }
 
+    // Stays below the ephemeral range, where parallel tests bind sockets. Each
+    // caller passes its own base, and the process ID separates parallel runs.
+    #[cfg(target_os = "macos")]
+    fn bound_without_listener(base: u16) -> (tokio::net::TcpSocket, std::net::UdpSocket, u16) {
+        let first = base + (std::process::id() % 7_000) as u16;
+        (first..first + 100)
+            .find_map(|port| {
+                let socket = tokio::net::TcpSocket::new_v4().unwrap();
+                let udp = std::net::UdpSocket::bind(("127.0.0.1", port)).ok()?;
+                socket.bind(([127, 0, 0, 1], port).into()).ok()?;
+                Some((socket, udp, port))
+            })
+            .unwrap()
+    }
+
+    // A child process forked by a parallel test briefly holds a copy of every
+    // socket. Virtual time could reach the deadline before that child execs.
+    // Block the clock until the port is free, for a bounded real time.
+    #[cfg(target_os = "macos")]
+    fn close_and_await_port(socket: tokio::net::TcpSocket, port: u16) {
+        drop(socket);
+        for _ in 0..2_000 {
+            let probe = tokio::net::TcpSocket::new_v4().unwrap();
+            if probe.bind(([127, 0, 0, 1], port).into()).is_ok() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     #[cfg(target_os = "macos")]
     #[tokio::test(start_paused = true)]
     async fn tcp_without_a_listener_can_drain_past_the_normal_deadline() {
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
-        let port = socket.local_addr().unwrap().port();
+        let (socket, udp, port) = bound_without_listener(20_000);
+        drop(udp);
         let start = Instant::now();
         let release = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(31)).await;
-            drop(socket);
+            close_and_await_port(socket, port);
         });
         wait_for_mixed_port(port, false).await.unwrap();
         assert!(start.elapsed() >= Duration::from_secs(31));
@@ -341,18 +374,16 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[tokio::test(start_paused = true)]
     async fn udp_conflict_after_tcp_drains_does_not_inherit_the_extension() {
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
-        let port = socket.local_addr().unwrap().port();
-        let _udp = std::net::UdpSocket::bind(("127.0.0.1", port)).unwrap();
+        let (socket, _udp, port) = bound_without_listener(40_000);
         let start = Instant::now();
         let release = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(15)).await;
-            drop(socket);
+            close_and_await_port(socket, port);
         });
         let error = wait_for_mixed_port(port, false).await.unwrap_err();
         assert!(!error.port_conflict.unwrap().tcp);
-        assert!(start.elapsed() < Duration::from_secs(16));
+        // Leave room for a few extra polls, far below the 45 s extension.
+        assert!(start.elapsed() < Duration::from_secs(20));
         release.await.unwrap();
     }
 
@@ -396,7 +427,10 @@ mod tests {
         let conflict = wait_for_mixed_port(port, false).await.unwrap_err().port_conflict.unwrap();
         assert_eq!(conflict.port, port);
         assert!(!conflict.tcp);
-        assert_eq!(start.elapsed(), PORT_RELEASE_WAIT);
+        // Virtual time packs all polls into a few milliseconds, and macOS may still
+        // report the probe's own closed listener once. Allow for one more poll.
+        assert!(start.elapsed() >= PORT_RELEASE_WAIT);
+        assert!(start.elapsed() < PORT_RELEASE_WAIT + Duration::from_secs(1));
         drop(udp);
     }
 

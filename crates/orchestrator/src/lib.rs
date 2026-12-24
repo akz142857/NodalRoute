@@ -316,7 +316,6 @@ pub struct Orchestrator {
     exit_denials: broadcast::Sender<exit_protection::Denial>,
     telemetry_tx: broadcast::Sender<TelemetryEvent>,
     _telemetry_keepalive: Arc<broadcast::Receiver<TelemetryEvent>>,
-    ai_report_tx: broadcast::Sender<core_model::AiReadinessReport>,
     eval_state_tx: broadcast::Sender<EvalStateSnapshot>,
     latest_eval: watch::Sender<Arc<EvalStateSnapshot>>,
     link_epoch_tx: watch::Sender<u64>,
@@ -336,8 +335,30 @@ impl Orchestrator {
         Self::open_with_paths(paths)
     }
 
+    /// Open the vault from a process other than the desktop application.
+    ///
+    /// Commands that only read store nothing while opening. An unfinished
+    /// refresh or server check may belong to a running desktop, and undoing it
+    /// would mix old and new state. Commands that write need the vault to themselves, because the
+    /// desktop would overwrite their changes from memory. Keep the returned
+    /// lock until the command has finished.
+    pub fn open_beside_desktop(
+        paths: VaultPaths,
+        writes: bool,
+    ) -> RouteResult<(Self, Option<std::fs::File>)> {
+        if !writes {
+            return Ok((Self::open_recovered(paths, false)?, None));
+        }
+        let lock = vault::lock_desktop(&paths)?;
+        Ok((Self::open_with_paths(paths)?, Some(lock)))
+    }
+
     pub fn open_with_paths(paths: VaultPaths) -> RouteResult<Self> {
         vault::recover_refresh(&paths)?;
+        Self::open_recovered(paths, true)
+    }
+
+    fn open_recovered(paths: VaultPaths, owner: bool) -> RouteResult<Self> {
         let mut profiles: Vec<ProfileMeta> = vault::load_json_or_default(&paths.profiles_index)?;
         let mut ids = std::collections::HashSet::new();
         for profile in &mut profiles {
@@ -363,7 +384,9 @@ impl Orchestrator {
         let mut settings: AppSettings = vault::load_json_or_default(&paths.settings_file)?;
         if first_run {
             // Persist fresh-install defaults so later launches never repeat first-run setup.
-            vault::save_json_atomic(&paths.settings_file, &settings)?;
+            if owner {
+                vault::save_json_atomic(&paths.settings_file, &settings)?;
+            }
         } else if settings_missing {
             // Vaults from before launch defaults were on keep their previous opt-out.
             settings.auto_start_kernel = false;
@@ -390,14 +413,15 @@ impl Orchestrator {
             &mut self_hosted_patrol,
             &self_hosted_records,
             Utc::now(),
-        ) {
+        ) && owner
+        {
             let _ = vault::save_json_compact_atomic(&paths.self_hosted_patrol, &self_hosted_patrol);
         }
         settings.local_trusted_cert_pins =
             self_hosted::build_local_trusted_pin_map(&self_hosted_records);
         let scoring_policy = eval_engine::load_policy_document(&paths.scoring_policy_file);
         let eval_history = eval_engine::load_eval_history(&paths.eval_history_file);
-        let traffic = traffic_stats::TrafficTracker::open(paths.traffic_stats_file.clone());
+        let traffic = traffic_stats::TrafficTracker::open(paths.traffic_stats_file.clone(), owner);
         let last_guard_event = eval_history.guard_events.last().cloned();
 
         let active_profile_id = profiles.first().map(|p| p.id.clone());
@@ -413,7 +437,6 @@ impl Orchestrator {
         let (snapshot_tx, snapshot_rx) = watch::channel(snapshot.clone());
         let (events, _) = broadcast::channel(64);
         let (telemetry_tx, telemetry_keepalive) = broadcast::channel(32);
-        let (ai_report_tx, _) = broadcast::channel(16);
         let (eval_state_tx, _) = broadcast::channel(32);
         let (link_epoch_tx, _) = watch::channel(0u64);
         let data = OrchestratorData {
@@ -493,7 +516,6 @@ impl Orchestrator {
             exit_denials: broadcast::channel(16).0,
             telemetry_tx,
             _telemetry_keepalive: Arc::new(telemetry_keepalive),
-            ai_report_tx,
             eval_state_tx,
             eval_inflight: Arc::new(Mutex::new(())),
             eval_trigger: Arc::new(Notify::new()),
@@ -523,10 +545,6 @@ impl Orchestrator {
 
     pub fn subscribe_telemetry(&self) -> broadcast::Receiver<TelemetryEvent> {
         self.telemetry_tx.subscribe()
-    }
-
-    pub fn subscribe_ai_reports(&self) -> broadcast::Receiver<core_model::AiReadinessReport> {
-        self.ai_report_tx.subscribe()
     }
 
     pub fn subscribe_eval_state(&self) -> broadcast::Receiver<EvalStateSnapshot> {
@@ -857,7 +875,7 @@ impl Orchestrator {
                     }
                     self.attach_tun_controller(&mut guard, client, mode);
                 } else {
-                    self.watch_tun_presence(&mut guard, inspect);
+                    self.watch_tun_presence(&mut guard, inspect, true);
                 }
             }
 
@@ -990,13 +1008,41 @@ impl Orchestrator {
         self.update_settings_locked(settings).await
     }
 
-    async fn update_settings_locked(&self, mut settings: AppSettings) -> RouteResult<AppSettings> {
+    async fn update_settings_locked(&self, settings: AppSettings) -> RouteResult<AppSettings> {
+        let (settings, bypass_changed) = self.commit_settings_locked(settings).await?;
+        if bypass_changed {
+            self.reconcile_active_system_proxy_bypass().await?;
+        }
+        Ok(settings)
+    }
+
+    /// Every reason to refuse settings that does not depend on writing them.
+    fn check_settings(data: &OrchestratorData, settings: &AppSettings) -> RouteResult<()> {
         if settings.mixed_port == 0 {
             return Err(RouteError::new(
                 FailureStage::SchemaGuard,
                 "混合代理端口必须在 1–65535 之间",
             ));
         }
+        singbox_compiler::validate_dns_settings(settings)?;
+        #[cfg(target_os = "macos")]
+        {
+            let old = &data.state.settings;
+            let enabled = settings.link_monitor_enabled.or(old.link_monitor_enabled);
+            if (old.link_monitor_enabled != enabled || link_monitor::targets_changed(old, settings))
+                && tun_provider::protection::policy().is_some_and(|p| p.region.is_some())
+            {
+                return Err(RouteError::new(FailureStage::TunStart, "当前保护策略不允许此操作。请先在概览解除保护。"));
+            }
+        }
+        service_routing::ensure_settings_compatible(data, settings)
+    }
+
+    /// Returns the stored settings and whether the system proxy bypass changed.
+    async fn commit_settings_locked(
+        &self,
+        mut settings: AppSettings,
+    ) -> RouteResult<(AppSettings, bool)> {
         settings.test_timeout_ms = settings.test_timeout_ms.clamp(500, 60_000);
         settings.tun.mtu = settings.tun.mtu.clamp(1280, 9000);
         if !settings.auto_start_kernel {
@@ -1009,20 +1055,15 @@ impl Orchestrator {
             settings.log_level = "info".to_string();
         }
         settings.tun_stack = settings.tun.stack.clone();
-        singbox_compiler::validate_dns_settings(&settings)?;
         let bypass_changed = {
             let mut data = self.data.write().await;
+            Self::check_settings(&data, &settings)?;
             let old = &data.state.settings;
             let interval = old.auto_eval_interval_mins != settings.auto_eval_interval_mins;
             settings.link_monitor_enabled =
                 settings.link_monitor_enabled.or(old.link_monitor_enabled);
             let monitor = old.link_monitor_enabled != settings.link_monitor_enabled
                 || link_monitor::targets_changed(old, &settings);
-            #[cfg(target_os = "macos")]
-            if monitor && tun_provider::protection::policy().is_some_and(|p| p.region.is_some()) {
-                return Err(RouteError::new(FailureStage::TunStart, "当前保护策略不允许此操作。请先在概览解除保护。"));
-            }
-            service_routing::ensure_settings_compatible(&data, &settings)?;
             let bypass = old.system_proxy_bypass != settings.system_proxy_bypass;
             let scoring = old.scoring_profile_mode != settings.scoring_profile_mode;
             let guard = old.ai_guard != settings.ai_guard;
@@ -1047,10 +1088,7 @@ impl Orchestrator {
             }
             bypass
         };
-        if bypass_changed {
-            self.reconcile_active_system_proxy_bypass().await?;
-        }
-        Ok(settings)
+        Ok((settings, bypass_changed))
     }
 
     /// Formal Invariant I3 Extension: When macOS System Proxy is already active and
@@ -1297,7 +1335,7 @@ impl Orchestrator {
         let (source_kind, raw_content, compilation) = tokio::task::spawn_blocking(move || {
             let kind = singbox_compiler::detect_source_kind(&raw_content)?;
             if wrapped && kind != SourceKind::UriList {
-                return Err(imports::invalid("sub:// requires a node list"));
+                return Err(imports::invalid("sub:// 链接需要节点列表。"));
             }
             let out = singbox_compiler::compile_profile(
                 &id_clone,
@@ -1311,7 +1349,7 @@ impl Orchestrator {
             Ok((kind, raw_content, out))
         })
         .await
-        .map_err(|_| imports::invalid("Profile compilation failed"))??;
+        .map_err(|_| imports::invalid("配置编译失败。"))??;
 
         paths.validate_profile(&id)?;
         vault::write_bytes_atomic(&paths.profile_raw_path(&id), raw_content.as_bytes())?;
@@ -1411,49 +1449,84 @@ impl Orchestrator {
             ));
         }
         let _op = self.op_lock.lock().await;
-        let mut guard = self.data.write().await;
-        let mut layers = guard.state.overrides.clone();
+        let mut layers = self.list_overrides().await;
         if let Some(existing) = layers.iter_mut().find(|o| o.id == layer.id) {
             *existing = layer;
         } else {
             layers.push(layer);
         }
-        guard.save_overrides(layers)?;
-        Ok(guard.state.overrides.clone())
+        self.store_overrides_locked(layers.clone()).await?;
+        Ok(layers)
+    }
+
+    /// The caller holds `op_lock`.
+    async fn store_overrides_locked(&self, layers: Vec<OverrideLayer>) -> RouteResult<()> {
+        self.check_override_names(&layers).await?;
+        self.data.write().await.save_overrides(layers)
+    }
+
+    /// An override can add nodes too, so a dropped chain keeps its name against
+    /// it as well (I88).
+    async fn check_override_names(&self, layers: &[OverrideLayer]) -> RouteResult<()> {
+        let (paths, profiles, settings, before) = {
+            let guard = self.data.read().await;
+            let state = &guard.state;
+            (guard.paths.clone(), state.profiles.clone(), state.settings.clone(), state.overrides.clone())
+        };
+        let after = layers.to_vec();
+        tokio::task::spawn_blocking(move || {
+            for profile in profiles {
+                let id = &profile.id;
+                let removed = chain::removed_names(&paths, id)?;
+                if !refresh::reserves_names(&settings, id, &removed) {
+                    continue;
+                }
+                let Ok(raw) = std::fs::read_to_string(paths.profile_raw_path(id)) else {
+                    continue;
+                };
+                let compile = |layers: &[OverrideLayer]| {
+                    singbox_compiler::compile_profile(
+                        id, &raw, profile.source_kind, layers, &settings, None, None,
+                    )
+                };
+                // A result that does not compile cannot start and takes no name.
+                if let Ok(new) = compile(&after) {
+                    let old = compile(&before).map_or(Value::Null, |out| out.compiled_json);
+                    refresh::check_released_names(&old, &new.compiled_json, &settings, id, &removed)?;
+                }
+            }
+            Ok::<_, RouteError>(())
+        })
+        .await
+        .map_err(|e| RouteError::new(FailureStage::CompileOverride, e.to_string()))?
     }
 
     /// Reorder only if the list is still what the UI saw. Content stays server-owned.
     pub async fn reorder_overrides(&self, ids: Vec<String>) -> RouteResult<()> {
         let _op = self.op_lock.lock().await;
-        let mut guard = self.data.write().await;
+        let mut layers = self.list_overrides().await;
         let positions: HashMap<_, _> = ids.iter().enumerate().map(|(i, id)| (id, i)).collect();
         if positions.len() != ids.len()
-            || ids.len() != guard.state.overrides.len()
-            || guard
-                .state
-                .overrides
-                .iter()
-                .any(|ov| !positions.contains_key(&ov.id))
+            || ids.len() != layers.len()
+            || layers.iter().any(|ov| !positions.contains_key(&ov.id))
         {
             return Err(RouteError::new(
                 FailureStage::StorageIo,
                 "覆写列表已变化，请刷新后重试",
             ));
         }
-        let mut layers = guard.state.overrides.clone();
         for layer in &mut layers {
             layer.order = (positions[&layer.id] + 1) as i32;
         }
-        guard.save_overrides(layers)
+        self.store_overrides_locked(layers).await
     }
 
     pub async fn delete_override(&self, id: &str) -> RouteResult<Vec<OverrideLayer>> {
         let _op = self.op_lock.lock().await;
-        let mut guard = self.data.write().await;
-        let mut layers = guard.state.overrides.clone();
+        let mut layers = self.list_overrides().await;
         layers.retain(|o| o.id != id);
-        guard.save_overrides(layers)?;
-        Ok(guard.state.overrides.clone())
+        self.store_overrides_locked(layers.clone()).await?;
+        Ok(layers)
     }
 
     /// Imports a remote YAML / JSON / JS override script from a URL and persists it as an OverrideLayer.
@@ -1484,10 +1557,8 @@ impl Orchestrator {
         };
 
         let _op = self.op_lock.lock().await;
-        let mut guard = self.data.write().await;
-        let next_order = guard
-            .state
-            .overrides
+        let mut layers = self.list_overrides().await;
+        let next_order = layers
             .iter()
             .map(|o| o.order)
             .max()
@@ -1505,9 +1576,8 @@ impl Orchestrator {
             remote_url: Some(trimmed_url),
             updated_at: Utc::now(),
         };
-        let mut layers = guard.state.overrides.clone();
         layers.push(layer.clone());
-        guard.save_overrides(layers)?;
+        self.store_overrides_locked(layers).await?;
         Ok(layer)
     }
 
@@ -1542,8 +1612,7 @@ impl Orchestrator {
         let detected_kind = detect_override_kind(&url, &fetched.body);
 
         let _op = self.op_lock.lock().await;
-        let mut guard = self.data.write().await;
-        let mut layers = guard.state.overrides.clone();
+        let mut layers = self.list_overrides().await;
         let ov = layers
             .iter_mut()
             .find(|o| o.id == id)
@@ -1563,7 +1632,7 @@ impl Orchestrator {
         ov.kind = detected_kind;
         ov.updated_at = Utc::now();
         let updated = ov.clone();
-        guard.save_overrides(layers)?;
+        self.store_overrides_locked(layers).await?;
         Ok(updated)
     }
 
@@ -1677,7 +1746,7 @@ impl Orchestrator {
             let guard = self.data.read().await;
             let p = guard.profile(profile_id)?;
             if p.wrapped && source_kind != SourceKind::UriList {
-                return Err(imports::invalid("sub:// requires a node list"));
+                return Err(imports::invalid("sub:// 链接需要节点列表。"));
             }
             (
                 p.source_kind,
@@ -1713,16 +1782,25 @@ impl Orchestrator {
 
         let pid_owned = profile_id.to_string();
         let raw_clone = raw_content.clone();
+        let paths_clone = paths.clone();
         let compiled = tokio::task::spawn_blocking(move || {
-            singbox_compiler::compile_profile(
-                &pid_owned,
-                &raw_clone,
-                source_kind,
-                &overrides,
-                &settings,
-                None,
-                None,
-            )
+            let compile = |raw: &str, kind| {
+                singbox_compiler::compile_profile(
+                    &pid_owned, raw, kind, &overrides, &settings, None, None,
+                )
+            };
+            let new = compile(&raw_clone, source_kind)?;
+            // The kernel may still remember a dropped chain under this name (I88).
+            let removed = chain::removed_names(&paths_clone, &pid_owned)?;
+            if refresh::reserves_names(&settings, &pid_owned, &removed) {
+                // Without a readable previous source every node counts as new.
+                let old = std::fs::read_to_string(paths_clone.profile_raw_path(&pid_owned))
+                    .ok()
+                    .and_then(|raw| compile(&raw, old_kind).ok())
+                    .map_or(Value::Null, |out| out.compiled_json);
+                refresh::check_released_names(&old, &new.compiled_json, &settings, &pid_owned, &removed)?;
+            }
+            Ok::<_, RouteError>(new)
         })
         .await
         .map_err(|e| RouteError::new(FailureStage::CompileOverride, e.to_string()))??;
@@ -1818,7 +1896,7 @@ impl Orchestrator {
         let profile = guard.profile(profile_id)?;
         let wrapped = changed.map_or(profile.wrapped, singbox_compiler::source::is_wrapped);
         if wrapped && profile.source_kind != SourceKind::UriList {
-            return Err(imports::invalid("sub:// requires a node list"));
+            return Err(imports::invalid("sub:// 链接需要节点列表。"));
         }
         if wrapped
             && policy.is_some_and(|(interval, via)| {
@@ -1827,10 +1905,10 @@ impl Orchestrator {
                     && (changed.is_some() || profile.download_via_proxy.is_none())
             })
         {
-            return Err(imports::invalid("Choose a download path first"));
+            return Err(imports::invalid("请先选择下载方式。"));
         }
         if name.contains("://") && name != profile.name {
-            return Err(imports::invalid("Use a name without links"));
+            return Err(imports::invalid("名称不能包含链接。"));
         }
         let had_remote_url = guard
             .profile(profile_id)
@@ -2759,7 +2837,7 @@ impl Orchestrator {
             } else {
                 data.exit.tun_unverified = true;
                 data.service_routing.clear_tun_runtime_plan();
-                self.watch_tun_presence(&mut data, || LaunchdTunProvider.status());
+                self.watch_tun_presence(&mut data, || LaunchdTunProvider.status(), false);
             }
         }
         Ok(tun)
@@ -2850,7 +2928,23 @@ impl Orchestrator {
         if current.controller_id() != controller_id || paths.layout.is_internal(group) {
             return Err(stale());
         }
-        self.select_proxy_locked(group, node).await
+        let replaces = choice.now.as_deref() != Some(node);
+        self.select_proxy_locked(group, node).await?;
+        // Selecting the current node again stores nothing in the kernel.
+        if replaces {
+            let data = self.data.read().await;
+            let profile = match (&data.active_kernel, &data.snapshot.tun) {
+                (Some(kernel), _) => Some(kernel.profile_id.clone()),
+                (None, TunState::Active { profile_id, .. }) => profile_id.clone(),
+                _ => None,
+            };
+            if let Some(profile) = profile
+                && let Err(error) = chain::settle_group(&data.paths, &profile, group)
+            {
+                tracing::warn!("Could not update removed chain names: {error}");
+            }
+        }
+        Ok(())
     }
 
     async fn select_proxy_locked(&self, group: &str, node: &str) -> RouteResult<()> {
@@ -3548,24 +3642,29 @@ impl Orchestrator {
                 }
                 _ => {}
             }
-            for check in &mut doctor.checks {
-                check.actual = sync_backup::redact_diagnostic_text(&check.actual);
-                check.expected = sync_backup::redact_diagnostic_text(&check.expected);
-                check.fix_hint = check
-                    .fix_hint
-                    .as_deref()
-                    .map(sync_backup::redact_diagnostic_text);
-            }
+            // The report is made to be shared. Node servers and visited hosts
+            // become placeholders that still match across its sections.
+            let mut hosts = core_model::redaction::HostMasker::default();
             let compiled_config_redacted = compiled_path.and_then(|p| {
                 std::fs::read_to_string(p)
                     .ok()
                     .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                    .map(|v| sync_backup::redact_config_json(&v))
+                    .map(|v| {
+                        let mut clean = sync_backup::redact_config_json(&v);
+                        hosts.mask_config(&mut clean);
+                        clean
+                    })
             });
+            let mut clean = |text: &str| hosts.mask_text(&sync_backup::redact_diagnostic_text(text));
+            for check in &mut doctor.checks {
+                check.actual = clean(&check.actual);
+                check.expected = clean(&check.expected);
+                check.fix_hint = check.fix_hint.as_deref().map(&mut clean);
+            }
             let recent_logs_redacted = raw_logs
                 .into_iter()
                 .map(|mut l| {
-                    l.message = sync_backup::redact_diagnostic_text(&l.message);
+                    l.message = clean(&l.message);
                     l
                 })
                 .collect();

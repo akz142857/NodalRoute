@@ -370,9 +370,7 @@ impl Orchestrator {
 }
 
 pub(super) fn restored(report: &SelfHostedAuditReport, backup: Option<&str>, digest: &str) -> bool {
-    backup.is_some()
-        && report.isolation.latest_backup_id.as_deref() == backup
-        && report.isolation.latest_backup_restored == Some(true)
+    backup.is_some_and(|id| report.isolation.backup_restored(id))
         && report.deployment.unit_active_state == "active"
         && report.deployment.recovery_digest.as_deref() == Some(digest)
         && !digest.is_empty()

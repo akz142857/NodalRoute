@@ -68,6 +68,27 @@ struct RuleItem {
     applied_tag: Option<String>,
     active_in_group: bool,
     active_in_config: bool,
+    fallback: Option<Fallback>,
+}
+
+/// Where the kernel moves the group when the selected clone goes away. A stored
+/// selection that no longer exists is replaced by `default`, then the first member.
+#[derive(Serialize)]
+struct Fallback {
+    tag: String,
+    proxy_only: bool,
+}
+
+fn fallback(doc: &Value, group: &str) -> Option<Fallback> {
+    let group = node(doc, group)?;
+    let tag = group["default"]
+        .as_str()
+        .filter(|tag| !tag.is_empty())
+        .or_else(|| group["outbounds"][0].as_str())?;
+    Some(Fallback {
+        tag: tag.to_owned(),
+        proxy_only: singbox_compiler::exit_protection::is_proxy_only(doc, tag),
+    })
 }
 
 #[derive(Serialize)]
@@ -340,6 +361,9 @@ impl Orchestrator {
                 let active_in_group = applied_tag
                     .as_ref()
                     .is_some_and(|tag| !group.is_empty() && selected.get(&group) == Some(tag));
+                let fallback = (isolated && active_in_group)
+                    .then(|| fallback(&doc, &group))
+                    .flatten();
                 RuleItem {
                     id: r.id,
                     enabled: r.enabled,
@@ -350,6 +374,7 @@ impl Orchestrator {
                     applied_tag,
                     active_in_group,
                     active_in_config,
+                    fallback,
                 }
             })
             .collect();
@@ -695,6 +720,50 @@ async fn verify(
     .await
 }
 
+pub(crate) fn clone_name(transit: &str, landing: &str) -> String {
+    format!("{transit} → {landing}")
+}
+
+fn removed_file(paths: &VaultPaths, profile: &str) -> std::path::PathBuf {
+    paths.profile_dir(profile).join("removed-chains.json")
+}
+
+/// Clones dropped while no kernel could store a replacement, as the group whose
+/// stored selection may still point at one and the clone's name.
+pub(crate) fn removed_names(
+    paths: &VaultPaths,
+    profile: &str,
+) -> RouteResult<std::collections::BTreeSet<(String, String)>> {
+    vault::load_json_or_default(&removed_file(paths, profile))
+}
+
+/// The kernel stored another selection for this group, replacing any old name.
+pub(crate) fn settle_group(paths: &VaultPaths, profile: &str, group: &str) -> RouteResult<()> {
+    let mut names = removed_names(paths, profile)?;
+    let count = names.len();
+    names.retain(|(owner, _)| owner != group);
+    if names.len() != count {
+        vault::save_json_atomic(&removed_file(paths, profile), &names)?;
+    }
+    Ok(())
+}
+
+/// The clone name a change gives up, if the kernel may still remember it.
+fn abandoned(
+    before: Option<&ScopedChain>,
+    after: Option<&ScopedChain>,
+    live: bool,
+) -> Option<(String, String)> {
+    let key = |c: &ScopedChain| {
+        let rule = c.rule.as_ref().filter(|_| c.isolated)?;
+        Some((c.group.clone(), clone_name(&rule.transit_tag, &rule.landing_tag)))
+    };
+    let enabled = before?.rule.as_ref()?.enabled;
+    let name = key(before?)?;
+    // A running kernel replaces the selection of an enabled clone by itself.
+    ((!live || !enabled) && after.and_then(key).as_ref() != Some(&name)).then_some(name)
+}
+
 async fn verify_pair(
     api: &ClashApiClient,
     port: u16,
@@ -999,10 +1068,24 @@ impl Orchestrator {
             new_clone_tag,
         };
         let r = &record;
+        // The kernel stores selections by name and keeps a removed one. Without a
+        // stored replacement, a later node with that name would inherit traffic.
+        // An apply in the same group stores the new clone itself.
+        let released = old_clone.as_ref().filter(|(group, tag)| {
+            r.before != r.after
+                && selected.get(group) == Some(tag)
+                && !(activate && *group == r.group)
+        });
+        let mut settled = selected.clone();
+        if let Some((group, _)) = released
+            && let Some(next) = fallback(&doc, group)
+        {
+            settled.insert(group.clone(), next.tag);
+        }
         let reload = Reload {
             record: r,
             undo: false,
-            expected: &selected,
+            expected: &settled,
         };
         let clear_draft = || {
             if preview
@@ -1011,6 +1094,17 @@ impl Orchestrator {
                 .is_some_and(|d| d.landing == r.landing && d.transit == c.transit)
             {
                 vault::save_json_atomic(&draft, &Option::<Draft>::None)?;
+            }
+            Ok::<_, RouteError>(())
+        };
+        // Record before committing. A name kept needlessly only delays a refresh
+        // that would reuse it.
+        let live = api.is_some();
+        let keep_name = || {
+            if let Some(entry) = abandoned(r.before.as_ref(), r.after.as_ref(), live) {
+                let mut names = removed_names(&paths, &r.profile)?;
+                names.insert(entry);
+                vault::save_json_atomic(&removed_file(&paths, &r.profile), &names)?;
             }
             Ok::<_, RouteError>(())
         };
@@ -1045,6 +1139,7 @@ impl Orchestrator {
             })
             .await
             .map_err(|_| stale())??;
+            keep_name()?;
             self.data.write().await.edit_settings(|s| reload.stage(s))?;
             clear_draft()?;
             return Ok(self
@@ -1087,7 +1182,20 @@ impl Orchestrator {
             }
             return Err(stale());
         }
+        keep_name()?;
         vault::save_json_atomic(&file, r)?;
+        if let Some((group, _)) = released
+            && let Some(next) = settled.get(group)
+        {
+            let _ack = api.select_proxy(group, next).await;
+            if self.read_selections().await.as_ref() != Some(&settled) {
+                if self.reselect(released, &selected).await {
+                    clear()?;
+                    return Ok(self.outcome("write_failed", None).await);
+                }
+                return Ok(self.outcome("write_unknown", None).await);
+            }
+        }
         if r.before != r.after
             && let Err(e) = self
                 .switch_with_chain_locked(&r.profile, None, None, Some(&reload))
@@ -1095,12 +1203,15 @@ impl Orchestrator {
         {
             let current = self.get_settings().await;
             if current.profile_chains == settings.profile_chains {
+                if !self.reselect(released, &selected).await {
+                    return Ok(self.outcome("reload_unknown", None).await);
+                }
                 clear()?;
                 return Err(e);
             }
             // A process failure may already have restored the prior kernel.
             // Restore settings only with positive evidence of that configuration.
-            if e.rolled_back && self.read_selections().await.as_ref() == Some(&selected) {
+            if e.rolled_back && self.reselect(released, &selected).await {
                 let undo = Reload {
                     undo: true,
                     ..reload
@@ -1114,21 +1225,22 @@ impl Orchestrator {
         let Some(post_reload) = self.read_selections().await else {
             return Ok(self.outcome("reload_mismatch", None).await);
         };
-        let removed_selected_clone = old_clone.as_ref().filter(|(old_group, old_tag)| {
-            r.before != r.after && selected.get(old_group) == Some(old_tag)
+        // Replaced in its own group: the final selection below stores the new clone.
+        let replaced = old_clone.as_ref().filter(|(old_group, old_tag)| {
+            released.is_none() && r.before != r.after && selected.get(old_group) == Some(old_tag)
         });
-        let reload_ok = if let Some((old_group, old_tag)) = removed_selected_clone {
-            post_reload.len() == selected.len()
-                && post_reload.iter().all(|(k, v)| {
-                    if k == old_group {
-                        v != old_tag
-                    } else {
-                        selected.get(k) == Some(v)
+        // The kernel remembers a selected clone after it is disabled. Bringing the
+        // clone back can therefore land the target group on it during the reload.
+        let restored_target =
+            |k: &str, v: &str| activate && is_isolated && k == r.group && v == r.expected;
+        let reload_ok = post_reload.len() == settled.len()
+            && post_reload.iter().all(|(k, v)| {
+                restored_target(k, v)
+                    || match replaced {
+                        Some((old_group, old_tag)) if k == old_group => v != old_tag,
+                        _ => settled.get(k) == Some(v),
                     }
-                })
-        } else {
-            post_reload == selected
-        };
+            });
         if !reload_ok {
             return Ok(self.outcome("reload_mismatch", None).await);
         }
@@ -1243,6 +1355,17 @@ impl Orchestrator {
         checked_selections(&self.active_api_client().await.ok()?, mode)
             .await
             .ok()
+    }
+
+    /// Put a released clone back after a change that did not happen. True only
+    /// when every group is observed at its original selection.
+    async fn reselect(&self, released: Option<&(String, String)>, selected: &Selections) -> bool {
+        if let Some((group, tag)) = released
+            && let Ok(api) = self.active_api_client().await
+        {
+            let _ack = api.select_proxy(group, tag).await;
+        }
+        self.read_selections().await.as_ref() == Some(selected)
     }
 
     async fn undo_chain(&self, r: &Record, applied: &Selections, selected: &Selections) -> bool {

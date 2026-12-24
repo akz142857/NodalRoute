@@ -44,6 +44,7 @@ jobs:
           python3 -B scripts/github-release.py check
           python3 -B scripts/test_github_release.py
           python3 -B scripts/test_clean_build.py
+          python3 -B scripts/privacy/test_pf_session.py
       - name: Build bundled cores, test update recovery and verify offline rebuilds
         run: python3 -B scripts/test_bundle_core.py --check-update-recovery
       - name: Install, typecheck and build desktop UI

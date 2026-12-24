@@ -71,8 +71,6 @@ test("English catalog includes all PR1 classification, isolation, and settings k
     "出口 IP 属性为{0}",
     "出口 IP 类型存在多源分歧（{0}）",
     "网络加固与链式代理",
-    "已跳过直连对照",
-    "已跳过直连对照（受保护或已关闭）",
     "外部 IP 情报查询",
     "开启后向第三方 HTTPS 地理、信誉、PTR、DNSBL 与 RDAP 服务查询出口属性；关闭后不发出第三方情报请求。隐藏 IP 仅影响界面显示。",
     "已关闭外部 IP 情报查询，未发送第三方请求。可在设置中开启。",

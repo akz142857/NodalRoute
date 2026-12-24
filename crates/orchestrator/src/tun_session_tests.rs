@@ -261,6 +261,86 @@ async fn damaged_service_store_does_not_displace_existing_ordinary_tun() {
     resume_ordinary_tun("ordinary", true).await;
 }
 
+// The controller was too slow at launch. Adopt it later with the same checks,
+// but never another process that no root-owned PF session attests.
+#[tokio::test]
+async fn slow_controller_is_adopted_later_only_for_the_same_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = VaultPaths::from_root(dir.path().into()).unwrap();
+    let app = Orchestrator::open_with_paths(paths.clone()).unwrap();
+    let mut doc = json!({"outbounds":[{"type":"http","tag":"node","server":"127.0.0.1","server_port":8080}],
+        "route":{"final":"node","rules":[]}});
+    let profile = app
+        .import_profile_text("test".into(), doc.to_string(), None)
+        .await
+        .unwrap();
+    let api = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mixed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = mixed.local_addr().unwrap().port();
+    doc["inbounds"] = json!([{"type":"tun","stack":"mixed"},{"type":"mixed","listen_port":port}]);
+    doc["experimental"] = json!({"clash_api":{"external_controller":api.local_addr().unwrap().to_string(),
+        "secret":generate_session_secret(),"default_mode":"global"}});
+    let policy = app.data.read().await.exit.policy.clone();
+    Plan::prepare(&doc, policy, true).install(&mut doc).unwrap();
+    vault::save_json_atomic(&paths.run_dir.join(format!("{}.tun.json", profile.id)), &doc).unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                Ok((mut socket, _)) = api.accept() => {
+                    let mut headers = Vec::new();
+                    while !headers.ends_with(b"\r\n\r\n") && headers.len() < 8192 {
+                        let Ok(byte) = socket.read_u8().await else { break };
+                        headers.push(byte);
+                    }
+                    let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 17\r\n\r\n{\"mode\":\"global\"}").await;
+                }
+                Ok((mut socket, _)) = mixed.accept() => {
+                    let mut greeting = [0; 3];
+                    let _ = socket.read_exact(&mut greeting).await;
+                    let _ = socket.write_all(&[5, 0]).await;
+                }
+            }
+        }
+    });
+    let session = TunState::Active {
+        interface_name: "utun-test".into(),
+        stack: "mixed".into(),
+        provider: "launchd-singbox-tun".into(),
+        pid: Some(41),
+        mixed_port: Some(port),
+        profile_id: Some(profile.id.clone()),
+    };
+    app.data.write().await.snapshot.tun = session.clone();
+    let inspect = |pid| move || TunComponentStatus {
+        provider: "fixture".into(),
+        installed: true,
+        plist_path: String::new(),
+        running_pid: Some(pid),
+        active_utun: vec!["utun-test".into()],
+        verified_binary_path: None,
+    };
+    assert!(!app.readopt_tun(&session, inspect(42)).await);
+    app.data.write().await.exit.tun_unverified = true;
+    assert!(!app.readopt_tun(&session, inspect(41)).await);
+    {
+        let mut data = app.data.write().await;
+        assert!(data.exit.tun_client.is_none());
+        data.exit.tun_unverified = false;
+    }
+    assert!(app.readopt_tun(&session, inspect(41)).await);
+    {
+        let mut data = app.data.write().await;
+        assert!(data.exit.tun_client.is_some() && data.exit.tun.is_some());
+        assert!(data.snapshot.tun_issue.is_none());
+        for task in data.tun_tasks.drain(..) {
+            task.abort();
+        }
+    }
+    // Already adopted. A second attempt must not replace the live monitor.
+    assert!(!app.readopt_tun(&session, inspect(41)).await);
+    server.abort();
+}
+
 impl SystemProxyBackend for Services {
     fn list_services(&self) -> RouteResult<Vec<NetworkServiceProxy>> {
         Ok(vec![self.0.lock().unwrap().clone()])
@@ -1188,7 +1268,7 @@ async fn controllerless_session_detects_exit_after_two_gone_samples() {
         let mut data = app.data.write().await;
         data.snapshot.tun = session.clone();
         app.publish_locked(&mut data);
-        app.watch_tun_presence(&mut data, inspect);
+        app.watch_tun_presence(&mut data, inspect, false);
     }
     let first = app.get_snapshot().await;
     assert_eq!(first.tun_issue, Some(TunIssue::Unresponsive));

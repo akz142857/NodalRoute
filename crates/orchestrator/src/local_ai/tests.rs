@@ -104,6 +104,39 @@ async fn ipc_denial_and_storage_failure_leave_no_unused_listener() {
     assert!(ipc::request(&a.0.paths.root, &req).await.is_err());
 }
 
+// Withdrawing access must not wait for a disk that cannot be written.
+#[tokio::test]
+#[ignore = "local socket"]
+async fn withdrawn_access_ends_even_when_it_cannot_be_saved() {
+    for action in ["disable", "revoke"] {
+        let (_dir, a) = fixture();
+        let url = command(&a, "enable", "").await["url"].as_str().unwrap().to_owned();
+        let registered = command(&a, "register", "test").await;
+        let client = registered["clients"][0]["id"].as_str().unwrap().to_owned();
+        a.0.state.lock().await.prefs.clients[0].executable = Some("/bin/test".into());
+        let g = grant(&a).await;
+        let path = a.0.paths.root.join("ai-access.json");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(a.desktop(action, &client, false, false).await, Err("storage"));
+        {
+            let s = a.0.state.lock().await;
+            assert!(!s.authorized(&client), "{action}");
+            assert!(s.ipc.is_none(), "{action}");
+            if action == "disable" {
+                assert!(!s.authorized(&g.owner) && s.http.is_none() && s.grants.is_empty());
+            }
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(reqwest::get(&url).await.is_err(), action == "disable");
+        // A later successful write also records the withdrawal.
+        std::fs::remove_dir(&path).unwrap();
+        command(&a, "disable", "").await;
+        let b = Access::new(a.0.orch.clone(), a.0.paths.clone(), || {});
+        assert!(!b.0.state.lock().await.authorized(&client));
+    }
+}
+
 #[tokio::test]
 async fn revoked_while_waiting_for_revision_cannot_read_or_replay_jobs() {
     for method in ["get_result", "request_review", "run_check"] {

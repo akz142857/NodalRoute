@@ -1,3 +1,4 @@
+import { coreText } from "./interface";
 import { useSyncExternalStore } from "react";
 import { api } from "./api";
 import {
@@ -60,10 +61,11 @@ function alertTone(evt: SelfHostedPatrolAlertEvent): ToastTone {
 
 function deliverPatrolAlert(evt: SelfHostedPatrolAlertEvent) {
   if (!acceptPatrolAlertEventId(seenEventIds, evt.event_id)) return;
-  const detail = formatPatrolAlertToastDetail(evt);
-  pushToast(evt.title, {
+  const title = coreText(evt.title);
+  const detail = formatPatrolAlertToastDetail({ ...evt, detail: coreText(evt.detail) });
+  pushToast(title, {
     tone: alertTone(evt),
-    title: evt.title,
+    title,
     detail,
     durationMs: evt.kind === "recovered" ? 4200 : 6800,
   });
@@ -78,7 +80,7 @@ function deliverPatrolAlert(evt: SelfHostedPatrolAlertEvent) {
     window.Notification.permission === "granted"
   ) {
     try {
-      new window.Notification(evt.title, { body: detail });
+      new window.Notification(title, { body: detail });
     } catch {
       // ignore unsupported WebView notification errors
     }

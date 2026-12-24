@@ -1,7 +1,7 @@
 import type { TrafficWindow } from "./telemetryStore";
 import type { GuardOptions, GuardPreview, GuardStatus } from "./protection";
 import type { ChainChange, ChainOutcome, ChainPreview } from "./chain";
-import { statusLabel, tr } from "./interface";
+import { statusLabel, coreText, tr } from "./interface";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
@@ -70,6 +70,7 @@ import type {
   TailscalePingResult,
   TailscaleStatusReport,
   CertPinApplyResult,
+  CertPinRevokeResult,
   CertPinVerification,
   HardeningApplyResult,
   HardeningPreview,
@@ -147,8 +148,6 @@ export const api = {
     listen<{ service: ExitService; mode: ExitPolicy["mode"]; at: string }>("nodalroute://exit-denied", e => cb(e.payload), { target: "main" }),
   onCoreLogs: (cb: (e: LogBatch) => void): Promise<UnlistenFn> =>
     listen<LogBatch>("nodalroute://core-logs", (e) => cb(e.payload), { target: "main" }),
-  onAiReadiness: (cb: (r: AiReadinessReport) => void): Promise<UnlistenFn> =>
-    listen<AiReadinessReport>("nodalroute://ai-readiness", (e) => cb(e.payload)),
   onEvalState: (cb: (s: EvalStateSnapshot) => void): Promise<UnlistenFn> =>
     listen<EvalStateSnapshot>("nodalroute://eval-state", (e) => cb(e.payload)),
 
@@ -298,7 +297,6 @@ export const api = {
   runCloudflareSpeedtest: (downloadMb: number, uploadMb: number) =>
     invoke<SpeedTestResult>("run_cloudflare_speedtest", { downloadMb, uploadMb }),
   probeAiReadiness: () => invoke<AiReadinessReport>("probe_ai_readiness"),
-  getCachedAiReadiness: () => invoke<AiReadinessReport | null>("get_cached_ai_readiness"),
   getEvalState: () => invoke<EvalStateSnapshot>("get_eval_state"),
   setEvalInterval: (intervalMins: number) =>
     invoke<EvalStateSnapshot>("set_eval_interval", { intervalMins }),
@@ -373,7 +371,7 @@ export const api = {
     invoke<PortInspection>("release_port_conflict", { request, ticket, force }),
   inspectLocalSockets: (force = false) =>
     invoke<SocketsSnapshot>("inspect_local_sockets", { force }),
-  killLocalProcess: (pid: number) => invoke<void>("kill_local_process", { pid }),
+  killLocalProcess: (pid: number, name: string) => invoke<void>("kill_local_process", { pid, name }),
   scanLanDevices: () => invoke<LanRadarReport>("scan_lan_devices"),
   inspectTailscale: (force = false) =>
     invoke<TailscaleStatusReport>("inspect_tailscale", { force }),
@@ -437,7 +435,7 @@ export const api = {
       reloadIfActive,
     }),
   revokeSelfHostedCertPin: (profileId: string, nodeTag: string, reloadIfActive = true) =>
-    invoke<SelfHostedNodeStatus>("revoke_self_hosted_cert_pin", {
+    invoke<CertPinRevokeResult>("revoke_self_hosted_cert_pin", {
       profileId,
       nodeTag,
       reloadIfActive,
@@ -632,7 +630,7 @@ export function formatError(err: unknown): string {
     }
     const network = networkErrorSummary(e);
     if (network) return network;
-    const msg = typeof e.message === "string" ? statusLabel(e.message) : String(e.message);
+    const msg = typeof e.message === "string" ? coreText(e.message) : String(e.message);
     const rb = e.rolled_back ? tr(" (已自动回滚至上一可用版)") : "";
     const detail = e.detail ? `\n${e.detail}` : "";
     return `[${e.stage ?? "Error"}] ${msg}${rb}${detail}`;

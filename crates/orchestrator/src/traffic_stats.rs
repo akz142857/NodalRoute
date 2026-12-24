@@ -869,8 +869,13 @@ pub(crate) struct TrafficTracker {
 }
 
 impl TrafficTracker {
-    pub(crate) fn open(path: PathBuf) -> Arc<Self> {
-        let mut ledger = load_or_quarantine(&path);
+    /// Only the owner of the vault may move an unreadable file aside.
+    pub(crate) fn open(path: PathBuf, owner: bool) -> Arc<Self> {
+        let mut ledger = if owner {
+            load_or_quarantine(&path)
+        } else {
+            vault::load_json_or_default(&path).unwrap_or_default()
+        };
         let today = Local::now().date_naive();
         let compacted = compact_ledger(&mut ledger, today);
         Arc::new(Self {
@@ -1702,16 +1707,25 @@ fn ingest_at(
     }
 }
 
+/// A clock reset at startup, before network time arrives, is not a real date.
+const EARLIEST_CLOCK: i32 = 2025;
+
 /// Drops invalid/non-canonical/future clock-skew keys and purges all data older than
 /// `MAX_DAILY_RETENTION` (30 days) from daily, monthly, and total ledgers (Invariant T5).
 fn compact_ledger(ledger: &mut PersistedTrafficLedger, today: NaiveDate) -> bool {
     let mut changed = false;
+    if chrono::Datelike::year(&today) < EARLIEST_CLOCK {
+        return false;
+    }
 
+    // Travelling west can turn the local date back by one day. That day's
+    // record stays hidden until the date comes round again.
+    let latest = today + chrono::Duration::days(1);
     let orig_daily = ledger.daily.len();
     ledger.daily.retain(|date, _| {
         date.len() == 10
             && NaiveDate::parse_from_str(date, "%Y-%m-%d")
-                .is_ok_and(|d| d <= today && d.format("%Y-%m-%d").to_string() == *date)
+                .is_ok_and(|d| d <= latest && d.format("%Y-%m-%d").to_string() == *date)
     });
     changed |= ledger.daily.len() != orig_daily;
 
@@ -1719,7 +1733,8 @@ fn compact_ledger(ledger: &mut PersistedTrafficLedger, today: NaiveDate) -> bool
     let before_expiry = ledger.daily.len();
     ledger.daily.retain(|k, _| k.as_str() >= cutoff.as_str());
     changed |= ledger.daily.len() != before_expiry;
-    while ledger.daily.len() > MAX_DAILY_RETENTION {
+    let ahead = usize::from(ledger.daily.contains_key(&fmt_day(latest, 0)));
+    while ledger.daily.len() > MAX_DAILY_RETENTION + ahead {
         ledger.daily.pop_first();
         changed = true;
     }
@@ -1738,7 +1753,7 @@ fn compact_ledger(ledger: &mut PersistedTrafficLedger, today: NaiveDate) -> bool
         changed |= bucket.apps.named.len() != before;
         changed |= bucket.apps.cap_all_breakdowns();
         // Hourly activity is only ever rendered for today; prune dead past-day hourly maps.
-        if date != &today_str {
+        if date < &today_str {
             changed |= bucket.apps.clear_hourly();
             if !bucket.unattributed_hourly.is_empty() {
                 bucket.unattributed_hourly.clear();
@@ -1762,7 +1777,7 @@ fn compact_ledger(ledger: &mut PersistedTrafficLedger, today: NaiveDate) -> bool
     }
 
     let mut totals_30d = TrafficTotals::default();
-    for bucket in ledger.daily.values() {
+    for (_, bucket) in ledger.daily.range(..=today_str) {
         totals_30d.upload = totals_30d.upload.saturating_add(bucket.upload);
         totals_30d.download = totals_30d.download.saturating_add(bucket.download);
     }
@@ -3830,6 +3845,22 @@ mod tests {
     }
 
     #[test]
+    fn t5_a_date_that_moves_back_keeps_the_recorded_day() {
+        let day = |d| NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+        let bucket = |upload| Arc::new(StoredDailyBucket { upload, ..Default::default() });
+        let mut ledger = PersistedTrafficLedger::default();
+        ledger.daily.insert("2026-12-23".into(), bucket(5));
+        ledger.daily.insert("2026-12-24".into(), bucket(7));
+        compact_ledger(&mut ledger, day(23));
+        assert_eq!(ledger.lifetime.upload, 5);
+        // Resetting the clock to its factory date must not expire everything.
+        assert!(!compact_ledger(&mut ledger, NaiveDate::from_ymd_opt(2001, 1, 1).unwrap()));
+        compact_ledger(&mut ledger, day(24));
+        assert_eq!(ledger.daily["2026-12-24"].upload, 7);
+        assert_eq!(ledger.lifetime.upload, 12);
+    }
+
+    #[test]
     fn t5_future_clock_skew_and_non_canonical_keys_dropped_without_evicting_valid_days() {
         let mut ledger = PersistedTrafficLedger {
             version: SCHEMA_VERSION,
@@ -4016,7 +4047,7 @@ mod tests {
     async fn t2_reset_commits_disk_first_preserves_memory_on_io_failure_and_syncs_headroom() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("traffic-stats.json");
-        let tracker = TrafficTracker::open(path.clone());
+        let tracker = TrafficTracker::open(path.clone(), true);
         let sid = SessionId::Verified("kernel:9:100".into());
         let snap = TrafficConnectionsSample {
             upload_total: 1000,
@@ -4078,7 +4109,7 @@ mod tests {
         let path = dir.path().join("traffic-stats.json");
         std::fs::write(&path, b"{not-valid-json").unwrap();
 
-        let tracker = TrafficTracker::open(path.clone());
+        let tracker = TrafficTracker::open(path.clone(), true);
         assert_eq!(
             tracker.snapshot(TrafficRange::All).lifetime,
             TrafficTotals::default()
@@ -4094,7 +4125,7 @@ mod tests {
     #[test]
     fn ephemeral_session_stays_stable_within_run_and_rotates_after_idle() {
         let dir = tempfile::tempdir().unwrap();
-        let tracker = TrafficTracker::open(dir.path().join("traffic-stats.json"));
+        let tracker = TrafficTracker::open(dir.path().join("traffic-stats.json"), true);
         let key = EphemeralKey::Tun {
             pid: None,
             interface_name: "utun9".into(),
@@ -4404,7 +4435,7 @@ mod tests {
     #[test]
     fn app_detail_cache_invalidates_on_mutation_and_rank_ties_match_strict_order() {
         let dir = tempfile::tempdir().unwrap();
-        let tracker = TrafficTracker::open(dir.path().join("traffic-stats.json"));
+        let tracker = TrafficTracker::open(dir.path().join("traffic-stats.json"), true);
         let today = Local::now().date_naive();
         let sid = SessionId::Verified("kernel:99:1".into());
         let t0 = Utc::now();

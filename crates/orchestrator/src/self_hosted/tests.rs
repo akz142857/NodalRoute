@@ -200,7 +200,8 @@ fn mock_audit_payload(
             "nodalroute_dropin_present": hardened,
             "nodalroute_backup_count": if hardened { 1 } else { 0 },
             "latest_backup_restored": false,
-            "latest_backup_id": if hardened { Some("nr_20261218010101_abcd1234") } else { None }
+            "latest_backup_id": if hardened { Some("nr_20261218010101_abcd1234") } else { None },
+            "restorable_backup_id": if hardened { Some("nr_20261218010101_abcd1234") } else { None }
         },
         "permissions": perms,
         "firewall": {
@@ -460,6 +461,9 @@ async fn debian13_config_dir_and_existing_pure_hardening_dropin_scenario() {
     recovery.isolation.latest_backup_restored = Some(true);
     assert!(super::maintenance::restored(&recovery, id, digest));
     assert!(!super::maintenance::restored(&recovery, Some("nr_old"), digest));
+    recovery.isolation.restored_backup_ids = vec!["nr_current".into(), "nr_old".into()];
+    assert!(super::maintenance::restored(&recovery, Some("nr_old"), digest));
+    recovery.isolation.restored_backup_ids.clear();
     assert!(!super::maintenance::restored(&recovery, id, "different"));
     recovery.isolation.latest_backup_restored = None;
     assert!(!super::maintenance::restored(&recovery, id, digest));
@@ -699,7 +703,8 @@ async fn trusted_cert_pin_requires_match_confirm_preserves_salamander_detects_dr
         .revoke_self_hosted_cert_pin(&profile.id, "Self-HY2", false)
         .await
         .unwrap();
-    assert!(revoked.binding.unwrap().trusted_cert_pin.is_none());
+    assert!(!revoked.reloaded);
+    assert!(revoked.status.binding.unwrap().trusted_cert_pin.is_none());
     let recompiled = orch.preview_compile(&profile.id).await.unwrap();
     let hy2_after = recompiled.compiled_json["outbounds"]
         .as_array()
@@ -3968,4 +3973,130 @@ async fn maintenance_rechecks_audit_and_plan_after_authorization() {
     for expiry in [None, Some(valid)] {
         assert!(orch.prepare_maintenance_write(None, now, expiry).await.is_ok());
     }
+}
+
+#[tokio::test]
+async fn hardening_keeps_its_earlier_directives_and_confirms_a_lost_commit_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = VaultPaths::from_root(dir.path().to_path_buf()).unwrap();
+    // Our drop-in exists, and one directive from another file has disappeared.
+    let mut partial = mock_audit_payload("shadowsocks", 8080, true, vec![], None);
+    partial["isolation"]["private_tmp"] = json!(false);
+    let mut committed = mock_audit_payload("shadowsocks", 8080, true, vec![], None);
+    committed["deployment"]["state_digest"] = json!("d".repeat(64));
+    let ssh = Arc::new(MockSshExecutor::new(vec![
+        ok_out(partial),
+        ok_out(json!({"ok":true,"rolled_back":false,"backup_id":"$REQUEST_ID"})),
+        ok_out(mock_audit_payload("shadowsocks", 8080, true, vec![], None)),
+        Err(RouteError::new(FailureStage::NetProbe, "SSH 连接超时")),
+        ok_out(json!({"ok":true,"disarmed":true,"backup_id":"$REQUEST_ID"})),
+        ok_out(committed),
+    ]));
+    let fwd = Arc::new(|_tag: &str| Ok(35u64));
+    let orch = Orchestrator::open_with_paths(paths)
+        .unwrap()
+        .with_self_hosted_runtime(SelfHostedRuntime::with_mocks(ssh.clone(), None, Some(fwd)));
+    let profile = orch
+        .import_profile_text("h-again".into(), sample_profile_json(), None)
+        .await
+        .unwrap();
+    orch.mark_self_hosted_node(&profile.id, "Self-SS", Some(ssh_cfg())).await.unwrap();
+    orch.audit_self_hosted_node(&profile.id, "Self-SS").await.unwrap();
+    let preview = orch
+        .preview_self_hosted_hardening(&profile.id, "Self-SS", Some(75))
+        .await
+        .unwrap();
+    assert!(preview.eligible, "{:?}", preview.blockers);
+    for kept in ["PrivateTmp=yes", "NoNewPrivileges=yes", "ProtectSystem=strict", "UMask=0077"] {
+        assert!(preview.dropin_content.contains(kept), "{kept} would be lost");
+    }
+    let res = orch.apply_self_hosted_hardening(&preview.plan_id, true).await.unwrap();
+    assert_eq!(res.status, HardeningOutcomeStatus::AppliedVerified);
+    assert_eq!(ssh.commands().iter().filter(|c| c.contains(" disarm ")).count(), 2);
+    // The next plan compares against the committed state, not the pending one.
+    let report = res.post_audit.unwrap();
+    assert_eq!(report.deployment.state_digest, Some("d".repeat(64)));
+}
+
+#[tokio::test]
+async fn forwarding_retest_requires_the_running_node_to_be_the_maintained_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = VaultPaths::from_root(dir.path().to_path_buf()).unwrap();
+    let orch = Orchestrator::open_with_paths(paths).unwrap();
+    let profile = orch
+        .import_profile_text("h-running".into(), sample_profile_json(), None)
+        .await
+        .unwrap();
+    let endpoint = orch
+        .get_self_hosted_node_status(&profile.id, "Self-SS")
+        .await
+        .unwrap()
+        .endpoint
+        .unwrap();
+    let runtime = {
+        let mut guard = orch.data.write().await;
+        guard.snapshot.tun_proxy_ready = true;
+        guard.snapshot.tun = core_model::TunState::Active {
+            interface_name: "utun9".into(),
+            pid: Some(7),
+            profile_id: Some(profile.id.clone()),
+            stack: "system".into(),
+            provider: "test".into(),
+            mixed_port: Default::default(),
+        };
+        guard.paths.run_dir.join(format!("{}.tun.json", profile.id))
+    };
+    assert!(!orch.local_kernel_serves(&profile.id, "Self-SS", &endpoint).await);
+    std::fs::write(&runtime, sample_profile_json()).unwrap();
+    assert!(orch.local_kernel_serves(&profile.id, "Self-SS", &endpoint).await);
+    std::fs::write(&runtime, sample_profile_json().replace("198.51.100.20", "198.51.100.99")).unwrap();
+    assert!(!orch.local_kernel_serves(&profile.id, "Self-SS", &endpoint).await);
+}
+
+#[tokio::test]
+async fn changing_a_pin_reports_when_the_running_kernel_keeps_the_old_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = VaultPaths::from_root(dir.path().to_path_buf()).unwrap();
+    let orch = Orchestrator::open_with_paths(paths).unwrap();
+    assert_eq!(orch.reload_after_pin_change("p1", "已撤销").await, (false, None));
+    orch.data.write().await.snapshot.tun = core_model::TunState::Active {
+        interface_name: "utun9".into(),
+        pid: Some(7),
+        profile_id: Some("p1".into()),
+        stack: "system".into(),
+        provider: "test".into(),
+        mixed_port: Default::default(),
+    };
+    let (reloaded, note) = orch.reload_after_pin_change("p1", "已撤销").await;
+    assert!(!reloaded);
+    assert!(note.unwrap().contains("重新开启 TUN"));
+    assert_eq!(orch.reload_after_pin_change("p2", "已撤销").await, (false, None));
+}
+
+#[tokio::test]
+#[ignore = "requires NODAL_ROUTE_TEST_SING_BOX and local loopback sockets"]
+async fn a_failed_reload_after_a_pin_change_keeps_the_kernel_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = VaultPaths::from_root(dir.path().to_path_buf()).unwrap();
+    let orch = Orchestrator::open_with_paths(paths.clone()).unwrap();
+    let mut settings = orch.get_settings().await;
+    settings.mixed_port = singbox_manager::allocate_loopback_port().unwrap();
+    orch.update_settings(settings).await.unwrap();
+    let source = r#"{"outbounds":[{"tag":"Proxy","type":"selector","outbounds":["a"]},{"tag":"a","type":"socks","server":"127.0.0.1","server_port":9}],"route":{"final":"Proxy"}}"#;
+    let id = orch.import_profile_text("p".into(), source.into(), None).await.unwrap().id;
+    orch.register_kernel(
+        "test".into(),
+        std::env::var("NODAL_ROUTE_TEST_SING_BOX").unwrap(),
+        core_model::KernelSource::CustomBinary,
+    )
+    .await
+    .unwrap();
+    orch.start_or_reload_profile(&id).await.unwrap();
+    assert_eq!(orch.reload_after_pin_change(&id, "已撤销").await, (true, None));
+    std::fs::write(paths.profile_raw_path(&id), "{").unwrap();
+    let (reloaded, note) = orch.reload_after_pin_change(&id, "已撤销").await;
+    assert!(!reloaded);
+    assert!(note.unwrap().contains("自动重载运行内核失败"));
+    assert!(orch.data.read().await.active_kernel.is_some());
+    orch.stop_kernel().await.unwrap();
 }

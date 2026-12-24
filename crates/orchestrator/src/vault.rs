@@ -429,6 +429,28 @@ enum RefreshUndo {
     },
 }
 
+/// The desktop application holds this file for as long as it runs (macOS).
+pub(super) fn lock_desktop(paths: &VaultPaths) -> RouteResult<fs::File> {
+    let path = paths.root.join(".desktop.lock");
+    reject_symlink(&path)?;
+    let mut options = fs::File::options();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(&path).map_err(io_error)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => Err(RouteError::new(
+            FailureStage::StorageIo,
+            "NodalRoute is running. Quit it first, or make this change in the application.",
+        )),
+        Err(fs::TryLockError::Error(e)) => Err(io_error(e)),
+    }
+}
+
 fn refresh_record(paths: &VaultPaths) -> PathBuf {
     paths.root.join("refresh-undo.json")
 }

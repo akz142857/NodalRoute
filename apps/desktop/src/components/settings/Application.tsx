@@ -1,6 +1,6 @@
 import { AccessSettings, ReportPreview } from "../LocalAI";
 import { experiences } from "../../experience";
-import { isWindows } from "../../platform";
+import { isWindows, UNSEEN_APPS } from "../../platform";
 import { setExperience, useExperience, setAppearance, setLanguage, tr, useAppearance, useLanguage } from "../../interface";
 import { useState } from "react";
 import { Check, ChevronRight, Download, RefreshCw, Undo2 } from "lucide-react";
@@ -131,8 +131,10 @@ export function KernelSettings({ settings, change, kernels, activeKernelId, down
           {downloadingKernel ? tr("下载中…") : update?.has_update ? tr("更新内核") : kernels.length ? tr("下载最新版") : tr("下载官方内核")}
         </button>
       </Row>
+      {!isWindows && active && active.source !== "bundled" && settings.app_route_rules.some(r => r.enabled) &&
+        <p role="alert" className="px-4 py-3 text-xs text-[var(--ds-amber)]">{tr(UNSEEN_APPS)}</p>}
       {checkError && <p role="alert" className="wrap-anywhere px-4 py-3 text-xs text-[var(--ds-text-secondary)]">{checkError}</p>}
-      <Toggle title={tr("自动更新官方内核")} hint={tr("后台更新内置或已下载的官方内核，保留旧版以便回退。不会切换自定义内核。")}
+      <Toggle title={tr("自动更新官方内核")} hint={isWindows ? tr("后台更新内置或已下载的官方内核，保留旧版以便回退。不会切换自定义内核。") : tr("后台更新已下载的官方内核，保留旧版以便回退。内置内核随应用更新，不会切换自定义内核。")}
         value={settings.auto_update_kernel} onChange={auto_update_kernel => change({ auto_update_kernel })} />
     </Group>
     <Group title={tr("已安装的版本")} note={tr("注册、移除与切换版本会直接生效。已运行的内核将在下次启动时使用所选版本。")}>

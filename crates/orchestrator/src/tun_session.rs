@@ -382,6 +382,7 @@ impl Orchestrator {
         &self,
         data: &mut OrchestratorData,
         inspect: impl Fn() -> TunComponentStatus + Clone + Send + Sync + 'static,
+        readopt: bool,
     ) {
         let session = data.snapshot.tun.clone();
         let TunState::Active {
@@ -399,17 +400,89 @@ impl Orchestrator {
                 let status = tokio::task::spawn_blocking(inspect.clone()).await.ok();
                 status.is_some_and(|s| health(pid, &interface, &s, false) == Health::Gone)
             };
+            // A controller that was only slow at launch can still be verified.
+            // Back off, because each attempt briefly holds the operation lock.
+            let mut wait = 5;
+            let mut next = tokio::time::Instant::now() + Duration::from_secs(wait);
             loop {
                 sleep(Duration::from_secs(5)).await;
+                if readopt && tokio::time::Instant::now() >= next {
+                    if app.readopt_tun(&session, inspect.clone()).await {
+                        return;
+                    }
+                    wait = (wait * 2).min(60);
+                    next = tokio::time::Instant::now() + Duration::from_secs(wait);
+                }
                 if gone().await && {
                     sleep(Duration::from_secs(1)).await;
                     gone().await
                 } {
+                    // The root monitor may be restarting it. PF still blocks, and
+                    // the replacement can only be adopted while this task runs.
+                    #[cfg(target_os = "macos")]
+                    if readopt && tun_provider::kill_switch::installed() {
+                        continue;
+                    }
                     app.publish_tun_health(&session, Health::Gone).await;
                     return;
                 }
             }
         }));
+    }
+
+    /// Repeat the launch-time adoption with the same checks. Another process or
+    /// interface is accepted only while the root-owned PF session attests it.
+    async fn readopt_tun(
+        &self,
+        session: &TunState,
+        inspect: impl Fn() -> TunComponentStatus + Send + 'static,
+    ) -> bool {
+        let _op = self.op_lock.lock().await;
+        let stack = {
+            let data = self.data.read().await;
+            if data.snapshot.tun != *session
+                || data.exit.tun_client.is_some()
+                || data.exit.tun_unverified
+                || data.has_saved_service_tun()
+            {
+                return false;
+            }
+            data.state.settings.tun_stack.clone()
+        };
+        let status = tokio::task::spawn_blocking(inspect).await.ok();
+        let Some(RecoveredTun { state, controller: Some((client, mode)), plan: Some(plan) }) =
+            self.recover_tun(status, stack).await
+        else {
+            return false;
+        };
+        let identity = |tun: &TunState| match tun {
+            TunState::Active { interface_name, pid: Some(pid), profile_id, .. } => {
+                Some((interface_name.clone(), *pid, profile_id.clone()))
+            }
+            _ => None,
+        };
+        let (Some(old), Some(new)) = (identity(session), identity(&state)) else {
+            return false;
+        };
+        #[cfg(target_os = "macos")]
+        let attested = tun_provider::protection::verified(&new.0, new.1);
+        #[cfg(not(target_os = "macos"))]
+        let attested = false;
+        if old.2 != new.2 || (old != new && !attested) {
+            return false;
+        }
+        let mut data = self.data.write().await;
+        if data.snapshot.tun != *session {
+            return false;
+        }
+        data.snapshot.tun = state;
+        data.snapshot.tun_dns_ready = None;
+        self.attach_tun_protection(&mut data, &client, plan);
+        // This replaces the calling task. No await after this point.
+        self.attach_tun_controller(&mut data, client, mode);
+        self.invalidate_eval_network(&mut data);
+        self.publish_locked(&mut data);
+        true
     }
 
     /// Return true if a metadata-only notification needs a full resample.

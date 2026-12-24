@@ -153,6 +153,61 @@ async fn restart_restores_all_private_files_after_interrupted_write() {
 }
 
 #[tokio::test]
+async fn a_second_process_cannot_undo_or_overwrite_the_running_desktop() {
+    let (_temp, paths, app) = setup();
+    let id = app.import_profile_text("fixture".into(), NODE.into(), None).await.unwrap().id;
+    let raw = paths.profile_raw_path(&id);
+    let before = fs::read(&raw).unwrap();
+    let desktop = vault::lock_desktop(&paths).unwrap();
+    vault::begin_refresh(&paths, &id).unwrap();
+    vault::write_bytes_atomic(&raw, b"half of a refresh").unwrap();
+
+    let (reader, lock) = Orchestrator::open_beside_desktop(paths.clone(), false).unwrap();
+    assert!(lock.is_none());
+    assert_eq!(reader.list_profiles().await.len(), 1);
+    assert!(Orchestrator::open_beside_desktop(paths.clone(), true).is_err());
+    assert_eq!(fs::read(&raw).unwrap(), b"half of a refresh");
+
+    // After the desktop is gone, the next writer finishes the recovery.
+    drop(desktop);
+    let (_app, lock) = Orchestrator::open_beside_desktop(paths.clone(), true).unwrap();
+    assert_eq!(fs::read(&raw).unwrap(), before);
+    assert!(vault::lock_desktop(&paths).is_err());
+    drop(lock);
+    assert!(vault::lock_desktop(&paths).is_ok());
+}
+
+#[tokio::test]
+async fn a_command_that_only_reads_leaves_every_file_alone() {
+    let (_temp, paths, app) = setup();
+    app.import_profile_text("fixture".into(), NODE.into(), None).await.unwrap();
+    // The desktop is running a check. Opening the store normally clears that.
+    let running = json!({"version": 1, "entries": {"gone": {}}});
+    vault::save_json_atomic(&paths.self_hosted_patrol, &running).unwrap();
+    vault::write_bytes_atomic(&paths.traffic_stats_file, b"unreadable").unwrap();
+    let _ = fs::remove_file(&paths.settings_file);
+    let files = || {
+        let mut all: Vec<_> = fs::read_dir(&paths.root)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.is_file())
+            .map(|p| (p.clone(), fs::read(p).unwrap()))
+            .collect();
+        all.sort();
+        all
+    };
+    let before = files();
+    let (reader, _) = Orchestrator::open_beside_desktop(paths.clone(), false).unwrap();
+    assert_eq!(reader.list_profiles().await.len(), 1);
+    assert_eq!(files(), before);
+    // A fresh directory stays fresh, so the desktop still runs its first setup.
+    let empty = tempfile::tempdir().unwrap();
+    let fresh = VaultPaths::from_root(empty.path().into()).unwrap();
+    Orchestrator::open_beside_desktop(fresh.clone(), false).unwrap();
+    assert!(!fresh.settings_file.exists());
+}
+
+#[tokio::test]
 async fn restored_and_downgraded_sources_require_local_consent() {
     let (_temp, paths, app) = setup();
     let bundle = sync_backup::BackupBundle {
@@ -211,6 +266,8 @@ async fn proxy_failure_backs_off_without_falling_back() {
                 p.last_updated_at = None
             })
             .unwrap();
+        // Measure from before the attempt. A loaded machine may delay the assertion.
+        let begun = Utc::now();
         let e = app
             .refresh_checked(&p.id, false, true, None)
             .await
@@ -220,7 +277,7 @@ async fn proxy_failure_backs_off_without_falling_back() {
         assert_eq!(p.refresh_failures, i);
         assert_eq!(p.refresh_paused, i == 5);
         if i < 5 {
-            assert!((p.retry_after.unwrap() - Utc::now()).num_seconds() >= (60 << i) - 2)
+            assert!((p.retry_after.unwrap() - begun).num_seconds() >= (60 << i) - 2)
         }
         assert!(app.refresh_checked(&p.id, false, true, None).await.is_err());
         assert_eq!(app.list_profiles().await[0].refresh_failures, i);
@@ -309,14 +366,14 @@ async fn https_migration_and_user_kernel_refresh() {
                         .await
                         .unwrap_err()
                         .message
-                        .contains("progress")
+                        .contains("正在刷新")
                 );
                 app.update_profile_info(id, "edited".into(), None)
                     .await
                     .unwrap();
             };
             let (result, _) = tokio::join!(app.refresh_saved(id, None), edit);
-            assert!(result.unwrap_err().message.contains("changed"));
+            assert!(result.unwrap_err().message.contains("已变化"));
             fs::remove_file(fixture.join("delay")).unwrap();
             assert_eq!(app.get_profile_raw(id).await.unwrap(), prev);
             let bin = std::env::var("NODAL_ROUTE_TEST_SING_BOX").unwrap();

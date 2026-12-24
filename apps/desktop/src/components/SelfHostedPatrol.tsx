@@ -1,6 +1,7 @@
 import { useState } from "react";
+import { scrubIpAddresses } from "../ipPrivacy";
 import { api, formatError, formatRelativeTime } from "../api";
-import { tr } from "../interface";
+import { coreText, tr } from "../interface";
 import { PATROL_INTERVAL_OPTIONS_MINS } from "../selfHosted";
 import { refreshSelfHostedFleet, useSelfHostedFleet } from "../selfHostedPatrolStore";
 import type { SelfHostedFleetNodeItem } from "../types";
@@ -84,12 +85,13 @@ export function PatrolControls({
   );
 }
 
-export function PatrolSummary({ id, disabled }: { id: string; disabled: boolean }) {
+export function PatrolSummary({ id, disabled, hideIp }: { id: string; disabled: boolean; hideIp: boolean }) {
+  const scrub = (text: string) => scrubIpAddresses(text, hideIp);
   const { overview, error: storeError } = useSelfHostedFleet();
   const item = overview.items.find((i) => i.binding.id === id);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
-  if (!item) return storeError ? <p role="alert">{storeError}</p> : null;
+  if (!item) return storeError ? <p role="alert">{scrub(storeError)}</p> : null;
   const { patrol_policy: policy, patrol_state: state } = item;
   const change = async (_item: SelfHostedFleetNodeItem, enabled: boolean, mins: number) => {
     setSaving(true);
@@ -118,7 +120,7 @@ export function PatrolSummary({ id, disabled }: { id: string; disabled: boolean 
           ? disabledReasonLabel(policy.disabled_reason)
           : tr("开启后，应用运行期间会在后台检查服务器并提醒异常。")}
       </p>
-      {state.last_error && <p className="break-words text-[var(--ds-amber)]">{state.last_error}</p>}
+      {state.last_error && <p className="break-words text-[var(--ds-amber)]">{scrub(coreText(state.last_error))}</p>}
       {state.history.length > 0 && (
         <details>
           <summary className="cursor-pointer text-[var(--ds-accent)]">
@@ -126,14 +128,14 @@ export function PatrolSummary({ id, disabled }: { id: string; disabled: boolean 
           </summary>
           {state.history.map((entry, i) => (
             <p key={i} className="mt-2 break-words">
-              {formatRelativeTime(entry.checked_at)} · {entry.summary}
+              {formatRelativeTime(entry.checked_at)} · {scrub(coreText(entry.summary))}
             </p>
           ))}
         </details>
       )}
       {(error || storeError) && (
         <p role="alert" className="text-[var(--ds-red)]">
-          {error || storeError}
+          {scrub(error || storeError || "")}
         </p>
       )}
     </section>

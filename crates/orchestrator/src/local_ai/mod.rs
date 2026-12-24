@@ -298,6 +298,12 @@ impl Access {
         }
         saved.map_err(|_| "storage")
     }
+    /// Withdrawn access ends now. A failed write is still reported, because
+    /// the old permission would return after a restart.
+    fn withdraw(&self, state: &mut State, prefs: Preferences) -> Result<()> {
+        state.prefs = prefs.clone();
+        self.save(state, prefs)
+    }
     fn notify(&self) {
         (self.0.notify)()
     }
@@ -369,7 +375,6 @@ impl Access {
                     disabled: true,
                     ..Default::default()
                 };
-                self.save(&mut s, prefs)?;
                 if let Some((_, h)) = s.http.take() {
                     h.abort()
                 }
@@ -378,6 +383,7 @@ impl Access {
                 s.pair_until = None;
                 s.binding = None;
                 s.failure = None;
+                self.withdraw(&mut s, prefs)?;
             }
             "register" => {
                 if prefs.disabled {
@@ -398,11 +404,6 @@ impl Access {
                 s.failure = None;
             }
             "revoke" => {
-                // An in-memory HTTP revocation must not depend on disk availability.
-                if prefs.clients.iter().any(|c| c.id == item) {
-                    prefs.clients.retain(|c| c.id != item);
-                    self.save(&mut s, prefs)?;
-                }
                 if s.pair
                     .as_ref()
                     .and_then(|p| p.approved.as_ref())
@@ -415,6 +416,10 @@ impl Access {
                     s.binding = None;
                 }
                 s.grants.retain(|_, g| g.owner != item);
+                if prefs.clients.iter().any(|c| c.id == item) {
+                    prefs.clients.retain(|c| c.id != item);
+                    self.withdraw(&mut s, prefs)?;
+                }
             }
             "allow" | "deny" => {
                 let yes = action == "allow";

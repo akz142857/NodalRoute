@@ -141,6 +141,121 @@ async fn drafts_stale_versions_cross_profile_and_restart() {
     assert!(app.get_settings().await.profile_chains.is_empty());
 }
 
+#[tokio::test]
+async fn a_chain_dropped_without_a_kernel_keeps_its_name_reserved() {
+    let (_dir, app, id) = fixture(profile(false)).await;
+    let paths = app.data.read().await.paths.clone();
+    let names = || removed_names(&paths, &id).unwrap();
+    let mut c = request(&app, &id, Action::Apply).await;
+    c.isolated = true;
+    app.change_chain(c).await.unwrap();
+    for action in [Action::Disable, Action::Remove] {
+        assert!(names().is_empty(), "a disabled rule still holds the name itself");
+        let mut c = request(&app, &id, action).await;
+        c.isolated = true;
+        app.change_chain(c).await.unwrap();
+    }
+    assert!(app.get_settings().await.profile_chains.is_empty());
+    let kept = ("AI".to_string(), "Asia → exit".to_string());
+    assert_eq!(names().into_iter().collect::<Vec<_>>(), [kept]);
+    // Editing the source by hand cannot take the name either.
+    let raw = std::fs::read_to_string(paths.profile_raw_path(&id)).unwrap();
+    let mut doc: Value = serde_json::from_str(&raw).unwrap();
+    let outbounds = doc["outbounds"].as_array_mut().unwrap();
+    let mut squat = outbounds.iter().find(|o| o["tag"] == "exit").unwrap().clone();
+    squat["tag"] = json!("Asia → exit");
+    outbounds.push(squat);
+    let group = outbounds.iter_mut().find(|o| o["tag"] == "AI").unwrap();
+    group["outbounds"].as_array_mut().unwrap().push(json!("Asia → exit"));
+    let error = app.save_profile_raw(&id, doc.to_string()).await.unwrap_err();
+    assert!(error.message.contains("同名"), "{error:?}");
+    assert_eq!(std::fs::read_to_string(paths.profile_raw_path(&id)).unwrap(), raw);
+    app.save_profile_raw(&id, raw).await.unwrap();
+    // Nor can an override, whether new, edited or switched on.
+    let outbounds = doc["outbounds"].as_array_mut().unwrap();
+    if !outbounds.iter().any(|o| o["tag"] == "direct") {
+        outbounds.push(json!({"type": "direct", "tag": "direct"}));
+    }
+    let mut layer: core_model::OverrideLayer = serde_json::from_value(json!({
+        "id": "squat", "name": "squat", "scope": "global", "profile_id": null,
+        "kind": "json_patch", "enabled": true, "order": 1, "updated_at": Utc::now(),
+        "content": json!({"outbounds": doc["outbounds"]}).to_string(),
+    }))
+    .unwrap();
+    let error = app.save_override(layer.clone()).await.unwrap_err();
+    assert!(error.message.contains("同名"), "{error:?}");
+    layer.enabled = false;
+    app.save_override(layer.clone()).await.unwrap();
+    layer.enabled = true;
+    assert!(app.save_override(layer.clone()).await.is_err());
+    let bundle = sync_backup::BackupBundle {
+        version: 1,
+        exported_at: String::new(),
+        settings: serde_json::to_value(app.get_settings().await).unwrap(),
+        overrides: json!([layer]),
+        profiles: json!([]),
+    };
+    assert!(app.restore_bundle(bundle).await.unwrap_err().message.contains("同名"));
+    assert!(!app.list_overrides().await[0].enabled);
+    app.delete_override("squat").await.unwrap();
+    settle_group(&paths, &id, "Video").unwrap();
+    assert_eq!(names().len(), 1);
+    settle_group(&paths, &id, "AI").unwrap();
+    assert!(names().is_empty());
+}
+
+// Why the name is kept: the kernel really does hand the old selection over.
+#[tokio::test]
+#[ignore = "requires NODAL_ROUTE_TEST_SING_BOX and local loopback sockets"]
+async fn a_stopped_kernel_remembers_a_removed_clone_until_another_node_is_chosen() {
+    let (_dir, app, id) = fixture(profile(false)).await;
+    let paths = app.data.read().await.paths.clone();
+    start(&app, &id).await;
+    let mut c = request(&app, &id, Action::Apply).await;
+    c.isolated = true;
+    app.change_chain_with(c, async |_, _, _, _, _| evidence(200)).await.unwrap();
+    app.select_proxy("AI", "Asia → exit").await.unwrap();
+    app.stop_kernel().await.unwrap();
+    let mut c = request(&app, &id, Action::Remove).await;
+    c.isolated = true;
+    app.change_chain(c).await.unwrap();
+    assert_eq!(removed_names(&paths, &id).unwrap().len(), 1);
+
+    // Write the source directly, past the refresh check.
+    let raw = paths.profile_raw_path(&id);
+    let clean = std::fs::read(&raw).unwrap();
+    let mut doc: Value = serde_json::from_slice(&clean).unwrap();
+    let outbounds = doc["outbounds"].as_array_mut().unwrap();
+    let mut squat = outbounds.iter().find(|o| o["tag"] == "exit").unwrap().clone();
+    squat["tag"] = json!("Asia → exit");
+    let group = outbounds.iter_mut().find(|o| o["tag"] == "AI").unwrap();
+    group["outbounds"].as_array_mut().unwrap().push(json!("Asia → exit"));
+    outbounds.push(squat);
+    let squatted = doc.to_string();
+    std::fs::write(&raw, &squatted).unwrap();
+    start(&app, &id).await;
+    let now = async || app.chain_preview(&id).await.unwrap().selections["AI"].clone();
+    assert_eq!(now().await, "Asia → exit");
+    app.stop_kernel().await.unwrap();
+
+    // Without that node the default is active. Selecting it again stores nothing.
+    std::fs::write(&raw, clean).unwrap();
+    start(&app, &id).await;
+    let default = now().await;
+    app.select_proxy("AI", &default).await.unwrap();
+    assert_eq!(removed_names(&paths, &id).unwrap().len(), 1);
+    let groups = app.get_proxies().await.unwrap().groups;
+    let group = groups.iter().find(|g| g.name == "AI").unwrap();
+    let other = group.all.iter().find(|n| **n != default).unwrap().clone();
+    app.select_proxy("AI", &other).await.unwrap();
+    assert!(removed_names(&paths, &id).unwrap().is_empty());
+    app.stop_kernel().await.unwrap();
+    std::fs::write(&raw, squatted).unwrap();
+    start(&app, &id).await;
+    assert_eq!(now().await, other);
+    app.stop_kernel().await.unwrap();
+}
+
 #[test]
 fn mixed_cycle_nested_owner_and_other_consumers() {
     let mut doc = profile(false);
@@ -1034,4 +1149,110 @@ async fn find_isolated_tag_ignores_preexisting_same_name_detour_and_empty_parens
             .unwrap()["chain_clone"],
         json!(true)
     );
+}
+
+/// The preview promises where a group lands once its selected clone goes away.
+/// Compare that promise with the real kernel for every way of releasing it.
+#[tokio::test]
+#[ignore = "needs NODAL_ROUTE_TEST_SING_BOX"]
+async fn released_clone_falls_back_exactly_as_previewed() {
+    for (default, expected, proxy_only) in [
+        (json!("video"), "video", true),
+        (json!("local"), "local", false),
+        (Value::Null, "base", true),
+    ] {
+        let mut doc = profile(false);
+        let outbounds = doc["outbounds"].as_array_mut().unwrap();
+        outbounds.push(json!({"type":"direct","tag":"local"}));
+        outbounds[2]["outbounds"] = json!(["base", "exit", "video", "local"]);
+        if !default.is_null() {
+            outbounds[2]["default"] = default;
+        }
+        let (_dir, app, id) = fixture(doc).await;
+        start(&app, &id).await;
+        for release in ["disable", "remove", "move"] {
+            let mut c = request(&app, &id, Action::Apply).await;
+            c.isolated = true;
+            let applied = app
+                .change_chain_with(c, async |_, _, _, _, _| evidence(200))
+                .await
+                .unwrap();
+            assert_eq!(applied.status, "verified");
+            let preview = app.chain_preview(&id).await.unwrap();
+            assert_eq!(preview.selections["AI"], "Asia → exit");
+            let promised = preview.rules[0].fallback.as_ref().unwrap();
+            assert_eq!(promised.tag, expected);
+            assert_eq!(promised.proxy_only, proxy_only);
+            let mut c = request(&app, &id, Action::Apply).await;
+            c.isolated = true;
+            match release {
+                "disable" => c.action = Action::Disable,
+                "remove" => c.action = Action::Remove,
+                _ => c.group = "Video".into(),
+            }
+            let released = app
+                .change_chain_with(c, async |_, _, _, _, _| evidence(200))
+                .await
+                .unwrap();
+            let status = match release {
+                "disable" => "updated",
+                "remove" => "removed",
+                _ => "verified",
+            };
+            assert_eq!(released.status, status, "{release}");
+            let after = app.chain_preview(&id).await.unwrap();
+            assert_eq!(after.selections["AI"], expected, "{release}");
+            assert!(after.recovery.is_none());
+        }
+        app.stop_kernel().await.unwrap();
+    }
+}
+
+// The kernel remembers selections by name. A later node with a released
+// clone's name must not inherit them, so a release stores the fallback first.
+#[tokio::test]
+#[ignore = "requires NODAL_ROUTE_TEST_SING_BOX and local loopback sockets"]
+async fn a_later_node_never_inherits_a_released_selection() {
+    for release in ["disable", "remove", "move"] {
+        let (_dir, app, id) = fixture(profile(false)).await;
+        start(&app, &id).await;
+        let mut c = request(&app, &id, Action::Apply).await;
+        c.isolated = true;
+        let applied = app
+            .change_chain_with(c, async |_, _, _, _, _| evidence(200))
+            .await
+            .unwrap();
+        assert_eq!(applied.status, "verified");
+        let promised = app.chain_preview(&id).await.unwrap().rules[0]
+            .fallback
+            .as_ref()
+            .unwrap()
+            .tag
+            .clone();
+        let mut c = request(&app, &id, Action::Apply).await;
+        c.isolated = true;
+        match release {
+            "disable" => c.action = Action::Disable,
+            "remove" => c.action = Action::Remove,
+            _ => c.group = "Video".into(),
+        }
+        app.change_chain_with(c, async |_, _, _, _, _| evidence(200))
+            .await
+            .unwrap();
+        // A new node takes the old name inside the same group.
+        let raw = app.data.read().await.paths.profile_raw_path(&id);
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(&raw).unwrap()).unwrap();
+        let outbounds = doc["outbounds"].as_array_mut().unwrap();
+        let mut squat = outbounds.iter().find(|o| o["tag"] == "exit").unwrap().clone();
+        squat["tag"] = json!("Asia → exit");
+        let group = outbounds.iter_mut().find(|o| o["tag"] == "AI").unwrap();
+        group["outbounds"].as_array_mut().unwrap().push(json!("Asia → exit"));
+        outbounds.push(squat);
+        std::fs::write(&raw, doc.to_string()).unwrap();
+        app.stop_kernel().await.unwrap();
+        start(&app, &id).await;
+        let after = app.chain_preview(&id).await.unwrap();
+        assert_eq!(after.selections["AI"], promised, "{release}");
+        app.stop_kernel().await.unwrap();
+    }
 }

@@ -20,6 +20,7 @@ let nativeDark: boolean | undefined;
 let appearance: Appearance = "system";
 let language: Language = "zh-CN";
 let englishDict: EnglishDict | null = null;
+let englishCore: ((message: string) => string | null) | null = null;
 let englishLoadPromise: Promise<void> | null = null;
 let langVersion = 0;
 
@@ -39,9 +40,10 @@ export function getEnglishDict(): EnglishDict | null {
 export function ensureEnglishLoaded(): Promise<void> {
   if (englishDict) return Promise.resolve();
   if (englishLoadPromise) return englishLoadPromise;
-  englishLoadPromise = import("./en")
-    .then(mod => {
+  englishLoadPromise = Promise.all([import("./en"), import("./enCore")])
+    .then(([mod, core]) => {
       englishDict = mod.english;
+      englishCore = core.translateCore;
       if (language === "en") notifyLanguage();
     })
     .catch(err => {
@@ -105,6 +107,12 @@ export function statusLabel(value: string): string {
     .replace(/^系统存在其他 utun: /, "Other utun interfaces · ")
     .replace(/^优秀 · (.+)非常纯净$/, "Excellent · $1")
     .replace(/^良好 · (.+)稳定可用$/, "Good · $1");
+}
+
+// Sentences composed by the core. Unknown text stays exactly as received.
+export function coreText(value: string): string {
+  if (!value || language !== "en") return value;
+  return englishCore?.(value) ?? statusLabel(value);
 }
 
 function applyTheme() {

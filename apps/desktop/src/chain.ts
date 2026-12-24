@@ -68,6 +68,7 @@ export type ChainRuleItem = ChainProxyRule & {
   applied_tag?: string | null;
   active_in_group?: boolean;
   active_in_config?: boolean;
+  fallback?: { tag: string; proxy_only: boolean } | null;
 };
 export type ChainPreview = {
   version: string; repair_only?: boolean; outbounds: ChainNode[]; rules: ChainRuleItem[];
@@ -83,6 +84,19 @@ export type ChainOutcome = {
   snapshot: RuntimeSnapshot; status: string;
   verification: { host: string | null; http: number | null; control_http: number | null; path: boolean | null } | null;
 };
+
+// Rules are keyed by exit, so applying a different relay or group replaces the
+// saved one. Returns the replaced rule and the group that loses its selection.
+export function chainImpact(rules: ChainRuleItem[], change: Pick<ChainChange, "action" | "landing" | "transit" | "group">) {
+  const rule = rules.find(r => r.landing_tag === change.landing);
+  if (!rule || !["apply", "disable", "remove"].includes(change.action)) return {};
+  const applying = change.action === "apply";
+  const replaced = applying && (rule.transit_tag !== change.transit || (!!rule.group && rule.group !== change.group))
+    ? rule : undefined;
+  const released = rule.active_in_group && rule.fallback && (!applying || rule.group !== change.group)
+    ? { group: rule.group ?? "", ...rule.fallback } : undefined;
+  return { replaced, released };
+}
 
 export function chainScope(nodes: Map<string, ChainNode>, choices: ReturnType<typeof chainChoices>,
   landing: string, transit: string, target: string) {

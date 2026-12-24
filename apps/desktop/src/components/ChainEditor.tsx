@@ -4,6 +4,7 @@ import { api, formatError, maskNodeName } from "../api";
 import { scrubIpAddresses } from "../ipPrivacy";
 import {
   chainChoices,
+  chainImpact,
   chainNodes,
   chainScope,
   isolatedChainScope,
@@ -261,16 +262,29 @@ export function ChainEditor({ profileId, onApplied, title, hideIp, active = true
       : action === "disable" ? tr("停用链式代理")
       : preview?.running ? tr("应用链式代理") : tr("保存链式代理");
 
+  const impactNote = (c: ChainChange) => {
+    const { replaced, released } = chainImpact(preview?.rules ?? [], c);
+    return (replaced
+      ? tr("将替换该落地节点已有的链路「{0} → {1}」。", display(replaced.transit_tag), display(replaced.landing_tag))
+      : "")
+      + (released
+        ? tr("策略组「{0}」将改用「{1}」。", display(released.group), display(released.tag))
+          + (released.proxy_only ? "" : tr("该出口可能直连，网站会看到本机 IP。"))
+        : "");
+  };
+
   const confirmMessage = (c: ChainChange) => {
     if (c.action === "acknowledge") {
       return tr("请先核对当前规则和节点。确认后清除本次恢复记录，不会重新写入或切组。");
     }
     if (c.action === "remove") {
       return tr("确定删除链式代理「{0} → {1}」？原节点不受影响。", display(c.transit), display(c.landing))
+        + impactNote(c)
         + (preview?.running ? tr("重载内核可能短暂断开现有连接。") : "");
     }
     if (c.action === "disable") {
       return tr("确定停用链式代理「{0} → {1}」？停用后可在下方随时重新启用。", display(c.transit), display(c.landing))
+        + impactNote(c)
         + (preview?.running ? tr("重载内核可能短暂断开现有连接。") : "");
     }
     const base = c.isolated
@@ -288,7 +302,7 @@ export function ChainEditor({ profileId, onApplied, title, hideIp, active = true
       : preview?.tun
         ? tr("保存后请重新开启 TUN 使其生效。")
         : tr("当前内核未运行，保存后将在下次启动时生效。");
-    return base + sharedNote + runtimeNote;
+    return base + impactNote(c) + sharedNote + runtimeNote;
   };
 
   return (

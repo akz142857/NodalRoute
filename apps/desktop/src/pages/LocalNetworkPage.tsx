@@ -1,3 +1,4 @@
+import { isWindows, UNSEEN_APPS } from "../platform";
 import { EmbeddedCheck } from "../components/EmbeddedCheck";
 import { tr, useLanguage, statusLabel } from "../interface";
 import React, { useEffect, useMemo, useRef, useState } from "react";
@@ -49,6 +50,7 @@ export type LocalNetTab = "local" | "tailscale" | "sockets" | "radar" | "stealth
 interface Props {
   hideIp: boolean;
   tunActive?: boolean;
+  bundledKernel?: boolean;
   onFlushDns: () => void;
   initialTab?: LocalNetTab;
   navNonce?: number;
@@ -67,6 +69,7 @@ const TABS: { id: LocalNetTab; label: string; icon: React.ReactNode }[] = [
 export const LocalNetworkPage: React.FC<Props> = React.memo(({
   hideIp,
   tunActive = false,
+  bundledKernel = true,
   onFlushDns,
   initialTab,
   navNonce,
@@ -204,7 +207,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
     setConfirmKillPid(null);
     runTask(
       `kill-${pid}`,
-      () => api.killLocalProcess(pid),
+      () => api.killLocalProcess(pid, name),
       () => {
         onNotify(tr("已向进程 {0} (PID {1}) 发送终止信号", name, pid));
         if (killReloadTimerRef.current !== null) {
@@ -860,6 +863,9 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                   {tr("开启 TUN 模式时对全部应用与终端进程生效")}
                 </span>
               </div>
+              {!bundledKernel && !isWindows && settings.app_route_rules.some((r) => r.enabled) && (
+                <p role="alert" className="mb-2 px-1 text-[11.5px] text-[var(--ds-amber)]">{tr(UNSEEN_APPS)}</p>
+              )}
               <div className="hig-card flex flex-wrap gap-2 rounded-2xl p-3.5">
                 {settings.app_route_rules.map((r) => (
                   <div

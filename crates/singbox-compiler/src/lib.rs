@@ -282,13 +282,8 @@ pub fn compile_profile(
         && local.values().any(|e| e.rule.as_ref().is_some_and(|r| r.enabled))
     {
         let created = chain::apply_isolated(&mut doc, local)?;
-        if !created.is_empty() {
-            if let Some(outbounds) = doc["outbounds"].as_array() {
-                source::validate_graph(outbounds)?;
-            }
-            isolated_tags.extend(created.values().cloned());
-            isolated_chain_tags = created;
-        }
+        isolated_tags.extend(created.values().cloned());
+        isolated_chain_tags = created;
         let has_in_place = local
             .values()
             .any(|e| !e.isolated && e.rule.as_ref().is_some_and(|r| r.enabled));

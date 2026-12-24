@@ -1155,10 +1155,6 @@ impl ClashApiClient {
         Ok(connections)
     }
 
-    pub async fn probe_connections(&self) -> RouteResult<Vec<ProbeConnection>> {
-        self.probe_connections_for(&[]).await
-    }
-
     pub async fn probe_connections_for(
         &self,
         source_ports: &[u16],

@@ -16,7 +16,7 @@ import {
   WifiOff,
 } from "lucide-react";
 import { api, formatError, formatRelativeTime } from "../api";
-import { tr, useLanguage } from "../interface";
+import { coreText, tr, useLanguage } from "../interface";
 import {
   formatNextCheckCountdown,
   groupFleetNodesByServer,
@@ -95,9 +95,11 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
   onClose,
   onLocateNode,
   onOpenNodeManage,
-  onNotify,
+  onNotify: notify,
 }) => {
   const language = useLanguage();
+  const scrub = (text: string) => scrubIpAddresses(text, hideIp);
+  const onNotify = (message: string) => notify(scrub(message));
   const { overview, summary, loading, refreshing, error: storeError } = useSelfHostedFleet();
 
   const [adding, setAdding] = useState(false);
@@ -192,7 +194,7 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
           tr(
             "只读巡检完成：{0} 离线或 SSH 失败（{1}）",
             tag,
-            updated.patrol_state.last_error ?? tr("请检查主机状态"),
+            coreText(updated.patrol_state.last_error ?? "") || tr("请检查主机状态"),
           ),
         );
       } else {
@@ -412,10 +414,10 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
                   .slice(0, 6)
                   .map((r) => (
                     <li key={r.binding_id}>
-                      <span className="font-medium text-[var(--ds-text-primary)]">{r.node_tag}</span>
+                      <span className="font-medium text-[var(--ds-text-primary)]">{maskNodeName(r.node_tag, hideIp)}</span>
                       {" · "}
                       {r.outcome === "failed" ? tr("失败") : tr("跳过")}
-                      {r.error ? `：${r.error}` : ""}
+                      {r.error ? `：${scrub(coreText(r.error))}` : ""}
                     </li>
                   ))}
               </ul>
@@ -424,7 +426,7 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
         )}
 
         {(actionError || storeError) && (
-          <InlineBanner tone="error">{actionError || storeError}</InlineBanner>
+          <InlineBanner tone="error">{scrub(actionError || storeError || "")}</InlineBanner>
         )}
 
         {/* Empty State */}
@@ -696,10 +698,10 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
                                   <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                                 )}
                                 <div className="min-w-0">
-                                  <span className="font-medium">{an.title}</span>
+                                  <span className="font-medium">{scrub(coreText(an.title))}</span>
                                   {an.detail && (
                                     <span className="ml-1.5 text-[var(--ds-text-primary)]/85">
-                                      {an.detail}
+                                      {scrub(coreText(an.detail))}
                                     </span>
                                   )}
                                 </div>
@@ -771,11 +773,11 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
                                     />
                                   )}
                                   <span className="truncate text-[var(--ds-text-primary)]">
-                                    {h.summary}
+                                    {scrub(coreText(h.summary))}
                                   </span>
                                   {h.error && (
                                     <span className="truncate text-[var(--ds-red)]">
-                                      ({h.error})
+                                      ({scrub(coreText(h.error))})
                                     </span>
                                   )}
                                 </div>

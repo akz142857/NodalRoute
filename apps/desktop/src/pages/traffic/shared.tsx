@@ -9,14 +9,6 @@ import { collapseUserHome, localYmd, pctLabel, rovingArrowMove, targetId } from 
 
 export { collapseUserHome, localYmd, pctLabel, rovingArrowMove, targetId };
 
-export const TRAFFIC_RANGE_IDS: readonly TrafficRange[] = [
-  "today",
-  "last_3d",
-  "last_7d",
-  "last_14d",
-  "last_30d",
-];
-
 export function trafficRangeOptions(): readonly [TrafficRange, string][] {
   return [
     ["today", tr("今日")],

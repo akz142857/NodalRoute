@@ -38,6 +38,8 @@ window.snap = {telemetry_id:"fixture",revision: 1, kernel: {status: "stopped"}, 
   routing_mode:"rule", active_kernel_id:null, last_error:null, updated_at:new Date().toISOString()};
 if (location.search === "?setup") snap.active_profile_id = null;
 if (location.search === "?pins") snap.active_kernel_id = "fixture";
+const coreSource = new URLSearchParams(location.search).get("core");
+if (coreSource) snap.active_kernel_id = "fixture";
 window.calls = [];
 window.linkSample = (latency_ms, variation_ms, extra={}) => ({
   link_monitor_enabled:true,
@@ -222,7 +224,8 @@ window.__TAURI_INTERNALS__ = {
         snap = {...snap, revision:snap.revision+1, active_kernel_id:"official"};
         return {id:"official",version:"1.14.9"};
       case "list_overrides": return [...overrides];
-      case "list_kernels": return location.search === "?pins" ? [{id:"fixture", version:"1.14.9"}] : [];
+      case "list_kernels": if (coreSource) return [{id:"fixture", name:"sing-box", version:"1.14.9", source:coreSource, path:"/tmp/sing-box", sha256:"0".repeat(64)}];
+        return location.search === "?pins" ? [{id:"fixture", version:"1.14.9"}] : [];
       case "get_recent_logs": return [];
       case "inspect_rule_sets": return [
         {tag:"geoip-cn",source_type:"remote",url:"https://example.org/private-path/list.srs?token=hidden"},
@@ -1170,6 +1173,8 @@ def check_buddies(page, capture):
     page.emulate_media(color_scheme="light", reduced_motion="no-preference")
     page.goto("https://app.test/")
     # Route Buddies lives in Preferences (directly visible, no hidden reveal, no Meta+8).
+    # The shell loads lazily, so a shortcut sent right after goto can be lost.
+    expect(page.locator('aside nav button[aria-current="page"]')).to_be_visible()
     page.keyboard.press("Meta+8")
     current_main = page.locator('aside nav button[aria-current="page"]')
     expect(current_main).to_contain_text("流量统计")
@@ -1273,6 +1278,7 @@ def check_interface(page, capture):
     capture("chain-en-dark")
     page.keyboard.press("Escape")
     expect(page.get_by_role("dialog")).to_have_count(0)
+    page.keyboard.press("Meta+1")
     expect(page.get_by_text(re.compile("^Profile · 日常网络"))).to_be_visible()
     capture("overview-en-dark")
     page.reload()
@@ -1498,6 +1504,19 @@ def open_proxy_fixture(page, protocol="Trojan"):
     page.keyboard.press("Meta+2")
 
 
+def check_app_rule_warning(page):
+    # Only the bundled macOS core reliably matches rules per application.
+    for source, warned in (("bundled", 0), ("managed_download", 1)):
+        page.goto(f"https://app.test/?core={source}")
+        page.evaluate("""settings.app_route_rules =
+            [{id:"r",process_name:"Example",action:"block",enabled:true,note:null}]""")
+        expect(page.locator("aside nav").first).to_be_visible()
+        page.evaluate('publish("navigate","kernel-settings")')
+        dialog = page.get_by_role("heading", level=1, name="内核管理")
+        expect(dialog).to_be_visible()
+        expect(page.get_by_role("alert").filter(has_text="可能无法识别应用")).to_have_count(warned)
+
+
 def check_self_hosted(page):
     open_proxy_fixture(page, "Hysteria2")
     page.evaluate("""() => {
@@ -1506,7 +1525,7 @@ def check_self_hosted(page):
       const endpoint = {protocol:"hysteria2",server:"192.0.2.5",server_port:24443,sni:null};
       const audit = {audited_at:new Date().toISOString(),findings:[],deployment:{},version:{},
         audit_id:"audit1",binding_id:"b1",isolation:{latest_backup_restored:false,
-          latest_backup_id:"nr_20261219000102_new"},firewall:{},listeners:{},auth:{},tls:{},permissions:[]};
+          latest_backup_id:"nr_20261219000102_new",restorable_backup_id:"nr_20261219000102_new"},firewall:{},listeners:{},auth:{},tls:{},permissions:[]};
       let binding, policy = {enabled:false,interval_mins:60};
       window.serverCalls = [];
       native.invoke = async (cmd, arg) => {
@@ -1532,6 +1551,7 @@ def check_self_hosted(page):
         if (cmd === "preview_self_hosted_hardening") return {audit_id:"audit1",binding_id:"b1",
           expires_at:new Date(Date.now()+120000).toISOString(),plan_id:"p",rollback_window_secs:90,
           eligible:true,actions:[],explicit_exclusions:[]};
+        if (cmd === "patrol_all_self_hosted_nodes") throw "Mock SSH 192.0.2.5 refused";
         throw "Mock service unavailable";
       };
     }""")
@@ -1588,6 +1608,13 @@ def check_self_hosted(page):
     sheet.get_by_label("关闭窗口").click()
     expect(sheet.get_by_role("checkbox", name="定期只读安全巡检")).to_be_checked()
     sheet.get_by_label("关闭窗口").click()
+    page.get_by_title("隐藏公网 IP（截图保护）").click()
+    page.get_by_text("自建服务器", exact=True).first.click()
+    hit("巡检全部")
+    expect(sheet).to_contain_text("Mock SSH 192.0.*.* refused")
+    expect(sheet).not_to_contain_text("192.0.2.5")
+    sheet.get_by_label("关闭窗口").click()
+    page.get_by_title("公网 IP 已脱敏（点击恢复显示）").click()
 
 
 def check_proxy_switching(page, capture):
@@ -1822,6 +1849,7 @@ def smoke(page):
         page.keyboard.press("Meta+" + key)
 
     check_self_hosted(page)
+    check_app_rule_warning(page)
     check_proxy_switching(page, capture)
     check_proxy_info_mode(page)
     check_workspace_layout(page)
@@ -2430,6 +2458,15 @@ def smoke(page):
     dialog.get_by_role("button", name="应用链式代理").click()
     expect(chain_main.get_by_text("链式代理已应用并切换到目标策略组", exact=False)).to_be_visible()
     assert page.evaluate("chainRules[0].transit_tag === 'SG-02' && chainRules[0].landing_tag === 'US-01'")
+    page.evaluate("""Object.assign(window.chainRules[0], {isolated:true, enabled:true, active_in_config:true,
+        active_in_group:true, fallback:{tag:"直连", proxy_only:false}})""")
+    chain_main.get_by_role("button", name="刷新", exact=True).click()
+    chain_main.get_by_role("button", name="停用", exact=True).click()
+    sheet = page.get_by_role("dialog")
+    expect(sheet).to_contain_text("策略组「AI」将改用「直连」。该出口可能直连，网站会看到本机 IP。")
+    capture("chain-disable-direct")
+    page.keyboard.press("Escape")
+    expect(sheet).to_have_count(0)
     page.evaluate('window.chainRecovery = {profile:"other",profile_name:"Work",group:"AI",landing:"US-01",previous:"A",expected:"US-01",state:"after"}')
     chain_main.get_by_role("button", name="刷新", exact=True).click()
     expect(chain_main.get_by_text("请切换到订阅「Work」", exact=False)).to_be_visible()

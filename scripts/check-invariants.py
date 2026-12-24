@@ -1450,6 +1450,228 @@ check("E09/E10 pure transport guard ignores reputation/shadow, resets streak acr
 check("E09 eligible real transport regression can still accumulate and select better candidate", guard_model,
       "(and (> (streak cur_t) 1) (> alt_a (+ cur_t 10)) (>= alt_a threshold))", True)
 
+# I73. The kernel remembers a selection by name. "line" is the path a name denotes.
+chain_name = variables("Int", "selectedName oldTag newTag cloneLine otherLine") + """
+(assert (distinct cloneLine otherLine))
+(define-fun lineBefore ((n Int)) Int (ite (= n oldTag) cloneLine otherLine))
+(define-fun lineAfter ((n Int)) Int (ite (= n newTag) cloneLine otherLine))
+"""
+check("I73 a source node taking the clone name inherits the selection", chain_name,
+      "(and (= selectedName oldTag) (distinct (lineBefore selectedName) (lineAfter selectedName)))", True)
+check("I73 stable clone name keeps every remembered selection on its line", chain_name,
+      "(and (= oldTag newTag) (distinct (lineBefore selectedName) (lineAfter selectedName)))")
+
+# I74. Any graph size. rank witnesses acyclicity of the final graph.
+graph = """
+(declare-sort Node 0)
+(declare-fun before (Node Node) Bool)
+(declare-fun after (Node Node) Bool)
+(declare-fun rank (Node) Int)
+(assert (forall ((u Node) (v Node)) (=> (after u v) (< (rank u) (rank v)))))
+(declare-const u0 Node) (declare-const v0 Node)
+"""
+check("I74 replacing an edge can hide an earlier cycle from a final check", graph,
+      "(and (before u0 v0) (not (after u0 v0)) (before v0 u0) (not (after v0 u0)))", True)
+check("I74 adding edges only: an acyclic final graph proves every step acyclic", graph, """
+    (and (forall ((u Node) (v Node)) (=> (before u v) (after u v)))
+         (before u0 v0) (not (< (rank u0) (rank v0))))""")
+
+# I75. "seen" is a cached reachable set, closed under edges. One edge from -> to is added.
+cache = """
+(declare-sort Node 0)
+(declare-fun edge (Node Node) Bool)
+(declare-fun seen (Node) Bool)
+(declare-const from Node) (declare-const to Node) (declare-const x Node) (declare-const y Node)
+(assert (forall ((u Node) (v Node)) (=> (and (seen u) (edge u v)) (seen v))))
+(define-fun next ((u Node) (v Node)) Bool (or (edge u v) (and (= u from) (= v to))))
+"""
+check("I75 a kept cache misses nodes when it already contains the source", cache,
+      "(and (seen from) (next from to) (not (seen to)))", True)
+check("I75 a cache without the source stays closed under the new edge", cache,
+      "(and (not (seen from)) (seen x) (next x y) (not (seen y)))")
+
+# I76. One arbitrary group k after bringing a clone back. The kernel may restore it by itself.
+restore = variables("Bool", "isTarget") + variables("Int", "selected post clone") + """
+(define-fun strict () Bool (= post selected))
+(define-fun accepted () Bool (or (= post selected) (and isTarget (= post clone))))
+"""
+check("I76 strict comparison rejects a group that already sits on its target", restore,
+      "(and isTarget (= post clone) (not strict))", True)
+check("I76 accepted reload changes no group except the target, and only to the clone", restore,
+      "(and accepted (distinct post selected) (not (and isTarget (= post clone))))")
+
+# I77. Releasing the PF enable reference. "listed" is PF's own reference table.
+reference = variables("Bool", "heldBefore heldAfter dropped readable listed forgotten") + """
+(assert (=> dropped (not heldAfter)))
+(assert (=> (not dropped) (= heldAfter heldBefore)))
+(assert (=> readable (= listed heldAfter)))
+"""
+check("I77 a token invalidated elsewhere can never be dropped by itself", reference,
+      "(and (not heldBefore) (not dropped) (not (=> (not heldAfter) dropped)))", True)
+check("I77 the record is forgotten only when no reference is held", reference,
+      "(and (= forgotten (or dropped (and readable (not listed)))) forgotten heldAfter)")
+
+# I78. Recovery finds a live PID while the recorded one is dead. 0 means no process.
+adopt = variables("Int", "nowPid spawned") + variables("Bool", "sameConfig") + """
+(define-fun strict () Bool (and sameConfig (= nowPid 0)))
+(define-fun accepted () Bool (and sameConfig (or (= nowPid 0) (= nowPid spawned))))
+"""
+check("I78 the strict rule never adopts its own slow restart", adopt,
+      "(and sameConfig (> nowPid 0) (= nowPid spawned) (not strict))", True)
+check("I78 recovery adopts no process it did not start or whose files changed", adopt,
+      "(and accepted (or (not sameConfig) (and (> nowPid 0) (distinct nowPid spawned))))")
+
+# I80. A selection is stored by name. The group follows the stored name when it exists.
+stored = variables("Int", "clone fallback memory") + variables("Bool", "squatted") + """
+(assert (distinct clone fallback))
+(define-fun lands () Int (ite (and squatted (= memory clone)) clone fallback))
+"""
+check("I80 a released name left in memory hands traffic to a later node", stored,
+      "(and (= memory clone) (distinct lands fallback))", True)
+check("I80 storing the fallback first keeps the group on it", stored,
+      "(and (= memory fallback) (distinct lands fallback))")
+
+# I81. Awake time never advances faster than wall time. "taken" is the real awake
+# time of the measurement, which arrived after the previous check.
+region = variables("Int", "up age checked taken since") + """
+(assert (and (>= age 0) (<= checked taken) (<= taken up) (<= (- up taken) age)))
+(assert (= since (ite (> checked (- up age)) checked (- up age))))
+"""
+check("I81 wall time alone revokes a measurement that is fresh in awake time", region,
+      "(and (>= age 180) (< (- up since) 180))", True)
+check("I81 no measurement older than 180 awake seconds is accepted", region,
+      "(and (>= (- up taken) 180) (< (- up since) 180))")
+
+# I82. A server rollback attempt while the one-shot timer is armed. "gaveUp" is a
+# timer run that stopped waiting for the operation lock.
+undo = variables("Bool", "restored timerBefore timerAfter gaveUp") + """
+(assert timerBefore)
+(define-fun recoverable () Bool (or restored (and timerAfter (not gaveUp))))
+"""
+check("I82 stopping the timer first leaves a failed rollback without recovery", undo,
+      "(and (not timerAfter) (not restored) (not recoverable))", True)
+check("I82 a timer that gives up on the lock leaves the change in place", undo,
+      "(and timerAfter gaveUp (not recoverable))", True)
+check("I82 stopping it only after success always leaves a recovery path", undo,
+      "(and (= timerAfter (not restored)) (not gaveUp) (not recoverable))")
+
+# I83. The rollback skips a change whose commit marker exists.
+marker = variables("Bool", "written created exists skipped") + """
+(assert (=> written created))
+(assert (= skipped exists))
+"""
+check("I83 creating the marker in place can block the rollback of an unconfirmed change", marker,
+      "(and (= exists created) skipped (not written))", True)
+check("I83 renaming a complete marker blocks it only for a confirmed change", marker,
+      "(and (= exists written) skipped (not written))")
+
+# I84. One directive. "others" is any file except our own drop-in.
+directive = variables("Bool", "ownBefore others ownAfter") + """
+(define-fun before () Bool (or ownBefore others))
+(define-fun after () Bool (or ownAfter others))
+"""
+check("I84 writing only the missing directives drops an earlier one", directive,
+      "(and (= ownAfter (not before)) before (not after))", True)
+check("I84 writing the whole baseline never weakens protection", directive,
+      "(and (=> ownBefore ownAfter) before (not after))")
+
+# I86. A server reboot removes /run and the transient timer. "permanent" is a change
+# written to /etc before it was confirmed.
+reboot = variables("Bool", "permanent committed rebooted timer inEffect") + """
+(assert (= timer (not rebooted)))
+(assert (= inEffect (or permanent (not rebooted))))
+"""
+check("I86 a permanent write outlives its timer when the server reboots", reboot,
+      "(and permanent rebooted (not committed) inEffect (not timer))", True)
+check("I86 an unconfirmed change in /run is removed or still has its timer", reboot,
+      "(and (= permanent committed) (not committed) inEffect (not timer))")
+
+# I87. Two changes, the later one undone. "current" is the content now in effect.
+history = variables("Int", "earlier later current") + variables("Bool", "laterUndone") + """
+(assert (distinct earlier later))
+(define-fun newestOnly () Int later)
+(define-fun offered () Int (ite laterUndone earlier later))
+"""
+check("I87 offering only the newest backup hides the change in effect", history,
+      "(and laterUndone (= current earlier) (distinct newestOnly current))", True)
+check("I87 skipping undone attempts offers the change in effect", history,
+      "(and (= current (ite laterUndone earlier later)) (distinct offered current))")
+
+# I88. "stored" is the name in the kernel's selection cache, "node" a refreshed
+# source node, "now" the active node. Choosing the active node stores nothing.
+release = variables("Int", "clone stored node now chosen") + variables("Bool", "removedOffline kept refreshed") + """
+(assert (= stored clone))
+(assert removedOffline)
+(define-fun after () Int (ite (= chosen now) stored chosen))
+(define-fun inherits ((name Int)) Bool (and refreshed (= node name)))
+"""
+check("I88 a refreshed node takes over a selection whose clone was removed offline", release,
+      "(inherits stored)", True)
+check("I88 keeping the name rejects that node", release,
+      "(and (= kept removedOffline) (=> kept (not (inherits clone))) (inherits stored))")
+check("I88 choosing the active node again must not release the name", release,
+      "(and (= chosen now) (distinct now clone) (inherits after))", True)
+check("I88 choosing another node replaces the stored name", release,
+      "(and (distinct chosen now) (distinct chosen clone) (= after clone))")
+
+# I89. The kernel compares the exact file name of the executable. "shown" is the
+# name offered for a rule, "merged" says two names were treated as one.
+process_rule = variables("String", "file shown other") + variables("Bool", "merged") + """
+(assert (> (str.len file) 9))
+(assert (distinct file other))
+(define-fun rules ((name String)) Bool (= name shown))
+"""
+check("I89 a shortened name creates a rule that never matches", process_rule,
+      "(and (= shown (str.substr file 0 9)) (not (rules file)))", True)
+check("I89 the executable's own name always matches", process_rule,
+      "(and (= shown file) (not (rules file)))")
+check("I89 merging names that differ only in case drops one of them", process_rule,
+      "(and merged (= shown file) (not (rules other)))", True)
+
+# I90. "running" is a desktop holding the vault, "pending" its unfinished refresh.
+second_process = variables("Bool", "running pending writes") + """
+(define-fun recovers ((always Bool)) Bool (and pending (or always (and writes (not running)))))
+(define-fun accepted () Bool (or (not writes) (not running)))
+"""
+check("I90 any command used to undo the refresh of a running desktop", second_process,
+      "(and running (recovers true))", True)
+check("I90 a second process leaves a running desktop's refresh alone", second_process,
+      "(and running (recovers false))")
+check("I90 a writer is refused while the desktop could overwrite it", second_process,
+      "(and running writes accepted)")
+check("I90 recovery still happens once the desktop is gone", second_process,
+      "(and (not running) writes pending (recovers false))", True)
+
+# I91. Days are numbered. The local date can go back by one when travelling west.
+ledger_day = variables("Int", "recorded today") + """
+(assert (<= (- recorded today) 1))
+(assert (>= recorded today))
+"""
+check("I91 dropping every later day loses the day just recorded", ledger_day,
+      "(not (<= recorded today))", True)
+check("I91 keeping one day ahead preserves it", ledger_day,
+      "(not (<= recorded (+ today 1)))")
+
+# I92. Versions of one stored file. A reader opened it at "opened"; the desktop
+# may have written "current" since. Opening used to store its own copy again.
+reader = variables("Int", "opened current after") + variables("Bool", "stores") + """
+(assert (>= current opened))
+(assert (= after (ite stores opened current)))
+"""
+check("I92 a reader that stores on opening can bring back an older version", reader,
+      "(and stores (< after current))", True)
+check("I92 a reader that stores nothing never replaces the desktop's version", reader,
+      "(and (not stores) (distinct after current))")
+
+# I93. A failed start of the TUN service, before or after the old one is unloaded.
+credentials = variables("Bool", "oldRunning unloaded failed kept") + """
+(define-fun needed () Bool (and oldRunning (not unloaded)))
+"""
+check("I93 keeping the file after every failure leaves credentials nobody needs", credentials,
+      "(and failed unloaded kept (not needed))", True)
+check("I93 removing it only after the unload keeps exactly the needed file", credentials,
+      "(and failed oldRunning (= kept (not unloaded)) (distinct kept needed))")
+
 print(f"Z3: {sum(counts.values())} queries matched expectations "
       f"({counts['sat']} SAT witnesses, {counts['unsat']} UNSAT checks)")
 

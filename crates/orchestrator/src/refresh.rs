@@ -181,6 +181,28 @@ fn check_compiled_change(
     )
 }
 
+/// Names of the profile's disabled chains that have their own copy of the exit.
+fn disabled_names(settings: &AppSettings, profile: &str) -> Vec<String> {
+    settings
+        .profile_chains
+        .get(profile)
+        .into_iter()
+        .flat_map(|chains| chains.values())
+        .filter(|c| c.isolated)
+        .filter_map(|c| c.rule.as_ref().filter(|r| !r.enabled))
+        .map(|r| crate::chain::clone_name(&r.transit_tag, &r.landing_tag))
+        .collect()
+}
+
+/// Whether `check_released_names` can refuse anything. Avoids a compilation.
+pub(super) fn reserves_names(
+    settings: &AppSettings,
+    profile: &str,
+    removed: &std::collections::BTreeSet<(String, String)>,
+) -> bool {
+    !removed.is_empty() || !disabled_names(settings, profile).is_empty()
+}
+
 // A chain disabled or removed while the kernel was stopped leaves its name in
 // the kernel's stored selections. A new node must not take that name over.
 pub(super) fn check_released_names(
@@ -190,15 +212,7 @@ pub(super) fn check_released_names(
     profile: &str,
     removed: &std::collections::BTreeSet<(String, String)>,
 ) -> RouteResult<()> {
-    let disabled: Vec<_> = settings
-        .profile_chains
-        .get(profile)
-        .into_iter()
-        .flat_map(|chains| chains.values())
-        .filter(|c| c.isolated)
-        .filter_map(|c| c.rule.as_ref().filter(|r| !r.enabled))
-        .map(|r| crate::chain::clone_name(&r.transit_tag, &r.landing_tag))
-        .collect();
+    let disabled = disabled_names(settings, profile);
     if disabled.is_empty() && removed.is_empty() {
         return Ok(());
     }
@@ -219,12 +233,12 @@ pub(super) fn check_released_names(
             })
         })
     }) {
-        return Err(fail("订阅中有节点与已移除的链式代理同名，已保留原配置。请启动内核，在原策略组中切换一次节点后重试。"));
+        return Err(fail("配置中有节点与已移除的链式代理同名，已保留原配置。请启动内核，在原策略组中切换一次节点后重试。"));
     }
     if after.keys().any(|tag| {
         !before.contains_key(tag) && disabled.iter().any(|name| reuses(tag, name))
     }) {
-        return Err(fail("订阅中有节点与链式代理同名，已保留原配置。请移除该链路后重试。"));
+        return Err(fail("配置中有节点与链式代理同名，已保留原配置。请移除该链路后重试。"));
     }
     Ok(())
 }
@@ -307,7 +321,7 @@ fn check_policy(
         match new_isolated.get(landing) {
             None => return Err(fail("刷新会破坏已启用的链式代理，已保留原配置。")),
             Some(now) if now != tag => {
-                return Err(fail("订阅中有节点与链式代理同名，已保留原配置。请移除该链路后重试。"));
+                return Err(fail("配置中有节点与链式代理同名，已保留原配置。请移除该链路后重试。"));
             }
             _ => {}
         }

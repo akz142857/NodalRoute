@@ -869,8 +869,13 @@ pub(crate) struct TrafficTracker {
 }
 
 impl TrafficTracker {
-    pub(crate) fn open(path: PathBuf) -> Arc<Self> {
-        let mut ledger = load_or_quarantine(&path);
+    /// Only the owner of the vault may move an unreadable file aside.
+    pub(crate) fn open(path: PathBuf, owner: bool) -> Arc<Self> {
+        let mut ledger = if owner {
+            load_or_quarantine(&path)
+        } else {
+            vault::load_json_or_default(&path).unwrap_or_default()
+        };
         let today = Local::now().date_naive();
         let compacted = compact_ledger(&mut ledger, today);
         Arc::new(Self {
@@ -4042,7 +4047,7 @@ mod tests {
     async fn t2_reset_commits_disk_first_preserves_memory_on_io_failure_and_syncs_headroom() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("traffic-stats.json");
-        let tracker = TrafficTracker::open(path.clone());
+        let tracker = TrafficTracker::open(path.clone(), true);
         let sid = SessionId::Verified("kernel:9:100".into());
         let snap = TrafficConnectionsSample {
             upload_total: 1000,
@@ -4104,7 +4109,7 @@ mod tests {
         let path = dir.path().join("traffic-stats.json");
         std::fs::write(&path, b"{not-valid-json").unwrap();
 
-        let tracker = TrafficTracker::open(path.clone());
+        let tracker = TrafficTracker::open(path.clone(), true);
         assert_eq!(
             tracker.snapshot(TrafficRange::All).lifetime,
             TrafficTotals::default()
@@ -4120,7 +4125,7 @@ mod tests {
     #[test]
     fn ephemeral_session_stays_stable_within_run_and_rotates_after_idle() {
         let dir = tempfile::tempdir().unwrap();
-        let tracker = TrafficTracker::open(dir.path().join("traffic-stats.json"));
+        let tracker = TrafficTracker::open(dir.path().join("traffic-stats.json"), true);
         let key = EphemeralKey::Tun {
             pid: None,
             interface_name: "utun9".into(),
@@ -4430,7 +4435,7 @@ mod tests {
     #[test]
     fn app_detail_cache_invalidates_on_mutation_and_rank_ties_match_strict_order() {
         let dir = tempfile::tempdir().unwrap();
-        let tracker = TrafficTracker::open(dir.path().join("traffic-stats.json"));
+        let tracker = TrafficTracker::open(dir.path().join("traffic-stats.json"), true);
         let today = Local::now().date_naive();
         let sid = SessionId::Verified("kernel:99:1".into());
         let t0 = Utc::now();

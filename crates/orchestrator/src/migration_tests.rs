@@ -178,6 +178,36 @@ async fn a_second_process_cannot_undo_or_overwrite_the_running_desktop() {
 }
 
 #[tokio::test]
+async fn a_command_that_only_reads_leaves_every_file_alone() {
+    let (_temp, paths, app) = setup();
+    app.import_profile_text("fixture".into(), NODE.into(), None).await.unwrap();
+    // The desktop is running a check. Opening the store normally clears that.
+    let running = json!({"version": 1, "entries": {"gone": {}}});
+    vault::save_json_atomic(&paths.self_hosted_patrol, &running).unwrap();
+    vault::write_bytes_atomic(&paths.traffic_stats_file, b"unreadable").unwrap();
+    let _ = fs::remove_file(&paths.settings_file);
+    let files = || {
+        let mut all: Vec<_> = fs::read_dir(&paths.root)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.is_file())
+            .map(|p| (p.clone(), fs::read(p).unwrap()))
+            .collect();
+        all.sort();
+        all
+    };
+    let before = files();
+    let (reader, _) = Orchestrator::open_beside_desktop(paths.clone(), false).unwrap();
+    assert_eq!(reader.list_profiles().await.len(), 1);
+    assert_eq!(files(), before);
+    // A fresh directory stays fresh, so the desktop still runs its first setup.
+    let empty = tempfile::tempdir().unwrap();
+    let fresh = VaultPaths::from_root(empty.path().into()).unwrap();
+    Orchestrator::open_beside_desktop(fresh.clone(), false).unwrap();
+    assert!(!fresh.settings_file.exists());
+}
+
+#[tokio::test]
 async fn restored_and_downgraded_sources_require_local_consent() {
     let (_temp, paths, app) = setup();
     let bundle = sync_backup::BackupBundle {

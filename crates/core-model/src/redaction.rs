@@ -124,7 +124,15 @@ static ADDRESS_RE: LazyLock<Regex> = LazyLock::new(|| {
 #[derive(Default)]
 pub struct HostMasker {
     seen: std::collections::HashMap<String, usize>,
+    /// Servers of the masked configuration, found inside longer names as well.
+    known: Option<aho_corasick::AhoCorasick>,
 }
+
+/// Shared resolvers say nothing about the user. Others may carry an account.
+const PUBLIC_RESOLVERS: [&str; 8] = [
+    "dns.google", "cloudflare-dns.com", "one.one.one.one", "dns.quad9.net",
+    "dns.alidns.com", "doh.pub", "dot.pub", "dns.adguard-dns.com",
+];
 
 impl HostMasker {
     fn label(&mut self, host: &str) -> String {
@@ -133,15 +141,58 @@ impl HostMasker {
         format!("[HOST-{id}]")
     }
 
+    /// Nodes without a name are called `ss-host-port-number`, and a rule may
+    /// name a subdomain. Neither equals the server itself.
+    fn mask_known<'a>(&mut self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        use std::borrow::Cow;
+        let Some(known) = self.known.clone() else {
+            return Cow::Borrowed(text);
+        };
+        let bytes = text.as_bytes();
+        let mut out = String::new();
+        let mut done = 0;
+        for found in known.find_iter(text) {
+            let (mut start, end) = (found.start(), found.end());
+            let name = &text[start..end];
+            let numeric = name.parse::<std::net::IpAddr>().is_ok();
+            let inside = |b: Option<&u8>| b.is_some_and(u8::is_ascii_alphanumeric);
+            let before = start.checked_sub(1).map(|i| &bytes[i]);
+            if inside(before) || inside(bytes.get(end)) || (numeric && before == Some(&b'.')) {
+                continue;
+            }
+            if before == Some(&b'.') {
+                let part = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_');
+                while start > done && part(&bytes[start - 1]) {
+                    start -= 1;
+                }
+            }
+            out.push_str(&text[done..start]);
+            out.push_str(&self.label(text[start..end].trim_start_matches('.')));
+            done = end;
+        }
+        if done == 0 {
+            return Cow::Borrowed(text);
+        }
+        out.push_str(&text[done..]);
+        Cow::Owned(out)
+    }
+
     pub fn mask_text(&mut self, text: &str) -> String {
+        let text = self.mask_known(text);
         ADDRESS_RE
-            .replace_all(text, |found: &regex::Captures| {
+            .replace_all(&text, |found: &regex::Captures| {
                 let raw = &found[0];
                 let host = raw.trim_end_matches(['.', ':']);
                 if raw.contains(':') && host.parse::<std::net::Ipv6Addr>().is_err()
                     && raw.parse::<std::net::Ipv6Addr>().is_err()
                 {
-                    // A clock time or a similar run of digits, not an address.
+                    // A clock time or a similar run of digits. An address may
+                    // still follow the last colon.
+                    let (rest, last) = raw.rsplit_once(':').unwrap_or(("", raw));
+                    let host = last.trim_end_matches('.');
+                    if host.parse::<std::net::Ipv4Addr>().is_ok() && !stays_local(host) {
+                        return format!("{rest}:{}{}", self.label(host), &last[host.len()..]);
+                    }
                     return raw.to_string();
                 }
                 if stays_local(raw) || stays_local(host) {
@@ -152,14 +203,32 @@ impl HostMasker {
             .into_owned()
     }
 
-    /// Masks the servers of outbounds and endpoints wherever they appear. Rules
-    /// for well-known services stay readable.
+    /// Masks the servers of outbounds, endpoints and private resolvers wherever
+    /// they appear. Rules for well-known services stay readable.
     pub fn mask_config(&mut self, config: &mut serde_json::Value) {
         let mut hosts = std::collections::HashSet::new();
         for list in ["outbounds", "endpoints"] {
             collect_hosts(&config[list], &mut hosts);
         }
+        for server in config["dns"]["servers"].as_array_mut().into_iter().flatten() {
+            if let Some(host) = server["server"].as_str()
+                && host.parse::<std::net::IpAddr>().is_err()
+                && !PUBLIC_RESOLVERS.contains(&host.to_ascii_lowercase().as_str())
+            {
+                hosts.insert(host.to_owned());
+            }
+            if let Some(path) = server.get_mut("path").filter(|path| *path != "/dns-query") {
+                *path = "[REDACTED]".into();
+            }
+        }
         hosts.retain(|host| !stays_local(host));
+        // A single word may be part of any text. Replace it only as a whole.
+        let full: Vec<_> = hosts.iter().filter(|h| h.contains(['.', ':'])).collect();
+        self.known = aho_corasick::AhoCorasick::builder()
+            .ascii_case_insensitive(true)
+            .match_kind(aho_corasick::MatchKind::LeftmostLongest)
+            .build(full)
+            .ok();
         self.replace(config, &hosts);
     }
 
@@ -170,6 +239,8 @@ impl HostMasker {
                 if hosts.contains(host) {
                     let label = self.label(host);
                     *text = if suffix.is_empty() { label } else { format!("{label}/{suffix}") };
+                } else if let std::borrow::Cow::Owned(masked) = self.mask_known(text) {
+                    *text = masked;
                 }
             }
             serde_json::Value::Array(items) => items.iter_mut().for_each(|v| self.replace(v, hosts)),
@@ -242,6 +313,39 @@ mod tests {
         }
         let plain = "router: updated 12 rules in 3 ms";
         assert_eq!(redact_diagnostic_text(plain), plain);
+    }
+
+    #[test]
+    fn names_derived_from_a_server_do_not_reveal_it() {
+        // Nodes without a name are called scheme-host-port-number.
+        let mut masker = HostMasker::default();
+        let mut config = serde_json::json!({
+            "dns": {"servers": [
+                {"tag": "mine", "server": "abc123.dns.example.io", "path": "/dns-query"},
+                {"tag": "account", "server": "dns.example.com", "path": "/PRIVATE-ID"},
+                {"tag": "public", "server": "dns.alidns.com", "path": "/dns-query"}]},
+            "outbounds": [
+                {"tag": "ss-Node.example.net-443-1", "server": "Node.example.net"},
+                {"tag": "ss-203.0.113.7-443-2", "server": "203.0.113.7"},
+                {"tag": "vless-2001:db8::7-443-3", "server": "2001:db8::7"},
+                {"tag": "relay-1.203.0.113.77", "server": "relay"},
+                {"tag": "Proxy", "outbounds": ["ss-Node.example.net-443-1", "ss-203.0.113.7-443-2"]}],
+            "route": {"rules": [{"domain": ["node.example.net", "alice.node.example.net"]}]}
+        });
+        masker.mask_config(&mut config);
+        let text = config.to_string().to_lowercase();
+        for host in ["node.example", "203.0.113.7-", "2001:db8", "alice", "abc123", "private-id"] {
+            assert!(!text.contains(host), "{host} in {text}");
+        }
+        assert!(text.contains("dns.alidns.com") && text.contains("relay-1.203.0.113.77"));
+        // References still resolve, and logs use the same name for the node.
+        assert_eq!(config["outbounds"][4]["outbounds"][0], config["outbounds"][0]["tag"]);
+        let tag = config["outbounds"][0]["tag"].as_str().unwrap();
+        assert_eq!(
+            masker.mask_text("outbound/ss[ss-Node.example.net-443-1]: dial bob.node.example.net:443"),
+            format!("outbound/ss[{tag}]: dial [HOST-8]:443")
+        );
+        assert!(!masker.mask_text("peer :443:198.51.100.9").contains("198.51"));
     }
 
     #[test]

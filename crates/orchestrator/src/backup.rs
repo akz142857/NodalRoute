@@ -113,6 +113,7 @@ impl Orchestrator {
             Self::check_settings(&g, &settings)?;
             service_routing::ensure_overrides_compatible(&g, &merged)?;
         }
+        self.check_override_names(&merged).await?;
         let discard = |ids: &[String]| {
             for id in ids {
                 let _ = std::fs::remove_dir_all(paths.profile_dir(id));

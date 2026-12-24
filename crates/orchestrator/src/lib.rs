@@ -337,9 +337,9 @@ impl Orchestrator {
 
     /// Open the vault from a process other than the desktop application.
     ///
-    /// Commands that only read never touch an unfinished subscription refresh:
-    /// it may belong to a running desktop, and undoing it would mix old and new
-    /// files. Commands that write need the vault to themselves, because the
+    /// Commands that only read store nothing while opening. An unfinished
+    /// refresh or server check may belong to a running desktop, and undoing it
+    /// would mix old and new state. Commands that write need the vault to themselves, because the
     /// desktop would overwrite their changes from memory. Keep the returned
     /// lock until the command has finished.
     pub fn open_beside_desktop(
@@ -347,7 +347,7 @@ impl Orchestrator {
         writes: bool,
     ) -> RouteResult<(Self, Option<std::fs::File>)> {
         if !writes {
-            return Ok((Self::open_recovered(paths)?, None));
+            return Ok((Self::open_recovered(paths, false)?, None));
         }
         let lock = vault::lock_desktop(&paths)?;
         Ok((Self::open_with_paths(paths)?, Some(lock)))
@@ -355,10 +355,10 @@ impl Orchestrator {
 
     pub fn open_with_paths(paths: VaultPaths) -> RouteResult<Self> {
         vault::recover_refresh(&paths)?;
-        Self::open_recovered(paths)
+        Self::open_recovered(paths, true)
     }
 
-    fn open_recovered(paths: VaultPaths) -> RouteResult<Self> {
+    fn open_recovered(paths: VaultPaths, owner: bool) -> RouteResult<Self> {
         let mut profiles: Vec<ProfileMeta> = vault::load_json_or_default(&paths.profiles_index)?;
         let mut ids = std::collections::HashSet::new();
         for profile in &mut profiles {
@@ -384,7 +384,9 @@ impl Orchestrator {
         let mut settings: AppSettings = vault::load_json_or_default(&paths.settings_file)?;
         if first_run {
             // Persist fresh-install defaults so later launches never repeat first-run setup.
-            vault::save_json_atomic(&paths.settings_file, &settings)?;
+            if owner {
+                vault::save_json_atomic(&paths.settings_file, &settings)?;
+            }
         } else if settings_missing {
             // Vaults from before launch defaults were on keep their previous opt-out.
             settings.auto_start_kernel = false;
@@ -411,14 +413,15 @@ impl Orchestrator {
             &mut self_hosted_patrol,
             &self_hosted_records,
             Utc::now(),
-        ) {
+        ) && owner
+        {
             let _ = vault::save_json_compact_atomic(&paths.self_hosted_patrol, &self_hosted_patrol);
         }
         settings.local_trusted_cert_pins =
             self_hosted::build_local_trusted_pin_map(&self_hosted_records);
         let scoring_policy = eval_engine::load_policy_document(&paths.scoring_policy_file);
         let eval_history = eval_engine::load_eval_history(&paths.eval_history_file);
-        let traffic = traffic_stats::TrafficTracker::open(paths.traffic_stats_file.clone());
+        let traffic = traffic_stats::TrafficTracker::open(paths.traffic_stats_file.clone(), owner);
         let last_guard_event = eval_history.guard_events.last().cloned();
 
         let active_profile_id = profiles.first().map(|p| p.id.clone());
@@ -1446,49 +1449,84 @@ impl Orchestrator {
             ));
         }
         let _op = self.op_lock.lock().await;
-        let mut guard = self.data.write().await;
-        let mut layers = guard.state.overrides.clone();
+        let mut layers = self.list_overrides().await;
         if let Some(existing) = layers.iter_mut().find(|o| o.id == layer.id) {
             *existing = layer;
         } else {
             layers.push(layer);
         }
-        guard.save_overrides(layers)?;
-        Ok(guard.state.overrides.clone())
+        self.store_overrides_locked(layers.clone()).await?;
+        Ok(layers)
+    }
+
+    /// The caller holds `op_lock`.
+    async fn store_overrides_locked(&self, layers: Vec<OverrideLayer>) -> RouteResult<()> {
+        self.check_override_names(&layers).await?;
+        self.data.write().await.save_overrides(layers)
+    }
+
+    /// An override can add nodes too, so a dropped chain keeps its name against
+    /// it as well (I88).
+    async fn check_override_names(&self, layers: &[OverrideLayer]) -> RouteResult<()> {
+        let (paths, profiles, settings, before) = {
+            let guard = self.data.read().await;
+            let state = &guard.state;
+            (guard.paths.clone(), state.profiles.clone(), state.settings.clone(), state.overrides.clone())
+        };
+        let after = layers.to_vec();
+        tokio::task::spawn_blocking(move || {
+            for profile in profiles {
+                let id = &profile.id;
+                let removed = chain::removed_names(&paths, id)?;
+                if !refresh::reserves_names(&settings, id, &removed) {
+                    continue;
+                }
+                let Ok(raw) = std::fs::read_to_string(paths.profile_raw_path(id)) else {
+                    continue;
+                };
+                let compile = |layers: &[OverrideLayer]| {
+                    singbox_compiler::compile_profile(
+                        id, &raw, profile.source_kind, layers, &settings, None, None,
+                    )
+                };
+                // A result that does not compile cannot start and takes no name.
+                if let Ok(new) = compile(&after) {
+                    let old = compile(&before).map_or(Value::Null, |out| out.compiled_json);
+                    refresh::check_released_names(&old, &new.compiled_json, &settings, id, &removed)?;
+                }
+            }
+            Ok::<_, RouteError>(())
+        })
+        .await
+        .map_err(|e| RouteError::new(FailureStage::CompileOverride, e.to_string()))?
     }
 
     /// Reorder only if the list is still what the UI saw. Content stays server-owned.
     pub async fn reorder_overrides(&self, ids: Vec<String>) -> RouteResult<()> {
         let _op = self.op_lock.lock().await;
-        let mut guard = self.data.write().await;
+        let mut layers = self.list_overrides().await;
         let positions: HashMap<_, _> = ids.iter().enumerate().map(|(i, id)| (id, i)).collect();
         if positions.len() != ids.len()
-            || ids.len() != guard.state.overrides.len()
-            || guard
-                .state
-                .overrides
-                .iter()
-                .any(|ov| !positions.contains_key(&ov.id))
+            || ids.len() != layers.len()
+            || layers.iter().any(|ov| !positions.contains_key(&ov.id))
         {
             return Err(RouteError::new(
                 FailureStage::StorageIo,
                 "覆写列表已变化，请刷新后重试",
             ));
         }
-        let mut layers = guard.state.overrides.clone();
         for layer in &mut layers {
             layer.order = (positions[&layer.id] + 1) as i32;
         }
-        guard.save_overrides(layers)
+        self.store_overrides_locked(layers).await
     }
 
     pub async fn delete_override(&self, id: &str) -> RouteResult<Vec<OverrideLayer>> {
         let _op = self.op_lock.lock().await;
-        let mut guard = self.data.write().await;
-        let mut layers = guard.state.overrides.clone();
+        let mut layers = self.list_overrides().await;
         layers.retain(|o| o.id != id);
-        guard.save_overrides(layers)?;
-        Ok(guard.state.overrides.clone())
+        self.store_overrides_locked(layers.clone()).await?;
+        Ok(layers)
     }
 
     /// Imports a remote YAML / JSON / JS override script from a URL and persists it as an OverrideLayer.
@@ -1519,10 +1557,8 @@ impl Orchestrator {
         };
 
         let _op = self.op_lock.lock().await;
-        let mut guard = self.data.write().await;
-        let next_order = guard
-            .state
-            .overrides
+        let mut layers = self.list_overrides().await;
+        let next_order = layers
             .iter()
             .map(|o| o.order)
             .max()
@@ -1540,9 +1576,8 @@ impl Orchestrator {
             remote_url: Some(trimmed_url),
             updated_at: Utc::now(),
         };
-        let mut layers = guard.state.overrides.clone();
         layers.push(layer.clone());
-        guard.save_overrides(layers)?;
+        self.store_overrides_locked(layers).await?;
         Ok(layer)
     }
 
@@ -1577,8 +1612,7 @@ impl Orchestrator {
         let detected_kind = detect_override_kind(&url, &fetched.body);
 
         let _op = self.op_lock.lock().await;
-        let mut guard = self.data.write().await;
-        let mut layers = guard.state.overrides.clone();
+        let mut layers = self.list_overrides().await;
         let ov = layers
             .iter_mut()
             .find(|o| o.id == id)
@@ -1598,7 +1632,7 @@ impl Orchestrator {
         ov.kind = detected_kind;
         ov.updated_at = Utc::now();
         let updated = ov.clone();
-        guard.save_overrides(layers)?;
+        self.store_overrides_locked(layers).await?;
         Ok(updated)
     }
 
@@ -1758,7 +1792,7 @@ impl Orchestrator {
             let new = compile(&raw_clone, source_kind)?;
             // The kernel may still remember a dropped chain under this name (I88).
             let removed = chain::removed_names(&paths_clone, &pid_owned)?;
-            if !removed.is_empty() || settings.profile_chains.contains_key(&pid_owned) {
+            if refresh::reserves_names(&settings, &pid_owned, &removed) {
                 // Without a readable previous source every node counts as new.
                 let old = std::fs::read_to_string(paths_clone.profile_raw_path(&pid_owned))
                     .ok()

@@ -1652,6 +1652,26 @@ check("I91 dropping every later day loses the day just recorded", ledger_day,
 check("I91 keeping one day ahead preserves it", ledger_day,
       "(not (<= recorded (+ today 1)))")
 
+# I92. Versions of one stored file. A reader opened it at "opened"; the desktop
+# may have written "current" since. Opening used to store its own copy again.
+reader = variables("Int", "opened current after") + variables("Bool", "stores") + """
+(assert (>= current opened))
+(assert (= after (ite stores opened current)))
+"""
+check("I92 a reader that stores on opening can bring back an older version", reader,
+      "(and stores (< after current))", True)
+check("I92 a reader that stores nothing never replaces the desktop's version", reader,
+      "(and (not stores) (distinct after current))")
+
+# I93. A failed start of the TUN service, before or after the old one is unloaded.
+credentials = variables("Bool", "oldRunning unloaded failed kept") + """
+(define-fun needed () Bool (and oldRunning (not unloaded)))
+"""
+check("I93 keeping the file after every failure leaves credentials nobody needs", credentials,
+      "(and failed unloaded kept (not needed))", True)
+check("I93 removing it only after the unload keeps exactly the needed file", credentials,
+      "(and failed oldRunning (= kept (not unloaded)) (distinct kept needed))")
+
 print(f"Z3: {sum(counts.values())} queries matched expectations "
       f"({counts['sat']} SAT witnesses, {counts['unsat']} UNSAT checks)")
 

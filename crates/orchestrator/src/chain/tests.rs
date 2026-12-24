@@ -171,6 +171,33 @@ async fn a_chain_dropped_without_a_kernel_keeps_its_name_reserved() {
     assert!(error.message.contains("同名"), "{error:?}");
     assert_eq!(std::fs::read_to_string(paths.profile_raw_path(&id)).unwrap(), raw);
     app.save_profile_raw(&id, raw).await.unwrap();
+    // Nor can an override, whether new, edited or switched on.
+    let outbounds = doc["outbounds"].as_array_mut().unwrap();
+    if !outbounds.iter().any(|o| o["tag"] == "direct") {
+        outbounds.push(json!({"type": "direct", "tag": "direct"}));
+    }
+    let mut layer: core_model::OverrideLayer = serde_json::from_value(json!({
+        "id": "squat", "name": "squat", "scope": "global", "profile_id": null,
+        "kind": "json_patch", "enabled": true, "order": 1, "updated_at": Utc::now(),
+        "content": json!({"outbounds": doc["outbounds"]}).to_string(),
+    }))
+    .unwrap();
+    let error = app.save_override(layer.clone()).await.unwrap_err();
+    assert!(error.message.contains("同名"), "{error:?}");
+    layer.enabled = false;
+    app.save_override(layer.clone()).await.unwrap();
+    layer.enabled = true;
+    assert!(app.save_override(layer.clone()).await.is_err());
+    let bundle = sync_backup::BackupBundle {
+        version: 1,
+        exported_at: String::new(),
+        settings: serde_json::to_value(app.get_settings().await).unwrap(),
+        overrides: json!([layer]),
+        profiles: json!([]),
+    };
+    assert!(app.restore_bundle(bundle).await.unwrap_err().message.contains("同名"));
+    assert!(!app.list_overrides().await[0].enabled);
+    app.delete_override("squat").await.unwrap();
     settle_group(&paths, &id, "Video").unwrap();
     assert_eq!(names().len(), 1);
     settle_group(&paths, &id, "AI").unwrap();

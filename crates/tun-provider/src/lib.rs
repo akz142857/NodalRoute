@@ -279,6 +279,7 @@ impl LaunchdTunProvider {
             /usr/bin/install -o root -g wheel -m 600 {} {cfg_new}; {cfg_ok} || exit 1; \
             /usr/bin/install -o root -g wheel -m 644 {} {dest_q}; {plist_ok} || {{ rm -f {dest_q}; exit 1; }}; \
             if /bin/launchctl print system/{TUN_LABEL} >/dev/null 2>&1; then /bin/launchctl bootout system/{TUN_LABEL}; fi; \
+            trap '[ $? -eq 0 ] || rm -f '{cfg}'; rm -f '{core_new}' '{cfg_new} EXIT; \
             if [ -f {core_new} ]; then mv -f {core_new} {core}; fi; mv -f {cfg_new} {cfg}; \
             /bin/launchctl bootstrap system {dest_q}; /bin/launchctl kickstart -kp system/{TUN_LABEL}",
             binary.0, config.0, staged.0,
@@ -787,6 +788,18 @@ mod tests {
             assert!(!root.join("sing-box.new").exists() && !root.join("config.json.new").exists());
             std::fs::remove_file(staged).unwrap();
         }
+        // Once the old service is gone, a failed start leaves no credentials.
+        let sums = [&bin, &config].map(|p| LaunchdTunProvider::file_digest(p).unwrap());
+        let quote = |p: &Path| shell_single_quote(&p.to_string_lossy());
+        let script = LaunchdTunProvider::start_script(
+            (&quote(&bin), &sums[0]), (&quote(&bin), &sums[0]), (&quote(&config), &sums[1]),
+            &quote(&dest), &root,
+        )
+        .replace("-o root -g wheel ", "")
+        .replace("/bin/launchctl bootstrap", "false")
+        .replace("/bin/launchctl", "echo");
+        assert!(!Command::new("/bin/sh").args(["-c", &script]).output().unwrap().status.success());
+        assert!(!root.join("config.json").exists() && root.join("sing-box").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

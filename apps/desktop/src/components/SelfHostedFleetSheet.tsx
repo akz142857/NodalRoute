@@ -16,7 +16,7 @@ import {
   WifiOff,
 } from "lucide-react";
 import { api, formatError, formatRelativeTime } from "../api";
-import { tr, useLanguage } from "../interface";
+import { coreText, tr, useLanguage } from "../interface";
 import {
   formatNextCheckCountdown,
   groupFleetNodesByServer,
@@ -194,7 +194,7 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
           tr(
             "只读巡检完成：{0} 离线或 SSH 失败（{1}）",
             tag,
-            updated.patrol_state.last_error ?? tr("请检查主机状态"),
+            coreText(updated.patrol_state.last_error ?? "") || tr("请检查主机状态"),
           ),
         );
       } else {
@@ -417,7 +417,7 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
                       <span className="font-medium text-[var(--ds-text-primary)]">{maskNodeName(r.node_tag, hideIp)}</span>
                       {" · "}
                       {r.outcome === "failed" ? tr("失败") : tr("跳过")}
-                      {r.error ? `：${scrub(r.error)}` : ""}
+                      {r.error ? `：${scrub(coreText(r.error))}` : ""}
                     </li>
                   ))}
               </ul>
@@ -698,10 +698,10 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
                                   <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                                 )}
                                 <div className="min-w-0">
-                                  <span className="font-medium">{scrub(an.title)}</span>
+                                  <span className="font-medium">{scrub(coreText(an.title))}</span>
                                   {an.detail && (
                                     <span className="ml-1.5 text-[var(--ds-text-primary)]/85">
-                                      {scrub(an.detail)}
+                                      {scrub(coreText(an.detail))}
                                     </span>
                                   )}
                                 </div>
@@ -773,11 +773,11 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
                                     />
                                   )}
                                   <span className="truncate text-[var(--ds-text-primary)]">
-                                    {scrub(h.summary)}
+                                    {scrub(coreText(h.summary))}
                                   </span>
                                   {h.error && (
                                     <span className="truncate text-[var(--ds-red)]">
-                                      ({scrub(h.error)})
+                                      ({scrub(coreText(h.error))})
                                     </span>
                                   )}
                                 </div>

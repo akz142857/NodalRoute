@@ -983,13 +983,41 @@ impl Orchestrator {
         self.update_settings_locked(settings).await
     }
 
-    async fn update_settings_locked(&self, mut settings: AppSettings) -> RouteResult<AppSettings> {
+    async fn update_settings_locked(&self, settings: AppSettings) -> RouteResult<AppSettings> {
+        let (settings, bypass_changed) = self.commit_settings_locked(settings).await?;
+        if bypass_changed {
+            self.reconcile_active_system_proxy_bypass().await?;
+        }
+        Ok(settings)
+    }
+
+    /// Every reason to refuse settings that does not depend on writing them.
+    fn check_settings(data: &OrchestratorData, settings: &AppSettings) -> RouteResult<()> {
         if settings.mixed_port == 0 {
             return Err(RouteError::new(
                 FailureStage::SchemaGuard,
                 "混合代理端口必须在 1–65535 之间",
             ));
         }
+        singbox_compiler::validate_dns_settings(settings)?;
+        #[cfg(target_os = "macos")]
+        {
+            let old = &data.state.settings;
+            let enabled = settings.link_monitor_enabled.or(old.link_monitor_enabled);
+            if (old.link_monitor_enabled != enabled || link_monitor::targets_changed(old, settings))
+                && tun_provider::protection::policy().is_some_and(|p| p.region.is_some())
+            {
+                return Err(RouteError::new(FailureStage::TunStart, "当前保护策略不允许此操作。请先在概览解除保护。"));
+            }
+        }
+        service_routing::ensure_settings_compatible(data, settings)
+    }
+
+    /// Returns the stored settings and whether the system proxy bypass changed.
+    async fn commit_settings_locked(
+        &self,
+        mut settings: AppSettings,
+    ) -> RouteResult<(AppSettings, bool)> {
         settings.test_timeout_ms = settings.test_timeout_ms.clamp(500, 60_000);
         settings.tun.mtu = settings.tun.mtu.clamp(1280, 9000);
         if !settings.auto_start_kernel {
@@ -1002,20 +1030,15 @@ impl Orchestrator {
             settings.log_level = "info".to_string();
         }
         settings.tun_stack = settings.tun.stack.clone();
-        singbox_compiler::validate_dns_settings(&settings)?;
         let bypass_changed = {
             let mut data = self.data.write().await;
+            Self::check_settings(&data, &settings)?;
             let old = &data.state.settings;
             let interval = old.auto_eval_interval_mins != settings.auto_eval_interval_mins;
             settings.link_monitor_enabled =
                 settings.link_monitor_enabled.or(old.link_monitor_enabled);
             let monitor = old.link_monitor_enabled != settings.link_monitor_enabled
                 || link_monitor::targets_changed(old, &settings);
-            #[cfg(target_os = "macos")]
-            if monitor && tun_provider::protection::policy().is_some_and(|p| p.region.is_some()) {
-                return Err(RouteError::new(FailureStage::TunStart, "当前保护策略不允许此操作。请先在概览解除保护。"));
-            }
-            service_routing::ensure_settings_compatible(&data, &settings)?;
             let bypass = old.system_proxy_bypass != settings.system_proxy_bypass;
             let scoring = old.scoring_profile_mode != settings.scoring_profile_mode;
             let guard = old.ai_guard != settings.ai_guard;
@@ -1040,10 +1063,7 @@ impl Orchestrator {
             }
             bypass
         };
-        if bypass_changed {
-            self.reconcile_active_system_proxy_bypass().await?;
-        }
-        Ok(settings)
+        Ok((settings, bypass_changed))
     }
 
     /// Formal Invariant I3 Extension: When macOS System Proxy is already active and
@@ -2843,7 +2863,23 @@ impl Orchestrator {
         if current.controller_id() != controller_id || paths.layout.is_internal(group) {
             return Err(stale());
         }
-        self.select_proxy_locked(group, node).await
+        let replaces = choice.now.as_deref() != Some(node);
+        self.select_proxy_locked(group, node).await?;
+        // Selecting the current node again stores nothing in the kernel.
+        if replaces {
+            let data = self.data.read().await;
+            let profile = match (&data.active_kernel, &data.snapshot.tun) {
+                (Some(kernel), _) => Some(kernel.profile_id.clone()),
+                (None, TunState::Active { profile_id, .. }) => profile_id.clone(),
+                _ => None,
+            };
+            if let Some(profile) = profile
+                && let Err(error) = chain::settle_group(&data.paths, &profile, group)
+            {
+                tracing::warn!("Could not update removed chain names: {error}");
+            }
+        }
+        Ok(())
     }
 
     async fn select_proxy_locked(&self, group: &str, node: &str) -> RouteResult<()> {
@@ -3541,24 +3577,29 @@ impl Orchestrator {
                 }
                 _ => {}
             }
-            for check in &mut doctor.checks {
-                check.actual = sync_backup::redact_diagnostic_text(&check.actual);
-                check.expected = sync_backup::redact_diagnostic_text(&check.expected);
-                check.fix_hint = check
-                    .fix_hint
-                    .as_deref()
-                    .map(sync_backup::redact_diagnostic_text);
-            }
+            // The report is made to be shared. Node servers and visited hosts
+            // become placeholders that still match across its sections.
+            let mut hosts = core_model::redaction::HostMasker::default();
             let compiled_config_redacted = compiled_path.and_then(|p| {
                 std::fs::read_to_string(p)
                     .ok()
                     .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                    .map(|v| sync_backup::redact_config_json(&v))
+                    .map(|v| {
+                        let mut clean = sync_backup::redact_config_json(&v);
+                        hosts.mask_config(&mut clean);
+                        clean
+                    })
             });
+            let mut clean = |text: &str| hosts.mask_text(&sync_backup::redact_diagnostic_text(text));
+            for check in &mut doctor.checks {
+                check.actual = clean(&check.actual);
+                check.expected = clean(&check.expected);
+                check.fix_hint = check.fix_hint.as_deref().map(&mut clean);
+            }
             let recent_logs_redacted = raw_logs
                 .into_iter()
                 .map(|mut l| {
-                    l.message = sync_backup::redact_diagnostic_text(&l.message);
+                    l.message = clean(&l.message);
                     l
                 })
                 .collect();

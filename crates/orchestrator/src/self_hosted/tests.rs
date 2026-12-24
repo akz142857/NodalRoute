@@ -4072,3 +4072,31 @@ async fn changing_a_pin_reports_when_the_running_kernel_keeps_the_old_one() {
     assert!(note.unwrap().contains("重新开启 TUN"));
     assert_eq!(orch.reload_after_pin_change("p2", "已撤销").await, (false, None));
 }
+
+#[tokio::test]
+#[ignore = "requires NODAL_ROUTE_TEST_SING_BOX and local loopback sockets"]
+async fn a_failed_reload_after_a_pin_change_keeps_the_kernel_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = VaultPaths::from_root(dir.path().to_path_buf()).unwrap();
+    let orch = Orchestrator::open_with_paths(paths.clone()).unwrap();
+    let mut settings = orch.get_settings().await;
+    settings.mixed_port = singbox_manager::allocate_loopback_port().unwrap();
+    orch.update_settings(settings).await.unwrap();
+    let source = r#"{"outbounds":[{"tag":"Proxy","type":"selector","outbounds":["a"]},{"tag":"a","type":"socks","server":"127.0.0.1","server_port":9}],"route":{"final":"Proxy"}}"#;
+    let id = orch.import_profile_text("p".into(), source.into(), None).await.unwrap().id;
+    orch.register_kernel(
+        "test".into(),
+        std::env::var("NODAL_ROUTE_TEST_SING_BOX").unwrap(),
+        core_model::KernelSource::CustomBinary,
+    )
+    .await
+    .unwrap();
+    orch.start_or_reload_profile(&id).await.unwrap();
+    assert_eq!(orch.reload_after_pin_change(&id, "已撤销").await, (true, None));
+    std::fs::write(paths.profile_raw_path(&id), "{").unwrap();
+    let (reloaded, note) = orch.reload_after_pin_change(&id, "已撤销").await;
+    assert!(!reloaded);
+    assert!(note.unwrap().contains("自动重载运行内核失败"));
+    assert!(orch.data.read().await.active_kernel.is_some());
+    orch.stop_kernel().await.unwrap();
+}

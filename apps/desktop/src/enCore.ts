@@ -1,4 +1,4 @@
-// English for maintenance text composed by the core. {0} marks inserted values,
+// English for self-hosted server text composed by the core. {0} marks inserted values,
 // which stay verbatim. Results may join several sentences, so match in sequence.
 export const coreEnglish: Record<string, string> = {
   // Reasons a hardening plan is refused
@@ -101,6 +101,362 @@ export const coreEnglish: Record<string, string> = {
   "防火墙启用后，备用节点不可达。": "The backup node is unreachable once the firewall is on.",
   "备用线路预检失败，未写服务器。请检查断线保护。{0} / {1}": "The backup route check failed. The server was not changed. Check the kill switch. {0} / {1}",
   "备用线路预检失败，未写服务器。{0}": "The backup route check failed. The server was not changed. {0}",
+  // Security check
+  "无法解析远端体检摘要（返回格式不符合预期）。": "The server's check report could not be read (unexpected format).",
+  "生成的 systemd 安全 drop-in 未通过固定白名单校验。": "The generated systemd security drop-in failed its allowlist check.",
+  "-C {0}（仅唯一 config.json）": "-C {0} (single config.json only)",
+  "Debian systemd 单配置部署已识别": "Debian systemd single-file deployment recognized",
+  "部署形态超出自动加固范围": "Deployment is outside the scope of automatic hardening",
+  "仅支持 Debian systemd 且为单实例 -c /etc/sing-box/config.json 或仅含唯一 config.json 的 -C /etc/sing-box 部署。": "Only a single Debian systemd instance is supported, using -c /etc/sing-box/config.json or -C /etc/sing-box with a single config.json.",
+  "已读取远端 sing-box 版本": "Remote sing-box version read",
+  "未能读取远端 sing-box 版本": "Remote sing-box version could not be read",
+  "无法执行 sing-box version。": "sing-box version could not be run.",
+  "确认 sing-box 可执行文件路径并核对服务配置。": "Confirm the sing-box executable path and check the service configuration.",
+  "systemd 进程隔离已达目标基线": "systemd process isolation meets the baseline",
+  "运行用户={0} · NoNewPrivileges=yes · ProtectSystem=strict · 附加沙箱完整": "User={0} · NoNewPrivileges=yes · ProtectSystem=strict · additional sandboxing complete",
+  "sing-box.service 尚可补充 {0} 项 systemd 隔离指令": "sing-box.service could add {0} systemd isolation directives",
+  "运行用户={0} · 待补充：{1}": "User={0} · missing: {1}",
+  "可通过「一键加固」写入专属 90-nodalroute-hardening.conf 增量收紧隔离（绝不扩大已有权限或覆盖现有 drop-in）。": "Hardening can tighten isolation by adding 90-nodalroute-hardening.conf. It never widens permissions or overwrites existing drop-ins.",
+  "未找到文件（{0}）": "File not found ({0})",
+  "敏感文件权限过宽（{0}）": "Sensitive file permissions are too broad ({0})",
+  "{0} 权限 {1} ({2}:{3})": "{0} mode {1} ({2}:{3})",
+  "建议在服务器侧手动核对属主属组并收紧为 0640 或 0600；一键加固不会改动配置文件权限。": "Check the owner and group on the server and tighten to 0640 or 0600. Hardening does not change file permissions.",
+  "文件权限正常（{0}）": "File permissions are fine ({0})",
+  "主机防火墙处于启用状态（只读核验）": "Host firewall is enabled (read-only check)",
+  "{0} · 默认入站={1}": "{0} · default inbound={1}",
+  "主机防火墙未启用（只读核验）": "Host firewall is disabled (read-only check)",
+  "检测到 {0} 但未处于激活状态。": "{0} was found but is not active.",
+  "请在确认独立管理通道与云安全组规则后，于服务器侧手动收紧防火墙。NodalRoute 不会自动修改防火墙。": "After confirming a separate management path and the cloud security group rules, tighten the firewall on the server yourself. NodalRoute does not change firewalls.",
+  "未能确认主机防火墙状态（只读核验）": "Host firewall state could not be confirmed (read-only check)",
+  "服务端 Clash API 监听在非环回地址": "The server's Clash API listens on a non-loopback address",
+  "external_controller={0} · secret={1}": "external_controller={0} · secret={1}",
+  "已配置": "set",
+  "未配置": "not set",
+  "建议关闭服务端 clash_api 或将其绑定至 127.0.0.1 并配置随机 secret。": "Turn off clash_api on the server, or bind it to 127.0.0.1 with a random secret.",
+  "服务端 Clash API 仅绑定环回地址": "The server's Clash API is bound to loopback only",
+  "已匹配服务端入站监听": "Matching server inbound found",
+  "{0} · 同机共 {1} 个入站": "{0} · {1} inbounds on this server",
+  "未在 /etc/sing-box/config.json 中匹配到对应协议与端口的入站": "No inbound in /etc/sing-box/config.json matches this protocol and port",
+  "期望 {0} 端口 {1}": "Expected {0} on port {1}",
+  "请核对所选节点与绑定的 SSH 主机是否为同一台服务器。": "Check that the selected node and the bound SSH host are the same server.",
+  "Shadowsocks 不套用 TLS 证书绑定": "TLS certificate pinning does not apply to Shadowsocks",
+  "Shadowsocks 2022 使用对称 AEAD 加密与 PSK 认证，不适用叶证书 SHA-256 绑定。": "Shadowsocks 2022 uses symmetric AEAD with a PSK, so leaf certificate pinning does not apply.",
+  "已获取 Hysteria2 叶证书摘要": "Hysteria2 leaf certificate read",
+  "CN={0} · 剩余 {1} 天 · {2}": "CN={0} · {1} days left · {2}",
+  "自签证书": "self-signed",
+  "CA 签发证书": "CA-issued",
+  "证书即将到期或已过期，请及时续签并重新核验指纹。": "The certificate expires soon or has expired. Renew it and verify the fingerprint again.",
+  "可使用「核验并绑定可信叶证书指纹」替代 insecure 跳过校验。": "Verify and pin the leaf certificate fingerprint instead of skipping verification with insecure.",
+  "未读取到 Hysteria2 叶证书文件": "Hysteria2 leaf certificate file could not be read",
+  "确认 Hysteria2 入站已配置位于 /etc/sing-box、/etc/letsencrypt 或 /etc/ssl 下的有效 certificate_path。": "Check that the Hysteria2 inbound has a valid certificate_path under /etc/sing-box, /etc/letsencrypt or /etc/ssl.",
+  "Shadowsocks 2022 加密与密钥长度合规": "Shadowsocks 2022 cipher and key length are compliant",
+  "Shadowsocks 加密套件或密钥强度待改进": "Shadowsocks cipher or key strength needs improvement",
+  "建议使用 2022-blake3-aes-128-gcm 或 2022-blake3-aes-256-gcm 并使用随机 PSK。": "Use 2022-blake3-aes-128-gcm or 2022-blake3-aes-256-gcm with a random PSK.",
+  "Hysteria2 认证与混淆摘要正常": "Hysteria2 authentication and obfuscation look fine",
+  "用户数={0} · Salamander={1}": "users={0} · Salamander={1}",
+  "已启用": "on",
+  "未启用": "off",
+  "Hysteria2 用户凭据缺失或偏短": "Hysteria2 user credentials are missing or too short",
+  "用户数={0} · password_ok={1}": "users={0} · password_ok={1}",
+  "为每台设备分配至少 16 字节以上的随机密码。": "Give each device a random password of at least 16 bytes.",
+  // Upgrade assessment
+  "{0} 为 NodalRoute 项目锁定基线版本（与项目文档一致），不代表上游 sing-box 最新发布版；本评估纯只读，不会联网检查或下载安装包。": "{0} is the baseline version NodalRoute is locked to, not necessarily the latest sing-box release. This assessment is read-only and does not check online or download packages.",
+  "按前期约定，远程内核升级与回滚的自动执行须在真机验收后实施；当前版本仅提供只读评估、风险阻断核验与人工操作/回滚计划，绝不向服务器写入、下载或替换二进制。": "Automatic remote upgrade and rollback await acceptance on real servers. This version only assesses, checks blocking risks and drafts manual steps. It never writes, downloads or replaces binaries on the server.",
+  "尚未绑定该自建节点的 SSH 用户名、主机和端口，无法采集远端基线信息。": "No SSH user, host and port are bound to this node, so remote information cannot be collected.",
+  "远端系统为 {0}（非 Debian），超出当前评估的 Debian systemd 范围。": "The server runs {0} (not Debian), outside the Debian systemd scope of this assessment.",
+  "未检测到可用的 systemd 环境，无法通过标准单元流程验证与回滚。": "No usable systemd environment was found, so the standard unit steps cannot verify or roll back.",
+  "sing-box.service 当前非健康运行状态（load={0}，active={1}），升级前须先恢复基线服务。": "sing-box.service is not healthy (load={0}, active={1}). Restore it before upgrading.",
+  "未找到 {0}，无法在切换前校验配置兼容性。": "{0} was not found, so configuration compatibility cannot be checked before switching.",
+  "配置目录包含额外 JSON 文件（{0}），非单配置部署，存在未知入站或配置差异风险。": "The configuration directory has extra JSON files ({0}). Unknown inbounds or differences are possible.",
+  "启动参数不属于受支持的单配置模式（-c /etc/sing-box/config.json 或仅含唯一 config.json 的 -C /etc/sing-box）。": "The start arguments are not a supported single-file mode (-c /etc/sing-box/config.json, or -C /etc/sing-box with a single config.json).",
+  "同机检测到其他 sing-box systemd 单元（{0}），替换共享二进制会波及多个实例。": "Other sing-box systemd units run on this server ({0}). Replacing a shared binary affects them too.",
+  "当前 SSH 账号无 root 或免密 sudo 权限，无法执行二进制备份、替换与 systemctl 重启。": "This SSH account has neither root nor passwordless sudo, so it cannot back up or replace the binary or restart the service.",
+  "缺少远端配置与 systemd 单元状态摘要，请先重新执行只读体检。": "The digest of the remote configuration and unit is missing. Run the read-only check again first.",
+  "检测到自定义 systemd drop-in（{0}：{1}），可能覆写 ExecStart 或路径，升级前须人工核对。": "A custom systemd drop-in was found ({0}: {1}). It may override ExecStart or paths. Review it before upgrading.",
+  "未能按内容核验既有 drop-in（{0}），升级前须人工核对。": "The content of an existing drop-in ({0}) could not be verified. Review it before upgrading.",
+  "未能识别远端 sing-box 可执行文件路径。": "The remote sing-box executable path could not be identified.",
+  "远端二进制位于非标准路径（{0}），请确认 systemd ExecStart 与包管理来源。": "The remote binary is at a nonstandard path ({0}). Check ExecStart and which package owns it.",
+  "未在远端配置中匹配到当前绑定入站，请核对 SSH 目标与节点归属是否一致。": "The remote configuration has no inbound matching this binding. Check that the SSH target and the node belong together.",
+  "检测到服务端 Clash API 暴露在非环回地址，建议在维护窗口同步收紧。": "The server's Clash API is exposed on a non-loopback address. Tighten it during maintenance.",
+  "Hysteria2 服务端证书将在 14 天内到期或已过期，建议与内核维护分开验证避免混淆故障源。": "The Hysteria2 server certificate has expired or expires within 14 days. Handle it separately from core maintenance so faults stay distinguishable.",
+  "远端已装版本（{0}）高于项目锁定基线（{1}），禁止默认降级；降级可能导致配置字段不兼容。": "The installed version ({0}) is newer than the locked baseline ({1}). Do not downgrade by default; configuration fields may become incompatible.",
+  "远端版本（{0}）为预发布或自定义构建，切换至锁定基线 {1} 前须人工核对配置兼容性与构建标签（build tags）。": "The remote version ({0}) is a prerelease or custom build. Review configuration compatibility and build tags before switching to baseline {1}.",
+  "存在跨次版本升级（{0}.{1}.{2} → {3}），可能涉及 sing-box 配置字段废弃或默认行为变化，务必先用新版本执行 `{4}`。": "This upgrade crosses minor versions ({0}.{1}.{2} → {3}). Fields may be deprecated or defaults changed. Run `{4}` with the new version first.",
+  "未能解析远端 sing-box 版本号，无法确认升级方向与跨度。": "The remote sing-box version could not be parsed, so the direction and size of the upgrade are unknown.",
+  "本次评估基于超过 30 分钟的旧体检快照，建议先刷新只读体检再规划维护。": "This assessment uses a check older than 30 minutes. Refresh it before planning maintenance.",
+  "重启 {0} 将短暂中断同机全部 {1} 个入站（{2}）上的现有连接。": "Restarting {0} briefly interrupts connections on all {1} inbounds on this server ({2}).",
+  "升级替换并重启 {0} 将短暂中断当前服务器上的全部活跃代理连接。": "Replacing the binary and restarting {0} briefly interrupts every active proxy connection on this server.",
+  "二进制位于 /usr/bin/sing-box（通常由 apt/dpkg 管理）；直接覆盖可能与后续 apt 升级冲突，建议确认包管理方式（dpkg -S /usr/bin/sing-box）。": "The binary is /usr/bin/sing-box, usually managed by apt/dpkg. Overwriting it may conflict with later apt upgrades. Check with dpkg -S /usr/bin/sing-box.",
+  "影响单元 {0}（配置模式 {1}）；同机共识别 {2} 个入站，本机 NodalRoute 中共有 {3} 个绑定指向同一 SSH 端点。": "Affects {0} (configuration mode {1}). {2} inbounds were found on this server, and {3} bindings in this NodalRoute use the same SSH endpoint.",
+  "影响单元 {0}（配置模式 {1}，配置文件 {2}）；重启期间代理连接短暂中断。": "Affects {0} (configuration mode {1}, file {2}). Proxy connections drop briefly during the restart.",
+  "核对当前二进制路径（{0}）、完整版本输出（sing-box version）及 SHA-256 校验值，并在安全目录备份当前可执行文件副本。": "Check the current binary path ({0}), the full sing-box version output and its SHA-256, and back up the executable to a safe directory.",
+  "备份 {0} 及 /etc/systemd/system/sing-box.service.d/ 下的全部 drop-in，记录 `dpkg -S` 包归属与构建 tags。": "Back up {0} and every drop-in under /etc/systemd/system/sing-box.service.d/. Record the package owner from `dpkg -S` and the build tags.",
+  "确认至少保留一条不依赖该代理节点的独立 SSH 管理通道（或云控制台串行终端），避免维护期间失联。": "Keep at least one SSH path that does not depend on this node, or a cloud serial console, so you are not locked out.",
+  "注：已有 P0 加固备份 {0} 仅覆盖 90-nodalroute-hardening.conf，不包含 sing-box 二进制本体，升级前须单独备份二进制。": "Note: the existing hardening backup {0} covers only 90-nodalroute-hardening.conf, not the sing-box binary. Back up the binary separately.",
+  "保留升级前的旧版 sing-box 二进制完整备份及其 SHA-256，切勿在验收通过前删除。": "Keep a full backup of the old sing-box binary and its SHA-256. Do not delete it before acceptance.",
+  "若新版启动失败或转发异常：原子替换回旧版二进制，使用旧版执行 `{0}` 后执行 `systemctl restart {1}`。": "If the new version fails to start or forward: atomically put the old binary back, run `{0}` with it, then `systemctl restart {1}`.",
+  "建议在真机人工执行时配合独立超时回滚定时器（如 systemd-run --on-active），在确认 SSH 与节点转发均正常后再手动解除。": "When doing this by hand, arm an independent rollback timer (such as systemd-run --on-active) and cancel it only after SSH and forwarding both work.",
+  "回滚完成后复核 `sing-box version`、`systemctl is-active sing-box.service`、全部入站监听端口及客户端转发连通性。": "After a rollback, check `sing-box version`, `systemctl is-active sing-box.service`, every inbound port and client forwarding.",
+  "核对目标 Debian 架构（amd64/arm64）与官方 release 归档 SHA-256，确认版本为 {0} 且包含所需 build tags（如 with_quic / with_utls）。": "Check the Debian architecture (amd64/arm64) and the SHA-256 of the official release archive. Confirm version {0} and the build tags you need (such as with_quic / with_utls).",
+  "在替换运行进程前，先使用暂存的新版二进制执行只读配置校验：`{0}`。": "Before replacing the running process, check the configuration with the staged new binary: `{0}`.",
+  "切换并重启 `{0}` 后，核验 `systemctl is-active {1}`、`journalctl -u {2} -n 50` 无致命报错。": "After switching and restarting `{0}`, confirm `systemctl is-active {1}` and that `journalctl -u {2} -n 50` shows no fatal errors.",
+  "核验同机所有入站端口均处于监听状态（SS2022 TCP / Hysteria2 UDP），并通过 NodalRoute 实测选定节点转发延迟与可用性。": "Confirm every inbound port on the server is listening (SS2022 TCP / Hysteria2 UDP), then test latency and forwarding of the selected node in NodalRoute.",
+  "若节点已绑定 Hysteria2 本地可信叶证书指纹，确认重启后未发生指纹异常或节点被隔离。": "If the node has a pinned Hysteria2 certificate, confirm the restart caused no fingerprint mismatch or isolation.",
+  "未核验远端 CPU 架构（amd64 / arm64）、glibc 版本与当前二进制编译标签（build tags）一致性。": "Not checked: remote CPU architecture (amd64 / arm64), glibc version and matching build tags.",
+  "未核验远端 /usr/bin/sing-box 是否由 apt/dpkg 托管及是否设置 apt-mark hold。": "Not checked: whether apt/dpkg manages /usr/bin/sing-box, and whether apt-mark hold is set.",
+  "未核验目标磁盘分区（/usr/bin、/var/backups、/tmp）剩余可用空间与只读挂载状态。": "Not checked: free space and read-only mounts for /usr/bin, /var/backups and /tmp.",
+  "未联网核验上游是否存在比项目锁定基线 {0} 更新的 sing-box 发行版，亦未下载或校验任何远端安装包 SHA-256。": "Not checked: whether a sing-box release newer than baseline {0} exists. No package was downloaded or verified.",
+  "未在远端实际运行 {0} 版本的 `{1}` 语法兼容性预检。": "Not checked: version {0} has not run `{1}` on the server.",
+  "尚未完成真机远程升级与定时回滚全链路验收，因此本版本严格禁止远程二进制写入与执行。": "Remote upgrade with timed rollback has not been accepted on real servers, so this version forbids writing or running remote binaries.",
+  // Joint diagnosis
+  "无法解析服务端联合诊断结果（返回格式不符合预期）。": "The server's diagnosis result could not be read (unexpected format).",
+  "Google 官方 JSON 状态源仅覆盖 Gemini Workspace 与 Vertex AI，不含 Gemini API (AI Studio) 或个人消费版事件；如需核对 AI Studio 请点击官方状态页。": "Google's JSON status feed covers only Gemini Workspace and Vertex AI, not the Gemini API (AI Studio) or consumer plans. Open the official status page for AI Studio.",
+  "Google Cloud 官方 JSON 状态源仅覆盖 Antigravity 企业版（Enterprise），不覆盖个人账号或未公开边缘波动。": "Google Cloud's JSON status feed covers only Antigravity Enterprise, not personal accounts or unannounced edge issues.",
+  "官方状态源未返回可用数据（未知，不代表服务宕机）": "The official status feed returned no usable data (unknown, not an outage)",
+  "状态未知": "Status unknown",
+  "可达": "reachable",
+  "未经授权（需认证）": "unauthorized (sign-in required)",
+  "请求错误": "bad request",
+  "路径不存在": "not found",
+  "方法不允许": "method not allowed",
+  "限流": "rate limited",
+  "WAF 验证挑战": "WAF challenge",
+  "地区限制": "region restricted",
+  "禁止访问（凭据/权限或策略原因不确定）": "forbidden (credentials or policy, undetermined)",
+  "上游 5xx": "upstream 5xx",
+  "DNS 异常": "DNS error",
+  "TLS 异常": "TLS error",
+  "连接失败": "connection failed",
+  "超时": "timeout",
+  "未测试": "not tested",
+  "HTTP {0} {1}": "HTTP {0} {1}",
+  "官方状态源报告 {0}（{1}）。": "The official status feed reports {0} ({1}).",
+  "进行中的官方事件：{0}。": "Ongoing official incidents: {0}.",
+  "受影响官方组件：{0}。": "Affected official components: {0}.",
+  "同时检测到自建服务器 sing-box 服务或入站监听异常。": "The self-hosted server also has a sing-box service or inbound problem.",
+  "请先点击服务官方状态页关注恢复进度，无需盲目修改本地代理或服务器配置。": "Follow the official status page first. There is no need to change local or server settings yet.",
+  "本机当前未通过该自建节点路由此服务，官方恢复后如需验证本节点请在策略组手动选择它。": "This computer does not route the service through this node now. After the service recovers, select the node in its group to verify it.",
+  "本机 sing-box 内核未运行，未执行经此自建节点的本地实测。": "The local core is not running, so no local test went through this node.",
+  "官方状态源存在进行中的服务事件或维护，优先判断为官方侧影响。": "The official status feed shows an ongoing incident or maintenance, the most likely cause.",
+  "服务器 sing-box.service 当前处于 {0} 状态（未正常运行）。": "sing-box.service on the server is {0} (not running normally).",
+  "请通过 SSH 检查服务器 `systemctl status sing-box` 与日志并恢复服务。": "Check `systemctl status sing-box` and the logs over SSH, then restore the service.",
+  "服务器未检测到该节点的 {0} 入站监听端口。": "The server is not listening on this node's {0} inbound port.",
+  "请核对 `/etc/sing-box/config.json` 中的监听端口、协议与防火墙规则。": "Check the port and protocol in `/etc/sing-box/config.json` and the firewall rules.",
+  "该自建节点在本地已被隔离（如 Hysteria2 叶证书指纹漂移或预检未通过）。": "This node is isolated locally (for example, the Hysteria2 certificate fingerprint changed or a preflight check failed).",
+  "请先在「安全管理」中核验叶证书指纹或重启内核复测隔离状态。": "Verify the certificate fingerprint in Overview, or restart the core to test isolation again.",
+  "服务器当前存在较高 CPU/内存或负载压力。": "The server is under high CPU, memory or load pressure.",
+  "自建节点服务不可用、入站未监听或已在本地隔离，属于节点链路/自建服务问题。": "The node's service is down, its inbound is not listening, or it is isolated locally. This is a node or server problem.",
+  "服务器侧直连官方 HTTPS 端点有响应，但本机经此自建节点转发的全部端点均发生传输/TLS/超时失败。": "The server reaches the official HTTPS endpoints directly, but every endpoint failed (transport, TLS or timeout) when forwarded through this node.",
+  "另检测到服务器出口访问 {0} 存在限制/验证，请先恢复节点转发链路后再复测出口。": "The server's exit is also restricted or challenged at {0}. Restore forwarding first, then retest the exit.",
+  "服务器当前 CPU/内存或负载偏高，可能导致转发拥塞或丢包。": "High CPU, memory or load on the server may cause congestion or packet loss.",
+  "Hysteria2 基于 UDP/QUIC：请检查本地运营商 UDP QoS/限速、客户端混淆与叶证书指纹及服务器防火墙 UDP 端口。": "Hysteria2 uses UDP/QUIC. Check your carrier's UDP throttling, client obfuscation, the certificate fingerprint and the server firewall's UDP port.",
+  "Shadowsocks 2022 基于 TCP：请检查客户端到服务器 TCP 链路丢包、加密/PSK 一致性及服务器防火墙 TCP 端口。": "Shadowsocks 2022 uses TCP. Check packet loss to the server, matching cipher and PSK, and the server firewall's TCP port.",
+  "服务器出口有 HTTPS 响应，但本机经此自建节点的转发链路全部失败，优先判断为节点链路问题。": "The server's exit gets HTTPS responses, but all forwarding through this node failed. The node link is the most likely cause.",
+  "服务器直连 {0} 返回明确地区限制（非服务宕机）。": "Direct access from the server to {0} is region restricted (not an outage).",
+  "服务器出口地区不在该服务支持范围内；可更换受支持地区服务器或通过链式落地代理分流。": "The server's exit region is not supported by this service. Use a server in a supported region or a proxy chain with another exit.",
+  "服务器出口 IP 访问 {0} 时触发 Cloudflare WAF 验证（cf-mitigated，非服务宕机）。": "The server's exit IP triggered a Cloudflare WAF challenge at {0} (cf-mitigated, not an outage).",
+  "机房/数据中心 IP 易触发网页端 WAF 挑战；单端点受限不代表全部服务掉线，网页访问可考虑更纯净的落地出口。": "Data center IPs often trigger web WAF challenges. One restricted endpoint does not mean the service is down. For web access, consider a cleaner exit.",
+  "服务器出口访问 {0} 收到 HTTP 429 限流响应（服务可达，并非宕机）。": "The server's exit got HTTP 429 from {0} (reachable, not an outage).",
+  "该服务器出口 IP 可能触发了上游速率限制，请降低请求频率或稍后重试。": "This exit IP may have hit an upstream rate limit. Send fewer requests or retry later.",
+  "单端点受限不代表全部服务掉线：其余端点 {0} 仍有 HTTPS 响应。": "One restricted endpoint does not mean the service is down: {0} still respond over HTTPS.",
+  "{0} 仅表示当前无凭据探测的请求方法或路径不被该接口接受，不属于认证要求、非宕机，亦不代表已验证可实际使用。": "{0} only means the interface rejects this probe's method or path without credentials. It is not a sign-in requirement or an outage, and does not prove the interface is usable.",
+  "{0} 返回普通 HTTP 403（无 WAF/地区证据，凭据/权限或策略原因不确定，非宕机）。": "{0} returned a plain HTTP 403 (no sign of WAF or region limits; credentials or policy, undetermined; not an outage).",
+  "同时检测到本机当前未通过此自建节点路由该服务（本地配置/分流或出口保护限制）。": "This computer also does not route the service through this node (local profile, rules or exit protection).",
+  "如需验证本机经此自建节点的端到端链路，请调整本地策略组或路由模式后复测。": "To verify the path through this node, change the local group or routing mode and retest.",
+  "本机 sing-box 内核未运行，未执行经此自建节点的本地实测（不据此判定为本地故障）。": "The local core is not running, so no local test went through this node (not treated as a local fault).",
+  "如需验证本机经此自建节点的端到端链路，请先启动当前配置并选中该节点后重新诊断。": "To verify the path through this node, start this profile, select the node and diagnose again.",
+  "服务本身可达且并非官方宕机，但服务器出口触发地区限制、WAF 验证或限流。": "The service is reachable and not down, but the server's exit hit a region limit, WAF challenge or rate limit.",
+  "服务并非官方宕机，仅部分端点（{0}）在服务器出口触发限制或验证，不代表全部服务掉线。": "The service is not down. Only some endpoints ({0}) are restricted or challenged at the server's exit.",
+  "官方状态源无进行中事件，但服务器直连该服务固定官方 HTTPS 端点全部失败。": "The official feed shows no incident, but every fixed HTTPS endpoint failed from the server.",
+  "请检查服务器侧 DNS 解析、出站防火墙、IPv4/IPv6 路由及上游云商网络连通性。": "Check DNS, the outbound firewall, IPv4/IPv6 routing and the provider's network on the server.",
+  "服务器出口无法连向官方 HTTPS 端点，判断为服务器出口网络或 DNS 异常。": "The server's exit cannot reach the official HTTPS endpoints. This points to its network or DNS.",
+  "服务器直连官方端点传输失败，但官方状态源当前未知，无法排除上游突发事件。": "Direct access from the server failed and the official status is unknown, so an upstream incident cannot be ruled out.",
+  "请先核对官方状态页，并在服务器侧检查 DNS 与出站路由。": "Check the official status page first, then DNS and outbound routing on the server.",
+  "服务器直连失败且官方状态未知，暂无法区分是官方事件还是服务器出口故障。": "The server could not connect and the official status is unknown, so an incident and an exit fault cannot be told apart yet.",
+  "运行中内核里该节点的真实端点与当前绑定不一致（配置可能已更新但尚未重载），未执行本地探测。": "In the running core this node points to a different endpoint than its binding (the profile may have changed without a reload). No local probe ran.",
+  "请先重启或重载本地内核以应用最新配置，再重新执行联合诊断。": "Restart or reload the local core to apply the latest profile, then diagnose again.",
+  "本机当前运行的是其他订阅配置，而非该自建节点所属的本地配置。": "This computer is running another profile, not the one this node belongs to.",
+  "请切换到该自建节点所属的配置并启动内核后再诊断。": "Switch to this node's profile and start the core before diagnosing.",
+  "本机当前处于「全局直连」模式，流量不会经过此自建节点。": "This computer is in global direct mode, so traffic does not use this node.",
+  "请切换回「规则分流」或「全局代理」并手动选中此自建节点后重试。": "Switch back to rule or global proxy mode, select this node and retry.",
+  "其他出站": "another outbound",
+  "本机当前将该服务路由至「{0}」，而非选中的自建节点「{1}」；未将其他节点的结果归因给本节点。": "This computer routes the service to “{0}”, not to the selected node “{1}”. Results from other nodes are not attributed to this one.",
+  "诊断不会自动切换节点；如需实测此节点，请在策略组中手动选择「{0}」后重新诊断。": "Diagnosis never switches nodes. To test this one, select “{0}” in its group and diagnose again.",
+  "本机 AI 出口保护已暂停或拦截探测（诊断严格遵守且绝不绕过出口保护）。": "AI exit protection paused or blocked the probe. Diagnosis never bypasses it.",
+  "请检查「出口保护」页中的当前模式与路由预测，确保该服务走代理后重试。": "Check the mode and route prediction on the Exit protection page, make sure the service uses the proxy, then retry.",
+  "服务器侧直连该服务官方 HTTPS 端点正常，排除了服务器出口阻断。": "The server reaches the official HTTPS endpoints directly, so its exit is not blocked.",
+  "服务器侧直连观察到：{0}（无传输层或 5xx 故障）。": "Seen directly from the server: {0} (no transport or 5xx failures).",
+  "本机代理状态、分流路由或出口保护导致流量未经过此自建节点，属于本地配置或路由问题。": "Local proxy state, routing rules or exit protection kept traffic off this node. This is a local configuration or routing problem.",
+  "服务器侧直连对应官方 HTTPS 端点有正常 HTTPS 响应，但本机经此自建节点转发探测该端点发生传输/TLS/超时失败。": "The server gets normal HTTPS responses from the endpoint, but the same endpoint failed (transport, TLS or timeout) when forwarded through this node.",
+  "服务器出口可达，但本机经此自建节点的转发链路异常，判断为节点链路问题。": "The server's exit works, but forwarding through this node does not. This is a node link problem.",
+  "经此自建节点访问 {0} 时触发地区限制、WAF 验证或 429 限流（服务可达，并非宕机）。": "Through this node, {0} hit a region limit, WAF challenge or rate limit (reachable, not an outage).",
+  "仅部分端点触发限制，不代表全部服务掉线。": "Only some endpoints are restricted. The service as a whole is not down.",
+  "服务端直连与 sing-box 转发可能走了不同出口（如 IPv6 优先、链式代理或服务端分流规则），请核对 sing-box 出站策略。": "Direct access and sing-box forwarding on the server may use different exits (IPv6 preference, proxy chains or server rules). Check the sing-box outbound policy.",
+  "经此节点转发后部分或全部端点触发上游访问限制或验证（非服务宕机），请检查节点出站策略与 IP 出口。": "Forwarded through this node, some or all endpoints are restricted or challenged upstream (not an outage). Check the node's outbound policy and exit IP.",
+  "各层探测均正常，但检测到服务器资源压力偏高。": "Every layer looks fine, but the server is under resource pressure.",
+  "建议在「服务器监控」观察 CPU/内存与连接趋势，避免高负载引发抖动。": "Watch CPU, memory and connections in Live monitor so high load does not cause instability.",
+  "端到端链路与服务器出口均正常；若客户端仍报错，请检查账号登录态、API Key 或余额配额。": "The path and the server's exit both work. If the client still reports errors, check the account sign-in, API key or quota.",
+  "官方状态无异常事件，服务器出口与本机经此自建节点的实际探测均正常可达。": "No official incident. The server's exit and real probes through this node are both reachable.",
+  "SSH 未能连接服务器，缺少服务器资源状态与服务端直连官方端点证据。": "SSH could not connect, so server resources and direct access from the server are unknown.",
+  "请先核对 SSH 绑定主机/端口、known_hosts 与本机密钥/ssh-agent 后重新诊断。": "Check the SSH host and port, known_hosts and your key or ssh-agent, then diagnose again.",
+  "探测收到上游 HTTP 5xx 响应，但官方状态源未确认进行中事件（或状态未知/覆盖不全）。": "Probes got upstream HTTP 5xx, but the official feed confirms no incident (or its status is unknown or incomplete).",
+  "可能是未通报的上游短暂波动或边缘节点错误，请稍后复测并查看官方状态页。": "This may be a brief unannounced upstream problem. Retest later and check the official status page.",
+  "服务器侧直连 {0} 均正常响应（2xx/3xx 或 401 需认证），未见服务器出口阻断。": "The server gets normal responses from {0} (2xx/3xx, or 401 needing sign-in). Its exit does not look blocked.",
+  "服务器侧直连 {0} 正常响应。": "The server gets normal responses from {0}.",
+  "服务器侧访问 {0} 返回普通 HTTP 403（无 WAF/地区限制证据）：可能因未携带凭据/权限不足，也可能受策略限制，原因不确定（非服务宕机，单端点受限不代表全部服务掉线）。": "From the server, {0} returned a plain HTTP 403 with no sign of WAF or region limits. Missing credentials or a policy may be the cause. This is not an outage, and one restricted endpoint does not mean the service is down.",
+  "普通 HTTP 403 在无 WAF/地区证据时无法区分凭据权限或访问策略，请结合带凭据的实际请求确认。": "Without WAF or region evidence, a plain HTTP 403 cannot distinguish credentials from policy. Confirm with a real request that carries credentials.",
+  "本机经此节点访问 {0} 返回普通 HTTP 403（无 WAF/地区限制证据，凭据/权限或策略原因不确定，非服务宕机）。": "Through this node, {0} returned a plain HTTP 403 (no sign of WAF or region limits; credentials or policy, undetermined; not an outage).",
+  "请结合带凭据的实际请求确认 403 是否仅因未认证或权限配置引起。": "Use a real request with credentials to confirm whether the 403 comes only from missing sign-in or permissions.",
+  "服务器侧访问 {0}：主机已返回 HTTPS 响应（非服务宕机），但不属于认证要求，也不代表该接口已验证可实际使用。": "From the server, {0}: the host answered over HTTPS (not an outage), but this is not a sign-in requirement and does not prove the interface is usable.",
+  "HTTP 400/404/405 仅反映无凭据探测的请求格式、路径或方法不被该接口直接接受，请以实际客户端业务请求为准。": "HTTP 400/404/405 only means the interface rejects the format, path or method of a probe without credentials. Rely on real client requests.",
+  "本机经此节点访问 {0}：主机有响应且非宕机，但不属于认证要求，亦不代表接口已验证可用。": "Through this node, {0}: the host responds and is not down, but this is not a sign-in requirement and does not prove the interface is usable.",
+  "请结合实际客户端业务请求验证该接口的真实可用性。": "Verify the interface with real client requests.",
+  "本机 sing-box 内核未运行，未执行经该自建节点的实际探测（本地未测试，不据此判定为本地故障）。": "The local core is not running, so no real probe went through this node (not tested, not treated as a local fault).",
+  "如需验证本机经此自建节点的端到端链路，请先启动当前配置并在策略组选中该节点后重新诊断。": "To verify the path through this node, start this profile, select the node in its group and diagnose again.",
+  "本机探测发生传输/TLS/超时失败，但未能从 sing-box 实时连接表核实实际出站链路，暂不断言节点链路故障。": "Local probes failed (transport, TLS or timeout), but the live connection table did not confirm which outbound they used. A node fault is not concluded.",
+  "请确认内核运行状态、本地代理连通性与策略组选中此节点后复测（无实测链证据时不据此断言节点故障）。": "Confirm the core is running, the local proxy works and the group selects this node, then retest. Without evidence of the actual path, no node fault is concluded.",
+  "未能通过 sing-box 实时连接表证实该服务全部官方端点确实以本节点作为真实出站（含路由规则不确定或连接已提前关闭）。": "The live connection table did not confirm that every official endpoint left through this node (rules may be undetermined or connections closed early).",
+  "请确认内核运行稳定并在策略组中固定此节点后重试（诊断不会凭延迟或未核实端点推断出口）。": "Make sure the core is stable, pin this node in its group and retry. Diagnosis does not infer the exit from latency or unverified endpoints.",
+  "服务端未返回该服务的固定端点探测结果。": "The server returned no probe results for this service's fixed endpoints.",
+  "服务端仅部分官方端点有 HTTPS 响应，其余端点发生网络或 TLS 异常。": "Only some official endpoints answered the server over HTTPS. The others had network or TLS errors.",
+  "请检查服务器 DNS（特别是 AAAA/IPv6 解析）与对应域名的连通性。": "Check DNS on the server, especially AAAA/IPv6, and access to those domains.",
+  "本机经此自建节点的探测有响应，但因 SSH 不可达无法交叉核验服务器侧资源与直连状态。": "Probes through this node got responses, but without SSH the server's resources and direct access cannot be cross-checked.",
+  "当前收集到的官方状态、服务器侧与本地侧证据不足以做出唯一归因。": "The official, server and local evidence is not enough to name a single cause.",
+  "请查看下方逐层证据，确认 SSH 连通与本地所选节点后重新触发联合诊断。": "Review the evidence below, confirm SSH access and the selected node, then diagnose again.",
+  "服务器侧直连官方端点正常，但本机内核未运行且未经实测，暂无法确认端到端状态（不判为本地故障）。": "The server reaches the official endpoints, but the local core is not running, so the full path is unconfirmed (not treated as a local fault).",
+  "服务器侧已收到非宕机 HTTPS 响应，但存在原因不确定的 HTTP 403 或 400/404/405 且本机内核未运行未经实测，暂不强行归因。": "The server got HTTPS responses that rule out an outage, but some are HTTP 403 or 400/404/405 of undetermined cause and the local core is not running. No cause is assigned.",
+  "服务端与本机经此节点均有 HTTPS 响应（非服务宕机），但部分端点返回普通 HTTP 403 或 400/404/405（原因不确定或未证实可实际使用），暂不判为完全正常或故障。": "Both the server and this node path get HTTPS responses (not an outage), but some endpoints return a plain HTTP 403 or 400/404/405. Neither healthy nor faulty is concluded.",
+  "现有证据不足或存在未核验项，暂不强行归因（请结合逐层证据排查）。": "Evidence is missing or unverified, so no cause is assigned. Use the layered evidence to investigate.",
+  "该服务的网页与 API 端点分流不一致：部分端点经由其他出站，未将其归因给本节点，也未将整个服务判为已核实。": "Web and API endpoints of this service take different routes. Some use another outbound, so they are not attributed to this node and the service is not marked verified.",
+  "分流/策略组或实测连接链显示该服务的真实出站为其他节点，未将其他节点结果归给本节点。": "Rules, groups or the observed path show this service leaves through another node. Its results are not attributed to this one.",
+  "该服务被本机出口保护或拒绝规则拦截，诊断已跳过本地探测。": "Exit protection or a reject rule blocks this service, so the local probe was skipped.",
+  "本地探测发生传输失败，但未能从 sing-box 实时连接表证实实际出站链，已保留为未证实（不据此断言节点故障）。": "The local probe failed, but the live connection table did not confirm its outbound. It stays unconfirmed and no node fault is concluded.",
+  "该服务仅部分端点可确定路由至本节点，其余端点路由规则不确定已跳过请求，整体保留为未证实。": "Only some endpoints certainly route to this node. The others were skipped, so the service stays unconfirmed.",
+  "本机分流规则或策略组当前选择无法唯一确定该服务出站，已跳过本地探测（未知不放行）。": "Current rules or group selections do not determine a single outbound for this service, so the local probe was skipped.",
+  "该服务部分端点被出口保护或拒绝规则拦截，未能完整核实。": "Exit protection or reject rules block some endpoints of this service, so it is not fully verified.",
+  "未能通过 sing-box 实时连接表证实该服务全部端点确实以本节点作为真实出站，已保留为未证实。": "The live connection table did not confirm that every endpoint left through this node. The service stays unconfirmed.",
+  "未返回服务端探测结果。": "No server probe result was returned.",
+  "未能获取本地代理探测状态。": "The local probe state is unavailable.",
+  "本机内核未运行或代理控制端口未就绪，未发送本地探测。": "The local core is not running or its control port is not ready. No local probe was sent.",
+  "当前运行的是其他订阅配置，未将其他配置的结果归给本节点。": "Another profile is running. Its results are not attributed to this node.",
+  "该自建节点当前处于本地隔离状态（如证书指纹验证失败）。": "This node is isolated locally (for example, its certificate fingerprint failed verification).",
+  "当前处于全局直连模式，未执行经该自建节点的探测。": "Global direct mode is on, so no probe went through this node.",
+  "出口保护状态未确认或已暂停探测；诊断严格遵守出口保护且绝不绕过。": "Exit protection is unconfirmed or has paused probing. Diagnosis never bypasses it.",
+  "无法读取运行中 sing-box 配置以核验真实节点端点，已跳过本地探测。": "The running sing-box configuration could not be read to verify the node's endpoint. The local probe was skipped.",
+  "运行中内核里该节点配置的真实端点与当前绑定不一致（配置可能已更新但尚未重载），已跳过本地探测。": "In the running core this node points to a different endpoint than its binding (the profile may have changed without a reload). The local probe was skipped.",
+  "诊断期间本地路由或节点选择发生变化，已丢弃过期本地样本。": "Local routing or the selected node changed during diagnosis. The outdated samples were discarded.",
+  "SSH 未连上服务器（{0}），服务端探测未执行。": "SSH did not reach the server ({0}). No server probe ran.",
+  // Patrol
+  "不支持的定期巡检周期，请选择 15 分钟至 24 小时之间的预设间隔。": "Unsupported patrol interval. Choose a preset between 15 minutes and 24 hours.",
+  "受检文件缺失，请在单节点「安全体检」中核对配置与证书状态。": "A checked file is missing. Review the configuration and certificate in this node's security check.",
+  "敏感文件权限过宽，请在单节点「安全体检」中核对属主与权限。": "Sensitive file permissions are too broad. Review owner and mode in this node's security check.",
+  "服务端 Clash API 暴露在非环回监听地址，建议关闭或仅绑定环回地址并配置随机 secret。": "The server's Clash API is exposed on a non-loopback address. Turn it off, or bind it to loopback with a random secret.",
+  "sing-box 服务未处于运行状态": "The sing-box service is not running",
+  "服务端配置未匹配到 {0} 端口 {1}": "The server configuration has no {0} on port {1}",
+  "入站端口 {0}（{1}）当前未监听": "Inbound port {0} ({1}) is not listening",
+  "目标入站端口未监听或未匹配": "The inbound port is not listening or not configured",
+  "未读取到 Hysteria2 服务端叶证书": "The Hysteria2 server certificate could not be read",
+  "tls.enabled={0} · 未检测到受信任目录下的可用叶证书": "tls.enabled={0} · no usable certificate in the trusted directories",
+  "Hysteria2 服务端证书已过期": "The Hysteria2 server certificate has expired",
+  "到期时间：{0}（剩余 {1} 天）": "Expires: {0} ({1} days left)",
+  "Hysteria2 服务端证书即将到期": "The Hysteria2 server certificate expires soon",
+  "剩余 {0} 天（到期：{1}）": "{0} days left (expires: {1})",
+  "Hysteria2 叶证书指纹与本地可信绑定不一致": "The Hysteria2 certificate does not match the pinned fingerprint",
+  "检测到远端证书指纹漂移，NodalRoute 不会自动替换本地可信指纹，请手动核验。": "The remote certificate fingerprint changed. NodalRoute does not replace the pinned fingerprint. Verify it yourself.",
+  "内存 {0}%": "Memory {0}%",
+  "1m 负载 {0}": "1m load {0}",
+  "CPU {0}%": "CPU {0}%",
+  "服务器资源负载过高": "The server is overloaded",
+  "服务器 SSH 巡检不可达或执行失败": "The SSH patrol could not reach the server or failed",
+  "SSH 连接失败或超时。": "The SSH connection failed or timed out.",
+  "服务在线 · 安全与监听正常": "Online · security and listeners are fine",
+  "SSH 巡检失败或服务器不可达": "SSH patrol failed or the server is unreachable",
+  "自建节点巡检告警：{0}": "Self-hosted node warning: {0}",
+  "自建节点巡检异常：{0}": "Self-hosted node problem: {0}",
+  "自建节点出现新风险：{0}": "New risk on self-hosted node: {0}",
+  "自建节点巡检已恢复：{0}": "Self-hosted node recovered: {0}",
+  "{0}（{1}）先前告警或异常已消除。": "{0} ({1}): the earlier warning or problem is gone.",
+  "启用定期巡检前请先绑定该节点的 SSH 主机信息。": "Bind an SSH host to this node before enabling patrols.",
+  "定期巡检仅支持 Shadowsocks 2022（TCP）与 Hysteria2（UDP）自建节点。": "Patrols support only self-hosted Shadowsocks 2022 (TCP) and Hysteria2 (UDP) nodes.",
+  "当前订阅配置中已不存在该自建节点端点，无法启用定期巡检。": "This node's endpoint is no longer in the profile, so patrols cannot be enabled.",
+  "批量巡检正在进行中，请等待当前批次完成。": "A batch patrol is running. Wait for it to finish.",
+  "未绑定 SSH 主机信息，已跳过。": "No SSH host is bound. Skipped.",
+  "协议暂不支持自动安全巡检，已跳过。": "This protocol does not support patrols. Skipped.",
+  "该节点已有巡检任务在进行中，已跳过并发重叠。": "This node is already being patrolled. Skipped.",
+  "节点绑定已变更或已有巡检进行中，已跳过。": "The binding changed or a patrol is already running. Skipped.",
+  "该自建节点正在巡检中，请稍候。": "This node is being patrolled. Wait a moment.",
+  "当前安全巡检仅支持 Shadowsocks 2022（TCP）与 Hysteria2（UDP）自建节点。": "Patrols support only self-hosted Shadowsocks 2022 (TCP) and Hysteria2 (UDP) nodes.",
+  "当前订阅配置中已不存在该自建节点端点，请先在代理节点页核对节点配置。": "This node's endpoint is no longer in the profile. Check the node on the Proxies page.",
+  "巡检启动前节点绑定、真实端点、SSH 目标或定时策略已变更，已中止旧 SSH 采样。": "The binding, endpoint, SSH target or schedule changed before the patrol started. The old SSH sampling was stopped.",
+  "巡检期间节点绑定、真实端点、SSH 目标、订阅配置或定时策略已变更，已中止后续 SSH 采样并丢弃过期结果。": "The binding, endpoint, SSH target, profile or schedule changed during the patrol. Sampling stopped and outdated results were discarded.",
+  "巡检期间节点绑定、真实端点、SSH 目标、订阅配置或定时策略已变更，已丢弃过期巡检结果。": "The binding, endpoint, SSH target, profile or schedule changed during the patrol. Outdated results were discarded.",
+  "巡检期间节点绑定、真实端点、SSH 目标或定时策略已变更，已丢弃过期结果。": "The binding, endpoint, SSH target or schedule changed during the patrol. Outdated results were discarded.",
+  // Monitor and SSH
+  "无法解析远端服务器监控样本（返回格式不符合预期）。": "The server's monitor sample could not be read (unexpected format).",
+  "Hysteria2 基于 UDP/QUIC 多路复用，入口 UDP 套接字数表示监听/绑定套接字，不等同于并发 QUIC 会话或流数。": "Hysteria2 multiplexes over UDP/QUIC. The inbound UDP count shows bound sockets, not concurrent QUIC sessions or streams.",
+  "已采集基准计数器；下一次周期采样或手动刷新后将计算 CPU 占用与实时收发速率。": "Baseline counters collected. CPU use and transfer rates appear after the next sample or manual refresh.",
+  "当前 SSH 用户无权查看其他进程套接字归属（ss -p），sing-box 进程级连接数显示为未知。": "This SSH user cannot see which process owns a socket (ss -p), so sing-box connection counts are unknown.",
+  "远程命令不符合固定安全模板。": "The remote command does not match a fixed template.",
+  "远程命令参数包含不允许的字符。": "A remote command argument contains characters that are not allowed.",
+  "没有可用的主网络接口，请检查 Wi-Fi 或以太网。": "No primary network interface is available. Check Wi-Fi or Ethernet.",
+  "未找到系统 OpenSSH 客户端（/usr/bin/ssh）。": "The system OpenSSH client (/usr/bin/ssh) was not found.",
+  "SSH 主机指纹校验失败（StrictHostKeyChecking=yes）：请先在终端手动核验主机指纹并更新 known_hosts。": "SSH host key verification failed (StrictHostKeyChecking=yes). Verify the host key in a terminal and update known_hosts.",
+  "SSH 认证失败（BatchMode=yes）：请确认本机 ssh-agent 或默认密钥已授权访问该主机。": "SSH authentication failed (BatchMode=yes). Check that ssh-agent or your default key is authorized on this host.",
+  "SSH 连接超时，请检查主机地址、端口与网络连通性。": "The SSH connection timed out. Check the host, port and network.",
+  "SSH 连接在认证前中断。请检查服务器访问限制，以及 TUN 是否将 SSH 转回此节点。": "The SSH connection dropped before authentication. Check access limits on the server and whether TUN routes SSH back through this node.",
+  "SSH 连接被拒绝，请确认远端 SSH 端口配置正确。": "The SSH connection was refused. Check the remote SSH port.",
+  "无法解析 SSH 主机名，请检查主机地址。": "The SSH host name could not be resolved. Check the address.",
+  "SSH 远端执行失败，请检查主机可达性与本机密钥状态。": "The remote SSH command failed. Check that the host is reachable and your key works.",
+  "无法启动系统 OpenSSH 进程。": "The system OpenSSH process could not start.",
+  "无法读取 OpenSSH 标准输出。": "OpenSSH output could not be read.",
+  "无法读取 OpenSSH 错误输出。": "OpenSSH error output could not be read.",
+  "SSH 执行超时（>{0} 秒），已终止连接。": "The SSH command timed out (>{0} s) and was stopped.",
+  "SSH 会话通信中断。": "The SSH session was interrupted.",
+  "远端返回数据超出安全上限，已中止解析。": "The server returned more data than allowed. Parsing stopped.",
+  "维护守护进程未确认网络状态。请检查 TUN、全局出口和断线保护。": "The maintenance guard did not confirm the network state. Check TUN, the global exit and the kill switch.",
+  "已取消维护授权，未修改服务器。": "Maintenance authorization was canceled. The server was not changed.",
+  // Bindings and stale results
+  "无法解析远端加固执行结果。": "The result of hardening could not be read.",
+  "服务器返回的备份标识与本次操作不一致，未解除回滚保护。": "The server returned a different backup ID. The rollback timer was left on.",
+  "节点名称无效。": "Invalid node name.",
+  "当前配置中未找到出站节点列表。": "This profile has no outbound list.",
+  "当前配置中未找到节点「{0}」。": "Node “{0}” was not found in this profile.",
+  "节点协议类型缺失。": "The node has no protocol type.",
+  "策略组或内置出站不能标记为自建节点。": "Groups and built-in outbounds cannot be marked as self-hosted.",
+  "该节点缺少服务器地址，无法绑定真实端点。": "This node has no server address, so it cannot be bound.",
+  "该节点缺少有效的服务器端口，无法绑定真实端点。": "This node has no valid server port, so it cannot be bound.",
+  "SSH 直连仅限当前节点的同一 IP，无法用于其他管理主机。": "Direct SSH works only for this node's own IP, not for another management host.",
+  "节点已变更或不支持体检，请重新选择节点。": "The node changed or does not support checks. Select a node again.",
+  "连接期间节点或绑定已更改，请重新打开服务器设置。": "The node or binding changed while connecting. Open the server settings again.",
+  "绑定已移除，请刷新列表。": "The binding was removed. Refresh the list.",
+  "节点已重新出现，请刷新列表。": "The node is back. Refresh the list.",
+  "该节点尚未标记为自建节点。": "This node is not marked as self-hosted.",
+  "请先将此节点标记为自建节点并绑定 SSH 主机。": "Mark this node as self-hosted and bind an SSH host first.",
+  "请先为该自建节点配置 SSH 用户名、主机和端口。": "Set the SSH user, host and port for this node first.",
+  "当前安全体检仅支持 Shadowsocks 2022（TCP）与 Hysteria2（UDP）自建节点。": "Security checks support only self-hosted Shadowsocks 2022 (TCP) and Hysteria2 (UDP) nodes.",
+  "体检期间该自建节点已解绑或 SSH 绑定已移除，已丢弃过期结果。": "The node or its SSH binding was removed during the check. The outdated result was discarded.",
+  "体检期间该自建节点的绑定、真实端点或 SSH 目标已变更，已丢弃过期结果。": "The binding, endpoint or SSH target changed during the check. The outdated result was discarded.",
+  "Shadowsocks 或非 Hysteria2 节点不套用 TLS，不支持可信证书指纹绑定。": "Certificate pinning is only for Hysteria2 nodes.",
+  "该 Hysteria2 节点包含不兼容的 detour 或 TLS 参数，无法应用叶证书指纹固定。": "This Hysteria2 node has a detour or TLS options that are incompatible with certificate pinning.",
+  "无法解析远端叶证书指纹响应。": "The remote certificate fingerprint could not be read.",
+  "未找到该节点的自建绑定记录。": "No self-hosted binding was found for this node.",
+  "该节点当前未绑定本地可信证书指纹。": "This node has no pinned certificate fingerprint.",
+  "选定节点转发复测未返回有效延迟。": "The forwarding retest returned no valid latency.",
+  "当前服务器监控仅支持 Shadowsocks 2022（TCP）与 Hysteria2（UDP）自建节点。": "Monitoring supports only self-hosted Shadowsocks 2022 (TCP) and Hysteria2 (UDP) nodes.",
+  "监控等待期间该自建节点已解绑或 SSH 绑定已移除，已中止采样。": "The node or its SSH binding was removed while waiting. Sampling stopped.",
+  "监控等待期间该自建节点的绑定、真实端点或 SSH 目标已变更，已中止旧 SSH 采样。": "The binding, endpoint or SSH target changed while waiting. The old SSH sampling was stopped.",
+  "监控采样期间该自建节点已解绑或 SSH 绑定已移除，已丢弃过期样本。": "The node or its SSH binding was removed during sampling. The outdated sample was discarded.",
+  "监控采样期间该自建节点的绑定、真实端点或 SSH 目标已变更，已丢弃过期样本。": "The binding, endpoint or SSH target changed during sampling. The outdated sample was discarded.",
+  "当前大模型联合诊断仅支持 Shadowsocks 2022（TCP）与 Hysteria2（UDP）自建节点。": "Joint diagnosis supports only self-hosted Shadowsocks 2022 (TCP) and Hysteria2 (UDP) nodes.",
+  "联合诊断期间该自建节点已解绑或 SSH 绑定已移除，已丢弃过期结果。": "The node or its SSH binding was removed during diagnosis. The outdated result was discarded.",
+  "联合诊断期间该自建节点的绑定、真实端点或 SSH 目标已变更，已丢弃过期结果。": "The binding, endpoint or SSH target changed during diagnosis. The outdated result was discarded.",
+  "联合诊断期间本地路由、内核或节点选择发生变化，已丢弃过期本地样本。": "Local routing, the core or the selected node changed during diagnosis. Outdated local samples were discarded.",
+  "未找到该自建节点绑定记录。": "The self-hosted binding was not found.",
+  "已删除配置": "Deleted profile",
+  "自建节点绑定标识无效。": "Invalid self-hosted binding ID.",
+  "自建节点绑定在操作期间已移除。": "The binding was removed during the operation.",
+  "节点绑定或 SSH 目标已变更，请刷新后重试。": "The binding or SSH target changed. Refresh and retry.",
+  "请先将该节点标记为自建节点后再进行升级评估。": "Mark this node as self-hosted before assessing an upgrade.",
 };
 
 type Pattern = { match: RegExp; text: string };
@@ -120,25 +476,63 @@ function build(): Pattern[] {
     });
 }
 
+const joiners: Record<string, string> = { "；": "; ", "、": ", ", "·": " · ", "|": " | " };
+const known = new Map<string, string | null>();
+
 /** Returns null unless the whole message is known, so nothing is half translated. */
 export function translateCore(message: string): string | null {
+  const cached = known.get(message);
+  if (cached !== undefined) return cached;
+  const result = translate(message.trim());
+  if (known.size >= 500) known.clear();
+  known.set(message, result);
+  return result;
+}
+
+function translate(message: string): string | null {
   patterns ??= build();
-  const out: string[] = [];
-  let rest = message.trim();
+  let out = "";
+  let rest = message;
   while (rest) {
-    let hit: RegExpExecArray | null = null;
-    let text = "";
-    for (const pattern of patterns) {
-      hit = pattern.match.exec(rest);
-      if (hit) {
-        text = pattern.text;
-        break;
-      }
+    let step: { length: number; text: string } | null = null;
+    for (const { match, text } of patterns) {
+      const hit = match.exec(rest);
+      if (!hit) continue;
+      const values = hit.slice(1).map((value) => translateCore(value) ?? value);
+      step = {
+        length: hit[0].length,
+        text: text.replace(/\{(\d+)\}/g, (_, i) => values[Number(i)]).trim(),
+      };
+      break;
     }
-    if (!hit) return null;
-    const values = hit.slice(1).map((value) => translateCore(value) ?? value);
-    out.push(text.replace(/\{(\d+)\}/g, (_, i) => values[Number(i)]).trim());
-    rest = rest.slice(hit[0].length).replace(/^\s*(\|\s*)?/, "");
+    if (!step || rest[step.length] === "（") {
+      const whole = labelled(rest);
+      if (whole && whole.length > (step?.length ?? 0)) step = whole;
+    }
+    if (!step) return null;
+    out += step.text;
+    rest = rest.slice(step.length);
+    if (!rest) break;
+    const gap = /^\s*([；、·|])?\s*/.exec(rest)!;
+    out += gap[1] ? joiners[gap[1]] : " ";
+    rest = rest.slice(gap[0].length);
   }
-  return out.length ? out.join(" ") : null;
+  return out || null;
+}
+
+/** `name（detail）`, where at least one part is known and brackets may nest. */
+function labelled(text: string): { length: number; text: string } | null {
+  const open = text.indexOf("（");
+  if (open <= 0) return null;
+  let depth = 0;
+  for (let i = open; i < text.length; i += 1) {
+    if (text[i] === "（") depth += 1;
+    else if (text[i] === "）" && --depth === 0) {
+      const [name, detail] = [text.slice(0, open), text.slice(open + 1, i)];
+      const [first, second] = [translateCore(name), translateCore(detail)];
+      if (first === null && second === null) return null;
+      return { length: i + 1, text: `${first ?? name} (${second ?? detail})` };
+    }
+  }
+  return null;
 }

@@ -181,35 +181,49 @@ fn check_compiled_change(
     )
 }
 
-// A chain disabled while the kernel was stopped leaves its name in the
-// kernel's stored selections. A new node must not take that name over.
+// A chain disabled or removed while the kernel was stopped leaves its name in
+// the kernel's stored selections. A new node must not take that name over.
 fn check_released_names(
     old: &Value,
     new: &Value,
     settings: &AppSettings,
     profile: &str,
+    removed: &std::collections::BTreeSet<(String, String)>,
 ) -> RouteResult<()> {
-    let Some(chains) = settings.profile_chains.get(profile) else {
-        return Ok(());
-    };
-    let released: Vec<_> = chains
-        .values()
+    let disabled: Vec<_> = settings
+        .profile_chains
+        .get(profile)
+        .into_iter()
+        .flat_map(|chains| chains.values())
         .filter(|c| c.isolated)
         .filter_map(|c| c.rule.as_ref().filter(|r| !r.enabled))
-        .map(|r| format!("{} → {}", r.transit_tag, r.landing_tag))
+        .map(|r| crate::chain::clone_name(&r.transit_tag, &r.landing_tag))
         .collect();
-    if released.is_empty() {
+    if disabled.is_empty() && removed.is_empty() {
         return Ok(());
     }
     let before = tags(old);
-    let taken = tags(new).into_keys().any(|tag| {
-        !before.contains_key(tag)
-            && released.iter().any(|name| {
-                tag.strip_prefix(name.as_str())
-                    .is_some_and(|rest| rest.is_empty() || (rest.starts_with(" (") && rest.ends_with(')')))
+    let after = tags(new);
+    let reuses = |tag: &str, name: &str| {
+        tag.strip_prefix(name)
+            .is_some_and(|rest| rest.is_empty() || (rest.starts_with(" (") && rest.ends_with(')')))
+    };
+    // Only a new member of the same group can take over its stored selection.
+    let has = |nodes: &HashMap<&str, &Value>, group: &str, tag: &Value| {
+        nodes.get(group).and_then(|g| g["outbounds"].as_array()).is_some_and(|m| m.contains(tag))
+    };
+    if removed.iter().any(|(group, name)| {
+        after.get(group.as_str()).and_then(|g| g["outbounds"].as_array()).is_some_and(|members| {
+            members.iter().any(|tag| {
+                tag.as_str().is_some_and(|t| reuses(t, name)) && !has(&before, group, tag)
             })
-    });
-    if taken {
+        })
+    }) {
+        return Err(fail("订阅中有节点与已移除的链式代理同名，已保留原配置。请启动内核，在原策略组中切换一次节点后重试。"));
+    }
+    if after.keys().any(|tag| {
+        !before.contains_key(tag) && disabled.iter().any(|name| reuses(tag, name))
+    }) {
         return Err(fail("订阅中有节点与链式代理同名，已保留原配置。请移除该链路后重试。"));
     }
     Ok(())
@@ -567,6 +581,7 @@ impl Orchestrator {
             let pid = id.to_owned();
             let kind = profile.source_kind;
             let skip = profile.skip_unsupported;
+            let removed_chains = crate::chain::removed_names(&paths, id)?;
             let can_fast_path = profile.source_checked && profile.migration_notice.is_none();
             let mut result = tokio::task::spawn_blocking(move || {
                 if singbox_compiler::detect_source_kind(&fetched.body)? != kind {
@@ -624,7 +639,7 @@ impl Orchestrator {
                     None,
                     Some(&old.compiled_json),
                 )?;
-                check_released_names(&old.compiled_json, &output.compiled_json, &settings, &pid)?;
+                check_released_names(&old.compiled_json, &output.compiled_json, &settings, &pid, &removed_chains)?;
                 let mut scoped = settings;
                 scoped.chain_proxies = scoped.effective_in_place_chains(&pid);
                 check_compiled_change(&old, &output, &scoped)?;
@@ -1312,12 +1327,23 @@ mod tests {
         let chain = disabled.profile_chains.get_mut("p1").unwrap().get_mut("US-01").unwrap();
         chain.rule.as_mut().unwrap().enabled = false;
         let reserved = |settings: &AppSettings, from: &Value, to: &Value| {
-            check_released_names(from, to, settings, "p1").is_ok()
+            check_released_names(from, to, settings, "p1", &Default::default()).is_ok()
         };
         assert!(!reserved(&disabled, &old_raw, &squatting));
         assert!(reserved(&disabled, &old_raw, &added_cdn_peer));
         assert!(reserved(&disabled, &squatting, &squatting));
         assert!(reserved(&settings, &old_raw, &squatting));
+        // Nor once it was removed without a running kernel.
+        let gone = AppSettings::default();
+        let removed = |group: &str| [(group.to_string(), "HK-01 → US-01".to_string())].into();
+        let mut joined = squatting.clone();
+        joined["outbounds"][0]["outbounds"].as_array_mut().unwrap().push(json!("HK-01 → US-01"));
+        assert!(check_released_names(&old_raw, &joined, &gone, "p1", &removed("Proxy")).is_err());
+        // Joining the group later counts too. Other groups and names do not.
+        assert!(check_released_names(&squatting, &joined, &gone, "p1", &removed("Proxy")).is_err());
+        assert!(check_released_names(&old_raw, &squatting, &gone, "p1", &removed("Proxy")).is_ok());
+        assert!(check_released_names(&old_raw, &joined, &gone, "p1", &removed("Other")).is_ok());
+        assert!(check_released_names(&old_raw, &added_cdn_peer, &gone, "p1", &removed("Proxy")).is_ok());
 
         // Dropping the isolated clone from new must be rejected.
         let mut broken = new.clone();

@@ -141,6 +141,81 @@ async fn drafts_stale_versions_cross_profile_and_restart() {
     assert!(app.get_settings().await.profile_chains.is_empty());
 }
 
+#[tokio::test]
+async fn a_chain_dropped_without_a_kernel_keeps_its_name_reserved() {
+    let (_dir, app, id) = fixture(profile(false)).await;
+    let paths = app.data.read().await.paths.clone();
+    let names = || removed_names(&paths, &id).unwrap();
+    let mut c = request(&app, &id, Action::Apply).await;
+    c.isolated = true;
+    app.change_chain(c).await.unwrap();
+    for action in [Action::Disable, Action::Remove] {
+        assert!(names().is_empty(), "a disabled rule still holds the name itself");
+        let mut c = request(&app, &id, action).await;
+        c.isolated = true;
+        app.change_chain(c).await.unwrap();
+    }
+    assert!(app.get_settings().await.profile_chains.is_empty());
+    let kept = ("AI".to_string(), "Asia → exit".to_string());
+    assert_eq!(names().into_iter().collect::<Vec<_>>(), [kept]);
+    settle_group(&paths, &id, "Video").unwrap();
+    assert_eq!(names().len(), 1);
+    settle_group(&paths, &id, "AI").unwrap();
+    assert!(names().is_empty());
+}
+
+// Why the name is kept: the kernel really does hand the old selection over.
+#[tokio::test]
+#[ignore = "requires NODAL_ROUTE_TEST_SING_BOX and local loopback sockets"]
+async fn a_stopped_kernel_remembers_a_removed_clone_until_another_node_is_chosen() {
+    let (_dir, app, id) = fixture(profile(false)).await;
+    let paths = app.data.read().await.paths.clone();
+    start(&app, &id).await;
+    let mut c = request(&app, &id, Action::Apply).await;
+    c.isolated = true;
+    app.change_chain_with(c, async |_, _, _, _, _| evidence(200)).await.unwrap();
+    app.select_proxy("AI", "Asia → exit").await.unwrap();
+    app.stop_kernel().await.unwrap();
+    let mut c = request(&app, &id, Action::Remove).await;
+    c.isolated = true;
+    app.change_chain(c).await.unwrap();
+    assert_eq!(removed_names(&paths, &id).unwrap().len(), 1);
+
+    // Write the source directly, past the refresh check.
+    let raw = paths.profile_raw_path(&id);
+    let clean = std::fs::read(&raw).unwrap();
+    let mut doc: Value = serde_json::from_slice(&clean).unwrap();
+    let outbounds = doc["outbounds"].as_array_mut().unwrap();
+    let mut squat = outbounds.iter().find(|o| o["tag"] == "exit").unwrap().clone();
+    squat["tag"] = json!("Asia → exit");
+    let group = outbounds.iter_mut().find(|o| o["tag"] == "AI").unwrap();
+    group["outbounds"].as_array_mut().unwrap().push(json!("Asia → exit"));
+    outbounds.push(squat);
+    let squatted = doc.to_string();
+    std::fs::write(&raw, &squatted).unwrap();
+    start(&app, &id).await;
+    let now = async || app.chain_preview(&id).await.unwrap().selections["AI"].clone();
+    assert_eq!(now().await, "Asia → exit");
+    app.stop_kernel().await.unwrap();
+
+    // Without that node the default is active. Selecting it again stores nothing.
+    std::fs::write(&raw, clean).unwrap();
+    start(&app, &id).await;
+    let default = now().await;
+    app.select_proxy("AI", &default).await.unwrap();
+    assert_eq!(removed_names(&paths, &id).unwrap().len(), 1);
+    let groups = app.get_proxies().await.unwrap().groups;
+    let group = groups.iter().find(|g| g.name == "AI").unwrap();
+    let other = group.all.iter().find(|n| **n != default).unwrap().clone();
+    app.select_proxy("AI", &other).await.unwrap();
+    assert!(removed_names(&paths, &id).unwrap().is_empty());
+    app.stop_kernel().await.unwrap();
+    std::fs::write(&raw, squatted).unwrap();
+    start(&app, &id).await;
+    assert_eq!(now().await, other);
+    app.stop_kernel().await.unwrap();
+}
+
 #[test]
 fn mixed_cycle_nested_owner_and_other_consumers() {
     let mut doc = profile(false);

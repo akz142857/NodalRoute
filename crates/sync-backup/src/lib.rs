@@ -505,7 +505,7 @@ fn dav_request(
         ));
     }
     let mut builder = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
+        .connect_timeout(IDLE)
         // Basic auth must never follow a redirect to another origin or scheme.
         .redirect(reqwest::redirect::Policy::none());
     // Plain-HTTP local NAS targets must never route Basic Auth through a system HTTP proxy.
@@ -537,8 +537,23 @@ fn credentials_may_travel(url: &reqwest::Url) -> bool {
     }
 }
 
-async fn send(request: reqwest::RequestBuilder) -> RouteResult<reqwest::Response> {
-    let resp = request.send().await.map_err(dav_error)?;
+/// A large backup may take minutes. Only silence means the server is gone.
+const IDLE: std::time::Duration = std::time::Duration::from_secs(15);
+/// The slowest upload still accepted, in bytes per second.
+const MIN_UPLOAD_RATE: usize = 32 * 1024;
+
+fn timed_out<T>(_: T) -> RouteError {
+    RouteError::new(FailureStage::BackupSync, "WebDAV 请求超时")
+}
+
+async fn send(
+    request: reqwest::RequestBuilder,
+    limit: std::time::Duration,
+) -> RouteResult<reqwest::Response> {
+    let resp = tokio::time::timeout(limit, request.send())
+        .await
+        .map_err(timed_out)?
+        .map_err(dav_error)?;
     if !resp.status().is_success() {
         return Err(RouteError::new(
             FailureStage::BackupSync,
@@ -554,10 +569,12 @@ async fn upload(request: reqwest::RequestBuilder, body: &impl Serialize) -> Rout
     if bytes.len() > MAX_WEBDAV_BYTES {
         return Err(size_error());
     }
+    let limit = IDLE + std::time::Duration::from_secs((bytes.len() / MIN_UPLOAD_RATE) as u64);
     send(
         request
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(bytes),
+        limit,
     )
     .await?;
     Ok(())
@@ -566,7 +583,7 @@ async fn upload(request: reqwest::RequestBuilder, body: &impl Serialize) -> Rout
 async fn download<T: serde::de::DeserializeOwned>(
     request: reqwest::RequestBuilder,
 ) -> RouteResult<T> {
-    let mut resp = send(request).await?;
+    let mut resp = send(request, IDLE).await?;
     if resp
         .content_length()
         .is_some_and(|size| size > MAX_WEBDAV_BYTES as u64)
@@ -574,7 +591,11 @@ async fn download<T: serde::de::DeserializeOwned>(
         return Err(size_error());
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(dav_error)? {
+    while let Some(chunk) = tokio::time::timeout(IDLE, resp.chunk())
+        .await
+        .map_err(timed_out)?
+        .map_err(dav_error)?
+    {
         if chunk.len() > MAX_WEBDAV_BYTES - bytes.len() {
             return Err(size_error());
         }

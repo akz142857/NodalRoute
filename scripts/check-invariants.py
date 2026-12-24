@@ -1597,6 +1597,23 @@ check("I87 offering only the newest backup hides the change in effect", history,
 check("I87 skipping undone attempts offers the change in effect", history,
       "(and (= current (ite laterUndone earlier later)) (distinct offered current))")
 
+# I88. "stored" is the name in the kernel's selection cache, "node" a refreshed
+# source node, "now" the active node. Choosing the active node stores nothing.
+release = variables("Int", "clone stored node now chosen") + variables("Bool", "removedOffline kept refreshed") + """
+(assert (= stored clone))
+(assert removedOffline)
+(define-fun after () Int (ite (= chosen now) stored chosen))
+(define-fun inherits ((name Int)) Bool (and refreshed (= node name)))
+"""
+check("I88 a refreshed node takes over a selection whose clone was removed offline", release,
+      "(inherits stored)", True)
+check("I88 keeping the name rejects that node", release,
+      "(and (= kept removedOffline) (=> kept (not (inherits clone))) (inherits stored))")
+check("I88 choosing the active node again must not release the name", release,
+      "(and (= chosen now) (distinct now clone) (inherits after))", True)
+check("I88 choosing another node replaces the stored name", release,
+      "(and (distinct chosen now) (distinct chosen clone) (= after clone))")
+
 print(f"Z3: {sum(counts.values())} queries matched expectations "
       f"({counts['sat']} SAT witnesses, {counts['unsat']} UNSAT checks)")
 

@@ -10,7 +10,7 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { api, formatError, formatRelativeTime } from "../api";
-import { tr, useLanguage } from "../interface";
+import { coreText, tr, useLanguage } from "../interface";
 import { scrubIpAddresses } from "../ipPrivacy";
 import type {
   RemoteUpgradeAssessment,
@@ -221,7 +221,7 @@ export const SelfHostedUpgradePanel: React.FC<UpgradePanelProps> = ({
                 {assessment.binary_path ?? tr("未检测")}
               </div>
               <div className="text-[10.5px] leading-relaxed text-[var(--ds-text-secondary)]">
-                {assessment.baseline_is_not_latest_note}
+                {coreText(assessment.baseline_is_not_latest_note)}
               </div>
             </div>
 
@@ -231,7 +231,7 @@ export const SelfHostedUpgradePanel: React.FC<UpgradePanelProps> = ({
                 <StatusPill tone={ready.tone}>{ready.label}</StatusPill>
               </div>
               <div className="text-[11px] text-[var(--ds-text-primary)]">
-                {assessment.impact_scope.summary}
+                {coreText(assessment.impact_scope.summary)}
               </div>
               <div className="text-[10.5px] text-[var(--ds-text-secondary)] tabular-nums">
                 {assessment.source_audited_at
@@ -260,14 +260,14 @@ export const SelfHostedUpgradePanel: React.FC<UpgradePanelProps> = ({
           <BulletCard
             icon={<ShieldAlert className="h-3.5 w-3.5 shrink-0" />}
             title={tr("阻断条件（{0}）", assessment.blockers.length)}
-            items={assessment.blockers}
+            items={assessment.blockers.map(coreText)}
             tone="danger"
           />
 
           <BulletCard
             icon={<AlertTriangle className="h-3.5 w-3.5 shrink-0" />}
             title={tr("风险与维护注意事项（{0}）", assessment.risks.length)}
-            items={assessment.risks}
+            items={assessment.risks.map(coreText)}
             tone="warning"
           />
 
@@ -275,26 +275,26 @@ export const SelfHostedUpgradePanel: React.FC<UpgradePanelProps> = ({
             <BulletCard
               icon={<ShieldCheck className="h-3.5 w-3.5 text-[var(--ds-accent)]" />}
               title={tr("升级前备份准备")}
-              items={assessment.backup_preparation}
+              items={assessment.backup_preparation.map(coreText)}
             />
             <BulletCard
               icon={<RotateCcw className="h-3.5 w-3.5 text-[var(--ds-amber)]" />}
               title={tr("回滚准备与恢复预案")}
-              items={assessment.rollback_preparation}
+              items={assessment.rollback_preparation.map(coreText)}
             />
           </div>
 
           <BulletCard
             icon={<ClipboardCheck className="h-3.5 w-3.5 text-[var(--ds-green)]" />}
             title={tr("人工变更后验证步骤")}
-            items={assessment.verification_steps}
+            items={assessment.verification_steps.map(coreText)}
             ordered
           />
 
           <BulletCard
             icon={<HelpCircle className="h-3.5 w-3.5 shrink-0 text-[var(--ds-text-secondary)]" />}
             title={tr("明确未验证项（只读评估边界）")}
-            items={assessment.unverified_items}
+            items={assessment.unverified_items.map(coreText)}
           />
         </div>
       )}

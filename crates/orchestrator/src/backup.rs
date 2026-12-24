@@ -109,9 +109,16 @@ impl Orchestrator {
         merged.extend(layers);
         {
             let g = self.data.read().await;
-            service_routing::ensure_settings_compatible(&g, &settings)?;
+            // Refuse before anything is stored. A retry must not import twice.
+            Self::check_settings(&g, &settings)?;
             service_routing::ensure_overrides_compatible(&g, &merged)?;
         }
+        let discard = |ids: &[String]| {
+            for id in ids {
+                let _ = std::fs::remove_dir_all(paths.profile_dir(id));
+                sync_backup::delete_secret(&paths.root, &format!("sub-url-{id}"));
+            }
+        };
         let mut staged_ids: Vec<String> = Vec::with_capacity(profiles.len());
         for profile in profiles {
             match Self::stage_profile(&paths, profile, merged.clone(), settings.clone()).await {
@@ -120,17 +127,24 @@ impl Orchestrator {
                     index.push(meta);
                 }
                 Err(err) => {
-                    for id in &staged_ids {
-                        let _ = std::fs::remove_dir_all(paths.profile_dir(id));
-                        sync_backup::delete_secret(&paths.root, &format!("sub-url-{id}"));
-                    }
+                    discard(&staged_ids);
                     return Err(err);
                 }
             }
         }
-        {
+        // Undo in memory and on disk if a later write fails.
+        let (profiles_before, layers_before) = {
             let mut g = self.data.write().await;
-            vault::save_json_atomic(&paths.profiles_index, &index)?;
+            let before = (g.state.profiles.clone(), g.state.overrides.clone());
+            if let Err(error) = g.save_overrides(merged) {
+                discard(&staged_ids);
+                return Err(error);
+            }
+            if let Err(error) = vault::save_json_atomic(&paths.profiles_index, &index) {
+                let _ = g.save_overrides(before.1);
+                discard(&staged_ids);
+                return Err(error);
+            }
             g.config_revision += 1;
             g.state.profiles = index;
             if g.state.active_profile_id.is_none() {
@@ -139,9 +153,33 @@ impl Orchestrator {
                 g.snapshot.active_profile_id = active;
             }
             self.publish_locked(&mut g);
-            g.save_overrides(merged)?;
+            before
+        };
+        let bypass_changed = match self.commit_settings_locked(settings).await {
+            Ok((_, changed)) => changed,
+            Err(error) => {
+                let mut g = self.data.write().await;
+                // Files go only once nothing on disk refers to them.
+                if vault::save_json_atomic(&paths.profiles_index, &profiles_before).is_ok() {
+                    g.state.active_profile_id = g
+                        .state
+                        .active_profile_id
+                        .take()
+                        .filter(|id| profiles_before.iter().any(|p| &p.id == id));
+                    g.snapshot.active_profile_id = g.state.active_profile_id.clone();
+                    g.state.profiles = profiles_before;
+                    let _ = g.save_overrides(layers_before);
+                    discard(&staged_ids);
+                }
+                self.publish_locked(&mut g);
+                return Err(error);
+            }
+        };
+        // The restore is complete here. A failed bypass update is reported in
+        // the snapshot and must not read as a failed restore.
+        if bypass_changed {
+            let _ = self.reconcile_active_system_proxy_bypass().await;
         }
-        self.update_settings_locked(settings).await?;
         Ok(counts)
     }
 }
@@ -201,6 +239,36 @@ mod tests {
         imported.settings["auto_start_kernel"] = json!(true);
         app.restore_bundle(imported).await.unwrap();
         assert!(!app.get_settings().await.resume_traffic_on_launch);
+    }
+
+    #[tokio::test]
+    async fn a_refused_restore_leaves_nothing_behind() {
+        for fault in ["port", "settings_file"] {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = VaultPaths::from_root(dir.path().to_owned()).unwrap();
+            let app = Orchestrator::open_with_paths(paths.clone()).unwrap();
+            let mut bad = bundle();
+            if fault == "port" {
+                bad.settings["mixed_port"] = json!(0);
+            } else {
+                // The settings are valid but cannot be written.
+                let _ = std::fs::remove_file(&paths.settings_file);
+                std::fs::create_dir(&paths.settings_file).unwrap();
+            }
+            assert!(app.restore_bundle(bad).await.is_err(), "{fault}");
+            {
+                let g = app.data.read().await;
+                assert!(g.state.profiles.is_empty() && g.state.overrides.is_empty(), "{fault}");
+                assert!(g.state.active_profile_id.is_none(), "{fault}");
+            }
+            assert_eq!(std::fs::read_dir(&paths.profiles_dir).unwrap().count(), 0, "{fault}");
+            if fault == "settings_file" {
+                std::fs::remove_dir(&paths.settings_file).unwrap();
+            }
+            assert_eq!(app.restore_bundle(bundle()).await.unwrap(), (2, 1));
+            let app = Orchestrator::open_with_paths(paths).unwrap();
+            assert_eq!(app.data.read().await.state.profiles.len(), 2, "{fault}");
+        }
     }
 
     #[tokio::test]

@@ -1322,15 +1322,15 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
                                       className={`rounded-lg border px-3 py-2 text-[11.5px] ${severityStyle(f.severity)}`}
                                     >
                                       <div className="flex items-center justify-between gap-2 font-medium">
-                                        <span>{f.title}</span>
+                                        <span>{coreText(f.title)}</span>
                                         <span className="mono text-[10px] uppercase opacity-80">{f.category}</span>
                                       </div>
                                       <div className="mt-0.5 text-[11px] text-[var(--ds-text-primary)]/85">
-                                        {f.detail}
+                                        {coreText(f.detail)}
                                       </div>
                                       {f.remediation && (
                                         <div className="mt-1 text-[11px] text-[var(--ds-text-secondary)]">
-                                          {f.remediation}
+                                          {coreText(f.remediation)}
                                         </div>
                                       )}
                                     </div>

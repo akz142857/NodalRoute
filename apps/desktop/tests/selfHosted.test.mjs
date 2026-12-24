@@ -629,35 +629,39 @@ test("rollback follow-up releases the wait without confirming a different backup
   }
 });
 
-test("every maintenance message the core can compose has an English version", () => {
-  const read = (file) => readFileSync(new URL(`../../../crates/orchestrator/src/self_hosted/${file}`, import.meta.url), "utf8");
-  const part = (file, from, to) => {
-    const text = read(file);
-    const start = text.indexOf(from);
-    const end = text.indexOf(to, start);
-    assert.ok(start >= 0 && end > start, `${file}: ${from}`);
-    return text.slice(start, end);
-  };
-  const source = [
-    part("audit.rs", "fn check_cert_paths_safe", "\n}\n"),
-    part("audit.rs", "fn evaluate_hardening_eligibility", "let plan_id = format!"),
-    part("mod.rs", "pub async fn apply_self_hosted_cert_pin", "pub async fn revoke_self_hosted_cert_pin"),
-    part("mod.rs", "pub async fn preview_self_hosted_hardening", "async fn monitor_lock_for"),
-    part("maintenance.rs", "", "#[cfg(test)]"),
-  ].join("\n").replace(/^\s*\/\/.*$/gm, "");
+test("every self-hosted message the core can compose has an English version", () => {
+  const dir = new URL("../../../crates/orchestrator/src/self_hosted/", import.meta.url);
+  const source = ["audit", "diagnose", "guardian", "maintenance", "mod", "monitor", "patrol", "ssh", "upgrade_plan"]
+    .map((name) => readFileSync(new URL(`${name}.rs`, dir), "utf8").split(/#\[cfg\(test\)\]\s*mod \w+ \{/)[0])
+    .join("\n")
+    .replace(/^\s*\/\/.*$/gm, "");
+  const fragments = ["已保存", "已撤销", "、", "；", " · 同机共 {} 个入站"];
   const messages = [...source.matchAll(/"((?:[^"\\]|\\.)*)"/g)]
     .map((m) => m[1])
-    .filter((text) => /[\u4e00-\u9fff]/.test(text) && !["已保存", "已撤销", "、"].includes(text));
-  assert.ok(messages.length > 70);
+    .filter((text) => /[\u4e00-\u9fff]/.test(text) && !fragments.includes(text) && !text.includes("{change}"));
+  assert.ok(messages.length > 380);
   for (const change of ["已保存", "已撤销"])
     messages.push(`指纹${change}，但自动重载运行内核失败（{}）；重启内核后将生效。`, `指纹${change}；当前由 TUN 接管流量，请重新开启 TUN 使更改生效。`);
-  for (const message of messages) {
-    const sample = message.replace(/\{\w*\}/g, "value-1");
+  const missing = messages.filter((message) => {
+    const sample = message.replace(/\{[^{}]*\}/g, "value-1");
     const text = translateCore(sample);
-    assert.ok(text && !/[\u4e00-\u9fff]/.test(text), message);
-    assert.equal(text.split("value-1").length, sample.split("value-1").length, message);
-  }
+    return !text || /[\u4e00-\u9fff]/.test(text) || text.split("value-1").length !== sample.split("value-1").length;
+  });
+  assert.deepEqual(missing, []);
   assert.ok(Object.values(coreEnglish).every((text) => !/[\u4e00-\u9fff]/.test(text)));
+});
+
+test("lists, labels and nested values inside a message are translated too", () => {
+  assert.equal(
+    translateCore("服务器侧直连 api.example.com（HTTP 401 未经授权（需认证））、www.example.com（可达） 均正常响应（2xx/3xx 或 401 需认证），未见服务器出口阻断。"),
+    "The server gets normal responses from api.example.com (HTTP 401 unauthorized (sign-in required)), www.example.com (reachable) (2xx/3xx, or 401 needing sign-in). Its exit does not look blocked.",
+  );
+  assert.equal(
+    translateCore("目标入站端口未监听或未匹配（入站端口 443（hysteria2）当前未监听）；服务器资源负载过高（内存 95.0% · 1m 负载 8.00 · CPU 97.0%）"),
+    "The inbound port is not listening or not configured (Inbound port 443 (hysteria2) is not listening); The server is overloaded (Memory 95.0% · 1m load 8.00 · CPU 97.0%)",
+  );
+  assert.equal(translateCore("hysteria2 :443 (udp) · 同机共 2 个入站"), "hysteria2 :443 (udp) · 2 inbounds on this server");
+  assert.equal(translateCore("我的节点（备用）"), null);
 });
 
 test("joined maintenance messages translate whole and keep inserted names", () => {

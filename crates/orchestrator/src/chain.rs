@@ -720,6 +720,50 @@ async fn verify(
     .await
 }
 
+pub(crate) fn clone_name(transit: &str, landing: &str) -> String {
+    format!("{transit} → {landing}")
+}
+
+fn removed_file(paths: &VaultPaths, profile: &str) -> std::path::PathBuf {
+    paths.profile_dir(profile).join("removed-chains.json")
+}
+
+/// Clones dropped while no kernel could store a replacement, as the group whose
+/// stored selection may still point at one and the clone's name.
+pub(crate) fn removed_names(
+    paths: &VaultPaths,
+    profile: &str,
+) -> RouteResult<std::collections::BTreeSet<(String, String)>> {
+    vault::load_json_or_default(&removed_file(paths, profile))
+}
+
+/// The kernel stored another selection for this group, replacing any old name.
+pub(crate) fn settle_group(paths: &VaultPaths, profile: &str, group: &str) -> RouteResult<()> {
+    let mut names = removed_names(paths, profile)?;
+    let count = names.len();
+    names.retain(|(owner, _)| owner != group);
+    if names.len() != count {
+        vault::save_json_atomic(&removed_file(paths, profile), &names)?;
+    }
+    Ok(())
+}
+
+/// The clone name a change gives up, if the kernel may still remember it.
+fn abandoned(
+    before: Option<&ScopedChain>,
+    after: Option<&ScopedChain>,
+    live: bool,
+) -> Option<(String, String)> {
+    let key = |c: &ScopedChain| {
+        let rule = c.rule.as_ref().filter(|_| c.isolated)?;
+        Some((c.group.clone(), clone_name(&rule.transit_tag, &rule.landing_tag)))
+    };
+    let enabled = before?.rule.as_ref()?.enabled;
+    let name = key(before?)?;
+    // A running kernel replaces the selection of an enabled clone by itself.
+    ((!live || !enabled) && after.and_then(key).as_ref() != Some(&name)).then_some(name)
+}
+
 async fn verify_pair(
     api: &ClashApiClient,
     port: u16,
@@ -1053,6 +1097,17 @@ impl Orchestrator {
             }
             Ok::<_, RouteError>(())
         };
+        // Record before committing. A name kept needlessly only delays a refresh
+        // that would reuse it.
+        let live = api.is_some();
+        let keep_name = || {
+            if let Some(entry) = abandoned(r.before.as_ref(), r.after.as_ref(), live) {
+                let mut names = removed_names(&paths, &r.profile)?;
+                names.insert(entry);
+                vault::save_json_atomic(&removed_file(&paths, &r.profile), &names)?;
+            }
+            Ok::<_, RouteError>(())
+        };
         let Some(api) = api else {
             // No controller to select against. Validate the actual compiled graph,
             // but never queue a selection or restart a privileged TUN process.
@@ -1084,6 +1139,7 @@ impl Orchestrator {
             })
             .await
             .map_err(|_| stale())??;
+            keep_name()?;
             self.data.write().await.edit_settings(|s| reload.stage(s))?;
             clear_draft()?;
             return Ok(self
@@ -1126,6 +1182,7 @@ impl Orchestrator {
             }
             return Err(stale());
         }
+        keep_name()?;
         vault::save_json_atomic(&file, r)?;
         if let Some((group, _)) = released
             && let Some(next) = settled.get(group)

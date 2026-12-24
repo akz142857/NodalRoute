@@ -17,7 +17,7 @@ import {
   Stethoscope,
 } from "lucide-react";
 import { api, formatError, formatRelativeTime } from "../api";
-import { tr, useLanguage } from "../interface";
+import { coreText, tr, useLanguage } from "../interface";
 import { scrubIpAddresses } from "../ipPrivacy";
 import {
   formatByteRate,
@@ -626,7 +626,7 @@ export const SelfHostedMonitorPanel: React.FC<MonitorPanelProps> = ({
             </div>
             {conn.udp_metric_note && (
               <div className="text-[10.5px] text-[var(--ds-text-secondary)]">
-                {conn.udp_metric_note}
+                {coreText(conn.udp_metric_note)}
               </div>
             )}
           </div>
@@ -634,7 +634,7 @@ export const SelfHostedMonitorPanel: React.FC<MonitorPanelProps> = ({
           {sample.notes.length > 0 && (
             <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-[var(--ds-text-secondary)]">
               {sample.notes.map((n, i) => (
-                <li key={i}>{n}</li>
+                <li key={i}>{coreText(n)}</li>
               ))}
             </ul>
           )}
@@ -727,7 +727,7 @@ const ServiceDiagnosisCard: React.FC<{
   hideIp: boolean;
   onNotify: (msg: string) => void;
 }> = ({ svc, language, hideIp, onNotify }) => {
-  const scrub = (text: string) => scrubIpAddresses(text, hideIp);
+  const scrub = (text: string) => scrubIpAddresses(coreText(text), hideIp);
   const meta = verdictMeta(svc.verdict);
   const openOfficial = (id: string) => {
     void api.openServiceStatus(id).catch((e) => onNotify(formatError(e)));
@@ -769,7 +769,7 @@ const ServiceDiagnosisCard: React.FC<{
             </span>
           </div>
           <div className="text-[11px] text-[var(--ds-text-secondary)] break-words">
-            {svc.official.description}
+            {coreText(svc.official.description)}
           </div>
           {svc.official.active_incidents.length > 0 && (
             <div className="text-[10.5px] text-[var(--ds-amber)] break-words">
@@ -778,7 +778,7 @@ const ServiceDiagnosisCard: React.FC<{
           )}
           {svc.official.coverage_note && (
             <div className="text-[10.5px] text-[var(--ds-text-secondary)]/90">
-              {svc.official.coverage_note}
+              {coreText(svc.official.coverage_note)}
             </div>
           )}
           <div className="flex flex-wrap gap-2 pt-0.5">
@@ -834,7 +834,7 @@ const ServiceDiagnosisCard: React.FC<{
           </div>
           {svc.local_probe.observed_chain.length > 0 && (
             <div className="mono text-[10.5px] text-[var(--ds-text-secondary)] break-words">
-              {tr("观察链路")}：{scrub(svc.local_probe.observed_chain.join(" → "))}
+              {tr("观察链路")}：{scrubIpAddresses(svc.local_probe.observed_chain.join(" → "), hideIp)}
             </div>
           )}
           <div className="text-[10.5px] text-[var(--ds-text-secondary)]">
@@ -1019,7 +1019,7 @@ export const SelfHostedLlmDiagnosisPanel: React.FC<DiagnosisPanelProps> = ({
                 </>
               ) : (
                 <div className="text-[var(--ds-amber)] break-words">
-                  {tr("SSH 不可达")}：{scrubIpAddresses(report.server.ssh_error ?? tr("未知"), hideIp)}
+                  {tr("SSH 不可达")}：{scrubIpAddresses(coreText(report.server.ssh_error ?? tr("未知")), hideIp)}
                 </div>
               )}
             </div>

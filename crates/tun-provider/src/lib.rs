@@ -423,6 +423,41 @@ impl LaunchdTunProvider {
         Ok(format!("{:x}", hash.finalize()))
     }
 
+    /// Root runs a copy from its own directory. A kernel that loads libraries
+    /// stored next to it cannot start there, so try a copy before the prompt
+    /// and before anything running is replaced.
+    fn check_relocatable(singbox_bin: &Path) -> RouteResult<()> {
+        static CHECKED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        let digest = Self::file_digest(singbox_bin)?;
+        if CHECKED.lock().is_ok_and(|seen| seen.contains(&digest)) {
+            return Ok(());
+        }
+        let io = |e: std::io::Error| {
+            RouteError::new(FailureStage::TunStart, "无法读取 TUN 启动文件。").with_detail(e.to_string())
+        };
+        let dir = std::env::temp_dir().join(format!("nr-core-{}", uuid::Uuid::new_v4()));
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(&dir).map_err(io)?;
+        }
+        let copy = dir.join("sing-box");
+        let out = std::fs::copy(singbox_bin, &copy)
+            .and_then(|_| Command::new(&copy).arg("version").current_dir(&dir).output());
+        let _ = std::fs::remove_dir_all(&dir);
+        let out = out.map_err(io)?;
+        if !out.status.success() {
+            return Err(RouteError::new(
+                FailureStage::TunStart,
+                "所选内核离开原目录后无法运行，不能用于 TUN。请改用内置内核或独立的内核文件。",
+            )
+            .with_detail(String::from_utf8_lossy(&out.stderr).chars().take(300).collect::<String>()));
+        }
+        if let Ok(mut seen) = CHECKED.lock() {
+            seen.push(digest);
+        }
+        Ok(())
+    }
+
     /// The authorization dialog can stay open for minutes while the staged
     /// files sit in user-writable storage. Whatever was there before the
     /// prompt is what root may start, for ordinary and service launches alike.
@@ -481,6 +516,7 @@ impl LaunchdTunProvider {
         work_dir: &Path,
         pins: Option<(&str, &str)>,
     ) -> RouteResult<TunState> {
+        Self::check_relocatable(singbox_bin)?;
         let (staged, plist_digest) = Self::stage_plist_in_private_dir(
             singbox_bin,
             config_path,
@@ -751,6 +787,25 @@ mod tests {
             assert!(!root.join("sing-box.new").exists() && !root.join("config.json.new").exists());
             std::fs::remove_file(staged).unwrap();
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_kernel_that_needs_its_own_directory_is_refused_before_the_prompt() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("nr-dep-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("libdep"), "").unwrap();
+        let kernel = |name: &str, body: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let bound = kernel("bound", r#"[ -f "$(dirname "$0")/libdep" ]"#);
+        assert!(Command::new(&bound).status().unwrap().success());
+        assert!(LaunchdTunProvider::check_relocatable(&bound).is_err());
+        LaunchdTunProvider::check_relocatable(&kernel("alone", "exit 0")).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 

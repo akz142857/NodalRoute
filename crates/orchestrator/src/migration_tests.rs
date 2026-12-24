@@ -153,6 +153,31 @@ async fn restart_restores_all_private_files_after_interrupted_write() {
 }
 
 #[tokio::test]
+async fn a_second_process_cannot_undo_or_overwrite_the_running_desktop() {
+    let (_temp, paths, app) = setup();
+    let id = app.import_profile_text("fixture".into(), NODE.into(), None).await.unwrap().id;
+    let raw = paths.profile_raw_path(&id);
+    let before = fs::read(&raw).unwrap();
+    let desktop = vault::lock_desktop(&paths).unwrap();
+    vault::begin_refresh(&paths, &id).unwrap();
+    vault::write_bytes_atomic(&raw, b"half of a refresh").unwrap();
+
+    let (reader, lock) = Orchestrator::open_beside_desktop(paths.clone(), false).unwrap();
+    assert!(lock.is_none());
+    assert_eq!(reader.list_profiles().await.len(), 1);
+    assert!(Orchestrator::open_beside_desktop(paths.clone(), true).is_err());
+    assert_eq!(fs::read(&raw).unwrap(), b"half of a refresh");
+
+    // After the desktop is gone, the next writer finishes the recovery.
+    drop(desktop);
+    let (_app, lock) = Orchestrator::open_beside_desktop(paths.clone(), true).unwrap();
+    assert_eq!(fs::read(&raw).unwrap(), before);
+    assert!(vault::lock_desktop(&paths).is_err());
+    drop(lock);
+    assert!(vault::lock_desktop(&paths).is_ok());
+}
+
+#[tokio::test]
 async fn restored_and_downgraded_sources_require_local_consent() {
     let (_temp, paths, app) = setup();
     let bundle = sync_backup::BackupBundle {

@@ -335,8 +335,30 @@ impl Orchestrator {
         Self::open_with_paths(paths)
     }
 
+    /// Open the vault from a process other than the desktop application.
+    ///
+    /// Commands that only read never touch an unfinished subscription refresh:
+    /// it may belong to a running desktop, and undoing it would mix old and new
+    /// files. Commands that write need the vault to themselves, because the
+    /// desktop would overwrite their changes from memory. Keep the returned
+    /// lock until the command has finished.
+    pub fn open_beside_desktop(
+        paths: VaultPaths,
+        writes: bool,
+    ) -> RouteResult<(Self, Option<std::fs::File>)> {
+        if !writes {
+            return Ok((Self::open_recovered(paths)?, None));
+        }
+        let lock = vault::lock_desktop(&paths)?;
+        Ok((Self::open_with_paths(paths)?, Some(lock)))
+    }
+
     pub fn open_with_paths(paths: VaultPaths) -> RouteResult<Self> {
         vault::recover_refresh(&paths)?;
+        Self::open_recovered(paths)
+    }
+
+    fn open_recovered(paths: VaultPaths) -> RouteResult<Self> {
         let mut profiles: Vec<ProfileMeta> = vault::load_json_or_default(&paths.profiles_index)?;
         let mut ids = std::collections::HashSet::new();
         for profile in &mut profiles {
@@ -1726,16 +1748,25 @@ impl Orchestrator {
 
         let pid_owned = profile_id.to_string();
         let raw_clone = raw_content.clone();
+        let paths_clone = paths.clone();
         let compiled = tokio::task::spawn_blocking(move || {
-            singbox_compiler::compile_profile(
-                &pid_owned,
-                &raw_clone,
-                source_kind,
-                &overrides,
-                &settings,
-                None,
-                None,
-            )
+            let compile = |raw: &str, kind| {
+                singbox_compiler::compile_profile(
+                    &pid_owned, raw, kind, &overrides, &settings, None, None,
+                )
+            };
+            let new = compile(&raw_clone, source_kind)?;
+            // The kernel may still remember a dropped chain under this name (I88).
+            let removed = chain::removed_names(&paths_clone, &pid_owned)?;
+            if !removed.is_empty() || settings.profile_chains.contains_key(&pid_owned) {
+                // Without a readable previous source every node counts as new.
+                let old = std::fs::read_to_string(paths_clone.profile_raw_path(&pid_owned))
+                    .ok()
+                    .and_then(|raw| compile(&raw, old_kind).ok())
+                    .map_or(Value::Null, |out| out.compiled_json);
+                refresh::check_released_names(&old, &new.compiled_json, &settings, &pid_owned, &removed)?;
+            }
+            Ok::<_, RouteError>(new)
         })
         .await
         .map_err(|e| RouteError::new(FailureStage::CompileOverride, e.to_string()))??;

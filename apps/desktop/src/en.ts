@@ -1451,6 +1451,8 @@ export const english = {
   "内置 sing-box · {0}": "Bundled sing-box · {0}",
   "内置内核缺失或未通过校验，请重新安装应用或选择其他内核": "The bundled core is missing or failed verification. Reinstall NodalRoute or choose another core.",
   "下载期间已切换内核，已取消自动激活": "The selected core changed during download. Automatic activation was cancelled.",
+  "后台更新已下载的官方内核，保留旧版以便回退。内置内核随应用更新，不会切换自定义内核。": "Update downloaded official cores in the background and keep the previous version for rollback. The bundled core updates with the app. Custom cores stay selected.",
+  "当前内核可能无法识别应用，按应用设置的代理、直连和阻断规则可能不生效。请切换到内置内核。": "This core may not identify apps, so per-app proxy, direct and block rules may not apply. Switch to the bundled core.",
   "后台更新内置或已下载的官方内核，保留旧版以便回退。不会切换自定义内核。": "Update bundled or downloaded cores in the background and keep the previous version for rollback. Custom cores stay selected.",
   "已安装的版本": "Installed Versions",
   "注册、移除与切换版本会直接生效。已运行的内核将在下次启动时使用所选版本。": "Changes take effect immediately. A running core will use the selected version on its next start.",

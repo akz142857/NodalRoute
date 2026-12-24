@@ -2,13 +2,14 @@
 use super::*;
 use singbox_manager::kernel_registry::KERNEL_FILENAME;
 
+/// Official macOS builds started by an application cannot see which process owns
+/// a connection, so rules per application stop matching without an error. The
+/// bundled build fixes this and is updated together with the application.
 pub(super) fn auto_update_allowed(state: &VaultState) -> bool {
     state.settings.auto_update_kernel
         && state.kernels.first().is_none_or(|k| {
-            matches!(
-                k.source,
-                KernelSource::ManagedDownload | KernelSource::Bundled
-            )
+            k.source == KernelSource::ManagedDownload
+                || (k.source == KernelSource::Bundled && !cfg!(target_os = "macos"))
         })
 }
 
@@ -175,7 +176,10 @@ mod tests {
 
         let app = Orchestrator::open_with_paths(vault.clone()).unwrap();
         app.data.write().await.commit_kernels(first).unwrap();
-        assert!(auto_update_allowed(&app.data.read().await.state));
+        assert_eq!(
+            auto_update_allowed(&app.data.read().await.state),
+            !cfg!(target_os = "macos")
+        );
         let custom = fixture(&tmp.path().join("custom"), "1.2.0");
         let local = app
             .register_kernel(
@@ -213,6 +217,8 @@ mod tests {
         fixture(&cores, "1.3.0");
         let managed = discover(&cores, vec![], Some(&exe)).unwrap();
         assert_eq!(managed[0].source, KernelSource::ManagedDownload);
+        let state = VaultState { kernels: managed.clone(), ..Default::default() };
+        assert!(auto_update_allowed(&state));
         assert_eq!(managed[1].source, KernelSource::Bundled);
         fixture(&bin, "1.4.0");
         let updated = discover(&cores, managed, Some(&exe)).unwrap();

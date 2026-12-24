@@ -1614,6 +1614,44 @@ check("I88 choosing the active node again must not release the name", release,
 check("I88 choosing another node replaces the stored name", release,
       "(and (distinct chosen now) (distinct chosen clone) (= after clone))")
 
+# I89. The kernel compares the exact file name of the executable. "shown" is the
+# name offered for a rule, "merged" says two names were treated as one.
+process_rule = variables("String", "file shown other") + variables("Bool", "merged") + """
+(assert (> (str.len file) 9))
+(assert (distinct file other))
+(define-fun rules ((name String)) Bool (= name shown))
+"""
+check("I89 a shortened name creates a rule that never matches", process_rule,
+      "(and (= shown (str.substr file 0 9)) (not (rules file)))", True)
+check("I89 the executable's own name always matches", process_rule,
+      "(and (= shown file) (not (rules file)))")
+check("I89 merging names that differ only in case drops one of them", process_rule,
+      "(and merged (= shown file) (not (rules other)))", True)
+
+# I90. "running" is a desktop holding the vault, "pending" its unfinished refresh.
+second_process = variables("Bool", "running pending writes") + """
+(define-fun recovers ((always Bool)) Bool (and pending (or always (and writes (not running)))))
+(define-fun accepted () Bool (or (not writes) (not running)))
+"""
+check("I90 any command used to undo the refresh of a running desktop", second_process,
+      "(and running (recovers true))", True)
+check("I90 a second process leaves a running desktop's refresh alone", second_process,
+      "(and running (recovers false))")
+check("I90 a writer is refused while the desktop could overwrite it", second_process,
+      "(and running writes accepted)")
+check("I90 recovery still happens once the desktop is gone", second_process,
+      "(and (not running) writes pending (recovers false))", True)
+
+# I91. Days are numbered. The local date can go back by one when travelling west.
+ledger_day = variables("Int", "recorded today") + """
+(assert (<= (- recorded today) 1))
+(assert (>= recorded today))
+"""
+check("I91 dropping every later day loses the day just recorded", ledger_day,
+      "(not (<= recorded today))", True)
+check("I91 keeping one day ahead preserves it", ledger_day,
+      "(not (<= recorded (+ today 1)))")
+
 print(f"Z3: {sum(counts.values())} queries matched expectations "
       f"({counts['sat']} SAT witnesses, {counts['unsat']} UNSAT checks)")
 

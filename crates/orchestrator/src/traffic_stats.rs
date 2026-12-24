@@ -1702,16 +1702,25 @@ fn ingest_at(
     }
 }
 
+/// A clock reset at startup, before network time arrives, is not a real date.
+const EARLIEST_CLOCK: i32 = 2025;
+
 /// Drops invalid/non-canonical/future clock-skew keys and purges all data older than
 /// `MAX_DAILY_RETENTION` (30 days) from daily, monthly, and total ledgers (Invariant T5).
 fn compact_ledger(ledger: &mut PersistedTrafficLedger, today: NaiveDate) -> bool {
     let mut changed = false;
+    if chrono::Datelike::year(&today) < EARLIEST_CLOCK {
+        return false;
+    }
 
+    // Travelling west can turn the local date back by one day. That day's
+    // record stays hidden until the date comes round again.
+    let latest = today + chrono::Duration::days(1);
     let orig_daily = ledger.daily.len();
     ledger.daily.retain(|date, _| {
         date.len() == 10
             && NaiveDate::parse_from_str(date, "%Y-%m-%d")
-                .is_ok_and(|d| d <= today && d.format("%Y-%m-%d").to_string() == *date)
+                .is_ok_and(|d| d <= latest && d.format("%Y-%m-%d").to_string() == *date)
     });
     changed |= ledger.daily.len() != orig_daily;
 
@@ -1719,7 +1728,8 @@ fn compact_ledger(ledger: &mut PersistedTrafficLedger, today: NaiveDate) -> bool
     let before_expiry = ledger.daily.len();
     ledger.daily.retain(|k, _| k.as_str() >= cutoff.as_str());
     changed |= ledger.daily.len() != before_expiry;
-    while ledger.daily.len() > MAX_DAILY_RETENTION {
+    let ahead = usize::from(ledger.daily.contains_key(&fmt_day(latest, 0)));
+    while ledger.daily.len() > MAX_DAILY_RETENTION + ahead {
         ledger.daily.pop_first();
         changed = true;
     }
@@ -1738,7 +1748,7 @@ fn compact_ledger(ledger: &mut PersistedTrafficLedger, today: NaiveDate) -> bool
         changed |= bucket.apps.named.len() != before;
         changed |= bucket.apps.cap_all_breakdowns();
         // Hourly activity is only ever rendered for today; prune dead past-day hourly maps.
-        if date != &today_str {
+        if date < &today_str {
             changed |= bucket.apps.clear_hourly();
             if !bucket.unattributed_hourly.is_empty() {
                 bucket.unattributed_hourly.clear();
@@ -1762,7 +1772,7 @@ fn compact_ledger(ledger: &mut PersistedTrafficLedger, today: NaiveDate) -> bool
     }
 
     let mut totals_30d = TrafficTotals::default();
-    for bucket in ledger.daily.values() {
+    for (_, bucket) in ledger.daily.range(..=today_str) {
         totals_30d.upload = totals_30d.upload.saturating_add(bucket.upload);
         totals_30d.download = totals_30d.download.saturating_add(bucket.download);
     }
@@ -3827,6 +3837,22 @@ mod tests {
                 download: 20_600
             }
         );
+    }
+
+    #[test]
+    fn t5_a_date_that_moves_back_keeps_the_recorded_day() {
+        let day = |d| NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+        let bucket = |upload| Arc::new(StoredDailyBucket { upload, ..Default::default() });
+        let mut ledger = PersistedTrafficLedger::default();
+        ledger.daily.insert("2026-12-23".into(), bucket(5));
+        ledger.daily.insert("2026-12-24".into(), bucket(7));
+        compact_ledger(&mut ledger, day(23));
+        assert_eq!(ledger.lifetime.upload, 5);
+        // Resetting the clock to its factory date must not expire everything.
+        assert!(!compact_ledger(&mut ledger, NaiveDate::from_ymd_opt(2001, 1, 1).unwrap()));
+        compact_ledger(&mut ledger, day(24));
+        assert_eq!(ledger.daily["2026-12-24"].upload, 7);
+        assert_eq!(ledger.lifetime.upload, 12);
     }
 
     #[test]

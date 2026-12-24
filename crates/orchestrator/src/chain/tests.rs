@@ -158,6 +158,19 @@ async fn a_chain_dropped_without_a_kernel_keeps_its_name_reserved() {
     assert!(app.get_settings().await.profile_chains.is_empty());
     let kept = ("AI".to_string(), "Asia → exit".to_string());
     assert_eq!(names().into_iter().collect::<Vec<_>>(), [kept]);
+    // Editing the source by hand cannot take the name either.
+    let raw = std::fs::read_to_string(paths.profile_raw_path(&id)).unwrap();
+    let mut doc: Value = serde_json::from_str(&raw).unwrap();
+    let outbounds = doc["outbounds"].as_array_mut().unwrap();
+    let mut squat = outbounds.iter().find(|o| o["tag"] == "exit").unwrap().clone();
+    squat["tag"] = json!("Asia → exit");
+    outbounds.push(squat);
+    let group = outbounds.iter_mut().find(|o| o["tag"] == "AI").unwrap();
+    group["outbounds"].as_array_mut().unwrap().push(json!("Asia → exit"));
+    let error = app.save_profile_raw(&id, doc.to_string()).await.unwrap_err();
+    assert!(error.message.contains("同名"), "{error:?}");
+    assert_eq!(std::fs::read_to_string(paths.profile_raw_path(&id)).unwrap(), raw);
+    app.save_profile_raw(&id, raw).await.unwrap();
     settle_group(&paths, &id, "Video").unwrap();
     assert_eq!(names().len(), 1);
     settle_group(&paths, &id, "AI").unwrap();

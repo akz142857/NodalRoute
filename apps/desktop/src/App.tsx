@@ -1125,6 +1125,7 @@ export default function App() {
                   <LocalNetworkPage
                     onFlushDns={requestDnsFlush}
                     tunActive={snapshot.tun.status !== "disabled"}
+                    bundledKernel={(kernels.find(k => k.id === snapshot.active_kernel_id)?.source ?? "bundled") === "bundled"}
                     hideIp={hideIp}
                     initialTab={localTabReq}
                     navNonce={localNavNonce}

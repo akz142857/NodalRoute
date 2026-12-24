@@ -6,16 +6,40 @@ use core_model::{FailureStage, ProcessNetSummary, RouteError, RouteResult, Socke
 
 pub fn inspect_local_sockets() -> SocketsSnapshot {
     let out = Command::new("lsof")
-        .args(["-nP", "-i"])
+        .args(["+c", "0", "-nP", "-i"])
         .output()
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
         .unwrap_or_default();
 
-    parse_lsof_output(&out)
+    parse_with_names(&out, executable_name)
+}
+
+/// The file name of the running executable. Application rules compare exactly
+/// this name, including case; lsof reports a shortened one.
+#[cfg(target_os = "macos")]
+fn executable_name(pid: u32) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+    let pid = i32::try_from(pid).ok().filter(|p| *p > 0)?;
+    let mut bytes = [0u8; 4096];
+    // SAFETY: bytes is writable for the size supplied.
+    let len = unsafe { libc::proc_pidpath(pid, bytes.as_mut_ptr().cast(), bytes.len() as u32) };
+    let path = bytes.get(..usize::try_from(len).ok()?)?;
+    let name = std::path::Path::new(std::ffi::OsStr::from_bytes(path)).file_name()?;
+    Some(name.to_string_lossy().into_owned())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn executable_name(_: u32) -> Option<String> {
+    None
 }
 
 pub fn parse_lsof_output(text: &str) -> SocketsSnapshot {
+    parse_with_names(text, |_| None)
+}
+
+fn parse_with_names(text: &str, resolve: impl Fn(u32) -> Option<String>) -> SocketsSnapshot {
+    let mut names = BTreeMap::new();
     let mut listening = Vec::new();
     let mut outbound = Vec::new();
     let mut seen_listen = BTreeSet::new();
@@ -26,10 +50,14 @@ pub fn parse_lsof_output(text: &str) -> SocketsSnapshot {
         if cols.len() < 9 {
             continue;
         }
-        let process_name = cols[0].replace("\\x20", " ");
         let Ok(pid) = cols[1].parse::<u32>() else {
             continue;
         };
+        let process_name = names
+            .entry(pid)
+            .or_insert_with(|| resolve(pid))
+            .clone()
+            .unwrap_or_else(|| cols[0].replace("\\x20", " "));
         let user = cols[2].to_string();
         let protocol = cols[7].to_string(); // TCP / UDP
 
@@ -207,12 +235,12 @@ fn classify_exposed_port_risk(port: u16, proc_name: &str) -> Option<String> {
 /// Formal Invariant I7: Strictly refuses PID <= 1, NodalRoute's own PID, and any protected
 /// managed child PID (active `sing-box` kernel or TUN daemon).
 #[cfg(windows)]
-pub fn kill_local_process(_: u32, _: &[u32]) -> RouteResult<()> {
+pub fn kill_local_process(_: u32, _: &str, _: &[u32]) -> RouteResult<()> {
     Err(RouteError::new(FailureStage::NetProbe, "Process termination is unavailable on Windows"))
 }
 
 #[cfg(unix)]
-pub fn kill_local_process(pid: u32, protected_pids: &[u32]) -> RouteResult<()> {
+pub fn kill_local_process(pid: u32, expected: &str, protected_pids: &[u32]) -> RouteResult<()> {
     let self_pid = std::process::id();
     if pid <= 1 || pid == self_pid || protected_pids.contains(&pid) {
         return Err(RouteError::new(
@@ -222,6 +250,13 @@ pub fn kill_local_process(pid: u32, protected_pids: &[u32]) -> RouteResult<()> {
     }
     let raw_pid = i32::try_from(pid)
         .map_err(|_| RouteError::new(FailureStage::NetProbe, "PID 超出系统进程 ID 范围"))?;
+    // The list on screen may be old, and the system reuses process numbers.
+    if executable_name(pid).is_some_and(|name| name != expected) {
+        return Err(RouteError::new(
+            FailureStage::NetProbe,
+            "该 PID 已属于其他进程，请刷新后重试。",
+        ));
+    }
     let nix_pid = nix::unistd::Pid::from_raw(raw_pid);
     nix::sys::signal::kill(nix_pid, nix::sys::signal::Signal::SIGTERM).map_err(|e| {
         RouteError::new(
@@ -255,12 +290,37 @@ curl      42112  ziy    5u  IPv4 0x1234567890abcde1      0t0  TCP 192.168.1.10:5
         assert_eq!(snap.processes.len(), 3);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn names_match_the_executable_the_kernel_compares() {
+        let _listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let name = exe.file_name().unwrap().to_string_lossy();
+        // lsof shortens names to nine characters unless told otherwise.
+        assert!(name.len() > 9);
+        let snap = inspect_local_sockets();
+        let own = snap.listening.iter().find(|s| s.pid == std::process::id()).unwrap();
+        assert_eq!(own.process_name, name);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_reused_pid_is_not_terminated() {
+        let mut child = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let refused = kill_local_process(child.id(), "node", &[]).is_err();
+        let alive = child.try_wait().unwrap().is_none();
+        let stopped = kill_local_process(child.id(), "sleep", &[]).is_ok();
+        let _ = child.kill();
+        child.wait().unwrap();
+        assert!(refused && alive && stopped);
+    }
+
     #[test]
     fn enforces_i7_refuses_protected_pids() {
-        assert!(kill_local_process(0, &[]).is_err());
-        assert!(kill_local_process(1, &[]).is_err());
-        assert!(kill_local_process(std::process::id(), &[]).is_err());
-        assert!(kill_local_process(54321, &[54321]).is_err());
-        assert!(kill_local_process(i32::MAX as u32 + 1, &[]).is_err());
+        assert!(kill_local_process(0, "x", &[]).is_err());
+        assert!(kill_local_process(1, "x", &[]).is_err());
+        assert!(kill_local_process(std::process::id(), "x", &[]).is_err());
+        assert!(kill_local_process(54321, "x", &[54321]).is_err());
+        assert!(kill_local_process(i32::MAX as u32 + 1, "x", &[]).is_err());
     }
 }

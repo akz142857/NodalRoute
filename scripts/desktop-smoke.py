@@ -38,6 +38,8 @@ window.snap = {telemetry_id:"fixture",revision: 1, kernel: {status: "stopped"}, 
   routing_mode:"rule", active_kernel_id:null, last_error:null, updated_at:new Date().toISOString()};
 if (location.search === "?setup") snap.active_profile_id = null;
 if (location.search === "?pins") snap.active_kernel_id = "fixture";
+const coreSource = new URLSearchParams(location.search).get("core");
+if (coreSource) snap.active_kernel_id = "fixture";
 window.calls = [];
 window.linkSample = (latency_ms, variation_ms, extra={}) => ({
   link_monitor_enabled:true,
@@ -222,7 +224,8 @@ window.__TAURI_INTERNALS__ = {
         snap = {...snap, revision:snap.revision+1, active_kernel_id:"official"};
         return {id:"official",version:"1.14.9"};
       case "list_overrides": return [...overrides];
-      case "list_kernels": return location.search === "?pins" ? [{id:"fixture", version:"1.14.9"}] : [];
+      case "list_kernels": if (coreSource) return [{id:"fixture", name:"sing-box", version:"1.14.9", source:coreSource, path:"/tmp/sing-box", sha256:"0".repeat(64)}];
+        return location.search === "?pins" ? [{id:"fixture", version:"1.14.9"}] : [];
       case "get_recent_logs": return [];
       case "inspect_rule_sets": return [
         {tag:"geoip-cn",source_type:"remote",url:"https://example.org/private-path/list.srs?token=hidden"},
@@ -1501,6 +1504,19 @@ def open_proxy_fixture(page, protocol="Trojan"):
     page.keyboard.press("Meta+2")
 
 
+def check_app_rule_warning(page):
+    # Only the bundled macOS core reliably matches rules per application.
+    for source, warned in (("bundled", 0), ("managed_download", 1)):
+        page.goto(f"https://app.test/?core={source}")
+        page.evaluate("""settings.app_route_rules =
+            [{id:"r",process_name:"Example",action:"block",enabled:true,note:null}]""")
+        expect(page.locator("aside nav").first).to_be_visible()
+        page.evaluate('publish("navigate","kernel-settings")')
+        dialog = page.get_by_role("heading", level=1, name="内核管理")
+        expect(dialog).to_be_visible()
+        expect(page.get_by_role("alert").filter(has_text="可能无法识别应用")).to_have_count(warned)
+
+
 def check_self_hosted(page):
     open_proxy_fixture(page, "Hysteria2")
     page.evaluate("""() => {
@@ -1833,6 +1849,7 @@ def smoke(page):
         page.keyboard.press("Meta+" + key)
 
     check_self_hosted(page)
+    check_app_rule_warning(page)
     check_proxy_switching(page, capture)
     check_proxy_info_mode(page)
     check_workspace_layout(page)

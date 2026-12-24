@@ -120,6 +120,16 @@ pub fn render_launch_agent_plist(exe_path: &str) -> String {
     )
 }
 
+/// An entry left by a copy that was moved or deleted starts nothing.
+#[cfg(any(unix, test))]
+fn login_item_enabled(path: &std::path::Path) -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let program = format!("<string>{}</string>", xml_escape(&exe.to_string_lossy()));
+    std::fs::read_to_string(path).is_ok_and(|plist| plist.contains(&program))
+}
+
 #[cfg(any(unix, test))]
 fn write_login_item(path: &std::path::Path, enabled: bool) -> RouteResult<bool> {
     if enabled {
@@ -141,6 +151,35 @@ fn write_login_item(path: &std::path::Path, enabled: bool) -> RouteResult<bool> 
             })?;
         }
         Ok(false)
+    }
+}
+
+/// The kernel compares names including case, so `Claude` (the desktop app) and
+/// `claude` (the command line tool) each need their own rule.
+fn route_ai_apps_through_proxy(s: &mut core_model::AppSettings, note: &str) {
+    for name in [
+        "Claude",
+        "claude",
+        "ChatGPT",
+        "codex",
+        "Cursor",
+        "Antigravity",
+        "Antigravity Helper",
+        "agy",
+        "gemini",
+    ] {
+        if let Some(rule) = s.app_route_rules.iter_mut().find(|r| r.process_name == name) {
+            rule.enabled = true;
+            rule.action = AppRouteAction::Proxy;
+        } else {
+            s.app_route_rules.push(AppRouteRule {
+                id: format!("app-{}", uuid::Uuid::new_v4()),
+                enabled: true,
+                process_name: name.into(),
+                action: AppRouteAction::Proxy,
+                note: Some(note.into()),
+            });
+        }
     }
 }
 
@@ -214,7 +253,7 @@ impl Orchestrator {
     #[cfg(unix)]
     /// Returns whether user-level macOS login auto-start (`~/Library/LaunchAgents`) is enabled.
     pub fn get_launch_at_login(&self) -> bool {
-        launch_agent_plist_path().is_some_and(|p| p.exists())
+        launch_agent_plist_path().is_some_and(|p| login_item_enabled(&p))
     }
 
     #[cfg(unix)]
@@ -338,7 +377,7 @@ impl Orchestrator {
         Ok(snap)
     }
 
-    pub async fn kill_local_process(&self, pid: u32) -> RouteResult<()> {
+    pub async fn kill_local_process(&self, pid: u32, name: &str) -> RouteResult<()> {
         // Keep managed process transitions serialized through PID validation and SIGTERM.
         let _op = self.op_lock.lock().await;
         let protected: Vec<u32> = {
@@ -358,7 +397,7 @@ impl Orchestrator {
             }
             pids
         };
-        local_net::sockets::kill_local_process(pid, &protected)?;
+        local_net::sockets::kill_local_process(pid, name, &protected)?;
         self.data.write().await.local_cache.invalidate();
         Ok(())
     }
@@ -607,37 +646,7 @@ impl Orchestrator {
         let _op = self.op_lock.lock().await;
         let reload_pid = self.data.write().await.edit_settings(|s| {
             s.ai_core_stability = true;
-            let rules = &mut s.app_route_rules;
-            for pname in [
-                "Claude",
-                "claude",
-                "ChatGPT",
-                "codex",
-                "Cursor",
-                "Antigravity",
-                "Antigravity Helper",
-                "agy",
-                "gemini",
-            ] {
-                if let Some(existing) = rules
-                    .iter_mut()
-                    .find(|r| r.process_name.eq_ignore_ascii_case(pname))
-                {
-                    existing.enabled = true;
-                    existing.action = AppRouteAction::Proxy;
-                } else {
-                    rules.push(AppRouteRule {
-                        id: format!(
-                            "app-preset-{}",
-                            pname.to_ascii_lowercase().replace(' ', "-")
-                        ),
-                        enabled: true,
-                        process_name: pname.to_string(),
-                        action: AppRouteAction::Proxy,
-                        note: Some("核心 AI 客户端预设".into()),
-                    });
-                }
-            }
+            route_ai_apps_through_proxy(s, "核心 AI 客户端预设");
         })?;
         if let Some(pid) = reload_pid {
             return self.start_profile_locked(&pid).await;
@@ -663,7 +672,7 @@ impl Orchestrator {
             let rules = &mut s.app_route_rules;
             if let Some(existing) = rules
                 .iter_mut()
-                .find(|r| r.process_name.eq_ignore_ascii_case(&clean))
+                .find(|r| r.process_name == clean)
             {
                 existing.enabled = true;
                 existing.action = action;
@@ -884,37 +893,7 @@ impl Orchestrator {
                     s.enable_ipv6 = false;
                     s.block_ads_telemetry = true;
                     s.ai_core_stability = true;
-                    for pname in [
-                        "Claude",
-                        "claude",
-                        "ChatGPT",
-                        "codex",
-                        "Cursor",
-                        "Antigravity",
-                        "Antigravity Helper",
-                        "agy",
-                        "gemini",
-                    ] {
-                        if let Some(existing) = s
-                            .app_route_rules
-                            .iter_mut()
-                            .find(|r| r.process_name.eq_ignore_ascii_case(pname))
-                        {
-                            existing.enabled = true;
-                            existing.action = AppRouteAction::Proxy;
-                        } else {
-                            s.app_route_rules.push(AppRouteRule {
-                                id: format!(
-                                    "app-preset-{}",
-                                    pname.to_ascii_lowercase().replace(' ', "-")
-                                ),
-                                enabled: true,
-                                process_name: pname.to_string(),
-                                action: AppRouteAction::Proxy,
-                                note: Some("核心 AI 开发栈初始化预设".into()),
-                            });
-                        }
-                    }
+                    route_ai_apps_through_proxy(s, "核心 AI 开发栈初始化预设");
                 }
                 NetworkInitPreset::FastDev => {
                     s.enable_ipv6 = false;
@@ -1072,6 +1051,24 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn application_rules_keep_names_that_differ_only_in_case() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = vault::VaultPaths::from_root(root.path().into()).unwrap();
+        let app = Orchestrator::open_with_paths(paths).unwrap();
+        app.apply_ai_apps_proxy_preset().await.unwrap();
+        app.apply_ai_apps_proxy_preset().await.unwrap();
+        app.upsert_app_route_rule("Codex".into(), AppRouteAction::Block, None).await.unwrap();
+        let rules = app.get_settings().await.app_route_rules;
+        let action = |name| rules.iter().find(|r| r.process_name == name).map(|r| r.action);
+        for name in ["Claude", "claude", "codex"] {
+            assert_eq!(action(name), Some(AppRouteAction::Proxy), "{name}");
+        }
+        assert_eq!(action("Codex"), Some(AppRouteAction::Block));
+        let ids: std::collections::HashSet<_> = rules.iter().map(|r| &r.id).collect();
+        assert_eq!((ids.len(), rules.len()), (10, 10));
+    }
+
     #[test]
     fn login_item_round_trip_uses_a_private_fixture() {
         let root = tempfile::tempdir().unwrap();
@@ -1090,6 +1087,9 @@ mod tests {
                 .status
                 .success()
         );
+        assert!(login_item_enabled(&path));
+        std::fs::write(&path, render_launch_agent_plist("/Volumes/Old/NodalRoute")).unwrap();
+        assert!(!login_item_enabled(&path));
         assert!(!write_login_item(&path, false).unwrap());
         assert!(!path.exists());
     }

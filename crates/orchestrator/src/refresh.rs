@@ -183,7 +183,7 @@ fn check_compiled_change(
 
 // A chain disabled or removed while the kernel was stopped leaves its name in
 // the kernel's stored selections. A new node must not take that name over.
-fn check_released_names(
+pub(super) fn check_released_names(
     old: &Value,
     new: &Value,
     settings: &AppSettings,

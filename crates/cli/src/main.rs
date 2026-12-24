@@ -218,7 +218,7 @@ async fn main() {
                         eprintln!("{warning}");
                     }
                     if let Some(out_path) = out {
-                        if let Err(e) = std::fs::write(&out_path, &compiled.compiled_pretty) {
+                        if let Err(e) = write_private(&out_path, &compiled.compiled_pretty) {
                             eprintln!("Failed writing {out_path}: {e}");
                             std::process::exit(1);
                         }
@@ -353,7 +353,17 @@ async fn main() {
             }
         }
         other => {
-            let orch = match Orchestrator::open() {
+            // Reset stays available while the application is stuck. It restores
+            // the system proxy from the recovery ledger.
+            let writes = matches!(
+                other,
+                Commands::ImportClashParty { .. }
+                    | Commands::Backup { action: BackupAction::Restore { .. } }
+                    | Commands::Local { action: LocalAction::Init { .. } }
+            );
+            let opened = orchestrator::vault::VaultPaths::resolve()
+                .and_then(|paths| Orchestrator::open_beside_desktop(paths, writes));
+            let (orch, _lock) = match opened {
                 Ok(o) => o,
                 Err(e) => {
                     eprintln!("Failed opening NodalRoute vault: {e}");
@@ -555,6 +565,16 @@ async fn main() {
             }
         }
     }
+}
+
+/// A compiled configuration contains node credentials.
+fn write_private(path: &str, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::File::options();
+    options.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(text.as_bytes())
 }
 
 // Experimental, deliberately separate from the desktop and system firewall.

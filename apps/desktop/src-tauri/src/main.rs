@@ -1381,8 +1381,8 @@ async fn release_port_conflict(
 }
 
 #[tauri::command]
-async fn kill_local_process(state: State<'_, AppState>, pid: u32) -> CmdResult<()> {
-    state.orch.kill_local_process(pid).await.map_err(Into::into)
+async fn kill_local_process(state: State<'_, AppState>, pid: u32, name: String) -> CmdResult<()> {
+    state.orch.kill_local_process(pid, &name).await.map_err(Into::into)
 }
 
 #[tauri::command]

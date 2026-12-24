@@ -371,7 +371,7 @@ export const api = {
     invoke<PortInspection>("release_port_conflict", { request, ticket, force }),
   inspectLocalSockets: (force = false) =>
     invoke<SocketsSnapshot>("inspect_local_sockets", { force }),
-  killLocalProcess: (pid: number) => invoke<void>("kill_local_process", { pid }),
+  killLocalProcess: (pid: number, name: string) => invoke<void>("kill_local_process", { pid, name }),
   scanLanDevices: () => invoke<LanRadarReport>("scan_lan_devices"),
   inspectTailscale: (force = false) =>
     invoke<TailscaleStatusReport>("inspect_tailscale", { force }),

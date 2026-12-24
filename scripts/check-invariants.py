@@ -1500,6 +1500,48 @@ check("I76 strict comparison rejects a group that already sits on its target", r
 check("I76 accepted reload changes no group except the target, and only to the clone", restore,
       "(and accepted (distinct post selected) (not (and isTarget (= post clone))))")
 
+# I77. Releasing the PF enable reference. "listed" is PF's own reference table.
+reference = variables("Bool", "heldBefore heldAfter dropped readable listed forgotten") + """
+(assert (=> dropped (not heldAfter)))
+(assert (=> (not dropped) (= heldAfter heldBefore)))
+(assert (=> readable (= listed heldAfter)))
+"""
+check("I77 a token invalidated elsewhere can never be dropped by itself", reference,
+      "(and (not heldBefore) (not dropped) (not (=> (not heldAfter) dropped)))", True)
+check("I77 the record is forgotten only when no reference is held", reference,
+      "(and (= forgotten (or dropped (and readable (not listed)))) forgotten heldAfter)")
+
+# I78. Recovery finds a live PID while the recorded one is dead. 0 means no process.
+adopt = variables("Int", "nowPid spawned") + variables("Bool", "sameConfig") + """
+(define-fun strict () Bool (and sameConfig (= nowPid 0)))
+(define-fun accepted () Bool (and sameConfig (or (= nowPid 0) (= nowPid spawned))))
+"""
+check("I78 the strict rule never adopts its own slow restart", adopt,
+      "(and sameConfig (> nowPid 0) (= nowPid spawned) (not strict))", True)
+check("I78 recovery adopts no process it did not start or whose files changed", adopt,
+      "(and accepted (or (not sameConfig) (and (> nowPid 0) (distinct nowPid spawned))))")
+
+# I80. A selection is stored by name. The group follows the stored name when it exists.
+stored = variables("Int", "clone fallback memory") + variables("Bool", "squatted") + """
+(assert (distinct clone fallback))
+(define-fun lands () Int (ite (and squatted (= memory clone)) clone fallback))
+"""
+check("I80 a released name left in memory hands traffic to a later node", stored,
+      "(and (= memory clone) (distinct lands fallback))", True)
+check("I80 storing the fallback first keeps the group on it", stored,
+      "(and (= memory fallback) (distinct lands fallback))")
+
+# I81. Awake time never advances faster than wall time. "taken" is the real awake
+# time of the measurement, which arrived after the previous check.
+region = variables("Int", "up age checked taken since") + """
+(assert (and (>= age 0) (<= checked taken) (<= taken up) (<= (- up taken) age)))
+(assert (= since (ite (> checked (- up age)) checked (- up age))))
+"""
+check("I81 wall time alone revokes a measurement that is fresh in awake time", region,
+      "(and (>= age 180) (< (- up since) 180))", True)
+check("I81 no measurement older than 180 awake seconds is accepted", region,
+      "(and (>= (- up taken) 180) (< (- up since) 180))")
+
 print(f"Z3: {sum(counts.values())} queries matched expectations "
       f"({counts['sat']} SAT witnesses, {counts['unsat']} UNSAT checks)")
 

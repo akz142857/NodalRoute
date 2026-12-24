@@ -324,9 +324,16 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[tokio::test(start_paused = true)]
     async fn tcp_without_a_listener_can_drain_past_the_normal_deadline() {
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
-        let port = socket.local_addr().unwrap().port();
+        // Stay below the ephemeral range, where parallel tests bind UDP sockets.
+        let first = 20_000 + (std::process::id() % 20_000) as u16;
+        let (socket, port) = (first..first + 100)
+            .find_map(|port| {
+                let socket = tokio::net::TcpSocket::new_v4().unwrap();
+                std::net::UdpSocket::bind(("127.0.0.1", port)).ok()?;
+                socket.bind(([127, 0, 0, 1], port).into()).ok()?;
+                Some((socket, port))
+            })
+            .unwrap();
         let start = Instant::now();
         let release = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(31)).await;

@@ -36,6 +36,16 @@ live_tun() {
     actual=$(printf '%s\n' "$running_job" | awk '$1=="pid" && $2=="=" {print $3;exit}')
     [ "$actual" = "$2" ] && /sbin/ifconfig "$1" | grep -q 'inet 172\.19\.0\.1 '
 }
+# `pfctl -d` by any other tool invalidates every enable token. A reference
+# which PF itself no longer lists has nothing left to release. Any unreadable
+# or unknown answer keeps the record, so a held reference is never forgotten.
+reference_gone() {
+    refs=$("$pf" -s References 2>&1) || return 1
+    printf '%s\n' "$refs" | awk -v token="$1" '
+        $0=="TOKENS:" || $0=="No pf_enabled references" || $0=="No pf starter references held" {known=1}
+        {for(i=1;i<=NF;i++) if($i"" == token"") held=1}
+        END {exit !(known && !held)}'
+}
 release() {
     [ -d "$dir" ] || return 0
     current=$(rules) || return 1
@@ -48,11 +58,11 @@ release() {
     if [ -s "$dir/token" ]; then
         token=$(cat "$dir/token") || return 1
         case "$token" in ""|*[!0-9]*) return 1;; esac
-        "$pf" -X "$token" >/dev/null || return 1
+        "$pf" -X "$token" >/dev/null || reference_gone "$token" || return 1
     fi
     rm -f "$dir/session" "$dir/watcher" "$dir/started" "$dir/helper" "$dir/check" "$dir/pinned" "$dir/source" "$dir/live" "$dir/input" "$dir/normalized" "$dir/next"
     rm -f "$dir/token" "$dir/rules" "$dir/tun" "$dir/pid" "$dir/next-pid"
-    rm -f "$dir/tailscale" "$dir/policy" "$dir/verified" "$dir/pulse" "$dir/paused" "$dir/drift" "$dir/blocked"
+    rm -f "$dir/tailscale" "$dir/policy" "$dir/verified" "$dir/pulse" "$dir/paused" "$dir/drift" "$dir/blocked" "$dir/spawned" "$dir/evidence"
     rmdir "$dir"
 }
 job=system/com.claycosmos.nodalroute.tun
@@ -224,14 +234,16 @@ recover_job() {
         [ "$nowpid" = "$before" ] && live_tun "$(cat "$dir/tun")" "$before" || fail "service changed"
         [ "$(uplink)" = "$3" ] || fail "uplink changed"
     else
-        [ -z "$nowpid" ] || fail "service replaced externally"
+        # An earlier attempt may have started this process and timed out before
+        # its interface was up. Adopt only that recorded PID, never another.
+        [ -z "$nowpid" ] || [ "$nowpid" = "$(cat "$dir/spawned" 2>/dev/null)" ] || fail "service replaced externally"
     fi
     fingerprint > "$dir/check" && cmp -s "$dir/check" "$dir/pinned" || fail "launch configuration changed"
     if [ -n "$3" ]; then
         # Recreate stale interface-bound transports without a PF gap.
         [ "$(uplink)" = "$3" ] || fail "uplink changed"
         /bin/launchctl kickstart -k "$job"
-    else
+    elif [ -z "$nowpid" ]; then
         /bin/launchctl kickstart "$job"
     fi
     for _ in $(jot 40); do
@@ -239,6 +251,7 @@ recover_job() {
         newtun=$(/sbin/ifconfig | awk '/^[^ ]/ && /^[a-z]/ {dev=$1;sub(/:$/,"",dev)}
             $1=="inet" && $2=="172.19.0.1" && dev~/^utun[0-9]+$/ {found=dev;n++}
             END {if(n==1)print found}')
+        if [ -n "$newpid" ] && [ "$newpid" != "$before" ]; then echo "$newpid" > "$dir/spawned"; fi
         if [ -n "$newpid" ] && [ "$newpid" != "$before" ] && [ -n "$newtun" ] && live_tun "$newtun" "$newpid"; then
             oldtun=$(cat "$dir/tun")
             if [ "$newtun" != "$oldtun" ]; then
@@ -248,6 +261,7 @@ recover_job() {
                 owned || fail "rules changed after restart"
                 publish "$newtun" "$newpid"
             fi
+            rm -f "$dir/spawned"
             refresh_ts
             return 0
         fi
@@ -261,12 +275,36 @@ verify() {
 }
 # Publish a fresh observation only after checking this anchor, the process
 # and the interface under the same session lock as recovery and release.
+# Seconds this machine has been awake since boot. mach_absolute_time, the
+# second value, does not advance during sleep, when no traffic can leave either.
+awake() {
+    /usr/sbin/sysctl -n kern.monotonicclock_usecs hw.tbfrequency 2>/dev/null | awk '
+        NR==1 && NF==2 && $2~/^[0-9]+$/ {ticks=$2}
+        NR==2 && $1~/^[0-9]+$/ && $1>0 {hz=$1}
+        END {if(!ticks || !hz) exit 1; printf "%d\n", ticks/hz}'
+}
+# The limit is 180 awake seconds without a matching measurement. Sleep neither
+# spends nor renews it. Any mismatch, clock reversal or unreadable value revokes.
 region_expired() {
     [ -f "$dir/drift" ] || return 1
     [ ! -s "$dir/drift" ] || return 0
     last=$(stat -f %m "$dir/drift") || return 0
     age=$(($(date +%s)-last))
-    [ "$age" -lt 0 ] || [ "$age" -ge 180 ]
+    [ "$age" -ge 0 ] || return 0
+    up=$(awake) || { [ "$age" -ge 180 ]; return; }
+    seen="" since="" checked=""
+    if [ -f "$dir/evidence" ]; then
+        read -r seen since checked < "$dir/evidence" || return 0
+        [ "$up" -ge "$checked" ] && [ "$last" -ge "$seen" ] || return 0
+    fi
+    if [ "$last" != "$seen" ]; then
+        # A new measurement arrived after the previous check, and no longer ago
+        # than its wall-clock age. Use the later of these two lower bounds.
+        since=$((up-age))
+        if [ -n "$checked" ] && [ "$checked" -gt "$since" ]; then since=$checked; fi
+    fi
+    printf '%s %s %s\n' "$last" "$since" "$up" > "$dir/evidence"
+    [ "$((up-since))" -ge 180 ]
 }
 attest() {
     verify || { rm -f "$dir/verified"; return 1; }

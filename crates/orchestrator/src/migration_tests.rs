@@ -211,6 +211,8 @@ async fn proxy_failure_backs_off_without_falling_back() {
                 p.last_updated_at = None
             })
             .unwrap();
+        // Measure from before the attempt. A loaded machine may delay the assertion.
+        let begun = Utc::now();
         let e = app
             .refresh_checked(&p.id, false, true, None)
             .await
@@ -220,7 +222,7 @@ async fn proxy_failure_backs_off_without_falling_back() {
         assert_eq!(p.refresh_failures, i);
         assert_eq!(p.refresh_paused, i == 5);
         if i < 5 {
-            assert!((p.retry_after.unwrap() - Utc::now()).num_seconds() >= (60 << i) - 2)
+            assert!((p.retry_after.unwrap() - begun).num_seconds() >= (60 << i) - 2)
         }
         assert!(app.refresh_checked(&p.id, false, true, None).await.is_err());
         assert_eq!(app.list_profiles().await[0].refresh_failures, i);
@@ -309,14 +311,14 @@ async fn https_migration_and_user_kernel_refresh() {
                         .await
                         .unwrap_err()
                         .message
-                        .contains("progress")
+                        .contains("正在刷新")
                 );
                 app.update_profile_info(id, "edited".into(), None)
                     .await
                     .unwrap();
             };
             let (result, _) = tokio::join!(app.refresh_saved(id, None), edit);
-            assert!(result.unwrap_err().message.contains("changed"));
+            assert!(result.unwrap_err().message.contains("已变化"));
             fs::remove_file(fixture.join("delay")).unwrap();
             assert_eq!(app.get_profile_raw(id).await.unwrap(), prev);
             let bin = std::env::var("NODAL_ROUTE_TEST_SING_BOX").unwrap();

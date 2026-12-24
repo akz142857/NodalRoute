@@ -850,7 +850,7 @@ impl Orchestrator {
                     }
                     self.attach_tun_controller(&mut guard, client, mode);
                 } else {
-                    self.watch_tun_presence(&mut guard, inspect);
+                    self.watch_tun_presence(&mut guard, inspect, true);
                 }
             }
 
@@ -1290,7 +1290,7 @@ impl Orchestrator {
         let (source_kind, raw_content, compilation) = tokio::task::spawn_blocking(move || {
             let kind = singbox_compiler::detect_source_kind(&raw_content)?;
             if wrapped && kind != SourceKind::UriList {
-                return Err(imports::invalid("sub:// requires a node list"));
+                return Err(imports::invalid("sub:// 链接需要节点列表。"));
             }
             let out = singbox_compiler::compile_profile(
                 &id_clone,
@@ -1304,7 +1304,7 @@ impl Orchestrator {
             Ok((kind, raw_content, out))
         })
         .await
-        .map_err(|_| imports::invalid("Profile compilation failed"))??;
+        .map_err(|_| imports::invalid("配置编译失败。"))??;
 
         paths.validate_profile(&id)?;
         vault::write_bytes_atomic(&paths.profile_raw_path(&id), raw_content.as_bytes())?;
@@ -1670,7 +1670,7 @@ impl Orchestrator {
             let guard = self.data.read().await;
             let p = guard.profile(profile_id)?;
             if p.wrapped && source_kind != SourceKind::UriList {
-                return Err(imports::invalid("sub:// requires a node list"));
+                return Err(imports::invalid("sub:// 链接需要节点列表。"));
             }
             (
                 p.source_kind,
@@ -1811,7 +1811,7 @@ impl Orchestrator {
         let profile = guard.profile(profile_id)?;
         let wrapped = changed.map_or(profile.wrapped, singbox_compiler::source::is_wrapped);
         if wrapped && profile.source_kind != SourceKind::UriList {
-            return Err(imports::invalid("sub:// requires a node list"));
+            return Err(imports::invalid("sub:// 链接需要节点列表。"));
         }
         if wrapped
             && policy.is_some_and(|(interval, via)| {
@@ -1820,10 +1820,10 @@ impl Orchestrator {
                     && (changed.is_some() || profile.download_via_proxy.is_none())
             })
         {
-            return Err(imports::invalid("Choose a download path first"));
+            return Err(imports::invalid("请先选择下载方式。"));
         }
         if name.contains("://") && name != profile.name {
-            return Err(imports::invalid("Use a name without links"));
+            return Err(imports::invalid("名称不能包含链接。"));
         }
         let had_remote_url = guard
             .profile(profile_id)
@@ -2752,7 +2752,7 @@ impl Orchestrator {
             } else {
                 data.exit.tun_unverified = true;
                 data.service_routing.clear_tun_runtime_plan();
-                self.watch_tun_presence(&mut data, || LaunchdTunProvider.status());
+                self.watch_tun_presence(&mut data, || LaunchdTunProvider.status(), false);
             }
         }
         Ok(tun)

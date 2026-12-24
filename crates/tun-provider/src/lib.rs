@@ -14,6 +14,9 @@ use uuid::Uuid;
 
 pub const TUN_PLIST_PATH: &str = "/Library/LaunchDaemons/com.claycosmos.nodalroute.tun.plist";
 pub const TUN_LABEL: &str = "com.claycosmos.nodalroute.tun";
+/// The daemon runs only the verified copies here. Users cannot modify them.
+#[cfg(unix)]
+const TUN_ROOT: &str = "/Library/PrivilegedHelperTools/com.claycosmos.nodalroute.tun";
 #[cfg(unix)]
 const LEGACY_TUN_PLIST_PATH: &str = "/Library/LaunchDaemons/ai.nodalroute.tun.plist";
 
@@ -71,7 +74,9 @@ impl LaunchdTunProvider {
 kill -0 {desktop}
 job=$(/bin/launchctl print system/{TUN_LABEL})
 printf '%s\n' "$job" | /usr/bin/awk '/^\tstate = running$/ {{running=1}} /^\tpid = {pid}$/ {{same=1}} END {{exit !(running && same)}}'
-/bin/launchctl bootout system/{TUN_LABEL}"#
+/bin/launchctl bootout system/{TUN_LABEL}
+{}"#,
+            Self::forget_config()
         )
     }
 }
@@ -166,6 +171,7 @@ impl LaunchdTunProvider {
         singbox_bin: &Path,
         config_path: &Path,
         work_dir: &Path,
+        root: &Path,
         stage: FailureStage,
     ) -> RouteResult<(PathBuf, String)> {
         for p in [singbox_bin, config_path, work_dir] {
@@ -181,7 +187,12 @@ impl LaunchdTunProvider {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .ok_or_else(|| RouteError::new(stage, "无法读取 TUN 运行配置。"))?;
-        let plist = Self::plist(singbox_bin, config_path, work_dir, dns::managed(&doc));
+        let plist = Self::plist(
+            &root.join("sing-box"),
+            &root.join("config.json"),
+            work_dir,
+            dns::managed(&doc),
+        );
         let staged = work_dir.join(format!("tun-staging-{}.plist", Uuid::new_v4()));
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
@@ -241,14 +252,42 @@ impl LaunchdTunProvider {
         error.with_detail(stderr)
     }
 
-    fn start_script(staged_q: &str, dest_q: &str) -> String {
-        // Keep installation errors fatal. Only unload an existing service.
+    /// Copy, then verify the copies. Checking the user's originals would leave
+    /// a gap in which they could still be swapped before root opens them.
+    /// Everything is verified before a running service is unloaded.
+    fn start_script(
+        staged: (&str, &str),
+        binary: (&str, &str),
+        config: (&str, &str),
+        dest_q: &str,
+        root: &Path,
+    ) -> String {
+        let file = |name: &str| shell_single_quote(&root.join(name).to_string_lossy());
+        let (dir_q, core, core_new) = (file(""), file("sing-box"), file("sing-box.new"));
+        let (cfg, cfg_new) = (file("config.json"), file("config.json.new"));
+        let same_core = Self::digest_matches(&core, binary.1);
+        let core_ok = Self::digest_matches(&core_new, binary.1);
+        let cfg_ok = Self::digest_matches(&cfg_new, config.1);
+        let plist_ok = Self::digest_matches(dest_q, staged.1);
         // kickstart -p reports the process ID in the targeted system domain.
+        // An unchanged kernel is kept. The rename never alters a running image.
         format!(
-            "set -e; /usr/bin/install -o root -g wheel -m 644 {staged_q} {dest_q}; \
+            "set -e; /usr/bin/install -d -o root -g wheel -m 755 {dir_q}; \
+            trap 'rm -f '{core_new}' '{cfg_new} EXIT; \
+            if [ ! -f {core} ] || ! {same_core}; then \
+            /usr/bin/install -o root -g wheel -m 755 {} {core_new}; {core_ok} || exit 1; fi; \
+            /usr/bin/install -o root -g wheel -m 600 {} {cfg_new}; {cfg_ok} || exit 1; \
+            /usr/bin/install -o root -g wheel -m 644 {} {dest_q}; {plist_ok} || {{ rm -f {dest_q}; exit 1; }}; \
             if /bin/launchctl print system/{TUN_LABEL} >/dev/null 2>&1; then /bin/launchctl bootout system/{TUN_LABEL}; fi; \
-            /bin/launchctl bootstrap system {dest_q}; /bin/launchctl kickstart -kp system/{TUN_LABEL}"
+            if [ -f {core_new} ]; then mv -f {core_new} {core}; fi; mv -f {cfg_new} {cfg}; \
+            /bin/launchctl bootstrap system {dest_q}; /bin/launchctl kickstart -kp system/{TUN_LABEL}",
+            binary.0, config.0, staged.0,
         )
+    }
+
+    /// Node credentials must not outlive the service that needs them.
+    fn forget_config() -> String {
+        format!("rm -f {}", shell_single_quote(&format!("{TUN_ROOT}/config.json")))
     }
 
     fn kickstart_pid(output: &str) -> RouteResult<u32> {
@@ -364,12 +403,75 @@ impl LaunchdTunProvider {
         let mut checks = String::new();
         for (path, expected) in files {
             let file = shell_single_quote(&path.to_string_lossy());
-            let expected = shell_single_quote(expected);
             checks.push_str(&format!(
-                r#"[ -f {file} ] && [ ! -L {file} ] && [ "$(/usr/bin/openssl dgst -sha256 < {file} | /usr/bin/awk '{{print $NF}}')" = {expected} ] || exit 1; "#
+                "[ -f {file} ] && [ ! -L {file} ] && {} || exit 1; ",
+                Self::digest_matches(&file, expected)
             ));
         }
         checks
+    }
+
+    fn file_digest(path: &Path) -> RouteResult<String> {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        std::fs::File::open(path)
+            .and_then(|mut file| std::io::copy(&mut file, &mut hash))
+            .map_err(|e| {
+                RouteError::new(FailureStage::TunStart, "无法读取 TUN 启动文件。")
+                    .with_detail(e.to_string())
+            })?;
+        Ok(format!("{:x}", hash.finalize()))
+    }
+
+    /// The authorization dialog can stay open for minutes while the staged
+    /// files sit in user-writable storage. Whatever was there before the
+    /// prompt is what root may start, for ordinary and service launches alike.
+    fn start_command(
+        staged: (&Path, &str),
+        singbox_bin: &Path,
+        config_path: &Path,
+        dest: &Path,
+        root: &Path,
+        pins: Option<(&str, &str)>,
+    ) -> RouteResult<String> {
+        let quote = |path: &Path| shell_single_quote(&path.to_string_lossy());
+        let (binary, config) = match pins {
+            Some((binary, config)) => (binary.to_owned(), config.to_owned()),
+            None => (Self::file_digest(singbox_bin)?, Self::file_digest(config_path)?),
+        };
+        let script = Self::start_script(
+            (&quote(staged.0), staged.1),
+            (&quote(singbox_bin), &binary),
+            (&quote(config_path), &config),
+            &quote(dest),
+            root,
+        );
+        if pins.is_none() {
+            return Ok(script);
+        }
+        let checks = Self::service_checks(&[
+            staged,
+            (singbox_bin, &binary),
+            (config_path, &config),
+        ]);
+        // Share the PF helper lock across the final check and kickstart.
+        // A concurrent arm or a newly appeared daemon forbids replacement.
+        let guarded = format!(
+            "set -eu; [ ! -e /private/var/run/com.claycosmos.nodalroute.pf ] || exit 1; \
+             if /bin/launchctl print system/{TUN_LABEL} >/dev/null 2>&1; then exit 1; fi; \
+             {checks} {script}"
+        );
+        Ok(format!(
+            "/usr/bin/lockf -k -t 5 /private/var/run/com.claycosmos.nodalroute.pf.lock /bin/sh -c {}",
+            shell_single_quote(&guarded)
+        ))
+    }
+
+    fn digest_matches(file_q: &str, expected: &str) -> String {
+        format!(
+            r#"[ "$(/usr/bin/openssl dgst -sha256 < {file_q} | /usr/bin/awk '{{print $NF}}')" = {} ]"#,
+            shell_single_quote(expected)
+        )
     }
 
     pub fn start_checked(
@@ -383,31 +485,24 @@ impl LaunchdTunProvider {
             singbox_bin,
             config_path,
             work_dir,
+            Path::new(TUN_ROOT),
             FailureStage::TunStart,
         )?;
-        let staged_q = shell_single_quote(&staged.to_string_lossy());
-        let dest_q = shell_single_quote(TUN_PLIST_PATH);
-
-        let mut script = Self::start_script(&staged_q, &dest_q);
-        if let Some((binary, config)) = pins {
-            let files = [
-                (staged.as_path(), plist_digest.as_str()),
-                (singbox_bin, binary),
-                (config_path, config),
-            ];
-            let checks = Self::service_checks(&files);
-            // Share the PF helper lock across the final check and kickstart.
-            // A concurrent arm or a newly appeared daemon forbids replacement.
-            let guarded = format!(
-                "set -eu; [ ! -e /private/var/run/com.claycosmos.nodalroute.pf ] || exit 1; \
-                 if /bin/launchctl print system/{TUN_LABEL} >/dev/null 2>&1; then exit 1; fi; \
-                 {checks} {script}"
-            );
-            script = format!(
-                "/usr/bin/lockf -k -t 5 /private/var/run/com.claycosmos.nodalroute.pf.lock /bin/sh -c {}",
-                shell_single_quote(&guarded)
-            );
-        }
+        let script = Self::start_command(
+            (&staged, &plist_digest),
+            singbox_bin,
+            config_path,
+            Path::new(TUN_PLIST_PATH),
+            Path::new(TUN_ROOT),
+            pins,
+        );
+        let script = match script {
+            Ok(script) => script,
+            Err(err) => {
+                let _ = std::fs::remove_file(&staged);
+                return Err(err);
+            }
+        };
         let res = Self::run_privileged_shell(&script, FailureStage::TunStart);
         let _ = std::fs::remove_file(&staged);
         let pid = Self::kickstart_pid(&res?)?;
@@ -469,7 +564,8 @@ impl TunProvider for LaunchdTunProvider {
 
     fn stop(&self) -> RouteResult<()> {
         let script = format!(
-            "if /bin/launchctl print system/{TUN_LABEL} >/dev/null 2>&1; then /bin/launchctl bootout system/{TUN_LABEL}; fi"
+            "if /bin/launchctl print system/{TUN_LABEL} >/dev/null 2>&1; then /bin/launchctl bootout system/{TUN_LABEL}; fi && {}",
+            Self::forget_config()
         );
         Self::run_privileged_shell(&script, FailureStage::TunStop).map(|_| ())
     }
@@ -478,7 +574,9 @@ impl TunProvider for LaunchdTunProvider {
         let dest_q = shell_single_quote(TUN_PLIST_PATH);
         let legacy_q = shell_single_quote(LEGACY_TUN_PLIST_PATH);
         let script = format!(
-            "launchctl bootout system {dest_q} 2>/dev/null || true; rm -f {dest_q}; launchctl bootout system {legacy_q} 2>/dev/null || true; rm -f {legacy_q}"
+            "launchctl bootout system {dest_q} 2>/dev/null || true; rm -f {dest_q}; launchctl bootout system {legacy_q} 2>/dev/null || true; rm -f {legacy_q}; \
+            rm -f {root}/sing-box {root}/sing-box.new {root}/config.json {root}/config.json.new; rmdir {root} 2>/dev/null || true",
+            root = shell_single_quote(TUN_ROOT)
         );
         Self::run_privileged_shell(&script, FailureStage::TunUninstall).map(|_| ())
     }
@@ -589,7 +687,13 @@ mod tests {
     #[test]
     fn failed_install_cannot_continue_to_bootstrap() {
         // Replace both system commands. No administrator or launchd interaction.
-        let simulated = LaunchdTunProvider::start_script("staged", "destination")
+        let simulated = LaunchdTunProvider::start_script(
+            ("staged", "digest"),
+            ("core", "digest"),
+            ("config", "digest"),
+            "destination",
+            Path::new("/nonexistent/nodalroute"),
+        )
             .replace("/usr/bin/install", "false")
             .replace("/bin/launchctl", "echo");
         let output = Command::new("/bin/sh")
@@ -598,6 +702,56 @@ mod tests {
             .unwrap();
         assert!(!output.status.success());
         assert!(output.stdout.is_empty());
+    }
+
+    // Run the real script against temporary files. launchctl is replaced and
+    // the root ownership flags dropped, so nothing outside the directory changes.
+    #[test]
+    fn only_verified_root_copies_are_ever_started() {
+        let dir = std::env::temp_dir().join(format!("nr-tun-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let [bin, config, dest, root] =
+            ["core's", "config.json", "installed.plist", "root"].map(|n| dir.join(n));
+        let write = |path: &Path, text: &str| std::fs::write(path, text).unwrap();
+        let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+        // The second clean run replaces a changed configuration and keeps the core.
+        for (swapped, text) in
+            [(None, "{}"), (None, "{\"a\":1}"), (Some("plist"), "{}"), (Some("bin"), "{}"), (Some("config"), "{}")]
+        {
+            write(&bin, if swapped == Some("bin") { "newer" } else { "binary" });
+            write(&config, text);
+            let _ = std::fs::remove_file(&dest);
+            let (staged, digest) = LaunchdTunProvider::stage_plist_in_private_dir(
+                &bin, &config, &dir, &root, FailureStage::TunStart,
+            )
+            .unwrap();
+            let plist = read(&staged);
+            assert!(plist.contains(&*root.join("sing-box").to_string_lossy()));
+            assert!(plist.contains(&*root.join("config.json").to_string_lossy()));
+            assert!(!plist.contains("core&apos;s"));
+            let script = LaunchdTunProvider::start_command(
+                (&staged, &digest), &bin, &config, &dest, &root, None,
+            )
+            .unwrap()
+            .replace("-o root -g wheel ", "")
+            .replace("/bin/launchctl", "echo");
+            match swapped {
+                Some("plist") => write(&staged, "other"),
+                Some("bin") => write(&bin, "other"),
+                Some("config") => write(&config, "other"),
+                _ => {}
+            }
+            let out = Command::new("/bin/sh").args(["-c", &script]).output().unwrap();
+            let started = String::from_utf8_lossy(&out.stdout).contains("kickstart");
+            let clean = swapped.is_none();
+            assert_eq!((out.status.success(), started, dest.exists()), (clean, clean, clean), "{swapped:?}");
+            // A rejected start leaves the previous verified files alone.
+            assert_eq!(read(&root.join("sing-box")), "binary");
+            assert_eq!(read(&root.join("config.json")), if clean { text } else { "{\"a\":1}" });
+            assert!(!root.join("sing-box.new").exists() && !root.join("config.json.new").exists());
+            std::fs::remove_file(staged).unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

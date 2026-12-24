@@ -2,7 +2,9 @@
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 
 SOURCE = Path(__file__).resolve().parents[2] / "crates/tun-provider/src/pf-session.sh"
@@ -16,7 +18,11 @@ stub() {
         "-ss") if [ -e states ]; then echo existing; fi ;;
         "-si") if [ -e enabled ]; then echo 'Status: Enabled'; fi ;;
         "-E") touch enabled; echo 'Token: 12345' >&2 ;;
-        "-X 12345") rm enabled ;;
+        "-X 12345") if [ -e stuck ] || [ ! -e enabled ]; then echo 'pf: token invalid' >&2; return 1; fi; rm enabled ;;
+        "-s References")
+            if [ -e unreadable ]; then return 1; fi
+            if [ -e stuck ]; then printf 'TOKENS:\nPID Process Name TOKEN TIMESTAMP\n7 pfctl 12345 0 days 00:01:00\n'
+            else echo 'No pf starter references held'; fi ;;
         "-nv -a $anchor -f -") cat ;;
         "-nv -a $anchor -f session/input") cat session/input ;;
         "-a $anchor -f session/input") cp session/input active ;;
@@ -39,11 +45,12 @@ class Session(unittest.TestCase):
         source = SOURCE.read_text().replace("pf=/sbin/pfctl", STUB).replace(
             "dir=/private/var/run/com.claycosmos.nodalroute.pf", "dir=session")
         self.script = source[:source.index("live_tun()")] + (
-            "live_tun() { [ ! -e lost ]; }\n") + source[source.index("release()"):]
+            "live_tun() { [ ! -e lost ]; }\n") + source[source.index("reference_gone()"):]
         self.script = self.script.replace("/private/var/run/com.claycosmos.nodalroute.pf.lock", "lock")
         self.script = self.script.replace("/bin/launchctl", "test_launch").replace("/sbin/ifconfig", "interfaces")
         self.script = self.script.replace('case "$1" in\narm)', r"""
 chown() { :; }
+awake() { if [ -f uptime ]; then cat uptime; else return 1; fi; }
 stat() { [ "$1" = -f ] && [ "$2" = %m ] && python3 -c 'import os,sys; print(int(os.stat(sys.argv[1]).st_mtime))' "$3"; }
 fingerprint() { if [ -f changed ]; then echo altered; else echo pinned; fi; }
 start_watch() { echo fixture > session/session; }
@@ -66,9 +73,11 @@ interfaces() {
         printf 'inet 100.92.3.8 --> 100.92.3.8\ninet6 fd7a:115c:a1e0::42 prefixlen 48\n'
         return
     fi
+    if [ -f slow ]; then return 0; fi
     printf 'utun22: UP\n inet 172.19.0.1\n'; }
 case "$1" in
 arm)""")
+        self.script = self.script.replace("jot 40", "jot 2")
         self.script = self.script.replace("/sbin/route -n get 100.100.100.100", "ts_route")
         self.assertNotIn("/bin/launchctl", self.script)
         self.assertNotIn("/sbin/pfctl", self.script)
@@ -173,6 +182,71 @@ arm)""")
                 self.invoke("pulse", iface="fixture")
                 self.assertNotIn("1.1.1.1", active.read_text())
                 self.invoke("release")
+
+    def region(self):
+        self.invoke("arm", policy='{"mode":"region"}', region=True,
+                    extra="pass out on utun1 all\npass out inet proto udp to 1.1.1.1\n")
+        return self.root / "session/drift", self.root / "uptime"
+
+    def pulse_at(self, drift, uptime, age, up):
+        """Set the wall-clock age of the measurement and the awake clock."""
+        now = time.time()
+        os.utime(drift, (now - age, now - age))
+        uptime.write_text(str(up))
+        self.invoke("pulse", iface="fixture")
+        return (self.root / "session/blocked").exists()
+
+    def test_sleep_does_not_spend_the_region_limit(self):
+        drift, uptime = self.region()
+        self.assertFalse(self.pulse_at(drift, uptime, 0, 1000))
+        measured = drift.stat().st_mtime
+        # Eight hours of wall time, 20 awake seconds. Shift the record instead of waiting.
+        def slept(up):
+            old = measured - 28800
+            os.utime(drift, (old, old))
+            evidence = self.root / "session/evidence"
+            _, since, checked = evidence.read_text().split()
+            evidence.write_text(f"{int(old)} {since} {checked}\n")
+            uptime.write_text(str(up))
+            self.invoke("pulse", iface="fixture")
+            return (self.root / "session/blocked").exists()
+        self.assertFalse(slept(1020))
+        self.assertFalse(slept(1179))
+        self.assertTrue(slept(1180))
+        self.assertNotIn("1.1.1.1", (self.root / "active").read_text())
+        self.invoke("release")
+
+    def test_region_limit_counts_awake_time_and_renews_only_on_new_evidence(self):
+        drift, uptime = self.region()
+        self.assertFalse(self.pulse_at(drift, uptime, 100, 1000))
+        # Newer evidence renews. It cannot be dated before the previous check.
+        self.assertFalse(self.pulse_at(drift, uptime, 50, 1100))
+        self.assertEqual((self.root / "session/evidence").read_text().split()[1:], ["1050", "1100"])
+        # An older timestamp or a reversed awake clock is not evidence.
+        self.assertTrue(self.pulse_at(drift, uptime, 90, 1110))
+        self.invoke("release")
+        uptime.unlink()
+        drift, uptime = self.region()
+        self.assertFalse(self.pulse_at(drift, uptime, 10, 1000))
+        self.assertTrue(self.pulse_at(drift, uptime, 5, 999))
+        self.invoke("release")
+
+    def test_region_without_an_awake_clock_uses_wall_time(self):
+        drift, _ = self.region()
+        now = time.time()
+        os.utime(drift, (now - 181, now - 181))
+        self.invoke("pulse", iface="fixture")
+        self.assertTrue((self.root / "session/blocked").exists())
+        self.invoke("release")
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS kernel clock")
+    def test_awake_clock_matches_the_system_uptime(self):
+        source = SOURCE.read_text()
+        function = source[source.index("awake() {"):source.index("# The limit is 180 awake")]
+        before = time.clock_gettime(time.CLOCK_UPTIME_RAW)
+        out = subprocess.run(["/bin/sh", "-c", "set -eu\n" + function + "awake"],
+                             capture_output=True, text=True, check=True).stdout
+        self.assertTrue(int(before) <= int(out) <= time.clock_gettime(time.CLOCK_UPTIME_RAW))
 
     def test_region_revokes_even_when_tun_is_down(self):
         self.invoke("arm", policy='{"mode":"region"}', paused=True, region=True,
@@ -280,6 +354,58 @@ arm)""")
         self.invoke("verify", False)
         self.invoke("release")
         self.assertEqual(list(self.root.iterdir()), [self.root / "states"])
+
+    def test_release_after_another_tool_disabled_pf(self):
+        # `pfctl -d` invalidates every enable token, including this session's.
+        self.invoke("arm")
+        (self.root / "enabled").unlink()
+        self.invoke("verify", False)
+        self.invoke("release")
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_release_keeps_the_record_while_the_reference_may_be_held(self):
+        for fault in ("stuck", "unreadable"):
+            with self.subTest(fault=fault):
+                self.invoke("arm")
+                flag = self.root / fault
+                flag.touch()
+                if fault == "unreadable":
+                    (self.root / "enabled").unlink()
+                self.invoke("release", False)
+                self.assertTrue((self.root / "session/token").exists())
+                flag.unlink()
+                self.invoke("release")
+
+    def test_slow_restart_is_adopted_on_the_next_attempt(self):
+        self.invoke("arm", extra="pass out on utun1 all\n")
+        slow = self.root / "slow"
+        slow.touch()
+        self.invoke("recover", False, iface="fixture")
+        self.assertIn("on utun1 ", (self.root / "active").read_text())
+        slow.unlink()
+        # A changed launch configuration still forbids adoption.
+        changed = self.root / "changed"
+        changed.touch()
+        self.invoke("recover", False, iface="fixture")
+        changed.unlink()
+        self.invoke("recover", iface="fixture")
+        self.assertIn("on utun22 ", (self.root / "active").read_text())
+        self.invoke("verify")
+        (self.root / "session/restart").unlink()
+        self.invoke("release")
+        self.assertFalse((self.root / "session").exists())
+
+    def test_foreign_pid_after_a_slow_restart_is_not_adopted(self):
+        self.invoke("arm")
+        slow = self.root / "slow"
+        slow.touch()
+        self.invoke("recover", False, iface="fixture")
+        slow.unlink()
+        (self.root / "session/restart").unlink()
+        (self.root / "replaced").touch()
+        self.invoke("recover", False, iface="fixture")
+        self.assertTrue((self.root / "active").exists())
+        self.invoke("release")
 
     def test_foreign_rules_are_never_removed(self):
         self.invoke("arm")

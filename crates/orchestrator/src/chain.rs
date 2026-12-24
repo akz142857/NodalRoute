@@ -1024,10 +1024,24 @@ impl Orchestrator {
             new_clone_tag,
         };
         let r = &record;
+        // The kernel stores selections by name and keeps a removed one. Without a
+        // stored replacement, a later node with that name would inherit traffic.
+        // An apply in the same group stores the new clone itself.
+        let released = old_clone.as_ref().filter(|(group, tag)| {
+            r.before != r.after
+                && selected.get(group) == Some(tag)
+                && !(activate && *group == r.group)
+        });
+        let mut settled = selected.clone();
+        if let Some((group, _)) = released
+            && let Some(next) = fallback(&doc, group)
+        {
+            settled.insert(group.clone(), next.tag);
+        }
         let reload = Reload {
             record: r,
             undo: false,
-            expected: &selected,
+            expected: &settled,
         };
         let clear_draft = || {
             if preview
@@ -1113,6 +1127,18 @@ impl Orchestrator {
             return Err(stale());
         }
         vault::save_json_atomic(&file, r)?;
+        if let Some((group, _)) = released
+            && let Some(next) = settled.get(group)
+        {
+            let _ack = api.select_proxy(group, next).await;
+            if self.read_selections().await.as_ref() != Some(&settled) {
+                if self.reselect(released, &selected).await {
+                    clear()?;
+                    return Ok(self.outcome("write_failed", None).await);
+                }
+                return Ok(self.outcome("write_unknown", None).await);
+            }
+        }
         if r.before != r.after
             && let Err(e) = self
                 .switch_with_chain_locked(&r.profile, None, None, Some(&reload))
@@ -1120,12 +1146,15 @@ impl Orchestrator {
         {
             let current = self.get_settings().await;
             if current.profile_chains == settings.profile_chains {
+                if !self.reselect(released, &selected).await {
+                    return Ok(self.outcome("reload_unknown", None).await);
+                }
                 clear()?;
                 return Err(e);
             }
             // A process failure may already have restored the prior kernel.
             // Restore settings only with positive evidence of that configuration.
-            if e.rolled_back && self.read_selections().await.as_ref() == Some(&selected) {
+            if e.rolled_back && self.reselect(released, &selected).await {
                 let undo = Reload {
                     undo: true,
                     ..reload
@@ -1139,19 +1168,20 @@ impl Orchestrator {
         let Some(post_reload) = self.read_selections().await else {
             return Ok(self.outcome("reload_mismatch", None).await);
         };
-        let removed_selected_clone = old_clone.as_ref().filter(|(old_group, old_tag)| {
-            r.before != r.after && selected.get(old_group) == Some(old_tag)
+        // Replaced in its own group: the final selection below stores the new clone.
+        let replaced = old_clone.as_ref().filter(|(old_group, old_tag)| {
+            released.is_none() && r.before != r.after && selected.get(old_group) == Some(old_tag)
         });
         // The kernel remembers a selected clone after it is disabled. Bringing the
         // clone back can therefore land the target group on it during the reload.
         let restored_target =
             |k: &str, v: &str| activate && is_isolated && k == r.group && v == r.expected;
-        let reload_ok = post_reload.len() == selected.len()
+        let reload_ok = post_reload.len() == settled.len()
             && post_reload.iter().all(|(k, v)| {
                 restored_target(k, v)
-                    || match removed_selected_clone {
+                    || match replaced {
                         Some((old_group, old_tag)) if k == old_group => v != old_tag,
-                        _ => selected.get(k) == Some(v),
+                        _ => settled.get(k) == Some(v),
                     }
             });
         if !reload_ok {
@@ -1268,6 +1298,17 @@ impl Orchestrator {
         checked_selections(&self.active_api_client().await.ok()?, mode)
             .await
             .ok()
+    }
+
+    /// Put a released clone back after a change that did not happen. True only
+    /// when every group is observed at its original selection.
+    async fn reselect(&self, released: Option<&(String, String)>, selected: &Selections) -> bool {
+        if let Some((group, tag)) = released
+            && let Ok(api) = self.active_api_client().await
+        {
+            let _ack = api.select_proxy(group, tag).await;
+        }
+        self.read_selections().await.as_ref() == Some(selected)
     }
 
     async fn undo_chain(&self, r: &Record, applied: &Selections, selected: &Selections) -> bool {

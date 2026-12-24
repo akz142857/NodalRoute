@@ -1092,3 +1092,52 @@ async fn released_clone_falls_back_exactly_as_previewed() {
         app.stop_kernel().await.unwrap();
     }
 }
+
+// The kernel remembers selections by name. A later node with a released
+// clone's name must not inherit them, so a release stores the fallback first.
+#[tokio::test]
+#[ignore = "requires NODAL_ROUTE_TEST_SING_BOX and local loopback sockets"]
+async fn a_later_node_never_inherits_a_released_selection() {
+    for release in ["disable", "remove", "move"] {
+        let (_dir, app, id) = fixture(profile(false)).await;
+        start(&app, &id).await;
+        let mut c = request(&app, &id, Action::Apply).await;
+        c.isolated = true;
+        let applied = app
+            .change_chain_with(c, async |_, _, _, _, _| evidence(200))
+            .await
+            .unwrap();
+        assert_eq!(applied.status, "verified");
+        let promised = app.chain_preview(&id).await.unwrap().rules[0]
+            .fallback
+            .as_ref()
+            .unwrap()
+            .tag
+            .clone();
+        let mut c = request(&app, &id, Action::Apply).await;
+        c.isolated = true;
+        match release {
+            "disable" => c.action = Action::Disable,
+            "remove" => c.action = Action::Remove,
+            _ => c.group = "Video".into(),
+        }
+        app.change_chain_with(c, async |_, _, _, _, _| evidence(200))
+            .await
+            .unwrap();
+        // A new node takes the old name inside the same group.
+        let raw = app.data.read().await.paths.profile_raw_path(&id);
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(&raw).unwrap()).unwrap();
+        let outbounds = doc["outbounds"].as_array_mut().unwrap();
+        let mut squat = outbounds.iter().find(|o| o["tag"] == "exit").unwrap().clone();
+        squat["tag"] = json!("Asia → exit");
+        let group = outbounds.iter_mut().find(|o| o["tag"] == "AI").unwrap();
+        group["outbounds"].as_array_mut().unwrap().push(json!("Asia → exit"));
+        outbounds.push(squat);
+        std::fs::write(&raw, doc.to_string()).unwrap();
+        app.stop_kernel().await.unwrap();
+        start(&app, &id).await;
+        let after = app.chain_preview(&id).await.unwrap();
+        assert_eq!(after.selections["AI"], promised, "{release}");
+        app.stop_kernel().await.unwrap();
+    }
+}

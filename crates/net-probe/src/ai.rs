@@ -587,19 +587,6 @@ pub async fn probe_ai_readiness(proxy_port: Option<u16>) -> RouteResult<AiReadin
     .await
 }
 
-pub async fn probe_ai_readiness_with_keys(
-    proxy_port: Option<u16>,
-    keys: &ThreatIntelKeys,
-) -> RouteResult<AiReadinessReport> {
-    probe_ai_readiness_with_options(
-        proxy_port,
-        keys,
-        &ScoringPolicy::default(),
-        ScoringProfileMode::Balanced,
-    )
-    .await
-}
-
 fn endpoints_for_service(policy: &ScoringPolicy, service_id: &str) -> Vec<PolicyEndpointDef> {
     policy
         .services
@@ -2150,15 +2137,6 @@ async fn probe_ai_endpoint(
 /// Delegates same-IP EMA stabilization to the versioned `ScoringEngine`.
 pub fn stabilize_same_ip_report(prev: &AiReadinessReport, curr: &mut AiReadinessReport) {
     ScoringEngine::default().stabilize_same_ip_report(prev, curr);
-}
-
-pub fn stabilize_same_ip_report_with_policy(
-    policy: &ScoringPolicy,
-    mode: ScoringProfileMode,
-    prev: &AiReadinessReport,
-    curr: &mut AiReadinessReport,
-) {
-    ScoringEngine::with_policy_and_mode(policy.clone(), mode).stabilize_same_ip_report(prev, curr);
 }
 
 #[cfg(test)]

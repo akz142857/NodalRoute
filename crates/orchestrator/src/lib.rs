@@ -316,7 +316,6 @@ pub struct Orchestrator {
     exit_denials: broadcast::Sender<exit_protection::Denial>,
     telemetry_tx: broadcast::Sender<TelemetryEvent>,
     _telemetry_keepalive: Arc<broadcast::Receiver<TelemetryEvent>>,
-    ai_report_tx: broadcast::Sender<core_model::AiReadinessReport>,
     eval_state_tx: broadcast::Sender<EvalStateSnapshot>,
     latest_eval: watch::Sender<Arc<EvalStateSnapshot>>,
     link_epoch_tx: watch::Sender<u64>,
@@ -413,7 +412,6 @@ impl Orchestrator {
         let (snapshot_tx, snapshot_rx) = watch::channel(snapshot.clone());
         let (events, _) = broadcast::channel(64);
         let (telemetry_tx, telemetry_keepalive) = broadcast::channel(32);
-        let (ai_report_tx, _) = broadcast::channel(16);
         let (eval_state_tx, _) = broadcast::channel(32);
         let (link_epoch_tx, _) = watch::channel(0u64);
         let data = OrchestratorData {
@@ -493,7 +491,6 @@ impl Orchestrator {
             exit_denials: broadcast::channel(16).0,
             telemetry_tx,
             _telemetry_keepalive: Arc::new(telemetry_keepalive),
-            ai_report_tx,
             eval_state_tx,
             eval_inflight: Arc::new(Mutex::new(())),
             eval_trigger: Arc::new(Notify::new()),
@@ -523,10 +520,6 @@ impl Orchestrator {
 
     pub fn subscribe_telemetry(&self) -> broadcast::Receiver<TelemetryEvent> {
         self.telemetry_tx.subscribe()
-    }
-
-    pub fn subscribe_ai_reports(&self) -> broadcast::Receiver<core_model::AiReadinessReport> {
-        self.ai_report_tx.subscribe()
     }
 
     pub fn subscribe_eval_state(&self) -> broadcast::Receiver<EvalStateSnapshot> {

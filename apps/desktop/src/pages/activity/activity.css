@@ -68,9 +68,7 @@
   justify-content: center;
 }
 .act-button:disabled { opacity: .48; }
-.act-danger, .act-error { color: color-mix(in srgb, var(--ds-red) 84%, var(--ds-text-primary)); }
-.act-warning { color: var(--ds-amber); }
-.act-ok { color: var(--ds-green); }
+.act-danger { color: color-mix(in srgb, var(--ds-red) 84%, var(--ds-text-primary)); }
 .act-primary { color: var(--ds-on-accent); background: var(--ds-accent-fill); }
 .act-primary:hover:not(:disabled) { filter: brightness(1.08); }
 .act-field, .act-search {

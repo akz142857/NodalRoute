@@ -147,8 +147,6 @@ export const api = {
     listen<{ service: ExitService; mode: ExitPolicy["mode"]; at: string }>("nodalroute://exit-denied", e => cb(e.payload), { target: "main" }),
   onCoreLogs: (cb: (e: LogBatch) => void): Promise<UnlistenFn> =>
     listen<LogBatch>("nodalroute://core-logs", (e) => cb(e.payload), { target: "main" }),
-  onAiReadiness: (cb: (r: AiReadinessReport) => void): Promise<UnlistenFn> =>
-    listen<AiReadinessReport>("nodalroute://ai-readiness", (e) => cb(e.payload)),
   onEvalState: (cb: (s: EvalStateSnapshot) => void): Promise<UnlistenFn> =>
     listen<EvalStateSnapshot>("nodalroute://eval-state", (e) => cb(e.payload)),
 
@@ -298,7 +296,6 @@ export const api = {
   runCloudflareSpeedtest: (downloadMb: number, uploadMb: number) =>
     invoke<SpeedTestResult>("run_cloudflare_speedtest", { downloadMb, uploadMb }),
   probeAiReadiness: () => invoke<AiReadinessReport>("probe_ai_readiness"),
-  getCachedAiReadiness: () => invoke<AiReadinessReport | null>("get_cached_ai_readiness"),
   getEvalState: () => invoke<EvalStateSnapshot>("get_eval_state"),
   setEvalInterval: (intervalMins: number) =>
     invoke<EvalStateSnapshot>("set_eval_interval", { intervalMins }),

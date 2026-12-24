@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { chainChoices, chainNodes, chainScope, isolatedChainScope, reachable } from "../src/chain.ts";
+import { chainChoices, chainImpact, chainNodes, chainScope, isolatedChainScope, reachable } from "../src/chain.ts";
 
 const nodes = chainNodes({ outbounds: [
   { tag: "Office", type: "selector", outbounds: ["Auto", "A"] },
@@ -110,4 +110,22 @@ test("isolatedChainScope prevents cycles into target selectors and prefers group
   const blocked = isolatedChainScope(map, choices, "US", "Parent", "");
   assert.equal(blocked.groups.length, 0);
   assert.equal(blocked.cycleBlocked, true);
+});
+
+test("chainImpact reports a replaced chain and the exit a group falls back to", () => {
+  const rule = { id: "x", enabled: true, landing_tag: "US", transit_tag: "HK", group: "AI", isolated: true,
+    active_in_group: true, fallback: { tag: "direct", proxy_only: false } };
+  const change = { action: "disable", landing: "US", transit: "HK", group: "AI" };
+  assert.deepEqual(chainImpact([rule], change), {
+    replaced: undefined, released: { group: "AI", tag: "direct", proxy_only: false } });
+  // Same group: the new clone is selected right after the reload.
+  assert.deepEqual(chainImpact([rule], { ...change, action: "apply", transit: "SG" }), { replaced: rule, released: undefined });
+  // Moving to another group releases the old one.
+  const moved = chainImpact([rule], { ...change, action: "apply", group: "Video" });
+  assert.equal(moved.replaced, rule);
+  assert.equal(moved.released.group, "AI");
+  assert.deepEqual(chainImpact([rule], { ...change, action: "apply" }), { replaced: undefined, released: undefined });
+  assert.deepEqual(chainImpact([{ ...rule, active_in_group: false }], change).released, undefined);
+  assert.deepEqual(chainImpact([rule], { ...change, landing: "JP" }), {});
+  assert.deepEqual(chainImpact([rule], { ...change, action: "acknowledge" }), {});
 });

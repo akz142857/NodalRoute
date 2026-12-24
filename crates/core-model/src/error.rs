@@ -81,11 +81,6 @@ impl RouteError {
         self.rolled_back = rolled_back;
         self
     }
-
-    pub fn non_recoverable(mut self) -> Self {
-        self.recoverable = false;
-        self
-    }
 }
 
 pub type RouteResult<T> = Result<T, RouteError>;

@@ -350,9 +350,6 @@ impl Orchestrator {
                 if data.eval_route == route && data.intel_auth_generation == auth_generation {
                     data.previous_ai_report = None;
                     data.set_current_report(report.clone());
-                    if app.ai_report_tx.receiver_count() > 0 {
-                        let _ = app.ai_report_tx.send(report.clone());
-                    }
                     Ok(report)
                 } else {
                     Err(route_error())

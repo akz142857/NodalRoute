@@ -52,45 +52,40 @@ impl Detours {
     }
 }
 
-fn reaches_node(
-    outbounds: &[Value],
-    by_tag: &HashMap<String, usize>,
-    start_idx: usize,
-    target_idx: usize,
-) -> bool {
-    let mut stack = vec![start_idx];
+/// Every node reachable from `start` over group membership and detours.
+fn reach(outbounds: &[Value], by_tag: &HashMap<String, usize>, start: usize) -> Vec<bool> {
+    let mut stack = vec![start];
     let mut visited = vec![false; outbounds.len()];
     while let Some(cur) = stack.pop() {
-        if cur == target_idx {
-            return true;
-        }
-        if visited[cur] {
+        if std::mem::replace(&mut visited[cur], true) {
             continue;
         }
-        visited[cur] = true;
-        if let Some(members) = outbounds[cur].get("outbounds").and_then(Value::as_array) {
-            for m in members.iter().filter_map(Value::as_str) {
-                if let Some(&idx) = by_tag.get(m) {
-                    stack.push(idx);
-                }
-            }
-        }
-        if let Some(detour) = outbounds[cur].get("detour").and_then(Value::as_str)
-            && let Some(&idx) = by_tag.get(detour)
-        {
-            stack.push(idx);
-        }
+        let ob = &outbounds[cur];
+        stack.extend(
+            ob["outbounds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(ob.get("detour"))
+                .filter_map(|tag| by_tag.get(tag.as_str()?).copied()),
+        );
     }
-    false
+    visited
 }
 
-pub(super) fn apply(outbounds: &mut [Value], rules: &[ChainProxyRule]) {
+/// Duplicate tags keep their first position.
+fn index(outbounds: &[Value]) -> HashMap<String, usize> {
     let mut by_tag = HashMap::with_capacity(outbounds.len());
     for (i, ob) in outbounds.iter().enumerate() {
-        if let Some(tag) = ob.get("tag").and_then(Value::as_str) {
+        if let Some(tag) = ob["tag"].as_str() {
             by_tag.entry(tag.to_owned()).or_insert(i);
         }
     }
+    by_tag
+}
+
+pub(super) fn apply(outbounds: &mut [Value], rules: &[ChainProxyRule]) {
+    let by_tag = index(outbounds);
     let mut next = vec![None; outbounds.len()];
     for ob in outbounds.iter() {
         if let Some(tag) = ob.get("tag").and_then(Value::as_str)
@@ -100,6 +95,9 @@ pub(super) fn apply(outbounds: &mut [Value], rules: &[ChainProxyRule]) {
         }
     }
     let mut graph = Detours::new(next);
+    // Many exits usually share one relay group. `reached[g]` stays exact while
+    // edges are only added below nodes that `g` cannot reach.
+    let mut reached: HashMap<usize, Vec<bool>> = HashMap::new();
     for rule in rules.iter().filter(|r| r.enabled) {
         let landing = rule.landing_tag.trim();
         let transit = rule.transit_tag.trim();
@@ -114,7 +112,9 @@ pub(super) fn apply(outbounds: &mut [Value], rules: &[ChainProxyRule]) {
             continue;
         }
         if matches!(transit_ty, Some("selector" | "urltest"))
-            && reaches_node(outbounds, &by_tag, to, from)
+            && reached
+                .entry(to)
+                .or_insert_with(|| reach(outbounds, &by_tag, to))[from]
         {
             continue;
         }
@@ -123,7 +123,13 @@ pub(super) fn apply(outbounds: &mut [Value], rules: &[ChainProxyRule]) {
             && !matches!(ty, "selector" | "urltest" | "direct" | "block" | "dns")
             && graph.link(from, to)
         {
+            let replaced = ob.get("detour").is_some();
             ob["detour"] = Value::String(transit.to_string());
+            if replaced {
+                reached.clear();
+            } else {
+                reached.retain(|_, seen| !seen[from]);
+            }
         }
     }
 }
@@ -191,59 +197,60 @@ pub fn find_isolated_tag(doc: &Value, group: &str, landing: &str, transit: &str)
     None
 }
 
+const ISOLATED_CYCLE: &str = "中转节点与目标策略组形成循环，请更换节点或策略组";
+
+/// Everything except acyclicity. Returns the positions of landing and group.
+fn isolated_endpoints(
+    outbounds: &[Value],
+    by_tag: &HashMap<String, usize>,
+    landing: &str,
+    transit: &str,
+    group: &str,
+) -> RouteResult<(usize, usize)> {
+    let find = |tag: &str| {
+        by_tag
+            .get(tag)
+            .copied()
+            .filter(|_| !tag.is_empty() && tag.trim() == tag)
+            .ok_or_else(|| crate::source::invalid("当前配置中缺少节点或策略组，请刷新后重试"))
+    };
+    let (landing_idx, transit_idx, group_idx) = (find(landing)?, find(transit)?, find(group)?);
+    let kind = |i: usize| outbounds[i]["type"].as_str();
+    let reason = if landing == transit {
+        "中转节点和落地节点不能相同"
+    } else if matches!(
+        kind(landing_idx),
+        None | Some("" | "direct" | "block" | "dns" | "selector" | "urltest")
+    ) {
+        "落地必须是独立代理节点"
+    } else if crate::source::pending_pin(&outbounds[landing_idx]).is_some() {
+        "该落地节点启用了证书固定，暂不支持作为链式代理落地节点"
+    } else if outbounds[landing_idx]["domain_resolver"] == "nodalroute-internal-dns" {
+        "该落地节点绑定了内网 DNS 解析，暂不支持作为链式代理落地节点"
+    } else if transit == "direct"
+        || matches!(kind(transit_idx), None | Some("" | "direct" | "block" | "dns"))
+    {
+        "中转节点类型不受支持"
+    } else if kind(group_idx) != Some("selector") {
+        "目标策略组必须是可手动切换的选择组"
+    } else {
+        return Ok((landing_idx, group_idx));
+    };
+    Err(crate::source::invalid(reason))
+}
+
 /// Validates that an isolated chain (`transit → landing` cloned into `group`)
 /// is acyclic and references valid outbounds without mutating `landing`.
+/// The clone adds only `group → clone → transit`, so a cycle exists exactly
+/// when `transit` already reaches `group`.
 pub fn validate_isolated(doc: &Value, landing: &str, transit: &str, group: &str) -> RouteResult<()> {
     let outbounds = doc["outbounds"]
         .as_array()
         .ok_or_else(|| crate::source::invalid("当前配置缺少出站节点"))?;
-    let mut by_tag = HashMap::with_capacity(outbounds.len());
-    for (i, ob) in outbounds.iter().enumerate() {
-        if let Some(tag) = ob.get("tag").and_then(Value::as_str) {
-            by_tag.entry(tag.to_owned()).or_insert(i);
-        }
-    }
-    for tag in [landing, transit, group] {
-        if tag.is_empty() || tag.trim() != tag || !by_tag.contains_key(tag) {
-            return Err(crate::source::invalid("当前配置中缺少节点或策略组，请刷新后重试"));
-        }
-    }
-    if landing == transit {
-        return Err(crate::source::invalid("中转节点和落地节点不能相同"));
-    }
-    let landing_idx = by_tag[landing];
-    let transit_idx = by_tag[transit];
-    let group_idx = by_tag[group];
-    let landing_ty = outbounds[landing_idx].get("type").and_then(Value::as_str);
-    if matches!(
-        landing_ty,
-        None | Some("" | "direct" | "block" | "dns" | "selector" | "urltest")
-    ) {
-        return Err(crate::source::invalid("落地必须是独立代理节点"));
-    }
-    if crate::source::pending_pin(&outbounds[landing_idx]).is_some() {
-        return Err(crate::source::invalid(
-            "该落地节点启用了证书固定，暂不支持作为链式代理落地节点",
-        ));
-    }
-    if outbounds[landing_idx]
-        .get("domain_resolver")
-        .and_then(Value::as_str)
-        == Some("nodalroute-internal-dns")
-    {
-        return Err(crate::source::invalid(
-            "该落地节点绑定了内网 DNS 解析，暂不支持作为链式代理落地节点",
-        ));
-    }
-    let transit_ty = outbounds[transit_idx].get("type").and_then(Value::as_str);
-    if transit == "direct" || matches!(transit_ty, None | Some("" | "direct" | "block" | "dns")) {
-        return Err(crate::source::invalid("中转节点类型不受支持"));
-    }
-    if outbounds[group_idx].get("type").and_then(Value::as_str) != Some("selector") {
-        return Err(crate::source::invalid("目标策略组必须是可手动切换的选择组"));
-    }
-    if reaches_node(outbounds, &by_tag, transit_idx, group_idx) {
-        return Err(crate::source::invalid("中转节点与目标策略组形成循环，请更换节点或策略组"));
+    let by_tag = index(outbounds);
+    let (_, group_idx) = isolated_endpoints(outbounds, &by_tag, landing, transit, group)?;
+    if reach(outbounds, &by_tag, by_tag[transit])[group_idx] {
+        return Err(crate::source::invalid(ISOLATED_CYCLE));
     }
     Ok(())
 }
@@ -251,59 +258,50 @@ pub fn validate_isolated(doc: &Value, landing: &str, transit: &str, group: &str)
 /// Applies all enabled `isolated == true` profile chains by cloning each landing
 /// outbound with `detour = transit_tag` and appending it only to `entry.group`.
 /// Returns a deterministic map of `landing_tag -> cloned_tag`.
+///
+/// Edges are only ever added, so one check of the final graph is equivalent to
+/// checking after every clone.
 pub(super) fn apply_isolated(
     doc: &mut Value,
     local: &BTreeMap<String, ScopedChain>,
 ) -> RouteResult<BTreeMap<String, String>> {
     let mut created = BTreeMap::new();
-    let has_any = local
-        .values()
-        .any(|e| e.isolated && e.rule.as_ref().is_some_and(|r| r.enabled));
-    if !has_any {
+    let active: Vec<_> = local
+        .iter()
+        .filter(|(_, e)| e.isolated)
+        .filter_map(|(key, e)| Some((key, &e.group, e.rule.as_ref().filter(|r| r.enabled)?)))
+        .collect();
+    if active.is_empty() {
         return Ok(created);
     }
     let mut existing: HashSet<String> = ["outbounds", "endpoints"]
         .into_iter()
         .flat_map(|k| doc[k].as_array().into_iter().flatten())
-        .filter_map(|ob| ob.get("tag").and_then(Value::as_str).map(str::to_owned))
+        .filter_map(|ob| ob["tag"].as_str().map(str::to_owned))
         .collect();
-    for (landing_key, entry) in local {
-        if !entry.isolated {
-            continue;
-        }
-        let Some(rule) = entry.rule.as_ref().filter(|r| r.enabled) else {
-            continue;
-        };
-        if rule.landing_tag != *landing_key {
+    let outbounds = doc["outbounds"]
+        .as_array_mut()
+        .ok_or_else(|| crate::source::invalid("当前配置缺少出站节点"))?;
+    let by_tag = index(outbounds);
+    for (key, group, rule) in active {
+        if rule.landing_tag != *key {
             return Err(crate::source::invalid("链式代理规则与落地节点不匹配"));
         }
-        validate_isolated(doc, &rule.landing_tag, &rule.transit_tag, &entry.group)?;
-        let clone_tag = isolated_tag(&existing, &rule.landing_tag, &rule.transit_tag);
-        existing.insert(clone_tag.clone());
-        let outbounds = doc["outbounds"]
+        let (landing, group) =
+            isolated_endpoints(outbounds, &by_tag, &rule.landing_tag, &rule.transit_tag, group)?;
+        let tag = isolated_tag(&existing, &rule.landing_tag, &rule.transit_tag);
+        existing.insert(tag.clone());
+        let mut clone = outbounds[landing].clone();
+        clone["tag"] = Value::String(tag.clone());
+        clone["detour"] = Value::String(rule.transit_tag.clone());
+        outbounds[group]["outbounds"]
             .as_array_mut()
-            .ok_or_else(|| crate::source::invalid("当前配置缺少出站节点"))?;
-        let mut cloned = outbounds
-            .iter()
-            .find(|ob| ob.get("tag").and_then(Value::as_str) == Some(rule.landing_tag.as_str()))
-            .cloned()
-            .ok_or_else(|| crate::source::invalid("当前配置中缺少落地节点"))?;
-        cloned["tag"] = Value::String(clone_tag.clone());
-        cloned["detour"] = Value::String(rule.transit_tag.clone());
-        outbounds.push(cloned);
-        let group_ob = outbounds
-            .iter_mut()
-            .find(|ob| ob.get("tag").and_then(Value::as_str) == Some(entry.group.as_str()))
-            .ok_or_else(|| crate::source::invalid("当前配置中缺少目标策略组"))?;
-        let members = group_ob
-            .get_mut("outbounds")
-            .and_then(Value::as_array_mut)
-            .ok_or_else(|| crate::source::invalid("目标策略组缺少成员列表"))?;
-        if !members.iter().any(|m| m.as_str() == Some(clone_tag.as_str())) {
-            members.push(Value::String(clone_tag.clone()));
-        }
-        created.insert(rule.landing_tag.clone(), clone_tag);
+            .ok_or_else(|| crate::source::invalid("目标策略组缺少成员列表"))?
+            .push(Value::String(tag.clone()));
+        outbounds.push(clone);
+        created.insert(rule.landing_tag.clone(), tag);
     }
+    crate::source::validate_graph(outbounds).map_err(|_| crate::source::invalid(ISOLATED_CYCLE))?;
     Ok(created)
 }
 
@@ -505,6 +503,137 @@ pub(super) fn chain_consumers_indexed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    /// Two selectors and three nodes. Bits choose group members and detours.
+    fn small_graph(bits: u32) -> Vec<Value> {
+        let tags = ["G", "H", "a", "b", "c"];
+        let mut out = Vec::new();
+        for (g, shift) in [("G", 0), ("H", 4)] {
+            let members: Vec<_> = tags
+                .iter()
+                .filter(|t| **t != g)
+                .enumerate()
+                .filter(|(i, _)| bits >> (shift + i) & 1 == 1)
+                .map(|(_, t)| *t)
+                .collect();
+            out.push(json!({"tag":g,"type":"selector","outbounds":members}));
+        }
+        for (i, tag) in ["a", "b", "c"].into_iter().enumerate() {
+            let mut node = json!({"tag":tag,"type":"socks"});
+            if bits >> (8 + i) & 1 == 1 {
+                node["detour"] = json!(["b", "H", "G"][i]);
+            }
+            out.push(node);
+        }
+        out
+    }
+
+    fn scoped(group: &str, landing: &str, transit: &str) -> ScopedChain {
+        ScopedChain {
+            group: group.into(),
+            rule: Some(ChainProxyRule {
+                id: "x".into(),
+                enabled: true,
+                landing_tag: landing.into(),
+                transit_tag: transit.into(),
+            }),
+            isolated: true,
+        }
+    }
+
+    /// I73, I74. For every valid graph in the universe and every pair of chains:
+    /// a chain is accepted exactly when the result is acyclic, and removing the
+    /// clones restores the original outbounds byte for byte.
+    #[test]
+    fn isolated_chains_are_exact_and_leave_the_source_untouched() {
+        let relays = ["G", "H", "a", "b", "c"];
+        let (mut accepted, mut rejected) = (0, 0);
+        for bits in 0..1u32 << 11 {
+            let source = small_graph(bits);
+            if crate::source::validate_graph(&source).is_err() {
+                continue;
+            }
+            let doc = json!({"outbounds":source});
+            for group in ["G", "H"] {
+                for relay in relays.into_iter().filter(|t| *t != "a") {
+                    let single = validate_isolated(&doc, "a", relay, group).is_ok();
+                    for (other_group, other_relay) in [("G", "a"), ("G", "H"), ("H", "G"), ("H", "c")] {
+                        let local = BTreeMap::from([
+                            ("a".to_owned(), scoped(group, "a", relay)),
+                            ("b".to_owned(), scoped(other_group, "b", other_relay)),
+                        ]);
+                        // Reference: insert one at a time, checking each step.
+                        let mut plain = source.clone();
+                        for (landing, entry) in &local {
+                            let transit = &entry.rule.as_ref().unwrap().transit_tag;
+                            let tag = format!("{transit} → {landing}");
+                            let mut clone =
+                                plain.iter().find(|o| o["tag"] == *landing).unwrap().clone();
+                            clone["tag"] = json!(tag);
+                            clone["detour"] = json!(transit);
+                            plain.iter_mut().find(|o| o["tag"] == *entry.group).unwrap()["outbounds"]
+                                .as_array_mut()
+                                .unwrap()
+                                .push(json!(tag));
+                            plain.push(clone);
+                        }
+                        let expected = crate::source::validate_graph(&plain).is_ok();
+                        let mut actual = doc.clone();
+                        let result = apply_isolated(&mut actual, &local);
+                        assert_eq!(result.is_ok(), expected, "{bits} {group} {relay}");
+                        if let Ok(created) = result {
+                            assert!(single);
+                            assert_eq!(actual["outbounds"], json!(plain));
+                            let tags: HashSet<_> = created.values().map(String::as_str).collect();
+                            let mut restored = plain;
+                            restored.retain(|o| !tags.contains(o["tag"].as_str().unwrap()));
+                            for ob in &mut restored {
+                                if let Some(m) = ob.get_mut("outbounds").and_then(Value::as_array_mut) {
+                                    m.retain(|t| !tags.contains(t.as_str().unwrap()));
+                                }
+                            }
+                            assert_eq!(restored, source);
+                            accepted += 1;
+                        } else {
+                            rejected += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(accepted > 1_000 && rejected > 1_000, "{accepted} {rejected}");
+    }
+
+    /// I75. Cached reachability must decide exactly like a fresh walk per rule.
+    #[test]
+    fn cached_relay_reachability_matches_a_fresh_walk() {
+        let tags = ["a", "b", "c", "G", "H"];
+        let pairs: Vec<_> = tags[..3]
+            .iter()
+            .flat_map(|l| tags.iter().filter(move |t| *t != l).map(move |t| (*l, *t)))
+            .collect();
+        let rule = |(landing, transit): (&str, &str)| scoped("G", landing, transit).rule.unwrap();
+        for bits in 0..1u32 << 11 {
+            let source = small_graph(bits);
+            if crate::source::validate_graph(&source).is_err() {
+                continue;
+            }
+            for (i, &first) in pairs.iter().enumerate() {
+                for (j, &second) in pairs.iter().enumerate() {
+                    let third = pairs[(i * 5 + j * 7 + bits as usize) % pairs.len()];
+                    let rules = [first, second, third].map(rule);
+                    let mut batched = source.clone();
+                    apply(&mut batched, &rules);
+                    let mut stepwise = source.clone();
+                    for one in &rules {
+                        apply(&mut stepwise, std::slice::from_ref(one));
+                    }
+                    assert_eq!(batched, stepwise, "{bits} {first:?} {second:?} {third:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn all_three_vertex_graphs_and_four_successive_edits_match_plain_walk() {

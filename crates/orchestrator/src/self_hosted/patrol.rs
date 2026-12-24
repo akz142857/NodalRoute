@@ -728,10 +728,6 @@ pub fn extract_patrol_anomalies_from_audit(
     (health, anomalies, cert_drifted)
 }
 
-pub fn extract_offline_anomaly(err_msg: &str) -> (PatrolHealthStatus, Vec<PatrolAnomalySummary>) {
-    extract_offline_anomaly_for(err_msg, &[])
-}
-
 pub fn extract_offline_anomaly_for(
     err_msg: &str,
     forbidden_hosts: &[&str],

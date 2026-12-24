@@ -19,7 +19,6 @@ pub const SINGBOX_UNIT_NAME: &str = "sing-box.service";
 pub const SINGBOX_CONFIG_DIR: &str = "/etc/sing-box";
 pub const SINGBOX_CONFIG_PATH: &str = "/etc/sing-box/config.json";
 pub const DROPIN_DIR: &str = "/etc/systemd/system/sing-box.service.d";
-pub const DROPIN_FILENAME: &str = "90-nodalroute-hardening.conf";
 pub const DROPIN_FULL_PATH: &str =
     "/etc/systemd/system/sing-box.service.d/90-nodalroute-hardening.conf";
 pub const BACKUP_ROOT: &str = "/var/backups/nodalroute-sing-box";

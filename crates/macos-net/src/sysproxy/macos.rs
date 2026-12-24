@@ -46,31 +46,6 @@ pub fn read_primary_interface_via_sc() -> Option<String> {
     get_dict_string(&dict, "PrimaryInterface")
 }
 
-/// Reads the active macOS primary DNS server address purely via `SCDynamicStore` FFI (<0.2ms).
-pub fn read_primary_dns_via_sc() -> Option<String> {
-    let store = SCDynamicStoreBuilder::new("NodalRoute-primary-dns").build()?;
-    let plist = store.get(CFString::new("State:/Network/Global/DNS"))?;
-    let dict = plist.downcast::<CFDictionary>()?;
-    let key = CFString::new("ServerAddresses");
-    let val_ptr = dict.find(key.as_CFTypeRef() as *const _)?;
-    let cf_type = unsafe {
-        system_configuration::core_foundation::base::CFType::wrap_under_get_rule(*val_ptr)
-    };
-    let arr = cf_type.downcast::<CFArray>()?;
-    for item_ptr in arr.iter() {
-        let item = unsafe {
-            system_configuration::core_foundation::base::CFType::wrap_under_get_rule(*item_ptr)
-        };
-        if let Some(s) = item.downcast::<CFString>() {
-            let ip = s.to_string();
-            if ip != "127.0.0.1" && ip != "::1" {
-                return Some(ip);
-            }
-        }
-    }
-    None
-}
-
 /// Reads macOS NetworkServices and their current Proxy setup dictionaries purely via
 /// `SCPreferences` + `SCDynamicStore` native FFI (zero subprocess spawns, <1ms).
 pub fn read_macos_services_via_sc() -> RouteResult<Vec<NetworkServiceProxy>> {

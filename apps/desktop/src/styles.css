@@ -414,7 +414,7 @@ body,
 
 /* WebKit's native popup bezel ignores field height and padding on macOS.
    Keep the native options menu and keyboard handling. */
-select:is(.pref-field, .hig-select, .hig-input) {
+select:is(.pref-field, .hig-input) {
   -webkit-appearance: none;
   appearance: none;
   min-width: 0;
@@ -427,7 +427,7 @@ select:is(.pref-field, .hig-select, .hig-input) {
 
 /* Compact controls have their own size. Form selects keep the input's
    dimensions, surface and focus ring, including for a valid empty value. */
-select:is(.pref-field, .hig-select) {
+select.pref-field {
   height: 29px;
   padding-block: 0;
   padding-left: 10px;
@@ -439,17 +439,17 @@ select:is(.pref-field, .hig-select) {
   line-height: 1.4;
   transition: background-color 120ms ease;
 }
-select:is(.pref-field, .hig-select):enabled:hover {
+select.pref-field:enabled:hover {
   background-color: var(--ds-control-hover);
 }
-select:is(.pref-field, .hig-select):has(option[value=""]:checked) {
+select.pref-field:has(option[value=""]:checked) {
   color: var(--ds-text-secondary);
 }
-select:is(.pref-field, .hig-select) option:enabled {
+select.pref-field option:enabled {
   color: var(--ds-text-primary);
 }
 @media (forced-colors: active) {
-  select:is(.pref-field, .hig-select, .hig-input) {
+  select:is(.pref-field, .hig-input) {
     appearance: auto;
     background-image: none;
     padding-right: 10px;

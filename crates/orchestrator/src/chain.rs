@@ -68,6 +68,27 @@ struct RuleItem {
     applied_tag: Option<String>,
     active_in_group: bool,
     active_in_config: bool,
+    fallback: Option<Fallback>,
+}
+
+/// Where the kernel moves the group when the selected clone goes away. A stored
+/// selection that no longer exists is replaced by `default`, then the first member.
+#[derive(Serialize)]
+struct Fallback {
+    tag: String,
+    proxy_only: bool,
+}
+
+fn fallback(doc: &Value, group: &str) -> Option<Fallback> {
+    let group = node(doc, group)?;
+    let tag = group["default"]
+        .as_str()
+        .filter(|tag| !tag.is_empty())
+        .or_else(|| group["outbounds"][0].as_str())?;
+    Some(Fallback {
+        tag: tag.to_owned(),
+        proxy_only: singbox_compiler::exit_protection::is_proxy_only(doc, tag),
+    })
 }
 
 #[derive(Serialize)]
@@ -340,6 +361,9 @@ impl Orchestrator {
                 let active_in_group = applied_tag
                     .as_ref()
                     .is_some_and(|tag| !group.is_empty() && selected.get(&group) == Some(tag));
+                let fallback = (isolated && active_in_group)
+                    .then(|| fallback(&doc, &group))
+                    .flatten();
                 RuleItem {
                     id: r.id,
                     enabled: r.enabled,
@@ -350,6 +374,7 @@ impl Orchestrator {
                     applied_tag,
                     active_in_group,
                     active_in_config,
+                    fallback,
                 }
             })
             .collect();
@@ -1117,18 +1142,18 @@ impl Orchestrator {
         let removed_selected_clone = old_clone.as_ref().filter(|(old_group, old_tag)| {
             r.before != r.after && selected.get(old_group) == Some(old_tag)
         });
-        let reload_ok = if let Some((old_group, old_tag)) = removed_selected_clone {
-            post_reload.len() == selected.len()
-                && post_reload.iter().all(|(k, v)| {
-                    if k == old_group {
-                        v != old_tag
-                    } else {
-                        selected.get(k) == Some(v)
+        // The kernel remembers a selected clone after it is disabled. Bringing the
+        // clone back can therefore land the target group on it during the reload.
+        let restored_target =
+            |k: &str, v: &str| activate && is_isolated && k == r.group && v == r.expected;
+        let reload_ok = post_reload.len() == selected.len()
+            && post_reload.iter().all(|(k, v)| {
+                restored_target(k, v)
+                    || match removed_selected_clone {
+                        Some((old_group, old_tag)) if k == old_group => v != old_tag,
+                        _ => selected.get(k) == Some(v),
                     }
-                })
-        } else {
-            post_reload == selected
-        };
+            });
         if !reload_ok {
             return Ok(self.outcome("reload_mismatch", None).await);
         }

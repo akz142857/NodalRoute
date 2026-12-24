@@ -153,6 +153,11 @@ impl<'a> Outbounds<'a> {
     }
 }
 
+/// Whether every member this tag can currently resolve to is a proxy.
+pub fn is_proxy_only(doc: &Value, tag: &str) -> bool {
+    Outbounds::new(doc).kind(tag) == PathKind::Proxy
+}
+
 /// Classify only concrete outbound tags observed in live connection chains.
 /// Selector names and the configured default do not prove where traffic went.
 pub fn concrete_paths(doc: &Value) -> HashMap<String, PathKind> {

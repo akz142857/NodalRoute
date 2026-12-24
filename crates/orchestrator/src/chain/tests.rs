@@ -1035,3 +1035,60 @@ async fn find_isolated_tag_ignores_preexisting_same_name_detour_and_empty_parens
         json!(true)
     );
 }
+
+/// The preview promises where a group lands once its selected clone goes away.
+/// Compare that promise with the real kernel for every way of releasing it.
+#[tokio::test]
+#[ignore = "needs NODAL_ROUTE_TEST_SING_BOX"]
+async fn released_clone_falls_back_exactly_as_previewed() {
+    for (default, expected, proxy_only) in [
+        (json!("video"), "video", true),
+        (json!("local"), "local", false),
+        (Value::Null, "base", true),
+    ] {
+        let mut doc = profile(false);
+        let outbounds = doc["outbounds"].as_array_mut().unwrap();
+        outbounds.push(json!({"type":"direct","tag":"local"}));
+        outbounds[2]["outbounds"] = json!(["base", "exit", "video", "local"]);
+        if !default.is_null() {
+            outbounds[2]["default"] = default;
+        }
+        let (_dir, app, id) = fixture(doc).await;
+        start(&app, &id).await;
+        for release in ["disable", "remove", "move"] {
+            let mut c = request(&app, &id, Action::Apply).await;
+            c.isolated = true;
+            let applied = app
+                .change_chain_with(c, async |_, _, _, _, _| evidence(200))
+                .await
+                .unwrap();
+            assert_eq!(applied.status, "verified");
+            let preview = app.chain_preview(&id).await.unwrap();
+            assert_eq!(preview.selections["AI"], "Asia → exit");
+            let promised = preview.rules[0].fallback.as_ref().unwrap();
+            assert_eq!(promised.tag, expected);
+            assert_eq!(promised.proxy_only, proxy_only);
+            let mut c = request(&app, &id, Action::Apply).await;
+            c.isolated = true;
+            match release {
+                "disable" => c.action = Action::Disable,
+                "remove" => c.action = Action::Remove,
+                _ => c.group = "Video".into(),
+            }
+            let released = app
+                .change_chain_with(c, async |_, _, _, _, _| evidence(200))
+                .await
+                .unwrap();
+            let status = match release {
+                "disable" => "updated",
+                "remove" => "removed",
+                _ => "verified",
+            };
+            assert_eq!(released.status, status, "{release}");
+            let after = app.chain_preview(&id).await.unwrap();
+            assert_eq!(after.selections["AI"], expected, "{release}");
+            assert!(after.recovery.is_none());
+        }
+        app.stop_kernel().await.unwrap();
+    }
+}

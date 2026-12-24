@@ -1170,6 +1170,8 @@ def check_buddies(page, capture):
     page.emulate_media(color_scheme="light", reduced_motion="no-preference")
     page.goto("https://app.test/")
     # Route Buddies lives in Preferences (directly visible, no hidden reveal, no Meta+8).
+    # The shell loads lazily, so a shortcut sent right after goto can be lost.
+    expect(page.locator('aside nav button[aria-current="page"]')).to_be_visible()
     page.keyboard.press("Meta+8")
     current_main = page.locator('aside nav button[aria-current="page"]')
     expect(current_main).to_contain_text("流量统计")
@@ -1273,6 +1275,7 @@ def check_interface(page, capture):
     capture("chain-en-dark")
     page.keyboard.press("Escape")
     expect(page.get_by_role("dialog")).to_have_count(0)
+    page.keyboard.press("Meta+1")
     expect(page.get_by_text(re.compile("^Profile · 日常网络"))).to_be_visible()
     capture("overview-en-dark")
     page.reload()
@@ -2430,6 +2433,15 @@ def smoke(page):
     dialog.get_by_role("button", name="应用链式代理").click()
     expect(chain_main.get_by_text("链式代理已应用并切换到目标策略组", exact=False)).to_be_visible()
     assert page.evaluate("chainRules[0].transit_tag === 'SG-02' && chainRules[0].landing_tag === 'US-01'")
+    page.evaluate("""Object.assign(window.chainRules[0], {isolated:true, enabled:true, active_in_config:true,
+        active_in_group:true, fallback:{tag:"直连", proxy_only:false}})""")
+    chain_main.get_by_role("button", name="刷新", exact=True).click()
+    chain_main.get_by_role("button", name="停用", exact=True).click()
+    sheet = page.get_by_role("dialog")
+    expect(sheet).to_contain_text("策略组「AI」将改用「直连」。该出口可能直连，网站会看到本机 IP。")
+    capture("chain-disable-direct")
+    page.keyboard.press("Escape")
+    expect(sheet).to_have_count(0)
     page.evaluate('window.chainRecovery = {profile:"other",profile_name:"Work",group:"AI",landing:"US-01",previous:"A",expected:"US-01",state:"after"}')
     chain_main.get_by_role("button", name="刷新", exact=True).click()
     expect(chain_main.get_by_text("请切换到订阅「Work」", exact=False)).to_be_visible()

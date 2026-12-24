@@ -253,9 +253,15 @@ fn check_policy(
     // Scoped chain preservation (I55): only block when a chain that was active
     // in `old` would be broken by `after`. Unrelated global rules for other
     // profiles must not brick refreshing this profile.
-    for landing in old_isolated.keys() {
-        if !new_isolated.contains_key(landing) {
-            return Err(fail("An enabled proxy chain would be broken"));
+    // The kernel also stores the selected chain by its generated name. If a
+    // source node takes that name, the selection silently moves to that node.
+    for (landing, tag) in old_isolated {
+        match new_isolated.get(landing) {
+            None => return Err(fail("An enabled proxy chain would be broken")),
+            Some(now) if now != tag => {
+                return Err(fail("A node name conflicts with an enabled proxy chain"));
+            }
+            _ => {}
         }
     }
     for chain in settings.chain_proxies.iter().filter(|c| c.enabled) {
@@ -1244,6 +1250,27 @@ mod tests {
         let mut scoped = settings.clone();
         scoped.chain_proxies = scoped.effective_in_place_chains("p1");
         check_compiled_change(&old, &new, &scoped).unwrap();
+
+        // The kernel persists selections by tag. A source node taking over the
+        // clone's name must not inherit the user's selection.
+        let mut squatting = old_raw.clone();
+        squatting["outbounds"].as_array_mut().unwrap().push(json!(
+            {"tag":"HK-01 → US-01","type":"vless","server":"other.example.com","server_port":443,"tls":{"enabled":true}}
+        ));
+        let squatted = singbox_compiler::compile_profile(
+            "p1",
+            &squatting.to_string(),
+            SourceKind::SingBoxJson,
+            &[],
+            &settings,
+            None,
+            Some(&old.compiled_json),
+        )
+        .unwrap();
+        assert_eq!(squatted.isolated_chain_tags["US-01"], "HK-01 → US-01 (2)");
+        assert!(check_compiled_change(&old, &squatted, &scoped).is_err());
+        // The reverse rename would silently drop the selection to the default.
+        assert!(check_compiled_change(&squatted, &old, &scoped).is_err());
 
         // Dropping the isolated clone from new must be rejected.
         let mut broken = new.clone();

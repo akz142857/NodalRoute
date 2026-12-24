@@ -1450,6 +1450,56 @@ check("E09/E10 pure transport guard ignores reputation/shadow, resets streak acr
 check("E09 eligible real transport regression can still accumulate and select better candidate", guard_model,
       "(and (> (streak cur_t) 1) (> alt_a (+ cur_t 10)) (>= alt_a threshold))", True)
 
+# I73. The kernel remembers a selection by name. "line" is the path a name denotes.
+chain_name = variables("Int", "selectedName oldTag newTag cloneLine otherLine") + """
+(assert (distinct cloneLine otherLine))
+(define-fun lineBefore ((n Int)) Int (ite (= n oldTag) cloneLine otherLine))
+(define-fun lineAfter ((n Int)) Int (ite (= n newTag) cloneLine otherLine))
+"""
+check("I73 a source node taking the clone name inherits the selection", chain_name,
+      "(and (= selectedName oldTag) (distinct (lineBefore selectedName) (lineAfter selectedName)))", True)
+check("I73 stable clone name keeps every remembered selection on its line", chain_name,
+      "(and (= oldTag newTag) (distinct (lineBefore selectedName) (lineAfter selectedName)))")
+
+# I74. Any graph size. rank witnesses acyclicity of the final graph.
+graph = """
+(declare-sort Node 0)
+(declare-fun before (Node Node) Bool)
+(declare-fun after (Node Node) Bool)
+(declare-fun rank (Node) Int)
+(assert (forall ((u Node) (v Node)) (=> (after u v) (< (rank u) (rank v)))))
+(declare-const u0 Node) (declare-const v0 Node)
+"""
+check("I74 replacing an edge can hide an earlier cycle from a final check", graph,
+      "(and (before u0 v0) (not (after u0 v0)) (before v0 u0) (not (after v0 u0)))", True)
+check("I74 adding edges only: an acyclic final graph proves every step acyclic", graph, """
+    (and (forall ((u Node) (v Node)) (=> (before u v) (after u v)))
+         (before u0 v0) (not (< (rank u0) (rank v0))))""")
+
+# I75. "seen" is a cached reachable set, closed under edges. One edge from -> to is added.
+cache = """
+(declare-sort Node 0)
+(declare-fun edge (Node Node) Bool)
+(declare-fun seen (Node) Bool)
+(declare-const from Node) (declare-const to Node) (declare-const x Node) (declare-const y Node)
+(assert (forall ((u Node) (v Node)) (=> (and (seen u) (edge u v)) (seen v))))
+(define-fun next ((u Node) (v Node)) Bool (or (edge u v) (and (= u from) (= v to))))
+"""
+check("I75 a kept cache misses nodes when it already contains the source", cache,
+      "(and (seen from) (next from to) (not (seen to)))", True)
+check("I75 a cache without the source stays closed under the new edge", cache,
+      "(and (not (seen from)) (seen x) (next x y) (not (seen y)))")
+
+# I76. One arbitrary group k after bringing a clone back. The kernel may restore it by itself.
+restore = variables("Bool", "isTarget") + variables("Int", "selected post clone") + """
+(define-fun strict () Bool (= post selected))
+(define-fun accepted () Bool (or (= post selected) (and isTarget (= post clone))))
+"""
+check("I76 strict comparison rejects a group that already sits on its target", restore,
+      "(and isTarget (= post clone) (not strict))", True)
+check("I76 accepted reload changes no group except the target, and only to the clone", restore,
+      "(and accepted (distinct post selected) (not (and isTarget (= post clone))))")
+
 print(f"Z3: {sum(counts.values())} queries matched expectations "
       f"({counts['sat']} SAT witnesses, {counts['unsat']} UNSAT checks)")
 

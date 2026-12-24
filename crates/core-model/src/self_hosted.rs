@@ -947,13 +947,6 @@ impl ProbeEndpointOutcome {
         )
     }
 
-    pub fn is_egress_restricted(self) -> bool {
-        matches!(
-            self,
-            Self::GeoBlocked | Self::WafChallenge | Self::RateLimited | Self::AccessRestricted
-        )
-    }
-
     pub fn is_transport_failure(self) -> bool {
         matches!(
             self,

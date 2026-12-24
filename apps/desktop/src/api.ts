@@ -1,7 +1,7 @@
 import type { TrafficWindow } from "./telemetryStore";
 import type { GuardOptions, GuardPreview, GuardStatus } from "./protection";
 import type { ChainChange, ChainOutcome, ChainPreview } from "./chain";
-import { statusLabel, tr } from "./interface";
+import { statusLabel, coreText, tr } from "./interface";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
@@ -70,6 +70,7 @@ import type {
   TailscalePingResult,
   TailscaleStatusReport,
   CertPinApplyResult,
+  CertPinRevokeResult,
   CertPinVerification,
   HardeningApplyResult,
   HardeningPreview,
@@ -434,7 +435,7 @@ export const api = {
       reloadIfActive,
     }),
   revokeSelfHostedCertPin: (profileId: string, nodeTag: string, reloadIfActive = true) =>
-    invoke<SelfHostedNodeStatus>("revoke_self_hosted_cert_pin", {
+    invoke<CertPinRevokeResult>("revoke_self_hosted_cert_pin", {
       profileId,
       nodeTag,
       reloadIfActive,
@@ -629,7 +630,7 @@ export function formatError(err: unknown): string {
     }
     const network = networkErrorSummary(e);
     if (network) return network;
-    const msg = typeof e.message === "string" ? statusLabel(e.message) : String(e.message);
+    const msg = typeof e.message === "string" ? coreText(e.message) : String(e.message);
     const rb = e.rolled_back ? tr(" (已自动回滚至上一可用版)") : "";
     const detail = e.detail ? `\n${e.detail}` : "";
     return `[${e.stage ?? "Error"}] ${msg}${rb}${detail}`;

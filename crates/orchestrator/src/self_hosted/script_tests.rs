@@ -23,7 +23,11 @@ case "$*" in
     echo "LoadState=loaded"; echo "ActiveState=active"
     echo "ExecStart={ path=$ROOT/usr/bin/sing-box ; argv[]=$ROOT/usr/bin/sing-box -c $ROOT/etc/sing-box/config.json run ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=7 ; code=(null) ; status=0/0 }"
     echo "FragmentPath=$ROOT/etc/unit"
-    if [ -f "$dropin" ]; then echo "DropInPaths=$dropin"; else echo "DropInPaths="; fi ;;
+    pending="$ROOT/run/systemd/system/sing-box.service.d/91-nodalroute-pending.conf"
+    list=""
+    if [ -f "$dropin" ]; then list="$dropin"; fi
+    if [ -f "$pending" ]; then list="$list $pending"; fi
+    echo "DropInPaths=$list" ;;
   "is-active --quiet sing-box.service") [ -f "$ROOT/active" ] ;;
   "is-active --quiet "*.timer) [ -f "$ROOT/timer" ] ;;
   "is-active "*.service) echo inactive; exit 3 ;;
@@ -76,6 +80,8 @@ impl Server {
         fs::write(server.path("etc/sing-box/config.json"), "{\"inbounds\":[]}\n").unwrap();
         fs::write(server.path("etc/unit"), "[Service]\n").unwrap();
         fs::write(server.path("active"), "").unwrap();
+        fs::create_dir_all(server.path("proc/sys/kernel/random")).unwrap();
+        fs::write(server.path("proc/sys/kernel/random/boot_id"), "first\n").unwrap();
         for (name, body) in [
             ("bin/systemctl", SYSTEMCTL),
             ("bin/flock", FLOCK),
@@ -115,7 +121,7 @@ impl Server {
     fn run(&self, script: &str, args: &[&str]) -> Value {
         let root = self.dir.path().display().to_string();
         let mut script = script.to_owned();
-        for prefix in ["/etc/", "/usr/bin/sing-box", "/run/nodalroute", "/run/systemd", "/var/backups", "/var/lib"] {
+        for prefix in ["/etc/", "/usr/bin/sing-box", "/run/nodalroute", "/run/systemd", "/proc/sys/kernel/random", "/var/backups", "/var/lib"] {
             script = script.replace(prefix, &format!("{root}{prefix}"));
         }
         let file = self.path("input");
@@ -130,6 +136,22 @@ impl Server {
         serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
             panic!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
         })
+    }
+
+    fn pending(&self) -> PathBuf {
+        self.path("run/systemd/system/sing-box.service.d/91-nodalroute-pending.conf")
+    }
+
+    // Everything under /run disappears, including transient timers.
+    fn reboot(&self) {
+        fs::remove_dir_all(self.path("run")).unwrap();
+        fs::create_dir_all(self.path("run/systemd/system")).unwrap();
+        let _ = fs::remove_file(self.path("timer"));
+        fs::write(self.path("proc/sys/kernel/random/boot_id"), "second\n").unwrap();
+    }
+
+    fn isolation(&self) -> Value {
+        self.run(AUDIT_SCRIPT, &["audit", "shadowsocks", "8080"])["isolation"].take()
     }
 
     fn digest(&self) -> String {
@@ -164,8 +186,12 @@ impl Server {
 fn applied_change_can_be_committed_or_restored() {
     let server = Server::new();
     assert_eq!(server.apply(ID)["ok"], true);
-    assert_eq!(fs::read_to_string(server.dropin()).unwrap(), DROPIN);
+    assert_eq!(fs::read_to_string(server.pending()).unwrap(), DROPIN);
+    assert!(!server.dropin().exists());
+    assert_eq!(server.isolation()["nodalroute_dropin_present"], true);
     assert_eq!(server.disarm(ID)["disarmed"], true);
+    assert_eq!(fs::read_to_string(server.dropin()).unwrap(), DROPIN);
+    assert!(!server.pending().exists());
     assert!(!server.path("timer").exists());
     assert!(server.timer(ID).status().unwrap().success());
     assert!(server.dropin().exists(), "a committed change must outlive the timer");
@@ -182,7 +208,7 @@ fn failed_rollback_keeps_the_server_timer() {
     assert!(server.path("timer").exists(), "the timer is the only remaining recovery");
     fs::remove_file(server.path("broken")).unwrap();
     assert!(server.timer(ID).status().unwrap().success());
-    assert!(server.path("active").exists() && !server.dropin().exists());
+    assert!(server.path("active").exists() && !server.pending().exists());
 
     let server = Server::new();
     fs::write(server.path("broken"), "").unwrap();
@@ -205,7 +231,7 @@ fn timer_waits_for_a_slow_operation_instead_of_giving_up() {
     }
     let done = server.timer(ID).status().unwrap();
     holder.wait().unwrap();
-    assert!(done.success() && !server.dropin().exists());
+    assert!(done.success() && !server.pending().exists());
 }
 
 #[test]
@@ -235,8 +261,9 @@ fn manual_restore_keeps_external_edits_and_missing_backups_fail() {
     fs::create_dir_all(server.dropin().parent().unwrap()).unwrap();
     fs::write(server.dropin(), "[Service]\nUMask=0077\n").unwrap();
     assert_eq!(server.apply(ID)["ok"], true);
+    assert_eq!(server.disarm(ID)["ok"], true);
     fs::remove_file(server.backup(ID).join("prev-dropin.conf")).unwrap();
-    assert_eq!(server.rollback(ID, "post_fail")["restored"], false);
+    assert_eq!(server.rollback(ID, "manual")["restored"], false);
     assert!(server.dropin().exists(), "a lost backup must not delete the current file");
 }
 
@@ -245,7 +272,7 @@ fn a_backup_that_would_not_be_newest_is_refused() {
     let server = Server::new();
     fs::create_dir_all(server.backup("nr_20270101000000_00000001")).unwrap();
     assert_eq!(server.apply(ID)["error"], "backup_not_newest");
-    assert!(!server.dropin().exists() && !server.path("timer").exists());
+    assert!(!server.pending().exists() && !server.path("timer").exists());
 }
 
 #[test]
@@ -275,4 +302,38 @@ fn blocked_dns_does_not_delay_the_server_report() {
     let report = server.run(&script, &["diagnose", "shadowsocks", "8080"]);
     assert_eq!(report["probes"].as_array().unwrap().len(), 8);
     assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+}
+
+#[test]
+fn a_reboot_inside_the_window_drops_the_unconfirmed_change() {
+    let server = Server::new();
+    fs::create_dir_all(server.dropin().parent().unwrap()).unwrap();
+    fs::write(server.dropin(), "[Service]\nUMask=0077\n").unwrap();
+    assert_eq!(server.apply(ID)["ok"], true);
+    assert_eq!(server.isolation()["latest_backup_restored"], false);
+    server.reboot();
+    assert_eq!(fs::read_to_string(server.dropin()).unwrap(), "[Service]\nUMask=0077\n");
+    let state = server.isolation();
+    assert_eq!(state["latest_backup_restored"], true);
+    assert_eq!(state["restorable_backup_id"], Value::Null);
+    assert_eq!(server.disarm(ID)["ok"], false, "the change is gone and cannot be confirmed");
+    assert_eq!(server.rollback(ID, "manual")["error"], "backup_already_restored");
+}
+
+#[test]
+fn an_earlier_hardening_stays_restorable_after_a_later_one_failed() {
+    const LATER: &str = "nr_20260102000000_00000001";
+    let server = Server::new();
+    assert_eq!(server.apply(ID)["ok"], true);
+    assert_eq!(server.disarm(ID)["ok"], true);
+    assert_eq!(server.apply(LATER)["ok"], true);
+    assert_eq!(server.rollback(ID, "manual")["error"], "stale_backup_rejected");
+    assert_eq!(server.rollback(LATER, "post_fail")["restored"], true);
+    assert_eq!(server.isolation()["latest_backup_id"], LATER);
+    assert_eq!(server.isolation()["restorable_backup_id"], ID);
+    assert_eq!(server.rollback(ID, "manual")["restored"], true);
+    assert!(!server.dropin().exists());
+    let state = server.isolation();
+    assert_eq!(state["restorable_backup_id"], Value::Null);
+    assert_eq!(state["restored_backup_ids"], serde_json::json!([LATER, ID]));
 }

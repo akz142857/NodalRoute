@@ -1849,6 +1849,8 @@ export interface IsolationSummary {
   nodalroute_backup_count: number;
   latest_backup_id: string | null;
   latest_backup_restored?: boolean | null;
+  restorable_backup_id?: string | null;
+  restored_backup_ids?: string[];
 }
 
 export interface FilePermissionSummary {
@@ -1975,6 +1977,12 @@ export interface CertPinVerification {
 
 export interface CertPinApplyResult {
   binding: SelfHostedNodeRecord;
+  reloaded: boolean;
+  reload_note: string | null;
+}
+
+export interface CertPinRevokeResult {
+  status: SelfHostedNodeStatus;
   reloaded: boolean;
   reload_note: string | null;
 }

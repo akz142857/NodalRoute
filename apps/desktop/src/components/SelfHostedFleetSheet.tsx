@@ -95,9 +95,11 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
   onClose,
   onLocateNode,
   onOpenNodeManage,
-  onNotify,
+  onNotify: notify,
 }) => {
   const language = useLanguage();
+  const scrub = (text: string) => scrubIpAddresses(text, hideIp);
+  const onNotify = (message: string) => notify(scrub(message));
   const { overview, summary, loading, refreshing, error: storeError } = useSelfHostedFleet();
 
   const [adding, setAdding] = useState(false);
@@ -412,10 +414,10 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
                   .slice(0, 6)
                   .map((r) => (
                     <li key={r.binding_id}>
-                      <span className="font-medium text-[var(--ds-text-primary)]">{r.node_tag}</span>
+                      <span className="font-medium text-[var(--ds-text-primary)]">{maskNodeName(r.node_tag, hideIp)}</span>
                       {" · "}
                       {r.outcome === "failed" ? tr("失败") : tr("跳过")}
-                      {r.error ? `：${r.error}` : ""}
+                      {r.error ? `：${scrub(r.error)}` : ""}
                     </li>
                   ))}
               </ul>
@@ -424,7 +426,7 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
         )}
 
         {(actionError || storeError) && (
-          <InlineBanner tone="error">{actionError || storeError}</InlineBanner>
+          <InlineBanner tone="error">{scrub(actionError || storeError || "")}</InlineBanner>
         )}
 
         {/* Empty State */}
@@ -696,10 +698,10 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
                                   <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                                 )}
                                 <div className="min-w-0">
-                                  <span className="font-medium">{an.title}</span>
+                                  <span className="font-medium">{scrub(an.title)}</span>
                                   {an.detail && (
                                     <span className="ml-1.5 text-[var(--ds-text-primary)]/85">
-                                      {an.detail}
+                                      {scrub(an.detail)}
                                     </span>
                                   )}
                                 </div>
@@ -771,11 +773,11 @@ export const SelfHostedFleetSheet: React.FC<Props> = ({
                                     />
                                   )}
                                   <span className="truncate text-[var(--ds-text-primary)]">
-                                    {h.summary}
+                                    {scrub(h.summary)}
                                   </span>
                                   {h.error && (
                                     <span className="truncate text-[var(--ds-red)]">
-                                      ({h.error})
+                                      ({scrub(h.error)})
                                     </span>
                                   )}
                                 </div>

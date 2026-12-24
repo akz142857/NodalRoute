@@ -227,8 +227,7 @@ impl Task {
         ) else {
             return false;
         };
-        let matched = report.isolation.latest_backup_id.as_deref() == Some(&self.backup_id)
-            && report.isolation.latest_backup_restored == Some(true)
+        let matched = report.isolation.backup_restored(&self.backup_id)
             && report.deployment.unit_active_state == "active";
         matched
             && (self.window == 0

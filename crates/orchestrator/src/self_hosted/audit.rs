@@ -148,6 +148,9 @@ pub fn parse_and_evaluate_audit(
     isolation.umask = clean_opt(isolation.umask, 16);
     isolation.capability_bounding_set = clean_opt(isolation.capability_bounding_set, 160);
     isolation.latest_backup_id = clean_opt(isolation.latest_backup_id, 64);
+    isolation.restorable_backup_id = clean_opt(isolation.restorable_backup_id, 64);
+    isolation.restored_backup_ids.retain(|id| super::validate_backup_id(id).is_ok());
+    isolation.restored_backup_ids.truncate(64);
 
     let permissions: Vec<FilePermissionSummary> = raw
         .permissions

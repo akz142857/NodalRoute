@@ -1575,6 +1575,28 @@ check("I84 writing only the missing directives drops an earlier one", directive,
 check("I84 writing the whole baseline never weakens protection", directive,
       "(and (=> ownBefore ownAfter) before (not after))")
 
+# I86. A server reboot removes /run and the transient timer. "permanent" is a change
+# written to /etc before it was confirmed.
+reboot = variables("Bool", "permanent committed rebooted timer inEffect") + """
+(assert (= timer (not rebooted)))
+(assert (= inEffect (or permanent (not rebooted))))
+"""
+check("I86 a permanent write outlives its timer when the server reboots", reboot,
+      "(and permanent rebooted (not committed) inEffect (not timer))", True)
+check("I86 an unconfirmed change in /run is removed or still has its timer", reboot,
+      "(and (= permanent committed) (not committed) inEffect (not timer))")
+
+# I87. Two changes, the later one undone. "current" is the content now in effect.
+history = variables("Int", "earlier later current") + variables("Bool", "laterUndone") + """
+(assert (distinct earlier later))
+(define-fun newestOnly () Int later)
+(define-fun offered () Int (ite laterUndone earlier later))
+"""
+check("I87 offering only the newest backup hides the change in effect", history,
+      "(and laterUndone (= current earlier) (distinct newestOnly current))", True)
+check("I87 skipping undone attempts offers the change in effect", history,
+      "(and (= current (ite laterUndone earlier later)) (distinct offered current))")
+
 print(f"Z3: {sum(counts.values())} queries matched expectations "
       f"({counts['sat']} SAT witnesses, {counts['unsat']} UNSAT checks)")
 

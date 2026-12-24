@@ -56,7 +56,7 @@ pub use profile::{
 };
 pub use self_hosted::{
     ALLOWED_PATROL_INTERVAL_MINS, AuditFinding, AuditSeverity, AuthAuditSummary,
-    CertPinApplyResult, CertPinVerification, CoHostedInboundSummary, DEFAULT_PATROL_INTERVAL_MINS,
+    CertPinApplyResult, CertPinRevokeResult, CertPinVerification, CoHostedInboundSummary, DEFAULT_PATROL_INTERVAL_MINS,
     DEFAULT_ROLLBACK_WINDOW_SECS, DEFAULT_SSH_PORT, DeploymentSummary, DiagnosisConfidence,
     DiagnosisLocalContext, DiagnosisServerSummary, DiagnosisVerdict, DropInAuditSummary,
     EndpointProbeObservation, FilePermissionSummary, FirewallSummary, HardeningActionPreview,

@@ -1509,7 +1509,7 @@ def check_self_hosted(page):
       const endpoint = {protocol:"hysteria2",server:"192.0.2.5",server_port:24443,sni:null};
       const audit = {audited_at:new Date().toISOString(),findings:[],deployment:{},version:{},
         audit_id:"audit1",binding_id:"b1",isolation:{latest_backup_restored:false,
-          latest_backup_id:"nr_20261219000102_new"},firewall:{},listeners:{},auth:{},tls:{},permissions:[]};
+          latest_backup_id:"nr_20261219000102_new",restorable_backup_id:"nr_20261219000102_new"},firewall:{},listeners:{},auth:{},tls:{},permissions:[]};
       let binding, policy = {enabled:false,interval_mins:60};
       window.serverCalls = [];
       native.invoke = async (cmd, arg) => {
@@ -1535,6 +1535,7 @@ def check_self_hosted(page):
         if (cmd === "preview_self_hosted_hardening") return {audit_id:"audit1",binding_id:"b1",
           expires_at:new Date(Date.now()+120000).toISOString(),plan_id:"p",rollback_window_secs:90,
           eligible:true,actions:[],explicit_exclusions:[]};
+        if (cmd === "patrol_all_self_hosted_nodes") throw "Mock SSH 192.0.2.5 refused";
         throw "Mock service unavailable";
       };
     }""")
@@ -1591,6 +1592,13 @@ def check_self_hosted(page):
     sheet.get_by_label("关闭窗口").click()
     expect(sheet.get_by_role("checkbox", name="定期只读安全巡检")).to_be_checked()
     sheet.get_by_label("关闭窗口").click()
+    page.get_by_title("隐藏公网 IP（截图保护）").click()
+    page.get_by_text("自建服务器", exact=True).first.click()
+    hit("巡检全部")
+    expect(sheet).to_contain_text("Mock SSH 192.0.*.* refused")
+    expect(sheet).not_to_contain_text("192.0.2.5")
+    sheet.get_by_label("关闭窗口").click()
+    page.get_by_title("公网 IP 已脱敏（点击恢复显示）").click()
 
 
 def check_proxy_switching(page, capture):

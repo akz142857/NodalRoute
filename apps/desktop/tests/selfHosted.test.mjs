@@ -25,7 +25,9 @@ import {
   validateSshForm,
   worstPatrolHealth,
 } from "../src/selfHosted.ts";
+import { readFileSync } from "node:fs";
 import { english } from "../src/en.ts";
+import { coreEnglish, translateCore } from "../src/enCore.ts";
 
 test("validateSshForm accepts valid targets and blocks injection or loopback hosts", () => {
   const ok = validateSshForm(" admin_01 ", " [2001:db8::10] ", "2222");
@@ -625,4 +627,44 @@ test("rollback follow-up releases the wait without confirming a different backup
     const current = { latest_backup_id: "current", latest_backup_restored: restored };
     assert.equal(rollbackFollowUp(100, 101, "current", current), restored ? "confirmed" : "unverified");
   }
+});
+
+test("every maintenance message the core can compose has an English version", () => {
+  const read = (file) => readFileSync(new URL(`../../../crates/orchestrator/src/self_hosted/${file}`, import.meta.url), "utf8");
+  const part = (file, from, to) => {
+    const text = read(file);
+    const start = text.indexOf(from);
+    const end = text.indexOf(to, start);
+    assert.ok(start >= 0 && end > start, `${file}: ${from}`);
+    return text.slice(start, end);
+  };
+  const source = [
+    part("audit.rs", "fn check_cert_paths_safe", "\n}\n"),
+    part("audit.rs", "fn evaluate_hardening_eligibility", "let plan_id = format!"),
+    part("mod.rs", "pub async fn apply_self_hosted_cert_pin", "pub async fn revoke_self_hosted_cert_pin"),
+    part("mod.rs", "pub async fn preview_self_hosted_hardening", "async fn monitor_lock_for"),
+    part("maintenance.rs", "", "#[cfg(test)]"),
+  ].join("\n").replace(/^\s*\/\/.*$/gm, "");
+  const messages = [...source.matchAll(/"((?:[^"\\]|\\.)*)"/g)]
+    .map((m) => m[1])
+    .filter((text) => /[\u4e00-\u9fff]/.test(text) && !["已保存", "已撤销", "、"].includes(text));
+  assert.ok(messages.length > 70);
+  for (const change of ["已保存", "已撤销"])
+    messages.push(`指纹${change}，但自动重载运行内核失败（{}）；重启内核后将生效。`, `指纹${change}；当前由 TUN 接管流量，请重新开启 TUN 使更改生效。`);
+  for (const message of messages) {
+    const sample = message.replace(/\{\w*\}/g, "value-1");
+    const text = translateCore(sample);
+    assert.ok(text && !/[\u4e00-\u9fff]/.test(text), message);
+    assert.equal(text.split("value-1").length, sample.split("value-1").length, message);
+  }
+  assert.ok(Object.values(coreEnglish).every((text) => !/[\u4e00-\u9fff]/.test(text)));
+});
+
+test("joined maintenance messages translate whole and keep inserted names", () => {
+  assert.equal(
+    translateCore("变更后复测未通过，已通过 SSH 立即回滚至备份状态并恢复 sing-box.service。已恢复原出口 东京 01。 和维护前的断线保护设置。"),
+    "The retest after the change failed. The backup was restored over SSH and sing-box.service is back. The original exit 东京 01。 and the earlier kill switch setting are restored.",
+  );
+  assert.match(translateCore("备用线路预检失败，未写服务器。防火墙启用后，备用节点不可达。"), /not changed\. The backup node is unreachable/);
+  assert.equal(translateCore("请重新体检以核实服务器备份。未知文案"), null);
 });

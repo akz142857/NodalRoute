@@ -16,7 +16,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { api, formatError, formatRelativeTime } from "../api";
-import { tr, useLanguage } from "../interface";
+import { coreText, tr, useLanguage } from "../interface";
 import {
   auditIsFresh,
   backupTime,
@@ -38,7 +38,7 @@ import type {
 import { PatrolSummary } from "./SelfHostedPatrol";
 import { ConfirmSheet } from "./ConfirmSheet";
 import { isWindows } from "../platform";
-import { maskIp, maskNodeName } from "../ipPrivacy";
+import { maskIp, maskNodeName, scrubIpAddresses } from "../ipPrivacy";
 import { AppleSheet } from "./AppleSheet";
 import { SelfHostedLlmDiagnosisPanel, SelfHostedMonitorPanel } from "./SelfHostedP1Panels";
 import { SelfHostedUpgradePanel } from "./SelfHostedUpgradePanel";
@@ -210,7 +210,7 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
     Date.parse(hardeningPreview?.expires_at ?? "") > now &&
     rollbackSeconds(rollbackWindow) === hardeningPreview?.rollback_window_secs;
   const latestBackupId =
-    fresh && audit?.isolation.latest_backup_restored === false ? audit.isolation.latest_backup_id : null;
+    fresh ? audit?.isolation.restorable_backup_id ?? null : null;
 
   useEffect(() => {
     if (!pageVisible || (!audit && !checkAt && !pinVerification)) return;
@@ -380,7 +380,7 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
       onChanged();
       onNotify(
         res.reload_note
-          ? res.reload_note
+          ? coreText(res.reload_note)
           : res.reloaded
             ? tr("已绑定可信叶证书指纹并重载运行内核。")
             : tr("已绑定可信叶证书指纹，下次编译与启动时自动生效。"),
@@ -396,12 +396,12 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
     setError("");
     setRevokingPin(true);
     try {
-      const next = await api.revokeSelfHostedCertPin(profileId, nodeTag, true);
-      setStatus(next);
+      const res = await api.revokeSelfHostedCertPin(profileId, nodeTag, true);
+      setStatus(res.status);
       setPinVerification(null);
       setPinConfirmed(false);
       onChanged();
-      onNotify(tr("已撤销本地可信证书指纹绑定。"));
+      onNotify(res.reload_note ? coreText(res.reload_note) : tr("已撤销本地可信证书指纹绑定。"));
     } catch (e) {
       setError(formatError(e));
     } finally {
@@ -449,7 +449,7 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
       setAudit(res.post_audit);
       await loadStatus();
       onChanged();
-      onNotify(res.summary);
+      onNotify(coreText(res.summary));
     } catch (e) {
       setError(formatError(e));
     } finally {
@@ -479,7 +479,7 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
       setAudit(res.post_audit);
       await loadStatus();
       onChanged();
-      onNotify(res.summary);
+      onNotify(coreText(res.summary));
     } catch (e) {
       setError(formatError(e));
     } finally {
@@ -601,7 +601,7 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
               className="flex items-start gap-2 rounded-xl border border-[var(--ds-red)]/35 bg-[var(--ds-red)]/10 px-3.5 py-2.5 text-xs text-[var(--ds-red)]"
             >
               <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
-              <span className="whitespace-pre-wrap break-words">{error}</span>
+              <span className="whitespace-pre-wrap break-words">{scrubIpAddresses(error, hideIp)}</span>
             </div>
           )}
 
@@ -789,6 +789,7 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
                 className={activeTab === "monitor" ? "" : "hidden"}
               >
                 <SelfHostedMonitorPanel
+                  hideIp={hideIp}
                   profileId={profileId}
                   nodeTag={nodeTag}
                   status={status}
@@ -807,6 +808,7 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
                 className={activeTab === "diagnose" ? "" : "hidden"}
               >
                 <SelfHostedLlmDiagnosisPanel
+                  hideIp={hideIp}
                   profileId={profileId}
                   nodeTag={nodeTag}
                   status={status}
@@ -913,7 +915,7 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
                             </div>
                             <ul className="list-disc pl-5 space-y-1 text-[11.5px]">
                               {hardeningPreview.blockers.map((b, i) => (
-                                <li key={i}>{b}</li>
+                                <li key={i}>{coreText(b)}</li>
                               ))}
                             </ul>
                           </div>
@@ -926,7 +928,7 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
                             {hardeningPreview.restart_impact_notice && (
                               <div className="flex items-start gap-2 rounded-lg border border-[var(--ds-amber)]/40 bg-[var(--ds-amber)]/12 px-2.5 py-2 text-[11px] text-[var(--ds-amber)]">
                                 <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                                <span>{hardeningPreview.restart_impact_notice}</span>
+                                <span>{coreText(hardeningPreview.restart_impact_notice)}</span>
                               </div>
                             )}
 
@@ -939,11 +941,11 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
                                   <div className="mono text-[11px] font-medium text-[var(--ds-accent)]">
                                     {act.target_path}
                                   </div>
-                                  <div className="mt-0.5 text-[11.5px]">{act.summary}</div>
+                                  <div className="mt-0.5 text-[11.5px]">{coreText(act.summary)}</div>
                                   {(act.before || act.after) && (
                                     <div className="mt-1 mono text-[10.5px] text-[var(--ds-text-secondary)]">
-                                      {act.before ? `${act.before} → ` : ""}
-                                      {act.after ?? ""}
+                                      {act.before ? `${coreText(act.before)} → ` : ""}
+                                      {coreText(act.after ?? "")}
                                     </div>
                                   )}
                                 </div>
@@ -965,7 +967,7 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
                               </div>
                               <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-[var(--ds-text-secondary)]">
                                 {hardeningPreview.explicit_exclusions.map((ex, i) => (
-                                  <li key={i}>{ex}</li>
+                                  <li key={i}>{coreText(ex)}</li>
                                 ))}
                               </ul>
                             </div>
@@ -1029,7 +1031,7 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
                               : "border-[var(--ds-red)]/35 bg-[var(--ds-red)]/10"
                         }`}
                       >
-                        <div className="font-semibold">{hardeningResult.summary}</div>
+                        <div className="font-semibold">{scrubIpAddresses(coreText(hardeningResult.summary), hideIp)}</div>
                         <div className="mono text-[11px] text-[var(--ds-text-secondary)]">
                           SSH={hardeningResult.ssh_verified ? "OK" : "FAIL"} · {tr("节点转发复测")}=
                           {hardeningResult.forwarding_verified
@@ -1039,7 +1041,7 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
                         </div>
                         {hardeningResult.detail && (
                           <div className="text-[11px] text-[var(--ds-text-secondary)] break-words">
-                            {hardeningResult.detail}
+                            {scrubIpAddresses(coreText(hardeningResult.detail), hideIp)}
                           </div>
                         )}
                       </div>
@@ -1093,7 +1095,7 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
                       <div
                         className={`rounded-lg border px-3 py-2 text-[11.5px] ${rollbackResult.restored && rollbackResult.ssh_verified && rollbackResult.forwarding_verified !== false ? severityStyle("pass") : severityStyle("warn")}`}
                       >
-                        <div className="font-medium">{rollbackResult.summary}</div>
+                        <div className="font-medium">{scrubIpAddresses(coreText(rollbackResult.summary), hideIp)}</div>
                         <div className="mono text-[11px] text-[var(--ds-text-secondary)]">
                           backup_id={rollbackResult.backup_id} · SSH={rollbackResult.ssh_verified ? "OK" : "FAIL"}
                           {rollbackResult.forwarding_verified !== null &&
@@ -1103,6 +1105,7 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
                     )}
                   </section>
                   <SelfHostedUpgradePanel
+                    hideIp={hideIp}
                     profileId={profileId}
                     nodeTag={nodeTag}
                     status={status}
@@ -1172,7 +1175,7 @@ export const SelfHostedNodeSheet: React.FC<Props> = ({
                       {audit ? tr("重新体检") : tr("执行只读体检")}
                     </button>
                   </section>
-                  {binding && <PatrolSummary id={binding.id} disabled={busy} />}
+                  {binding && <PatrolSummary id={binding.id} disabled={busy} hideIp={hideIp} />}
                   {audit && (
                     <>
                       <div className="grid grid-cols-3 gap-3">

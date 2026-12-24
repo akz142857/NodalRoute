@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use core_model::{
-    AuditSeverity, CertPinApplyResult, CertPinVerification, DiagnosisLocalContext,
+    AuditSeverity, CertPinApplyResult, CertPinRevokeResult, CertPinVerification, DiagnosisLocalContext,
     DiagnosisServerSummary, FailureStage, HardeningApplyResult, HardeningOutcomeStatus,
     HardeningPreview, HardeningRollbackResult, IsolationSummary, LlmServiceId,
     LocalProbeAttribution, LocalServiceProbeSnapshot, LocalTrustedCertPin,
@@ -1120,7 +1120,7 @@ impl Orchestrator {
             ));
         }
 
-        let (updated_binding, active_user_profile, active_tun_profile) = {
+        let updated_binding = {
             let _op = self.op_lock.lock().await;
             let mut guard = self.data.write().await;
             let mut records = guard.self_hosted_records.clone();
@@ -1153,37 +1153,14 @@ impl Orchestrator {
                 p.requires_certificate_probe = true;
             });
             self.publish_locked(&mut guard);
-
-            let active_user = guard
-                .active_kernel
-                .as_ref()
-                .is_some_and(|k| k.profile_id == pending.profile_id);
-            let active_tun = matches!(
-                &guard.snapshot.tun,
-                TunState::Active { profile_id: Some(pid), .. } if pid == &pending.profile_id
-            );
-            (saved, active_user, active_tun)
+            saved
         };
 
-        let mut reloaded = false;
-        let mut reload_note = None;
-        if reload_if_active {
-            if active_user_profile {
-                match self.start_or_reload_profile(&pending.profile_id).await {
-                    Ok(_) => reloaded = true,
-                    Err(e) => {
-                        reload_note = Some(format!(
-                            "指纹已保存，但自动重载运行内核失败（{}）；重启内核后将生效。",
-                            e.message
-                        ));
-                    }
-                }
-            } else if active_tun_profile {
-                reload_note = Some(
-                    "指纹已保存；当前由 TUN 接管流量，请重新开启 TUN 使新指纹生效。".into(),
-                );
-            }
-        }
+        let (reloaded, reload_note) = if reload_if_active {
+            self.reload_after_pin_change(&pending.profile_id, "已保存").await
+        } else {
+            (false, None)
+        };
 
         Ok(CertPinApplyResult {
             binding: updated_binding,
@@ -1198,11 +1175,11 @@ impl Orchestrator {
         profile_id: &str,
         node_tag: &str,
         reload_if_active: bool,
-    ) -> RouteResult<SelfHostedNodeStatus> {
+    ) -> RouteResult<CertPinRevokeResult> {
         let tag = validate_node_tag(node_tag)?.to_string();
         let resolved = self.resolve_profile_outbound(profile_id, &tag).await?;
 
-        let active_user_profile = {
+        {
             let _op = self.op_lock.lock().await;
             let mut guard = self.data.write().await;
             let mut records = guard.self_hosted_records.clone();
@@ -1221,12 +1198,7 @@ impl Orchestrator {
             guard.self_hosted_records = records;
             sync_local_trusted_pins_locked(&mut guard)?;
             self.publish_locked(&mut guard);
-
-            guard
-                .active_kernel
-                .as_ref()
-                .is_some_and(|k| k.profile_id == profile_id)
-        };
+        }
 
         // Recompute requires_certificate_probe cleanly via zero-copy cached compile.
         if let Ok(compiled) = self.preview_compile_cached(profile_id).await {
@@ -1239,11 +1211,47 @@ impl Orchestrator {
             self.publish_locked(&mut guard);
         }
 
-        if reload_if_active && active_user_profile {
-            let _ = self.start_or_reload_profile(profile_id).await;
-        }
+        let (reloaded, reload_note) = if reload_if_active {
+            self.reload_after_pin_change(profile_id, "已撤销").await
+        } else {
+            (false, None)
+        };
+        Ok(CertPinRevokeResult {
+            status: self.get_self_hosted_node_status(profile_id, &tag).await?,
+            reloaded,
+            reload_note,
+        })
+    }
 
-        self.get_self_hosted_node_status(profile_id, &tag).await
+    /// A running kernel keeps the pins it was started with. Say so whenever the
+    /// change has not reached it.
+    async fn reload_after_pin_change(&self, profile_id: &str, change: &str) -> (bool, Option<String>) {
+        let (user, tun) = {
+            let guard = self.data.read().await;
+            (
+                guard.active_kernel.as_ref().is_some_and(|k| k.profile_id == profile_id),
+                matches!(
+                    &guard.snapshot.tun,
+                    TunState::Active { profile_id: Some(pid), .. } if pid == profile_id
+                ),
+            )
+        };
+        if user {
+            match self.start_or_reload_profile(profile_id).await {
+                Ok(_) => (true, None),
+                Err(e) => (
+                    false,
+                    Some(format!(
+                        "指纹{change}，但自动重载运行内核失败（{}）；重启内核后将生效。",
+                        e.message
+                    )),
+                ),
+            }
+        } else if tun {
+            (false, Some(format!("指纹{change}；当前由 TUN 接管流量，请重新开启 TUN 使更改生效。")))
+        } else {
+            (false, None)
+        }
     }
 
     /// The retest goes through the running kernel by node name. That proves the
@@ -1708,6 +1716,16 @@ impl Orchestrator {
             let disarmed = parsed_disarm.as_ref().is_some_and(|p| p.ok && p.disarmed && p.backup_id.as_deref() == Some(effective_backup.as_str()));
 
             if disarmed {
+                // The commit moves the change to its permanent file, so the earlier
+                // report no longer describes the server. Read it back.
+                let post_audit = self
+                    .run_readonly_audit_with_target(binding, &plan.endpoint, &plan.node_tag, &ssh_target)
+                    .await
+                    .ok()
+                    .filter(|r| {
+                        r.deployment.unit_active_state == "active"
+                            && verify_applied_directives(&r.isolation, &plan.expected_directives)
+                    });
                 if let Some(ref report) = post_audit {
                     self.self_hosted.audits.lock().await.insert(
                         binding.id.clone(),
@@ -1725,7 +1743,11 @@ impl Orchestrator {
                     forwarding_verified: true,
                     forwarding_delay_ms,
                     disarmed_auto_rollback: true,
-                    summary: "最小范围加固已应用，SSH 与维护目标节点的实际转发复测均已通过，服务端定时回滚已解除。".into(),
+                    summary: if post_audit.is_some() {
+                        "最小范围加固已应用，SSH 与维护目标节点的实际转发复测均已通过，服务端定时回滚已解除。".into()
+                    } else {
+                        "加固已通过复测并提交，但提交后的回读未确认。请重新体检。".into()
+                    },
                     detail: None,
                     post_audit,
                 });
@@ -1847,8 +1869,7 @@ impl Orchestrator {
             if cached.ssh_target != ssh_target
                 || !report.endpoint.matches_endpoint(&resolved.endpoint)
                 || report.audit_id != audit_id
-                || report.isolation.latest_backup_id.as_deref() != Some(target_backup.as_str())
-                || report.isolation.latest_backup_restored != Some(false)
+                || report.isolation.restorable_backup_id.as_deref() != Some(target_backup.as_str())
                 || !(-30..=AUDIT_FRESHNESS_SECS).contains(&(Utc::now() - report.audited_at).num_seconds())
             {
                 return Err(schema_err("服务器或备份状态已变化，请重新体检并确认最新备份。"));
@@ -1895,7 +1916,7 @@ impl Orchestrator {
             })?;
         if !parsed.confirms(&target_backup) {
             let reason = match parsed.error.as_deref() {
-                Some("stale_backup_rejected") => "拒绝恢复非最新备份，请先重新体检确认最新备份标识。",
+                Some("stale_backup_rejected") => "该备份不是当前生效的加固，未执行恢复。请重新体检后重试。",
                 Some("dropin_changed") => "加固文件在应用后被其他程序或人员修改，已保留现有内容，未执行恢复。请在服务器上核对。",
                 Some("backup_already_restored") => "该备份已恢复过，请勿重复回滚。",
                 _ => "远端手动恢复未确认成功，请在服务器本机检查 /var/backups/nodalroute-sing-box。",
@@ -1911,10 +1932,8 @@ impl Orchestrator {
             .run_readonly_audit_with_target(binding, endpoint, node_tag, &ssh_target)
             .await
             .ok();
-        let restored = post_audit.as_ref().is_some_and(|r| {
-            r.isolation.latest_backup_id.as_deref() == Some(target_backup.as_str())
-                && r.isolation.latest_backup_restored == Some(true)
-        });
+        let restored =
+            post_audit.as_ref().is_some_and(|r| r.isolation.backup_restored(&target_backup));
         let ssh_verified = restored && post_audit
             .as_ref()
             .is_some_and(|r| r.deployment.unit_active_state == "active");

@@ -452,6 +452,18 @@ pub struct IsolationSummary {
     pub latest_backup_id: Option<String>,
     #[serde(default)]
     pub latest_backup_restored: Option<bool>,
+    /// The newest change still in effect. Skips attempts that were rolled back.
+    #[serde(default)]
+    pub restorable_backup_id: Option<String>,
+    #[serde(default)]
+    pub restored_backup_ids: Vec<String>,
+}
+
+impl IsolationSummary {
+    pub fn backup_restored(&self, backup_id: &str) -> bool {
+        (self.latest_backup_id.as_deref() == Some(backup_id) && self.latest_backup_restored == Some(true))
+            || self.restored_backup_ids.iter().any(|id| id == backup_id)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -629,6 +641,14 @@ pub struct CertPinVerification {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CertPinApplyResult {
     pub binding: SelfHostedNodeRecord,
+    pub reloaded: bool,
+    #[serde(default)]
+    pub reload_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CertPinRevokeResult {
+    pub status: SelfHostedNodeStatus,
     pub reloaded: bool,
     #[serde(default)]
     pub reload_note: Option<String>,

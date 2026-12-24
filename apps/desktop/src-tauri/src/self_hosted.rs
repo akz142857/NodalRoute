@@ -1,7 +1,7 @@
 //! Main-window-only Tauri IPC commands for self-hosted sing-box node management.
 
 use core_model::{
-    CertPinApplyResult, CertPinVerification, HardeningApplyResult, HardeningPreview,
+    CertPinApplyResult, CertPinRevokeResult, CertPinVerification, HardeningApplyResult, HardeningPreview,
     HardeningRollbackResult, RemoteUpgradeAssessment, SelfHostedAuditReport,
     SelfHostedFleetNodeItem, SelfHostedFleetOverview, SelfHostedLlmDiagnosisReport,
     SelfHostedMonitorSample, SelfHostedNodeRecord, SelfHostedNodeStatus,
@@ -164,7 +164,7 @@ pub(super) async fn revoke_self_hosted_cert_pin<R: Runtime>(
     profile_id: String,
     node_tag: String,
     reload_if_active: bool,
-) -> CmdResult<SelfHostedNodeStatus> {
+) -> CmdResult<CertPinRevokeResult> {
     require_main_window(&window)?;
     state
         .orch

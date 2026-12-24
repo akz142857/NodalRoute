@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { api, formatError, formatRelativeTime } from "../api";
 import { tr, useLanguage } from "../interface";
+import { scrubIpAddresses } from "../ipPrivacy";
 import type {
   RemoteUpgradeAssessment,
   RemoteVersionComparison,
@@ -20,6 +21,7 @@ import type {
 import { BulletCard, InlineBanner, StatusPill, type BadgeTone } from "./SelfHostedUi";
 
 export interface UpgradePanelProps {
+  hideIp: boolean;
   profileId: string;
   nodeTag: string;
   status: SelfHostedNodeStatus | null;
@@ -61,6 +63,7 @@ function readinessMeta(readiness: UpgradePlanReadiness): { label: string; tone: 
 }
 
 export const SelfHostedUpgradePanel: React.FC<UpgradePanelProps> = ({
+  hideIp,
   profileId,
   nodeTag,
   status,
@@ -186,7 +189,7 @@ export const SelfHostedUpgradePanel: React.FC<UpgradePanelProps> = ({
         </InlineBanner>
       )}
 
-      {error && <InlineBanner tone="error">{error}</InlineBanner>}
+      {error && <InlineBanner tone="error">{scrubIpAddresses(error, hideIp)}</InlineBanner>}
 
       {loading && !assessment && (
         <div role="status" className="py-6 text-center text-xs text-[var(--ds-text-secondary)]">

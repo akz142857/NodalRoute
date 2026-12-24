@@ -350,13 +350,23 @@ pub fn missing_hardening_directives(isolation: &IsolationSummary) -> Vec<&'stati
     missing
 }
 
+/// Directives for our own drop-in. Writing it replaces the previous version, so
+/// when one exists the whole baseline is kept instead of only the missing part.
+fn hardening_directives(isolation: &IsolationSummary) -> Vec<&'static str> {
+    if isolation.nodalroute_dropin_present {
+        missing_hardening_directives(&IsolationSummary::default())
+    } else {
+        missing_hardening_directives(isolation)
+    }
+}
+
 pub fn generate_hardening_dropin(isolation: &IsolationSummary) -> RouteResult<String> {
-    let missing = missing_hardening_directives(isolation);
+    let directives = hardening_directives(isolation);
     let mut lines = vec![
         "# Managed by NodalRoute (minimal reversible security drop-in for sing-box.service)",
         "[Service]",
     ];
-    lines.extend(missing);
+    lines.extend(directives);
     let mut text = lines.join("\n");
     text.push('\n');
     validate_generated_dropin(&text).map_err(|_| {
@@ -1013,7 +1023,7 @@ pub fn build_hardening_preview(
         } else {
             "未安装 90-nodalroute-hardening.conf".into()
         }),
-        after: Some(missing.join(" · ")),
+        after: Some(hardening_directives(&audit.isolation).join(" · ")),
     });
     actions.push(HardeningActionPreview {
         kind: "validate_and_restart".into(),
@@ -1059,6 +1069,11 @@ pub fn build_hardening_preview(
     Ok((
         preview,
         dropin_content,
-        missing.into_iter().map(str::to_string).collect(),
+        // Everything the baseline promises must hold afterwards, including the
+        // directives that were already in effect.
+        missing_hardening_directives(&IsolationSummary::default())
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
     ))
 }

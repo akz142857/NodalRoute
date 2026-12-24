@@ -14,6 +14,8 @@ pub mod patrol;
 pub mod scripts;
 pub mod ssh;
 pub mod upgrade_plan;
+#[cfg(all(test, unix))]
+mod script_tests;
 #[cfg(test)]
 mod tests;
 
@@ -1244,22 +1246,46 @@ impl Orchestrator {
         self.get_self_hosted_node_status(profile_id, &tag).await
     }
 
-    async fn is_local_kernel_ready_for_profile(&self, profile_id: &str) -> bool {
+    /// The retest goes through the running kernel by node name. That proves the
+    /// maintained server works only if the running configuration still maps the
+    /// name to this endpoint, which an edited but not reloaded profile may not.
+    async fn local_kernel_serves(
+        &self,
+        profile_id: &str,
+        node_tag: &str,
+        endpoint: &SelfHostedEndpoint,
+    ) -> bool {
         if self.self_hosted.forwarding_override.is_some() {
             return true;
         }
-        let guard = self.data.read().await;
-        let user_ready = guard.snapshot.kernel_ready
-            && guard
-                .active_kernel
-                .as_ref()
-                .is_some_and(|k| k.profile_id == profile_id);
-        let tun_ready = guard.snapshot.tun_proxy_ready
-            && matches!(
-                &guard.snapshot.tun,
-                TunState::Active { profile_id: Some(pid), .. } if pid == profile_id
-            );
-        user_ready || tun_ready
+        let path = {
+            let guard = self.data.read().await;
+            let tun_ready = guard.snapshot.tun_proxy_ready
+                && matches!(
+                    &guard.snapshot.tun,
+                    TunState::Active { profile_id: Some(pid), .. } if pid == profile_id
+                );
+            let user_ready = guard.snapshot.kernel_ready
+                && guard
+                    .active_kernel
+                    .as_ref()
+                    .is_some_and(|k| k.profile_id == profile_id);
+            if tun_ready {
+                guard.paths.run_dir.join(format!("{profile_id}.tun.json"))
+            } else if user_ready {
+                guard.paths.profile_runtime_path(profile_id)
+            } else {
+                return false;
+            }
+        };
+        let running = tokio::task::spawn_blocking(move || {
+            vault::reject_symlink(&path).ok()?;
+            serde_json::from_slice::<Value>(&std::fs::read(&path).ok()?).ok()
+        })
+        .await
+        .ok()
+        .flatten();
+        running.is_some_and(|doc| running_config_matches_endpoint(&doc, node_tag, endpoint))
     }
 
     async fn retest_selected_node_forwarding(&self, node_tag: &str) -> RouteResult<u64> {
@@ -1308,7 +1334,7 @@ impl Orchestrator {
             ));
         }
 
-        let kernel_ready = self.is_local_kernel_ready_for_profile(profile_id).await;
+        let kernel_ready = self.local_kernel_serves(profile_id, node_tag, &resolved.endpoint).await;
         let (preview, dropin_content, expected_directives) =
             build_hardening_preview(&cached.report, rollback_window_secs, kernel_ready)?;
 
@@ -1419,9 +1445,9 @@ impl Orchestrator {
             }
             cached.report.audited_at
         };
-        if !self.is_local_kernel_ready_for_profile(&plan.profile_id).await {
+        if !self.local_kernel_serves(&plan.profile_id, &plan.node_tag, &plan.endpoint).await {
             return Err(schema_err(
-                "本地内核未在当前配置上运行，无法执行选定节点转发复测，已拒绝执行加固。",
+                "本地内核未按当前配置运行该节点，无法执行转发复测，已拒绝执行加固。请重新加载配置后重试。",
             ));
         }
 
@@ -1587,7 +1613,7 @@ impl Orchestrator {
                     forwarding_delay_ms: None,
                     disarmed_auto_rollback: apply_payload.rolled_back && !rollback_failed,
                     summary: if rollback_failed {
-                        "远端应用失败且立即回滚未能确认恢复，请检查服务器服务状态并执行手动恢复。".into()
+                        "远端应用失败且立即回滚未能确认恢复。服务端定时器到期后会再试一次，请稍后重新体检；仍未恢复时执行手动恢复。".into()
                     } else {
                         "远端配置校验或服务重启失败，服务端已自动回滚至变更前状态。".into()
                     },
@@ -1612,6 +1638,9 @@ impl Orchestrator {
                     }
                     "rollback_timer_arm_failed" | "rollback_timer_not_ready" => {
                         "服务端独立回滚定时器未能就绪，已在修改前安全中止。".into()
+                    }
+                    "backup_not_newest" => {
+                        "服务器上已有时间更晚的备份，通常是本机时间偏慢。请校准时间后重试，未作任何修改。".into()
                     }
                     _ => "远端前置条件校验未通过，未对服务进行修改。".into(),
                 },
@@ -1653,20 +1682,29 @@ impl Orchestrator {
         if ssh_verified && forwarding_verified {
             // Both verified -> disarm server-side timed rollback under lock & deadline check!
             progress("disarm");
-            let disarm_res = self
-                .self_hosted
-                .ssh
-                .execute(SshCommandRequest {
-                    target: ssh_target.clone(),
-                    remote_command: format!("sh -s -- disarm {effective_backup}"),
-                    stdin_script: HARDENING_DISARM_SCRIPT.to_string(),
-                    timeout: AUDIT_TIMEOUT,
-                })
-                .await;
-            let parsed_disarm = disarm_res
-                .as_ref()
-                .ok()
-                .and_then(|o| serde_json::from_str::<RemoteDisarmPayload>(o.stdout.trim()).ok());
+            // The reply may be lost after the server committed. The script answers a
+            // repeated commit of the same backup, so ask once more before reporting.
+            let mut attempt = 0;
+            let (disarm_res, parsed_disarm) = loop {
+                attempt += 1;
+                let res = self
+                    .self_hosted
+                    .ssh
+                    .execute(SshCommandRequest {
+                        target: ssh_target.clone(),
+                        remote_command: format!("sh -s -- disarm {effective_backup}"),
+                        stdin_script: HARDENING_DISARM_SCRIPT.to_string(),
+                        timeout: AUDIT_TIMEOUT,
+                    })
+                    .await;
+                let parsed = res
+                    .as_ref()
+                    .ok()
+                    .and_then(|o| serde_json::from_str::<RemoteDisarmPayload>(o.stdout.trim()).ok());
+                if parsed.is_some() || attempt == 2 {
+                    break (res, parsed);
+                }
+            };
             let disarmed = parsed_disarm.as_ref().is_some_and(|p| p.ok && p.disarmed && p.backup_id.as_deref() == Some(effective_backup.as_str()));
 
             if disarmed {
@@ -1711,7 +1749,7 @@ impl Orchestrator {
                     "提交确认已超过回滚窗口，服务端定时器已自动回滚至变更前状态。".into()
                 } else {
                     format!(
-                        "复测通过但未能确认解除服务端定时回滚，服务器将在 {} 秒窗口到期后自动回滚。",
+                        "复测通过，但未能确认解除服务端定时回滚。{} 秒窗口到期后请重新体检，核对加固是否保留。",
                         plan.rollback_window_secs
                     )
                 },
@@ -1858,6 +1896,7 @@ impl Orchestrator {
         if !parsed.confirms(&target_backup) {
             let reason = match parsed.error.as_deref() {
                 Some("stale_backup_rejected") => "拒绝恢复非最新备份，请先重新体检确认最新备份标识。",
+                Some("dropin_changed") => "加固文件在应用后被其他程序或人员修改，已保留现有内容，未执行恢复。请在服务器上核对。",
                 Some("backup_already_restored") => "该备份已恢复过，请勿重复回滚。",
                 _ => "远端手动恢复未确认成功，请在服务器本机检查 /var/backups/nodalroute-sing-box。",
             };
@@ -1890,7 +1929,7 @@ impl Orchestrator {
         }
 
         let (forwarding_verified, forwarding_delay_ms) =
-            if self.is_local_kernel_ready_for_profile(profile_id).await {
+            if self.local_kernel_serves(profile_id, node_tag, endpoint).await {
                 match self.retest_selected_node_forwarding(node_tag).await {
                     Ok(ms) => (Some(true), Some(ms)),
                     Err(_) => (Some(false), None),

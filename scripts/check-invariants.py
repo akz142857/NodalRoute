@@ -1542,6 +1542,39 @@ check("I81 wall time alone revokes a measurement that is fresh in awake time", r
 check("I81 no measurement older than 180 awake seconds is accepted", region,
       "(and (>= (- up taken) 180) (< (- up since) 180))")
 
+# I82. A server rollback attempt while the one-shot timer is armed. "gaveUp" is a
+# timer run that stopped waiting for the operation lock.
+undo = variables("Bool", "restored timerBefore timerAfter gaveUp") + """
+(assert timerBefore)
+(define-fun recoverable () Bool (or restored (and timerAfter (not gaveUp))))
+"""
+check("I82 stopping the timer first leaves a failed rollback without recovery", undo,
+      "(and (not timerAfter) (not restored) (not recoverable))", True)
+check("I82 a timer that gives up on the lock leaves the change in place", undo,
+      "(and timerAfter gaveUp (not recoverable))", True)
+check("I82 stopping it only after success always leaves a recovery path", undo,
+      "(and (= timerAfter (not restored)) (not gaveUp) (not recoverable))")
+
+# I83. The rollback skips a change whose commit marker exists.
+marker = variables("Bool", "written created exists skipped") + """
+(assert (=> written created))
+(assert (= skipped exists))
+"""
+check("I83 creating the marker in place can block the rollback of an unconfirmed change", marker,
+      "(and (= exists created) skipped (not written))", True)
+check("I83 renaming a complete marker blocks it only for a confirmed change", marker,
+      "(and (= exists written) skipped (not written))")
+
+# I84. One directive. "others" is any file except our own drop-in.
+directive = variables("Bool", "ownBefore others ownAfter") + """
+(define-fun before () Bool (or ownBefore others))
+(define-fun after () Bool (or ownAfter others))
+"""
+check("I84 writing only the missing directives drops an earlier one", directive,
+      "(and (= ownAfter (not before)) before (not after))", True)
+check("I84 writing the whole baseline never weakens protection", directive,
+      "(and (=> ownBefore ownAfter) before (not after))")
+
 print(f"Z3: {sum(counts.values())} queries matched expectations "
       f"({counts['sat']} SAT witnesses, {counts['unsat']} UNSAT checks)")
 

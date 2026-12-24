@@ -3969,3 +3969,75 @@ async fn maintenance_rechecks_audit_and_plan_after_authorization() {
         assert!(orch.prepare_maintenance_write(None, now, expiry).await.is_ok());
     }
 }
+
+#[tokio::test]
+async fn hardening_keeps_its_earlier_directives_and_confirms_a_lost_commit_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = VaultPaths::from_root(dir.path().to_path_buf()).unwrap();
+    // Our drop-in exists, and one directive from another file has disappeared.
+    let mut partial = mock_audit_payload("shadowsocks", 8080, true, vec![], None);
+    partial["isolation"]["private_tmp"] = json!(false);
+    let ssh = Arc::new(MockSshExecutor::new(vec![
+        ok_out(partial),
+        ok_out(json!({"ok":true,"rolled_back":false,"backup_id":"$REQUEST_ID"})),
+        ok_out(mock_audit_payload("shadowsocks", 8080, true, vec![], None)),
+        Err(RouteError::new(FailureStage::NetProbe, "SSH 连接超时")),
+        ok_out(json!({"ok":true,"disarmed":true,"backup_id":"$REQUEST_ID"})),
+    ]));
+    let fwd = Arc::new(|_tag: &str| Ok(35u64));
+    let orch = Orchestrator::open_with_paths(paths)
+        .unwrap()
+        .with_self_hosted_runtime(SelfHostedRuntime::with_mocks(ssh.clone(), None, Some(fwd)));
+    let profile = orch
+        .import_profile_text("h-again".into(), sample_profile_json(), None)
+        .await
+        .unwrap();
+    orch.mark_self_hosted_node(&profile.id, "Self-SS", Some(ssh_cfg())).await.unwrap();
+    orch.audit_self_hosted_node(&profile.id, "Self-SS").await.unwrap();
+    let preview = orch
+        .preview_self_hosted_hardening(&profile.id, "Self-SS", Some(75))
+        .await
+        .unwrap();
+    assert!(preview.eligible, "{:?}", preview.blockers);
+    for kept in ["PrivateTmp=yes", "NoNewPrivileges=yes", "ProtectSystem=strict", "UMask=0077"] {
+        assert!(preview.dropin_content.contains(kept), "{kept} would be lost");
+    }
+    let res = orch.apply_self_hosted_hardening(&preview.plan_id, true).await.unwrap();
+    assert_eq!(res.status, HardeningOutcomeStatus::AppliedVerified);
+    assert_eq!(ssh.commands().iter().filter(|c| c.contains(" disarm ")).count(), 2);
+}
+
+#[tokio::test]
+async fn forwarding_retest_requires_the_running_node_to_be_the_maintained_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = VaultPaths::from_root(dir.path().to_path_buf()).unwrap();
+    let orch = Orchestrator::open_with_paths(paths).unwrap();
+    let profile = orch
+        .import_profile_text("h-running".into(), sample_profile_json(), None)
+        .await
+        .unwrap();
+    let endpoint = orch
+        .get_self_hosted_node_status(&profile.id, "Self-SS")
+        .await
+        .unwrap()
+        .endpoint
+        .unwrap();
+    let runtime = {
+        let mut guard = orch.data.write().await;
+        guard.snapshot.tun_proxy_ready = true;
+        guard.snapshot.tun = core_model::TunState::Active {
+            interface_name: "utun9".into(),
+            pid: Some(7),
+            profile_id: Some(profile.id.clone()),
+            stack: "system".into(),
+            provider: "test".into(),
+            mixed_port: Default::default(),
+        };
+        guard.paths.run_dir.join(format!("{}.tun.json", profile.id))
+    };
+    assert!(!orch.local_kernel_serves(&profile.id, "Self-SS", &endpoint).await);
+    std::fs::write(&runtime, sample_profile_json()).unwrap();
+    assert!(orch.local_kernel_serves(&profile.id, "Self-SS", &endpoint).await);
+    std::fs::write(&runtime, sample_profile_json().replace("198.51.100.20", "198.51.100.99")).unwrap();
+    assert!(!orch.local_kernel_serves(&profile.id, "Self-SS", &endpoint).await);
+}

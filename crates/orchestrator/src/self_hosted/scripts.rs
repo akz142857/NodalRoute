@@ -109,9 +109,13 @@ def read_file_bytes(path, max_bytes=2 * 1024 * 1024):
             return f.read(max_bytes)
     except Exception:
         if CAN_PRIV:
-            rc, out, _ = run(["cat", path], use_sudo=True)
-            if rc == 0:
-                return out.encode("utf-8", errors="replace")[:max_bytes]
+            # Bytes, not text: the apply step hashes the exact file content.
+            try:
+                p = subprocess.run(SUDO + ["cat", path], capture_output=True, timeout=6)
+                if p.returncode == 0:
+                    return p.stdout[:max_bytes]
+            except Exception:
+                pass
     return None
 
 def read_os_release():
@@ -245,7 +249,7 @@ def list_cfg_dir_json():
     except Exception:
         walk_err = True
     if walk_err and CAN_PRIV:
-        rc, out, _ = run(["find", CFG_DIR, "-type", "f", "-iname", "*.json"], use_sudo=True)
+        rc, out, _ = run(["find", CFG_DIR, "!", "-type", "d", "-iname", "*.json"], use_sudo=True)
         if rc == 0:
             found = [l.strip() for l in out.splitlines() if l.strip()]
     return sorted(set(found))
@@ -939,6 +943,18 @@ print(json.dumps({
 PY
 "#;
 
+// Runs the same body directly as root, or through `sudo -n` for other accounts.
+macro_rules! privileged_script {
+    ($body:expr) => {
+        concat!(
+            "set -u\nexport LC_ALL=C\nif [ \"$(id -u)\" -ne 0 ]; then\n  if command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then\n    exec sudo -n /bin/sh -s -- \"$@\" <<'NRSUDOEOF'\nset -u\nexport LC_ALL=C\n",
+            $body,
+            "NRSUDOEOF\n  else\n    echo \"privilege_required\" >&2\n    exit 4\n  fi\nfi\n",
+            $body
+        )
+    };
+}
+
 /// Strictly validates that every line of a generated `90-nodalroute-hardening.conf`
 /// belongs to the fixed additive-hardening allowlist (never expands permissions,
 /// never interpolates JSON paths, never contains heredoc delimiters).
@@ -1030,6 +1046,14 @@ if [ -e "$BACKUP_DIR" ]; then
   exit 0
 fi
 
+# Audit and manual restore pick the newest backup by name. A client clock that
+# is behind would hide this backup, so refuse before changing anything.
+NEWEST="$( {{ ls -1 "$BACKUP_ROOT" 2>/dev/null | grep -E '^[A-Za-z0-9_-]{{8,64}}$'; echo "$BACKUP_ID"; }} | sort | tail -n 1)"
+if [ "$NEWEST" != "$BACKUP_ID" ]; then
+  printf '{{"ok":false,"rolled_back":false,"error":"backup_not_newest"}}\n'
+  exit 0
+fi
+
 if [ ! -f "$CFG_PATH" ]; then
   printf '{{"ok":false,"rolled_back":false,"error":"config_missing"}}\n'
   exit 0
@@ -1045,7 +1069,7 @@ if [ -n "$OTHER_UNITS" ]; then
 fi
 
 if [ "$CHECK_MODE" = "dir" ] || [ "$CHECK_MODE" = "dir_d" ]; then
-  EXTRA_JSON="$(find "$CFG_DIR" -type f -iname '*.json' ! -path "$CFG_PATH" 2>/dev/null || true)"
+  EXTRA_JSON="$(find "$CFG_DIR" ! -type d -iname '*.json' ! -path "$CFG_PATH" 2>/dev/null || true)"
   if [ -n "$EXTRA_JSON" ]; then
     printf '{{"ok":false,"rolled_back":false,"error":"extra_json_in_config_dir"}}\n'
     exit 0
@@ -1161,7 +1185,8 @@ fi
 BACKUP_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 if [ "${{NR_LOCK_HELD:-0}}" != "1" ]; then
   exec 9>"/run/nodalroute-sing-box.lock" || exit 1
-  flock -w 30 9 || exit 1
+  # The timer fires once. Wait for a slow operation instead of giving up.
+  flock 9 || exit 1
 fi
 if [ "$FORCE" -eq 0 ] && [ -f "$BACKUP_DIR/committed" ]; then
   exit 0
@@ -1171,12 +1196,14 @@ if [ "$FORCE" -eq 0 ] && [ -f "$BACKUP_DIR/rolled_back" ]; then
 fi
 . "$BACKUP_DIR/manifest.env" || exit 1
 DROPIN_PATH="/etc/systemd/system/sing-box.service.d/90-nodalroute-hardening.conf"
-if [ "$HAD_DROPIN" = "1" ] && [ -f "$BACKUP_DIR/prev-dropin.conf" ]; then
+if [ "$HAD_DROPIN" = "1" ]; then
   cp -p "$BACKUP_DIR/prev-dropin.conf" "$DROPIN_PATH" || exit 1
 else
   rm -f "$DROPIN_PATH" || exit 1
 fi
 systemctl daemon-reload || exit 1
+# Failed starts of the changed unit must not count against the restored one.
+systemctl reset-failed sing-box.service >/dev/null 2>&1 || true
 systemctl restart sing-box.service || exit 1
 sleep 1
 systemctl is-active --quiet sing-box.service || exit 1
@@ -1204,8 +1231,9 @@ fi
 
 fail_and_recover() {{
   REASON="$1"
-  systemctl stop "${{ROLLBACK_UNIT}}.timer" >/dev/null 2>&1 || true
+  # Keep the timer until recovery succeeded, so a failure is retried.
   if NR_LOCK_HELD=1 /bin/sh "$BACKUP_DIR/rollback.sh" --force >/dev/null 2>&1; then
+    systemctl stop "${{ROLLBACK_UNIT}}.timer" >/dev/null 2>&1 || true
     printf '{{"ok":false,"rolled_back":true,"backup_id":"%s","error":"%s"}}\n' "$BACKUP_ID" "$REASON"
   else
     printf '{{"ok":false,"rolled_back":false,"backup_id":"%s","error":"%s_and_rollback_failed"}}\n' "$BACKUP_ID" "$REASON"
@@ -1223,6 +1251,7 @@ then
   fail_and_recover "dropin_write_failed"
 fi
 chmod 0644 "$TMP_DROPIN" || {{ rm -f "$TMP_DROPIN"; fail_and_recover "dropin_chmod_failed"; }}
+cp "$TMP_DROPIN" "$BACKUP_DIR/applied.conf" || {{ rm -f "$TMP_DROPIN"; fail_and_recover "applied_copy_failed"; }}
 mv -f "$TMP_DROPIN" "$DROPIN_PATH" || {{ rm -f "$TMP_DROPIN"; fail_and_recover "dropin_install_failed"; }}
 systemctl daemon-reload || fail_and_recover "daemon_reload_failed"
 run_sb_check || fail_and_recover "post_check_failed"
@@ -1241,10 +1270,7 @@ printf '{{"ok":true,"rolled_back":false,"backup_id":"%s","timer_unit":"%s.timer"
 /// Disarms the server-side independent rollback timer ONLY when locked, before deadline,
 /// timer is still waiting, and rollback has not started or completed.
 /// Invocation: `sh -s -- disarm <backup_id>`
-pub const HARDENING_DISARM_SCRIPT: &str = r#"set -u
-export LC_ALL=C
-
-run_disarm() {
+pub const HARDENING_DISARM_SCRIPT: &str = privileged_script!(r#"run_disarm() {
   MODE="${1:-}"
   BACKUP_ID="${2:-}"
   [ "$MODE" = "disarm" ] || { echo "invalid_mode" >&2; exit 2; }
@@ -1265,7 +1291,8 @@ run_disarm() {
     exit 0
   fi
   if [ -f "$BACKUP_DIR/committed" ]; then
-    printf '{"ok":false,"disarmed":false,"error":"already_committed"}\n'
+    # The client lost the first reply. The identifier belongs to one change.
+    printf '{"ok":true,"disarmed":true,"backup_id":"%s"}\n' "$BACKUP_ID"
     exit 0
   fi
   NOW_EPOCH="$(date +%s)"
@@ -1283,71 +1310,19 @@ run_disarm() {
     exit 0
   fi
 
-  date -u +"%Y-%m-%dT%H:%M:%SZ" > "$BACKUP_DIR/committed" || { printf '{"ok":false,"disarmed":false,"error":"commit_write_failed"}\n'; exit 0; }
+  # An empty marker from a full disk would block the rollback, so rename it in.
+  { date -u +"%Y-%m-%dT%H:%M:%SZ" > "$BACKUP_DIR/committed.tmp" && mv -f "$BACKUP_DIR/committed.tmp" "$BACKUP_DIR/committed"; } || { printf '{"ok":false,"disarmed":false,"error":"commit_write_failed"}\n'; exit 0; }
   systemctl stop "${ROLLBACK_UNIT}.timer" >/dev/null 2>&1 || true
   printf '{"ok":true,"disarmed":true,"backup_id":"%s"}\n' "$BACKUP_ID"
 }
-
-if [ "$(id -u)" -ne 0 ]; then
-  if command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
-    exec sudo -n /bin/sh -s -- "$@" <<'NRSUDOEOF'
-set -u
-export LC_ALL=C
-MODE="${1:-}"
-BACKUP_ID="${2:-}"
-[ "$MODE" = "disarm" ] || { echo "invalid_mode" >&2; exit 2; }
-case "$BACKUP_ID" in
-  ""|*[!A-Za-z0-9_-]*) echo "invalid_backup_id" >&2; exit 2 ;;
-esac
-exec 9>"/run/nodalroute-sing-box.lock" || { echo "lock_open_failed" >&2; exit 4; }
-flock -w 15 9 || { printf '{"ok":false,"disarmed":false,"error":"lock_timeout"}\n'; exit 0; }
-BACKUP_DIR="/var/backups/nodalroute-sing-box/$BACKUP_ID"
-ROLLBACK_UNIT="nodalroute-rollback-$BACKUP_ID"
-[ -f "$BACKUP_DIR/manifest.env" ] || { printf '{"ok":false,"disarmed":false,"error":"backup_missing"}\n'; exit 0; }
-. "$BACKUP_DIR/manifest.env" || { printf '{"ok":false,"disarmed":false,"error":"manifest_unreadable"}\n'; exit 0; }
-if [ -f "$BACKUP_DIR/rolled_back" ]; then
-  printf '{"ok":false,"disarmed":false,"error":"already_rolled_back"}\n'
-  exit 0
-fi
-if [ -f "$BACKUP_DIR/committed" ]; then
-  printf '{"ok":false,"disarmed":false,"error":"already_committed"}\n'
-  exit 0
-fi
-NOW_EPOCH="$(date +%s)"
-if [ "$NOW_EPOCH" -ge "${DEADLINE_EPOCH:-0}" ]; then
-  printf '{"ok":false,"disarmed":false,"error":"commit_deadline_expired"}\n'
-  exit 0
-fi
-SVC_STATE="$(systemctl is-active "${ROLLBACK_UNIT}.service" 2>/dev/null || true)"
-if [ "$SVC_STATE" = "active" ] || [ "$SVC_STATE" = "activating" ]; then
-  printf '{"ok":false,"disarmed":false,"error":"rollback_in_progress"}\n'
-  exit 0
-fi
-if ! systemctl is-active --quiet "${ROLLBACK_UNIT}.timer"; then
-  printf '{"ok":false,"disarmed":false,"error":"rollback_timer_inactive"}\n'
-  exit 0
-fi
-date -u +"%Y-%m-%dT%H:%M:%SZ" > "$BACKUP_DIR/committed" || { printf '{"ok":false,"disarmed":false,"error":"commit_write_failed"}\n'; exit 0; }
-systemctl stop "${ROLLBACK_UNIT}.timer" >/dev/null 2>&1 || true
-printf '{"ok":true,"disarmed":true,"backup_id":"%s"}\n' "$BACKUP_ID"
-NRSUDOEOF
-  else
-    echo "privilege_required" >&2
-    exit 4
-  fi
-fi
-
 run_disarm "$@"
-"#;
+"#);
 
 /// Manual or post-failure rollback script.
 /// Never interrupts an already-running rollback service (stops ONLY the pending `.timer`
 /// and serializes via `flock`), rejects stale backups on manual restore, and checks all exit codes.
 /// Invocation: `sh -s -- rollback <backup_id> <post_fail|manual>`
-pub const HARDENING_ROLLBACK_SCRIPT: &str = r#"set -u
-export LC_ALL=C
-
-run_rollback() {
+pub const HARDENING_ROLLBACK_SCRIPT: &str = privileged_script!(r#"run_rollback() {
   MODE="${1:-}"
   BACKUP_ID="${2:-}"
   REASON_MODE="${3:-manual}"
@@ -1378,10 +1353,15 @@ run_rollback() {
       printf '{"ok":false,"restored":false,"error":"backup_already_restored"}\n'
       exit 0
     fi
+    # Keep edits made after this change. An already restored file is a retry.
+    DROPIN_PATH="/etc/systemd/system/sing-box.service.d/90-nodalroute-hardening.conf"
+    if [ -f "$DROPIN_PATH" ] && [ -f "$BACKUP_DIR/applied.conf" ] \
+      && ! cmp -s "$DROPIN_PATH" "$BACKUP_DIR/applied.conf" \
+      && ! cmp -s "$DROPIN_PATH" "$BACKUP_DIR/prev-dropin.conf"; then
+      printf '{"ok":false,"restored":false,"error":"dropin_changed"}\n'
+      exit 0
+    fi
   fi
-
-  # Stop ONLY the timer; NEVER stop an already-running rollback service.
-  systemctl stop "${ROLLBACK_UNIT}.timer" >/dev/null 2>&1 || true
 
   if [ -f "$BACKUP_DIR/rolled_back" ]; then
     if systemctl is-active --quiet sing-box.service; then
@@ -1396,73 +1376,17 @@ run_rollback() {
     printf '{"ok":false,"restored":false,"error":"rollback_script_failed"}\n'
     exit 0
   fi
+  # Stop ONLY the timer, and only after recovery succeeded, so a failure is
+  # retried. NEVER stop an already-running rollback service.
+  systemctl stop "${ROLLBACK_UNIT}.timer" >/dev/null 2>&1 || true
   if ! systemctl is-active --quiet sing-box.service; then
     printf '{"ok":false,"restored":false,"error":"service_inactive_after_rollback"}\n'
     exit 0
   fi
   printf '{"ok":true,"restored":true,"backup_id":"%s"}\n' "$BACKUP_ID"
 }
-
-if [ "$(id -u)" -ne 0 ]; then
-  if command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
-    exec sudo -n /bin/sh -s -- "$@" <<'NRSUDOEOF'
-set -u
-export LC_ALL=C
-MODE="${1:-}"
-BACKUP_ID="${2:-}"
-REASON_MODE="${3:-manual}"
-[ "$MODE" = "rollback" ] || { echo "invalid_mode" >&2; exit 2; }
-case "$BACKUP_ID" in
-  ""|*[!A-Za-z0-9_-]*) echo "invalid_backup_id" >&2; exit 2 ;;
-esac
-case "$REASON_MODE" in
-  manual|post_fail) ;;
-  *) echo "invalid_reason_mode" >&2; exit 2 ;;
-esac
-exec 9>"/run/nodalroute-sing-box.lock" || { echo "lock_open_failed" >&2; exit 4; }
-flock -w 20 9 || { printf '{"ok":false,"restored":false,"error":"lock_timeout"}\n'; exit 0; }
-BACKUP_ROOT="/var/backups/nodalroute-sing-box"
-BACKUP_DIR="$BACKUP_ROOT/$BACKUP_ID"
-ROLLBACK_UNIT="nodalroute-rollback-$BACKUP_ID"
-[ -x "$BACKUP_DIR/rollback.sh" ] || { printf '{"ok":false,"restored":false,"error":"rollback_script_missing"}\n'; exit 0; }
-if [ "$REASON_MODE" = "manual" ]; then
-  LATEST="$(ls -1 "$BACKUP_ROOT" 2>/dev/null | grep -E '^[A-Za-z0-9_-]{8,64}$' | sort | tail -n 1 || true)"
-  if [ "$LATEST" != "$BACKUP_ID" ]; then
-    printf '{"ok":false,"restored":false,"error":"stale_backup_rejected"}\n'
-    exit 0
-  fi
-  if [ -f "$BACKUP_DIR/rolled_back" ]; then
-    printf '{"ok":false,"restored":false,"error":"backup_already_restored"}\n'
-    exit 0
-  fi
-fi
-systemctl stop "${ROLLBACK_UNIT}.timer" >/dev/null 2>&1 || true
-if [ -f "$BACKUP_DIR/rolled_back" ]; then
-  if systemctl is-active --quiet sing-box.service; then
-    printf '{"ok":true,"restored":true,"backup_id":"%s"}\n' "$BACKUP_ID"
-  else
-    printf '{"ok":false,"restored":false,"error":"service_inactive_after_prior_rollback"}\n'
-  fi
-  exit 0
-fi
-if ! NR_LOCK_HELD=1 /bin/sh "$BACKUP_DIR/rollback.sh" --force >/dev/null 2>&1; then
-  printf '{"ok":false,"restored":false,"error":"rollback_script_failed"}\n'
-  exit 0
-fi
-if ! systemctl is-active --quiet sing-box.service; then
-  printf '{"ok":false,"restored":false,"error":"service_inactive_after_rollback"}\n'
-  exit 0
-fi
-printf '{"ok":true,"restored":true,"backup_id":"%s"}\n' "$BACKUP_ID"
-NRSUDOEOF
-  else
-    echo "privilege_required" >&2
-    exit 4
-  fi
-fi
-
 run_rollback "$@"
-"#;
+"#);
 
 /// Strictly read-only server telemetry snapshot script for Debian 13 systemd sing-box.
 /// Invocation: `sh -s -- monitor <protocol> <port>`
@@ -2156,6 +2080,8 @@ result = {
     },
     "probes": probes,
 }
-print(json.dumps(result, ensure_ascii=False))
+print(json.dumps(result, ensure_ascii=False), flush=True)
+# A normal exit joins probe threads that are still blocked in DNS lookups.
+os._exit(0)
 PY
 "###;

@@ -1151,7 +1151,7 @@ export default function App() {
                 <ErrorBoundary scope="chain">
                   <ChainProxyPage
                     active={nav === "chain" && !settingsOpen}
-                    kernelRunning={snapshot.kernel.status === "running"}
+                    kernelRunning={snapshot.kernel.status === "running" || snapshot.tun.status === "active"}
                     revision={snapshot.revision}
                     profiles={profiles}
                     activeProfileId={snapshot.active_profile_id}

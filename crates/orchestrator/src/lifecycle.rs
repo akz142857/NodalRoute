@@ -76,6 +76,32 @@ impl Orchestrator {
         proposed: Option<&managed_rules::Record>,
     ) -> RouteResult<RuntimeSnapshot> {
         let mut result = self.switch_profile_locked(profile_id, proposed, None).await;
+        if let Err(error) = &result
+            && let Some(conflict) = error.port_conflict.as_deref().filter(|c| c.tcp)
+            && cfg!(target_os = "macos")
+            && self.data.read().await.active_kernel.is_none()
+        {
+            let (port, lan) = (conflict.port, conflict.allow_lan);
+            let has_listener = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                tokio::task::spawn_blocking(move || {
+                    !local_net::port_owner::listeners(port, true, lan).is_empty()
+                }),
+            )
+            .await;
+            if matches!(has_listener, Ok(Ok(false))) {
+                {
+                    let mut guard = self.data.write().await;
+                    if guard.active_kernel.is_none() {
+                        guard.snapshot.kernel = KernelState::WaitingForPort { port };
+                        self.publish_locked(&mut guard);
+                    }
+                }
+                if launch::wait_for_unowned_tcp_drain(port, lan).await.is_ok() {
+                    result = self.switch_profile_locked(profile_id, proposed, None).await;
+                }
+            }
+        }
         if let Err(err) = &mut result {
             let mut guard = self.data.write().await;
             self.publish_start_error(&mut guard, profile_id, err);

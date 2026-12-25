@@ -37,6 +37,10 @@ pub struct Change {
     action: Action,
     #[serde(default)]
     isolated: bool,
+    #[serde(default)]
+    reload_tun: bool,
+    #[serde(default)]
+    follow_global: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +72,7 @@ struct RuleItem {
     applied_tag: Option<String>,
     active_in_group: bool,
     active_in_config: bool,
+    loaded_in_runtime: bool,
     fallback: Option<Fallback>,
 }
 
@@ -103,6 +108,12 @@ pub struct Preview {
     selections: Selections,
     running: bool,
     tun: bool,
+    tun_live: bool,
+    tun_needs_reload: bool,
+    kill_switch: bool,
+    routing_mode: RoutingMode,
+    global_follow: Option<String>,
+    global_selection: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -196,19 +207,88 @@ fn scope(doc: &Value, landing: &str, group: &str, changing: bool) -> RouteResult
     Ok(())
 }
 
-async fn selections(api: &ClashApiClient) -> RouteResult<Selections> {
+async fn live_proxies(
+    api: &ClashApiClient,
+) -> RouteResult<(Selections, BTreeMap<String, Vec<String>>)> {
     let groups = tokio::time::timeout(Duration::from_secs(2), api.get_proxies())
         .await
         .map_err(|_| invalid("回读策略组超时，请检查内核。"))??
         .groups;
     let mut result = Selections::new();
+    let mut members = BTreeMap::new();
     for g in groups.into_iter().filter(|g| g.is_selector()) {
         let current = g.now.filter(|s| g.all.contains(s)).ok_or_else(stale)?;
-        if result.insert(g.name, current).is_some() {
+        if result.insert(g.name.clone(), current).is_some() {
             return Err(stale());
         }
+        members.insert(g.name, g.all);
     }
-    Ok(result)
+    Ok((result, members))
+}
+
+async fn selections(api: &ClashApiClient) -> RouteResult<Selections> {
+    Ok(live_proxies(api).await?.0)
+}
+
+fn tun_rule_loaded(
+    tun_doc: Option<&Value>,
+    tun_members: &BTreeMap<String, Vec<String>>,
+    group: &str,
+    landing: &str,
+    transit: &str,
+    isolated: bool,
+    applied_tag: Option<&str>,
+) -> bool {
+    let Some(tag) = applied_tag else {
+        return false;
+    };
+    if isolated {
+        let in_group = tun_members
+            .get(group)
+            .is_some_and(|m| m.iter().any(|item| item == tag));
+        let detour_ok = tun_doc.is_none_or(|doc| {
+            node(doc, tag).is_some_and(|n| n["detour"].as_str() == Some(transit))
+        });
+        in_group && detour_ok
+    } else {
+        tun_doc.is_some_and(|doc| {
+            node(doc, landing).is_some_and(|n| n["detour"].as_str() == Some(transit))
+        })
+    }
+}
+
+fn tun_chains_stale(doc: &Value, tun_doc: Option<&Value>, rules: &[RuleItem]) -> bool {
+    if rules
+        .iter()
+        .any(|r| r.enabled && r.active_in_config && !r.loaded_in_runtime)
+    {
+        return true;
+    }
+    let Some(tun_obs) = tun_doc.and_then(|d| d["outbounds"].as_array()) else {
+        return false;
+    };
+    let doc_tags: BTreeMap<&str, Option<&str>> = doc["outbounds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|n| Some((n["tag"].as_str()?, n["detour"].as_str())))
+        .collect();
+    for ob in tun_obs {
+        let Some(tag) = ob["tag"].as_str() else {
+            continue;
+        };
+        let tun_detour = ob["detour"].as_str();
+        if let Some(&doc_detour) = doc_tags.get(tag) {
+            if tun_detour != doc_detour {
+                return true;
+            }
+        } else if tun_detour.is_some()
+            && !singbox_compiler::service_routing::is_generated_alias(tag)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 async fn checked_selections(api: &ClashApiClient, mode: RoutingMode) -> RouteResult<Selections> {
@@ -235,11 +315,24 @@ struct Context {
     paths: VaultPaths,
     settings: AppSettings,
     api: Option<ClashApiClient>,
+    tun_api: Option<ClashApiClient>,
 }
 
 impl Orchestrator {
     async fn chain_context(&self, id: &str) -> RouteResult<Context> {
-        let (stamp, paths, settings, api, tun, instance, raw, kind, overrides) = {
+        let (
+            stamp,
+            paths,
+            settings,
+            api,
+            tun,
+            tun_api,
+            routing_mode,
+            instance,
+            raw,
+            kind,
+            overrides,
+        ) = {
             let g = self.data.read().await;
             let k = g.active_kernel.as_ref().filter(|k| k.profile_id == id);
             let tun = match &g.snapshot.tun {
@@ -250,6 +343,13 @@ impl Orchestrator {
                 } => pid == id,
                 _ => true,
             };
+            let tun_api = match &g.snapshot.tun {
+                TunState::Active {
+                    profile_id: Some(pid),
+                    ..
+                } if pid == id && g.snapshot.tun_issue.is_none() => g.exit.tun_client.clone(),
+                _ => None,
+            };
             let kind = g.profile(id)?.source_kind;
             let raw = std::fs::read_to_string(g.paths.profile_raw_path(id)).map_err(|_| stale())?;
             (
@@ -258,12 +358,18 @@ impl Orchestrator {
                 g.state.settings.clone(),
                 k.map(|k| k.api_client.clone()),
                 tun,
+                tun_api,
+                g.snapshot.routing_mode,
                 g.snapshot.instance_id.clone(),
                 raw,
                 kind,
                 g.state.overrides.clone(),
             )
         };
+        #[cfg(target_os = "macos")]
+        let kill_switch = tun_provider::kill_switch::installed();
+        #[cfg(not(target_os = "macos"))]
+        let kill_switch = false;
         let record: Option<Record> = vault::load_json_or_default(&journal(&paths))?;
         let draft: Option<Draft> =
             vault::load_json_or_default(&paths.profile_dir(id).join("chain-draft.json"))?;
@@ -289,13 +395,21 @@ impl Orchestrator {
         .await
         .map_err(|_| stale())??;
         let layout = singbox_compiler::selection::Layout::from_config(&doc);
-        let selected = if let Some(api) = &api {
-            selections(api).await?
+        let (selected, tun_members, tun_live, tun_doc) = if let Some(api) = &api {
+            (selections(api).await?, BTreeMap::new(), false, None)
+        } else if let Some(tapi) = &tun_api {
+            match live_proxies(tapi).await {
+                Ok((sel, members)) => {
+                    let tdoc = read_doc(&paths.run_dir.join(format!("{id}.tun.json"))).ok();
+                    (sel, members, true, tdoc)
+                }
+                Err(_) => (Selections::new(), BTreeMap::new(), false, None),
+            }
         } else {
             if !tun {
                 layout.restore_offline_topology(&mut doc);
             }
-            Selections::new()
+            (Selections::new(), BTreeMap::new(), false, None)
         };
         let owner = if let Some(r) = &record {
             Some(self.data.read().await.profile(&r.profile)?.name.clone())
@@ -328,6 +442,7 @@ impl Orchestrator {
                 &doc,
                 repair_only,
                 &selected,
+                tun_live,
                 &record,
                 &draft,
             ))
@@ -358,9 +473,25 @@ impl Orchestrator {
                     clone_tags.insert(tag.clone());
                 }
                 let active_in_config = applied_tag.is_some();
-                let active_in_group = applied_tag
-                    .as_ref()
-                    .is_some_and(|tag| !group.is_empty() && selected.get(&group) == Some(tag));
+                let loaded_in_runtime = if api.is_some() {
+                    active_in_config
+                } else if tun_live {
+                    tun_rule_loaded(
+                        tun_doc.as_ref(),
+                        &tun_members,
+                        &group,
+                        r.landing_tag.trim(),
+                        r.transit_tag.trim(),
+                        isolated,
+                        applied_tag.as_deref(),
+                    )
+                } else {
+                    false
+                };
+                let active_in_group = loaded_in_runtime
+                    && applied_tag
+                        .as_ref()
+                        .is_some_and(|tag| !group.is_empty() && selected.get(&group) == Some(tag));
                 let fallback = (isolated && active_in_group)
                     .then(|| fallback(&doc, &group))
                     .flatten();
@@ -374,10 +505,14 @@ impl Orchestrator {
                     applied_tag,
                     active_in_group,
                     active_in_config,
+                    loaded_in_runtime,
                     fallback,
                 }
             })
             .collect();
+        let tun_needs_reload = tun_live && tun_chains_stale(&doc, tun_doc.as_ref(), &rules);
+        let global_follow = layout.follow.clone();
+        let global_selection = selected.get("GLOBAL").cloned();
         let refs = singbox_compiler::chain_references(&doc);
         // Keep reverse dependencies for conflict checks, but never offer an
         // implementation selector as a relay or a scoped chain target.
@@ -426,6 +561,12 @@ impl Orchestrator {
             selections: selected,
             running: api.is_some(),
             tun,
+            tun_live,
+            tun_needs_reload,
+            kill_switch,
+            routing_mode,
+            global_follow,
+            global_selection,
         };
         Ok(Context {
             preview,
@@ -434,6 +575,7 @@ impl Orchestrator {
             paths,
             settings,
             api,
+            tun_api: tun_live.then_some(tun_api).flatten(),
         })
     }
 
@@ -844,6 +986,7 @@ impl Orchestrator {
             paths,
             settings,
             api,
+            tun_api,
         } = self.chain_context(&c.profile).await?;
         if preview.version != c.version {
             return Err(stale());
@@ -1108,9 +1251,34 @@ impl Orchestrator {
             }
             Ok::<_, RouteError>(())
         };
+        let already_loaded_in_tun = preview.tun_live
+            && same
+            && old.is_some_and(|rule| rule.loaded_in_runtime);
         let Some(api) = api else {
-            // No controller to select against. Validate the actual compiled graph,
-            // but never queue a selection or restart a privileged TUN process.
+            // Instant hot-switch inside live TUN when the chain node is already loaded.
+            if already_loaded_in_tun && activate && tun_api.is_some() {
+                if let Err(err) = self.select_proxy_locked(&r.group, &r.expected).await {
+                    if err.stage == FailureStage::SelectorRejected {
+                        return Ok(self.outcome("write_failed", None).await);
+                    }
+                    return Ok(self.outcome("write_unknown", None).await);
+                }
+                if c.follow_global
+                    && preview.routing_mode == RoutingMode::Global
+                    && layout.follow.as_deref() == Some(r.group.as_str())
+                {
+                    let _ = self.select_proxy_locked("GLOBAL", &r.group).await;
+                }
+                let Some(observed) = self.read_selections().await else {
+                    return Ok(self.outcome("read_failed", None).await);
+                };
+                if observed.get(&r.group) != Some(&r.expected) {
+                    return Ok(self.outcome("mismatch", None).await);
+                }
+                clear_draft()?;
+                return Ok(self.outcome("tun_switched", None).await);
+            }
+            // Validate the actual compiled graph before persisting.
             let mut candidate = settings;
             reload.stage(&mut candidate);
             let (kind, overrides) = {
@@ -1139,9 +1307,62 @@ impl Orchestrator {
             })
             .await
             .map_err(|_| stale())??;
-            keep_name()?;
-            self.data.write().await.edit_settings(|s| reload.stage(s))?;
+            if r.before != r.after {
+                keep_name()?;
+                self.data.write().await.edit_settings(|s| reload.stage(s))?;
+            }
             clear_draft()?;
+            if preview.tun_live && c.reload_tun {
+                if preview.kill_switch {
+                    return Ok(self.outcome("tun_kill_switch_pending", None).await);
+                }
+                // Release a soon-to-be-removed clone selection in the live TUN cache before reload.
+                if let Some((group, _)) = released
+                    && let Some(next) = settled.get(group)
+                    && let Some(tapi) = &tun_api
+                {
+                    let _ = tapi.select_proxy(group, next).await;
+                }
+                match self.reload_tun_locked().await {
+                    Ok(_) => {
+                        if !activate {
+                            return Ok(self
+                                .outcome(
+                                    if c.action == Action::Remove {
+                                        "removed"
+                                    } else {
+                                        "updated"
+                                    },
+                                    None,
+                                )
+                                .await);
+                        }
+                        if let Err(err) = self.select_proxy_locked(&r.group, &r.expected).await {
+                            if err.stage == FailureStage::SelectorRejected {
+                                return Ok(self.outcome("write_failed", None).await);
+                            }
+                            return Ok(self.outcome("write_unknown", None).await);
+                        }
+                        if c.follow_global
+                            && preview.routing_mode == RoutingMode::Global
+                            && layout.follow.as_deref() == Some(r.group.as_str())
+                        {
+                            let _ = self.select_proxy_locked("GLOBAL", &r.group).await;
+                        }
+                        let Some(observed) = self.read_selections().await else {
+                            return Ok(self.outcome("read_failed", None).await);
+                        };
+                        if observed.get(&r.group) != Some(&r.expected) {
+                            return Ok(self.outcome("mismatch", None).await);
+                        }
+                        return Ok(self.outcome("tun_applied", None).await);
+                    }
+                    Err(err) if err.code.as_deref() == Some("authorization_cancelled") => {
+                        return Ok(self.outcome("tun_pending", None).await);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
             return Ok(self
                 .outcome(
                     if preview.tun {
@@ -1338,6 +1559,14 @@ impl Orchestrator {
         }
         clear()?;
         clear_draft()?;
+        if result != "rolled_back"
+            && c.follow_global
+            && mode == RoutingMode::Global
+            && layout.follow.as_deref() == Some(r.group.as_str())
+            && applied.get("GLOBAL").map(String::as_str) != Some(r.group.as_str())
+        {
+            let _ = self.select_proxy_locked("GLOBAL", &r.group).await;
+        }
         Ok(self
             .outcome(
                 if write.is_err() && result == "verified" {

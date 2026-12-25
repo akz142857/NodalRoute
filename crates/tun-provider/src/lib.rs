@@ -52,11 +52,12 @@ impl LaunchdTunProvider {
     pub fn stop_owned(&self, pid: u32) -> RouteResult<()> {
         #[cfg(unix)]
         if pid > 1 && Self::query_launchd_pid() == Some(pid) {
-            return Self::run_privileged_shell(
+            Self::run_privileged_shell(
                 &Self::owned_stop_script(pid),
                 FailureStage::TunStop,
-            )
-            .map(|_| ());
+            )?;
+            Self::wait_until_stopped();
+            return Ok(());
         }
         Err(RouteError::new(
             FailureStage::TunStop,
@@ -278,7 +279,11 @@ impl LaunchdTunProvider {
             /usr/bin/install -o root -g wheel -m 755 {} {core_new}; {core_ok} || exit 1; fi; \
             /usr/bin/install -o root -g wheel -m 600 {} {cfg_new}; {cfg_ok} || exit 1; \
             /usr/bin/install -o root -g wheel -m 644 {} {dest_q}; {plist_ok} || {{ rm -f {dest_q}; exit 1; }}; \
-            if /bin/launchctl print system/{TUN_LABEL} >/dev/null 2>&1; then /bin/launchctl bootout system/{TUN_LABEL}; fi; \
+            if /bin/launchctl print system/{TUN_LABEL} >/dev/null 2>&1; then \
+            old_pid=$(/bin/launchctl print system/{TUN_LABEL} 2>/dev/null | /usr/bin/awk '/^\\tpid = / {{print $3; exit}}'); \
+            /bin/launchctl bootout system/{TUN_LABEL}; \
+            i=0; while [ -n \"$old_pid\" ] && kill -0 \"$old_pid\" 2>/dev/null && [ \"$i\" -lt 20 ]; do sleep 0.1; i=$((i+1)); done; \
+            fi; \
             trap '[ $? -eq 0 ] || rm -f '{cfg}'; rm -f '{core_new}' '{cfg_new} EXIT; \
             if [ -f {core_new} ]; then mv -f {core_new} {core}; fi; mv -f {cfg_new} {cfg}; \
             /bin/launchctl bootstrap system {dest_q}; /bin/launchctl kickstart -kp system/{TUN_LABEL}",
@@ -510,6 +515,15 @@ impl LaunchdTunProvider {
         )
     }
 
+    fn wait_until_stopped() {
+        for _ in 0..30 {
+            if Self::query_launchd_pid().is_none() && Self::active_utuns().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+
     pub fn start_checked(
         &self,
         singbox_bin: &Path,
@@ -604,7 +618,9 @@ impl TunProvider for LaunchdTunProvider {
             "if /bin/launchctl print system/{TUN_LABEL} >/dev/null 2>&1; then /bin/launchctl bootout system/{TUN_LABEL}; fi && {}",
             Self::forget_config()
         );
-        Self::run_privileged_shell(&script, FailureStage::TunStop).map(|_| ())
+        Self::run_privileged_shell(&script, FailureStage::TunStop)?;
+        Self::wait_until_stopped();
+        Ok(())
     }
 
     fn uninstall(&self) -> RouteResult<()> {

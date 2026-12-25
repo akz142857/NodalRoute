@@ -25,7 +25,19 @@ function resultInfo(status: string): { text: string; tone: "ok" | "warn" | "erro
     draft: { text: tr("草稿保存在本机，启动时不会自动应用。"), tone: "warn" },
     pending: { text: tr("链式代理规则已保存，启动内核后即可生效。"), tone: "ok" },
     removed: { text: tr("已删除该链式代理规则，原节点不受影响。"), tone: "ok" },
-    tun_pending: { text: tr("链式代理规则已保存，请重新开启 TUN 使其生效。"), tone: "warn" },
+    tun_pending: { text: tr("链式代理规则已保存，点击下方「重载 TUN 生效」即可应用。"), tone: "warn" },
+    tun_kill_switch_pending: {
+      text: tr("链式代理规则已保存。当前断线保护已开启，解除保护并重载 TUN 后即可生效。"),
+      tone: "warn",
+    },
+    tun_switched: {
+      text: tr("已切换到链式代理节点，立即生效（无需重启 TUN）。"),
+      tone: "ok",
+    },
+    tun_applied: {
+      text: tr("链式代理已重载 TUN 并自动切换生效。"),
+      tone: "ok",
+    },
     verified: {
       text: tr("链式代理已生效并验证通过，目标流量已确认经由新链路。"),
       tone: "ok",
@@ -150,10 +162,22 @@ export function ChainEditor({ profileId, onApplied, title, hideIp, active = true
   const choices = useMemo(() => chainChoices(nodes, new Map(), []), [nodes]);
   const { exits, relays } = choices;
   const scope = useMemo(
-    () => isolatedChainScope(nodes, choices, landing, transit, target),
-    [nodes, choices, landing, transit, target],
+    () => isolatedChainScope(nodes, choices, landing, transit, target, preview?.global_follow),
+    [nodes, choices, landing, transit, target, preview?.global_follow],
   );
   const { groups, group, groupConsumers, hasAnySelector, cycleBlocked } = scope;
+  const isTunLive = !!preview?.tun_live;
+  const isLive = !!(preview?.running || isTunLive);
+  const canReloadTun = isTunLive && !preview?.kill_switch;
+  const globalFollow = preview?.global_follow ?? null;
+  const globalSelection = preview?.global_selection ?? null;
+  const globalMismatch =
+    isLive &&
+    preview?.routing_mode === "global" &&
+    !!globalFollow &&
+    !!globalSelection &&
+    globalSelection !== globalFollow;
+  const willFollowGlobal = globalMismatch && group === globalFollow;
 
   const pairValid =
     !!transit &&
@@ -230,11 +254,59 @@ export function ChainEditor({ profileId, onApplied, title, hideIp, active = true
     }
   }
 
-  function prepare(change: Omit<ChainChange, "profile" | "version">) {
+  async function handleReloadTun() {
+    if (busy || !canReloadTun) return;
+    const seq = generation.current;
+    setBusy(true);
+    setFeedback(null);
+    setError("");
+    try {
+      const snap = await api.reloadTun();
+      if (seq !== generation.current) return;
+      setFeedback({ text: tr("TUN 已重载，链式代理配置已同步。"), tone: "ok" });
+      await onApplied?.(snap);
+    } catch (reason) {
+      if (seq === generation.current) {
+        const msg = formatError(reason);
+        setFeedback({ text: msg, tone: "error" });
+      }
+    } finally {
+      if (seq === generation.current) await refresh();
+    }
+  }
+
+  async function handleFollowGlobal() {
+    if (busy || !globalFollow) return;
+    const seq = generation.current;
+    setBusy(true);
+    setFeedback(null);
+    setError("");
+    try {
+      const proxies = await api.getProxies();
+      if (seq !== generation.current) return;
+      if (!proxies.controller_id) {
+        setFeedback({ text: tr("无法回读策略组状态，请检查内核连接并刷新。"), tone: "error" });
+        return;
+      }
+      await api.selectProxy(proxies.controller_id, "GLOBAL", globalFollow);
+      if (seq !== generation.current) return;
+      setFeedback({ text: tr("全局代理已切换为跟随「{0}」。", display(globalFollow)), tone: "ok" });
+    } catch (reason) {
+      if (seq === generation.current) setFeedback({ text: formatError(reason), tone: "error" });
+    } finally {
+      if (seq === generation.current) await refresh();
+    }
+  }
+
+  function prepare(change: Omit<ChainChange, "profile" | "version">, direct = false) {
     if (!profileId || !preview || busy) return;
     const full: ChainChange = { profile: profileId, version: preview.version, ...change };
-    if (full.action === "draft") void submit(full);
+    if (full.action === "draft" || direct) void submit(full);
     else setConfirm(full);
+  }
+
+  function ruleLoaded(r: ChainRuleItem) {
+    return r.loaded_in_runtime ?? (!!preview?.running && !!r.active_in_config);
   }
 
   function ruleBadge(r: ChainRuleItem) {
@@ -244,11 +316,15 @@ export function ChainEditor({ profileId, onApplied, title, hideIp, active = true
     if (!r.enabled) {
       return { text: tr("已停用"), cls: "bg-[var(--ds-text-secondary)]/14 text-[var(--ds-text-secondary)]" };
     }
-    if (preview?.running && r.active_in_group) {
+    const loaded = ruleLoaded(r);
+    if (isLive && r.active_in_group) {
       return { text: tr("生效中"), cls: "bg-[var(--ds-green)]/14 text-[var(--ds-green)]" };
     }
-    if (r.active_in_config && preview?.running) {
+    if (isLive && loaded) {
       return { text: tr("已就绪 · 未选中"), cls: "bg-[var(--ds-amber)]/14 text-[var(--ds-amber)]" };
+    }
+    if (isTunLive && r.active_in_config && !loaded) {
+      return { text: tr("待重载 TUN"), cls: "bg-[var(--ds-amber)]/14 text-[var(--ds-amber)]" };
     }
     if (r.active_in_config) {
       return { text: tr("待启动生效"), cls: "bg-[var(--ds-accent)]/14 text-[var(--ds-accent)]" };
@@ -260,7 +336,7 @@ export function ChainEditor({ profileId, onApplied, title, hideIp, active = true
     action === "acknowledge" ? tr("保留当前状态")
       : action === "remove" ? tr("删除链式代理")
       : action === "disable" ? tr("停用链式代理")
-      : preview?.running ? tr("应用链式代理") : tr("保存链式代理");
+      : (preview?.running || canReloadTun) ? tr("应用链式代理") : tr("保存链式代理");
 
   const impactNote = (c: ChainChange) => {
     const { replaced, released } = chainImpact(preview?.rules ?? [], c);
@@ -280,29 +356,44 @@ export function ChainEditor({ profileId, onApplied, title, hideIp, active = true
     if (c.action === "remove") {
       return tr("确定删除链式代理「{0} → {1}」？原节点不受影响。", display(c.transit), display(c.landing))
         + impactNote(c)
-        + (preview?.running ? tr("重载内核可能短暂断开现有连接。") : "");
+        + (preview?.running
+          ? tr("重载内核可能短暂断开现有连接。")
+          : c.reload_tun
+            ? tr("将重载 TUN 使其生效（只需一次管理员授权）。")
+            : "");
     }
     if (c.action === "disable") {
       return tr("确定停用链式代理「{0} → {1}」？停用后可在下方随时重新启用。", display(c.transit), display(c.landing))
         + impactNote(c)
-        + (preview?.running ? tr("重载内核可能短暂断开现有连接。") : "");
+        + (preview?.running
+          ? tr("重载内核可能短暂断开现有连接。")
+          : c.reload_tun
+            ? tr("将重载 TUN 使其生效（只需一次管理员授权）。")
+            : "");
     }
     const base = c.isolated
       ? tr("将在策略组「{0}」中创建并切换到独立链式节点「{1} → {2}」，原节点及其他策略组不受影响。",
           display(c.group), display(c.transit), display(c.landing))
       : tr("仅当前订阅 · {0} · {1} → {2}。", display(c.group), display(c.transit), display(c.landing));
     const actionConsumers = c.isolated
-      ? isolatedChainScope(nodes, choices, c.landing, c.transit, c.group).groupConsumers
+      ? isolatedChainScope(nodes, choices, c.landing, c.transit, c.group, globalFollow).groupConsumers
       : [];
     const sharedNote = c.isolated && actionConsumers.length > 0
       ? tr("注意：「{0}」同时承载 {1}。", display(c.group), formatConsumers(actionConsumers))
       : "";
+    const globalNote = c.follow_global && globalFollow === c.group
+      ? tr("同时将全局代理切回跟随「{0}」。", display(c.group))
+      : "";
     const runtimeNote = preview?.running
       ? tr("应用时会重载内核（可能短暂断开现有连接），并自动核对策略组切换结果。")
-      : preview?.tun
-        ? tr("保存后请重新开启 TUN 使其生效。")
-        : tr("当前内核未运行，保存后将在下次启动时生效。");
-    return base + impactNote(c) + sharedNote + runtimeNote;
+      : c.reload_tun
+        ? tr("将重载 TUN 使其生效（只需一次管理员授权），并自动切换至该链式节点。")
+        : preview?.tun && preview?.kill_switch
+          ? tr("当前已开启断线保护，规则将先保存，解除保护并重载 TUN 后生效。")
+          : preview?.tun
+            ? tr("保存后点击「重载 TUN 生效」即可应用。")
+            : tr("当前内核未运行，保存后将在下次启动时生效。");
+    return base + impactNote(c) + sharedNote + globalNote + runtimeNote;
   };
 
   return (
@@ -352,7 +443,7 @@ export function ChainEditor({ profileId, onApplied, title, hideIp, active = true
               disabled={locked || !relays.length}
               onChange={e => {
                 const nextTransit = e.target.value;
-                const nextScope = isolatedChainScope(nodes, choices, landing, nextTransit, target);
+                const nextScope = isolatedChainScope(nodes, choices, landing, nextTransit, target, globalFollow);
                 choose(landing, nextTransit, target && !nextScope.groups.some(g => g.tag === target) ? "" : undefined);
               }}
             >
@@ -405,14 +496,15 @@ export function ChainEditor({ profileId, onApplied, title, hideIp, active = true
               {!groups.length ? (
                 <option value="">{tr("当前配置没有可用策略组")}</option>
               ) : (
-                <>
-                  {groups.length > 1 && <option value="">{tr("选择生效策略组")}</option>}
-                  {groups.map(n => (
+                groups.map(n => {
+                  const sel = preview?.selections?.[n.tag];
+                  const label = sel ? tr("{0}（当前：{1}）", display(n.tag), display(sel)) : display(n.tag);
+                  return (
                     <option key={n.tag} value={n.tag}>
-                      {display(n.tag)}
+                      {label}
                     </option>
-                  ))}
-                </>
+                  );
+                })
               )}
             </select>
           </label>
@@ -433,20 +525,89 @@ export function ChainEditor({ profileId, onApplied, title, hideIp, active = true
               type="button"
               className="pref-button pref-primary"
               disabled={!canApply}
-              onClick={() =>
-                prepare({
+              onClick={() => {
+                const impact = chainImpact(preview?.rules ?? [], {
                   action: "apply",
                   landing,
                   transit,
                   group,
-                  isolated: true,
-                })
-              }
+                });
+                const existing = preview?.rules.find(
+                  r => r.enabled && r.isolated && r.landing_tag === landing && r.transit_tag === transit && r.group === group,
+                );
+                const instantSwitch = isLive && !!existing && ruleLoaded(existing) && !impact.replaced && !impact.released;
+                const offlineSafe = !isLive && !preview?.tun && !impact.replaced && !impact.released;
+                prepare(
+                  {
+                    action: "apply",
+                    landing,
+                    transit,
+                    group,
+                    isolated: true,
+                    reload_tun: canReloadTun && !instantSwitch,
+                    follow_global: willFollowGlobal,
+                  },
+                  instantSwitch || offlineSafe,
+                );
+              }}
             >
-              {preview?.running ? tr("应用链式代理") : tr("保存链式代理")}
+              {(preview?.running || canReloadTun) ? tr("应用链式代理") : tr("保存链式代理")}
             </button>
           </div>
         </div>
+
+        {/* Global mode / pending TUN status notices */}
+        {globalMismatch && globalFollow && (
+          <div className="pref-row">
+            <div className="min-w-0 flex-1">
+              <p className="text-[12.5px] font-medium text-[var(--ds-amber)]">
+                {tr(
+                  "当前为全局代理模式，全局出口固定在「{0}」，未跟随策略组「{1}」",
+                  display(globalSelection ?? ""),
+                  display(globalFollow),
+                )}
+              </p>
+              <p className="pref-hint">
+                {tr("链式节点位于策略组内，将全局代理切回跟随「{0}」后即可在全局模式生效。", display(globalFollow))}
+              </p>
+            </div>
+            <button
+              type="button"
+              className="pref-button shrink-0"
+              disabled={busy}
+              onClick={() => void handleFollowGlobal()}
+            >
+              {tr("跟随 {0}", display(globalFollow))}
+            </button>
+          </div>
+        )}
+
+        {isTunLive && preview?.tun_needs_reload && (
+          <div className="pref-row">
+            <div className="min-w-0 flex-1">
+              <p className="text-[12.5px] font-medium text-[var(--ds-amber)]">
+                {preview.kill_switch
+                  ? tr("链式规则已保存，当前断线保护已开启")
+                  : tr("链式规则尚未同步到当前运行的 TUN")}
+              </p>
+              <p className="pref-hint">
+                {preview.kill_switch
+                  ? tr("请先在概览解除断线保护，再重载 TUN 使其生效。")
+                  : tr("点击右侧按钮即可一次授权重载 TUN，无需手动开关。")}
+              </p>
+            </div>
+            {canReloadTun && (
+              <button
+                type="button"
+                className="pref-button pref-primary shrink-0"
+                disabled={busy}
+                onClick={() => void handleReloadTun()}
+              >
+                {tr("重载 TUN 生效")}
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Live Preview Summary, Guidance, and Feedback */}
         {(guidance || canApply || feedback || error) && (
@@ -463,19 +624,26 @@ export function ChainEditor({ profileId, onApplied, title, hideIp, active = true
                         display(landing),
                         display(preview.selections[group] ?? "—"),
                       )
-                    : preview?.tun
+                    : canReloadTun
                       ? tr(
-                          "将在「{0}」中创建独立链式节点「{1} → {2}」，保存后请重新开启 TUN 生效。",
+                          "将在「{0}」中创建独立链式节点「{1} → {2}」，一次授权重载 TUN 后自动切换使用。",
                           display(group),
                           display(transit),
                           display(landing),
                         )
-                      : tr(
-                          "将在「{0}」中创建独立链式节点「{1} → {2}」，内核启动后即可使用。",
-                          display(group),
-                          display(transit),
-                          display(landing),
-                        )}
+                      : preview?.tun
+                        ? tr(
+                            "将在「{0}」中创建独立链式节点「{1} → {2}」，保存后重载 TUN 即可生效。",
+                            display(group),
+                            display(transit),
+                            display(landing),
+                          )
+                        : tr(
+                            "将在「{0}」中创建独立链式节点「{1} → {2}」，内核启动后即可使用。",
+                            display(group),
+                            display(transit),
+                            display(landing),
+                          )}
                 </p>
                 {groupConsumers.length > 0 && (
                   <p className="pref-hint w-full text-[var(--ds-amber)]">
@@ -538,10 +706,12 @@ export function ChainEditor({ profileId, onApplied, title, hideIp, active = true
                 canOperateDirectly &&
                 ruleNodesPresent &&
                 (isIsolated
-                  ? isolatedChainScope(nodes, choices, r.landing_tag, r.transit_tag, ruleGroup).groups.some(
+                  ? isolatedChainScope(nodes, choices, r.landing_tag, r.transit_tag, ruleGroup, globalFollow).groups.some(
                       g => g.tag === ruleGroup,
                     )
                   : chainScope(nodes, choices, r.landing_tag, r.transit_tag, ruleGroup).group === ruleGroup);
+              const loaded = ruleLoaded(r);
+              const ruleFollowGlobal = globalMismatch && ruleGroup === globalFollow;
               const detailParts = [
                 ruleGroup ? tr("策略组：{0}", display(ruleGroup)) : tr("未指定策略组"),
                 isIsolated ? tr("独立链式节点") : tr("直接绑定原节点"),
@@ -550,8 +720,14 @@ export function ChainEditor({ profileId, onApplied, title, hideIp, active = true
                 detailParts.push(tr("未写入当前配置，请检查节点类型、循环引用和覆写规则"));
               } else if (!nodes.has(r.landing_tag) || !nodes.has(r.transit_tag)) {
                 detailParts.push(tr("当前配置中缺少节点，请核对名称"));
-              } else if (r.enabled && preview.running && r.active_in_config && !r.active_in_group) {
-                detailParts.push(tr("节点已就绪，点击「切换使用」或在节点页选择即可生效"));
+              } else if (r.enabled && isLive && loaded && !r.active_in_group) {
+                detailParts.push(tr("节点已就绪，点击「切换使用」即可立即生效"));
+              } else if (r.enabled && isTunLive && r.active_in_config && !loaded) {
+                detailParts.push(
+                  preview.kill_switch
+                    ? tr("规则已保存，解除断线保护并重载 TUN 后生效")
+                    : tr("规则已保存，点击「重载 TUN 并启用」即可一步生效"),
+                );
               }
 
               return (
@@ -580,6 +756,8 @@ export function ChainEditor({ profileId, onApplied, title, hideIp, active = true
                             transit: r.transit_tag,
                             group: ruleGroup,
                             isolated: isIsolated,
+                            reload_tun: canReloadTun,
+                            follow_global: ruleFollowGlobal,
                           })
                         }
                       >
@@ -587,13 +765,40 @@ export function ChainEditor({ profileId, onApplied, title, hideIp, active = true
                       </button>
                     )}
                     {r.enabled &&
-                      preview.running &&
-                      r.active_in_config &&
+                      isLive &&
+                      loaded &&
                       !r.active_in_group &&
                       canActivate && (
                         <button
                           type="button"
-                          className="pref-button"
+                          className="pref-button pref-primary"
+                          disabled={locked}
+                          onClick={() =>
+                            prepare(
+                              {
+                                action: "apply",
+                                landing: r.landing_tag,
+                                transit: r.transit_tag,
+                                group: ruleGroup,
+                                isolated: isIsolated,
+                                reload_tun: false,
+                                follow_global: ruleFollowGlobal,
+                              },
+                              true,
+                            )
+                          }
+                        >
+                          {tr("切换使用")}
+                        </button>
+                      )}
+                    {r.enabled &&
+                      canReloadTun &&
+                      r.active_in_config &&
+                      !loaded &&
+                      canActivate && (
+                        <button
+                          type="button"
+                          className="pref-button pref-primary"
                           disabled={locked}
                           onClick={() =>
                             prepare({
@@ -602,10 +807,12 @@ export function ChainEditor({ profileId, onApplied, title, hideIp, active = true
                               transit: r.transit_tag,
                               group: ruleGroup,
                               isolated: isIsolated,
+                              reload_tun: true,
+                              follow_global: ruleFollowGlobal,
                             })
                           }
                         >
-                          {tr("切换使用")}
+                          {tr("重载 TUN 并启用")}
                         </button>
                       )}
                     {r.enabled && canOperateDirectly && (
@@ -620,6 +827,7 @@ export function ChainEditor({ profileId, onApplied, title, hideIp, active = true
                             transit: r.transit_tag,
                             group: ruleGroup,
                             isolated: isIsolated,
+                            reload_tun: canReloadTun,
                           })
                         }
                       >
@@ -648,6 +856,7 @@ export function ChainEditor({ profileId, onApplied, title, hideIp, active = true
                             transit: r.transit_tag,
                             group: offlineRemovable ? "" : ruleGroup,
                             isolated: isIsolated,
+                            reload_tun: canReloadTun,
                           })
                         }
                       >

@@ -1,4 +1,4 @@
-import type { ChainProxyRule, RuntimeSnapshot } from "./types";
+import type { ChainProxyRule, RoutingMode, RuntimeSnapshot } from "./types";
 
 export type ChainNode = {
   tag: string;
@@ -61,6 +61,8 @@ export type ChainAction = "apply" | "draft" | "remove" | "disable" | "acknowledg
 export type ChainChange = {
   profile: string; version: string; group: string; landing: string; transit: string; action: ChainAction;
   isolated?: boolean;
+  reload_tun?: boolean;
+  follow_global?: boolean;
 };
 export type ChainRuleItem = ChainProxyRule & {
   group?: string;
@@ -68,12 +70,19 @@ export type ChainRuleItem = ChainProxyRule & {
   applied_tag?: string | null;
   active_in_group?: boolean;
   active_in_config?: boolean;
+  loaded_in_runtime?: boolean;
   fallback?: { tag: string; proxy_only: boolean } | null;
 };
 export type ChainPreview = {
   version: string; repair_only?: boolean; outbounds: ChainNode[]; rules: ChainRuleItem[];
   offline_removals?: string[];
   selections: Record<string, string>; running: boolean; tun: boolean;
+  tun_live?: boolean;
+  tun_needs_reload?: boolean;
+  kill_switch?: boolean;
+  routing_mode?: RoutingMode;
+  global_follow?: string | null;
+  global_selection?: string | null;
   draft: { landing: string; transit: string } | null;
   recovery: {
     profile: string; profile_name?: string; group: string; landing: string; previous: string; expected: string; current: string | null;
@@ -125,18 +134,22 @@ export function isolatedChainScope(
   landing: string,
   transit: string,
   target: string,
+  preferredGroup?: string | null,
 ) {
   const fromTransit = reachable(choices.forward, transit);
   const allSelectors = choices.relays.filter(n => n.type === "selector");
   const eligible = allSelectors.filter(g => !fromTransit.has(g.tag));
-  // Prefer groups that already include the landing node so defaults feel natural.
-  const groups = [...eligible].sort((a, b) => {
-    const aHas = landing && a.outbounds?.includes(landing) ? 0 : 1;
-    const bHas = landing && b.outbounds?.includes(landing) ? 0 : 1;
-    return aHas - bHas;
-  });
+  const rank = (n: ChainNode) => {
+    const hasLanding = !!landing && !!n.outbounds?.includes(landing);
+    const isPreferred = !!preferredGroup && n.tag === preferredGroup;
+    if (hasLanding && isPreferred) return 0;
+    if (hasLanding) return 1;
+    if (isPreferred) return 2;
+    return 3;
+  };
+  const groups = [...eligible].sort((a, b) => rank(a) - rank(b));
   const matched = groups.find(g => g.tag === target)?.tag ?? "";
-  const autoSelected = !matched && groups.length === 1;
+  const autoSelected = !matched && groups.length > 0;
   const group = matched || (autoSelected ? groups[0].tag : "");
   const consumers = new Set<string>();
   if (group) {

@@ -508,6 +508,11 @@ async fn disable_tun(state: State<'_, AppState>) -> CmdResult<RuntimeSnapshot> {
 }
 
 #[tauri::command]
+async fn reload_tun(state: State<'_, AppState>) -> CmdResult<RuntimeSnapshot> {
+    state.orch.reload_tun().await.map_err(Into::into)
+}
+
+#[tauri::command]
 async fn uninstall_tun(state: State<'_, AppState>) -> CmdResult<RuntimeSnapshot> {
     state.orch.uninstall_tun().await.map_err(Into::into)
 }
@@ -1795,6 +1800,7 @@ fn main() {
             tun_status,
             enable_tun,
             disable_tun,
+            reload_tun,
             uninstall_tun,
             get_proxies,
             overview_selection,

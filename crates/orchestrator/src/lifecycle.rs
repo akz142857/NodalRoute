@@ -76,6 +76,25 @@ impl Orchestrator {
         proposed: Option<&managed_rules::Record>,
     ) -> RouteResult<RuntimeSnapshot> {
         let mut result = self.switch_profile_locked(profile_id, proposed, None).await;
+        if let Err(error) = &result
+            && let Some(conflict) = error.port_conflict.as_deref().filter(|c| c.tcp)
+            && cfg!(target_os = "macos")
+            && self.data.read().await.active_kernel.is_none()
+        {
+            let (port, lan) = (conflict.port, conflict.allow_lan);
+            result = match launch::wait_for_unowned_tcp_drain_on_wait(port, lan, || async {
+                let mut guard = self.data.write().await;
+                if guard.active_kernel.is_none() {
+                    guard.snapshot.kernel = KernelState::WaitingForPort { port };
+                    self.publish_locked(&mut guard);
+                }
+            })
+            .await
+            {
+                Ok(()) => self.switch_profile_locked(profile_id, proposed, None).await,
+                Err(drain_err) => Err(drain_err),
+            };
+        }
         if let Err(err) = &mut result {
             let mut guard = self.data.write().await;
             self.publish_start_error(&mut guard, profile_id, err);

@@ -49,6 +49,8 @@ async fn request(app: &Orchestrator, id: &str, action: Action) -> Change {
         version: app.chain_preview(id).await.unwrap().version,
         action,
         isolated: false,
+        reload_tun: false,
+        follow_global: false,
     }
 }
 
@@ -771,6 +773,8 @@ async fn isolated_chain_works_on_uri_subscription_with_dns_and_preserves_global(
             transit: "HK-Relay".into(),
             action: Action::Apply,
             isolated: false,
+        reload_tun: false,
+        follow_global: false,
         })
         .await;
     assert!(blocked.is_err());
@@ -785,6 +789,8 @@ async fn isolated_chain_works_on_uri_subscription_with_dns_and_preserves_global(
             transit: "HK-Relay".into(),
             action: Action::Apply,
             isolated: true,
+        reload_tun: false,
+        follow_global: false,
         })
         .await
         .unwrap();
@@ -832,6 +838,8 @@ async fn isolated_chain_works_on_uri_subscription_with_dns_and_preserves_global(
         transit: "HK-Relay".into(),
         action: Action::Disable,
         isolated: true,
+        reload_tun: false,
+        follow_global: false,
     })
     .await
     .unwrap();
@@ -847,6 +855,8 @@ async fn isolated_chain_works_on_uri_subscription_with_dns_and_preserves_global(
         transit: "HK-Relay".into(),
         action: Action::Remove,
         isolated: true,
+        reload_tun: false,
+        follow_global: false,
     })
     .await
     .unwrap();
@@ -893,6 +903,8 @@ rules:
             transit: "ParentOfAI".into(),
             action: Action::Apply,
             isolated: true,
+        reload_tun: false,
+        follow_global: false,
         })
         .await;
     assert!(cyclic.is_err());
@@ -907,6 +919,8 @@ rules:
             transit: "Auto".into(),
             action: Action::Apply,
             isolated: true,
+        reload_tun: false,
+        follow_global: false,
         })
         .await
         .unwrap();
@@ -949,6 +963,8 @@ async fn isolated_chain_disambiguates_colliding_tag() {
         transit: "Asia".into(),
         action: Action::Apply,
         isolated: true,
+        reload_tun: false,
+        follow_global: false,
     })
     .await
     .unwrap();
@@ -985,6 +1001,8 @@ async fn isolated_chain_rejects_pinned_landing_and_allows_isolated_draft() {
             transit: "HK".into(),
             action: Action::Apply,
             isolated: true,
+        reload_tun: false,
+        follow_global: false,
         })
         .await
         .err()
@@ -1016,6 +1034,8 @@ rules:
             transit: "Auto".into(),
             action: Action::Draft,
             isolated: true,
+        reload_tun: false,
+        follow_global: false,
         })
         .await
         .unwrap();
@@ -1035,6 +1055,8 @@ async fn two_broken_isolated_chains_can_be_removed_one_by_one_in_repair_only() {
             transit: "Asia".into(),
             action: Action::Apply,
             isolated: true,
+        reload_tun: false,
+        follow_global: false,
         })
         .await
         .unwrap();
@@ -1058,6 +1080,8 @@ async fn two_broken_isolated_chains_can_be_removed_one_by_one_in_repair_only() {
         transit: "Asia".into(),
         action: Action::Remove,
         isolated: true,
+        reload_tun: false,
+        follow_global: false,
     })
     .await
     .unwrap();
@@ -1074,6 +1098,8 @@ async fn two_broken_isolated_chains_can_be_removed_one_by_one_in_repair_only() {
         transit: "Asia".into(),
         action: Action::Remove,
         isolated: true,
+        reload_tun: false,
+        follow_global: false,
     })
     .await
     .unwrap();
@@ -1115,6 +1141,8 @@ async fn find_isolated_tag_ignores_preexisting_same_name_detour_and_empty_parens
         transit: "Asia".into(),
         action: Action::Apply,
         isolated: true,
+        reload_tun: false,
+        follow_global: false,
     })
     .await
     .unwrap();
@@ -1255,4 +1283,473 @@ async fn a_later_node_never_inherits_a_released_selection() {
         assert_eq!(after.selections["AI"], promised, "{release}");
         app.stop_kernel().await.unwrap();
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn live_tun_chain_preview_instant_switch_and_one_step_reload() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, Mutex};
+
+    let clash = r#"
+proxies:
+  - { name: SG-02, type: socks5, server: 127.0.0.1, port: 10001 }
+  - { name: US-01, type: socks5, server: 127.0.0.1, port: 10002 }
+proxy-groups:
+  - { name: Manual-Exit, type: select, proxies: [SG-02, US-01] }
+rules:
+  - MATCH,Manual-Exit
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app =
+        Orchestrator::open_with_paths(VaultPaths::from_root(dir.path().into()).unwrap()).unwrap();
+    let mut settings = app.get_settings().await;
+    settings.ai_core_stability = false;
+    settings.sniff.enabled = false;
+    let mixed_port = allocate_loopback_port().unwrap();
+    settings.mixed_port = mixed_port;
+    app.update_settings(settings).await.unwrap();
+
+    // Fake sing-box binary that accepts `check` and `version`.
+    let fake_bin = dir.path().join("fake-sing-box");
+    std::fs::write(&fake_bin, "#!/bin/sh\necho 'sing-box version 1.14.9'\nexit 0\n").unwrap();
+    std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    app.register_kernel(
+        "fake".into(),
+        fake_bin.to_string_lossy().into_owned(),
+        KernelSource::CustomBinary,
+    )
+    .await
+    .unwrap();
+
+    let p = app
+        .import_profile_text("tun-clash".into(), clash.into(), None)
+        .await
+        .unwrap();
+
+    // Mock SOCKS5 listener on mixed_port so tun_session::wait_ready succeeds.
+    let socks_listener = TcpListener::bind(("127.0.0.1", mixed_port)).await.unwrap();
+    let _socks_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = socks_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 3];
+                if stream.read_exact(&mut buf).await.is_ok() {
+                    let _ = stream.write_all(&[5, 0]).await;
+                }
+            });
+        }
+    });
+
+    // Shared mock Clash API state supporting GET /configs, GET /proxies, PUT /proxies/:group.
+    type MockGroups = Arc<Mutex<BTreeMap<String, (Vec<String>, String)>>>;
+    #[derive(Clone)]
+    struct MockApi {
+        groups: MockGroups,
+        mode: Arc<Mutex<String>>,
+    }
+    async fn spawn_mock_api(addr: String, state: MockApi) -> tokio::task::JoinHandle<()> {
+        let listener = TcpListener::bind(&addr).await.unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                    if method == "GET" && path == "/configs" {
+                        let mode = state.mode.lock().unwrap().clone();
+                        let payload = json!({ "mode": mode }).to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else if method == "GET" && path == "/proxies" {
+                        let mut proxies = serde_json::Map::new();
+                        for (name, (all, now)) in state.groups.lock().unwrap().iter() {
+                            proxies.insert(
+                                name.clone(),
+                                json!({ "name": name, "type": "Selector", "all": all, "now": now }),
+                            );
+                        }
+                        let payload = json!({ "proxies": proxies }).to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else if method == "PUT" && path.starts_with("/proxies/") {
+                        let group = path.trim_start_matches("/proxies/").replace("%20", " ");
+                        let updated = if let Ok(val) = serde_json::from_str::<Value>(body)
+                            && let Some(target) = val["name"].as_str()
+                        {
+                            let mut map = state.groups.lock().unwrap();
+                            if let Some((all, now)) = map.get_mut(&group)
+                                && all.iter().any(|m| m == target)
+                            {
+                                *now = target.to_owned();
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if updated {
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                        } else {
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                        }
+                    } else {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                            .await;
+                    }
+                });
+            }
+        })
+    }
+
+    // Initial TUN session (before chain exists): Global mode pinned to SG-02 (not following Manual-Exit).
+    let initial_api_port = allocate_loopback_port().unwrap();
+    let initial_addr = format!("127.0.0.1:{initial_api_port}");
+    let initial_state = MockApi {
+        groups: Arc::new(Mutex::new(BTreeMap::from([
+            (
+                "Manual-Exit".to_string(),
+                (vec!["SG-02".into(), "US-01".into()], "SG-02".into()),
+            ),
+            (
+                "GLOBAL".to_string(),
+                (
+                    vec!["GLOBAL · Auto".into(), "Manual-Exit".into(), "SG-02".into(), "US-01".into()],
+                    "SG-02".into(),
+                ),
+            ),
+        ]))),
+        mode: Arc::new(Mutex::new("global".into())),
+    };
+    let _initial_server = spawn_mock_api(initial_addr.clone(), initial_state.clone()).await;
+
+    // Write initial .tun.json matching the running TUN (without chain clone).
+    let initial_compiled = app.preview_compile(&p.id).await.unwrap().compiled_json;
+    let tun_cfg_path = app
+        .data
+        .read()
+        .await
+        .paths
+        .run_dir
+        .join(format!("{}.tun.json", p.id));
+    vault::save_json_atomic(&tun_cfg_path, &initial_compiled).unwrap();
+    {
+        let mut g = app.data.write().await;
+        g.state.active_profile_id = Some(p.id.clone());
+        g.snapshot.active_profile_id = Some(p.id.clone());
+        g.snapshot.routing_mode = RoutingMode::Global;
+        g.snapshot.tun = TunState::Active {
+            pid: Some(4242),
+            interface_name: "utun99".into(),
+            provider: "test".into(),
+            stack: "mixed".into(),
+            mixed_port: Some(mixed_port),
+            profile_id: Some(p.id.clone()),
+        };
+        g.exit.tun_client = Some(ClashApiClient::new(&initial_addr, "secret-1").unwrap());
+        app.publish_locked(&mut g);
+    }
+
+    // Verify mock Clash API responds cleanly before checking preview.
+    live_proxies(&ClashApiClient::new(&initial_addr, "secret-1").unwrap())
+        .await
+        .unwrap();
+    // 1. Live TUN preview reports tun_live, routing_mode=global, global_follow=Manual-Exit, global_selection=SG-02.
+    let preview = app.chain_preview(&p.id).await.unwrap();
+    assert!(
+        preview.tun && preview.tun_live && !preview.tun_needs_reload,
+        "tun={} tun_live={} tun_needs_reload={} selections={:?}",
+        preview.tun,
+        preview.tun_live,
+        preview.tun_needs_reload,
+        preview.selections
+    );
+    assert_eq!(preview.routing_mode, RoutingMode::Global);
+    assert_eq!(preview.global_follow.as_deref(), Some("Manual-Exit"));
+    assert_eq!(preview.global_selection.as_deref(), Some("SG-02"));
+
+    // 2. Cancelled admin prompt during one-step reload saves the rule, preserves active TUN and tun.json.
+    app.test_tun_launch = Some(Arc::new(|_, _, _| {
+        Err(RouteError::new(FailureStage::TunStart, "cancelled")
+            .with_code("authorization_cancelled"))
+    }));
+    let cancelled = app
+        .change_chain(Change {
+            profile: p.id.clone(),
+            version: preview.version,
+            group: "Manual-Exit".into(),
+            landing: "US-01".into(),
+            transit: "SG-02".into(),
+            action: Action::Apply,
+            isolated: true,
+            reload_tun: true,
+            follow_global: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(cancelled.status, "tun_pending");
+    assert!(matches!(cancelled.snapshot.tun, TunState::Active { pid: Some(4242), .. }));
+    assert!(tun_cfg_path.exists());
+
+    // Preview now reports tun_needs_reload=true and loaded_in_runtime=false for the pending rule!
+    let pending_preview = app.chain_preview(&p.id).await.unwrap();
+    assert!(pending_preview.tun_live && pending_preview.tun_needs_reload);
+    assert_eq!(pending_preview.rules.len(), 1);
+    assert!(pending_preview.rules[0].active_in_config);
+    assert!(!pending_preview.rules[0].loaded_in_runtime);
+
+    // 3. Successful one-step TUN reload atomically replaces TUN, switches to chain clone, and follows GLOBAL.
+    let reload_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reload_count_clone = reload_count.clone();
+    let reloaded_state = MockApi {
+        groups: Arc::new(Mutex::new(BTreeMap::from([
+            (
+                "Manual-Exit".to_string(),
+                (
+                    vec!["SG-02".into(), "US-01".into(), "SG-02 → US-01".into()],
+                    "SG-02".into(),
+                ),
+            ),
+            (
+                "GLOBAL".to_string(),
+                (
+                    vec!["GLOBAL · Auto".into(), "Manual-Exit".into(), "SG-02".into(), "US-01".into()],
+                    "SG-02".into(),
+                ),
+            ),
+        ]))),
+        mode: Arc::new(Mutex::new("global".into())),
+    };
+    let reloaded_state_for_launch = reloaded_state.clone();
+    let rt_handle = tokio::runtime::Handle::current();
+    app.test_tun_launch = Some(Arc::new(move |_, cfg, _| {
+        reload_count_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let doc: Value = serde_json::from_slice(&std::fs::read(cfg).unwrap()).unwrap();
+        let api_addr = doc
+            .pointer("/experimental/clash_api/external_controller")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let state = reloaded_state_for_launch.clone();
+        rt_handle.block_on(async move {
+            drop(spawn_mock_api(api_addr, state).await);
+        });
+        Ok(TunState::Active {
+            pid: Some(5353),
+            interface_name: "utun100".into(),
+            provider: "test".into(),
+            stack: "mixed".into(),
+            mixed_port: None,
+            profile_id: None,
+        })
+    }));
+
+    let applied = app
+        .change_chain(Change {
+            profile: p.id.clone(),
+            version: pending_preview.version,
+            group: "Manual-Exit".into(),
+            landing: "US-01".into(),
+            transit: "SG-02".into(),
+            action: Action::Apply,
+            isolated: true,
+            reload_tun: true,
+            follow_global: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(applied.status, "tun_applied");
+    assert_eq!(reload_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Preview now reports rule loaded AND active_in_group=true, tun_needs_reload=false, GLOBAL=Manual-Exit!
+    let active_preview = app.chain_preview(&p.id).await.unwrap();
+    assert!(active_preview.tun_live && !active_preview.tun_needs_reload);
+    assert!(active_preview.rules[0].loaded_in_runtime);
+    assert!(active_preview.rules[0].active_in_group);
+    assert_eq!(active_preview.global_selection.as_deref(), Some("Manual-Exit"));
+
+    // 4. Switching away and then back via change_chain hot-switches immediately WITHOUT reloading TUN!
+    reloaded_state
+        .groups
+        .lock()
+        .unwrap()
+        .get_mut("Manual-Exit")
+        .unwrap()
+        .1 = "SG-02".into();
+    let inactive_preview = app.chain_preview(&p.id).await.unwrap();
+    assert!(inactive_preview.rules[0].loaded_in_runtime);
+    assert!(!inactive_preview.rules[0].active_in_group);
+
+    let switched = app
+        .change_chain(Change {
+            profile: p.id.clone(),
+            version: inactive_preview.version,
+            group: "Manual-Exit".into(),
+            landing: "US-01".into(),
+            transit: "SG-02".into(),
+            action: Action::Apply,
+            isolated: true,
+            reload_tun: false,
+            follow_global: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(switched.status, "tun_switched");
+    assert_eq!(reload_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let final_preview = app.chain_preview(&p.id).await.unwrap();
+    assert!(final_preview.rules[0].active_in_group);
+
+    // 5. Cancelling admin auth during Disable leaves the live TUN selector untouched.
+    app.test_tun_launch = Some(Arc::new(|_, _, _| {
+        Err(RouteError::new(FailureStage::TunStart, "cancelled")
+            .with_code("authorization_cancelled"))
+    }));
+    let cancel_disable = app
+        .change_chain(Change {
+            profile: p.id.clone(),
+            version: final_preview.version,
+            group: "Manual-Exit".into(),
+            landing: "US-01".into(),
+            transit: "SG-02".into(),
+            action: Action::Disable,
+            isolated: true,
+            reload_tun: true,
+            follow_global: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(cancel_disable.status, "tun_pending");
+    assert_eq!(
+        reloaded_state.groups.lock().unwrap()["Manual-Exit"].1,
+        "SG-02 → US-01"
+    );
+    assert!(matches!(
+        cancel_disable.snapshot.tun,
+        TunState::Active { pid: Some(5353), .. }
+    ));
+
+    // 6. Pre-launch failure (e.g., binary integrity mismatch before launch) keeps the running TUN intact;
+    // post-launch failure clears active system proxy so the host is never blackholed on a dead port.
+    std::fs::write(&fake_bin, "#!/bin/sh\nexit 1\n").unwrap();
+    let preflight_err = app.reload_tun().await.unwrap_err();
+    assert_eq!(preflight_err.stage, FailureStage::TunStart);
+    assert!(matches!(
+        app.get_snapshot().await.tun,
+        TunState::Active { pid: Some(5353), .. }
+    ));
+
+    std::fs::write(&fake_bin, "#!/bin/sh\necho 'sing-box version 1.14.9'\nexit 0\n").unwrap();
+    app.test_tun_launch = Some(Arc::new(|_, _, _| {
+        Err(RouteError::new(FailureStage::TunStart, "new TUN failed after bootout"))
+    }));
+    {
+        let mut g = app.data.write().await;
+        g.snapshot.system_proxy = SystemProxyState::Active {
+            services: vec!["Wi-Fi".into()],
+            mixed_port,
+            verified_at: chrono::Utc::now(),
+        };
+    }
+    let post_launch_err = app.reload_tun().await.unwrap_err();
+    assert_eq!(post_launch_err.stage, FailureStage::TunStart);
+    let snap = app.get_snapshot().await;
+    assert!(matches!(snap.tun, TunState::Error { .. }));
+    assert!(matches!(snap.system_proxy, SystemProxyState::Disabled));
+
+    // 7. A replacement whose controller never answers must not inherit the old
+    // session's controller: it would report a healthy TUN and steer selections
+    // through a credential the new daemon does not accept.
+    {
+        let mut g = app.data.write().await;
+        g.snapshot.tun = TunState::Active {
+            pid: Some(7000),
+            interface_name: "utun101".into(),
+            provider: "test".into(),
+            stack: "mixed".into(),
+            mixed_port: Some(mixed_port),
+            profile_id: Some(p.id.clone()),
+        };
+        g.exit.tun_client = Some(ClashApiClient::new(&initial_addr, "secret-1").unwrap());
+        app.publish_locked(&mut g);
+    }
+    app.test_tun_launch = Some(Arc::new(|_, _, _| {
+        Ok(TunState::Active {
+            pid: Some(7001),
+            interface_name: "utun102".into(),
+            provider: "test".into(),
+            stack: "mixed".into(),
+            mixed_port: None,
+            profile_id: None,
+        })
+    }));
+    // Same outcome as an ordinary enable whose controller never answers.
+    let unverified_err = app.reload_tun().await.unwrap_err();
+    assert_eq!(unverified_err.stage, FailureStage::TunStart);
+    let unverified = app.get_snapshot().await;
+    assert!(matches!(unverified.tun, TunState::Active { pid: Some(7001), .. }));
+    assert_eq!(unverified.tun_issue, Some(core_model::TunIssue::Unresponsive));
+    let g = app.data.read().await;
+    assert!(g.exit.tun_client.is_none());
+    assert!(g.exit.tun_unverified);
+    assert_eq!(g.exit.owned_tun_pid, Some(7001));
+}
+
+#[test]
+fn tun_rule_loaded_fails_closed_without_tun_doc_and_ignores_empty_detour() {
+    let members = BTreeMap::from([(
+        "Manual-Exit".to_string(),
+        vec!["SG-02".to_string(), "SG-02 → US-01".to_string()],
+    )]);
+    // Without a readable .tun.json, an isolated clone name in the selector must not attest loaded state.
+    assert!(!tun_rule_loaded(
+        None,
+        &members,
+        "Manual-Exit",
+        "US-01",
+        "SG-02",
+        true,
+        Some("SG-02 → US-01"),
+    ));
+    let doc = json!({
+        "outbounds": [
+            { "tag": "SG-02", "type": "socks" },
+            { "tag": "US-01", "type": "socks" }
+        ]
+    });
+    let tun_doc_empty_detour = json!({
+        "outbounds": [
+            { "tag": "SG-02", "type": "socks", "detour": "" },
+            { "tag": "US-01", "type": "socks" },
+            { "tag": "by-name", "type": "socks", "detour": "" }
+        ]
+    });
+    assert!(!tun_chains_stale(&doc, Some(&tun_doc_empty_detour), &[]));
 }

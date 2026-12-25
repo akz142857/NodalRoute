@@ -97,17 +97,25 @@ test("isolatedChainScope prevents cycles into target selectors and prefers group
   const map = chainNodes({ outbounds: [
     { tag: "Other", type: "selector", outbounds: ["HK"] },
     { tag: "AI", type: "selector", outbounds: ["US"] },
-    { tag: "Parent", type: "selector", outbounds: ["AI", "Other"] },
+    { tag: "Manual-Exit", type: "selector", outbounds: ["HK", "US"] },
+    { tag: "Parent", type: "selector", outbounds: ["AI", "Other", "Manual-Exit"] },
     { tag: "HK", type: "socks" },
     { tag: "US", type: "socks" },
   ] });
   const choices = chainChoices(map, new Map(), []);
-  // Transit HK does not reach any selector; AI contains US so AI comes first.
+  // Transit HK does not reach any selector; AI contains US so AI comes first when no preferredGroup is given.
   const normal = isolatedChainScope(map, choices, "US", "HK", "");
   assert.equal(normal.groups[0].tag, "AI");
+  assert.equal(normal.group, "AI");
+  assert.equal(normal.autoSelected, true);
   assert.equal(normal.cycleBlocked, false);
-  // Transit Parent reaches Parent, AI, and Other -> all selectors would form cycles!
-  const blocked = isolatedChainScope(map, choices, "US", "Parent", "");
+  // With preferredGroup=Manual-Exit (containing US), smart default selects Manual-Exit immediately.
+  const preferred = isolatedChainScope(map, choices, "US", "HK", "", "Manual-Exit");
+  assert.equal(preferred.groups[0].tag, "Manual-Exit");
+  assert.equal(preferred.group, "Manual-Exit");
+  assert.equal(preferred.autoSelected, true);
+  // Transit Parent reaches Parent, AI, Other, Manual-Exit -> all selectors would form cycles!
+  const blocked = isolatedChainScope(map, choices, "US", "Parent", "", "Manual-Exit");
   assert.equal(blocked.groups.length, 0);
   assert.equal(blocked.cycleBlocked, true);
 });

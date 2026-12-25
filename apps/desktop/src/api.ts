@@ -229,6 +229,7 @@ export const api = {
   tunStatus: () => invoke<TunComponentStatus>("tun_status"),
   enableTun: (allowUnverified = false) => invoke<RuntimeSnapshot>("enable_tun", { allowUnverified }),
   disableTun: () => invoke<RuntimeSnapshot>("disable_tun"),
+  reloadTun: () => invoke<RuntimeSnapshot>("reload_tun"),
   uninstallTun: () => invoke<RuntimeSnapshot>("uninstall_tun"),
 
   getProxies: () => invoke<ProxiesSnapshot>("get_proxies"),

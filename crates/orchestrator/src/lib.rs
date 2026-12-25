@@ -162,6 +162,26 @@ struct OrchestratorData {
 }
 
 impl OrchestratorData {
+    /// Drop every controller, plan, observer and monitor bound to the previous
+    /// TUN session. A replacement must never inherit them: the old controller
+    /// credential and exit plan no longer describe the running daemon.
+    fn reset_tun_runtime(&mut self) {
+        self.snapshot.tun_isolated_nodes.clear();
+        self.snapshot.tun_dns_ready = None;
+        self.snapshot.tun_issue = None;
+        self.exit.tun = None;
+        self.exit.tun_unverified = false;
+        self.exit.tun_client = None;
+        self.exit.owned_tun_pid = None;
+        self.service_routing.clear_tun_runtime_plan();
+        for task in self.tun_tasks.drain(..) {
+            task.abort();
+        }
+        if let Some(task) = self.exit.tun_observer.take() {
+            task.abort();
+        }
+    }
+
     // A live TUN controller can outlast its verified plan (recovery or an
     // ambiguous policy reload). Its raw selectors include private helpers.
     fn selection_context(&self) -> RouteResult<(ClashApiClient, Arc<link_monitor::LinkPaths>)> {
@@ -2336,6 +2356,62 @@ impl Orchestrator {
         self.enable_tun_locked(allow_unverified).await
     }
 
+    pub async fn reload_tun(&self) -> RouteResult<RuntimeSnapshot> {
+        let _op = self.op_lock.lock().await;
+        self.reload_tun_locked().await
+    }
+
+    pub(crate) async fn reload_tun_locked(&self) -> RouteResult<RuntimeSnapshot> {
+        if cfg!(windows) {
+            return Err(RouteError::new(FailureStage::TunStart, "TUN is unavailable on Windows"));
+        }
+        #[cfg(target_os = "macos")]
+        if tun_provider::kill_switch::installed() {
+            return Err(RouteError::new(
+                FailureStage::TunStart,
+                "当前已开启断线保护，请先解除保护后再重载 TUN。",
+            )
+            .with_code("protection_conflict"));
+        }
+        {
+            let data = self.data.read().await;
+            service_routing::ensure_tun_launch_compatible(&data)?;
+            if data.service_routing.has_active_bindings() {
+                return Err(RouteError::new(
+                    FailureStage::TunStart,
+                    "当前存在活跃的服务路由绑定，暂不支持在线重载 TUN，请先关闭 TUN 后再开启。",
+                )
+                .with_code("protection_conflict"));
+            }
+        }
+        let snapshot = self.get_snapshot().await;
+        if !matches!(snapshot.tun, TunState::Active { .. }) {
+            return Err(RouteError::new(
+                FailureStage::TunStart,
+                "当前 TUN 未运行，无需重载。",
+            ));
+        }
+        #[cfg(test)]
+        if let Some(launch) = self.test_tun_launch.clone() {
+            return self
+                .enable_tun_checked(None, true, move |bin, cfg, run, _| launch(bin, cfg, run))
+                .await;
+        }
+        let (report, egress) = self.fresh_tailscale().await?;
+        local_net::tailscale::check_tun_start(&report, false)?;
+        self.enable_tun_checked(egress, true, |bin, config, run, pins| {
+            retention::prepare(run)?;
+            #[cfg(unix)]
+            if let Some((binary, config_sha)) = pins {
+                return LaunchdTunProvider.start_checked(bin, config, run, Some((&binary, &config_sha)));
+            }
+            #[cfg(not(unix))]
+            let _ = pins;
+            LaunchdTunProvider.start(bin, config, run)
+        })
+        .await
+    }
+
     async fn enable_tun_locked(&self, allow_unverified: bool) -> RouteResult<RuntimeSnapshot> {
         if cfg!(windows) {
             return Err(RouteError::new(FailureStage::TunStart, "TUN is unavailable on Windows"));
@@ -2359,7 +2435,7 @@ impl Orchestrator {
         // Reject before creating a snapshot, prompting for privileges or touching routes.
         let (report, egress) = self.fresh_tailscale().await?;
         local_net::tailscale::check_tun_start(&report, allow_unverified)?;
-        self.enable_tun_checked(egress, |bin, config, run, pins| {
+        self.enable_tun_checked(egress, false, |bin, config, run, pins| {
             retention::prepare(run)?;
             #[cfg(unix)]
             if let Some((binary, config_sha)) = pins {
@@ -2378,12 +2454,13 @@ impl Orchestrator {
         egress: Option<tailscale_egress::Egress>,
         launch: impl FnOnce(&Path, &Path, &Path) -> RouteResult<TunState> + Send + 'static,
     ) -> RouteResult<RuntimeSnapshot> {
-        self.enable_tun_checked(egress, move |bin, cfg, run, _| launch(bin, cfg, run)).await
+        self.enable_tun_checked(egress, false, move |bin, cfg, run, _| launch(bin, cfg, run)).await
     }
 
     async fn enable_tun_checked(
         &self,
         egress: Option<tailscale_egress::Egress>,
+        replace_active: bool,
         launch: impl FnOnce(&Path, &Path, &Path, Option<(String, String)>) -> RouteResult<TunState> + Send + 'static,
     ) -> RouteResult<RuntimeSnapshot> {
         service_routing::ensure_tun_launch_compatible(&*self.data.read().await)?;
@@ -2391,19 +2468,50 @@ impl Orchestrator {
         if self.data.read().await.service_routing.kill_switch_active() {
             return Err(RouteError::new(FailureStage::TunStart, "当前保护策略不允许此操作。请先在概览解除保护。"));
         }
+        let previous_tun = replace_active.then(|| self.data.try_read().ok().map(|g| g.snapshot.tun.clone())).flatten();
+        let previous_tun = match previous_tun {
+            Some(tun) => Some(tun),
+            None if replace_active => Some(self.data.read().await.snapshot.tun.clone()),
+            None => None,
+        };
+        let previous_pid = match &previous_tun {
+            Some(TunState::Active { pid: Some(pid), .. }) => Some(*pid),
+            _ => None,
+        };
         self.revoke_exit_locked().await?;
-        let result = self.start_tun_locked(egress, launch).await;
+        let launched = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let result = self
+            .start_tun_locked(egress, replace_active, launched.clone(), launch)
+            .await;
         // Cancellation happens before the privileged script runs. For other
         // failures only clear a rolled-back TUN after checking for residuals.
-        let inactive = match &result {
-            Err(err) if err.code.as_deref() == Some("authorization_cancelled") => true,
-            Err(err) if err.rolled_back => tokio::task::spawn_blocking(|| {
-                let status = LaunchdTunProvider.status();
-                status.running_pid.is_none() && status.active_utun.is_empty()
-            })
-            .await
-            .unwrap_or(false),
-            _ => false,
+        let (inactive, still_previous) = match &result {
+            Err(err) if err.code.as_deref() == Some("authorization_cancelled") => {
+                (!replace_active, replace_active)
+            }
+            Err(_) if replace_active && !launched.load(std::sync::atomic::Ordering::SeqCst) => {
+                (false, true)
+            }
+            Err(_) if replace_active => {
+                let same = if let Some(pid) = previous_pid {
+                    tokio::task::spawn_blocking(move || LaunchdTunProvider.status().running_pid == Some(pid))
+                        .await
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+                (false, same)
+            }
+            Err(err) if err.rolled_back => (
+                tokio::task::spawn_blocking(|| {
+                    let status = LaunchdTunProvider.status();
+                    status.running_pid.is_none() && status.active_utun.is_empty()
+                })
+                .await
+                .unwrap_or(false),
+                false,
+            ),
+            _ => (false, false),
         };
         let mut guard = self.data.write().await;
         match result {
@@ -2455,14 +2563,29 @@ impl Orchestrator {
                     conflict.tun = true;
                     conflict.profile_id = guard.state.active_profile_id.clone();
                 }
-                guard.snapshot.tun = if inactive {
+                guard.snapshot.tun = if still_previous && let Some(prev) = previous_tun {
+                    prev
+                } else if inactive {
                     TunState::Disabled
                 } else {
                     TunState::Error {
                         message: err.to_string(),
                     }
                 };
-                guard.snapshot.last_error = Some(err.clone());
+                if replace_active
+                    && !still_previous
+                    && guard.active_kernel.is_none()
+                    && matches!(guard.snapshot.system_proxy, SystemProxyState::Active { .. })
+                {
+                    // The previous TUN was booted out and the replacement failed;
+                    // release system proxy so the host is not blackholed on a dead port.
+                    drop(guard);
+                    let _ = self.restore_proxy_locked().await;
+                    guard = self.data.write().await;
+                }
+                if !(still_previous && err.code.as_deref() == Some("authorization_cancelled")) {
+                    guard.snapshot.last_error = Some(err.clone());
+                }
                 self.publish_locked(&mut guard);
                 Err(err)
             }
@@ -2472,6 +2595,8 @@ impl Orchestrator {
     async fn start_tun_locked(
         &self,
         egress: Option<tailscale_egress::Egress>,
+        replace_active: bool,
+        launched: Arc<std::sync::atomic::AtomicBool>,
         launch: impl FnOnce(&Path, &Path, &Path, Option<(String, String)>) -> RouteResult<TunState> + Send + 'static,
     ) -> RouteResult<TunState> {
         let (
@@ -2487,16 +2612,30 @@ impl Orchestrator {
         ) = {
             let mut guard = self.data.write().await;
             service_routing::ensure_tun_launch_compatible(&guard)?;
-            if matches!(guard.snapshot.tun, TunState::Active { .. }) {
-                return Err(RouteError::new(
-                    FailureStage::TunStart,
-                    "TUN 已在运行，禁止重复启动第二个 TUN 会话。",
-                )
-                .with_code("protection_conflict"));
-            }
-            let profile_id = guard.state.active_profile_id.clone().ok_or_else(|| {
-                RouteError::new(FailureStage::TunStart, "No active profile selected")
-            })?;
+            let active_tun_profile = match &guard.snapshot.tun {
+                TunState::Active { profile_id, .. } => {
+                    if !replace_active {
+                        return Err(RouteError::new(
+                            FailureStage::TunStart,
+                            "TUN 已在运行，禁止重复启动第二个 TUN 会话。",
+                        )
+                        .with_code("protection_conflict"));
+                    }
+                    profile_id.clone()
+                }
+                _ if replace_active => {
+                    return Err(RouteError::new(
+                        FailureStage::TunStart,
+                        "当前 TUN 未运行，无法重载。",
+                    ));
+                }
+                _ => None,
+            };
+            let profile_id = active_tun_profile
+                .or_else(|| guard.state.active_profile_id.clone())
+                .ok_or_else(|| {
+                    RouteError::new(FailureStage::TunStart, "No active profile selected")
+                })?;
             let kernel_rec = guard
                 .state
                 .active_kernel_id
@@ -2525,8 +2664,10 @@ impl Orchestrator {
                         .with_detail(e.to_string())
                 },
             )?;
-            guard.snapshot.tun = TunState::Installing;
-            self.publish_locked(&mut guard);
+            if !replace_active {
+                guard.snapshot.tun = TunState::Installing;
+                self.publish_locked(&mut guard);
+            }
 
             (
                 profile_id,
@@ -2573,8 +2714,17 @@ impl Orchestrator {
             let handoff = data.active_kernel.as_ref().is_some_and(|k| k.mixed_port == mixed_port);
             (data.snapshot.routing_mode, data.mode_initialized, handoff)
         };
-        if !handoff {
-            self.check_or_recover_port(mixed_port, allow_lan).await?;
+        if !handoff
+            && !replace_active
+            && let Err(err) = self.check_or_recover_port(mixed_port, allow_lan).await
+        {
+            if cfg!(target_os = "macos")
+                && err.port_conflict.as_ref().is_some_and(|c| c.tcp)
+            {
+                launch::wait_for_unowned_tcp_drain(mixed_port, allow_lan).await?;
+            } else {
+                return Err(err);
+            }
         }
         let api_port = lifecycle::separate_api_port(mixed_port)?;
         let mut rt_inj = RuntimeInjection {
@@ -2726,16 +2876,23 @@ impl Orchestrator {
             }
         }
 
-        #[cfg(target_os = "macos")]
-        paths.purge_guard_dns(Some(&dns_file));
-        paths.purge_old_tun_configs(plan.live_path.as_deref());
-        vault::commit_file(candidate, &tun_cfg_path)?;
         let run_dir = paths.run_dir.clone();
         let live_path = plan.live_path.clone();
+        // When replacing an active TUN, keep the existing `<profile>.tun.json`
+        // untouched until the privileged launch succeeds so cancelling the
+        // authorization dialog leaves recovery metadata intact.
+        let (launch_path, mut deferred_candidate) = if replace_active {
+            (candidate.path().to_path_buf(), Some(candidate))
+        } else {
+            #[cfg(target_os = "macos")]
+            paths.purge_guard_dns(Some(&dns_file));
+            paths.purge_old_tun_configs(plan.live_path.as_deref());
+            vault::commit_file(candidate, &tun_cfg_path)?;
+            (tun_cfg_path.clone(), None)
+        };
         // Finish compilation and preflight before releasing our own listener.
         // Keep the proxy ledger intact while ownership moves to the daemon.
-        let launch_path = tun_cfg_path.clone();
-        let mut previous = if handoff {
+        let mut previous = if handoff && !replace_active {
             let mut data = self.data.write().await;
             let warnings = std::mem::take(&mut data.snapshot.isolated_nodes);
             let old = data.detach_kernel();
@@ -2750,7 +2907,9 @@ impl Orchestrator {
                 old.shutdown().await?;
                 paths.purge_kernel_configs();
             }
-            check_mixed_port(mixed_port, allow_lan)?;
+            if !replace_active {
+                check_mixed_port(mixed_port, allow_lan)?;
+            }
             if let Some(meta) = &applied_service_plan
                 && (self.data.read().await.service_routing.kill_switch_active()
                     || !service_routing::stored_policy_matches(&paths, &effective_service_store)
@@ -2761,15 +2920,28 @@ impl Orchestrator {
             }
             let pins = applied_service_plan.as_ref().map(|meta|
                 (kernel_rec.sha256.clone(), meta.runtime_sha256.clone()));
-            tokio::task::spawn_blocking(move || launch(&bin_path, &launch_path, &run_dir, pins))
+            let launch_arg = launch_path.clone();
+            launched.store(true, std::sync::atomic::Ordering::SeqCst);
+            tokio::task::spawn_blocking(move || launch(&bin_path, &launch_arg, &run_dir, pins))
                 .await
                 .map_err(|e| RouteError::new(FailureStage::TunStart, e.to_string()))?
         }
         .await;
         let mut tun = match launch_result {
-            Ok(tun) => tun,
+            Ok(tun) => {
+                if let Some(candidate) = deferred_candidate.take() {
+                    #[cfg(target_os = "macos")]
+                    paths.purge_guard_dns(Some(&dns_file));
+                    paths.purge_old_tun_configs(plan.live_path.as_deref());
+                    vault::commit_file(candidate, &tun_cfg_path)?;
+                }
+                tun
+            }
             Err(mut err) => {
-                let _ = std::fs::remove_file(&tun_cfg_path);
+                drop(deferred_candidate);
+                if !replace_active {
+                    let _ = std::fs::remove_file(&tun_cfg_path);
+                }
                 #[cfg(target_os = "macos")]
                 let _ = std::fs::remove_file(&dns_file);
                 if let Some(file) = live_path {
@@ -2808,6 +2980,11 @@ impl Orchestrator {
                 (None, _) => true,
             };
             let mut data = self.data.write().await;
+            if replace_active {
+                // The previous daemon was booted out. Its controller, exit plan
+                // and monitors must not describe the replacement session.
+                data.reset_tun_runtime();
+            }
             if let TunState::Active { pid, .. } = &tun {
                 // Even if readiness times out, this is the daemon we launched.
                 data.exit.owned_tun_pid = *pid;
@@ -3913,20 +4090,7 @@ impl Orchestrator {
 
     fn publish_locked(&self, guard: &mut OrchestratorData) -> RuntimeSnapshot {
         if !matches!(guard.snapshot.tun, TunState::Active { .. }) {
-            guard.snapshot.tun_isolated_nodes.clear();
-            guard.snapshot.tun_dns_ready = None;
-            guard.snapshot.tun_issue = None;
-            guard.exit.tun = None;
-            guard.exit.tun_unverified = false;
-            guard.exit.tun_client = None;
-            guard.exit.owned_tun_pid = None;
-            guard.service_routing.clear_tun_runtime_plan();
-            for task in guard.tun_tasks.drain(..) {
-                task.abort();
-            }
-            if let Some(task) = guard.exit.tun_observer.take() {
-                task.abort();
-            }
+            guard.reset_tun_runtime();
         }
         guard.snapshot.service_route_count = guard.service_routing.store.bindings.len();
         guard.snapshot.revision += 1;

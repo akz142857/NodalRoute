@@ -149,6 +149,59 @@ async fn wait_for_mixed_port(port: u16, lan: bool) -> RouteResult<()> {
     }
 }
 
+/// On macOS, stopping a root-owned TUN leaves loopback TCP sockets in TIME_WAIT
+/// with no listening process, causing non-root `bind()` to fail with EADDRINUSE.
+/// Wait for that drain without blocking when a real listener or UDP owner exists.
+pub(super) async fn wait_for_unowned_tcp_drain(port: u16, lan: bool) -> RouteResult<()> {
+    wait_for_unowned_tcp_drain_on_wait(port, lan, || async {}).await
+}
+
+pub(super) async fn wait_for_unowned_tcp_drain_on_wait<F, Fut>(
+    port: u16,
+    lan: bool,
+    on_wait: F,
+) -> RouteResult<()>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let err = match check_mixed_port(port, lan) {
+        Err(error) if port_in_use(&error) => error,
+        other => return other,
+    };
+    if !cfg!(target_os = "macos") || !err.port_conflict.as_ref().is_some_and(|c| c.tcp) {
+        return Err(err);
+    }
+    let has_listener = || async {
+        let task = tokio::task::spawn_blocking(move || {
+            !local_net::port_owner::listeners(port, true, lan).is_empty()
+        });
+        matches!(tokio::time::timeout(Duration::from_secs(2), task).await, Ok(Ok(true)))
+    };
+    if has_listener().await {
+        return Err(err);
+    }
+    on_wait().await;
+    let start = Instant::now();
+    let mut last_scan = start;
+    loop {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let error = match check_mixed_port(port, lan) {
+            Err(error) if port_in_use(&error) => error,
+            other => return other,
+        };
+        if !error.port_conflict.as_ref().is_some_and(|c| c.tcp) || start.elapsed() >= PORT_DRAIN_WAIT {
+            return Err(error);
+        }
+        if last_scan.elapsed() >= Duration::from_secs(2) {
+            last_scan = Instant::now();
+            if has_listener().await {
+                return Err(error);
+            }
+        }
+    }
+}
+
 impl Orchestrator {
     /// Ordinary launch, update handoff and installer rollback share this path.
     /// Only publish a conflict once it requires user intervention. Holding
@@ -652,5 +705,33 @@ mod tests {
         let started = std::time::Instant::now();
         app.wait_for_saved_services(&["wifi-1".into()], None).await;
         assert!(started.elapsed() < std::time::Duration::from_millis(250));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn unowned_tcp_drain_rejects_real_listener_immediately() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let start = std::time::Instant::now();
+        let err = wait_for_unowned_tcp_drain(port, false).await.unwrap_err();
+        assert!(port_in_use(&err));
+        assert!(start.elapsed() < Duration::from_secs(4));
+        drop(listener);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(start_paused = true)]
+    async fn unowned_tcp_drain_waits_for_non_listening_socket_release() {
+        let (socket, udp, port) = bound_without_listener(25_000);
+        drop(udp);
+        let start = Instant::now();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            close_and_await_port(socket, port);
+        });
+        wait_for_unowned_tcp_drain(port, false).await.unwrap();
+        assert!(start.elapsed() >= Duration::from_secs(3));
+        assert!(start.elapsed() < PORT_DRAIN_WAIT);
+        release.await.unwrap();
     }
 }

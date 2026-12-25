@@ -681,7 +681,10 @@ mod tests {
                 &format!("/bin/launchctl print system/{TUN_LABEL}"),
                 "printf '%s' \"$STATE\"",
             )
-            .replace("/bin/launchctl bootout", "echo stopped");
+            .replace("/bin/launchctl bootout", "echo stopped")
+            // Never touch the real root-owned config. On a machine with the TUN
+            // installed the `rm` fails for a normal user and masks the result.
+            .replace(&LaunchdTunProvider::forget_config(), "true");
         for (state, expected) in [
             ("\tstate = running\n\tpid = 42", true),
             ("\tstate = running\n\tpid = 420\n\t\tpid = 42", false),

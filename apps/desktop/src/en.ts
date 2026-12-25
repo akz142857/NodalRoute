@@ -3198,5 +3198,8 @@ export const english = {
   "重载 TUN 并启用": "Reload TUN & Use",
   "当前已开启断线保护，请先解除保护后再重载 TUN。": "Kill switch is active. Release protection before reloading TUN.",
   "当前 TUN 未运行，无需重载。": "TUN is not running.",
-  "当前 TUN 未运行，无法重载。": "TUN is not running."
+  "当前 TUN 未运行，无法重载。": "TUN is not running.",
+  "已取消管理员授权，当前 TUN 保持不变。": "Administrator authorization cancelled. The running TUN was left unchanged.",
+  "当前存在活跃的服务路由绑定，暂不支持在线重载 TUN，请先关闭 TUN 后再开启。": "Active service routes do not support live TUN reload. Turn TUN off and on again.",
+  "当前已开启断线保护，请先在概览解除保护后再切换链式节点。": "Kill switch is active. Release protection on Overview before switching chain nodes."
 } as const;

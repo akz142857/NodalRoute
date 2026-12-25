@@ -2353,7 +2353,17 @@ impl Orchestrator {
             )
             .with_code("protection_conflict"));
         }
-        service_routing::ensure_tun_launch_compatible(&*self.data.read().await)?;
+        {
+            let data = self.data.read().await;
+            service_routing::ensure_tun_launch_compatible(&data)?;
+            if data.service_routing.has_active_bindings() {
+                return Err(RouteError::new(
+                    FailureStage::TunStart,
+                    "当前存在活跃的服务路由绑定，暂不支持在线重载 TUN，请先关闭 TUN 后再开启。",
+                )
+                .with_code("protection_conflict"));
+            }
+        }
         let snapshot = self.get_snapshot().await;
         if !matches!(snapshot.tun, TunState::Active { .. }) {
             return Err(RouteError::new(
@@ -2367,7 +2377,8 @@ impl Orchestrator {
                 .enable_tun_checked(None, true, move |bin, cfg, run, _| launch(bin, cfg, run))
                 .await;
         }
-        let (_report, egress) = self.fresh_tailscale().await?;
+        let (report, egress) = self.fresh_tailscale().await?;
+        local_net::tailscale::check_tun_start(&report, false)?;
         self.enable_tun_checked(egress, true, |bin, config, run, pins| {
             retention::prepare(run)?;
             #[cfg(unix)]
@@ -2448,12 +2459,18 @@ impl Orchestrator {
             _ => None,
         };
         self.revoke_exit_locked().await?;
-        let result = self.start_tun_locked(egress, replace_active, launch).await;
+        let launched = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let result = self
+            .start_tun_locked(egress, replace_active, launched.clone(), launch)
+            .await;
         // Cancellation happens before the privileged script runs. For other
         // failures only clear a rolled-back TUN after checking for residuals.
         let (inactive, still_previous) = match &result {
             Err(err) if err.code.as_deref() == Some("authorization_cancelled") => {
                 (!replace_active, replace_active)
+            }
+            Err(_) if replace_active && !launched.load(std::sync::atomic::Ordering::SeqCst) => {
+                (false, true)
             }
             Err(_) if replace_active => {
                 let same = if let Some(pid) = previous_pid {
@@ -2535,6 +2552,17 @@ impl Orchestrator {
                         message: err.to_string(),
                     }
                 };
+                if replace_active
+                    && !still_previous
+                    && guard.active_kernel.is_none()
+                    && matches!(guard.snapshot.system_proxy, SystemProxyState::Active { .. })
+                {
+                    // The previous TUN was booted out and the replacement failed;
+                    // release system proxy so the host is not blackholed on a dead port.
+                    drop(guard);
+                    let _ = self.restore_proxy_locked().await;
+                    guard = self.data.write().await;
+                }
                 if !(still_previous && err.code.as_deref() == Some("authorization_cancelled")) {
                     guard.snapshot.last_error = Some(err.clone());
                 }
@@ -2548,6 +2576,7 @@ impl Orchestrator {
         &self,
         egress: Option<tailscale_egress::Egress>,
         replace_active: bool,
+        launched: Arc<std::sync::atomic::AtomicBool>,
         launch: impl FnOnce(&Path, &Path, &Path, Option<(String, String)>) -> RouteResult<TunState> + Send + 'static,
     ) -> RouteResult<TunState> {
         let (
@@ -2872,6 +2901,7 @@ impl Orchestrator {
             let pins = applied_service_plan.as_ref().map(|meta|
                 (kernel_rec.sha256.clone(), meta.runtime_sha256.clone()));
             let launch_arg = launch_path.clone();
+            launched.store(true, std::sync::atomic::Ordering::SeqCst);
             tokio::task::spawn_blocking(move || launch(&bin_path, &launch_arg, &run_dir, pins))
                 .await
                 .map_err(|e| RouteError::new(FailureStage::TunStart, e.to_string()))?

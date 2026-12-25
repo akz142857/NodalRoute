@@ -246,7 +246,7 @@ fn tun_rule_loaded(
         let in_group = tun_members
             .get(group)
             .is_some_and(|m| m.iter().any(|item| item == tag));
-        let detour_ok = tun_doc.is_none_or(|doc| {
+        let detour_ok = tun_doc.is_some_and(|doc| {
             node(doc, tag).is_some_and(|n| n["detour"].as_str() == Some(transit))
         });
         in_group && detour_ok
@@ -267,17 +267,20 @@ fn tun_chains_stale(doc: &Value, tun_doc: Option<&Value>, rules: &[RuleItem]) ->
     let Some(tun_obs) = tun_doc.and_then(|d| d["outbounds"].as_array()) else {
         return false;
     };
+    fn non_empty_detour(n: &Value) -> Option<&str> {
+        n["detour"].as_str().filter(|s| !s.is_empty())
+    }
     let doc_tags: BTreeMap<&str, Option<&str>> = doc["outbounds"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|n| Some((n["tag"].as_str()?, n["detour"].as_str())))
+        .filter_map(|n| Some((n["tag"].as_str()?, non_empty_detour(n))))
         .collect();
     for ob in tun_obs {
         let Some(tag) = ob["tag"].as_str() else {
             continue;
         };
-        let tun_detour = ob["detour"].as_str();
+        let tun_detour = non_empty_detour(ob);
         if let Some(&doc_detour) = doc_tags.get(tag) {
             if tun_detour != doc_detour {
                 return true;
@@ -1257,6 +1260,11 @@ impl Orchestrator {
         let Some(api) = api else {
             // Instant hot-switch inside live TUN when the chain node is already loaded.
             if already_loaded_in_tun && activate && tun_api.is_some() {
+                if preview.kill_switch {
+                    return Err(invalid(
+                        "当前已开启断线保护，请先在概览解除保护后再切换链式节点。",
+                    ));
+                }
                 if let Err(err) = self.select_proxy_locked(&r.group, &r.expected).await {
                     if err.stage == FailureStage::SelectorRejected {
                         return Ok(self.outcome("write_failed", None).await);
@@ -1266,6 +1274,7 @@ impl Orchestrator {
                 if c.follow_global
                     && preview.routing_mode == RoutingMode::Global
                     && layout.follow.as_deref() == Some(r.group.as_str())
+                    && selected.get("GLOBAL").map(String::as_str) != Some(r.group.as_str())
                 {
                     let _ = self.select_proxy_locked("GLOBAL", &r.group).await;
                 }
@@ -1316,15 +1325,15 @@ impl Orchestrator {
                 if preview.kill_switch {
                     return Ok(self.outcome("tun_kill_switch_pending", None).await);
                 }
-                // Release a soon-to-be-removed clone selection in the live TUN cache before reload.
-                if let Some((group, _)) = released
-                    && let Some(next) = settled.get(group)
-                    && let Some(tapi) = &tun_api
-                {
-                    let _ = tapi.select_proxy(group, next).await;
-                }
                 match self.reload_tun_locked().await {
                     Ok(_) => {
+                        // Record the fallback selection on the newly started TUN cache
+                        // only after reload succeeds, so cancellation has zero live side effects.
+                        if let Some((group, _)) = released
+                            && let Some(next) = settled.get(group)
+                        {
+                            let _ = self.select_proxy_locked(group, next).await;
+                        }
                         if !activate {
                             return Ok(self
                                 .outcome(
@@ -1346,6 +1355,7 @@ impl Orchestrator {
                         if c.follow_global
                             && preview.routing_mode == RoutingMode::Global
                             && layout.follow.as_deref() == Some(r.group.as_str())
+                            && preview.global_selection.as_deref() != Some(r.group.as_str())
                         {
                             let _ = self.select_proxy_locked("GLOBAL", &r.group).await;
                         }

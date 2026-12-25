@@ -20,12 +20,20 @@ import { ConfirmSheet } from "./ConfirmSheet";
 import { Group, Row } from "./settings/Controls";
 import "./settings/settings.css";
 
-function resultInfo(status: string): { text: string; tone: "ok" | "warn" | "error" } {
+function resultInfo(
+  status: string,
+  canReloadTun = false,
+): { text: string; tone: "ok" | "warn" | "error" } {
   const messages: Record<string, { text: string; tone: "ok" | "warn" | "error" }> = {
     draft: { text: tr("草稿保存在本机，启动时不会自动应用。"), tone: "warn" },
     pending: { text: tr("链式代理规则已保存，启动内核后即可生效。"), tone: "ok" },
     removed: { text: tr("已删除该链式代理规则，原节点不受影响。"), tone: "ok" },
-    tun_pending: { text: tr("链式代理规则已保存，点击下方「重载 TUN 生效」即可应用。"), tone: "warn" },
+    tun_pending: {
+      text: canReloadTun
+        ? tr("链式代理规则已保存，点击下方「重载 TUN 生效」即可应用。")
+        : tr("链式代理规则已保存，请重新开启 TUN 使其生效。"),
+      tone: "warn",
+    },
     tun_kill_switch_pending: {
       text: tr("链式代理规则已保存。当前断线保护已开启，解除保护并重载 TUN 后即可生效。"),
       tone: "warn",
@@ -241,7 +249,7 @@ export function ChainEditor({ profileId, onApplied, title, hideIp, active = true
       const response = await api.changeChain(change);
       if (seq !== generation.current) return;
       const v = response.verification;
-      const info = resultInfo(response.status);
+      const info = resultInfo(response.status, canReloadTun);
       const detail = v?.host
         ? " " + tr("（{0} · HTTP {1} · 对照 {2}）", v.host, v.http ?? "—", v.control_http ?? "—")
         : "";
@@ -267,8 +275,16 @@ export function ChainEditor({ profileId, onApplied, title, hideIp, active = true
       await onApplied?.(snap);
     } catch (reason) {
       if (seq === generation.current) {
-        const msg = formatError(reason);
-        setFeedback({ text: msg, tone: "error" });
+        const cancelled =
+          typeof reason === "object" &&
+          reason !== null &&
+          "code" in reason &&
+          (reason as { code?: string }).code === "authorization_cancelled";
+        setFeedback(
+          cancelled
+            ? { text: tr("已取消管理员授权，当前 TUN 保持不变。"), tone: "warn" }
+            : { text: formatError(reason), tone: "error" },
+        );
       }
     } finally {
       if (seq === generation.current) await refresh();

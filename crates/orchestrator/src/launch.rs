@@ -153,6 +153,18 @@ async fn wait_for_mixed_port(port: u16, lan: bool) -> RouteResult<()> {
 /// with no listening process, causing non-root `bind()` to fail with EADDRINUSE.
 /// Wait for that drain without blocking when a real listener or UDP owner exists.
 pub(super) async fn wait_for_unowned_tcp_drain(port: u16, lan: bool) -> RouteResult<()> {
+    wait_for_unowned_tcp_drain_on_wait(port, lan, || async {}).await
+}
+
+pub(super) async fn wait_for_unowned_tcp_drain_on_wait<F, Fut>(
+    port: u16,
+    lan: bool,
+    on_wait: F,
+) -> RouteResult<()>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     let err = match check_mixed_port(port, lan) {
         Err(error) if port_in_use(&error) => error,
         other => return other,
@@ -169,6 +181,7 @@ pub(super) async fn wait_for_unowned_tcp_drain(port: u16, lan: bool) -> RouteRes
     if has_listener().await {
         return Err(err);
     }
+    on_wait().await;
     let start = Instant::now();
     let mut last_scan = start;
     loop {

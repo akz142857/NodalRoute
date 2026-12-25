@@ -1344,9 +1344,10 @@ rules:
     });
 
     // Shared mock Clash API state supporting GET /configs, GET /proxies, PUT /proxies/:group.
+    type MockGroups = Arc<Mutex<BTreeMap<String, (Vec<String>, String)>>>;
     #[derive(Clone)]
     struct MockApi {
-        groups: Arc<Mutex<BTreeMap<String, (Vec<String>, String)>>>,
+        groups: MockGroups,
         mode: Arc<Mutex<String>>,
     }
     async fn spawn_mock_api(addr: String, state: MockApi) -> tokio::task::JoinHandle<()> {
@@ -1559,7 +1560,7 @@ rules:
             .to_owned();
         let state = reloaded_state_for_launch.clone();
         rt_handle.block_on(async move {
-            let _ = spawn_mock_api(api_addr, state).await;
+            drop(spawn_mock_api(api_addr, state).await);
         });
         Ok(TunState::Active {
             pid: Some(5353),
@@ -1625,4 +1626,93 @@ rules:
     assert_eq!(reload_count.load(std::sync::atomic::Ordering::SeqCst), 1);
     let final_preview = app.chain_preview(&p.id).await.unwrap();
     assert!(final_preview.rules[0].active_in_group);
+
+    // 5. Cancelling admin auth during Disable leaves the live TUN selector untouched.
+    app.test_tun_launch = Some(Arc::new(|_, _, _| {
+        Err(RouteError::new(FailureStage::TunStart, "cancelled")
+            .with_code("authorization_cancelled"))
+    }));
+    let cancel_disable = app
+        .change_chain(Change {
+            profile: p.id.clone(),
+            version: final_preview.version,
+            group: "Manual-Exit".into(),
+            landing: "US-01".into(),
+            transit: "SG-02".into(),
+            action: Action::Disable,
+            isolated: true,
+            reload_tun: true,
+            follow_global: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(cancel_disable.status, "tun_pending");
+    assert_eq!(
+        reloaded_state.groups.lock().unwrap()["Manual-Exit"].1,
+        "SG-02 → US-01"
+    );
+    assert!(matches!(
+        cancel_disable.snapshot.tun,
+        TunState::Active { pid: Some(5353), .. }
+    ));
+
+    // 6. Pre-launch failure (e.g., binary integrity mismatch before launch) keeps the running TUN intact;
+    // post-launch failure clears active system proxy so the host is never blackholed on a dead port.
+    std::fs::write(&fake_bin, "#!/bin/sh\nexit 1\n").unwrap();
+    let preflight_err = app.reload_tun().await.unwrap_err();
+    assert_eq!(preflight_err.stage, FailureStage::TunStart);
+    assert!(matches!(
+        app.get_snapshot().await.tun,
+        TunState::Active { pid: Some(5353), .. }
+    ));
+
+    std::fs::write(&fake_bin, "#!/bin/sh\necho 'sing-box version 1.14.9'\nexit 0\n").unwrap();
+    app.test_tun_launch = Some(Arc::new(|_, _, _| {
+        Err(RouteError::new(FailureStage::TunStart, "new TUN failed after bootout"))
+    }));
+    {
+        let mut g = app.data.write().await;
+        g.snapshot.system_proxy = SystemProxyState::Active {
+            services: vec!["Wi-Fi".into()],
+            mixed_port,
+            verified_at: chrono::Utc::now(),
+        };
+    }
+    let post_launch_err = app.reload_tun().await.unwrap_err();
+    assert_eq!(post_launch_err.stage, FailureStage::TunStart);
+    let snap = app.get_snapshot().await;
+    assert!(matches!(snap.tun, TunState::Error { .. }));
+    assert!(matches!(snap.system_proxy, SystemProxyState::Disabled));
+}
+
+#[test]
+fn tun_rule_loaded_fails_closed_without_tun_doc_and_ignores_empty_detour() {
+    let members = BTreeMap::from([(
+        "Manual-Exit".to_string(),
+        vec!["SG-02".to_string(), "SG-02 → US-01".to_string()],
+    )]);
+    // Without a readable .tun.json, an isolated clone name in the selector must not attest loaded state.
+    assert!(!tun_rule_loaded(
+        None,
+        &members,
+        "Manual-Exit",
+        "US-01",
+        "SG-02",
+        true,
+        Some("SG-02 → US-01"),
+    ));
+    let doc = json!({
+        "outbounds": [
+            { "tag": "SG-02", "type": "socks" },
+            { "tag": "US-01", "type": "socks" }
+        ]
+    });
+    let tun_doc_empty_detour = json!({
+        "outbounds": [
+            { "tag": "SG-02", "type": "socks", "detour": "" },
+            { "tag": "US-01", "type": "socks" },
+            { "tag": "by-name", "type": "socks", "detour": "" }
+        ]
+    });
+    assert!(!tun_chains_stale(&doc, Some(&tun_doc_empty_detour), &[]));
 }

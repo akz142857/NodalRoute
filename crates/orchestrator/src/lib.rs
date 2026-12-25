@@ -162,6 +162,26 @@ struct OrchestratorData {
 }
 
 impl OrchestratorData {
+    /// Drop every controller, plan, observer and monitor bound to the previous
+    /// TUN session. A replacement must never inherit them: the old controller
+    /// credential and exit plan no longer describe the running daemon.
+    fn reset_tun_runtime(&mut self) {
+        self.snapshot.tun_isolated_nodes.clear();
+        self.snapshot.tun_dns_ready = None;
+        self.snapshot.tun_issue = None;
+        self.exit.tun = None;
+        self.exit.tun_unverified = false;
+        self.exit.tun_client = None;
+        self.exit.owned_tun_pid = None;
+        self.service_routing.clear_tun_runtime_plan();
+        for task in self.tun_tasks.drain(..) {
+            task.abort();
+        }
+        if let Some(task) = self.exit.tun_observer.take() {
+            task.abort();
+        }
+    }
+
     // A live TUN controller can outlast its verified plan (recovery or an
     // ambiguous policy reload). Its raw selectors include private helpers.
     fn selection_context(&self) -> RouteResult<(ClashApiClient, Arc<link_monitor::LinkPaths>)> {
@@ -2960,6 +2980,11 @@ impl Orchestrator {
                 (None, _) => true,
             };
             let mut data = self.data.write().await;
+            if replace_active {
+                // The previous daemon was booted out. Its controller, exit plan
+                // and monitors must not describe the replacement session.
+                data.reset_tun_runtime();
+            }
             if let TunState::Active { pid, .. } = &tun {
                 // Even if readiness times out, this is the daemon we launched.
                 data.exit.owned_tun_pid = *pid;
@@ -4065,20 +4090,7 @@ impl Orchestrator {
 
     fn publish_locked(&self, guard: &mut OrchestratorData) -> RuntimeSnapshot {
         if !matches!(guard.snapshot.tun, TunState::Active { .. }) {
-            guard.snapshot.tun_isolated_nodes.clear();
-            guard.snapshot.tun_dns_ready = None;
-            guard.snapshot.tun_issue = None;
-            guard.exit.tun = None;
-            guard.exit.tun_unverified = false;
-            guard.exit.tun_client = None;
-            guard.exit.owned_tun_pid = None;
-            guard.service_routing.clear_tun_runtime_plan();
-            for task in guard.tun_tasks.drain(..) {
-                task.abort();
-            }
-            if let Some(task) = guard.exit.tun_observer.take() {
-                task.abort();
-            }
+            guard.reset_tun_runtime();
         }
         guard.snapshot.service_route_count = guard.service_routing.store.bindings.len();
         guard.snapshot.revision += 1;

@@ -1683,6 +1683,43 @@ rules:
     let snap = app.get_snapshot().await;
     assert!(matches!(snap.tun, TunState::Error { .. }));
     assert!(matches!(snap.system_proxy, SystemProxyState::Disabled));
+
+    // 7. A replacement whose controller never answers must not inherit the old
+    // session's controller: it would report a healthy TUN and steer selections
+    // through a credential the new daemon does not accept.
+    {
+        let mut g = app.data.write().await;
+        g.snapshot.tun = TunState::Active {
+            pid: Some(7000),
+            interface_name: "utun101".into(),
+            provider: "test".into(),
+            stack: "mixed".into(),
+            mixed_port: Some(mixed_port),
+            profile_id: Some(p.id.clone()),
+        };
+        g.exit.tun_client = Some(ClashApiClient::new(&initial_addr, "secret-1").unwrap());
+        app.publish_locked(&mut g);
+    }
+    app.test_tun_launch = Some(Arc::new(|_, _, _| {
+        Ok(TunState::Active {
+            pid: Some(7001),
+            interface_name: "utun102".into(),
+            provider: "test".into(),
+            stack: "mixed".into(),
+            mixed_port: None,
+            profile_id: None,
+        })
+    }));
+    // Same outcome as an ordinary enable whose controller never answers.
+    let unverified_err = app.reload_tun().await.unwrap_err();
+    assert_eq!(unverified_err.stage, FailureStage::TunStart);
+    let unverified = app.get_snapshot().await;
+    assert!(matches!(unverified.tun, TunState::Active { pid: Some(7001), .. }));
+    assert_eq!(unverified.tun_issue, Some(core_model::TunIssue::Unresponsive));
+    let g = app.data.read().await;
+    assert!(g.exit.tun_client.is_none());
+    assert!(g.exit.tun_unverified);
+    assert_eq!(g.exit.owned_tun_pid, Some(7001));
 }
 
 #[test]

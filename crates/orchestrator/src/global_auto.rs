@@ -101,12 +101,44 @@ impl Orchestrator {
         delays: &HashMap<String, Option<u64>>,
     ) -> Option<u64> {
         let next = faster(&before.members, &before.current, delays)?;
-        let _op = self.op_lock.lock().await;
-        let (serving, paths) = self.data.read().await.automatic_global(epoch)?;
+        // A selector PUT moves new connections even when existing ones stay
+        // open. Avoid splitting a live Claude session between healthy exits.
+        // Read the controller only for a prospective speed-only change, never
+        // delay failover or manual selection behind this snapshot.
+        let speed_only = matches!(delays.get(&before.current), Some(Some(_)));
+        let check_session = speed_only && self.data.read().await.state.settings.ai_core_stability;
+        let _op = if check_session {
+            // Discard a prospective speed-only switch instead of queueing it
+            // behind a manual action or wasting a controller snapshot.
+            self.op_lock.try_lock().ok()?
+        } else {
+            self.op_lock.lock().await
+        };
+        let (serving, paths) = {
+            let data = self.data.read().await;
+            if speed_only && data.state.settings.ai_core_stability != check_session {
+                return None;
+            }
+            data.automatic_global(epoch)?
+        };
         if serving.controller_id() != client.controller_id() {
             return None;
         }
-        if &auto_state(client, &paths.layout).await? != before {
+        // Read live selector state and active connections concurrently under op_lock
+        // to eliminate a sequential loopback RTT and close the TOCTOU gap (I100).
+        if check_session {
+            let (live, connections) = tokio::join!(
+                auto_state(client, &paths.layout),
+                tokio::time::timeout(Duration::from_millis(500), client.get_connections())
+            );
+            if &live? != before {
+                return None;
+            }
+            let snapshot = connections.ok()?.ok()?;
+            if snapshot.connections.iter().any(|c| before.carries_claude(c)) {
+                return None;
+            }
+        } else if &auto_state(client, &paths.layout).await? != before {
             return None;
         }
         #[cfg(target_os = "macos")]
@@ -143,6 +175,16 @@ struct AutomaticState {
     tag: String,
     current: String,
     members: Vec<String>,
+}
+
+impl AutomaticState {
+    fn carries_claude(&self, c: &core_model::ConnectionRecord) -> bool {
+        c.destination_port == "443"
+            && singbox_compiler::exit_protection::Service::Claude.matches(&c.host)
+            && c.chains.contains(&self.current)
+            && c.chains.contains(&self.tag)
+            && c.chains.iter().any(|n| n == "GLOBAL")
+    }
 }
 
 async fn auto_state(
@@ -198,6 +240,38 @@ async fn auto_state(
 mod tests {
     use super::*;
     #[test]
+    fn only_the_current_automatic_claude_path_defers_selection() {
+        let state = AutomaticState {
+            tag: AUTO.into(),
+            current: "A".into(),
+            members: vec!["A".into(), "B".into()],
+        };
+        let mut row: core_model::ConnectionRecord = serde_json::from_value(serde_json::json!({
+            "id":"test", "host":"WWW.ClAuDe.Ai.", "destination_ip":"","destination_port":"443",
+            "network":"tcp", "rule":"", "rule_payload":"", "chains":["A", AUTO, "GLOBAL"],
+            "upload":10, "download":20, "start":""
+        }))
+        .unwrap();
+        assert!(state.carries_claude(&row));
+        for host in ["notclaude.ai", "claude.ai.example.org", "chatgpt.com", ""] {
+            row.host = host.into();
+            assert!(!state.carries_claude(&row));
+        }
+        row.host = "claude.ai".into();
+        row.destination_port = "80".into();
+        assert!(!state.carries_claude(&row));
+        row.destination_port = "443".into();
+        for chain in [
+            vec!["B", AUTO, "GLOBAL"],
+            vec!["A", "GLOBAL"],
+            vec!["A", AUTO],
+        ] {
+            row.chains = chain.into_iter().map(str::to_string).collect();
+            assert!(!state.carries_claude(&row));
+        }
+    }
+
+    #[test]
     fn only_change_on_a_meaningful_improvement_or_failure() {
         let nodes = ["A".to_string(), "B".to_string()];
         for (a, b, want) in [
@@ -215,6 +289,98 @@ mod tests {
             assert_eq!(faster(&nodes, "A", &delays), want);
         }
     }
+    #[tokio::test]
+    #[ignore = "requires NODAL_ROUTE_TEST_SING_BOX and loopback sockets"]
+    async fn live_claude_tunnel_defers_speed_switch_but_not_failover() {
+        use core_model::{KernelSource, RoutingMode};
+        use serde_json::json;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio::time::timeout;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let app = Orchestrator::open_with_paths(VaultPaths::from_root(tmp.path().into()).unwrap())
+            .unwrap();
+        app.register_kernel(
+            "integration".into(),
+            std::env::var("NODAL_ROUTE_TEST_SING_BOX").unwrap(),
+            KernelSource::CustomBinary,
+        )
+        .await
+        .unwrap();
+        let mut settings = app.get_settings().await;
+        let port = singbox_manager::allocate_loopback_port().unwrap();
+        settings.mixed_port = port;
+        settings.ai_core_stability = true;
+        settings.sniff.enabled = false;
+        app.update_settings(settings).await.unwrap();
+        // A fake HTTP proxy terminates CONNECT locally. No DNS or upstream dial.
+        let sink = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let raw = json!({
+            "outbounds":[
+                {"type":"selector","tag":"Manual-Exit","outbounds":["A","B"]},
+                {"type":"http","tag":"A","server":"127.0.0.1","server_port":sink.local_addr().unwrap().port()},
+                {"type":"http","tag":"B","server":"127.0.0.1","server_port":1}
+            ],
+            "route":{"final":"Manual-Exit"}
+        });
+        let profile = app
+            .import_profile_text("session".into(), raw.to_string(), None)
+            .await
+            .unwrap();
+        app.start_or_reload_profile(&profile.id).await.unwrap();
+        app.set_routing_mode(RoutingMode::Global).await.unwrap();
+        app.select_proxy("GLOBAL", AUTO).await.unwrap();
+        let client = app.active_api_client().await.unwrap();
+        let epoch = app.latest_eval_state().route;
+        let (_, paths) = app.data.read().await.selection_context().unwrap();
+        let before = auto_state(&client, &paths.layout).await.unwrap();
+        let (_browser, _remote) = timeout(Duration::from_secs(4), async {
+            let mut browser = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            browser
+                .write_all(b"CONNECT claude.ai:443 HTTP/1.1\r\nHost: claude.ai:443\r\n\r\n")
+                .await
+                .unwrap();
+            let (mut remote, _) = sink.accept().await.unwrap();
+            let mut header = Vec::new();
+            while !header.ends_with(b"\r\n\r\n") {
+                header.push(remote.read_u8().await.unwrap());
+            }
+            assert!(header.starts_with(b"CONNECT claude.ai:443 "));
+            remote.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+            browser.write_all(b"ping").await.unwrap();
+            let mut ping = [0; 4];
+            remote.read_exact(&mut ping).await.unwrap();
+            assert_eq!(&ping, b"ping");
+            (browser, remote)
+        })
+        .await
+        .unwrap();
+        let mut delays = HashMap::from([("A".into(), Some(100)), ("B".into(), Some(25))]);
+        let speed = app
+            .apply_global_auto(epoch, &client, &before, &delays)
+            .await;
+        let retained = auto_state(&client, &paths.layout).await.unwrap().current;
+        delays.insert("A".into(), None);
+        let fallback = app
+            .apply_global_auto(epoch, &client, &before, &delays)
+            .await;
+        let after = auto_state(&client, &paths.layout).await.unwrap();
+        // The existing tunnel still belongs to A. It cannot freeze B's selector.
+        let idle = HashMap::from([("B".into(), Some(100)), ("A".into(), Some(25))]);
+        let resumed = app
+            .apply_global_auto(app.latest_eval_state().route, &client, &after, &idle)
+            .await;
+        let final_node = auto_state(&client, &paths.layout).await.unwrap().current;
+        app.stop_kernel().await.unwrap();
+        assert_eq!(retained, "A");
+        assert!(speed.is_none());
+        assert!(fallback.is_some());
+        assert_eq!(after.current, "B");
+        assert!(resumed.is_some());
+        assert_eq!(final_node, "A");
+    }
+
     #[tokio::test]
     #[ignore = "requires NODAL_ROUTE_TEST_SING_BOX and loopback sockets"]
     async fn real_late_global_probes_cannot_override_manual() {

@@ -4,6 +4,7 @@ mod execute;
 mod path;
 #[cfg(test)]
 mod tests;
+mod trends;
 
 use std::collections::HashMap;
 
@@ -24,6 +25,7 @@ pub(crate) use path::observe;
 
 pub(crate) struct GuardState {
     network: Uuid,
+    pub(crate) trends: trends::Window,
     pub(crate) advice: Option<GuardAdvice>,
     pub(crate) streak: Option<(String, String)>,
 }
@@ -32,15 +34,30 @@ impl Default for GuardState {
     fn default() -> Self {
         Self {
             network: Uuid::new_v4(),
+            trends: Default::default(),
             advice: None,
             streak: None,
         }
     }
 }
 
+struct Sha256Writer(Sha256);
+
+impl std::io::Write for Sha256Writer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn digest(data: impl Serialize) -> String {
-    let bytes = serde_json::to_vec(&data).expect("guard scope is JSON-serializable");
-    hex::encode(Sha256::digest(&bytes))
+    let mut writer = Sha256Writer(Sha256::new());
+    serde_json::to_writer(&mut writer, &data).expect("guard scope is JSON-serializable");
+    hex::encode(writer.0.finalize())
 }
 
 // Kept out of exportable app settings and user-clearable history. A stale
@@ -236,6 +253,9 @@ fn candidate(
             })
             .or_insert(observation);
     }
+    if groups.is_empty() {
+        return None;
+    }
     path.members
         .iter()
         .filter(|&node| node != &path.current)
@@ -326,7 +346,11 @@ fn plan(
         advice
             .samples
             .iter()
-            .any(|s| s.service != failed.service && s.reachable > 0 && s.phase != "provider")
+            .any(|s| {
+                s.service != failed.service
+                    && s.reachable > 0
+                    && !matches!(s.phase.as_str(), "provider" | "challenge")
+            })
     });
     let streak = breach
         .filter(|b| cfg.enabled && control && b.verified)
@@ -344,6 +368,9 @@ fn plan(
         _ if !cfg.enabled => "off",
         (None, _) => "unverified",
         (_, None) => "stable",
+        (_, Some(_)) if !control && advice.samples.iter().any(|s| s.phase == "challenge") => {
+            "skipped"
+        }
         (_, Some(_)) if !control => "offline",
         (_, Some(b)) if !b.verified => "unverified",
         (_, Some(_)) if data.consecutive_guard_breaches < cfg.consecutive_breaches.max(2) => {
@@ -480,7 +507,19 @@ impl Orchestrator {
         };
         data.eval_history.points.push(point);
         prune_history(&mut data.eval_history, now);
-        let advice = plan(&mut data, attributed, samples, now);
+        let mut advice = plan(&mut data, attributed, samples, now);
+        let OrchestratorData {
+            ai_guard,
+            eval_history,
+            ..
+        } = &mut *data;
+        advice.trends = ai_guard.trends.record(
+            report,
+            attributed,
+            &advice.samples,
+            &eval_history.points,
+            now,
+        );
         data.ai_guard.advice = Some(advice.clone());
         let record = advice
             .samples

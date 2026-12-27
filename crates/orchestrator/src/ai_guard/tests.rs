@@ -111,6 +111,36 @@ fn shared_nested_and_interrupting_owners_are_ineligible() {
 }
 
 #[tokio::test]
+async fn a_challenged_web_check_cannot_be_the_only_control_for_failover() {
+    let (_dir, app) = fixture();
+    let mut data = app.data.write().await;
+    let path = fake_path();
+    data.eval_history.points = [30, 120, 300].map(|age| history(&path, age)).into();
+    let mut web = sample("claude", "challenge");
+    web.reachable = 1;
+    for _ in 0..3 {
+        let advice = plan(
+            &mut data,
+            Some(&path),
+            vec![sample("openai", "connect"), web.clone()],
+            Utc::now(),
+        );
+        assert!(advice.candidate.is_none());
+        assert_eq!(advice.reason, "skipped");
+        assert_eq!(data.consecutive_guard_breaches, 0);
+    }
+    for expected in ["observe", "suggest"] {
+        let advice = plan(
+            &mut data,
+            Some(&path),
+            vec![sample("openai", "connect"), web.clone(), sample("gemini", "http")],
+            Utc::now(),
+        );
+        assert_eq!(advice.reason, expected);
+    }
+}
+
+#[tokio::test]
 async fn same_service_verified_path_and_fresh_history_are_required() {
     let (_dir, app) = fixture();
     let mut data = app.data.write().await;
@@ -227,6 +257,9 @@ async fn real_selector_switch_rollback_and_manual_override() {
     let mut settings = app.get_settings().await;
     settings.mixed_port = singbox_manager::allocate_loopback_port().unwrap();
     settings.ai_core_stability = false;
+    // Keep this synthetic selector first among domain rules. The default
+    // telemetry reject otherwise makes the dedicated-path proof decline it.
+    settings.block_ads_telemetry = false;
     settings.sniff.enabled = false;
     app.update_settings(settings).await.unwrap();
     let mut sinks = vec![];
@@ -421,6 +454,7 @@ fn endpoint_phases_do_not_convert_http_denials_or_challenges_into_transport_fail
         reachable: true,
         status_code: Some(code),
         latency_ms: Some(ms),
+        timing: None,
         cf_mitigated: None,
         geo_blocked: false,
         error: None,
@@ -445,6 +479,7 @@ fn endpoint_phases_do_not_convert_http_denials_or_challenges_into_transport_fail
         ("DNS", "dns"),
         ("TLS", "tls"),
         ("Timeout", "connect"),
+        ("Redirect", "unknown"),
         ("Unknown", "unknown"),
     ] {
         service.endpoints = vec![AiEndpointProbe {
@@ -640,6 +675,7 @@ async fn e09_reputation_and_geoip_changes_never_alter_guard_control_decisions() 
             reachable: true,
             status_code: Some(200),
             latency_ms: Some(180),
+            timing: None,
             cf_mitigated: None,
             geo_blocked: false,
             error: None,
@@ -650,6 +686,7 @@ async fn e09_reputation_and_geoip_changes_never_alter_guard_control_decisions() 
             reachable: true,
             status_code: Some(200),
             latency_ms: Some(200),
+            timing: None,
             cf_mitigated: None,
             geo_blocked: false,
             error: None,
@@ -687,6 +724,7 @@ async fn e09_reputation_and_geoip_changes_never_alter_guard_control_decisions() 
             reachable: false,
             status_code: None,
             latency_ms: Some(1000),
+            timing: None,
             cf_mitigated: None,
             geo_blocked: false,
             error: Some("Timeout".into()),
@@ -697,6 +735,7 @@ async fn e09_reputation_and_geoip_changes_never_alter_guard_control_decisions() 
             reachable: true,
             status_code: Some(200),
             latency_ms: Some(200),
+            timing: None,
             cf_mitigated: None,
             geo_blocked: false,
             error: None,
@@ -1105,6 +1144,7 @@ async fn e09_shadow_score_prior_risk_and_display_smoothing_never_alter_guard_con
             reachable: true,
             status_code: Some(200),
             latency_ms: Some(180),
+            timing: None,
             cf_mitigated: None,
             geo_blocked: false,
             error: None,
@@ -1115,6 +1155,7 @@ async fn e09_shadow_score_prior_risk_and_display_smoothing_never_alter_guard_con
             reachable: true,
             status_code: Some(401),
             latency_ms: Some(200),
+            timing: None,
             cf_mitigated: None,
             geo_blocked: false,
             error: None,
@@ -1156,6 +1197,7 @@ async fn e09_shadow_score_prior_risk_and_display_smoothing_never_alter_guard_con
             reachable: false,
             status_code: None,
             latency_ms: Some(2500),
+            timing: None,
             cf_mitigated: None,
             geo_blocked: false,
             error: Some("Timeout".into()),
@@ -1166,6 +1208,7 @@ async fn e09_shadow_score_prior_risk_and_display_smoothing_never_alter_guard_con
             reachable: true,
             status_code: Some(200),
             latency_ms: Some(2400),
+            timing: None,
             cf_mitigated: None,
             geo_blocked: false,
             error: None,
@@ -1273,4 +1316,222 @@ async fn e10_policy_mode_network_auth_and_restart_never_accumulate_guard_streaks
     data.ai_guard = GuardState::default();
     let epoch_restart = path::control_epoch(&data);
     assert_ne!(epoch_restart, epoch_dev);
+}
+
+#[test]
+fn challenge_windows_require_contiguous_matching_exit_and_endpoint_identity() {
+    let mut window = trends::Window::default();
+    let mut report = crate::evaluation::tests::report();
+    report.services.truncate(1);
+    let svc = &mut report.services[0];
+    svc.exit_trace = Some(core_model::ServiceExitTrace {
+        host: "chatgpt.com".into(),
+        checked_at: report.generated_at.clone(),
+        country_code: None,
+        address_family: None,
+        error: None,
+    });
+    svc.endpoints[0].cf_mitigated = Some("challenge".into());
+    let now = Utc::now();
+    let mut record = |r: &AiReadinessReport| window.record(r, None, &samples(r, None), &[], now);
+    assert_eq!(record(&report)[0].endpoints[0].challenges, 1);
+    report.services[0].endpoints[0].latency_ms = Some(960);
+    let trend = &record(&report)[0];
+    assert_eq!(trend.endpoints[0].challenges, 2);
+    assert_eq!(trend.endpoints[1].challenges, 0);
+    assert_eq!(trend.endpoints[0].p50_ms, Some(240));
+    assert_eq!(trend.endpoints[0].p95_ms, Some(960));
+    report.services[0].exit_ip = Some("203.0.113.13".into());
+    assert_eq!(record(&report)[0].samples, 1);
+    report.services[0].exit_ip = Some("203.0.113.12".into());
+    assert_eq!(record(&report)[0].endpoints[0].challenges, 1);
+    report.services[0].endpoints.swap(0, 1);
+    assert_eq!(record(&report)[0].samples, 1);
+    report.services[0].endpoints[1].cf_mitigated = None;
+    let next = &record(&report)[0].endpoints[1];
+    assert_eq!((next.challenges, next.responses), (1, 2));
+    report.services[0].exit_trace = None;
+    assert!(record(&report).is_empty());
+}
+
+#[test]
+fn comparison_requires_recent_verified_healthy_samples_and_latency_margin() {
+    let path = fake_path();
+    let mut report = crate::evaluation::tests::report();
+    report.services.truncate(1);
+    let mut past = [history(&path, 180), history(&path, 120), history(&path, 60)];
+    for point in &mut past {
+        point.samples[0].p95_ms = Some(700);
+    }
+    let mut current = sample("openai", "challenge");
+    current.p95_ms = Some(800);
+    let compare = |points: &[EvalHistoryPoint], s: &ServiceSample| {
+        trends::Window::default().record(
+            &report,
+            Some(&path),
+            std::slice::from_ref(s),
+            points,
+            Utc::now(),
+        )[0]
+        .comparison
+        .clone()
+    };
+    assert!(compare(&past[..2], &current).is_none());
+    assert_eq!(compare(&past, &current).unwrap().node, "B");
+    current.p95_ms = Some(799);
+    assert!(compare(&past, &current).is_none());
+    current.p95_ms = Some(800);
+    past[1].samples[0].phase = "challenge".into();
+    assert!(compare(&past, &current).is_none());
+    past[1].samples[0].phase = "http".into();
+    past[1].samples[0].verified = false;
+    assert!(compare(&past, &current).is_none());
+}
+
+#[test]
+fn console_attribution_requires_the_real_platform_domain() {
+    let mut config = json!({"outbounds":[{"type":"http","tag":"A"},{"type":"http","tag":"B"},
+        {"type":"selector","tag":"dedicated","outbounds":["A","B"]}],
+        "route":{"final":"A","rules":[{"domain_suffix":["anthropic.com","claude.ai"],"outbound":"dedicated"}]}});
+    let targets =
+        |v: &serde_json::Value| path::bindings(v, "dedicated", &["A".into(), "B".into()]).unwrap();
+    assert!(!targets(&config).contains_key("platform.claude.com"));
+    config["route"]["rules"][0]["domain_suffix"] =
+        json!(["anthropic.com", "claude.ai", "claude.com"]);
+    assert!(targets(&config).contains_key("platform.claude.com"));
+    assert!(!targets(&config).contains_key("console.anthropic.com"));
+}
+
+#[test]
+fn challenge_rates_are_per_endpoint_and_expire_across_gaps() {
+    let mut window = trends::Window::default();
+    let mut report = crate::evaluation::tests::report();
+    report.services.truncate(1);
+    let path = fake_path();
+    let now = Utc::now();
+    let mut record = |at: i64, index: Option<usize>| {
+        for (i, ep) in report.services[0].endpoints.iter_mut().enumerate() {
+            ep.cf_mitigated = (Some(i) == index).then(|| "challenge".into());
+        }
+        let current = sample("openai", "challenge");
+        window
+            .record(
+                &report,
+                Some(&path),
+                &[current],
+                &[],
+                now + chrono::Duration::seconds(at),
+            )
+            .remove(0)
+    };
+    record(0, Some(0));
+    let second = record(301, Some(1));
+    assert_eq!(second.endpoints[0].challenges, 1);
+    assert_eq!(second.endpoints[1].challenges, 1);
+    assert_eq!(second.endpoints[1].responses, 2);
+    let third = record(1801, Some(1));
+    assert_eq!(third.samples, 2);
+    assert_eq!(third.endpoints[0].challenges, 0);
+    assert_eq!(third.endpoints[1].challenges, 2);
+    let after_gap = record(3700, None);
+    assert_eq!(after_gap.samples, 1);
+    assert_eq!(after_gap.endpoints[1].challenges, 0);
+}
+
+#[test]
+fn i98_per_service_trend_windows_isolate_services_and_cap_each_at_twelve() {
+    let mut window = trends::Window::default();
+    let mut report = crate::evaluation::tests::report();
+    report.services.truncate(2);
+    for (idx, host) in ["chatgpt.com", "claude.ai"].into_iter().enumerate() {
+        report.services[idx].exit_trace = Some(core_model::ServiceExitTrace {
+            host: host.into(),
+            checked_at: report.generated_at.clone(),
+            country_code: None,
+            address_family: None,
+            error: None,
+        });
+    }
+    let base = Utc::now();
+    // Record 5 rounds for both services, then 15 more rounds with only service 0
+    // (keeping service 1 in `samples` as an observed service so its existing
+    // rounds remain valid within HORIZON while service 0 exceeds LIMIT=12).
+    for step in 0..5 {
+        let now = base + chrono::Duration::seconds(step * 10);
+        let s = samples(&report, None);
+        let t = window.record(&report, None, &s, &[], now);
+        assert_eq!(t.len(), 2);
+        assert_eq!(t[0].samples, (step + 1) as usize);
+        assert_eq!(t[1].samples, (step + 1) as usize);
+    }
+    let mut only_a = report.clone();
+    only_a.services.truncate(1);
+    let both_samples = samples(&report, None);
+    for step in 5..25 {
+        let now = base + chrono::Duration::seconds(step * 10);
+        let t = window.record(&only_a, None, &both_samples, &[], now);
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].samples, (step + 1).min(12) as usize);
+    }
+    // Service 0 stayed capped at 12 and NEVER evicted service 1's 5 earlier rounds.
+    let final_trends = window.record(
+        &report,
+        None,
+        &both_samples,
+        &[],
+        base + chrono::Duration::seconds(260),
+    );
+    assert_eq!(final_trends[0].samples, 12);
+    assert_eq!(final_trends[1].samples, 6);
+}
+
+#[test]
+fn i99_comparison_is_order_invariant_and_rejects_same_instant_conflicts() {
+    let path = fake_path();
+    let mut report = crate::evaluation::tests::report();
+    report.services.truncate(1);
+    let now = Utc::now();
+    let mk = |age: i64, p95: u64, phase: &str| {
+        let mut h = history(&path, age);
+        h.timestamp = (now - chrono::Duration::seconds(age)).to_rfc3339();
+        h.samples[0].p95_ms = Some(p95);
+        h.samples[0].phase = phase.into();
+        h
+    };
+    let mut current = sample("openai", "challenge");
+    current.p95_ms = Some(950);
+
+    // Out-of-order history must still find B with worst p95 = 720 ms.
+    let reversed = [mk(60, 680, "http"), mk(180, 720, "http"), mk(120, 700, "http")];
+    let res = trends::Window::default().record(
+        &report,
+        Some(&path),
+        std::slice::from_ref(&current),
+        &reversed,
+        now,
+    )[0]
+    .comparison
+    .clone();
+    let found = res.expect("out-of-order valid history must still produce comparison");
+    assert_eq!(found.node, "B");
+    assert_eq!(found.p95_ms, 720);
+    assert_eq!(found.samples, 3);
+
+    // Conflicting observations at the exact same timestamp must disqualify B.
+    let conflicted = [
+        mk(60, 680, "http"),
+        mk(60, 700, "http"),
+        mk(120, 700, "http"),
+        mk(180, 720, "http"),
+    ];
+    let rejected = trends::Window::default().record(
+        &report,
+        Some(&path),
+        std::slice::from_ref(&current),
+        &conflicted,
+        now,
+    )[0]
+    .comparison
+    .clone();
+    assert!(rejected.is_none());
 }

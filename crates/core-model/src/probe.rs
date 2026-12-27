@@ -490,7 +490,36 @@ pub struct EvidenceItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EndpointTiming {
+    /// First redirect status only. Final status stays on AiEndpointProbe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_redirect: Option<u16>,
+    /// Only true for the known same-origin login destination. Never export a URL.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub login_page: bool,
+    /// True only if the final URL differs from the requested one.
+    #[serde(default)]
+    pub redirected: bool,
+    /// Same TCP socket as the successful same-origin exit trace. Missing
+    /// means no comparison was possible. No socket address leaves the probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_trace_connection: Option<bool>,
+    pub attempts: usize,
+    /// Includes queueing, trace wait, earlier failed attempts and backoff.
+    pub wait_ms: u64,
+    /// Only measured when the local public resolver ran.
+    pub dns_ms: Option<u64>,
+    /// Includes DNS, TCP, optional proxy CONNECT and TLS across redirects.
+    /// None on a successful request means no new connector started.
+    pub connection_ms: Option<u64>,
+    /// Time to final HTTP headers, including connection setup.
+    pub headers_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiEndpointProbe {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<EndpointTiming>,
     pub name: String,
     pub host: String,
     pub reachable: bool,
@@ -739,7 +768,9 @@ impl ScoringPolicy {
                     },
                     PolicyEndpointDef {
                         name: "Anthropic Console".into(),
-                        url: "https://console.anthropic.com/".into(),
+                        // The old origin redirects permanently here. Probe the
+                        // destination the guard actually needs to attribute.
+                        url: "https://platform.claude.com/".into(),
                         is_api_endpoint: false,
                     },
                 ],
@@ -877,8 +908,35 @@ pub struct ServiceSample {
     pub verified: bool,
 }
 
+/// Display-only statistics. Never persisted, used in scoring or accepted
+/// as authorization to change the active route.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EndpointTrend {
+    pub responses: usize,
+    pub challenges: usize,
+    pub p50_ms: Option<u64>,
+    pub p95_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ServiceTrend {
+    pub service: String,
+    pub samples: usize,
+    pub endpoints: Vec<EndpointTrend>,
+    pub comparison: Option<NodeComparison>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeComparison {
+    pub node: String,
+    pub samples: usize,
+    pub p95_ms: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GuardAdvice {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trends: Vec<ServiceTrend>,
     pub id: String,
     pub group: Option<String>,
     pub current: Option<String>,
@@ -1275,6 +1333,7 @@ impl AiReadinessReport {
                     reachable: ep.reachable,
                     status_code: ep.status_code,
                     latency_ms: None,
+                    timing: None,
                     cf_mitigated: None,
                     geo_blocked: ep.geo_blocked,
                     error: None,
@@ -1716,7 +1775,8 @@ mod tests {
                 "status": "ok",
                 "endpoints": [{
                     "name": "Web", "host": "claude.ai", "reachable": true,
-                    "status_code": 200, "latency_ms": 120, "error": null
+                    "status_code": 200, "latency_ms": 120, "error": null,
+                    "timing": {"attempts":1, "wait_ms":9, "connection_ms":80, "headers_ms":120}
                 }]
             }],
             "env_consistency": { "local_timezone": "Asia/Shanghai", "notes": ["note"] },
@@ -1783,6 +1843,7 @@ mod tests {
         assert!(!wire.contains("203.0.113.99"));
         assert!(!wire.contains("host-198-51-100-42.example.net"));
         assert!(!wire.contains("SecretNode"));
+        assert!(!wire.contains("headers_ms"));
         assert!(!wire.contains("claude.ai"));
         let rep = redacted.report.unwrap();
         assert_eq!(rep.exit_geo.as_ref().unwrap().ip, "198.51.*.*");

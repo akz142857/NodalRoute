@@ -59,9 +59,11 @@ pub(super) fn good(outcome: &str) -> bool {
     matches!(outcome, "reachable" | "auth_required")
 }
 pub(super) fn repairable(before: &str) -> bool {
+    // An anonymous challenge can coexist with a working signed-in session.
+    // Never use it to propose changing that session's exit.
     matches!(
         before,
-        "forbidden" | "geo_blocked" | "cf_mitigated" | "transport" | "server_error"
+        "forbidden" | "geo_blocked" | "transport" | "server_error"
     )
 }
 pub(super) fn resolved(before: &str, after: &str) -> bool {
@@ -132,6 +134,9 @@ async fn fetch(c: reqwest::Client, host: &str) -> (&'static str, Option<SocketAd
         .map(HttpInfo::local_addr);
     let status = response.status().as_u16();
     let mitigated = response.headers().contains_key("cf-mitigated");
+    if mitigated {
+        return (classify(status, true, ""), local);
+    }
     let mut buf = vec![];
     while buf.len() < 16384 {
         match response.chunk().await {
@@ -459,8 +464,26 @@ mod tests {
     }
 
     #[test]
+    fn anonymous_challenge_is_not_evidence_for_a_route_change() {
+        let b = Baseline {
+            rev: "test".into(),
+            measured: Instant::now(),
+            target: "claude.ai".into(),
+            control: "control.example.org".into(),
+            group: "Choice".into(),
+            node: "A".into(),
+            outcome: classify(403, true, ""),
+        };
+        assert_eq!(b.outcome, "cf_mitigated");
+        assert_eq!(evidence_for(Some(&b)), None);
+        assert!(!repairable(b.outcome));
+        assert!(!resolved(b.outcome, "reachable"));
+        assert!(!resolved("transport", b.outcome));
+    }
+
+    #[test]
     fn no_false_recovery_for_denials_redirects_or_challenges() {
-        for before in ["geo_blocked", "forbidden", "cf_mitigated", "transport"] {
+        for before in ["geo_blocked", "forbidden", "transport"] {
             for after in [
                 classify(403, false, ""),
                 classify(200, true, ""),

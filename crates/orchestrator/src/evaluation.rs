@@ -56,6 +56,7 @@ fn mark_eval_failed(data: &mut OrchestratorData, err: &RouteError) {
         data.previous_ai_report = Some(previous);
     }
     data.service_detail_cache.clear();
+    data.ai_guard.trends.clear();
     data.ai_guard.advice = None;
     data.ai_guard.streak = None;
     data.consecutive_guard_breaches = 0;
@@ -226,13 +227,19 @@ impl Orchestrator {
                 if snapshot.interval_mins != 0 {
                     let _ = app.run_eval(snapshot.route, requested, true).await;
                 }
-                let mins = app.latest_eval_state().interval_mins;
-                settle = tokio::select! {
-                    _ = app.eval_trigger.notified() => true,
-                    _ = tokio::time::sleep(Duration::from_secs(u64::from(mins) * 60)), if mins != 0 => false,
-                };
+                settle = app.wait_for_periodic_eval().await;
             }
         })
+    }
+
+    async fn wait_for_periodic_eval(&self) -> bool {
+        // Challenge outcomes are measurements. They must not change the
+        // configured sampling cadence or suppress checks of other services.
+        let mins = self.latest_eval_state().interval_mins;
+        tokio::select! {
+            _ = self.eval_trigger.notified() => true,
+            _ = tokio::time::sleep(Duration::from_secs(u64::from(mins) * 60)), if mins != 0 => false,
+        }
     }
 
     pub async fn probe_ai_readiness(&self) -> RouteResult<AiReadinessReport> {
@@ -384,7 +391,7 @@ pub(super) fn route_error() -> RouteError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::hint::black_box;
 
@@ -394,7 +401,7 @@ mod tests {
         (dir, Orchestrator::open_with_paths(paths).unwrap())
     }
 
-    fn report() -> AiReadinessReport {
+    pub(crate) fn report() -> AiReadinessReport {
         use serde_json::json;
         let services: Vec<_> = ["openai","claude","gemini","antigravity"].map(|id| {
             let endpoints = ["api","web","status"].map(|name| json!({
@@ -410,6 +417,61 @@ mod tests {
             "generated_at":"2026-12-16T06:34:11Z"
         }))
         .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_hour_of_web_challenges_preserves_all_scheduled_checks() {
+        let (_dir, app) = fixture();
+        let start = Instant::now();
+        let base = chrono::Utc::now() - chrono::Duration::hours(1);
+        let mut checks = vec![];
+        let mut current = report();
+        current.services[0].exit_trace = Some(core_model::ServiceExitTrace {
+            host: "chatgpt.com".into(),
+            checked_at: current.generated_at.clone(),
+            country_code: None,
+            address_family: None,
+            error: None,
+        });
+        while start.elapsed() < Duration::from_secs(3600) {
+            checks.push(start.elapsed().as_secs() / 60);
+            current.generated_at =
+                (base + chrono::Duration::from_std(start.elapsed()).unwrap()).to_rfc3339();
+            current.services[0].endpoints[1].cf_mitigated = Some("challenge".into());
+            current.services[0].endpoints[1].status_code = Some(403);
+            let (route, auth, history) = {
+                let mut data = app.data.write().await;
+                data.state.settings.auto_eval_interval_mins = 5;
+                data.state.settings.ai_guard.auto_switch = false;
+                (
+                    data.eval_route,
+                    data.intel_auth_generation,
+                    data.eval_history_generation,
+                )
+            };
+            app.record_history_and_run_guard(
+                &current,
+                route,
+                auth,
+                history,
+                None,
+                ai_guard::samples(&current, None),
+            )
+            .await;
+            let mut data = app.data.write().await;
+            data.set_current_report(current.clone());
+            let state = app.publish_eval_locked(&mut data);
+            assert_eq!(state.interval_mins, 5);
+            assert_eq!(data.eval_history.points.len(), checks.len());
+            drop(data);
+            assert!(!app.wait_for_periodic_eval().await);
+        }
+        assert_eq!(checks, [0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55]);
+        let state = app.latest_eval_state();
+        let web = &state.guard_advice.as_ref().unwrap().trends[0].endpoints[1];
+        assert_eq!(web.challenges, web.responses);
+        app.eval_trigger.notify_one();
+        assert!(app.wait_for_periodic_eval().await);
     }
 
     #[tokio::test]

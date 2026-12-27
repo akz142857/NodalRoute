@@ -1,3 +1,5 @@
+pub(crate) mod timing;
+
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::str::FromStr;
@@ -59,8 +61,9 @@ mod status;
 pub use status::{probe_service_statuses, probe_status_board, service_status_url};
 use status::fetch_single_status;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct CfTraceInfo {
+    connection: Option<timing::Connection>,
     ip: String,
     loc: Option<String>,
     colo: Option<String>,
@@ -146,11 +149,6 @@ struct ServiceTrace {
 }
 
 impl ServiceTrace {
-    async fn probe(client: &reqwest::Client, host: &str) -> Self {
-        let url = format!("https://{host}/cdn-cgi/trace");
-        Self::new(host, fetch_cf_trace(client, &url).await)
-    }
-
     fn new(host: &str, result: Result<CfTraceInfo, TraceFailure>) -> Self {
         Self {
             source: ServiceExitTrace {
@@ -235,6 +233,7 @@ fn parse_trace(body: &str, host: &str, latency_ms: u64) -> Result<CfTraceInfo, T
             .map(|s| s.to_ascii_uppercase())
     };
     Ok(CfTraceInfo {
+        connection: None,
         ip: ip.to_string(),
         loc: map.get("loc").and_then(|s| region(s)),
         colo: code("colo", 3),
@@ -243,41 +242,62 @@ fn parse_trace(body: &str, host: &str, latency_ms: u64) -> Result<CfTraceInfo, T
     })
 }
 
-async fn fetch_cf_trace_once(
+// A challenge or an HTTP refusal is a completed exchange, not a dropped
+// packet. Do not send a second request into that refusal after 150 ms.
+async fn trace_attempt(
     client: &reqwest::Client,
     url: &str,
-) -> Result<CfTraceInfo, TraceFailure> {
+) -> Result<CfTraceInfo, (TraceFailure, bool)> {
+    use TraceFailure::{InvalidResponse, Timeout, Unavailable};
     let start = Instant::now();
-    let resp = client.get(url).send().await.map_err(|e| {
-        if e.is_timeout() {
-            TraceFailure::Timeout
-        } else {
-            TraceFailure::Unavailable
-        }
-    })?;
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| (if e.is_timeout() { Timeout } else { Unavailable }, true))?;
     if !complete_probe_response(&resp) || resp.url().as_str() != url {
-        return Err(TraceFailure::Unavailable);
+        let transient = matches!(resp.status().as_u16(), 408 | 500 | 502 | 503 | 504)
+            && !resp.headers().contains_key("cf-mitigated")
+            && !resp.headers().contains_key(reqwest::header::RETRY_AFTER)
+            && resp.url().as_str() == url;
+        return Err((Unavailable, transient));
     }
     let host = resp
         .url()
         .host_str()
-        .ok_or(TraceFailure::InvalidResponse)?
+        .ok_or((InvalidResponse, false))?
         .to_owned();
-    let bytes = crate::probe_body(resp, 512 * 1024).await.map_err(|err| match err {
-        crate::ProbeBodyError::Read(e) if e.is_timeout() => TraceFailure::Timeout,
-        crate::ProbeBodyError::Read(_) => TraceFailure::Unavailable,
-        crate::ProbeBodyError::TooLarge => TraceFailure::InvalidResponse,
-    })?;
-    let body = std::str::from_utf8(&bytes).map_err(|_| TraceFailure::InvalidResponse)?;
-    parse_trace(body, &host, start.elapsed().as_millis() as u64)
+    let connection = timing::connection(&resp);
+    let bytes = crate::probe_body(resp, 512 * 1024)
+        .await
+        .map_err(|err| match err {
+            crate::ProbeBodyError::Read(e) if e.is_timeout() => (Timeout, true),
+            crate::ProbeBodyError::Read(_) => (Unavailable, true),
+            crate::ProbeBodyError::TooLarge => (InvalidResponse, false),
+        })?;
+    let body = std::str::from_utf8(&bytes).map_err(|_| (InvalidResponse, false))?;
+    let mut sample = parse_trace(body, &host, start.elapsed().as_millis() as u64)
+        .map_err(|e| (e, false))?;
+    sample.connection = connection;
+    Ok(sample)
+}
+
+async fn fetch_cf_trace_once(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<CfTraceInfo, TraceFailure> {
+    trace_attempt(client, url).await.map_err(|(error, _)| error)
 }
 
 async fn fetch_cf_trace(client: &reqwest::Client, url: &str) -> Result<CfTraceInfo, TraceFailure> {
-    if let Ok(info) = fetch_cf_trace_once(client, url).await {
-        return Ok(info);
+    match trace_attempt(client, url).await {
+        Ok(info) => Ok(info),
+        Err((error, false)) => Err(error),
+        Err((_, true)) => {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            fetch_cf_trace_once(client, url).await
+        }
     }
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    fetch_cf_trace_once(client, url).await
 }
 
 /// Warm up the client, then measure the difference between two HTTP HEAD timings.
@@ -602,6 +622,82 @@ fn endpoints_for_service(policy: &ScoringPolicy, service_id: &str) -> Vec<Policy
         })
 }
 
+// Share only within one evaluation. A new round must re-establish path
+// ownership even if a proxy port and node label both look unchanged.
+async fn traced_endpoints(
+    client: &reqwest::Client,
+    sem: &Arc<Semaphore>,
+    trace: &str,
+    defs: &[PolicyEndpointDef],
+) -> (Result<CfTraceInfo, TraceFailure>, Vec<AiEndpointProbe>) {
+    let ready = tokio::sync::Notify::new();
+    let trace_connection = std::sync::OnceLock::new();
+    let origin = url::Url::parse(trace).ok().map(|u| u.origin());
+    let web = defs.iter().position(|ep| {
+        !ep.is_api_endpoint && url::Url::parse(&ep.url).is_ok_and(|u| Some(u.origin()) == origin)
+    });
+    let location = async {
+        let result = fetch_cf_trace(client, trace).await;
+        if let Some(connection) = result.as_ref().ok().and_then(|info| info.connection) {
+            let _ = trace_connection.set(connection);
+        }
+        ready.notify_one();
+        result
+    };
+    let ready = &ready;
+    let trace_connection = &trace_connection;
+    let endpoints = defs.iter().enumerate().map(|(index, ep)| async move {
+        // The first same-origin endpoint can reuse the connection once the trace body drains.
+        // Don't occupy a semaphore slot or delay API requests on another host.
+        let queued = Instant::now();
+        let connection = if Some(index) == web {
+            let _ = tokio::time::timeout(Duration::from_millis(1200), ready.notified()).await;
+            trace_connection.get().copied()
+        } else {
+            None
+        };
+        probe_ai_endpoint_since(
+            client,
+            sem,
+            &ep.name,
+            &ep.url,
+            endpoint_request(ep, trace),
+            queued,
+            connection,
+        )
+        .await
+    });
+    tokio::join!(location, join_all(endpoints))
+}
+
+fn readiness_client(proxy_port: Option<u16>) -> RouteResult<reqwest::Client> {
+    // Keep the shared pool for endpoint checks. A second connection to the
+    // same host can make live route attribution ambiguous for the guard.
+    // Enforce public HTTPS-only redirects (max 5 hops) and PublicOnlyResolver against SSRF.
+    let redirects = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt
+            .previous()
+            .first()
+            .is_some_and(|u| matches!(u.path(), "/cdn-cgi/trace" | "/api/v2/summary.json"))
+        {
+            return attempt.stop();
+        }
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many redirects");
+        }
+        if crate::validate_https_public_redirect_url(attempt.url()).is_ok() {
+            timing::followed(attempt.status());
+            attempt.follow()
+        } else {
+            attempt.error("disallowed redirect target")
+        }
+    });
+    let builder = crate::http_builder(proxy_port, 10, redirects, true, None, false)?;
+    crate::build_client(builder.connector_layer(timing::Measure {
+        proxied: proxy_port.is_some(),
+    }))
+}
+
 /// 5-layer real empirical evaluation for Network quality, Claude/Claude Code, ChatGPT/Codex, Gemini & Antigravity:
 /// 1) Real HTTP/WAF/Geo-gate probing (`cf-mitigated: challenge`, `401` vs `403` geo-block)
 /// 2) Real HTTPS-only GeoIP & threat-intel APIs (`ipwho.is`/`ipinfo.io` + `proxycheck.io` + optional BYOK `ipapi.is`/`AbuseIPDB`)
@@ -626,27 +722,7 @@ pub async fn probe_ai_readiness_with_control(
     mode: ScoringProfileMode,
     control: AiProbeControl,
 ) -> RouteResult<AiReadinessReport> {
-    // Keep the shared pool for endpoint checks. A second connection to the
-    // same host can make live route attribution ambiguous for the guard.
-    // Enforce public HTTPS-only redirects (max 5 hops) and PublicOnlyResolver against SSRF.
-    let redirects = reqwest::redirect::Policy::custom(|attempt| {
-        if attempt
-            .previous()
-            .first()
-            .is_some_and(|u| matches!(u.path(), "/cdn-cgi/trace" | "/api/v2/summary.json"))
-        {
-            return attempt.stop();
-        }
-        if attempt.previous().len() >= 5 {
-            return attempt.error("too many redirects");
-        }
-        if crate::validate_https_public_redirect_url(attempt.url()).is_ok() {
-            attempt.follow()
-        } else {
-            attempt.error("disallowed redirect target")
-        }
-    });
-    let client = crate::build_public_http_client(proxy_port, 10, redirects)?;
+    let client = readiness_client(proxy_port)?;
     let geo_client = if control.external_intel_enabled {
         Some(build_strict_https_client(proxy_port, 4)?)
     } else {
@@ -708,23 +784,21 @@ pub async fn probe_ai_readiness_with_control(
     };
     let cf_default_fut =
         fetch_cf_trace_with_jitter(&client, "https://www.cloudflare.com/cdn-cgi/trace");
-    let claude_trace_fut = ServiceTrace::probe(&client, "claude.ai");
-    let gpt_trace_fut = ServiceTrace::probe(&client, "chatgpt.com");
-
     let claude_defs = endpoints_for_service(policy, "claude");
     let openai_defs = endpoints_for_service(policy, "openai");
     let gemini_defs = endpoints_for_service(policy, "gemini");
     let antigravity_defs = endpoints_for_service(policy, "antigravity");
-
-    let claude_eps_fut = join_all(
-        claude_defs
-            .iter()
-            .map(|ep| probe_ai_endpoint(&client, &sem, &ep.name, &ep.url, ep.is_api_endpoint)),
+    let claude = traced_endpoints(
+        &client,
+        &sem,
+        "https://claude.ai/cdn-cgi/trace",
+        &claude_defs,
     );
-    let openai_eps_fut = join_all(
-        openai_defs
-            .iter()
-            .map(|ep| probe_ai_endpoint(&client, &sem, &ep.name, &ep.url, ep.is_api_endpoint)),
+    let gpt = traced_endpoints(
+        &client,
+        &sem,
+        "https://chatgpt.com/cdn-cgi/trace",
+        &openai_defs,
     );
     let gemini_eps_fut = join_all(
         gemini_defs
@@ -744,10 +818,8 @@ pub async fn probe_ai_readiness_with_control(
         (direct_exit, direct_geo_outcome, direct_geo_reason),
         mut dual_stack_exit,
         cf_default,
-        claude_trace,
-        gpt_trace,
-        claude_eps,
-        openai_eps,
+        (claude_trace, claude_eps),
+        (gpt_trace, openai_eps),
         gemini_eps,
         antigravity_eps,
         claude_status,
@@ -757,15 +829,16 @@ pub async fn probe_ai_readiness_with_control(
         direct_geo_fut,
         dual_stack_fut,
         cf_default_fut,
-        claude_trace_fut,
-        gpt_trace_fut,
-        claude_eps_fut,
-        openai_eps_fut,
+        claude,
+        gpt,
         gemini_eps_fut,
         antigravity_eps_fut,
         claude_status_fut,
         openai_status_fut
     );
+
+    let claude_trace = ServiceTrace::new("claude.ai", claude_trace);
+    let gpt_trace = ServiceTrace::new("chatgpt.com", gpt_trace);
 
     let (direct_exit, direct_outcome, direct_reason) = if proxy_port.is_some() {
         (direct_exit, direct_geo_outcome, direct_geo_reason)
@@ -1164,11 +1237,13 @@ pub async fn probe_ai_readiness_with_control(
 
     // Build actionable network strengthening hints driven strictly by observed real evidence
     let mut action_hints = Vec::new();
-    let claude_challenged = services.first().is_some_and(|s| s.cf_challenged);
-    let any_hosting = exit_geo.as_ref().and_then(|g| g.is_hosting) == Some(true);
-    if claude_challenged || any_hosting {
+    if services.iter().any(|service| service.cf_challenged) {
         action_hints.push(
-            "当前出口被识别为机房 IP 或触发 Cloudflare `cf-mitigated: challenge`：可结合下方「链式代理」或切换其他已验证节点进行对照复测。".to_string(),
+            "匿名探测收到验证挑战。请在服务详情中查看受影响的端点，并在正常浏览器中确认实际访问情况。".to_string(),
+        );
+    } else if exit_geo.as_ref().is_some_and(|geo| geo.is_hosting == Some(true)) {
+        action_hints.push(
+            "默认出口被识别为机房 IP。请在服务详情中单独核对各服务的出口和响应。".to_string(),
         );
     }
     if jitter_ms.is_some_and(|j| j > 80) || avg_latency_ms.is_some_and(|m| m > 900) {
@@ -2043,6 +2118,29 @@ fn endpoint_error(error: &reqwest::Error) -> &'static str {
     if error.is_timeout() { "Timeout" } else if error.is_connect() { "Connect" } else { "Unknown" }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndpointRequest {
+    Headers,
+    Api,
+    ClaudeWeb,
+    ClaudeConsole,
+}
+
+// Match the built-ins exactly. The console stays an anonymous HEAD.
+fn endpoint_request(ep: &PolicyEndpointDef, trace: &str) -> EndpointRequest {
+    if ep.is_api_endpoint {
+        EndpointRequest::Api
+    } else if trace == "https://claude.ai/cdn-cgi/trace" {
+        match (ep.name.as_str(), ep.url.as_str()) {
+            ("Claude Web", "https://claude.ai/") => EndpointRequest::ClaudeWeb,
+            ("Anthropic Console", "https://platform.claude.com/") => EndpointRequest::ClaudeConsole,
+            _ => EndpointRequest::Headers,
+        }
+    } else {
+        EndpointRequest::Headers
+    }
+}
+
 async fn probe_ai_endpoint(
     client: &reqwest::Client,
     sem: &Arc<Semaphore>,
@@ -2050,21 +2148,61 @@ async fn probe_ai_endpoint(
     url: &str,
     is_api_endpoint: bool,
 ) -> AiEndpointProbe {
-    let host = url::Url::parse(url)
-        .ok()
+    probe_ai_endpoint_since(
+        client,
+        sem,
+        name,
+        url,
+        if is_api_endpoint {
+            EndpointRequest::Api
+        } else {
+            EndpointRequest::Headers
+        },
+        Instant::now(),
+        None,
+    )
+    .await
+}
+
+async fn probe_ai_endpoint_since(
+    client: &reqwest::Client,
+    sem: &Arc<Semaphore>,
+    name: &str,
+    url: &str,
+    request: EndpointRequest,
+    queued: Instant,
+    trace_connection: Option<timing::Connection>,
+) -> AiEndpointProbe {
+    let requested = url::Url::parse(url).ok();
+    let host = requested
+        .as_ref()
         .and_then(|u| u.host_str().map(|s| s.to_string()))
         .unwrap_or_else(|| url.to_string());
 
     for attempt in 0..2 {
         let _permit = sem.acquire().await.ok();
         let start = Instant::now();
-        let req = if is_api_endpoint {
-            client.get(url)
-        } else {
-            client.head(url)
+        let req = match request {
+            EndpointRequest::Headers | EndpointRequest::ClaudeConsole => client.head(url),
+            EndpointRequest::Api | EndpointRequest::ClaudeWeb => client.get(url),
         };
-        match req.send().await {
-            Ok(resp) => {
+        // A stalled first tunnel can otherwise cost 8s before the one existing
+        // retry. Keep the full timeout on retry and after sending any request.
+        let first_tunnel = (request == EndpointRequest::ClaudeConsole && attempt == 0)
+            .then_some(Duration::from_secs(3));
+        match timing::send(req, attempt, queued, first_tunnel).await {
+            Ok((resp, mut timing)) => {
+                timing.redirected =
+                    timing.first_redirect.is_some() || requested.as_ref() != Some(resp.url());
+                timing.login_page = request == EndpointRequest::ClaudeWeb
+                    && timing.redirected
+                    && requested
+                        .as_ref()
+                        .is_some_and(|u| u.origin() == resp.url().origin())
+                    && resp.url().path().trim_end_matches('/') == "/login";
+                timing.same_trace_connection = trace_connection
+                    .zip(timing::connection(&resp))
+                    .map(|(trace, actual)| trace == actual);
                 let status_u16 = resp.status().as_u16();
                 let cf_mitigated = resp
                     .headers()
@@ -2072,7 +2210,7 @@ async fn probe_ai_endpoint(
                     .and_then(|v| v.to_str().ok())
                     .map(|s| s.to_string());
                 let mut geo_blocked = false;
-                if is_api_endpoint
+                if request == EndpointRequest::Api
                     && matches!(status_u16, 400 | 403)
                     && cf_mitigated.is_none()
                     && let Ok(body) = crate::probe_text(resp).await
@@ -2097,26 +2235,36 @@ async fn probe_ai_endpoint(
                     reachable: true,
                     status_code: Some(status_u16),
                     latency_ms: Some(start.elapsed().as_millis() as u64),
+                    timing: Some(timing),
                     cf_mitigated,
                     geo_blocked,
                     error: None,
                 };
             }
-            Err(e) => {
+            Err(failure) => {
                 drop(_permit);
-                if attempt == 0 {
-                    tokio::time::sleep(Duration::from_millis(150)).await;
-                    continue;
-                }
+                let error = match failure {
+                    // Never replay the original URL or count a failed hop as
+                    // a transport failure of the original host in the guard.
+                    timing::SendFailure::Redirect => "Redirect",
+                    timing::SendFailure::Initial(e) => {
+                        if attempt == 0 && !e.is_builder() {
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                            continue;
+                        }
+                        endpoint_error(&e)
+                    }
+                };
                 return AiEndpointProbe {
                     name: name.to_string(),
                     host,
                     reachable: false,
                     status_code: None,
                     latency_ms: Some(start.elapsed().as_millis() as u64),
+                    timing: None,
                     cf_mitigated: None,
                     geo_blocked: false,
-                    error: Some(endpoint_error(&e).into()),
+                    error: Some(error.into()),
                 };
             }
         }
@@ -2128,6 +2276,7 @@ async fn probe_ai_endpoint(
         reachable: false,
         status_code: None,
         latency_ms: None,
+        timing: None,
         cf_mitigated: None,
         geo_blocked: false,
         error: Some("probe aborted".to_string()),
@@ -2160,7 +2309,7 @@ mod tests {
             .timeout(Duration::from_millis(500)).build().unwrap();
         let res = fetch_cf_trace_once(&client, &url).await;
         let _socket = server.await.unwrap();
-        assert_eq!(res.unwrap_err(), TraceFailure::Timeout);
+        assert_eq!(res.err(), Some(TraceFailure::Timeout));
     }
 
     #[test]
@@ -2198,8 +2347,8 @@ mod tests {
             "ip=1.1.1.1\nh=chatgpt.com",
         ] {
             assert_eq!(
-                parse_trace(body, "claude.ai", 0).unwrap_err(),
-                TraceFailure::InvalidResponse
+                parse_trace(body, "claude.ai", 0).err(),
+                Some(TraceFailure::InvalidResponse)
             );
         }
         let body = "h=Claude.ai\nip=2606:4700:4700::1111\nloc=us\ncolo=sfo";
@@ -2260,6 +2409,7 @@ mod tests {
                 reachable: true,
                 status_code: Some(200),
                 latency_ms: Some(240),
+                timing: None,
                 cf_mitigated: None,
                 geo_blocked: false,
                 error: None,
@@ -2270,6 +2420,7 @@ mod tests {
                 reachable: true,
                 status_code: Some(401),
                 latency_ms: Some(210),
+                timing: None,
                 cf_mitigated: None,
                 geo_blocked: false,
                 error: None,
@@ -2339,6 +2490,7 @@ mod tests {
                 reachable: true,
                 status_code: Some(403),
                 latency_ms: Some(450),
+                timing: None,
                 cf_mitigated: Some("challenge".into()),
                 geo_blocked: false,
                 error: None,
@@ -2349,6 +2501,7 @@ mod tests {
                 reachable: true,
                 status_code: Some(401),
                 latency_ms: Some(380),
+                timing: None,
                 cf_mitigated: None,
                 geo_blocked: false,
                 error: None,
@@ -2382,19 +2535,41 @@ mod tests {
             is_proxy: Some(false),
             ..us_res
         };
-        let vultr_eval = build_ai_service(
-            &engine,
-            "claude",
-            "Claude · Claude Code",
-            Some(&sg_vultr),
-            Some(&ServiceTrace::new(
-                "claude.ai",
-                parse_trace(&format!("ip={}", sg_vultr.ip), "claude.ai", 1),
-            )),
-            &vultr_bundle,
-            Some("Asia/Singapore"),
-            challenged_eps,
-            None,
+        let evaluate = |endpoints| {
+            build_ai_service(
+                &engine,
+                "claude",
+                "Claude · Claude Code",
+                Some(&sg_vultr),
+                Some(&ServiceTrace::new(
+                    "claude.ai",
+                    parse_trace(&format!("ip={}", sg_vultr.ip), "claude.ai", 1),
+                )),
+                &vultr_bundle,
+                Some("Asia/Singapore"),
+                endpoints,
+                None,
+            )
+        };
+        let vultr_eval = evaluate(challenged_eps.clone());
+        let mut instrumented = challenged_eps;
+        instrumented[0].timing = Some(core_model::probe::EndpointTiming {
+            attempts: 2,
+            redirected: false,
+            first_redirect: None,
+            login_page: false,
+            same_trace_connection: Some(true),
+            wait_ms: 1800,
+            connection_ms: None,
+            dns_ms: None,
+            headers_ms: 450,
+        });
+        let measured_eval = evaluate(instrumented);
+        assert_eq!(vultr_eval.score, measured_eval.score);
+        assert_eq!(vultr_eval.score_reasons, measured_eval.score_reasons);
+        assert_eq!(
+            serde_json::to_value(&vultr_eval.breakdown).unwrap(),
+            serde_json::to_value(&measured_eval.breakdown).unwrap()
         );
         assert!(vultr_eval.cf_challenged);
         assert!(vultr_eval.ip_type.contains("机房"));
@@ -2551,6 +2726,7 @@ mod tests {
                         reachable: true,
                         status_code: Some(200),
                         latency_ms: Some(latency_ms),
+                        timing: None,
                         cf_mitigated: challenged.then(|| "challenge".into()),
                         geo_blocked: false,
                         error: None,
@@ -2735,6 +2911,7 @@ mod tests {
                 reachable: true,
                 status_code: Some(200),
                 latency_ms: Some(150),
+                timing: None,
                 cf_mitigated: None,
                 geo_blocked: false,
                 error: None,
@@ -2951,6 +3128,7 @@ mod exit_evidence_tests {
             reachable: true,
             status_code: Some(200),
             latency_ms: Some(120),
+            timing: None,
             cf_mitigated: None,
             geo_blocked: false,
             error: None,
@@ -3013,3 +3191,6 @@ mod exit_evidence_tests {
         assert_eq!(resp.exit_address_family, AddressFamily::Unknown);
     }
 }
+
+#[cfg(test)]
+mod endpoint_tests;

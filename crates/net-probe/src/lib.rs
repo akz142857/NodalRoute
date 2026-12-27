@@ -207,10 +207,12 @@ struct PublicOnlyResolver;
 impl reqwest::dns::Resolve for PublicOnlyResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         Box::pin(async move {
+            let start = std::time::Instant::now();
             let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((name.as_str(), 0))
                 .await?
                 .filter(|addr| is_public_routable_ip(addr.ip()))
                 .collect();
+            ai::timing::resolved(start);
             if addrs.is_empty() {
                 return Err("host resolves only to local or reserved addresses".into());
             }
@@ -227,6 +229,24 @@ fn http_client(
     user_agent: Option<&str>,
     https_only: bool,
 ) -> RouteResult<reqwest::Client> {
+    build_client(http_builder(
+        proxy_port,
+        timeout_secs,
+        redirect,
+        public_only,
+        user_agent,
+        https_only,
+    )?)
+}
+
+fn http_builder(
+    proxy_port: Option<u16>,
+    timeout_secs: u64,
+    redirect: reqwest::redirect::Policy,
+    public_only: bool,
+    user_agent: Option<&str>,
+    https_only: bool,
+) -> RouteResult<reqwest::ClientBuilder> {
     // Share connections within a probe only. The same loopback port can
     // belong to a different route, node or kernel on the next invocation.
     let mut builder = reqwest::Client::builder()
@@ -249,6 +269,10 @@ fn http_client(
         }
     }
 
+    Ok(builder)
+}
+
+fn build_client(builder: reqwest::ClientBuilder) -> RouteResult<reqwest::Client> {
     builder.build().map_err(|e| {
         RouteError::new(FailureStage::NetProbe, "Failed building probe HTTP client")
             .with_detail(e.to_string())

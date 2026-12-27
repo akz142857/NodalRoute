@@ -492,6 +492,7 @@ impl Orchestrator {
         guard.eval_history_generation = guard.eval_history_generation.wrapping_add(1);
         guard.previous_ai_report = None;
         guard.last_guard_event = None;
+        guard.ai_guard.trends.clear();
         guard.ai_guard.advice = None;
         guard.ai_guard.streak = None;
         guard.consecutive_guard_breaches = 0;

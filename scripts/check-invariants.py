@@ -5,24 +5,61 @@ implication. UNSAT checks the implication for all inputs in the model.
 These are abstractions, not proofs that Rust / WebView / macOS refine them.
 """
 from collections import Counter
-from subprocess import run
+import atexit
+from subprocess import PIPE, Popen
 import sys
 
 counts = Counter()
+_SENTINEL = "__Z3_QUERY_END__"
+_solver = None
+
+
+def _close_solver():
+    global _solver
+    if _solver is not None:
+        try:
+            _solver.stdin.close()
+            _solver.wait(timeout=5)
+        except Exception:
+            _solver.kill()
+        _solver = None
+
+
+atexit.register(_close_solver)
+
+
+def _get_solver():
+    global _solver
+    if _solver is None or _solver.poll() is not None:
+        _solver = Popen(["z3", "-in"], stdin=PIPE, stdout=PIPE, stderr=PIPE, text=True)
+    return _solver
 
 
 def check(name, declarations, violation, witness=False):
     expected = "sat" if witness else "unsat"
-    model = "(get-model)" if witness else ""
-    result = run(
-        ["z3", "-in"], text=True, capture_output=True, timeout=30,
-        input=f"{declarations}\n(assert {violation})\n(check-sat)\n{model}\n",
+    summary = "--summary" in sys.argv
+    model = "(get-model)" if (witness and not summary) else ""
+    solver = _get_solver()
+    solver.stdin.write(
+        f"(reset)\n{declarations}\n(assert {violation})\n(check-sat)\n{model}\n(echo \"{_SENTINEL}\")\n"
     )
-    if result.returncode or result.stdout.splitlines()[:1] != [expected] or result.stderr:
-        raise RuntimeError((name, result.stdout, result.stderr))
+    solver.stdin.flush()
+    lines = []
+    for line in solver.stdout:
+        stripped = line.rstrip("\r\n")
+        if stripped == _SENTINEL:
+            break
+        lines.append(stripped)
+    else:
+        stderr = solver.stderr.read()
+        _close_solver()
+        raise RuntimeError((name, "\n".join(lines), stderr))
+    if not lines or lines[0] != expected or any(l.startswith("(error ") for l in lines):
+        _close_solver()
+        raise RuntimeError((name, "\n".join(lines), ""))
     counts[expected] += 1
-    if "--summary" not in sys.argv:
-        print(name, result.stdout.strip())
+    if not summary:
+        print(name, "\n".join(lines))
 
 
 def variables(sort, names):
@@ -1671,6 +1708,153 @@ check("I93 keeping the file after every failure leaves credentials nobody needs"
       "(and failed unloaded kept (not needed))", True)
 check("I93 removing it only after the unload keeps exactly the needed file", credentials,
       "(and failed oldRunning (= kept (not unloaded)) (distinct kept needed))")
+
+# I94. Same-socket exit attribution across redirects.
+# A single pooled connection exists for the trace origin before the request.
+# Without opening any new connection, landing on the trace socket proves hop 1
+# used it too; if a redirect opened a new connection, hop 1 could have diverged.
+redirect_sock = variables("Bool", "redirected newConn hop1Same finalSame") + """
+(assert (=> (not redirected) (= hop1Same finalSame)))
+(assert (=> (and (not newConn) finalSame) hop1Same))
+(define-fun naiveClaim () Bool finalSame)
+(define-fun guardedClaim () Bool (and finalSame (or (not redirected) (not newConn))))
+"""
+check("I94 checking only the final socket falsely attributes a redirected hop", redirect_sock,
+      "(and naiveClaim (not hop1Same))", True)
+check("I94 guarded attribution never claims shared socket unless hop 1 shared it", redirect_sock,
+      "(and guardedClaim (not hop1Same))")
+
+# I95. Monotonic stage timing bounds. Concurrent connects or DNS queries summed
+# across helpers can exceed wall-clock header time unless clamped.
+timing = variables("Int", "rawDns rawConn headers") + """
+(assert (and (>= rawDns 0) (>= rawConn 0) (>= headers 0)))
+(define-fun clampedConn () Int (ite (<= rawConn headers) rawConn headers))
+(define-fun clampedDns () Int (ite (<= rawDns clampedConn) rawDns clampedConn))
+"""
+check("I95 unclamped concurrent connect sum can exceed header wall time", timing,
+      "(or (> rawConn headers) (> rawDns rawConn))", True)
+check("I95 clamped stage timings always satisfy 0 <= dns <= conn <= headers", timing,
+      "(or (< clampedDns 0) (> clampedDns clampedConn) (> clampedConn headers))")
+
+# I96. Console 3s first-tunnel deadline scope. Must only constrain attempt 0 of
+# a proxied built-in Console request before any redirect on the first connect.
+deadline = variables("Bool", "proxied isConsole firstConn redirected") + variables("Int", "attempt") + """
+(assert (>= attempt 0))
+(define-fun naiveBudget () Bool (and proxied isConsole firstConn))
+(define-fun guardedBudget () Bool (and proxied isConsole (= attempt 0) firstConn (not redirected)))
+"""
+check("I96 unguarded deadline can cut short a retry or redirect hop", deadline,
+      "(and naiveBudget (or (> attempt 0) redirected))", True)
+check("I96 guarded deadline never shortens retries, direct probes, non-console or redirects", deadline,
+      "(and guardedBudget (or (not proxied) (not isConsole) (distinct attempt 0) (not firstConn) redirected))")
+
+# I97. Anonymous WAF challenges never trigger failover or act as sole healthy control.
+# outcome: 0=http, 1=auth, 2=challenge, 3=transport
+challenge = variables("Int", "targetPhase controlPhase") + """
+(assert (and (<= 0 targetPhase 3) (<= 0 controlPhase 3)))
+(define-fun naiveControl () Bool (or (= controlPhase 0) (= controlPhase 1) (= controlPhase 2)))
+(define-fun guardedControl () Bool (or (= controlPhase 0) (= controlPhase 1)))
+(define-fun breach () Bool (= targetPhase 3))
+(define-fun repairable ((p Int)) Bool (= p 3))
+"""
+check("I97 treating a challenged service as control authorizes failover without a clean control", challenge,
+      "(and breach naiveControl (= controlPhase 2))", True)
+check("I97 challenged responses never serve as breach or sole healthy control", challenge,
+      "(or (repairable 2) (and (= controlPhase 2) guardedControl))")
+
+# I98. Per-service trend window isolation. A single global FIFO cap lets a noisy
+# service A evict valid samples from service B. Per-service capping isolates them.
+window = variables("Int", "aCount bCount limit") + """
+(assert (and (= limit 12) (>= aCount 0) (>= bCount 0) (<= bCount limit)))
+(define-fun globalCap () Int (* 2 limit))
+(define-fun globalEvictsB () Bool (> (+ aCount bCount) globalCap))
+(define-fun perServiceB () Int (ite (<= bCount limit) bCount limit))
+"""
+check("I98 global buffer cap lets noisy service A overflow and evict service B", window,
+      "(and (> aCount limit) (> bCount 0) globalEvictsB)", True)
+check("I98 per-service capping preserves every valid sample of service B", window,
+      "(distinct perServiceB bCount)")
+
+# I99. Historical comparison order invariance and equal-timestamp conflict rejection.
+# Two points at distinct times (ta, pa) and (tb, pb) can appear in either file order.
+cmp_hist = variables("Int", "ta tb pa pb now") + variables("Bool", "sameTimeConflict") + """
+(assert (and (<= ta now) (<= tb now) (> pa 0) (> pb 0)))
+(define-fun fileOrdered () Bool (< ta tb))
+(define-fun newest () Int (ite (>= ta tb) ta tb))
+(define-fun worst () Int (ite (>= pa pb) pa pb))
+(define-fun swappedNewest () Int (ite (>= tb ta) tb ta))
+(define-fun swappedWorst () Int (ite (>= pb pa) pb pa))
+"""
+check("I99 strict file-order check rejects valid out-of-order history", cmp_hist,
+      "(and (> ta tb) (<= (- now ta) 600) (not fileOrdered))", True)
+check("I99 BTreeMap keyed by timestamp yields identical newest and worst under swap", cmp_hist,
+      "(or (distinct newest swappedNewest) (distinct worst swappedWorst))")
+
+# I100. Global Auto Claude session guard: active Claude session defers speed-only
+# switches, never blocks failover, and cannot freeze an unrelated node.
+gauto = variables("Bool", "speedOnly aiStability claudeOnCurrent claudeOnOther") + """
+(define-fun naiveDefer () Bool (and aiStability (or claudeOnCurrent claudeOnOther)))
+(define-fun guardedDefer () Bool (and speedOnly aiStability claudeOnCurrent))
+"""
+check("I100 unguarded defer blocks failover or freezes another node", gauto,
+      "(and naiveDefer (or (not speedOnly) (not claudeOnCurrent)))", True)
+check("I100 guarded defer only pauses speed-only switches when Claude uses the current path", gauto,
+      "(and guardedDefer (or (not speedOnly) (not aiStability) (not claudeOnCurrent)))")
+
+# I101. Safe TCP Fast Open injection. Must never inject when disabled, explicit,
+# non-TCP/QUIC/UDP, or when any dialer network selection option is present.
+tfo = variables("Bool", "enabled tcpProto hasExplicit hasNetStrategy hasNetType hasFallbackType hasFallbackDelay isQuic isUdp") + """
+(define-fun oldInject () Bool (and enabled tcpProto (not hasExplicit) (not hasNetStrategy) (not hasNetType) (not isQuic)))
+(define-fun safeInject () Bool (and oldInject (not hasFallbackType) (not hasFallbackDelay) (not isUdp)))
+"""
+check("I101 previous TFO guard injected into fallback network selection or UDP/QUIC outbounds", tfo,
+      "(and oldInject (or hasFallbackType hasFallbackDelay isUdp))", True)
+check("I101 hardened TFO guard never conflicts with dialer selection, QUIC, UDP, or explicit config", tfo,
+      "(and safeInject (or (not enabled) (not tcpProto) hasExplicit hasNetStrategy hasNetType hasFallbackType hasFallbackDelay isQuic isUdp))")
+
+# I102. Traceroute completion requires process success AND a non-error reply from
+# the resolved destination (including ECMP continuation lines).
+tr_done = variables("Bool", "exitOk reachedDest icmpErr ecmpContinuation") + """
+(define-fun oldReached () Bool (and reachedDest (not icmpErr) (not ecmpContinuation)))
+(define-fun newReached () Bool (and reachedDest (not icmpErr)))
+(define-fun completed () Bool (and exitOk newReached))
+"""
+check("I102 skipping ECMP continuation lines misses a valid destination arrival", tr_done,
+      "(and exitOk reachedDest (not icmpErr) ecmpContinuation (not oldReached))", True)
+check("I102 completion holds iff exit succeeded and destination replied without ICMP error", tr_done,
+      "(distinct completed (and exitOk reachedDest (not icmpErr)))")
+
+# I103. Two-leg relay P95 upper bound monotonicity under packet loss.
+# Nearest-rank index (ceil(0.95 * sent) - 1) must reject >5% loss and agree
+# between (95*n - 1)//100 and (95*n + 99)//100 - 1 for all n in [20, 60].
+relay = variables("Int", "sent received") + """
+(assert (and (<= 20 sent 60) (<= 0 received sent)))
+(define-fun rank () Int (div (+ (* 95 sent) 99) 100))
+(define-fun idxA () Int (div (- (* 95 sent) 1) 100))
+(define-fun idxB () Int (- rank 1))
+(define-fun naiveRank () Int (div (+ (* 95 received) 99) 100))
+"""
+check("I103 nearest-rank index formulas agree across all valid sample counts", relay,
+      "(distinct idxA idxB)")
+check("I103 dropping missing replies lowers the rank and hides packet loss", relay,
+      "(and (< received rank) (> received 0) (<= naiveRank received))", True)
+check("I103 upper-bound rule reports P95 only when missing replies stay within 5% budget", relay,
+      "(and (>= received rank) (> (- sent received) (- sent rank)))")
+
+# I104. Frontend endpoint trend binding and IP masking invariants.
+# Trends must align with endpoint count and never render while stale/running;
+# hideIp must mask both traceroute target and hop addresses.
+ui_inv = variables("Bool", "evalRunning hasReport hideIp targetMasked") + variables("Int", "epLen trendLen") + """
+(assert (and (>= epLen 0) (>= trendLen 0)))
+(define-fun oldBind () Bool (and (not evalRunning) hasReport))
+(define-fun safeBind () Bool (and (not evalRunning) hasReport (= epLen trendLen)))
+"""
+check("I104 unguarded trend binding can misalign mismatched endpoint lists", ui_inv,
+      "(and oldBind (distinct epLen trendLen))", True)
+check("I104 guarded trend binding requires exact endpoint length match", ui_inv,
+      "(and safeBind (or evalRunning (not hasReport) (distinct epLen trendLen)))")
+check("I104 unmasked traceroute target leaks raw IP when hideIp is enabled", ui_inv,
+      "(and hideIp (not targetMasked))", True)
 
 print(f"Z3: {sum(counts.values())} queries matched expectations "
       f"({counts['sat']} SAT witnesses, {counts['unsat']} UNSAT checks)")

@@ -38,10 +38,11 @@ import {
   Zap,
 } from "lucide-react";
 import { api, formatError, formatRelativeTime, maskIp, maskNodeName } from "../api";
-import { EndpointObservation } from "./EndpointObservation";
+import { EndpointObservation, matchServiceTrend } from "./EndpointObservation";
 import { scrubIpAddresses } from "../ipPrivacy";
 import { triggerGlobalEval, useEvalState } from "../evalStore";
 import type {
+  AiEndpointProbe,
   AiServiceDetailReport,
   BgpTopologyReport,
   EvalHistorySnapshot,
@@ -444,7 +445,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
 
     const exitIp = measuredExit(svc);
     const trace = svc?.exit_trace;
-    const trend = !evalRunning && svc ? guardAdvice?.trends?.find((t) => t.service === svc.id) : undefined;
+    const trend = matchServiceTrend(svc, guardAdvice, evalRunning, !!aiReport);
     const comparison = trend?.comparison;
     const cacheTag = `${routeKey}:${serviceId}:${aiReport?.generated_at ?? ""}`;
     const detail = loaded?.tag === cacheTag && loaded.report.service_id === serviceId
@@ -645,16 +646,27 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
         });
       }
 
-      const slowest = svc?.endpoints.filter((ep) => ep.reachable && ep.latency_ms != null)
-        .sort((a, b) => (b.latency_ms ?? 0) - (a.latency_ms ?? 0))[0];
-      const failed = svc?.endpoints.find((ep) => !ep.reachable);
+      let failed: AiEndpointProbe | undefined;
+      let slowest: AiEndpointProbe | undefined;
+      for (const ep of svc?.endpoints ?? []) {
+        if (!ep.reachable) {
+          failed ??= ep;
+        } else if (ep.latency_ms != null && (slowest == null || ep.latency_ms > (slowest.latency_ms ?? 0))) {
+          slowest = ep;
+        }
+      }
       const problem = failed ?? slowest;
       if (problem && (failed || (problem.latency_ms ?? 0) > 900)) {
         const label = scrubIpAddresses(problem.name || problem.host, hideIp);
+        const redirectFailed = failed?.error === "Redirect";
         items.push({
           id: "endpoint-latency",
           severity: failed ? "error" : "warning",
-          title: failed ? tr("{0} 未收到 HTTP 响应", label) : tr("{0} 响应较慢（{1} ms）", label, problem.latency_ms),
+          title: redirectFailed
+            ? tr("{0} 跳转后未完成响应", label)
+            : failed
+              ? tr("{0} 未收到 HTTP 响应", label)
+              : tr("{0} 响应较慢（{1} ms）", label, problem.latency_ms),
           reason: failed
             ? tr("请检查当前线路并稍后复测。仅凭本次失败无法判断是 DNS、建连还是服务异常。")
             : tr("此处测量 HTTP 探测耗时。请在可用性检测中查看建连与响应时间，模型生成速度需另行验证。"),
@@ -1168,7 +1180,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                   }`}
                 >
                   {svc?.cf_challenged
-                    ? tr("触发人机挑战")
+                    ? tr("匿名探测收到挑战")
                     : anyEndpointReachable
                       ? tr("未观察到挑战")
                       : tr("待确认")}

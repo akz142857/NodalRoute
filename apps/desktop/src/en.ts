@@ -24,6 +24,7 @@ export const english = {
   "挑战来自跳转后的地址。": "The challenge came from the redirected URL.",
   "原请求地址返回了挑战，无法据此判定 IP 信誉。": "The requested URL returned a challenge. This alone cannot establish IP reputation.",
   "{0} 收到验证挑战。请稍后再试。其他端点的访问情况请看各自的响应。": "{0} received a challenge. Try again later. Check the response for each other endpoint separately.",
+  "{0} 跳转后未完成响应": "{0} did not complete after redirect",
   "{0} 未收到 HTTP 响应": "No HTTP response from {0}",
   "{0} 响应较慢（{1} ms）": "Slow response from {0} ({1} ms)",
   "请检查当前线路并稍后复测。仅凭本次失败无法判断是 DNS、建连还是服务异常。": "Check the route and try again later. This check cannot isolate DNS, connection or server issues.",

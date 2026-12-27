@@ -70,27 +70,47 @@ pub async fn run_traceroute(target: &str) -> RouteResult<TracerouteReport> {
     )
 }
 
+/// Reads from `reader` until EOF while retaining at most `cap` bytes so a chatty
+/// child process never deadlocks on a full pipe buffer (I102).
+async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    cap: usize,
+    out: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    use tokio::io::AsyncReadExt;
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        let room = cap.saturating_sub(out.len());
+        if room > 0 {
+            out.extend_from_slice(&chunk[..n.min(room)]);
+        }
+    }
+}
+
 async fn collect_trace(
     command: &mut tokio::process::Command,
     limit: Duration,
 ) -> std::io::Result<(Option<bool>, String, String)> {
     use std::process::Stdio;
-    use tokio::io::AsyncReadExt;
 
     let mut child = command
         .kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let mut stdout = child.stdout.take().unwrap().take(65536);
-    let mut stderr = child.stderr.take().unwrap().take(65536);
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
     let (mut out, mut err) = (Vec::new(), Vec::new());
     // Keep both buffers outside the timeout so silent hops don't erase prior replies.
     let status = match tokio::time::timeout(limit, async {
         tokio::try_join!(
             child.wait(),
-            stdout.read_to_end(&mut out),
-            stderr.read_to_end(&mut err)
+            read_bounded(&mut stdout, 65536, &mut out),
+            read_bounded(&mut stderr, 65536, &mut err),
         )
     })
     .await
@@ -145,35 +165,66 @@ pub fn parse_traceroute_output(text: &str) -> Vec<TracerouteHop> {
 }
 
 fn trace_details(text: &str, destination: Option<std::net::IpAddr>) -> (Vec<TracerouteHop>, bool) {
-    let mut hops = Vec::new();
+    let mut hops: Vec<TracerouteHop> = Vec::new();
     let mut reached = false;
+    let mut last_hop: Option<u8> = None;
+
     for line in text.lines() {
         let mut cols = line.split_whitespace().peekable();
-        let Some(hop) = cols.next().and_then(|s| s.parse::<u8>().ok()) else {
+        let Some(&first_tok) = cols.peek() else {
             continue;
         };
-        if cols.peek().is_none() {
+        let (hop, continuation) = if let Ok(h) = first_tok.parse::<u8>() {
+            cols.next();
+            if cols.peek().is_none() {
+                continue;
+            }
+            (h, false)
+        } else if first_tok.parse::<std::net::IpAddr>().is_ok()
+            && let Some(prev) = last_hop
+        {
+            // BSD/macOS traceroute prints ECMP probes from a different router on
+            // an indented continuation line without repeating the hop number (I102).
+            (prev, true)
+        } else {
             continue;
+        };
+
+        last_hop = Some(hop);
+        if !continuation {
+            reached = false;
         }
-        reached = false;
-        let mut replies = Vec::<TracerouteHop>::new();
+        let start_idx = if continuation {
+            hops.iter()
+                .rposition(|h| h.hop != hop)
+                .map_or(0, |i| i + 1)
+        } else {
+            hops.len()
+        };
         let mut at_destination = false;
-        let mut current = None;
+        let mut current: Option<usize> = None;
         while let Some(tok) = cols.next() {
             if let Ok(addr) = tok.parse::<std::net::IpAddr>() {
                 at_destination = Some(addr) == destination;
                 let ip = addr.to_string();
-                let index = replies
+                let index = hops[start_idx..]
                     .iter()
                     .position(|r| r.ip.as_ref() == Some(&ip))
+                    .map(|rel| start_idx + rel)
                     .unwrap_or_else(|| {
-                        replies.push(TracerouteHop {
+                        if continuation
+                            && hops.len() == start_idx + 1
+                            && hops[start_idx].timed_out
+                        {
+                            hops.pop();
+                        }
+                        hops.push(TracerouteHop {
                             hop,
                             ip: Some(ip),
                             rtt_ms: Vec::new(),
                             timed_out: false,
                         });
-                        replies.len() - 1
+                        hops.len() - 1
                     });
                 current = Some(index);
             } else if let Some(index) = current
@@ -188,18 +239,17 @@ fn trace_details(text: &str, destination: Option<std::net::IpAddr>) -> (Vec<Trac
                     && !cols
                         .peek()
                         .is_some_and(|s| s.starts_with('!') && s.len() > 1);
-                replies[index].rtt_ms.push((v * 10.0).round() / 10.0);
+                hops[index].rtt_ms.push((v * 10.0).round() / 10.0);
             }
         }
-        if replies.is_empty() {
-            replies.push(TracerouteHop {
+        if !continuation && hops.len() == start_idx {
+            hops.push(TracerouteHop {
                 hop,
                 ip: None,
                 rtt_ms: Vec::new(),
                 timed_out: true,
             });
         }
-        hops.extend(replies);
     }
     (hops, reached)
 }
@@ -725,10 +775,34 @@ traceroute to 1.1.1.1 (1.1.1.1), 18 hops max, 52 byte packets
         assert!(!report("3 192.0.2.9 20 ms !H").completed);
         assert!(!report("3 192.0.2.9").completed);
         assert!(report("3 * 192.0.2.9 20 ms").completed);
+        // I102: BSD/macOS ECMP continuation lines without repeated hop number.
+        let ecmp = report("3 192.0.2.8 10 ms\n   192.0.2.9 14.2 ms\n");
+        assert!(ecmp.completed);
+        assert_eq!(ecmp.hops.last().unwrap().hop, 3);
+        assert_eq!(ecmp.hops.last().unwrap().ip.as_deref(), Some("192.0.2.9"));
+        assert_eq!(ecmp.hops.last().unwrap().rtt_ms, [14.2]);
         assert!(
             trace_report("2001:db8::1".into(), Some(true), "1 2001:db8:0::1 1 ms", "").completed
         );
         assert!(!trace_report("192.0.2.1".into(), Some(false), "1 192.0.2.1 2 ms", "").completed);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn traceroute_large_output_drains_without_pipe_deadlock() {
+        let mut command = tokio::process::Command::new("/bin/sh");
+        // Emit >128 KiB to stdout — more than the 64 KiB cap and OS pipe buffer.
+        command.args([
+            "-c",
+            "echo '1 192.0.2.9 1.0 ms'; head -c 140000 /dev/zero | tr '\\0' 'x'",
+        ]);
+        let (status, out, _err) = collect_trace(&mut command, Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(status, Some(true));
+        assert_eq!(out.len(), 65536);
+        let report = trace_report("192.0.2.9".into(), status, &out, "");
+        assert!(report.completed);
     }
 
     #[cfg(unix)]

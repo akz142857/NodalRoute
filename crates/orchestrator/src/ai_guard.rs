@@ -41,9 +41,23 @@ impl Default for GuardState {
     }
 }
 
+struct Sha256Writer(Sha256);
+
+impl std::io::Write for Sha256Writer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn digest(data: impl Serialize) -> String {
-    let bytes = serde_json::to_vec(&data).expect("guard scope is JSON-serializable");
-    hex::encode(Sha256::digest(&bytes))
+    let mut writer = Sha256Writer(Sha256::new());
+    serde_json::to_writer(&mut writer, &data).expect("guard scope is JSON-serializable");
+    hex::encode(writer.0.finalize())
 }
 
 // Kept out of exportable app settings and user-clearable history. A stale
@@ -238,6 +252,9 @@ fn candidate(
                 }
             })
             .or_insert(observation);
+    }
+    if groups.is_empty() {
+        return None;
     }
     path.members
         .iter()

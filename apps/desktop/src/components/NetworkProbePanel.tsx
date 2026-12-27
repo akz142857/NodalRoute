@@ -1,4 +1,4 @@
-import { EndpointObservation } from "./EndpointObservation";
+import { EndpointObservation, matchServiceTrend } from "./EndpointObservation";
 import { ServiceHealth, useServiceHealth } from "./ServiceHealth";
 import { dimensions } from "../privacyAssessment";
 import { PrivacyCheck } from "./PrivacyCheck";
@@ -1094,7 +1094,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
                           </span>
                           {svc.cf_challenged ? (
                             <span className="rounded-full bg-[var(--ds-amber)]/15 px-2 py-0.5 text-[10.5px] font-medium text-[var(--ds-amber)]">
-                              {tr("CF 挑战拦截")}
+                              {tr("匿名探测收到挑战")}
                             </span>
                           ) : svc.endpoints.some((e) => e.reachable) ? (
                             <span className="rounded-full bg-[var(--ds-green)]/14 px-2 py-0.5 text-[10.5px] font-medium text-[var(--ds-green)]">
@@ -1171,15 +1171,14 @@ export const NetworkProbePanel: React.FC<Props> = ({
                           </div>
                         )}
                         <div className="mt-3 divide-y divide-[var(--ds-separator)] overflow-hidden rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-surface)]/75">
-                          {svc.endpoints.map((ep, index) => {
-                            const trend = !evalRunning && currentReport
-                              ? guardAdvice?.trends?.find((t) => t.service === svc.id) : undefined;
-                            return (
+                          {(() => {
+                            const trend = matchServiceTrend(svc, guardAdvice, evalRunning, !!currentReport);
+                            return svc.endpoints.map((ep, index) => (
                               <div key={`${aiReport.generated_at}-${index}`} className="px-3 text-[11px]">
                                 <EndpointObservation ep={ep} hideIp={hideIp} trend={trend?.endpoints[index]} samples={trend?.samples} />
                               </div>
-                            );
-                          })}
+                            ));
+                          })()}
                         </div>
                       </div>
                       {svc.score_reasons.length > 0 && (

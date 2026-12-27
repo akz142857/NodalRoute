@@ -2610,6 +2610,10 @@ rules:
             json!({"network_strategy": "fallback"}),
             json!({"network_type": ["wifi"]}),
             json!({"network_type": "wifi"}),
+            json!({"fallback_network_type": ["cellular"]}),
+            json!({"fallback_delay": "300ms"}),
+            json!({"network": "udp"}),
+            json!({"quic": true}),
         ] {
             let mut outbound = json!({
                 "type": "shadowsocks", "tag": "fixture", "method": "aes-128-gcm",

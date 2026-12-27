@@ -142,6 +142,12 @@ pub(super) async fn send(
         })?;
     let headers_ms = start.elapsed().as_millis() as u64;
     let read = |n: &AtomicU64| n.load(Ordering::Relaxed);
+    // Clamp summed stage durations to wall-clock bounds so concurrent helpers
+    // never produce impossible breakdowns (dns_ms <= connection_ms <= headers_ms, I95).
+    let connection_ms =
+        (read(&stats.connections) > 0).then(|| (read(&stats.connect) / 1000).min(headers_ms));
+    let dns_cap = connection_ms.unwrap_or(headers_ms);
+    let dns_ms = (read(&stats.resolutions) > 0).then(|| (read(&stats.dns) / 1000).min(dns_cap));
     Ok((
         response,
         EndpointTiming {
@@ -151,8 +157,8 @@ pub(super) async fn send(
             login_page: false,
             attempts: attempt + 1,
             wait_ms: start.duration_since(queued).as_millis() as u64,
-            dns_ms: (read(&stats.resolutions) > 0).then(|| read(&stats.dns) / 1000),
-            connection_ms: (read(&stats.connections) > 0).then(|| read(&stats.connect) / 1000),
+            dns_ms,
+            connection_ms,
             headers_ms,
         },
     ))

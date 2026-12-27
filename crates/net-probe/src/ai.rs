@@ -166,19 +166,51 @@ impl ServiceTrace {
     }
 }
 
-/// ISO 3166-1 alpha-3 to alpha-2 pairs from ICU's ISO country list.
-fn countries() -> impl Iterator<Item = (&'static str, &'static str)> {
-    include_str!("iso3166.txt")
-        .split_ascii_whitespace()
-        .filter_map(|pair| pair.split_once(':'))
+/// ISO 3166-1 alpha-3 and alpha-2 lookup tables cached once from ICU's list.
+struct CountryTables {
+    alpha3_to_2: HashMap<&'static str, &'static str>,
+    alpha2: HashMap<&'static str, &'static str>,
+}
+
+fn country_tables() -> &'static CountryTables {
+    static TABLES: std::sync::OnceLock<CountryTables> = std::sync::OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut alpha3_to_2 = HashMap::with_capacity(260);
+        let mut alpha2 = HashMap::with_capacity(260);
+        for (three, two) in include_str!("iso3166.txt")
+            .split_ascii_whitespace()
+            .filter_map(|pair| pair.split_once(':'))
+        {
+            alpha3_to_2.insert(three, two);
+            alpha2.insert(two, two);
+        }
+        CountryTables {
+            alpha3_to_2,
+            alpha2,
+        }
+    })
 }
 
 pub fn country_from_alpha3(code: &str) -> Option<String> {
-    countries().find_map(|(three, two)| (code == three).then(|| two.to_owned()))
+    country_tables()
+        .alpha3_to_2
+        .get(code)
+        .map(|two| (*two).to_owned())
 }
 
 fn region(code: &str) -> Option<String> {
-    countries().find_map(|(_, two)| code.eq_ignore_ascii_case(two).then(|| two.to_owned()))
+    if code.len() != 2 || !code.is_ascii() {
+        return None;
+    }
+    let upper = [
+        code.as_bytes()[0].to_ascii_uppercase(),
+        code.as_bytes()[1].to_ascii_uppercase(),
+    ];
+    let key = std::str::from_utf8(&upper).ok()?;
+    country_tables()
+        .alpha2
+        .get(key)
+        .map(|two| (*two).to_owned())
 }
 
 /// Never accept partial content or a challenge page as region evidence.
@@ -622,30 +654,32 @@ fn endpoints_for_service(policy: &ScoringPolicy, service_id: &str) -> Vec<Policy
         })
 }
 
-// Share only within one evaluation. A new round must re-establish path
-// ownership even if a proxy port and node label both look unchanged.
-async fn traced_endpoints(
+async fn fetch_trace_and_notify(
+    client: &reqwest::Client,
+    trace: &str,
+    ready: &tokio::sync::Notify,
+    trace_connection: &std::sync::OnceLock<timing::Connection>,
+) -> Result<CfTraceInfo, TraceFailure> {
+    let result = fetch_cf_trace(client, trace).await;
+    if let Some(connection) = result.as_ref().ok().and_then(|info| info.connection) {
+        let _ = trace_connection.set(connection);
+    }
+    ready.notify_one();
+    result
+}
+
+async fn probe_traced_service_endpoints(
     client: &reqwest::Client,
     sem: &Arc<Semaphore>,
     trace: &str,
     defs: &[PolicyEndpointDef],
-) -> (Result<CfTraceInfo, TraceFailure>, Vec<AiEndpointProbe>) {
-    let ready = tokio::sync::Notify::new();
-    let trace_connection = std::sync::OnceLock::new();
+    ready: &tokio::sync::Notify,
+    trace_connection: &std::sync::OnceLock<timing::Connection>,
+) -> Vec<AiEndpointProbe> {
     let origin = url::Url::parse(trace).ok().map(|u| u.origin());
     let web = defs.iter().position(|ep| {
         !ep.is_api_endpoint && url::Url::parse(&ep.url).is_ok_and(|u| Some(u.origin()) == origin)
     });
-    let location = async {
-        let result = fetch_cf_trace(client, trace).await;
-        if let Some(connection) = result.as_ref().ok().and_then(|info| info.connection) {
-            let _ = trace_connection.set(connection);
-        }
-        ready.notify_one();
-        result
-    };
-    let ready = &ready;
-    let trace_connection = &trace_connection;
     let endpoints = defs.iter().enumerate().map(|(index, ep)| async move {
         // The first same-origin endpoint can reuse the connection once the trace body drains.
         // Don't occupy a semaphore slot or delay API requests on another host.
@@ -667,7 +701,24 @@ async fn traced_endpoints(
         )
         .await
     });
-    tokio::join!(location, join_all(endpoints))
+    join_all(endpoints).await
+}
+
+// Share only within one evaluation. A new round must re-establish path
+// ownership even if a proxy port and node label both look unchanged.
+#[cfg(test)]
+async fn traced_endpoints(
+    client: &reqwest::Client,
+    sem: &Arc<Semaphore>,
+    trace: &str,
+    defs: &[PolicyEndpointDef],
+) -> (Result<CfTraceInfo, TraceFailure>, Vec<AiEndpointProbe>) {
+    let ready = tokio::sync::Notify::new();
+    let trace_connection = std::sync::OnceLock::new();
+    tokio::join!(
+        fetch_trace_and_notify(client, trace, &ready, &trace_connection),
+        probe_traced_service_endpoints(client, sem, trace, defs, &ready, &trace_connection),
+    )
 }
 
 fn readiness_client(proxy_port: Option<u16>) -> RouteResult<reqwest::Client> {
@@ -788,17 +839,208 @@ pub async fn probe_ai_readiness_with_control(
     let openai_defs = endpoints_for_service(policy, "openai");
     let gemini_defs = endpoints_for_service(policy, "gemini");
     let antigravity_defs = endpoints_for_service(policy, "antigravity");
-    let claude = traced_endpoints(
+    let claude_ready = tokio::sync::Notify::new();
+    let claude_conn = std::sync::OnceLock::new();
+    let gpt_ready = tokio::sync::Notify::new();
+    let gpt_conn = std::sync::OnceLock::new();
+
+    // Pipeline per-IP geo and threat-intel lookups immediately after exit traces
+    // finish so Phase 2 overlaps with slower endpoint, jitter and status probes.
+    let trace_and_intel_fut = async {
+        let ((exit_geo, exit_geo_outcome, exit_geo_reason), claude_trace_res, gpt_trace_res) =
+            tokio::join!(
+                geo_fut,
+                fetch_trace_and_notify(
+                    &client,
+                    "https://claude.ai/cdn-cgi/trace",
+                    &claude_ready,
+                    &claude_conn,
+                ),
+                fetch_trace_and_notify(
+                    &client,
+                    "https://chatgpt.com/cdn-cgi/trace",
+                    &gpt_ready,
+                    &gpt_conn,
+                ),
+            );
+        let claude_trace = ServiceTrace::new("claude.ai", claude_trace_res);
+        let gpt_trace = ServiceTrace::new("chatgpt.com", gpt_trace_res);
+        let default_ip = exit_geo.as_ref().map(|g| g.ip.clone());
+        let mut extra_ips: Vec<String> = Vec::new();
+        for tr in [&claude_trace.sample, &gpt_trace.sample] {
+            if let Some(ip) = tr.as_ref().map(|t| t.ip.as_str())
+                && default_ip.as_deref() != Some(ip)
+                && !extra_ips.iter().any(|x| x == ip)
+            {
+                extra_ips.push(ip.to_string());
+            }
+        }
+        let geo_requests = join_all(extra_ips.iter().map(|ip| {
+            let geo_c = geo_client.as_ref();
+            async move {
+                let res = match geo_c {
+                    Some(c) => fetch_ip_geo_detailed(c, Some(ip)).await,
+                    None => (
+                        None,
+                        SourceOutcome::Disabled,
+                        Some("external_intel_disabled".into()),
+                    ),
+                };
+                (ip.clone(), res)
+            }
+        }));
+        let mut all_ips: Vec<String> = Vec::new();
+        if control.external_intel_enabled {
+            if let Some(ref ip) = default_ip {
+                all_ips.push(ip.clone());
+            }
+            for ip in &extra_ips {
+                if !all_ips.contains(ip) {
+                    all_ips.push(ip.clone());
+                }
+            }
+        }
+        // Concurrent multi-source threat intelligence for every unique observed exit IP
+        let intel_requests = join_all(all_ips.iter().map(|ip_s| {
+            let intel_client_ref = intel_client.as_ref();
+            let ipapi_key = keys.ipapi_is_key.clone();
+            let abuse_key = keys.abuseipdb_key.clone();
+            async move {
+                let Some(strict_client) = intel_client_ref else {
+                    return (ip_s.clone(), IpThreatBundle::default());
+                };
+                let parsed = IpAddr::from_str(ip_s).ok();
+                let non_public = parsed.is_none_or(|ip| !is_public_routable_ip(ip));
+                if non_public {
+                    return (ip_s.clone(), IpThreatBundle::default());
+                }
+
+                let ptr_fut = async {
+                    match parsed {
+                        Some(addr) => doh_lookup_ptr_detailed(strict_client, addr).await,
+                        None => (None, SourceOutcome::Unsupported, Some("invalid_ip".into())),
+                    }
+                };
+                let dnsbl_fut = async {
+                    if !control.deep_intel_enabled {
+                        return Vec::new();
+                    }
+                    match parsed {
+                        Some(IpAddr::V4(v4)) => check_all_dnsbl(strict_client, v4).await,
+                        _ => Vec::new(),
+                    }
+                };
+                let pc_fut = async {
+                    if !control.deep_intel_enabled {
+                        return (
+                            None,
+                            SourceOutcome::Disabled,
+                            Some("deferred_to_deep_mode".into()),
+                        );
+                    }
+                    fetch_proxycheck_detailed(strict_client, ip_s).await
+                };
+                let ipapi_fut = async {
+                    match ipapi_key.as_deref().filter(|k| !k.trim().is_empty()) {
+                        Some(k) => fetch_ipapi_is_detailed(strict_client, ip_s, k.trim()).await,
+                        None => (None, SourceOutcome::Disabled, Some("missing_api_key".into())),
+                    }
+                };
+                let abuse_fut = async {
+                    match abuse_key.as_deref().filter(|k| !k.trim().is_empty()) {
+                        Some(k) => fetch_abuseipdb_detailed(strict_client, ip_s, k.trim()).await,
+                        None => (None, SourceOutcome::Disabled, Some("missing_api_key".into())),
+                    }
+                };
+
+                let (
+                    (ptr, ptr_outcome, ptr_reason),
+                    dnsbl_entries,
+                    (proxycheck, proxycheck_outcome, proxycheck_reason),
+                    (ipapi_is, ipapi_outcome, ipapi_reason),
+                    (abuseipdb_confidence, abuseipdb_outcome, abuseipdb_reason),
+                ) = tokio::join!(ptr_fut, dnsbl_fut, pc_fut, ipapi_fut, abuse_fut);
+
+                let dnsbl_total = crate::intel::answered(&dnsbl_entries);
+                let dnsbl_queried = dnsbl_entries.len();
+                let dnsbl_hits = dnsbl_entries.iter().filter(|d| d.listed).count();
+                let tor_entry = dnsbl_entries
+                    .iter()
+                    .find(|d| d.zone == crate::intel::TOR_EXIT_DNSBL_ZONE);
+                let dnsbl_tor_answered = tor_entry.is_some_and(|e| e.error.is_none());
+                let dnsbl_tor_hit = tor_entry.is_some_and(|e| e.listed);
+                let tor_exit = dnsbl_tor_hit
+                    || ipapi_is.as_ref().and_then(|x| x.is_tor) == Some(true);
+                let (dnsbl_outcome, dnsbl_reason) = if !control.deep_intel_enabled {
+                    (
+                        SourceOutcome::Disabled,
+                        Some("deferred_to_deep_mode".into()),
+                    )
+                } else if matches!(parsed, Some(IpAddr::V6(_))) {
+                    (SourceOutcome::Unsupported, Some("ipv6_unsupported".into()))
+                } else if dnsbl_total == 0 {
+                    (SourceOutcome::Failed, Some("all_dnsbl_failed".into()))
+                } else if dnsbl_hits > 0 {
+                    (SourceOutcome::Value, None)
+                } else {
+                    (SourceOutcome::ExplicitNegative, None)
+                };
+
+                (
+                    ip_s.clone(),
+                    IpThreatBundle {
+                        ptr,
+                        ptr_outcome,
+                        ptr_reason,
+                        dnsbl_hits,
+                        dnsbl_total,
+                        dnsbl_queried,
+                        dnsbl_outcome,
+                        dnsbl_reason,
+                        dnsbl_tor_answered,
+                        dnsbl_tor_hit,
+                        tor_exit,
+                        proxycheck,
+                        proxycheck_outcome,
+                        proxycheck_reason,
+                        ipapi_is,
+                        ipapi_outcome,
+                        ipapi_reason,
+                        abuseipdb_confidence,
+                        abuseipdb_outcome,
+                        abuseipdb_reason,
+                    },
+                )
+            }
+        }));
+        let (extra_geos_vec, intel_vec) = tokio::join!(geo_requests, intel_requests);
+        (
+            exit_geo,
+            exit_geo_outcome,
+            exit_geo_reason,
+            claude_trace,
+            gpt_trace,
+            default_ip,
+            extra_geos_vec,
+            intel_vec,
+        )
+    };
+
+    let claude_eps_fut = probe_traced_service_endpoints(
         &client,
         &sem,
         "https://claude.ai/cdn-cgi/trace",
         &claude_defs,
+        &claude_ready,
+        &claude_conn,
     );
-    let gpt = traced_endpoints(
+    let openai_eps_fut = probe_traced_service_endpoints(
         &client,
         &sem,
         "https://chatgpt.com/cdn-cgi/trace",
         &openai_defs,
+        &gpt_ready,
+        &gpt_conn,
     );
     let gemini_eps_fut = join_all(
         gemini_defs
@@ -814,188 +1056,43 @@ pub async fn probe_ai_readiness_with_control(
     let openai_status_fut = fetch_single_status(&client, &status::OPENAI);
 
     let (
-        (mut exit_geo, exit_geo_outcome, exit_geo_reason),
+        (
+            mut exit_geo,
+            exit_geo_outcome,
+            exit_geo_reason,
+            claude_trace,
+            gpt_trace,
+            default_ip,
+            extra_geos_vec,
+            intel_vec,
+        ),
         (direct_exit, direct_geo_outcome, direct_geo_reason),
         mut dual_stack_exit,
         cf_default,
-        (claude_trace, claude_eps),
-        (gpt_trace, openai_eps),
+        claude_eps,
+        openai_eps,
         gemini_eps,
         antigravity_eps,
         claude_status,
         openai_status,
     ) = tokio::join!(
-        geo_fut,
+        trace_and_intel_fut,
         direct_geo_fut,
         dual_stack_fut,
         cf_default_fut,
-        claude,
-        gpt,
+        claude_eps_fut,
+        openai_eps_fut,
         gemini_eps_fut,
         antigravity_eps_fut,
         claude_status_fut,
         openai_status_fut
     );
 
-    let claude_trace = ServiceTrace::new("claude.ai", claude_trace);
-    let gpt_trace = ServiceTrace::new("chatgpt.com", gpt_trace);
-
     let (direct_exit, direct_outcome, direct_reason) = if proxy_port.is_some() {
         (direct_exit, direct_geo_outcome, direct_geo_reason)
     } else {
         (exit_geo.clone(), exit_geo_outcome, exit_geo_reason.clone())
     };
-    let default_ip = exit_geo.as_ref().map(|g| g.ip.clone());
-    let mut extra_ips: Vec<String> = Vec::new();
-    for tr in [&claude_trace.sample, &gpt_trace.sample] {
-        if let Some(ip) = tr.as_ref().map(|t| t.ip.as_str())
-            && default_ip.as_deref() != Some(ip)
-            && !extra_ips.iter().any(|x| x == ip)
-        {
-            extra_ips.push(ip.to_string());
-        }
-    }
-    let geo_requests = join_all(extra_ips.iter().map(|ip| {
-        let geo_c = geo_client.as_ref();
-        async move {
-            let res = match geo_c {
-                Some(c) => fetch_ip_geo_detailed(c, Some(ip)).await,
-                None => (
-                    None,
-                    SourceOutcome::Disabled,
-                    Some("external_intel_disabled".into()),
-                ),
-            };
-            (ip.clone(), res)
-        }
-    }));
-    let mut all_ips: Vec<String> = Vec::new();
-    if control.external_intel_enabled {
-        if let Some(ref ip) = default_ip {
-            all_ips.push(ip.clone());
-        }
-        for ip in &extra_ips {
-            if !all_ips.contains(ip) {
-                all_ips.push(ip.clone());
-            }
-        }
-    }
-
-    // Concurrent multi-source threat intelligence for every unique observed exit IP
-    let intel_requests = join_all(all_ips.iter().map(|ip_s| {
-        let intel_client_ref = intel_client.as_ref();
-        let ipapi_key = keys.ipapi_is_key.clone();
-        let abuse_key = keys.abuseipdb_key.clone();
-        async move {
-            let Some(strict_client) = intel_client_ref else {
-                return (ip_s.clone(), IpThreatBundle::default());
-            };
-            let parsed = IpAddr::from_str(ip_s).ok();
-            let non_public = parsed.is_none_or(|ip| !is_public_routable_ip(ip));
-            if non_public {
-                return (ip_s.clone(), IpThreatBundle::default());
-            }
-
-            let ptr_fut = async {
-                match parsed {
-                    Some(addr) => doh_lookup_ptr_detailed(strict_client, addr).await,
-                    None => (None, SourceOutcome::Unsupported, Some("invalid_ip".into())),
-                }
-            };
-            let dnsbl_fut = async {
-                if !control.deep_intel_enabled {
-                    return Vec::new();
-                }
-                match parsed {
-                    Some(IpAddr::V4(v4)) => check_all_dnsbl(strict_client, v4).await,
-                    _ => Vec::new(),
-                }
-            };
-            let pc_fut = async {
-                if !control.deep_intel_enabled {
-                    return (
-                        None,
-                        SourceOutcome::Disabled,
-                        Some("deferred_to_deep_mode".into()),
-                    );
-                }
-                fetch_proxycheck_detailed(strict_client, ip_s).await
-            };
-            let ipapi_fut = async {
-                match ipapi_key.as_deref().filter(|k| !k.trim().is_empty()) {
-                    Some(k) => fetch_ipapi_is_detailed(strict_client, ip_s, k.trim()).await,
-                    None => (None, SourceOutcome::Disabled, Some("missing_api_key".into())),
-                }
-            };
-            let abuse_fut = async {
-                match abuse_key.as_deref().filter(|k| !k.trim().is_empty()) {
-                    Some(k) => fetch_abuseipdb_detailed(strict_client, ip_s, k.trim()).await,
-                    None => (None, SourceOutcome::Disabled, Some("missing_api_key".into())),
-                }
-            };
-
-            let (
-                (ptr, ptr_outcome, ptr_reason),
-                dnsbl_entries,
-                (proxycheck, proxycheck_outcome, proxycheck_reason),
-                (ipapi_is, ipapi_outcome, ipapi_reason),
-                (abuseipdb_confidence, abuseipdb_outcome, abuseipdb_reason),
-            ) = tokio::join!(ptr_fut, dnsbl_fut, pc_fut, ipapi_fut, abuse_fut);
-
-            let dnsbl_total = crate::intel::answered(&dnsbl_entries);
-            let dnsbl_queried = dnsbl_entries.len();
-            let dnsbl_hits = dnsbl_entries.iter().filter(|d| d.listed).count();
-            let tor_entry = dnsbl_entries
-                .iter()
-                .find(|d| d.zone == crate::intel::TOR_EXIT_DNSBL_ZONE);
-            let dnsbl_tor_answered = tor_entry.is_some_and(|e| e.error.is_none());
-            let dnsbl_tor_hit = tor_entry.is_some_and(|e| e.listed);
-            let tor_exit = dnsbl_tor_hit
-                || ipapi_is.as_ref().and_then(|x| x.is_tor) == Some(true);
-            let (dnsbl_outcome, dnsbl_reason) = if !control.deep_intel_enabled {
-                (
-                    SourceOutcome::Disabled,
-                    Some("deferred_to_deep_mode".into()),
-                )
-            } else if matches!(parsed, Some(IpAddr::V6(_))) {
-                (SourceOutcome::Unsupported, Some("ipv6_unsupported".into()))
-            } else if dnsbl_total == 0 {
-                (SourceOutcome::Failed, Some("all_dnsbl_failed".into()))
-            } else if dnsbl_hits > 0 {
-                (SourceOutcome::Value, None)
-            } else {
-                (SourceOutcome::ExplicitNegative, None)
-            };
-
-            (
-                ip_s.clone(),
-                IpThreatBundle {
-                    ptr,
-                    ptr_outcome,
-                    ptr_reason,
-                    dnsbl_hits,
-                    dnsbl_total,
-                    dnsbl_queried,
-                    dnsbl_outcome,
-                    dnsbl_reason,
-                    dnsbl_tor_answered,
-                    dnsbl_tor_hit,
-                    tor_exit,
-                    proxycheck,
-                    proxycheck_outcome,
-                    proxycheck_reason,
-                    ipapi_is,
-                    ipapi_outcome,
-                    ipapi_reason,
-                    abuseipdb_confidence,
-                    abuseipdb_outcome,
-                    abuseipdb_reason,
-                },
-            )
-        }
-    }));
-    // Both sets depend on exit addresses, neither depends on the other's results.
-    let (extra_geos_vec, intel_vec) = tokio::join!(geo_requests, intel_requests);
 
     let mut extra_geos: HashMap<String, IpGeoSummary> = HashMap::new();
     let mut extra_geo_status: HashMap<String, (SourceOutcome, Option<String>)> = HashMap::new();
@@ -2202,7 +2299,16 @@ async fn probe_ai_endpoint_since(
                     && resp.url().path().trim_end_matches('/') == "/login";
                 timing.same_trace_connection = trace_connection
                     .zip(timing::connection(&resp))
-                    .map(|(trace, actual)| trace == actual);
+                    .and_then(|(trace, actual)| {
+                        let same = trace == actual;
+                        // If a redirect opened a new connection, landing back on the pooled
+                        // trace socket cannot prove hop 1 shared that socket (I94).
+                        if same && timing.redirected && timing.connection_ms.is_some() {
+                            None
+                        } else {
+                            Some(same)
+                        }
+                    });
                 let status_u16 = resp.status().as_u16();
                 let cf_mitigated = resp
                     .headers()

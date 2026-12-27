@@ -106,32 +106,10 @@ impl Orchestrator {
         // Read the controller only for a prospective speed-only change, never
         // delay failover or manual selection behind this snapshot.
         let speed_only = matches!(delays.get(&before.current), Some(Some(_)));
-        let check_session = if speed_only {
-            let data = self.data.read().await;
-            let (serving, _) = data.automatic_global(epoch)?;
-            if serving.controller_id() != client.controller_id() {
-                return None;
-            }
-            data.state.settings.ai_core_stability
-        } else {
-            false
-        };
-        if check_session {
-            let snapshot =
-                tokio::time::timeout(Duration::from_millis(500), client.get_connections())
-                    .await
-                    .ok()?
-                    .ok()?;
-            if snapshot
-                .connections
-                .iter()
-                .any(|c| before.carries_claude(c))
-            {
-                return None;
-            }
-        }
+        let check_session = speed_only && self.data.read().await.state.settings.ai_core_stability;
         let _op = if check_session {
-            // Discard the snapshot instead of queueing it behind a manual action.
+            // Discard a prospective speed-only switch instead of queueing it
+            // behind a manual action or wasting a controller snapshot.
             self.op_lock.try_lock().ok()?
         } else {
             self.op_lock.lock().await
@@ -146,7 +124,21 @@ impl Orchestrator {
         if serving.controller_id() != client.controller_id() {
             return None;
         }
-        if &auto_state(client, &paths.layout).await? != before {
+        // Read live selector state and active connections concurrently under op_lock
+        // to eliminate a sequential loopback RTT and close the TOCTOU gap (I100).
+        if check_session {
+            let (live, connections) = tokio::join!(
+                auto_state(client, &paths.layout),
+                tokio::time::timeout(Duration::from_millis(500), client.get_connections())
+            );
+            if &live? != before {
+                return None;
+            }
+            let snapshot = connections.ok()?.ok()?;
+            if snapshot.connections.iter().any(|c| before.carries_claude(c)) {
+                return None;
+            }
+        } else if &auto_state(client, &paths.layout).await? != before {
             return None;
         }
         #[cfg(target_os = "macos")]

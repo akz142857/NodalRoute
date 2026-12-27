@@ -55,8 +55,16 @@ def observe(port):
             trace = page.goto(TRACE, wait_until="commit", timeout=15000)
             if not trace or trace.status != 200 or trace.url != TRACE or trace.header_value("cf-mitigated"):
                 raise SystemExit("Browser exit check unavailable. Comparison stopped.")
-            addresses = [line[3:] for line in trace.text().splitlines() if line.startswith("ip=")]
-            if len(addresses) != 1 or not ipaddress.ip_address(addresses[0]).is_global:
+            trace_body = trace.text()
+            if len(trace_body) >= 8192:
+                raise SystemExit("Unexpected trace size. Comparison stopped.")
+            fields = [line.split("=", 1) for line in trace_body.splitlines() if "=" in line]
+            hosts = [v for k, v in fields if k == "h"]
+            addresses = [v for k, v in fields if k == "ip"]
+            if hosts != ["claude.ai"] or len(addresses) != 1:
+                raise SystemExit("Ambiguous exit. Comparison stopped.")
+            parsed_ip = ipaddress.ip_address(addresses[0])
+            if not parsed_ip.is_global or parsed_ip.is_multicast:
                 raise SystemExit("Ambiguous exit. Comparison stopped.")
             home = page.goto(HOME, wait_until="commit", timeout=15000)
             if not home:

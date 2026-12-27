@@ -1492,7 +1492,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                 <div className="rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-surface)]/75 p-3">
                   <div className="flex items-center justify-between">
                     <span className="font-semibold">
-                      {tr("TLS 证书审计：")}{tlsReport.host}:{tlsReport.port}
+                      {tr("TLS 证书审计：")}{scrubIpAddresses(tlsReport.host, hideIp)}:{tlsReport.port}
                     </span>
                     <span
                       className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
@@ -1523,7 +1523,7 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
               {traceReport && (
                 <div className="rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-surface)]/75 p-3">
                   <div className="mb-2 flex items-center justify-between">
-                    <span className="font-semibold">{tr("Traceroute 路由路径：")}{traceReport.target}</span>
+                    <span className="font-semibold">{tr("Traceroute 路由路径：")}{scrubIpAddresses(traceReport.target, hideIp)}</span>
                     <span className="mono text-[10.5px] text-[var(--ds-text-secondary)]">
                       {tr("共 ")}{new Set(traceReport.hops.map(h => h.hop)).size}{tr(" 跳")}
                     </span>

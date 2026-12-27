@@ -206,6 +206,7 @@ def console():
 def console_flows(pid, addresses):
     # Restrict the kernel query to the public target. Never return endpoints,
     # command lines, byte contents or identifiers outside the sampler.
+    require(len(addresses) >= 1)
     targets = " or ".join(f"dst {addr}" for addr in addresses)
     output = command("ss", "-Hntiep", "state", "established", "(", *targets.split(),
                      ")", "and", "dport", "=", ":443")

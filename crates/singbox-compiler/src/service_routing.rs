@@ -740,12 +740,16 @@ pub fn classify_source_update(
 
 /// Keep main-profile and borrowed service outbounds on the same transport defaults.
 pub fn apply_safe_transport_options(ob: &mut Value, settings: &AppSettings) {
-    // sing-box rejects TFO with an explicit network strategy or interface type.
-    // Preserve the source's path selection and any explicit dialer options.
+    // sing-box rejects TFO with explicit dialer network selection options, and
+    // QUIC/UDP-only transports do not use TCP Fast Open (I101).
     if !settings.tcp_fast_open
         || !ob["network_strategy"].is_null()
         || !ob["network_type"].is_null()
+        || !ob["fallback_network_type"].is_null()
+        || !ob["fallback_delay"].is_null()
         || ob["transport"]["type"] == "quic"
+        || ob["quic"] == true
+        || ob["network"] == "udp"
     {
         return;
     }

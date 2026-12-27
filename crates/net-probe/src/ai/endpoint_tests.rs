@@ -1132,5 +1132,58 @@ async fn web_navigation_retains_login_challenge_and_only_exports_status() {
             .unwrap()
             .contains("synthetic")
     );
+    // I95: stage timings must always stay monotonic within wall-clock headers_ms.
+    if let Some(conn) = timing.connection_ms {
+        assert!(conn <= timing.headers_ms);
+        if let Some(dns) = timing.dns_ms {
+            assert!(dns <= conn);
+        }
+    }
+    task.abort();
+}
+
+#[tokio::test]
+async fn i94_redirect_with_new_connection_never_claims_shared_trace_socket() {
+    let (base, _counts, task) = fixture(false).await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .connector_layer(timing::Measure::default())
+        .redirect(reqwest::redirect::Policy::custom(|a| {
+            timing::followed(a.status());
+            a.follow()
+        }))
+        .build()
+        .unwrap();
+    let sem = Arc::new(Semaphore::new(1));
+    // First probe establishes a socket and redirects; pass the SAME socket that
+    // the redirect target lands on as a synthetic trace_connection and verify
+    // that because a new connection was opened during a redirected request,
+    // same_trace_connection cannot falsely claim Some(true).
+    let trace_info = fetch_cf_trace_once(&client, &format!("{base}/cdn-cgi/trace"))
+        .await
+        .unwrap();
+    let trace_conn = trace_info.connection.unwrap();
+    let fresh_client = reqwest::Client::builder()
+        .no_proxy()
+        .connector_layer(timing::Measure::default())
+        .redirect(reqwest::redirect::Policy::custom(|a| {
+            timing::followed(a.status());
+            a.follow()
+        }))
+        .build()
+        .unwrap();
+    let res = probe_ai_endpoint_since(
+        &fresh_client,
+        &sem,
+        "Web",
+        &format!("{base}/home"),
+        EndpointRequest::ClaudeWeb,
+        Instant::now(),
+        Some(trace_conn),
+    )
+    .await;
+    let timing = res.timing.as_ref().unwrap();
+    assert!(timing.redirected && timing.connection_ms.is_some());
+    assert_ne!(timing.same_trace_connection, Some(true));
     task.abort();
 }

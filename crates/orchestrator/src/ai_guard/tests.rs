@@ -1437,3 +1437,101 @@ fn challenge_rates_are_per_endpoint_and_expire_across_gaps() {
     assert_eq!(after_gap.samples, 1);
     assert_eq!(after_gap.endpoints[1].challenges, 0);
 }
+
+#[test]
+fn i98_per_service_trend_windows_isolate_services_and_cap_each_at_twelve() {
+    let mut window = trends::Window::default();
+    let mut report = crate::evaluation::tests::report();
+    report.services.truncate(2);
+    for (idx, host) in ["chatgpt.com", "claude.ai"].into_iter().enumerate() {
+        report.services[idx].exit_trace = Some(core_model::ServiceExitTrace {
+            host: host.into(),
+            checked_at: report.generated_at.clone(),
+            country_code: None,
+            address_family: None,
+            error: None,
+        });
+    }
+    let base = Utc::now();
+    // Record 5 rounds for both services, then 15 more rounds with only service 0
+    // (keeping service 1 in `samples` as an observed service so its existing
+    // rounds remain valid within HORIZON while service 0 exceeds LIMIT=12).
+    for step in 0..5 {
+        let now = base + chrono::Duration::seconds(step * 10);
+        let s = samples(&report, None);
+        let t = window.record(&report, None, &s, &[], now);
+        assert_eq!(t.len(), 2);
+        assert_eq!(t[0].samples, (step + 1) as usize);
+        assert_eq!(t[1].samples, (step + 1) as usize);
+    }
+    let mut only_a = report.clone();
+    only_a.services.truncate(1);
+    let both_samples = samples(&report, None);
+    for step in 5..25 {
+        let now = base + chrono::Duration::seconds(step * 10);
+        let t = window.record(&only_a, None, &both_samples, &[], now);
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].samples, (step + 1).min(12) as usize);
+    }
+    // Service 0 stayed capped at 12 and NEVER evicted service 1's 5 earlier rounds.
+    let final_trends = window.record(
+        &report,
+        None,
+        &both_samples,
+        &[],
+        base + chrono::Duration::seconds(260),
+    );
+    assert_eq!(final_trends[0].samples, 12);
+    assert_eq!(final_trends[1].samples, 6);
+}
+
+#[test]
+fn i99_comparison_is_order_invariant_and_rejects_same_instant_conflicts() {
+    let path = fake_path();
+    let mut report = crate::evaluation::tests::report();
+    report.services.truncate(1);
+    let now = Utc::now();
+    let mk = |age: i64, p95: u64, phase: &str| {
+        let mut h = history(&path, age);
+        h.timestamp = (now - chrono::Duration::seconds(age)).to_rfc3339();
+        h.samples[0].p95_ms = Some(p95);
+        h.samples[0].phase = phase.into();
+        h
+    };
+    let mut current = sample("openai", "challenge");
+    current.p95_ms = Some(950);
+
+    // Out-of-order history must still find B with worst p95 = 720 ms.
+    let reversed = [mk(60, 680, "http"), mk(180, 720, "http"), mk(120, 700, "http")];
+    let res = trends::Window::default().record(
+        &report,
+        Some(&path),
+        std::slice::from_ref(&current),
+        &reversed,
+        now,
+    )[0]
+    .comparison
+    .clone();
+    let found = res.expect("out-of-order valid history must still produce comparison");
+    assert_eq!(found.node, "B");
+    assert_eq!(found.p95_ms, 720);
+    assert_eq!(found.samples, 3);
+
+    // Conflicting observations at the exact same timestamp must disqualify B.
+    let conflicted = [
+        mk(60, 680, "http"),
+        mk(60, 700, "http"),
+        mk(120, 700, "http"),
+        mk(180, 720, "http"),
+    ];
+    let rejected = trends::Window::default().record(
+        &report,
+        Some(&path),
+        std::slice::from_ref(&current),
+        &conflicted,
+        now,
+    )[0]
+    .comparison
+    .clone();
+    assert!(rejected.is_none());
+}

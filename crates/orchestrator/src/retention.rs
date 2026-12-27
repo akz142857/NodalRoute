@@ -296,16 +296,21 @@ pub(super) fn stage(
     sink: Sink,
     plan: Option<&mut super::exit_protection::Plan>,
     egress: Option<&super::tailscale_egress::Egress>,
+    seed_rules: bool,
 ) -> RouteResult<tempfile::NamedTempFile> {
     let tun = matches!(sink, Sink::Inherit) && plan.is_some();
     let overlay = plan.filter(|p| {
         p.live_path.is_some() || p.policy.mode != super::exit_protection::Mode::Notify
             || super::exit_protection::Plan::needs_mode_registration(&compiled.compiled_json)
     });
-    if !tun && overlay.is_none() && egress.is_none() && !has_output(&compiled.compiled_json) {
+    let seeds = seed_rules && compiled.compiled_json.pointer("/route/rule_set").is_some();
+    if !seeds && !tun && overlay.is_none() && egress.is_none() && !has_output(&compiled.compiled_json) {
         return vault::stage_json(dir, compiled.compiled_pretty.as_bytes());
     }
     let mut doc = compiled.compiled_json.clone();
+    if seeds {
+        super::rule_seeds::install(dir, &mut doc)?;
+    }
     if let Some(egress) = egress {
         egress.apply(&mut doc);
     }

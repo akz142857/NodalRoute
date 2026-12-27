@@ -24,7 +24,7 @@ fn valid_sample(host: &str) -> bool {
         })
 }
 
-async fn probe(
+pub(crate) async fn probe(
     port: u16,
     password: &str,
     host: &str,

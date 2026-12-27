@@ -22,6 +22,7 @@ fn desktop_as(dir: &tempfile::TempDir, label: &str) -> impl Fn(&str, Value) -> R
         .invoke_handler(guarded(tauri::generate_handler![
             get_snapshot,
             import_profile_text,
+            copy_subscription_url,
             save_profile_raw,
             exit_protection,
             set_exit_protection,
@@ -80,6 +81,7 @@ fn tray_popover_reaches_only_its_allowlisted_commands() {
     let tray = desktop_as(&dir, tray::TRAY_POPOVER_LABEL);
     assert!(tray("get_snapshot", json!({})).is_ok());
     for (cmd, args) in [
+        ("copy_subscription_url", json!({"profileId":"p0"})),
         ("get_traffic_stats", json!({})),
         ("get_traffic_app_detail", json!({"target":{"kind":"system"}})),
         ("reset_traffic_stats", json!({})),
@@ -98,6 +100,14 @@ fn tray_popover_reaches_only_its_allowlisted_commands() {
     let other = desktop_as(&dir, "injected");
     assert_eq!(other("get_snapshot", json!({})).unwrap_err()["stage"], "Permission");
     assert!(desktop(&dir)("get_traffic_stats", json!({})).is_ok());
+}
+
+#[test]
+fn clipboard_rejects_unknown_subscription() {
+    let dir = tempfile::tempdir().unwrap();
+    let invoke = desktop(&dir);
+    let err = invoke("copy_subscription_url", json!({"profileId": "missing"})).unwrap_err();
+    assert_eq!(err["stage"], "ParseSource");
 }
 
 #[test]

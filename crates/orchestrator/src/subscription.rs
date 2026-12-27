@@ -87,6 +87,45 @@ fn invalid(reason: impl Into<String>) -> RouteError {
     RouteError::new(FailureStage::SubscriptionFetch, reason)
 }
 
+impl super::Orchestrator {
+    /// Only the native clipboard writer receives the private value. Never forward
+    /// clipboard helper output, private storage details or the URL over IPC.
+    pub async fn copy_subscription_url(
+        &self,
+        id: String,
+        write: impl FnOnce(&str) -> Result<(), String> + Send + 'static,
+    ) -> RouteResult<()> {
+        let data = self.data.clone();
+        let unavailable = || {
+            RouteError::new(
+                FailureStage::KeychainIo,
+                "无法读取订阅链接，请检查凭据访问权限或重新填写链接。",
+            )
+        };
+        tokio::task::spawn_blocking(move || {
+            let url = {
+                let g = data.blocking_read();
+                if !g.profile(&id)?.has_remote_url {
+                    return Err(invalid("此配置没有远程订阅。"));
+                }
+                sync_backup::load_secret(&g.paths.root, &format!("sub-url-{id}"))
+                    .ok()
+                    .flatten()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(unavailable)?
+            };
+            write(&url).map_err(|_| {
+                RouteError::new(
+                    FailureStage::StorageIo,
+                    "无法写入剪贴板，请检查权限后重新复制。",
+                )
+            })
+        })
+        .await
+        .map_err(|_| unavailable())?
+    }
+}
+
 pub(super) fn normalize(input: &str) -> RouteResult<String> {
     if input.len() > 65536 || input.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(invalid("Invalid subscription link"));

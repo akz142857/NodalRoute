@@ -175,6 +175,7 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         let mut child = Command::new("/usr/bin/pbcopy")
+            .env("LC_ALL", "en_US.UTF-8")
             .stdin(Stdio::piped())
             .spawn()
             .map_err(|e| format!("Failed launching pbcopy: {e}"))?;
@@ -201,8 +202,10 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
             .spawn()
             .map_err(|e| format!("Failed launching clip: {e}"))?;
         if let Some(mut stdin) = child.stdin.take() {
+            // clip.exe otherwise interprets UTF-8 URLs using the console code page.
+            let utf16: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
             stdin
-                .write_all(text.as_bytes())
+                .write_all(&utf16)
                 .map_err(|e| format!("Failed writing clipboard: {e}"))?;
         }
         let status = child

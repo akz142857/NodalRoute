@@ -532,7 +532,7 @@ pub(crate) fn ensure_tun_launch_compatible(data: &OrchestratorData) -> RouteResu
     ensure_overrides_compatible(data, &data.state.overrides)?;
     if let Some(kernel_id) = data.state.active_kernel_id.as_deref()
         && let Some(kernel) = data.state.kernels.iter().find(|k| k.id == kernel_id)
-        && !super::lan_dns::supported(&kernel.version)
+        && !super::kernels::supports_1_14(&kernel.version)
     {
         return Err(RouteError::new(
             FailureStage::TunStart,

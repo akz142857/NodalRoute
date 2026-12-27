@@ -6,7 +6,7 @@ use serde_json::json;
 use std::time::Duration;
 use uuid::Uuid;
 
-mod probe;
+pub(super) mod probe;
 #[cfg(test)]
 mod tests;
 
@@ -109,6 +109,18 @@ fn revision_path(paths: &VaultPaths, id: &str, sha: &str) -> RouteResult<PathBuf
 }
 
 fn read_verified(path: &Path, rev: &Revision) -> RouteResult<Vec<u8>> {
+    let bytes = read_rule(path, rev.bytes)?;
+    if digest(&bytes) != rev.sha256 {
+        return Err(error(CORRUPT));
+    }
+    Ok(bytes)
+}
+
+pub(super) fn matches_file(path: &Path, expected: &[u8]) -> bool {
+    read_rule(path, expected.len()).is_ok_and(|bytes| bytes == expected)
+}
+
+fn read_rule(path: &Path, size: usize) -> RouteResult<Vec<u8>> {
     use std::io::Read;
     // Validate the opened descriptor, not a previous pathname lookup. A FIFO
     // must not stall a worker and a concurrent append must not escape the cap.
@@ -126,14 +138,14 @@ fn read_verified(path: &Path, rev: &Revision) -> RouteResult<Vec<u8>> {
     let file = options.read(true).open(path)
         .map_err(|_| error(CORRUPT))?;
     let metadata = file.metadata().map_err(|_| error(CORRUPT))?;
-    if vault::unsafe_link(&metadata) || !metadata.is_file() || metadata.len() != rev.bytes as u64 || rev.bytes > MAX_BYTES {
+    if vault::unsafe_link(&metadata) || !metadata.is_file() || metadata.len() != size as u64 || size > MAX_BYTES {
         return Err(error(CORRUPT));
     }
-    let mut bytes = Vec::with_capacity(rev.bytes);
-    file.take(rev.bytes as u64 + 1)
+    let mut bytes = Vec::with_capacity(size);
+    file.take(size as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| error(CORRUPT))?;
-    if bytes.len() != rev.bytes || digest(&bytes) != rev.sha256 {
+    if bytes.len() != size {
         return Err(error(CORRUPT));
     }
     Ok(bytes)

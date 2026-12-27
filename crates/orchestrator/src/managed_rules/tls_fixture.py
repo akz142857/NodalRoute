@@ -41,7 +41,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     time.sleep(.25)
                 body = (Path("nodes").read_bytes() if ua == "Shadowrocket/2070"
                         else b"proxies: [{name: normal, type: socks5, server: localhost, port: 9000}]")
+                if ua != "Shadowrocket/2070" and Path("ordinary").exists():
+                    body = Path("ordinary").read_bytes()
                 self.send_response(200)
+                if Path("usage").exists():
+                    self.send_header("Subscription-Userinfo", Path("usage").read_text().strip())
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)

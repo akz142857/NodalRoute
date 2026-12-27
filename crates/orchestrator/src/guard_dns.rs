@@ -151,33 +151,82 @@ fn clone_guarded_server(
     via
 }
 
-// Keep each rule at its existing priority. An earlier reject, hosts response,
-// MagicDNS or private split zone must never fall through to public DNS.
-fn wrap_rule(rule: &Value, guard: Value, server_override: Option<&str>) -> Value {
-    let mut test = rule.clone();
+// Action options belong to the outer rule, never a logical sub-rule.
+fn take_action(test: &mut Value) -> Value {
     let fields = test.as_object_mut().unwrap();
     let mut action = json!({});
-    if let Some(tag) = server_override {
-        fields.remove("server");
-        action["server"] = json!(tag);
-    } else if let Some(server) = fields.remove("server") {
-        action["server"] = server;
-    }
     for key in [
         "action",
+        "server",
         "tag",
         "strategy",
         "disable_cache",
+        "disable_optimistic_cache",
         "rewrite_ttl",
         "client_subnet",
+        "remove_client_subnet",
         "timeout",
+        "speculative",
+        "race",
+        "method",
+        "no_drop",
+        "rcode",
+        "answer",
+        "ns",
+        "extra",
     ] {
         if let Some(v) = fields.remove(key) {
             action[key] = v;
         }
     }
+    action
+}
+
+// Reserve references too: a generated tag must never make a dangling
+// subscription reference silently bind to a protected answer.
+fn reserve_tags<'a>(rules: &'a [Value], reserved: &mut HashSet<&'a str>) {
+    for rule in rules {
+        reserved.extend(rule["tag"].as_str());
+        reserved.extend(rule["match_response"].as_str());
+        if let Some(children) = rule["rules"].as_array() {
+            reserve_tags(children, reserved);
+        }
+    }
+}
+
+// A named evaluate has one slot per path. Only one is populated per query.
+// Keep the whole predicate (including negation) and execute its action once.
+fn expand_matches(rule: &mut Value, aliases: &HashMap<String, String>) {
+    if let Some(children) = rule.get_mut("rules").and_then(Value::as_array_mut) {
+        for child in children {
+            expand_matches(child, aliases);
+        }
+    }
+    let Some(alias) = rule["match_response"].as_str().and_then(|t| aliases.get(t)) else {
+        return;
+    };
+    let mut action = take_action(rule);
+    if let Some(invert) = rule.as_object_mut().unwrap().remove("invert") {
+        action["invert"] = invert;
+    }
+    let mut protected = rule.clone();
+    protected["match_response"] = json!(alias);
+    action["type"] = json!("logical");
+    action["mode"] = json!("or");
+    action["rules"] = json!([protected, rule]);
+    *rule = action;
+}
+
+// Keep each rule at its existing priority. An earlier reject, hosts response,
+// MagicDNS or private split zone must never fall through to public DNS.
+fn wrap_rule(rule: &Value, guard: Value, server_override: Option<&str>) -> Value {
+    let mut test = rule.clone();
+    let mut action = take_action(&mut test);
+    if let Some(tag) = server_override {
+        action["server"] = json!(tag);
+    }
     let mut checks = vec![guard];
-    if !fields.is_empty() {
+    if !test.as_object().unwrap().is_empty() {
         checks.push(test);
     }
     action["type"] = json!("logical");
@@ -265,26 +314,67 @@ pub(super) fn install(doc: &mut Value, file: &Path, limit_doh: bool) -> RouteRes
         }
         out.push(test);
     }
-    for rule in doc["dns"]["rules"].as_array().into_iter().flatten() {
+    let rules = doc["dns"]["rules"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut reserved = HashSet::new();
+    reserve_tags(rules, &mut reserved);
+    let mut aliases = HashMap::new();
+    let mut next = 0;
+    for original in rules {
+        let mut rule = original.clone();
+        // sing-box returns a named response only for a top-level match_response.
+        // A logical wrapper here would return the last anonymous LAN response.
+        if rule["action"] == "respond"
+            && let Some(alias) = rule["match_response"].as_str().and_then(|t| aliases.get(t))
+        {
+            // A missing slot matches an inverted predicate and cannot be returned.
+            if rule["invert"] == true {
+                return Err(unavailable());
+            }
+            let mut protected = rule.clone();
+            protected["match_response"] = json!(alias);
+            out.push(protected);
+            out.push(rule);
+            continue;
+        }
+        if !aliases.is_empty() {
+            expand_matches(&mut rule, &aliases);
+        }
         let action = rule["action"].as_str();
         if matches!(action, None | Some("route" | "evaluate"))
             && let Some(tag) = rule["server"].as_str().and_then(|name| targets.get(name))
         {
-            let guarded = wrap_rule(rule, json!({"rule_set": SET}), Some(tag));
+            let mut guarded = wrap_rule(&rule, json!({"rule_set": SET}), Some(tag));
+            if action == Some("evaluate")
+                && let Some(name) = rule["tag"].as_str().filter(|t| !t.is_empty())
+            {
+                // The kernel requires globally unique tags even for exclusive branches.
+                let alias = loop {
+                    let candidate = format!("{SET}-eval-{next}");
+                    next += 1;
+                    if !reserved.contains(candidate.as_str()) {
+                        break candidate;
+                    }
+                };
+                guarded["tag"] = json!(alias);
+                aliases.insert(name.to_owned(), alias);
+            }
             out.push(guarded_action(guarded, tag));
             if action == Some("evaluate") {
                 // Evaluate is non-terminal: gate the original rule on the
                 // inverse of SET so protected sessions never double-evaluate
                 // or dial the unguarded upstream.
                 out.push(wrap_rule(
-                    rule,
+                    &rule,
                     json!({"rule_set": SET, "invert": true}),
                     None,
                 ));
                 continue;
             }
         }
-        out.push(rule.clone());
+        out.push(rule);
     }
     if let Some(tag) = default.and_then(|s| targets.get(s)) {
         out.push(guarded_action(json!({"rule_set":SET,"server":tag}), tag));
@@ -493,10 +583,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = path(dir.path(), "lan");
         let mut doc = profile();
-        doc["dns"]["servers"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"tag":"nr-lan-system","type":"udp","server":"192.168.1.1","server_port":53}));
+        doc["dns"]["servers"].as_array_mut().unwrap().push(
+            json!({"tag":"nr-lan-system","type":"udp","server":"192.168.1.1","server_port":53}),
+        );
         doc["dns"]["rules"].as_array_mut().unwrap().push(json!({
             "type": "logical",
             "mode": "and",
@@ -507,11 +596,10 @@ mod tests {
         }));
         assert!(install(&mut doc, &file, true).unwrap());
         let rules = doc["dns"]["rules"].as_array().unwrap();
-        let evals: Vec<_> = rules
-            .iter()
-            .filter(|r| r["action"] == "evaluate" && r["tag"] == "nr-lan-upstream")
-            .collect();
+        let evals: Vec<_> = rules.iter().filter(|r| r["action"] == "evaluate").collect();
         assert_eq!(evals.len(), 2);
+        assert_eq!(evals[0]["tag"], "nr-protected-dns-eval-0");
+        assert_eq!(evals[1]["tag"], "nr-lan-upstream");
         assert_eq!(evals[0]["timeout"], "5s");
         assert!(evals[1].get("timeout").is_none());
         // First evaluate routes through the guarded GLOBAL server when SET is active.
@@ -525,6 +613,133 @@ mod tests {
             json!({"rule_set": SET, "invert": true})
         );
         assert!(evals[1]["rules"][1].get("tag").is_none());
+    }
+
+    #[test]
+    fn compiled_tun_lan_dns_has_distinct_reachable_response_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut raw = profile();
+        raw["outbounds"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"direct","tag":"direct"}));
+        raw["route"]["final"] = json!("proxy");
+        raw["route"]["default_domain_resolver"] = json!("local-dns");
+        let runtime = RuntimeInjection {
+            mixed_port: 17890,
+            allow_lan: false,
+            clash_api_addr: "127.0.0.1:19090".into(),
+            clash_api_secret: "fixture".into(),
+            cache_file_path: None,
+            enable_tun: true,
+            lan_dns: Some(singbox_compiler::LanDns::Underlay(
+                "10.0.0.53:53".parse().unwrap(),
+            )),
+            tun_stack: "mixed".into(),
+            routing_mode: RoutingMode::Rule,
+        };
+        let mut doc = singbox_compiler::compile_profile(
+            "test",
+            &raw.to_string(),
+            SourceKind::SingBoxJson,
+            &[],
+            &AppSettings::default(),
+            Some(&runtime),
+            None,
+        )
+        .unwrap()
+        .compiled_json;
+        assert!(tun_provider::dns::supports_default_dns(&doc));
+        let file = path(dir.path(), "test");
+        assert!(install(&mut doc, &file, true).unwrap());
+        tun_provider::dns::install_probe(&mut doc);
+        let rules = doc["dns"]["rules"].as_array().unwrap();
+        let mut tags = HashSet::new();
+        for rule in rules.iter().filter(|r| r["action"] == "evaluate") {
+            if let Some(tag) = rule["tag"].as_str() {
+                assert!(tags.insert(tag));
+            }
+        }
+        assert_eq!(tags.len(), 2);
+        assert!(tags.contains("nr-lan-upstream"));
+        for tag in tags {
+            assert_eq!(
+                rules
+                    .iter()
+                    .filter(|r| r["action"] == "respond" && r["match_response"] == tag)
+                    .count(),
+                2
+            );
+            assert!(rules.iter().any(|r| r["server"] == "nr-lan-system"
+                && r.to_string().contains("NXDOMAIN")
+                && r.to_string().contains(tag)));
+        }
+        if let Ok(bin) = std::env::var("NODAL_ROUTE_TEST_SING_BOX") {
+            let config = dir.path().join("tun.json");
+            vault::save_json_atomic(&config, &doc).unwrap();
+            assert!(
+                std::process::Command::new(bin)
+                    .args(["check", "-c"])
+                    .arg(config)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+    }
+
+    #[test]
+    fn named_responses_respect_reserved_tags_and_nested_negation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut doc = profile();
+        doc["dns"]["rules"] = json!([
+            {"action":"evaluate","server":"remote-dns","tag":"first","disable_optimistic_cache":true},
+            {"type":"logical","mode":"and","rules":[
+                {"match_response":"first","response_rcode":"NXDOMAIN","invert":true}
+            ],"action":"evaluate","server":"office","tag":"nr-protected-dns-eval-0"},
+            {"match_response":"nr-protected-dns-eval-0","action":"respond"},
+            {"match_response":"first","action":"respond"}
+        ]);
+        install(&mut doc, &path(dir.path(), "test"), true).unwrap();
+        let rules = &doc["dns"]["rules"];
+        assert_eq!(rules[2]["disable_optimistic_cache"], true);
+        assert_eq!(rules[2]["tag"], "nr-protected-dns-eval-1");
+        assert_eq!(rules[3]["tag"], "first");
+        assert_eq!(
+            rules[4]["rules"][0],
+            json!({
+                "type":"logical","mode":"or","invert":true,"rules":[
+                    {"match_response":"nr-protected-dns-eval-1","response_rcode":"NXDOMAIN"},
+                    {"match_response":"first","response_rcode":"NXDOMAIN"}
+                ]
+            })
+        );
+        assert_eq!(rules[5]["match_response"], "nr-protected-dns-eval-0");
+        assert_eq!(rules[6]["match_response"], rules[2]["tag"]);
+        assert_eq!(rules[7]["match_response"], rules[3]["tag"]);
+    }
+
+    #[test]
+    fn generated_tags_do_not_claim_undefined_references_or_return_missing_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut doc = profile();
+        doc["dns"]["rules"] = json!([
+            {"action":"evaluate","server":"remote-dns","tag":"first"},
+            {"type":"logical","mode":"and","rules":[{"match_response":"nr-protected-dns-eval-0"}],"action":"reject"}
+        ]);
+        install(&mut doc, &path(dir.path(), "test"), false).unwrap();
+        assert_eq!(doc["dns"]["rules"][2]["tag"], "nr-protected-dns-eval-1");
+
+        let mut inverted = profile();
+        inverted["dns"]["rules"] = json!([
+            {"action":"evaluate","server":"remote-dns","tag":"first"},
+            {"match_response":"first","invert":true,"action":"respond"}
+        ]);
+        let before = inverted.clone();
+        let file = path(dir.path(), "inverted");
+        assert!(install(&mut inverted, &file, false).is_err());
+        assert_eq!(before, inverted);
+        assert!(!file.exists());
     }
 
     #[test]
@@ -577,7 +792,10 @@ mod tests {
         assert_eq!(servers[7]["detour"], "GLOBAL");
         assert_eq!(servers[7]["domain_resolver"], "nr-protected-dns-0");
         let rules = doc["dns"]["rules"].as_array().unwrap();
-        assert_eq!(rules.last().unwrap(), &json!({"rule_set": SET, "server": "nr-protected-dns-2"}));
+        assert_eq!(
+            rules.last().unwrap(),
+            &json!({"rule_set": SET, "server": "nr-protected-dns-2"})
+        );
     }
 
     #[test]
@@ -596,6 +814,17 @@ mod tests {
             .port();
         doc["inbounds"] = json!([{"type":"direct","network":"tcp","listen":"127.0.0.1","listen_port":port,
             "override_address":"127.0.0.1","override_port":53}]);
+        // Same named evaluation and response as LAN discovery in TUN mode.
+        // A distinct fallback makes an unmatched response observable.
+        doc["log"] = json!({"level":"error"});
+        doc["dns"]["rules"].as_array_mut().unwrap().extend([
+            json!({"domain":"example.org","action":"evaluate","server":"remote-dns","tag":"nr-lan-upstream"}),
+            json!({"match_response":"nr-lan-upstream","ip_cidr":["0.0.0.0/0","::/0"],"action":"respond"}),
+            json!({"domain":"example.org","server":"office"}),
+            json!({"domain":"lookup.invalid","action":"evaluate","server":"remote-dns","tag":"lookup"}),
+            json!({"type":"logical","mode":"and","rules":[{"domain":"lookup.invalid"},
+                {"match_response":"lookup","response_rcode":"NOERROR"}],"server":"office"}),
+        ]);
         install(&mut doc, &file, true).unwrap();
         vault::save_json_atomic(&config, &doc).unwrap();
         assert!(
@@ -616,7 +845,7 @@ mod tests {
         {
             let ip = format!("192.0.2.{}", i + 10);
             *s = json!({"type":"hosts","tag":s["tag"],"predefined":{
-                "service.cn":ip,"host.office.cn":ip,"node.ts.net":ip,"example.org":ip}});
+                "service.cn":ip,"host.office.cn":ip,"node.ts.net":ip,"example.org":ip,"lookup.invalid":ip}});
         }
         doc["dns"]["disable_cache"] = json!(true);
         vault::save_json_atomic(&config, &doc).unwrap();
@@ -670,6 +899,7 @@ mod tests {
                 query("example.org"),
                 if enabled { "192.0.2.15" } else { "192.0.2.11" }
             );
+            assert_eq!(query("lookup.invalid"), "192.0.2.13");
             assert_eq!(query("host.office.cn"), "192.0.2.13");
             assert_eq!(query("node.ts.net"), "192.0.2.12");
         }

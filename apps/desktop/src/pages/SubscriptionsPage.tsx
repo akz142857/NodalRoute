@@ -7,6 +7,7 @@ import {
   Check,
   ClipboardPaste,
   Clock,
+  Copy,
   Eye,
   EyeOff,
   FileText,
@@ -34,6 +35,14 @@ interface Props {
   onStartProfile: (id: string, enableProxy: boolean) => void;
   onInspectProfile: (id: string) => void;
   onNotify: (msg: string) => void;
+}
+
+const presetSeconds = [3600, 21600, 43200, 86400];
+
+function linkKind(value: string) {
+  const url = value.trim();
+  if (!url) return "saved";
+  return /^https?:\/\//i.test(url) ? "ordinary" : "other";
 }
 
 const SAMPLE_YAML = `mixed-port: 7890
@@ -96,7 +105,43 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
   const [showEditUrl, setShowEditUrl] = useState(false);
   const [editInterval, setEditInterval] = useState<string>("");
   const [editVia, setEditVia] = useState("");
-  const editDefaultsRef = React.useRef<{ interval: string; via: string }>({ interval: "", via: "" });
+  const [copyMessage, setCopyMessage] = useState("");
+  const copyRequest = React.useRef(0);
+  const [editMinutes, setEditMinutes] = useState("");
+  const custom = editInterval === "custom";
+  const intervalSecs = custom ? Number(editMinutes) * 60 : Number(editInterval) || null;
+  const invalidInterval = custom && (!/^\d+$/.test(editMinutes) || Number(editMinutes) < 5 || !Number.isSafeInteger(intervalSecs));
+
+  const resetPolicy = (p: ProfileMeta, url = "") => {
+    const kind = linkKind(url);
+    const retainPolicy = kind === "saved" || (kind === "ordinary" && p.has_remote_url && !p.wrapped);
+    const seconds = retainPolicy ? p.update_interval_secs : kind === "ordinary" ? 3600 : null;
+    const customMinutes = seconds && !presetSeconds.includes(seconds) && seconds % 60 === 0;
+    setEditInterval(customMinutes ? "custom" : seconds ? String(seconds) : "");
+    setEditMinutes(customMinutes ? String(seconds / 60) : "60");
+    setEditVia(retainPolicy && p.download_via_proxy != null ? String(p.download_via_proxy) : "");
+  };
+
+  const editInfo = (p: ProfileMeta) => {
+    copyRequest.current++;
+    setCopyMessage("");
+    resetPolicy(p);
+    setEditInfoTarget(p);
+    setEditName(p.name);
+    setEditUrl("");
+    setShowEditUrl(false);
+  };
+
+  const copyUrl = async (p: ProfileMeta, inEditor = false) => {
+    const request = ++copyRequest.current;
+    const report = inEditor ? setCopyMessage : onNotify;
+    try {
+      await api.copySubscriptionUrl(p.id);
+      if (request === copyRequest.current) report(tr("订阅链接已复制，请勿分享给他人。"));
+    } catch (e) {
+      if (request === copyRequest.current) report(formatError(e));
+    }
+  };
 
   // Edit raw source sheet
   const [editRawTarget, setEditRawTarget] = useState<ProfileMeta | null>(null);
@@ -250,20 +295,15 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
         label: tr("启用此配置"),
         onSelect: () => { if (!busy) activate(p); },
       },
+      ...(p.has_remote_url ? [{
+        id: "copy-url",
+        label: tr("复制订阅链接"),
+        onSelect: () => copyUrl(p),
+      }] : []),
       {
         id: "edit-info",
         label: tr("编辑信息与自动刷新"),
-        onSelect: () => {
-          const initialVia = p.download_via_proxy == null ? "" : String(p.download_via_proxy);
-          const initialInterval = p.update_interval_secs ? String(p.update_interval_secs) : "";
-          editDefaultsRef.current = { interval: initialInterval, via: initialVia };
-          setEditInfoTarget(p);
-          setEditName(p.name);
-          setEditUrl("");
-          setShowEditUrl(false);
-          setEditVia(initialVia);
-          setEditInterval(initialInterval);
-        },
+        onSelect: () => editInfo(p),
       },
       {
         id: "edit-raw",
@@ -568,12 +608,17 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
                         )}
                         {p.has_remote_url && (
                           <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                            <div className="inline-flex items-center gap-1 rounded-md bg-black/5 px-1.5 py-0.5 text-[10.5px] text-[var(--ds-text-secondary)] dark:bg-white/8">
+                            <button
+                              type="button"
+                              title={tr("编辑信息与自动刷新")}
+                              onClick={() => editInfo(p)}
+                              className="relative inline-flex items-center gap-1 rounded-md bg-black/5 px-1.5 py-0.5 text-[10.5px] text-[var(--ds-text-secondary)] hover:text-[var(--ds-accent)] dark:bg-white/8"
+                            >
                               <Clock className="h-3 w-3" />
-                              {p.update_interval_secs
+                              {p.refresh_paused ? tr("自动刷新已暂停") : p.update_interval_secs
                                 ? tr("订阅每 {0}刷新", p.update_interval_secs % 3600 === 0 ? tr("{0} 小时", p.update_interval_secs / 3600) : tr("{0} 分钟", Math.round(p.update_interval_secs / 60)))
                                 : tr("订阅仅手动刷新")}
-                            </div>
+                            </button>
                             {p.download_via_proxy != null && (
                               <span className="inline-flex items-center rounded-md bg-black/5 px-1.5 py-0.5 text-[10.5px] text-[var(--ds-text-secondary)] dark:bg-white/8">
                                 {p.download_via_proxy ? tr("经代理") : tr("直连")}
@@ -711,6 +756,11 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
           {preview?.credentialed && (
             <p className="rounded-lg border border-[var(--ds-amber)]/35 bg-[var(--ds-amber)]/10 px-2.5 py-2 text-[12px]">
               {tr("链接含凭据。仅当它确实是订阅时才拉取，HTTP 节点分享暂不支持。")}
+            </p>
+          )}
+          {preview?.origin && preview.token && !preview.wrapped && !preview.blocked && (
+            <p className="text-[12px] text-[var(--ds-text-secondary)]">
+              {tr("保存为远程订阅后，每小时自动刷新，无需启用。")}
             </p>
           )}
           {preview?.wrapped && <p className="text-[12px] text-[var(--ds-text-secondary)]">{tr("仅迁移节点，保留本机网络设置。默认关闭自动刷新。")}</p>}
@@ -910,14 +960,15 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
             </button>
             <button
               type="button"
+              disabled={invalidInterval}
               onClick={async () => {
-                if (!editInfoTarget) return;
+                if (!editInfoTarget || invalidInterval) return;
                 try {
                   await api.updateProfileInfo(
                     editInfoTarget.id,
                     editName,
                     editUrl.trim() ? editUrl.trim() : null,
-                    editInterval ? Number(editInterval) : null,
+                    intervalSecs,
                     editVia === "" ? null : editVia === "true",
                   );
                   setEditInfoTarget(null);
@@ -927,7 +978,7 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
                   onNotify(formatError(e));
                 }
               }}
-              className="rounded-lg bg-[var(--ds-accent)] px-4 py-1.5 text-[12px] font-medium text-[var(--ds-on-accent)]"
+              className="rounded-lg bg-[var(--ds-accent)] px-4 py-1.5 text-[12px] font-medium text-[var(--ds-on-accent)] disabled:opacity-45"
             >
               {tr("保存更改")}
             </button>
@@ -954,20 +1005,27 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
                 type={showEditUrl ? "text" : "password"} autoComplete="new-password" spellCheck={false}
                 onChange={(e) => {
                   const next = e.target.value;
-                  const hadUrl = !!editUrl.trim();
-                  const hasUrl = !!next.trim();
+                  copyRequest.current++;
+                  setCopyMessage("");
                   setEditUrl(next);
-                  if (!hadUrl && hasUrl) {
-                    setEditInterval("");
-                    setEditVia("");
-                  } else if (hadUrl && !hasUrl) {
-                    setEditInterval(editDefaultsRef.current.interval);
-                    setEditVia(editDefaultsRef.current.via);
+                  if (editInfoTarget && linkKind(next) !== linkKind(editUrl)) {
+                    resetPolicy(editInfoTarget, next);
                   }
                 }}
                 placeholder={editInfoTarget?.remote_url_display ?? "https://..."}
                 className="hig-input mono h-9 w-full rounded-xl pr-9 pl-3 text-[12px]"
               />
+              {editInfoTarget?.has_remote_url && !editUrl && (
+                <button
+                  type="button"
+                  onClick={() => copyUrl(editInfoTarget, true)}
+                  aria-label={tr("复制订阅链接")}
+                  title={tr("复制订阅链接")}
+                  className="absolute right-1.5 flex h-6.5 w-6.5 items-center justify-center rounded-md text-[var(--ds-text-secondary)] hover:bg-[var(--ds-control-bg)] hover:text-[var(--ds-text-primary)]"
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                </button>
+              )}
               {editUrl.length > 0 && (
                 <button
                   type="button"
@@ -981,6 +1039,7 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
               )}
             </div>
           </label>
+          {copyMessage && <p role="status" className="text-[12px] text-[var(--ds-text-secondary)]">{copyMessage}</p>}
           {(editInfoTarget?.has_remote_url || !!editUrl.trim()) && <label className="block space-y-1.5 text-[12px]">
             <span className="font-medium text-[var(--ds-text-secondary)]">{tr("订阅下载路径")}</span>
             <select className="hig-input h-9 w-full rounded-xl px-3 text-[12.5px]" value={editVia} onChange={e => setEditVia(e.target.value)}>
@@ -1007,8 +1066,26 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
               <option value="21600">{tr("每 6 小时")}</option>
               <option value="43200">{tr("每 12 小时")}</option>
               <option value="86400">{tr("每 24 小时")}</option>
+              {editInterval && !custom && !presetSeconds.includes(Number(editInterval)) && (
+                <option value={editInterval}>{tr("每 {0} 秒", Number(editInterval))}</option>
+              )}
+              <option value="custom">{tr("自定义间隔")}</option>
             </select>
           </label>
+          {custom && (
+            <label className="block space-y-1.5 text-[12px]">
+              <span className="font-medium text-[var(--ds-text-secondary)]">{tr("刷新间隔（分钟）")}</span>
+              <input
+                type="number" min={5} step={1} value={editMinutes}
+                onChange={e => setEditMinutes(e.target.value)}
+                aria-invalid={invalidInterval}
+                className="hig-input h-9 w-full rounded-xl px-3 text-[12.5px]"
+              />
+              {invalidInterval && (
+                <span role="alert" className="block text-[var(--ds-red)]">{tr("请输入至少 5 分钟的整数间隔。")}</span>
+              )}
+            </label>
+          )}
         </div>
       </AppleSheet>
 

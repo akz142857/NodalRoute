@@ -153,11 +153,14 @@ impl Orchestrator {
             let trace = compiled.simulate(&input, mode);
             let compiled = compiled.output();
             let doc = &compiled.compiled_json;
-            let runtime = config.as_ref().and_then(|p| {
+            let mut runtime = config.as_ref().and_then(|p| {
                 vault::load_json_or_default::<Option<Value>>(p)
                     .ok()
                     .flatten()
             });
+            if let Some(runtime) = &mut runtime {
+                rule_seeds::normalize(&paths.run_dir, runtime, doc);
+            }
             let applied = runtime
                 .as_ref()
                 .and_then(|v| fingerprint(v.get("route")?, v.get("dns")));

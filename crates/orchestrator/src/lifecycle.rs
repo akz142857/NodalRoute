@@ -263,6 +263,7 @@ impl Orchestrator {
         let api_addr = format!("127.0.0.1:{api_port}");
         let secret = generate_session_secret();
 
+        let v114 = kernels::supports_1_14(&kernel_rec.version);
         let runtime_inj = RuntimeInjection {
             mixed_port: active_mixed_port,
             allow_lan: settings.allow_lan,
@@ -270,7 +271,7 @@ impl Orchestrator {
             clash_api_secret: secret.clone(),
             cache_file_path: Some(paths.cache_db.to_string_lossy().to_string()),
             enable_tun: false,
-            lan_dns: lan_dns::supported(&kernel_rec.version).then(|| lan_dns::resolver(false)),
+            lan_dns: v114.then(|| lan_dns::resolver(false)),
             tun_stack: settings.tun_stack.clone(),
             routing_mode: current_mode,
         };
@@ -359,6 +360,7 @@ impl Orchestrator {
             retention::Sink::UserKernel,
             Some(&mut plan),
             egress.as_ref(),
+            v114 && source_kind == SourceKind::ClashYaml,
         )?;
         if let Some(meta) = &mut applied_service_plan {
             meta.runtime_sha256 = service_routing::runtime_digest(candidate.path())?;
@@ -678,7 +680,13 @@ impl Orchestrator {
             None
         };
 
-        let policy = self.data.read().await.exit.policy.clone();
+        let (policy, v114) = {
+            let data = self.data.read().await;
+            (data.exit.policy.clone(), kernels::supports_1_14_path(&data, &binary))
+        };
+        if v114 && profile.source_kind == SourceKind::ClashYaml {
+            rule_seeds::install(&paths.run_dir, &mut doc)?;
+        }
         let mut plan = exit_protection::Plan::prepare(&doc, policy, false);
         if let Some(egress) = self.user_egress(&doc).await {
             egress.apply(&mut doc);

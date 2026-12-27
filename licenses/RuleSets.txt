@@ -1,0 +1,39 @@
+NodalRoute desktop offline rule sets
+
+GeoIP country seeds
+IP Geolocation by DB-IP (https://db-ip.com/)
+DB-IP IP to Country Lite, December 2026
+https://db-ip.com/db/download/ip-to-country-lite
+https://download.db-ip.com/free/dbip-country-lite-2026-12.csv.gz
+Creative Commons Attribution 4.0 International
+https://creativecommons.org/licenses/by/4.0/
+NodalRoute converts the IPv4 and IPv6 ranges to CIDRs grouped by country,
+excludes unassigned ZZ ranges and compiles the results to SRS.
+These offline estimates can differ from the configured online rule sets.
+
+GeoSite seeds
+https://github.com/SagerNet/sing-geosite/tree/edab2bcbf3b0b2ae6ec40c33a38efbdb4716f2c0
+https://codeload.github.com/SagerNet/sing-geosite/tar.gz/edab2bcbf3b0b2ae6ec40c33a38efbdb4716f2c0
+Compiled from https://github.com/v2fly/domain-list-community
+
+MIT License
+
+Copyright (c) 2018-2019 V2Ray
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

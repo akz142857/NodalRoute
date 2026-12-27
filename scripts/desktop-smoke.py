@@ -28,6 +28,10 @@ const profiles = Array.from({length: 12}, (_, i) => ({
   requires_certificate_probe: i === 1,
   has_remote_url: i === 0, source_kind: "clash_yaml", proxy_count: 18, rule_count: 8,
 }));
+if (location.search === "?subscriptions") {
+  Object.assign(profiles[1], {has_remote_url:true, update_interval_secs:3600, download_via_proxy:false,
+    remote_url_display:"https://profile.example.org/***"});
+}
 const overrides = [{
   id:"a", name:"自定义", enabled:true, kind:"yaml_patch", scope:"global", order:1,
   content:'route:\n  +rules:\n    - domain: ["test.example"]\n      port: 443\n      outbound: "direct"'
@@ -208,6 +212,15 @@ window.__TAURI_INTERNALS__ = {
       case "probe_ai_service_detail": return {service_id:arg.serviceId, dnsbl:[], geo_sources:[]};
       case "get_eval_history": return window.historyFixture || {points:[], node_stats:[], guard_events:[]};
       case "list_profiles": return snap.active_profile_id ? [...profiles] : [];
+      case "copy_subscription_url":
+        if (window.failCopy) throw {stage:"StorageIo",message:"无法写入剪贴板，请检查权限后重新复制。"};
+        window.copyRequest = arg;
+        return;
+      case "update_profile_info": {
+        const p = profiles.find(p => p.id === arg.profileId);
+        p.update_interval_secs = arg.intervalSecs;
+        return p;
+      }
       case "preview_import":
         if (arg.fetch) calls.push("fetch_fixture");
         return {origin:"https://profile.example.org/***", wrapped:true, credentialed:false,
@@ -1835,6 +1848,72 @@ def check_workspace_layout(page):
     check_sidebar_labels(sidebar)
 
 
+def check_subscriptions(page, capture):
+    page.goto("https://app.test/?subscriptions")
+    for english in (False, True):
+        page.set_viewport_size({"width": 1280, "height": 840} if english else {"width": 880, "height": 600})
+        page.emulate_media(color_scheme="dark" if english else "light")
+        page.evaluate("lang => localStorage.setItem('nodalroute.language',lang)", "en" if english else "zh")
+        page.reload()
+        expect(page.get_by_role("button", name=re.compile("Claude")).first).to_be_visible()
+        page.keyboard.press("Meta+3")
+        cards = page.get_by_role("article")
+        remote = cards.nth(1)
+        copy_label = "Copy Subscription URL" if english else "复制订阅链接"
+        copy = page.get_by_role("menuitem", name=copy_label)
+        cards.nth(2).click(button="right")
+        expect(page.get_by_role("menu")).to_be_visible()
+        expect(copy).to_have_count(0)
+        page.keyboard.press("Escape")
+        more = remote.get_by_role("button", name=re.compile("More actions" if english else "更多操作"))
+        more.focus()
+        page.keyboard.press("Enter")
+        page.keyboard.press("ArrowDown")
+        expect(copy).to_be_focused()
+        capture("subscription-actions-en" if english else "subscription-actions")
+        page.keyboard.press("Enter")
+        expect(page.get_by_text("Subscription URL copied. Keep it private." if english else "订阅链接已复制，请勿分享给他人。")).to_be_visible()
+        assert page.evaluate("window.copyRequest") == {"profileId":"p1"}
+        remote.get_by_role("button", name=re.compile("Refresh every" if english else "订阅每")).click()
+        editor = page.get_by_role("dialog")
+        interval = editor.get_by_role("combobox", name="Automatic refresh" if english else "定时自动刷新")
+        expect(interval).to_have_value("3600")
+        page.evaluate("window.failCopy = true")
+        editor.get_by_role("button", name=copy_label).click()
+        expect(editor.get_by_role("status")).to_contain_text("Unable to write to the clipboard" if english else "无法写入剪贴板")
+        expect(editor.get_by_role("status")).to_be_in_viewport()
+        capture("subscription-error-en" if english else "subscription-error")
+        replacement = editor.locator('input[type="password"]')
+        replacement.fill("sub://example")
+        expect(editor.get_by_role("button", name=copy_label)).to_have_count(0)
+        expect(interval).to_have_value("")
+        replacement.fill("")
+        expect(interval).to_have_value("3600")
+        interval.select_option("custom")
+        minutes = editor.get_by_role("spinbutton")
+        save = editor.get_by_role("button", name="Save Changes" if english else "保存更改")
+        for value in ("", "4", "5.5"):
+            minutes.fill(value)
+            expect(save).to_be_disabled()
+            expect(editor.get_by_role("alert")).to_be_visible()
+        minutes.fill("17")
+        expect(save).to_be_enabled()
+        capture("subscription-custom-en" if english else "subscription-custom")
+        save.click()
+        expect(editor).to_have_count(0)
+        remote.get_by_role("button", name=re.compile("17")).click()
+        expect(interval).to_have_value("custom")
+        expect(minutes).to_have_value("17")
+        interval.select_option("")
+        save.click()
+        expect(remote.get_by_role("button", name="Manual refresh only" if english else "订阅仅手动刷新")).to_be_visible()
+        assert page.evaluate("!calls.includes('start_profile') && !calls.includes('refresh_subscription')")
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    page.evaluate("localStorage.removeItem('nodalroute.language')")
+    page.set_viewport_size({"width": 880, "height": 600})
+    page.emulate_media(color_scheme="light")
+
+
 def smoke(page):
     def capture(name):
         if len(sys.argv) > 1:
@@ -1849,6 +1928,7 @@ def smoke(page):
     def nav(key):
         page.keyboard.press("Meta+" + key)
 
+    check_subscriptions(page, capture)
     check_self_hosted(page)
     check_app_rule_warning(page)
     check_proxy_switching(page, capture)

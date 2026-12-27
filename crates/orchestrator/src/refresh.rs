@@ -5,6 +5,19 @@ use super::*;
 use singbox_compiler::source;
 use std::collections::HashSet;
 
+pub(super) const DEFAULT_INTERVAL_SECS: u64 = 3600;
+
+fn due(p: &ProfileMeta, now: chrono::DateTime<Utc>) -> bool {
+    p.has_remote_url
+        && !p.refresh_paused
+        && p.retry_after.is_none_or(|t| t <= now)
+        && p.update_interval_secs.is_some_and(|secs| {
+            secs > 0
+                && p.last_updated_at
+                    .is_none_or(|t| (now - t).num_seconds().max(0) as u64 >= secs)
+        })
+}
+
 fn fail(msg: &str) -> RouteError {
     RouteError::new(FailureStage::SubscriptionFetch, msg)
 }
@@ -502,6 +515,23 @@ pub(super) enum RefreshOutcome {
 }
 
 impl Orchestrator {
+    pub(super) async fn refresh_due_subscriptions(&self) {
+        let ids: Vec<String> = {
+            let g = self.data.read().await;
+            let now = Utc::now();
+            g.state
+                .profiles
+                .iter()
+                .filter(|p| due(p, now))
+                .map(|p| p.id.clone())
+                .collect()
+        };
+        for id in ids {
+            let via = self.data.read().await.snapshot.kernel_ready;
+            let _ = self.refresh_checked(&id, via, true, None).await;
+        }
+    }
+
     pub async fn refresh_subscription(
         &self,
         id: &str,
@@ -552,14 +582,7 @@ impl Orchestrator {
             if !p.has_remote_url {
                 return Err(fail("此配置没有远程订阅。"));
             }
-            if scheduled
-                && (p.refresh_paused
-                    || p.update_interval_secs.is_none()
-                    || p.retry_after.is_some_and(|a| a > Utc::now())
-                    || p.last_updated_at
-                        .zip(p.update_interval_secs)
-                        .is_some_and(|(t, s)| (Utc::now() - t).num_seconds().max(0) < s as i64))
-            {
+            if scheduled && !due(&p, Utc::now()) {
                 return Err(fail(CHANGED));
             }
             let proxy = g.subscription_proxy(p.download_via_proxy.unwrap_or(via));
@@ -891,7 +914,7 @@ impl Orchestrator {
         let mixed = g.proxy_port().unwrap_or(g.state.settings.mixed_port);
         let settings = g.state.settings.clone();
         let policy = g.exit.policy.clone();
-        let discovery = lan_dns::supported_path(&g, bin);
+        let v114 = kernels::supports_1_14_path(&g, bin);
         let mut rt = RuntimeInjection {
             mixed_port: mixed,
             allow_lan: settings.allow_lan,
@@ -918,7 +941,7 @@ impl Orchestrator {
         let raw = candidate.raw.clone();
         let pid = id.to_owned();
         let output = tokio::task::spawn_blocking(move || {
-            rt.lan_dns = discovery.then(|| lan_dns::resolver(tun));
+            rt.lan_dns = v114.then(|| lan_dns::resolver(tun));
             singbox_compiler::compile_profile(
                 &pid,
                 &raw,
@@ -945,6 +968,7 @@ impl Orchestrator {
             retention::Sink::Inherit,
             Some(&mut plan),
             None, // Offline validation only. Discover the interface on activation.
+            v114 && kind == SourceKind::ClashYaml,
         )?;
         preflight_check_config(bin, staged.path())
             .await

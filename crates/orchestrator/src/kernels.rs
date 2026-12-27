@@ -2,6 +2,30 @@
 use super::*;
 use singbox_manager::kernel_registry::KERNEL_FILENAME;
 
+pub(super) fn supports_1_14(version: &str) -> bool {
+    let clean = version
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .split(['-', '+'])
+        .next()
+        .unwrap_or("");
+    let mut parts = clean.split('.');
+    let Some(major) = parts.next().and_then(|n| n.parse::<u32>().ok()) else {
+        return false;
+    };
+    let Some(minor) = parts.next().and_then(|n| n.parse::<u32>().ok()) else {
+        return false;
+    };
+    major > 1 || (major == 1 && minor >= 14)
+}
+
+pub(super) fn supports_1_14_path(data: &super::OrchestratorData, bin: &Path) -> bool {
+    data.state
+        .kernels
+        .iter()
+        .any(|k| Path::new(&k.path) == bin && supports_1_14(&k.version))
+}
+
 /// Official macOS builds started by an application cannot see which process owns
 /// a connection, so rules per application stop matching without an error. The
 /// bundled build fixes this and is updated together with the application.
@@ -125,6 +149,15 @@ pub(super) fn discover(
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn supports_initial_rules_and_lan_dns() {
+        assert!(supports_1_14("1.14.9"));
+        assert!(supports_1_14("v1.14.0-rc.1"));
+        assert!(supports_1_14("2.0.0"));
+        assert!(!supports_1_14("1.13.12"));
+        assert!(!supports_1_14("custom"));
+    }
 
     fn fixture(dir: &Path, version: &str) -> PathBuf {
         std::fs::create_dir_all(dir).unwrap();

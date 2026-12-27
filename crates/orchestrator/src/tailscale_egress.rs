@@ -300,7 +300,7 @@ rules: [ "MATCH,public" ]
             let mut plan =
                 exit_protection::Plan::prepare(&compiled.compiled_json, Default::default(), tun);
             let file =
-                retention::stage(dir.path(), &compiled, sink, Some(&mut plan), Some(&binding))
+                retention::stage(dir.path(), &compiled, sink, Some(&mut plan), Some(&binding), false)
                     .unwrap();
             let staged: Value = vault::load_json_or_default(file.path()).unwrap();
             assert_eq!(staged["route"]["auto_detect_interface"], true);

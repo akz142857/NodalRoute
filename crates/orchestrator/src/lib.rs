@@ -29,6 +29,7 @@ pub mod pinning;
 pub mod port_conflict;
 mod refresh;
 mod retention;
+mod rule_seeds;
 pub mod self_hosted;
 mod service_detail;
 pub mod service_routing;
@@ -389,6 +390,13 @@ impl Orchestrator {
                     "Duplicate profile identifier",
                 ));
             }
+            if !profile.refresh_policy_initialized {
+                if profile.has_remote_url && !profile.wrapped && !profile.refresh_paused {
+                    profile.update_interval_secs.get_or_insert(refresh::DEFAULT_INTERVAL_SECS);
+                }
+                // Persist on the next normal index write. Opening a vault stays read-only.
+                profile.refresh_policy_initialized = true;
+            }
             if profile.source_revision != imports::SOURCE_REVISION {
                 profile.source_checked = false;
             }
@@ -701,40 +709,7 @@ impl Orchestrator {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
-                let due_ids: Vec<(String, bool)> = {
-                    let guard = orch.data.read().await;
-                    let now = Utc::now();
-                    let use_proxy = guard.snapshot.kernel_ready;
-                    guard
-                        .state
-                        .profiles
-                        .iter()
-                        .filter_map(|p| {
-                            if !p.has_remote_url
-                                || p.refresh_paused
-                                || p.retry_after.is_some_and(|t| t > now)
-                            {
-                                return None;
-                            }
-                            let secs = p.update_interval_secs?;
-                            if secs == 0 {
-                                return None;
-                            }
-                            let elapsed = p
-                                .last_updated_at
-                                .map(|t| (now - t).num_seconds().max(0) as u64)
-                                .unwrap_or(u64::MAX);
-                            if elapsed >= secs {
-                                Some((p.id.clone(), use_proxy))
-                            } else {
-                                None
-                            }
-                        })
-                        .collect()
-                };
-                for (pid, use_proxy) in due_ids {
-                    let _ = orch.refresh_checked(&pid, use_proxy, true, None).await;
-                }
+                orch.refresh_due_subscriptions().await;
                 orch.check_managed_rule_updates().await;
             }
         })
@@ -1298,8 +1273,8 @@ impl Orchestrator {
             id: None,
             name,
             raw: raw_content,
+            update_interval_secs: remote_url.as_ref().map(|_| refresh::DEFAULT_INTERVAL_SECS),
             remote_url,
-            update_interval_secs: None,
             download_via_proxy,
             skip_unsupported,
         };
@@ -1393,6 +1368,7 @@ impl Orchestrator {
             source_kind,
             has_remote_url,
             remote_url_display,
+            refresh_policy_initialized: true,
             update_interval_secs: update_interval_secs.filter(|&s| !wrapped && s >= 300),
             wrapped,
             download_via_proxy,
@@ -2645,7 +2621,7 @@ impl Orchestrator {
                 .ok_or_else(|| {
                     RouteError::new(FailureStage::TunStart, "No sing-box kernel configured")
                 })?;
-            if guard.service_routing.has_active_bindings() && !lan_dns::supported(&kernel_rec.version)
+            if guard.service_routing.has_active_bindings() && !kernels::supports_1_14(&kernel_rec.version)
             {
                 return Err(RouteError::new(
                     FailureStage::TunStart,
@@ -2741,11 +2717,11 @@ impl Orchestrator {
 
         let tun_client = ClashApiClient::new(&rt_inj.clash_api_addr, rt_inj.clash_api_secret.clone())?;
         let pid_owned = profile_id.clone();
-        let discovery = lan_dns::supported(&kernel_rec.version);
+        let v114 = kernels::supports_1_14(&kernel_rec.version);
         let overrides_for_svc = overrides.clone();
         let settings_for_svc = settings.clone();
         let compiled = tokio::task::spawn_blocking(move || {
-            rt_inj.lan_dns = discovery.then(|| lan_dns::resolver(true));
+            rt_inj.lan_dns = v114.then(|| lan_dns::resolver(true));
             singbox_compiler::compile_profile(
                 &pid_owned,
                 &raw,
@@ -2805,7 +2781,7 @@ impl Orchestrator {
             let mut staged = compiled;
             if tun_provider::dns::supports_default_dns(&staged.compiled_json) {
                 // Downloaded kernels lack the bundled per-session watchdog.
-                let limit_doh = discovery && kernel_rec.source != KernelSource::Bundled;
+                let limit_doh = v114 && kernel_rec.source != KernelSource::Bundled;
                 guard_dns::install(&mut staged.compiled_json, &dns_file, limit_doh)?;
             }
             staged
@@ -2831,6 +2807,7 @@ impl Orchestrator {
             retention::Sink::Inherit,
             Some(&mut plan),
             egress.as_ref(),
+            v114 && source_kind == SourceKind::ClashYaml,
         )
         .map_err(discard)?;
         // Hash the exact staged bytes that pass `sing-box check` and are committed to

@@ -35,6 +35,7 @@ pnpm --dir apps/desktop install --frozen-lockfile
 | 项目规则和 Skills | `python -B scripts/check-workflow.py`、`python -B scripts/test_workflow.py` | 入口、元数据、引用和失配拒绝。客户端实际发现受本地版本、信任设置影响。 |
 | 不变量与状态迁移 | `python -B scripts/check-invariants.py --summary` | 每个查询按预设匹配 SAT 反例或 UNSAT 性质，去掉参数可看模型。需另跑对应实现测试。 |
 | 代理恢复与编译 | `cargo test --locked -p macos-net --lib`、`cargo test --locked -p singbox-compiler --lib` | 模拟代理归属、配置与规则。 |
+| 离线规则集 | `cargo test --locked -p orchestrator --lib rule_seeds`，设置 `NODAL_ROUTE_TEST_SING_BOX` 指向 1.14+ 内核后追加 `-- --ignored` | 合成 Clash 配置检查普通和 TUN 暂存。真实内核测试需要 Python 3、OpenSSL 和回环端口，验证 503、证书拒绝、损坏更新、缓存重启与实际分流，不接管系统网络。离线包更新见 `scripts/build_rule_seeds.py`。 |
 | 服务路由 | `cargo test --locked -p orchestrator --lib service_routing` | 默认构建的预览失效、冲突与拒绝路径。 |
 | macOS 预览 | `cargo check --locked -p nodalroute-desktop --features service-tun-preview`、`cargo test --locked -p orchestrator --lib --features service-tun-preview` | 显式特性构建与隔离夹具。真实 PF、授权及路由另验。 |
 | 流量与 IPC | `cargo test --locked -p orchestrator --lib traffic_stats`、`cargo test --locked -p nodalroute-desktop offline_ipc` | 计数、落盘、窗口授权及接口形状。注意过滤后实际执行数。 |

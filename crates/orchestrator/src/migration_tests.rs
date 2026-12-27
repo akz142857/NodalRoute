@@ -612,3 +612,159 @@ async fn stale_protocol_notices_are_rechecked_once_without_network_or_source_cha
         }
     }
 }
+
+#[tokio::test]
+async fn subscription_policy_upgrade_and_explicit_off_survive_restart() {
+    let (_temp, paths, app) = setup();
+    let local = app
+        .import_profile_text("local".into(), NODE.into(), None)
+        .await
+        .unwrap();
+    assert_eq!(local.update_interval_secs, None);
+    let mut legacy = serde_json::to_value(&local).unwrap();
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("refresh_policy_initialized");
+    legacy["has_remote_url"] = json!(true);
+    for (wrapped, paused, interval, expected) in [
+        (true, false, None, None),
+        (false, true, None, None),
+        (false, false, Some(2700), Some(2700)),
+        (false, false, None, Some(3600)),
+    ] {
+        legacy["wrapped"] = json!(wrapped);
+        legacy["refresh_paused"] = json!(paused);
+        legacy["update_interval_secs"] = json!(interval);
+        vault::save_json_atomic(&paths.profiles_index, &[&legacy]).unwrap();
+        let reopened = Orchestrator::open_with_paths(paths.clone()).unwrap();
+        assert_eq!(
+            reopened.list_profiles().await[0].update_interval_secs,
+            expected
+        );
+    }
+    for interval in [Some(1020), None] {
+        let reopened = Orchestrator::open_with_paths(paths.clone()).unwrap();
+        reopened
+            .set_profile_update_interval(&local.id, interval)
+            .await
+            .unwrap();
+        let next = Orchestrator::open_with_paths(paths.clone()).unwrap();
+        assert_eq!(next.list_profiles().await[0].update_interval_secs, interval);
+    }
+}
+
+#[tokio::test]
+async fn subscription_clipboard_uses_private_source_and_redacts_writer_errors() {
+    let (_temp, paths, app) = setup();
+    let local = app
+        .import_profile_text("local".into(), NODE.into(), None)
+        .await
+        .unwrap();
+    let err = app
+        .copy_subscription_url(local.id, |_| panic!())
+        .await
+        .unwrap_err();
+    assert_eq!(err.message, "此配置没有远程订阅。");
+    for url in [
+        SOURCE,
+        "https://profile.example.org/路径?token=fixture%2B&x=1",
+    ] {
+        let p = app
+            .import_profile_text("remote".into(), NODE.into(), Some(url.into()))
+            .await
+            .unwrap();
+        let _cleanup = Cleanup(paths.root.clone(), format!("sub-url-{}", p.id));
+        assert!(!serde_json::to_string(&p).unwrap().contains(url));
+        assert_eq!(p.update_interval_secs, (!p.wrapped).then_some(3600));
+        app.copy_subscription_url(p.id.clone(), move |value| {
+            assert!(value == url);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let err = app
+            .copy_subscription_url(p.id, |value| Err(value.into()))
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("剪贴板") && !err.message.contains(url) && err.detail.is_none()
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires OpenSSL, Python 3 and loopback TLS sockets"]
+async fn scheduled_refresh_updates_inactive_subscription_and_usage_only_when_due() {
+    let (_temp, paths, app) = setup();
+    let selected = app
+        .import_profile_text("current".into(), NODE.into(), None)
+        .await
+        .unwrap();
+    let server = crate::test_https::Server::new();
+    let addr = server
+        .origin
+        .strip_prefix("https://")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let fixture = server.dir.path();
+    let requests = fixture.join("requests");
+    subscription::FIXTURE
+        .scope((server.cert.clone(), addr), async {
+            let preview = app
+                .preview_import("https://profile.example.org/nodes".into(), false, true)
+                .await
+                .unwrap();
+            let p = app
+                .save_import(&preview.token.unwrap(), "other".into(), false, false)
+                .await
+                .unwrap();
+            let _cleanup = Cleanup(paths.root.clone(), format!("sub-url-{}", p.id));
+            assert_eq!(p.update_interval_secs, Some(3600));
+            let make_due = || async {
+                app.data
+                    .write()
+                    .await
+                    .edit_profile(&p.id, |p| {
+                        p.last_updated_at = Some(Utc::now() - chrono::Duration::hours(2));
+                    })
+                    .unwrap();
+            };
+            fs::write(&requests, "").unwrap();
+            fs::write(
+                fixture.join("ordinary"),
+                "proxies: [{name: normal, type: socks5, server: localhost, port: 9001}]",
+            )
+            .unwrap();
+            fs::write(
+                fixture.join("usage"),
+                "download=42; total=123; expire=2000000000",
+            )
+            .unwrap();
+            make_due().await;
+            app.refresh_due_subscriptions().await;
+            assert!(app.get_profile_raw(&p.id).await.unwrap().contains("9001"));
+            let other = app.list_profiles().await.remove(1);
+            assert!(other.pending_activation);
+            assert_eq!(other.subscription_userinfo.unwrap().download_bytes, 42);
+            fs::write(fixture.join("usage"), "download=77; total=123").unwrap();
+            app.refresh_due_subscriptions().await;
+            assert_eq!(fs::read_to_string(&requests).unwrap().lines().count(), 1);
+            make_due().await;
+            app.refresh_due_subscriptions().await;
+            app.set_profile_update_interval(&p.id, None).await.unwrap();
+            make_due().await;
+            app.refresh_due_subscriptions().await;
+            assert_eq!(fs::read_to_string(&requests).unwrap().lines().count(), 2);
+            assert_eq!(
+                app.get_snapshot().await.active_profile_id,
+                Some(selected.id)
+            );
+            let reopened = Orchestrator::open_with_paths(paths.clone()).unwrap();
+            let other = reopened.list_profiles().await.remove(1);
+            assert_eq!(other.subscription_userinfo.unwrap().download_bytes, 77);
+            assert_eq!(other.update_interval_secs, None);
+        })
+        .await;
+}

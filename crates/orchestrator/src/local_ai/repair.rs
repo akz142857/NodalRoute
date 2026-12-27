@@ -485,14 +485,14 @@ impl Access {
         expected: &Value,
         bin: &Path,
     ) -> Result<()> {
-        let (kind, layers, policy, discovery) = {
+        let (kind, layers, policy, v114) = {
             let d = self.0.orch.data.read().await;
             eligible(&d, "set_app_proxy")?;
             (
                 d.profile(profile).map_err(|_| "stale")?.source_kind,
                 d.state.overrides.clone(),
                 d.exit.policy.clone(),
-                lan_dns::supported_path(&d, bin),
+                kernels::supports_1_14_path(&d, bin),
             )
         };
         let paths = self.0.paths.clone();
@@ -511,7 +511,7 @@ impl Access {
                 clash_api_secret: generate_session_secret(),
                 cache_file_path: Some(paths.cache_db.to_string_lossy().to_string()),
                 enable_tun: false,
-                lan_dns: discovery.then(|| lan_dns::resolver(false)),
+                lan_dns: v114.then(|| lan_dns::resolver(false)),
                 tun_stack: settings.tun_stack.clone(),
                 routing_mode: RoutingMode::Rule,
             };
@@ -542,6 +542,7 @@ impl Access {
             retention::Sink::UserKernel,
             Some(&mut plan),
             egress.as_ref(),
+            v114 && kind == SourceKind::ClashYaml,
         )
         .map_err(|_| "storage")?;
         if fingerprint(doc(tmp.path())?) != fingerprint(expected.clone()) {

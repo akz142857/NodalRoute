@@ -159,6 +159,7 @@ export const api = {
   saveImport: (token: string, name: string, local: boolean, acceptSkip: boolean) =>
     invoke<ProfileMeta>("save_import", { token, name, local, acceptSkip }),
   discardImport: (token: string) => invoke<void>("discard_import", { token }),
+  copySubscriptionUrl: (profileId: string) => invoke<void>("copy_subscription_url", { profileId }),
   refreshSubscription: (profileId: string, confirmation: string | null = null) =>
     invoke<number>("refresh_subscription", { profileId, confirmation }),
 

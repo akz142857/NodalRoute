@@ -176,6 +176,15 @@ async fn discard_import(state: State<'_, AppState>, token: String) -> CmdResult<
 }
 
 #[tauri::command]
+async fn copy_subscription_url(state: State<'_, AppState>, profile_id: String) -> CmdResult<()> {
+    state
+        .orch
+        .copy_subscription_url(profile_id, tray::copy_text_to_clipboard)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
 async fn refresh_subscription(
     state: State<'_, AppState>,
     profile_id: String,
@@ -1766,6 +1775,7 @@ fn main() {
             preview_import,
             save_import,
             discard_import,
+            copy_subscription_url,
             refresh_subscription,
             list_overrides,
             save_override,

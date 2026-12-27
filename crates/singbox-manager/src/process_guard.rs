@@ -219,11 +219,14 @@ impl ManagedKernelProcess {
         loop {
             if let Some(status) = handle.try_wait_exit()? {
                 let tail = handle.recent_logs_text(12);
-                return Err(RouteError::new(
-                    FailureStage::KernelSpawn,
-                    format!("sing-box exited prematurely with {status}"),
-                )
-                .with_detail(tail));
+                let message = if tail.lines().any(|line| {
+                    line.starts_with("[fatal]") && line.contains("initial rule-set:")
+                }) {
+                    "无法加载启动所需的规则集，也没有可用的本地副本。请检查规则源和下载代理后重试。".to_string()
+                } else {
+                    format!("sing-box exited prematurely with {status}")
+                };
+                return Err(RouteError::new(FailureStage::KernelSpawn, message).with_detail(tail));
             }
 
             if let Ok(ver) = handle.api_client.probe_version().await {

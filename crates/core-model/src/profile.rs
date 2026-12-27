@@ -28,6 +28,9 @@ pub struct ProfileMeta {
     pub has_remote_url: bool,
     pub remote_url_display: Option<String>,
     pub update_interval_secs: Option<u64>,
+    /// Older indexes used the same null for an unset interval and manual refresh.
+    #[serde(default)]
+    pub refresh_policy_initialized: bool,
     /// None preserves the legacy automatic path only for ordinary sources.
     pub download_via_proxy: Option<bool>,
     #[serde(default)]

@@ -53,7 +53,8 @@
       "icons/route/icon.png"
     ],
     "resources": {
-      "resources/bundled/*": "cores/"
+      "resources/bundled/*": "cores/",
+      "../../../licenses/RuleSets.txt": "RuleSets.txt"
     },
     "macOS": {
       "minimumSystemVersion": "13.0",

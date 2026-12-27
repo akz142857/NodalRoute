@@ -901,7 +901,25 @@ export interface SpeedTestResult {
   generated_at: string;
 }
 
+export interface EndpointTrend {
+  responses: number;
+  challenges: number;
+  p50_ms: number | null;
+  p95_ms: number | null;
+}
+
 export interface AiEndpointProbe {
+  timing?: {
+    attempts: number;
+    same_trace_connection?: boolean | null;
+    redirected?: boolean;
+    first_redirect?: number | null;
+    login_page?: boolean;
+    wait_ms: number;
+    dns_ms: number | null;
+    connection_ms: number | null;
+    headers_ms: number;
+  } | null;
   name: string;
   host: string;
   reachable: boolean;
@@ -974,6 +992,12 @@ export interface AutoGuardConfig {
 }
 
 export interface GuardAdvice {
+  trends?: {
+    service: string;
+    samples: number;
+    endpoints: EndpointTrend[];
+    comparison: { node: string; samples: number; p95_ms: number } | null;
+  }[];
   id: string;
   group: string | null;
   current: string | null;

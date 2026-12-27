@@ -205,6 +205,7 @@ window.__TAURI_INTERNALS__ = {
             {id:"antigravity",name:"Antigravity · Enterprise",indicator:"maintenance",description:"Under maintenance"},
             {id:"github",name:"GitHub",category:"开发",indicator:"none",description:"All Systems Operational"}
           ].map(item=>({category:"AI", latency_ms:240, active_incidents:[], affected_components:[], ...item}))};
+      case "probe_ai_service_detail": return {service_id:arg.serviceId, dnsbl:[], geo_sources:[]};
       case "get_eval_history": return window.historyFixture || {points:[], node_stats:[], guard_events:[]};
       case "list_profiles": return snap.active_profile_id ? [...profiles] : [];
       case "preview_import":
@@ -2543,6 +2544,73 @@ def smoke(page):
     expect(footer).to_be_in_viewport(ratio=1)
 
 
+def check_endpoint_observations(page):
+    page.goto("https://app.test/")
+    for english in [False, True]:
+        page.set_viewport_size({"width": 1280, "height": 840} if english else {"width": 880, "height": 600})
+        page.emulate_media(color_scheme="dark" if english else "light")
+        page.evaluate("lang => localStorage.setItem('nodalroute.language',lang)", "en" if english else "zh")
+        page.reload()
+        button = page.get_by_role("button", name=re.compile("Claude"))
+        expect(button.first).to_be_visible()
+        page.evaluate("""() => {
+          const ep = (name, host, code, ms, conn) => ({name,host,reachable:true,status_code:code,
+            latency_ms:ms,cf_mitigated:code===403?"challenge":null,
+            timing:{same_trace_connection:conn===null?true:null,redirected:false,wait_ms:conn===null?510:0,dns_ms:null,connection_ms:conn,headers_ms:ms,attempts:1}});
+          const endpoints = [ep("Claude Web","claude.ai",403,280,null),
+            ep("Anthropic API / Claude Code","api.example",405,610,350),
+            ep("Console","console.example",200,1400,830)];
+          const trend = {service:"claude",samples:5,
+            endpoints:endpoints.map((e,i)=>({responses:i===1?3:4,challenges:i?0:4,p50_ms:e.latency_ms,p95_ms:e.latency_ms+50}))};
+          publish("eval-state",window.latestEval={route:6,revision:30,running:false,interval_mins:5,
+            guard_advice:{samples:[],trends:[trend]},report:{
+            generated_at:new Date().toISOString(),network_score:81,claude_score:59,via_proxy:true,
+            risk_reasons:[],env_consistency:{notes:[]},services:[{id:"claude",name:"Claude",score:59,
+              region_supported:true,ip_type:"Hosting",cf_challenged:true,score_reasons:[],endpoints}]}});
+        }""")
+        expect(button.first).to_contain_text("Web check challenged" if english else "网页探测需验证")
+        button.first.click()
+        summary = page.locator("summary").filter(has_text="Reused connection" if english else "复用连接")
+        expect(summary).to_be_visible()
+        summary.focus()
+        summary.press("Enter")
+        expect(page.get_by_text("510 ms", exact=False).first).to_be_visible()
+        card = summary.locator("../../..")
+        expect(card).to_contain_text("403 WAF")
+        expect(card).to_contain_text("shared a connection" if english else "共用同一条连接")
+        expect(card).to_contain_text("requested URL returned a challenge" if english else "原请求地址返回了挑战")
+        expect(card).to_contain_text("405 Method not allowed" if english else "405 方法不支持")
+        expect(card).to_contain_text("Challenges 100% (4/4)" if english else "挑战率 100%（4/4）")
+        expect(card).to_contain_text("Challenges 0% (0/3)" if english else "挑战率 0%（0/3）")
+        expect(card).to_contain_text("P50 280 ms · P95 330 ms")
+        assert card.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+        if len(sys.argv) > 1:
+            card.screenshot(path=Path(sys.argv[1]) / ("timing-en.png" if english else "timing-zh.png"))
+        page.evaluate("""() => {
+          const next = structuredClone(latestEval);
+          next.revision = 31;
+          next.report.generated_at = new Date(Date.now() + 1000).toISOString();
+          Object.assign(next.report.services[0].endpoints[0].timing,
+            {first_redirect:302, redirected:true, login_page:true});
+          Object.assign(next.report.services[0].endpoints[2],
+            {reachable:false, status_code:null, timing:null, error:"Redirect"});
+          publish("eval-state",next);
+        }""")
+        expect(card).to_contain_text("302 → 403 WAF")
+        expect(card).to_contain_text("Redirect failed" if english else "跳转失败")
+        summary.click()
+        expect(card.get_by_text("sign-in page returned" if english else "跳转到登录页后", exact=False)).to_be_visible()
+        assert card.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+        if len(sys.argv) > 1:
+            card.screenshot(path=Path(sys.argv[1]) / ("redirect-en.png" if english else "redirect-zh.png"))
+        page.evaluate("""publish("eval-state",{...latestEval,revision:32,route:7,report:null,
+            previous_report:latestEval.report,guard_advice:null})""")
+        expect(summary).to_have_count(0)
+        page.goto("https://app.test/")
+    page.evaluate("localStorage.removeItem('nodalroute.language')")
+    page.emulate_media(color_scheme="light")
+
+
 def check_detail_refresh(page):
     page.set_viewport_size({"width": 880, "height": 600})
     page.goto("https://app.test/")
@@ -2656,6 +2724,7 @@ if __name__ == "__main__":
                 check_service_routing(page, lambda _: None)
             else:
                 smoke(page)
+            check_endpoint_observations(page)
             check_detail_refresh(page)
             check_traffic_page(page)
             check_tailscale_guard(page)

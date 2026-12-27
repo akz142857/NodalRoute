@@ -1,3 +1,4 @@
+import { EndpointObservation } from "./EndpointObservation";
 import { ServiceHealth, useServiceHealth } from "./ServiceHealth";
 import { dimensions } from "../privacyAssessment";
 import { PrivacyCheck } from "./PrivacyCheck";
@@ -116,6 +117,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
   const {
     routeKey,
     report: currentReport,
+    guardAdvice,
     previousReport,
     running: evalRunning,
     intervalMins: autoEvalIntervalMins,
@@ -1096,7 +1098,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
                             </span>
                           ) : svc.endpoints.some((e) => e.reachable) ? (
                             <span className="rounded-full bg-[var(--ds-green)]/14 px-2 py-0.5 text-[10.5px] font-medium text-[var(--ds-green)]">
-                              {tr("WAF 放行")}
+                              {tr("未观察到挑战")}
                             </span>
                           ) : (
                             <span className="rounded-full bg-black/6 px-2 py-0.5 text-[10.5px] font-medium text-[var(--ds-text-secondary)] dark:bg-white/10">
@@ -1169,41 +1171,15 @@ export const NetworkProbePanel: React.FC<Props> = ({
                           </div>
                         )}
                         <div className="mt-3 divide-y divide-[var(--ds-separator)] overflow-hidden rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-surface)]/75">
-                          {svc.endpoints.map((ep) => (
-                            <div
-                              key={ep.host}
-                              className="flex items-center justify-between gap-2 px-3 py-1.5 text-[11px]"
-                            >
-                              <div className="flex min-w-0 items-center gap-1.5">
-                                <span className="truncate font-medium">{ep.name}</span>
-                                {ep.cf_mitigated && (
-                                  <span className="shrink-0 rounded-full bg-[var(--ds-amber)]/15 px-1.5 py-0.5 text-[9.5px] text-[var(--ds-amber)]">
-                                    {ep.cf_mitigated}
-                                  </span>
-                                )}
-                                {ep.geo_blocked && (
-                                  <span className="shrink-0 rounded-full bg-[var(--ds-red)]/14 px-1.5 py-0.5 text-[9.5px] text-[var(--ds-red)]">
-                                    {tr("地区拦截")}
-                                  </span>
-                                )}
+                          {svc.endpoints.map((ep, index) => {
+                            const trend = !evalRunning && currentReport
+                              ? guardAdvice?.trends?.find((t) => t.service === svc.id) : undefined;
+                            return (
+                              <div key={`${aiReport.generated_at}-${index}`} className="px-3 text-[11px]">
+                                <EndpointObservation ep={ep} hideIp={hideIp} trend={trend?.endpoints[index]} samples={trend?.samples} />
                               </div>
-                              <span
-                                className={`mono shrink-0 ${
-                                  ep.geo_blocked
-                                    ? "text-[var(--ds-red)]"
-                                    : ep.cf_mitigated
-                                      ? "text-[var(--ds-amber)]"
-                                      : ep.reachable
-                                        ? "text-[var(--ds-green)]"
-                                        : "text-[var(--ds-red)]"
-                                }`}
-                              >
-                                {ep.reachable
-                                  ? `${ep.latency_ms} ms${ep.status_code ? ` (${ep.status_code})` : ""}`
-                                  : ep.error ?? tr("失败")}
-                              </span>
-                            </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       </div>
                       {svc.score_reasons.length > 0 && (
@@ -1273,7 +1249,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
                       </div>
                       {aiReport.action_hints.map((hint, idx) => (
                         <div key={idx} className="text-[var(--ds-text-primary)]/90">
-                          • {hint}
+                          • {statusLabel(hint)}
                         </div>
                       ))}
                     </div>

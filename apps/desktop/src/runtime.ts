@@ -27,7 +27,12 @@ export function serviceRouteSummary(snapshot: RuntimeSnapshot): string {
 export function serviceStatus(service: AiServiceReadiness): { text: string; tone: "amber" | "green" | "red" | "neutral" } {
   const endpoints = service.endpoints;
   if (endpoints.some(e => e.geo_blocked)) return { text: tr("区域受限"), tone: "red" };
-  if (service.cf_challenged) return { text: tr("需要验证"), tone: "amber" };
+  if (service.cf_challenged) {
+    const challenged = endpoints.filter(e => e.cf_mitigated != null);
+    const webOnly = service.id === "claude" && challenged.length === 1
+      && challenged[0].host === "claude.ai" && challenged[0].name === "Claude Web";
+    return { text: webOnly ? tr("网页探测需验证") : tr("需要验证"), tone: "amber" };
+  }
   if (!endpoints.length) return { text: tr("待检测"), tone: "neutral" };
   if (!endpoints.some(e => e.reachable)) return { text: tr("无响应"), tone: "red" };
   if (service.region_supported === false) return { text: tr("地区不支持"), tone: "amber" };

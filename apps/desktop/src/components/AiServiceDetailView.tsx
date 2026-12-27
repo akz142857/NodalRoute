@@ -38,6 +38,7 @@ import {
   Zap,
 } from "lucide-react";
 import { api, formatError, formatRelativeTime, maskIp, maskNodeName } from "../api";
+import { EndpointObservation } from "./EndpointObservation";
 import { scrubIpAddresses } from "../ipPrivacy";
 import { triggerGlobalEval, useEvalState } from "../evalStore";
 import type {
@@ -414,7 +415,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
     onNotify,
   }) => {
     const language = useLanguage();
-    const { report: aiReport, routeKey, previousReport, running: evalRunning, hydrated } = useEvalState();
+    const { report: aiReport, guardAdvice, routeKey, previousReport, running: evalRunning, hydrated } = useEvalState();
     const [loaded, setDetail] = useState<{tag: string; report: AiServiceDetailReport} | null>(null);
     const [detailLoading, setDetailLoading] = useState(false);
     const [repairBusy, setRepairBusy] = useState<string | null>(null);
@@ -443,6 +444,8 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
 
     const exitIp = measuredExit(svc);
     const trace = svc?.exit_trace;
+    const trend = !evalRunning && svc ? guardAdvice?.trends?.find((t) => t.service === svc.id) : undefined;
+    const comparison = trend?.comparison;
     const cacheTag = `${routeKey}:${serviceId}:${aiReport?.generated_at ?? ""}`;
     const detail = loaded?.tag === cacheTag && loaded.report.service_id === serviceId
       && loaded.report.exit_ip === exitIp ? loaded.report : null;
@@ -612,16 +615,18 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
       if (svc && (svc.cf_challenged || (exitIp && isHostingOrRiskType(svc.ip_type)))) {
         items.push({
           id: "waf-hosting",
-          severity: svc.cf_challenged ? "error" : "warning",
+          severity: "warning",
           title: svc.cf_challenged
-            ? tr("CF 挑战拦截")
+            ? tr("匿名探测收到挑战")
             : ipTypeCategory === "conflict"
               ? tr("出口 IP 类型存在多源分歧（{0}）", statusLabel(svc.ip_type))
               : tr("出口 IP 属性为{0}", statusLabel(svc.ip_type)),
           reason: svc.cf_challenged
-            ? tr("实测网页端返回 cf-mitigated: challenge，建议切换其他节点或通过链式代理对照复测。")
+            ? tr("{0} 收到验证挑战。请稍后再试。其他端点的访问情况请看各自的响应。",
+                svc.endpoints.filter((ep) => ep.cf_mitigated != null)
+                  .map((ep) => scrubIpAddresses(ep.name || ep.host, hideIp)).join(" / ") || meta.short)
             : tr("数据中心或共享出口更易触发人机验证；可切换节点或通过链式代理组合中转与落地进行复测。"),
-          actions: [
+          actions: svc.cf_challenged ? [] : [
             {
               label: tr("配置链式代理"),
               onClick: onJumpToChainHardening,
@@ -640,37 +645,20 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
         });
       }
 
-      const avgEpMs = (() => {
-        const ms = (svc?.endpoints ?? [])
-          .filter((e) => e.reachable && e.latency_ms !== null)
-          .map((e) => e.latency_ms as number);
-        return ms.length > 0 ? Math.round(ms.reduce((a, b) => a + b, 0) / ms.length) : null;
-      })();
-      const hasUnreachable = (svc?.endpoints ?? []).some((e) => !e.reachable);
-      if (hasUnreachable || (avgEpMs !== null && avgEpMs > 900)) {
+      const slowest = svc?.endpoints.filter((ep) => ep.reachable && ep.latency_ms != null)
+        .sort((a, b) => (b.latency_ms ?? 0) - (a.latency_ms ?? 0))[0];
+      const failed = svc?.endpoints.find((ep) => !ep.reachable);
+      const problem = failed ?? slowest;
+      if (problem && (failed || (problem.latency_ms ?? 0) > 900)) {
+        const label = scrubIpAddresses(problem.name || problem.host, hideIp);
         items.push({
-          id: "latency-quic",
-          severity: hasUnreachable ? "error" : "warning",
-          title: hasUnreachable
-            ? tr("{0} 存在核心端点连接超时", meta.short)
-            : tr("{0} 链路延迟/抖动偏高（均值 {1} ms）", meta.short, avgEpMs ?? aiReport?.avg_latency_ms ?? "-"),
-          reason:
-            tr("跨境线路常对 UDP/443 QUIC 限速丢包，导致浏览器/客户端偶发卡顿与握手超时；阻断 QUIC 回落稳定 TLS/TCP 通常可明显改善。"),
-          actions: [
-            {
-              label: tr("一键阻断 QUIC + 开启 TCP Fast Open"),
-              primary: true,
-              onClick: () =>
-                void runRepair("fix-quic", async () => {
-                  const snap = await api.applyNetworkHardening({
-                    enableBlockQuic: true,
-                    enableTcpFastOpen: true,
-                  });
-                  onSnapshotUpdate?.(snap);
-                  onNotify(tr("已阻断 UDP/443 QUIC 并开启 TCP Fast Open"));
-                }),
-            },
-          ],
+          id: "endpoint-latency",
+          severity: failed ? "error" : "warning",
+          title: failed ? tr("{0} 未收到 HTTP 响应", label) : tr("{0} 响应较慢（{1} ms）", label, problem.latency_ms),
+          reason: failed
+            ? tr("请检查当前线路并稍后复测。仅凭本次失败无法判断是 DNS、建连还是服务异常。")
+            : tr("此处测量 HTTP 探测耗时。请在可用性检测中查看建连与响应时间，模型生成速度需另行验证。"),
+          actions: [],
         });
       }
 
@@ -685,7 +673,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
       }
 
       return items;
-    }, [language, aiReport, svc, detail, exitIp, sameExitAsDefault, meta.short, onJumpToChainHardening, onSnapshotUpdate, onNotify, onJumpToLeaksTab]);
+    }, [language, hideIp, aiReport, svc, detail, exitIp, sameExitAsDefault, meta.short, onJumpToChainHardening, onSnapshotUpdate, onNotify, onJumpToLeaksTab]);
 
     const dnsblCategories = useMemo(() => {
       const counts: Record<string, number> = {};
@@ -1182,7 +1170,7 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                   {svc?.cf_challenged
                     ? tr("触发人机挑战")
                     : anyEndpointReachable
-                      ? tr("直接放行")
+                      ? tr("未观察到挑战")
                       : tr("待确认")}
                 </span>
               </div>
@@ -1346,33 +1334,17 @@ export const AiServiceDetailView: React.FC<Props> = React.memo(
                 {tr("刷新")}
               </button>
             </div>
+            {comparison && (
+              <p className="mt-2 break-words text-[11px] text-[var(--ds-text-secondary)]">
+                {tr("历史对照 · {0} 在最近 {1} 次已验证探测中未遇挑战，最高 P95 为 {2} ms。未自动切换。",
+                  maskNodeName(comparison.node, hideIp), comparison.samples, comparison.p95_ms)}
+              </p>
+            )}
             <div className="mt-2.5 divide-y divide-[var(--ds-separator)] text-[11.5px]">
-              {(svc?.endpoints ?? []).map((ep) => {
-                const badge = !ep.reachable
-                  ? { txt: tr("超时"), cls: "bg-[var(--ds-red)]/14 text-[var(--ds-red)]" }
-                  : ep.cf_mitigated
-                    ? { txt: "WAF", cls: "bg-[var(--ds-amber)]/15 text-[var(--ds-amber)]" }
-                    : ep.geo_blocked
-                      ? { txt: tr("拒访"), cls: "bg-[var(--ds-red)]/14 text-[var(--ds-red)]" }
-                      : (ep.latency_ms ?? 0) > 800
-                        ? { txt: tr("较慢"), cls: "bg-[var(--ds-amber)]/15 text-[var(--ds-amber)]" }
-                        : { txt: tr("正常"), cls: "bg-[var(--ds-green)]/14 text-[var(--ds-green)]" };
-                return (
-                  <div key={ep.host} className="flex items-center justify-between gap-2 py-1.5">
-                    <span className="mono truncate text-[11px]" title={`${ep.name} (${ep.host})`}>
-                      {ep.host}
-                    </span>
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      <span className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${badge.cls}`}>
-                        {badge.txt}
-                      </span>
-                      <span className="mono w-12 text-right text-[11px] text-[var(--ds-text-secondary)]">
-                        {ep.latency_ms !== null ? `${ep.latency_ms}ms` : "-"}
-                      </span>
-                    </div>
-                  </div>
-                );
-              })}
+              {(svc?.endpoints ?? []).map((ep, index) => (
+                <EndpointObservation key={`${aiReport?.generated_at}-${index}`} ep={ep} hideIp={hideIp}
+                  trend={trend?.endpoints[index]} samples={trend?.samples} />
+              ))}
               <div className="flex items-center justify-between gap-2 py-1.5">
                 <span className="text-[var(--ds-text-secondary)]">{tr("官方服务状态")}</span>
                 <span

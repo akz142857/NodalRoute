@@ -40,6 +40,7 @@ pnpm --dir apps/desktop install --frozen-lockfile
 | 流量与 IPC | `cargo test --locked -p orchestrator --lib traffic_stats`、`cargo test --locked -p nodalroute-desktop offline_ipc` | 计数、落盘、窗口授权及接口形状。注意过滤后实际执行数。 |
 | 桌面前端 | `pnpm --dir apps/desktop build`、`pnpm --dir apps/desktop test` | 类型、生产构建与逻辑测试，界面交互见下。 |
 | 跨模块 | `cargo clippy --locked --workspace --all-targets -- -D warnings`、`cargo test --locked --workspace` | 当前主机默认特性。隔离回环及子进程身份检查需要操作系统支持。 |
+| [AI 端点与出口对照](AI-ENDPOINT-VALIDATION.md) | `python3 -B -m unittest discover -s scripts -p 'test_benchmark*.py'` | 合成时序、路由身份、丢包统计和 Linux 回环。公网测量需单独运行。 |
 | 发布工具 | `python -B scripts/github-release.py check`、`python -B scripts/test_github_release.py`、`python -B scripts/test_clean_build.py` | 版本、元数据与工具回归。签名与分发另见[发布流程](RELEASING.md)。 |
 
 [Windows 工作流](../.github/workflows/windows.yml)在 main 和指定 Windows 分支推送或手动触发。macOS PR 检查不涵盖 Windows 安装与 WebView2。真实系统操作先在已授权的隔离环境记录基线并准备恢复方案，按单个用例核对 ignored 前置条件。

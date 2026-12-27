@@ -992,16 +992,8 @@ fn apply_chain_proxies_and_transport(doc: &mut Value, settings: &AppSettings) {
         chain::apply(outbounds, &settings.chain_proxies);
     }
 
-    if settings.tcp_fast_open {
-        for ob in outbounds.iter_mut() {
-            let ty = ob.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            if !matches!(ty, "selector" | "urltest" | "block" | "dns")
-                && let Some(obj) = ob.as_object_mut()
-            {
-                obj.entry("tcp_fast_open".to_string())
-                    .or_insert(Value::Bool(true));
-            }
-        }
+    for ob in outbounds {
+        service_routing::apply_safe_transport_options(ob, settings);
     }
 }
 
@@ -2583,6 +2575,57 @@ rules:
     }
 
     #[test]
+    fn tcp_fast_open_tracks_transport_and_preserves_explicit_choices() {
+        let mut doc = json!({"outbounds": [
+            {"type":"hysteria2"}, {"type":"tuic"}, {"type":"anytls"},
+            {"type":"selector"}, {"type":"wireguard"},
+            {"type":"vless", "transport":{"type":"quic"}},
+            {"type":"shadowsocks", "tcp_fast_open":false},
+            {"type":"direct"}, {"type":"shadowsocks"}
+        ]});
+        let mut settings = AppSettings {
+            tcp_fast_open: false,
+            ..Default::default()
+        };
+        let original = doc.clone();
+        apply_chain_proxies_and_transport(&mut doc, &settings);
+        assert_eq!(doc, original);
+        settings.tcp_fast_open = true;
+        apply_chain_proxies_and_transport(&mut doc, &settings);
+        for ob in &doc["outbounds"].as_array().unwrap()[..6] {
+            assert!(ob.get("tcp_fast_open").is_none(), "{}", ob["type"]);
+        }
+        assert_eq!(doc["outbounds"][6]["tcp_fast_open"], false);
+        assert_eq!(doc["outbounds"][7]["tcp_fast_open"], true);
+        assert_eq!(doc["outbounds"][8]["tcp_fast_open"], true);
+    }
+
+    #[test]
+    fn tcp_fast_open_does_not_conflict_with_selected_networks() {
+        let settings = AppSettings {
+            tcp_fast_open: true,
+            ..Default::default()
+        };
+        for policy in [
+            json!({"network_strategy": "fallback"}),
+            json!({"network_type": ["wifi"]}),
+            json!({"network_type": "wifi"}),
+        ] {
+            let mut outbound = json!({
+                "type": "shadowsocks", "tag": "fixture", "method": "aes-128-gcm",
+                "server": "192.0.2.1", "server_port": 8443, "password": "synthetic"
+            });
+            outbound
+                .as_object_mut()
+                .unwrap()
+                .extend(policy.as_object().unwrap().clone());
+            let mut doc = json!({"outbounds": [outbound]});
+            apply_chain_proxies_and_transport(&mut doc, &settings);
+            assert_eq!(doc["outbounds"][0], outbound);
+        }
+    }
+
+    #[test]
     fn compiles_tun_dns_fakeip_hosts_and_sniff_exclusions_and_passes_real_singbox_check() {
         let mut settings = AppSettings::default();
         settings.dns_override.enabled = true;
@@ -2638,6 +2681,10 @@ rules:
             "public-key: AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
         );
 
+        let yaml_for_check = yaml_for_check.replace(
+            "proxy-groups:",
+            "  - {name: Test-AnyTLS, type: anytls, server: 192.0.2.5, port: 443, password: synthetic}\nproxy-groups:",
+        );
         let out = compile_profile(
             "p-full",
             &yaml_for_check,
@@ -2748,6 +2795,15 @@ rules:
             .unwrap();
         assert_eq!(chained["detour"], "US-HY2");
         assert_eq!(chained["tcp_fast_open"], true);
+        for tag in ["US-HY2", "Test-AnyTLS"] {
+            let node = out.compiled_json["outbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|ob| ob["tag"] == tag)
+                .unwrap();
+            assert!(node.get("tcp_fast_open").is_none());
+        }
         assert_eq!(
             out.compiled_json["experimental"]["cache_file"]["store_fakeip"],
             true

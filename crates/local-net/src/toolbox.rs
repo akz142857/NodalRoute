@@ -46,7 +46,7 @@ pub fn sanitize_host(raw: &str) -> RouteResult<String> {
     Ok(host.to_string())
 }
 
-/// Runs a bounded macOS `traceroute -n -m 18 -q 2 -w 2 <target>` to inspect network hops.
+/// Runs a bounded macOS traceroute. A successful process exit can still mean max hops.
 pub async fn run_traceroute(target: &str) -> RouteResult<TracerouteReport> {
     let host = sanitize_host(target)?;
     let bin = if host.contains(':') {
@@ -54,93 +54,154 @@ pub async fn run_traceroute(target: &str) -> RouteResult<TracerouteReport> {
     } else {
         "/usr/sbin/traceroute"
     };
-    let out = tokio::time::timeout(
-        Duration::from_secs(20),
-        tokio::process::Command::new(bin)
-            .kill_on_drop(true)
-            .args(["-n", "-m", "18", "-q", "2", "-w", "2", &host])
-            .output(),
-    )
-    .await;
-
-    match out {
-        Ok(Ok(output)) => {
-            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-            let hops = parse_traceroute_output(&stdout);
-            Ok(TracerouteReport {
+    let mut command = tokio::process::Command::new(bin);
+    command.args(["-n", "-m", "18", "-q", "2", "-w", "2", &host]);
+    Ok(
+        match collect_trace(&mut command, Duration::from_secs(20)).await {
+            Ok((success, stdout, stderr)) => trace_report(host, success, &stdout, &stderr),
+            Err(e) => TracerouteReport {
                 target: host,
-                completed: !hops.is_empty() && output.status.success(),
-                hops,
-                raw_error: if output.status.success() {
-                    None
-                } else {
-                    Some(stderr.trim().to_string()).filter(|s| !s.is_empty())
-                },
+                hops: Vec::new(),
+                completed: false,
+                raw_error: Some(e.to_string()),
                 generated_at: Utc::now(),
-            })
+            },
+        },
+    )
+}
+
+async fn collect_trace(
+    command: &mut tokio::process::Command,
+    limit: Duration,
+) -> std::io::Result<(Option<bool>, String, String)> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+
+    let mut child = command
+        .kill_on_drop(true)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdout = child.stdout.take().unwrap().take(65536);
+    let mut stderr = child.stderr.take().unwrap().take(65536);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    // Keep both buffers outside the timeout so silent hops don't erase prior replies.
+    let status = match tokio::time::timeout(limit, async {
+        tokio::try_join!(
+            child.wait(),
+            stdout.read_to_end(&mut out),
+            stderr.read_to_end(&mut err)
+        )
+    })
+    .await
+    {
+        Ok(result) => Some(result?.0.success()),
+        Err(_) => {
+            let _ = child.kill().await;
+            None
         }
-        Ok(Err(e)) => Ok(TracerouteReport {
-            target: host,
-            hops: Vec::new(),
-            completed: false,
-            raw_error: Some(e.to_string()),
-            generated_at: Utc::now(),
-        }),
-        Err(_) => Ok(TracerouteReport {
-            target: host,
-            hops: Vec::new(),
-            completed: false,
-            raw_error: Some("Traceroute 超时（部分中间路由可能屏蔽 ICMP/UDP 回应）".into()),
-            generated_at: Utc::now(),
-        }),
+    };
+    Ok((
+        status,
+        String::from_utf8_lossy(&out).into_owned(),
+        String::from_utf8_lossy(&err).into_owned(),
+    ))
+}
+
+fn trace_report(
+    host: String,
+    success: Option<bool>,
+    stdout: &str,
+    stderr: &str,
+) -> TracerouteReport {
+    use std::net::IpAddr;
+    // Use traceroute's own DNS result. A second lookup can pick a different backend.
+    let destination = host.parse::<IpAddr>().ok().or_else(|| {
+        stderr.lines().chain(stdout.lines()).find_map(|line| {
+            let header = line
+                .strip_prefix("traceroute to ")
+                .or_else(|| line.strip_prefix("traceroute6 to "))?;
+            header.split_once('(')?.1.split_once(')')?.0.parse().ok()
+        })
+    });
+    let (hops, reached) = trace_details(stdout, destination);
+    let raw_error = match success {
+        None => Some("路由追踪超时。仅显示已收到的结果。".to_owned()),
+        Some(false) => Some("路由追踪失败，请检查目标和网络连接。".to_owned()),
+        Some(true) if !reached => Some("未确认到达目标。部分路由可能不响应探测。".to_owned()),
+        Some(true) => None,
+    };
+    TracerouteReport {
+        target: host,
+        completed: raw_error.is_none(),
+        hops,
+        raw_error,
+        generated_at: Utc::now(),
     }
 }
 
 pub fn parse_traceroute_output(text: &str) -> Vec<TracerouteHop> {
+    trace_details(text, None).0
+}
+
+fn trace_details(text: &str, destination: Option<std::net::IpAddr>) -> (Vec<TracerouteHop>, bool) {
     let mut hops = Vec::new();
+    let mut reached = false;
     for line in text.lines() {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 2 {
-            continue;
-        }
-        let Ok(hop_num) = cols[0].parse::<u8>() else {
+        let mut cols = line.split_whitespace().peekable();
+        let Some(hop) = cols.next().and_then(|s| s.parse::<u8>().ok()) else {
             continue;
         };
-        let mut ip: Option<String> = None;
-        let mut rtts = Vec::new();
-        let mut idx = 1;
-        while idx < cols.len() {
-            let tok = cols[idx];
-            if tok == "*" {
-                idx += 1;
-                continue;
-            }
-            if ip.is_none() && (tok.contains('.') || tok.contains(':')) && tok.parse::<f64>().is_err()
-            {
-                ip = Some(tok.to_string());
-                idx += 1;
-                continue;
-            }
-            if idx + 1 < cols.len()
-                && cols[idx + 1] == "ms"
-                && let Ok(v) = tok.parse::<f64>()
-            {
-                rtts.push((v * 10.0).round() / 10.0);
-                idx += 2;
-                continue;
-            }
-            idx += 1;
+        if cols.peek().is_none() {
+            continue;
         }
-        let timed_out = ip.is_none();
-        hops.push(TracerouteHop {
-            hop: hop_num,
-            ip,
-            rtt_ms: rtts,
-            timed_out,
-        });
+        reached = false;
+        let mut replies = Vec::<TracerouteHop>::new();
+        let mut at_destination = false;
+        let mut current = None;
+        while let Some(tok) = cols.next() {
+            if let Ok(addr) = tok.parse::<std::net::IpAddr>() {
+                at_destination = Some(addr) == destination;
+                let ip = addr.to_string();
+                let index = replies
+                    .iter()
+                    .position(|r| r.ip.as_ref() == Some(&ip))
+                    .unwrap_or_else(|| {
+                        replies.push(TracerouteHop {
+                            hop,
+                            ip: Some(ip),
+                            rtt_ms: Vec::new(),
+                            timed_out: false,
+                        });
+                        replies.len() - 1
+                    });
+                current = Some(index);
+            } else if let Some(index) = current
+                && cols.peek() == Some(&"ms")
+                && let Ok(v) = tok.parse::<f64>()
+                && v.is_finite()
+                && v >= 0.0
+            {
+                cols.next();
+                // !H, !N, !X, ... are explicit failures even if the target replied.
+                reached |= at_destination
+                    && !cols
+                        .peek()
+                        .is_some_and(|s| s.starts_with('!') && s.len() > 1);
+                replies[index].rtt_ms.push((v * 10.0).round() / 10.0);
+            }
+        }
+        if replies.is_empty() {
+            replies.push(TracerouteHop {
+                hop,
+                ip: None,
+                rtt_ms: Vec::new(),
+                timed_out: true,
+            });
+        }
+        hops.extend(replies);
     }
-    hops
+    (hops, reached)
 }
 
 /// Inspects a remote server's TLS version, cipher, certificate chain subject/issuer, validity,
@@ -640,5 +701,47 @@ traceroute to 1.1.1.1 (1.1.1.1), 18 hops max, 52 byte packets
         assert!(!hops[0].timed_out);
         assert!(hops[1].timed_out);
         assert_eq!(hops[2].ip.as_deref(), Some("1.1.1.1"));
+    }
+
+    #[test]
+    fn traceroute_requires_a_destination_response_and_separates_multipath() {
+        let header = "traceroute to test.invalid (192.0.2.9), 18 hops max";
+        let path = "1 192.0.2.1 1.0 ms 192.0.2.2 8.25 ms\n2 * *\n";
+        let report = |suffix: &str| {
+            trace_report(
+                "test.invalid".into(),
+                Some(true),
+                &format!("{path}{suffix}"),
+                header,
+            )
+        };
+        let partial = report("");
+        assert!(!partial.completed);
+        assert!(partial.raw_error.is_some());
+        assert_eq!(partial.hops[0].rtt_ms, [1.0]);
+        assert_eq!(partial.hops[1].rtt_ms, [8.3]);
+        assert_eq!(partial.hops[1].hop, 1);
+        assert!(partial.hops[2].timed_out);
+        assert!(!report("3 192.0.2.9 20 ms !H").completed);
+        assert!(!report("3 192.0.2.9").completed);
+        assert!(report("3 * 192.0.2.9 20 ms").completed);
+        assert!(
+            trace_report("2001:db8::1".into(), Some(true), "1 2001:db8:0::1 1 ms", "").completed
+        );
+        assert!(!trace_report("192.0.2.1".into(), Some(false), "1 192.0.2.1 2 ms", "").completed);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn traceroute_timeout_keeps_partial_replies() {
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command.args(["-c", "echo '1 192.0.2.1 3.1 ms'; exec /bin/sleep 5"]);
+        let (status, out, err) = collect_trace(&mut command, Duration::from_millis(500))
+            .await
+            .unwrap();
+        assert_eq!(status, None);
+        let report = trace_report("192.0.2.9".into(), status, &out, &err);
+        assert!(!report.completed && report.raw_error.is_some());
+        assert_eq!(report.hops[0].rtt_ms, [3.1]);
     }
 }

@@ -1525,15 +1525,15 @@ export const LocalNetworkPage: React.FC<Props> = React.memo(({
                   <div className="mb-2 flex items-center justify-between">
                     <span className="font-semibold">{tr("Traceroute 路由路径：")}{traceReport.target}</span>
                     <span className="mono text-[10.5px] text-[var(--ds-text-secondary)]">
-                      {tr("共 ")}{traceReport.hops.length}{tr(" 跳")}
+                      {tr("共 ")}{new Set(traceReport.hops.map(h => h.hop)).size}{tr(" 跳")}
                     </span>
                   </div>
                   {traceReport.raw_error && (
-                    <div className="mb-2 text-[11px] text-[var(--ds-amber)]">{traceReport.raw_error}</div>
+                    <div className="mb-2 text-[11px] text-[var(--ds-amber)]">{statusLabel(traceReport.raw_error)}</div>
                   )}
                   <div className="max-h-48 divide-y divide-[var(--ds-separator)] overflow-auto rounded-lg border border-[var(--ds-separator)] bg-[var(--ds-card-cell)] font-mono text-[11px]">
                     {traceReport.hops.map((h) => (
-                      <div key={h.hop} className="flex items-center justify-between px-3 py-1.5">
+                      <div key={`${h.hop}-${h.ip}`} className="flex items-center justify-between px-3 py-1.5">
                         <span>
                           <span className="inline-block w-6 text-[var(--ds-text-secondary)]">#{h.hop}</span>
                           {h.timed_out ? (

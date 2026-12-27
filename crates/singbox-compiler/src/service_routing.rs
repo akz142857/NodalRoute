@@ -738,17 +738,23 @@ pub fn classify_source_update(
     }
 }
 
-/// Applies safe transport defaults for borrowed outbounds without breaking
-/// sing-box 1.14.9 protocol constraints (e.g. AnyTLS rejects `tcp_fast_open`).
+/// Keep main-profile and borrowed service outbounds on the same transport defaults.
 pub fn apply_safe_transport_options(ob: &mut Value, settings: &AppSettings) {
-    if !settings.tcp_fast_open {
+    // sing-box rejects TFO with an explicit network strategy or interface type.
+    // Preserve the source's path selection and any explicit dialer options.
+    if !settings.tcp_fast_open
+        || !ob["network_strategy"].is_null()
+        || !ob["network_type"].is_null()
+        || ob["transport"]["type"] == "quic"
+    {
         return;
     }
     let ty = ob.get("type").and_then(Value::as_str).unwrap_or("");
     // Built-in sing-box 1.14.9 rejects `tcp_fast_open` on AnyTLS; QUIC/UDP protocols don't use TFO.
     if matches!(
         ty,
-        "http"
+        "direct"
+            | "http"
             | "socks"
             | "shadowsocks"
             | "vmess"

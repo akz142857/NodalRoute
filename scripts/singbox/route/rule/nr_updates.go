@@ -6,8 +6,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
+	"net"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -66,8 +68,8 @@ func (s *RemoteRuleSet) nrRestore() {
 
 func (s *RemoteRuleSet) nrSave(saved *adapter.SavedBinary) error {
 	if c, ok := s.cacheFile.(nrCache); ok {
-		// Never rotate a corrupt or unrelated current entry over a usable backup.
-		return c.NRSave(s.tag, saved, s.nrSource == "cache" || (s.nrSource == "remote" && !s.nrWriteFailed))
+		// Never rotate a corrupt, failed-write, or unrelated current entry over a usable backup.
+		return c.NRSave(s.tag, saved, (s.nrSource == "cache" || s.nrSource == "remote") && !s.nrWriteFailed)
 	}
 	return s.cacheFile.SaveRuleSet(s.tag, saved)
 }
@@ -80,7 +82,7 @@ func (s *RemoteRuleSet) nrNext() time.Time {
 }
 
 func nrDelay(interval time.Duration, failures int) time.Duration {
-	if failures == 0 {
+	if failures <= 0 {
 		return interval
 	}
 	delays := [...]time.Duration{5, 15, 30, 60}
@@ -92,13 +94,17 @@ type nrHTTPError int
 func (e nrHTTPError) Error() string { return fmt.Sprintf("HTTP %d", e) }
 func nrReason(err error) string {
 	var cert *tls.CertificateVerificationError
+	var invalid x509.CertificateInvalidError
+	var hostErr x509.HostnameError
+	var authErr x509.UnknownAuthorityError
 	var status nrHTTPError
+	var netErr net.Error
 	switch {
-	case errors.As(err, &cert):
+	case errors.As(err, &cert), errors.As(err, &invalid), errors.As(err, &hostErr), errors.As(err, &authErr):
 		return "certificate"
 	case errors.As(err, &status):
 		return fmt.Sprintf("http_%d", status)
-	case errors.Is(err, context.DeadlineExceeded):
+	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()):
 		return "timeout"
 	default:
 		return "network"

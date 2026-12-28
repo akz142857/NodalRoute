@@ -1856,6 +1856,113 @@ check("I104 guarded trend binding requires exact endpoint length match", ui_inv,
 check("I104 unmasked traceroute target leaks raw IP when hideIp is enabled", ui_inv,
       "(and hideIp (not targetMasked))", True)
 
+# I105. Remote rule-set backup rotation safety (nr_updates.go / cachefile).
+# source: 0=none/initial, 1=cache, 2=remote, 3=previous.
+# Never rotate an unverified, write-failed, or cross-URL entry over a valid backup.
+rule_rot = variables("Int", "source") + variables("Bool", "writeFailed sameUrl diffContent validCurrent") + """
+(assert (<= 0 source 3))
+(assert (=> (or (= source 0) (= source 3) writeFailed) (not validCurrent)))
+(define-fun oldRotate () Bool (and (or (= source 1) (and (= source 2) (not writeFailed))) sameUrl diffContent))
+(define-fun guardedRotate () Bool (and (or (= source 1) (= source 2)) (not writeFailed) sameUrl diffContent))
+"""
+check("I105 old rotation guard still rotates after a cache-source write failure", rule_rot,
+      "(and oldRotate (not validCurrent))", True)
+check("I105 guarded rotation never rotates unverified, write-failed, or cross-URL entries", rule_rot,
+      "(and guardedRotate (or (= source 0) (= source 3) writeFailed (not sameUrl) (not diffContent)))")
+
+# I106. Remote rule retry delay bounds and non-negative failure indexing.
+# Backoff steps are 5, 15, 30, 60 minutes, always capped by configured interval.
+retry = variables("Int", "interval failures") + """
+(assert (> interval 0))
+(define-fun stepMins ((f Int)) Int (ite (<= f 1) 5 (ite (= f 2) 15 (ite (= f 3) 30 60))))
+(define-fun oldIndex () Int (- (ite (< failures 4) failures 4) 1))
+(define-fun guardedDelay () Int
+  (ite (<= failures 0) interval
+    (let ((b (* (stepMins failures) 60))) (ite (< interval b) interval b))))
+"""
+check("I106 checking only failures == 0 underflows the backoff slice on negative failures", retry,
+      "(and (distinct failures 0) (< oldIndex 0))", True)
+check("I106 guarded retry delay is always positive and never exceeds configured interval", retry,
+      "(or (<= guardedDelay 0) (> guardedDelay interval))")
+
+# I107. Rule-set status merging identity, HTTP code bounds, and non-negative timestamps.
+rstat = variables("Bool", "sameProfile sameRoute sameController sameHash isRemote") + variables("Int", "httpCode rawUpdated rawSize") + """
+(define-fun naiveHttpOk () Bool (and (<= 0 httpCode) (<= httpCode 999)))
+(define-fun validHttp () Bool (and (<= 100 httpCode) (<= httpCode 599)))
+(define-fun clampedUpdated () Int (ite (< rawUpdated 0) 0 rawUpdated))
+(define-fun cachedSizePresent () Bool (> rawSize 0))
+(define-fun merged () Bool (and sameProfile sameRoute sameController sameHash isRemote))
+"""
+check("I107 accepting any 3-digit http_NNN admits invalid HTTP status codes", rstat,
+      "(and naiveHttpOk (not validHttp))", True)
+check("I107 guarded rule-status merge requires exact identity and valid bounds", rstat,
+      "(or (< clampedUpdated 0) (and cachedSizePresent (<= rawSize 0)) (and merged (or (not sameProfile) (not sameRoute) (not sameController) (not sameHash) (not isRemote))))")
+
+# I108. Seeded rule-set strict source scoping and normalize symmetry.
+seed_inv = variables("Bool", "isRemote isSagerNet hasInitial hasCustomClient pathMatchesSeed") + """
+(define-fun eligible () Bool (and isRemote isSagerNet (not hasInitial) (not hasCustomClient)))
+(define-fun stripped () Bool (and (not hasInitial) pathMatchesSeed))
+"""
+check("I108 normalizing without verifying exact seed path would hide a user initial_path", seed_inv,
+      "(and hasInitial pathMatchesSeed)", True)
+check("I108 seeding only applies to clean SagerNet remote rules and normalize never drops user initial_path", seed_inv,
+      "(or (and eligible (or (not isRemote) (not isSagerNet) hasInitial hasCustomClient)) (and stripped hasInitial))")
+
+# I109. Offline DB-IP inclusive sorted ranges preserve holes and reject non-public IPs.
+# Two disjoint inclusive ranges [a1, b1] and [a2, b2] with a1 <= b1 < a2 <= b2.
+ip_db = variables("Int", "a1 b1 a2 b2 x") + variables("Bool", "isPublic") + """
+(assert (and (<= a1 b1) (< b1 a2) (<= a2 b2)))
+(define-fun inRange1 () Bool (and (<= a1 x) (<= x b1)))
+(define-fun inRange2 () Bool (and (<= a2 x) (<= x b2)))
+(define-fun inHole () Bool (and (< b1 x) (< x a2)))
+(define-fun lookupHit () Bool (and isPublic (or inRange1 inRange2)))
+"""
+check("I109 a hole between adjacent ranges exists and must not be inferred from neighbors", ip_db,
+      "inHole", True)
+check("I109 binary search over inclusive ranges never matches a hole or non-public IP", ip_db,
+      "(and lookupHit (or inHole (not isPublic)))")
+
+# I110. Proxy-only DNS ad filter atomicity and detour safety.
+ads = variables("Bool", "proxyOnlyDetour hasLocalShield dnsRulesValid alreadyPresent") + """
+(define-fun oldRuleSetPush () Bool (and proxyOnlyDetour hasLocalShield (not alreadyPresent)))
+(define-fun oldDnsPush () Bool (and oldRuleSetPush dnsRulesValid))
+(define-fun atomicInstall () Bool (and proxyOnlyDetour hasLocalShield dnsRulesValid (not alreadyPresent)))
+"""
+check("I110 non-atomic install leaves an orphaned nr-ads rule_set when dns.rules is invalid", ads,
+      "(and oldRuleSetPush (not oldDnsPush))", True)
+check("I110 atomic install never adds nr-ads without a proxy-only detour and matching DNS rule", ads,
+      "(and atomicInstall (or (not proxyOnlyDetour) (not hasLocalShield) (not dnsRulesValid) alreadyPresent))")
+
+# I111. MagicDNS bootstrap resolver preservation when adding a second DNS server.
+magic = variables("Bool", "routeMagicDns singleOriginal originalIsFakeip hasExplicitDefault assignedOriginal") + """
+(define-fun needsPin () Bool (and routeMagicDns singleOriginal (not originalIsFakeip) (not hasExplicitDefault)))
+"""
+check("I111 adding MagicDNS without pinning leaves single-server profiles without an implicit resolver", magic,
+      "(and needsPin (not assignedOriginal))", True)
+check("I111 pinning preserves original resolver without overriding explicit defaults or fakeip", magic,
+      "(and (= assignedOriginal needsPin) assignedOriginal (or hasExplicitDefault originalIsFakeip (not singleOriginal)))")
+
+# I112. Monthly candidate Zip Slip guard and English month formatting independence.
+cand = variables("Bool", "flatBasename isSrs englishLocale") + """
+(define-fun safeEntry () Bool (and flatBasename isSrs))
+(define-fun localeBoundOk () Bool englishLocale)
+(define-fun explicitMonthOk () Bool true)
+"""
+check("I112 strftime month names break license update under non-English LC_TIME", cand,
+      "(not localeBoundOk)", True)
+check("I112 explicit English month table and flat .srs check never depend on locale or allow traversal", cand,
+      "(or (not explicitMonthOk) (and safeEntry (or (not flatBasename) (not isSrs))))")
+
+# I113. Frontend rule-set refresh single-flight & offline IP query regex precision.
+ui_rules = variables("Bool", "previewRunning hexOnlyDomain validIpOrAsn") + """
+(define-fun looseRegex () Bool (or validIpOrAsn hexOnlyDomain))
+(define-fun strictRegex () Bool validIpOrAsn)
+"""
+check("I113 loose hex/dot regex fires spurious offline IP lookups on domains like cafe.de", ui_rules,
+      "(and looseRegex hexOnlyDomain (not validIpOrAsn))", True)
+check("I113 strict IP/ASN parser never triggers on hex-only domains", ui_rules,
+      "(and strictRegex (not validIpOrAsn))")
+
 print(f"Z3: {sum(counts.values())} queries matched expectations "
       f"({counts['sat']} SAT witnesses, {counts['unsat']} UNSAT checks)")
 

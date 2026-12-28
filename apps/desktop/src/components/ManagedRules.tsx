@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { RefreshCw } from "lucide-react";
 import { ConfirmSheet } from "./ConfirmSheet";
-import { statusLabel, tr } from "../interface";
+import { statusLabel, tr, useLanguage } from "../interface";
 import type { RuleSetStatus } from "../types";
 
 interface Source { identity: string; host: string; tag: string; proxy: boolean }
@@ -25,15 +25,15 @@ const caption = "text-[var(--ds-text-secondary)]";
 const primary = "rounded-lg bg-[var(--ds-accent)] px-3 py-1.5 font-medium text-white disabled:opacity-50";
 const field = "hig-input w-full min-w-0 rounded-lg px-2 py-1.5";
 
-function versionRow(label: string, version?: Version) {
+function versionRow(label: string, locale: string, version?: Version) {
   if (!version) return null;
   return (
-    <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
+    <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1 tabular-nums">
       <span className="font-medium">{label}</span>
       <span className="mono select-text break-all text-[11px]" title={version.sha256}>
         SHA-256 {version.sha256.slice(0, 12)}…
       </span>
-      <span className={caption}>{version.bytes.toLocaleString()} B · {new Date(version.verified_at * 1000).toLocaleString()}</span>
+      <span className={caption}>{version.bytes.toLocaleString(locale)} B · {new Date(version.verified_at * 1000).toLocaleString(locale)}</span>
     </div>
   );
 }
@@ -52,6 +52,8 @@ export function ManagedRules({ profileId, sources, children, onRefresh }: {
   sources: RuleSetStatus[];
   children: (managed?: string) => ReactNode;
 }) {
+  const language = useLanguage();
+  const locale = language === "en" ? "en-US" : "zh-CN";
   const [status, setStatus] = useState<Status>();
   const [source, setSource] = useState("");
   const [hit, setHit] = useState("");
@@ -142,11 +144,11 @@ export function ManagedRules({ profileId, sources, children, onRefresh }: {
         {error && <p role="alert" className="break-words text-[var(--ds-red)]">{error}</p>}
         {record && <div className="space-y-1.5 rounded-lg bg-[var(--ds-surface)] p-2.5">
           <div className="break-all font-medium">{record.source.tag} · {record.source.host}</div>
-          {versionRow(tr("当前版本"), record.current)}
-          {versionRow(tr("候选版本"), record.staged)}
-          {versionRow(tr("上个版本"), record.previous)}
-          <div className={caption}>{tr("上次检查 · {0}", new Date(record.checked_at * 1000).toLocaleString())}</div>
-          {record.automatic && !record.staged && record.next_check > 0 && <div className={caption}>{tr("下次检查 {0}", new Date(record.next_check * 1000).toLocaleString())}</div>}
+          {versionRow(tr("当前版本"), locale, record.current)}
+          {versionRow(tr("候选版本"), locale, record.staged)}
+          {versionRow(tr("上个版本"), locale, record.previous)}
+          <div className={`${caption} tabular-nums`}>{tr("上次检查 · {0}", new Date(record.checked_at * 1000).toLocaleString(locale))}</div>
+          {record.automatic && !record.staged && record.next_check > 0 && <div className={`${caption} tabular-nums`}>{tr("下次检查 {0}", new Date(record.next_check * 1000).toLocaleString(locale))}</div>}
           {record.failures > 0 && <p className="text-[var(--ds-amber)]">{record.last_failure ? statusLabel(record.last_failure) : tr("上次检查失败，保留原版本")}</p>}
           {record.staged && <p>{tr("新版本已通过隔离验证")}</p>}
           {!selected && <p>{tr("当前来源已变更，取消托管后可重新选择。")}</p>}

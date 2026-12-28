@@ -17,7 +17,7 @@ COMMIT = "45705f2fd5aaece9b64ee55802b5ec04e658c6a0"
 UPSTREAM = f"sing-box-{VERSION}.tar.gz"
 SOURCE = f"sing-box-{VERSION}-source.zip"
 SHA256 = "04cbbccd0efe6637527e0f2a0843b0f74ef02c3c50283fc8aadaa57298044389"
-TREE_SHA256 = "9c98ed9787bcb028da336f5df0d1655978458cece31dd7211776fe4ea48ac666"
+TREE_SHA256 = "ed8c8002959b59bc38a75c7cb3297cefc3f41e03a7873ad2f40d218377f5e851"
 GO = "go1.26.11"
 KIT = (ROOT / "proxy").is_dir() and (ROOT / "source/go.mod").is_file()
 # All .mod and .zip files used across the three targets, sorted by proxy path.

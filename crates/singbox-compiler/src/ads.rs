@@ -19,6 +19,15 @@ pub(super) fn install(doc: &mut Value, injected: &[(String, ProvenanceOrigin)]) 
     else {
         return;
     };
+    // Verify both route.rule_set and dns.rules can be updated atomically before
+    // mutating either section so malformed dns.rules never leaves an orphaned set (I110).
+    let dns_rules_writable = doc
+        .get("dns")
+        .and_then(Value::as_object)
+        .is_some_and(|dns| dns.get("rules").is_none_or(Value::is_array));
+    if !dns_rules_writable {
+        return;
+    }
     let Some(route) = doc.get_mut("route").and_then(Value::as_object_mut) else {
         return;
     };
@@ -27,14 +36,17 @@ pub(super) fn install(doc: &mut Value, injected: &[(String, ProvenanceOrigin)]) 
         .and_then(Value::as_array)
         .is_some_and(|rules| {
             rules.iter().any(|rule| {
-                rule["action"] == "reject"
-                    && rule["domain_suffix"]
+                if rule["action"] != "reject"
+                    || !rule["domain_suffix"]
                         .as_array()
                         .is_some_and(|a| a.iter().any(|d| d == "doubleclick.net"))
-                    && injected.iter().any(|(sig, origin)| {
-                        matches!(origin, ProvenanceOrigin::RuntimeInjected)
-                            && sig == &rule.to_string()
-                    })
+                {
+                    return false;
+                }
+                let rendered = rule.to_string();
+                injected.iter().any(|(sig, origin)| {
+                    matches!(origin, ProvenanceOrigin::RuntimeInjected) && sig == &rendered
+                })
             })
         })
     {
@@ -95,7 +107,13 @@ mod tests {
             install(&mut doc, &injected);
             assert_eq!(doc, expected);
         }
-        doc["dns"]["servers"][0]["detour"] = json!("p");
+        // I110: non-array dns.rules must not leave an orphaned rule_set behind.
+        doc["dns"] = json!({"servers":[{"detour":"p"}],"rules":"invalid"});
+        let malformed = doc.clone();
+        install(&mut doc, &injected);
+        assert_eq!(doc, malformed);
+
+        doc["dns"] = json!({"servers":[{"detour":"p"}]});
         install(&mut doc, &injected);
         install(&mut doc, &injected);
         assert_eq!(doc["route"]["rule_set"].as_array().unwrap().len(), 1);

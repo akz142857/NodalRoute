@@ -19,6 +19,29 @@ fn controller(data: &OrchestratorData, profile: &str) -> Option<ClashApiClient> 
     }
 }
 
+fn rule_id(tag: &str, url: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(tag.as_bytes());
+    hasher.update(b"\0");
+    if url.contains("{tag}") {
+        hasher.update(url.replace("{tag}", tag).as_bytes());
+    } else {
+        hasher.update(url.as_bytes());
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn valid_failure(code: &str) -> bool {
+    matches!(
+        code,
+        "" | "storage" | "timeout" | "certificate" | "network" | "invalid" | "too_large"
+    ) || code
+        .strip_prefix("http_")
+        .filter(|v| v.len() == 3 && v.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|v| v.parse::<u16>().ok())
+        .is_some_and(|n| (100..=599).contains(&n))
+}
+
 fn merge(doc: &Value, live: Vec<RuleUpdate>) -> Vec<RuleSetStatus> {
     let mut rows = singbox_compiler::diff_and_guard::inspect_rule_sets(doc);
     let mut updates: HashMap<_, _> = live
@@ -42,8 +65,7 @@ fn merge(doc: &Value, live: Vec<RuleUpdate>) -> Vec<RuleSetStatus> {
             continue;
         }
         row.bundled = rule_seeds::available(set);
-        let expanded = url.replace("{tag}", &row.tag);
-        let id = hex::encode(Sha256::digest(format!("{}\0{}", row.tag, expanded)));
+        let id = rule_id(&row.tag, &url);
         if let Some(mut state) = updates.remove(&id) {
             if !matches!(
                 state.source.as_str(),
@@ -51,17 +73,13 @@ fn merge(doc: &Value, live: Vec<RuleUpdate>) -> Vec<RuleSetStatus> {
             ) {
                 continue;
             }
-            if !matches!(
-                state.failure.as_str(),
-                "" | "storage" | "timeout" | "certificate" | "network" | "invalid" | "too_large"
-            ) && !state
-                .failure
-                .strip_prefix("http_")
-                .is_some_and(|v| v.len() == 3 && v.bytes().all(|b| b.is_ascii_digit()))
-            {
+            if !valid_failure(&state.failure) {
                 state.failure = "network".into();
             }
-            row.cached_size_bytes = Some(state.size);
+            // Clamp timestamps and omit zero-byte size reports (I107).
+            state.updated = state.updated.max(0);
+            state.next = state.next.max(0);
+            row.cached_size_bytes = (state.size > 0).then_some(state.size);
             row.runtime = Some(state);
         }
     }
@@ -95,16 +113,53 @@ impl Orchestrator {
 mod tests {
     use super::*;
     use serde_json::json;
+
     #[test]
     fn source_change_and_private_values_never_cross_ipc() {
         let url = "https://user:fixture@example.org/a.srs?token=private";
         let mut doc = json!({"route":{"rule_set":[{"type":"remote","tag":"t","url":url}]}});
-        let state:RuleUpdate=serde_json::from_value(json!({"id":hex::encode(Sha256::digest(format!("t\0{url}"))),"source":"cache","size":16,"updated":7,"next":15,"failure":url})).unwrap();
+        let state: RuleUpdate = serde_json::from_value(json!({
+            "id": rule_id("t", url),
+            "source": "cache",
+            "size": 16,
+            "updated": 7,
+            "next": 15,
+            "failure": url
+        }))
+        .unwrap();
         let rows = merge(&doc, vec![state.clone()]);
         assert_eq!(rows[0].runtime.as_ref().unwrap().failure, "network");
         assert_eq!(rows[0].url.as_deref(), Some("https://example.org"));
         assert!(!serde_json::to_string(&rows).unwrap().contains("private"));
         doc["route"]["rule_set"][0]["url"] = json!("https://example.org/other.srs");
         assert!(merge(&doc, vec![state])[0].runtime.is_none());
+    }
+
+    #[test]
+    fn i107_sanitizes_http_codes_negative_timestamps_and_zero_size() {
+        let url = "https://example.org/{tag}.srs";
+        let doc = json!({"route":{"rule_set":[{"type":"remote","tag":"ads","url":url}]}});
+        for (raw_failure, want_failure) in [
+            ("http_503", "http_503"),
+            ("http_404", "http_404"),
+            ("http_000", "network"),
+            ("http_999", "network"),
+            ("certificate", "certificate"),
+        ] {
+            let state: RuleUpdate = serde_json::from_value(json!({
+                "id": hex::encode(Sha256::digest("ads\0https://example.org/ads.srs")),
+                "source": "initial",
+                "size": 0,
+                "updated": -5,
+                "next": -1,
+                "failure": raw_failure
+            }))
+            .unwrap();
+            let rows = merge(&doc, vec![state]);
+            let rt = rows[0].runtime.as_ref().unwrap();
+            assert_eq!(rt.failure, want_failure);
+            assert_eq!((rt.updated, rt.next), (0, 0));
+            assert_eq!(rows[0].cached_size_bytes, None);
+        }
     }
 }

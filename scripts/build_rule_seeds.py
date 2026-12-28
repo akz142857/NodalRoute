@@ -5,12 +5,14 @@ Run python3 scripts/build_rule_seeds.py /path/to/sing-box geosite.tar.gz country
 with the desktop's pinned sing-box. Review the input revisions and refresh the license
 notice and offline-sources.json together using offline_candidate.py.
 """
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import gzip
 import hashlib
 import io
 import ipaddress
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -52,12 +54,20 @@ def build(binary, sites, countries, pins=PINS, destination=ASSETS):
             ipaddress.ip_address(start), ipaddress.ip_address(end))
         ranges.setdefault(country, []).extend(map(str, blocks))
     with tempfile.TemporaryDirectory() as directory:
-        source = Path(directory) / "source.json"
-        output = source.with_suffix(".srs")
-        for code, blocks in ranges.items():
+        workdir = Path(directory)
+
+        def compile_country(item):
+            code, blocks = item
+            source = workdir / f"{code}.json"
+            output = workdir / f"{code}.srs"
             source.write_text(json.dumps({"version": 1, "rules": [{"ip_cidr": blocks}]}))
             subprocess.run([binary, "rule-set", "compile", "-o", output, source], check=True)
-            rules[f"geoip-{code.lower()}.srs"] = output.read_bytes()
+            return f"geoip-{code.lower()}.srs", output.read_bytes()
+
+        workers = min(8, os.cpu_count() or 1)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for name, payload in pool.map(compile_country, sorted(ranges.items())):
+                rules[name] = payload
 
     # SRS already compresses its payload. Store it directly for random access.
     result = io.BytesIO()

@@ -375,14 +375,18 @@ export const OverridesPage: React.FC<Props> = React.memo(({
     }
   }, []);
 
+  const previewPending = React.useRef(false);
+
   const runPreview = async (pid: string) => {
     if (!pid || pid !== currentPid.current) return;
     ++ruleRequest.current;
     const request = ++previewRequest.current;
+    previewPending.current = true;
     try {
       const out = await api.previewCompile(pid);
       if (request !== previewRequest.current || pid !== currentPid.current) return;
       setPreview(out);
+      previewPending.current = false;
       // The rule-set lookup reuses the compile cache after the first call.
       await refreshRules(pid);
     } catch (e) {
@@ -390,6 +394,8 @@ export const OverridesPage: React.FC<Props> = React.memo(({
         setRuleSets([]);
         onNotify(formatError(e));
       }
+    } finally {
+      if (request === previewRequest.current) previewPending.current = false;
     }
   };
 
@@ -406,7 +412,7 @@ export const OverridesPage: React.FC<Props> = React.memo(({
     if (!visible) return;
     // Keep previous preview visible during background re-compile to avoid blank layout flash.
     void runPreview(effectivePid);
-    return () => { previewRequest.current++; ruleRequest.current++; };
+    return () => { previewRequest.current++; ruleRequest.current++; previewPending.current = false; };
   }, [visible, effectivePid, profiles, overrides]);
 
   useEffect(() => {
@@ -417,7 +423,8 @@ export const OverridesPage: React.FC<Props> = React.memo(({
       busy = true;
       try { await refreshRules(effectivePid); } finally { busy = false; }
     };
-    void refresh();
+    // Avoid racing with an in-flight runPreview, which already refreshes rules after compiling.
+    if (!previewPending.current) void refresh();
     const timer = window.setInterval(refresh, 30000);
     document.addEventListener("visibilitychange", refresh);
     return () => {

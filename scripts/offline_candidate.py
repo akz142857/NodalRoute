@@ -20,12 +20,30 @@ def download(url, dest):
                     "--location", "--output", dest, url], check=True)
 
 
+_ENGLISH_MONTHS = (
+    "", "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+)
+
+
 def csv_digest(path):
+    limit = 128 * 1024 * 1024
+    digest = hashlib.sha256()
+    total = 0
+    lines = 0
     with gzip.open(path) as stream:
-        data = stream.read(128 * 1024 * 1024 + 1)
-    if len(data) > 128 * 1024 * 1024 or data.count(b"\n") < 300000:
+        while True:
+            chunk = stream.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise ValueError("invalid DB-IP snapshot size")
+            lines += chunk.count(b"\n")
+            digest.update(chunk)
+    if lines < 300000:
         raise ValueError("invalid DB-IP snapshot size")
-    return hashlib.sha256(data).hexdigest()
+    return digest.hexdigest()
 
 
 def verify(binary, path):
@@ -34,9 +52,13 @@ def verify(binary, path):
         if len(names) < rules.PINS["rules"] * 0.9 or not {
                 "geoip-cn.srs", "geosite-cn.srs", "geosite-category-ads-all.srs"}.issubset(names):
             raise ValueError("missing baseline rules")
+        seen = set()
         rows = []
         for name in names:
-            dest = Path(tmp) / Path(name).name
+            if Path(name).name != name or not name.endswith(".srs") or name in seen:
+                raise ValueError(f"invalid rule seed archive entry: {name}")
+            seen.add(name)
+            dest = Path(tmp) / name
             dest.write_bytes(archive.read(name))
             rows.append(dict(tag=dest.stem, type="local", format="binary", path=str(dest)))
         config = Path(tmp) / "check.json"
@@ -60,7 +82,8 @@ def generate(binary, month, revision, inputs, output):
     for old, new in ((rules.PINS["geosite"], revision), (rules.PINS["month"], month)):
         text = text.replace(old, new)
     def label(value):
-        return datetime.strptime(value, "%Y-%m").strftime("%B %Y")
+        year, mon = value.split("-")
+        return f"{_ENGLISH_MONTHS[int(mon)]} {year}"
 
     (output/"licenses").mkdir(exist_ok=True)
     (output/"licenses/RuleSets.txt").write_text(text.replace(label(rules.PINS["month"]), label(month)))

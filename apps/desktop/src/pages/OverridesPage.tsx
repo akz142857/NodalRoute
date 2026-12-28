@@ -31,6 +31,7 @@ import {
 import type { CompilationOutput, OverrideLayer, ProfileMeta, RuleSetStatus } from "../types";
 import { api, formatError, hasAiLabel } from "../api";
 import { copyTextToClipboard } from "../utils/clipboard";
+import { RuleUpdateInfo } from "../components/RuleUpdateInfo";
 import { AppleSheet } from "../components/AppleSheet";
 
 function ruleSetLabel(rs: RuleSetStatus) {
@@ -328,6 +329,7 @@ export const OverridesPage: React.FC<Props> = React.memo(({
   const effectivePid = profiles.some(p => p.id === selectedPid) ? selectedPid
     : profiles.find(p => p.id === activeProfileId)?.id ?? profiles[0]?.id ?? "";
   const previewRequest = React.useRef(0);
+  const ruleRequest = React.useRef(0);
   const currentPid = React.useRef(effectivePid);
   currentPid.current = effectivePid;
 
@@ -361,16 +363,28 @@ export const OverridesPage: React.FC<Props> = React.memo(({
     return tr("走 {0}：{1}{2}", effectiveProxyGroup, sample, suffix);
   }, [language, sanitizedValues, visualAction, effectiveProxyGroup]);
 
+  const refreshRules = React.useCallback(async (pid: string) => {
+    if (!pid || pid !== currentPid.current) return;
+    const request = ++ruleRequest.current;
+    const current = () => request === ruleRequest.current && pid === currentPid.current;
+    try {
+      const rows = await api.inspectRuleSets(pid);
+      if (current()) setRuleSets(rows);
+    } catch {
+      if (current()) setRuleSets(rows => rows.map(row => ({ ...row, runtime: null })));
+    }
+  }, []);
+
   const runPreview = async (pid: string) => {
     if (!pid || pid !== currentPid.current) return;
+    ++ruleRequest.current;
     const request = ++previewRequest.current;
     try {
       const out = await api.previewCompile(pid);
       if (request !== previewRequest.current || pid !== currentPid.current) return;
       setPreview(out);
       // The rule-set lookup reuses the compile cache after the first call.
-      const rs = await api.inspectRuleSets(pid);
-      if (request === previewRequest.current && pid === currentPid.current) setRuleSets(rs);
+      await refreshRules(pid);
     } catch (e) {
       if (request === previewRequest.current && pid === currentPid.current) {
         setRuleSets([]);
@@ -384,11 +398,33 @@ export const OverridesPage: React.FC<Props> = React.memo(({
   }, [inspectTarget]);
 
   useEffect(() => {
+    setRuleSets([]);
+    setPreview(null);
+  }, [effectivePid]);
+
+  useEffect(() => {
     if (!visible) return;
     // Keep previous preview visible during background re-compile to avoid blank layout flash.
     void runPreview(effectivePid);
-    return () => { previewRequest.current++; };
+    return () => { previewRequest.current++; ruleRequest.current++; };
   }, [visible, effectivePid, profiles, overrides]);
+
+  useEffect(() => {
+    if (!visible || !effectivePid || previewTab !== "ruleset") return;
+    let busy = false;
+    const refresh = async () => {
+      if (busy || document.hidden) return;
+      busy = true;
+      try { await refreshRules(effectivePid); } finally { busy = false; }
+    };
+    void refresh();
+    const timer = window.setInterval(refresh, 30000);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [visible, effectivePid, previewTab, refreshRules]);
 
   const targetProfile = (scope: "profile" | "global", existing?: OverrideLayer) => {
     if (scope === "global") return null;
@@ -1283,14 +1319,14 @@ export const OverridesPage: React.FC<Props> = React.memo(({
 
                   {previewTab === "ruleset" && (
                     <div className="max-h-[36rem] divide-y divide-[var(--ds-separator)] overflow-auto rounded-xl border border-[var(--ds-separator)] bg-[var(--ds-card-cell)] text-[11.5px]">
-                      <ManagedRules key={effectivePid} profileId={effectivePid} sources={ruleSets}>
+                      <ManagedRules key={effectivePid} profileId={effectivePid} sources={ruleSets} onRefresh={refreshRules}>
                         {(managed) => ruleSets.map((rs) => (
                           <div
                             key={rs.tag}
-                            className="flex items-center justify-between gap-3 px-3.5 py-2.5"
+                            className="flex flex-wrap items-start justify-between gap-2 px-3.5 py-3"
                           >
-                            <div className="min-w-0">
-                              <div className="font-medium">
+                            <div className="min-w-0 flex-1 basis-48 break-words">
+                              <div className="break-all font-medium">
                                 {rs.tag}{" "}
                                 <span className="text-[11px] font-normal text-[var(--ds-text-secondary)]">
                                   · {managed === rs.tag ? tr("托管 · 本地版本") : ruleSetLabel(rs)}
@@ -1301,9 +1337,10 @@ export const OverridesPage: React.FC<Props> = React.memo(({
                                   {ruleSetHost(rs.url)}
                                 </div>
                               )}
+                              {rs.source_type === "remote" && managed !== rs.tag && <RuleUpdateInfo rule={rs} />}
                             </div>
                             {rs.source_type === "remote" && managed !== rs.tag && <span
-                              className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10.5px] font-medium ${
+                              className={`max-w-full break-all rounded-full px-2.5 py-0.5 text-[10.5px] font-medium ${
                                 rs.potential_loop_risk
                                   ? "bg-[var(--ds-amber)]/15 text-[var(--ds-amber)]"
                                   : "bg-[var(--ds-green)]/12 text-[var(--ds-green)]"

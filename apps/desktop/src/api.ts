@@ -354,6 +354,8 @@ export const api = {
   cancelBrowserCheck: (id: string) => invoke<void>("cancel_browser_check", { id }),
   privacyRoutes: () => invoke<PrivacyRoutes>("privacy_routes"),
   probeLeaks: () => invoke<LeakDiagnosticsReport>("probe_leaks"),
+  offlineIpLookup: (query: string) =>
+    invoke<{ country: string | null; asn: number | null; owner: string | null; month: string } | null>("offline_ip_lookup", { query }),
   probeIpIntel: (query: string | null) =>
     invoke<IpIntelReport>("probe_ip_intel", { query }),
   probeRdap: (query: string) => invoke<RdapLookupReport>("probe_rdap", { query }),

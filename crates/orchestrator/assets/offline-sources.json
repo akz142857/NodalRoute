@@ -1,0 +1,11 @@
+{
+  "month": "2026-12",
+  "geosite": "edab2bcbf3b0b2ae6ec40c33a38efbdb4716f2c0",
+  "country": "e6737dffa9fa0b5586ae25ccfebfd8fcc3d81bcc85e842735d414495a1c50fa0",
+  "asn": "c11cbfb6425e145282381000e6800a49eacd09ea51a5db09857525c0ef8397f5",
+  "archives": {
+    "rule-seeds.zip": "af5407f8880dadd8afc61cac883dee20a1b00a72687cf011158534400b61ff35",
+    "offline-ip.zip": "74e983ed73700ca2234c3ff458ccbe91f98d51023193573b3519d3235e41fc39"
+  },
+  "rules": 2270
+}

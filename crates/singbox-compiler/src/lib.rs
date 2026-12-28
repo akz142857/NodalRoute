@@ -2,6 +2,7 @@ mod chain;
 pub use chain::{
     chain_consumers, chain_references, find_isolated_tag, isolated_tag, validate_isolated,
 };
+pub mod ads;
 pub mod clash_translator;
 pub mod diff_and_guard;
 mod global_lan;
@@ -176,6 +177,11 @@ pub fn compile_profile(
                 doc = js_sandbox::run_js_override(&layer.content, &doc)?;
             }
         }
+    }
+
+    // Desktop runtime discovery and initial_path both require sing-box 1.14.
+    if settings.block_ads_telemetry && runtime.is_none_or(|rt| rt.lan_dns.is_some()) {
+        ads::install(&mut doc, &injected_rules);
     }
 
     // Check pinned Hysteria2 / AnyTLS TLS policy immediately after overrides,
@@ -858,6 +864,18 @@ fn apply_tailscale_coexistence(
             injected_rules.push((ts_rule.to_string(), ProvenanceOrigin::RuntimeInjected));
             rules.insert(insert_idx, ts_rule);
         }
+    }
+
+    // Adding a second DNS transport removes sing-box's implicit bootstrap
+    // resolver. Keep the original choice, never route bootstrap to MagicDNS.
+    if settings.tailscale.route_magic_dns
+        && let Some([original]) = doc.pointer("/dns/servers").and_then(Value::as_array).map(Vec::as_slice)
+        && original["type"] != "fakeip"
+        && let Some(tag) = original["tag"].as_str().filter(|t| !t.is_empty() && *t != "tailscale-magic-dns")
+        && doc["route"].is_object()
+        && doc["route"]["default_domain_resolver"].is_null()
+    {
+        doc["route"]["default_domain_resolver"] = json!(tag);
     }
 
     // 2. Route *.ts.net (and optional MagicDNS suffix) to Tailscale MagicDNS (100.100.100.100)
@@ -2153,7 +2171,8 @@ rules:
         diff_and_guard::verify_referential_integrity(&out.compiled_json).unwrap();
         assert!(out.warnings.iter().any(|w| w.contains(".mrs")));
         let rs = out.compiled_json["route"]["rule_set"].as_array().unwrap();
-        assert_eq!(rs.len(), 1);
+        assert_eq!(rs.len(), 2);
+        assert_eq!(rs[1]["tag"], ads::TAG);
         assert_eq!(rs[0]["tag"], "good-srs");
         assert_eq!(rs[0]["url"], "https://example.com/list.srs?v=2");
         assert_eq!(rs[0]["update_interval"], "86400s");

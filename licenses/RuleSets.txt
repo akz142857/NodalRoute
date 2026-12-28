@@ -1,10 +1,14 @@
 NodalRoute desktop offline rule sets
 
-GeoIP country seeds
+GeoIP country seeds and offline IP lookup
 IP Geolocation by DB-IP (https://db-ip.com/)
 DB-IP IP to Country Lite, December 2026
 https://db-ip.com/db/download/ip-to-country-lite
 https://download.db-ip.com/free/dbip-country-lite-2026-12.csv.gz
+DB-IP IP to ASN Lite, December 2026
+https://db-ip.com/db/download/ip-to-asn-lite
+https://download.db-ip.com/free/dbip-asn-lite-2026-12.csv.gz
+NodalRoute indexes public IP ranges, country codes, AS numbers and owners.
 Creative Commons Attribution 4.0 International
 https://creativecommons.org/licenses/by/4.0/
 NodalRoute converts the IPv4 and IPv6 ranges to CIDRs grouped by country,

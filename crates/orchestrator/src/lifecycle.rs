@@ -360,7 +360,7 @@ impl Orchestrator {
             retention::Sink::UserKernel,
             Some(&mut plan),
             egress.as_ref(),
-            v114 && source_kind == SourceKind::ClashYaml,
+            v114,
         )?;
         if let Some(meta) = &mut applied_service_plan {
             meta.runtime_sha256 = service_routing::runtime_digest(candidate.path())?;
@@ -684,7 +684,7 @@ impl Orchestrator {
             let data = self.data.read().await;
             (data.exit.policy.clone(), kernels::supports_1_14_path(&data, &binary))
         };
-        if v114 && profile.source_kind == SourceKind::ClashYaml {
+        if v114 {
             rule_seeds::install(&paths.run_dir, &mut doc)?;
         }
         let mut plan = exit_protection::Plan::prepare(&doc, policy, false);

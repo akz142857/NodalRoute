@@ -1,4 +1,4 @@
-//! Offline bootstrap for Clash translations on sing-box >= 1.14. The core
+//! Offline bootstrap for official remote rules on sing-box >= 1.14. The core
 //! prefers its URL-bound cache and refreshes through the original HTTP client.
 //! Install only on the staged copy, after user-managed local mappings.
 use super::*;
@@ -8,16 +8,21 @@ use zip::ZipArchive;
 
 const PACK: &[u8] = include_bytes!("../assets/rule-seeds.zip");
 
-fn seed(dir: &Path, entry: &Value) -> Option<(PathBuf, Vec<u8>)> {
+// Only exact HTTPS source identities qualify. Allow aliases and sing-box's
+// {tag} template, but never mirror URLs, credentials or custom clients.
+fn archive() -> Option<ZipArchive<Cursor<&'static [u8]>>> {
+    static INDEX: OnceLock<Option<ZipArchive<Cursor<&[u8]>>>> = OnceLock::new();
+    INDEX
+        .get_or_init(|| ZipArchive::new(Cursor::new(PACK)).ok())
+        .clone()
+}
+
+fn member(entry: &Value) -> Option<String> {
     let tag = entry["tag"].as_str()?;
-    let (family, _) = tag.split_once('-')?;
-    if !matches!(family, "geoip" | "geosite")
+    if tag.is_empty()
         || entry["type"] != "remote"
-        || entry["format"] != "binary"
-        || entry["url"]
-            != format!(
-                "https://raw.githubusercontent.com/SagerNet/sing-{family}/rule-set/{tag}.srs"
-            )
+        || entry.get("format").is_some_and(|v| v != "binary")
+        || entry.get("initial_path").is_some()
         || entry.get("http_client").is_some_and(|client| {
             !client
                 .as_object()
@@ -26,11 +31,32 @@ fn seed(dir: &Path, entry: &Value) -> Option<(PathBuf, Vec<u8>)> {
     {
         return None;
     }
-    static INDEX: OnceLock<Option<ZipArchive<Cursor<&[u8]>>>> = OnceLock::new();
-    let mut archive = INDEX
-        .get_or_init(|| ZipArchive::new(Cursor::new(PACK)).ok())
-        .clone()?;
-    let mut file = archive.by_name(&format!("{tag}.srs")).ok()?;
+    let url = entry["url"].as_str()?.replace("{tag}", tag);
+    let (family, file) = url
+        .strip_prefix("https://raw.githubusercontent.com/SagerNet/sing-")?
+        .split_once("/rule-set/")?;
+    if !matches!(family, "geoip" | "geosite")
+        || !file.starts_with(&format!("{family}-"))
+        || !file.ends_with(".srs")
+        || file.contains(['/', '\\', '?', '#'])
+    {
+        return None;
+    }
+    let name = file.trim_end_matches(".srs");
+    if (tag.starts_with("geoip-") || tag.starts_with("geosite-")) && tag != name {
+        return None;
+    }
+    Some(file.to_owned())
+}
+
+pub(super) fn available(entry: &Value) -> bool {
+    member(entry).is_some_and(|name| archive().is_some_and(|a| a.index_for_name(&name).is_some()))
+}
+
+fn seed(dir: &Path, entry: &Value) -> Option<(PathBuf, Vec<u8>)> {
+    let name = member(entry)?;
+    let mut archive = archive()?;
+    let mut file = archive.by_name(&name).ok()?;
     let mut bytes = Vec::with_capacity(file.size() as usize);
     file.read_to_end(&mut bytes).ok()?;
     // No part of the subscription tag is used in a filesystem path.

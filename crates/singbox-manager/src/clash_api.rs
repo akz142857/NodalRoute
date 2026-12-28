@@ -961,6 +961,13 @@ impl ClashApiClient {
         &self.secret
     }
 
+    // Optional, authenticated extension of the bundled desktop core.
+    pub async fn rule_updates(&self) -> Option<Vec<core_model::RuleUpdate>> {
+        let response = self.http.get(format!("{}/nr/rules", self.base_url))
+            .bearer_auth(&self.secret).send().await.ok()?.error_for_status().ok()?;
+        read_json(response, 1024 * 1024, "Invalid rule status").await.ok()
+    }
+
     pub async fn probe_version(&self) -> RouteResult<String> {
         let resp = self
             .http

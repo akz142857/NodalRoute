@@ -1,3 +1,4 @@
+import { OfflineIpEstimate } from "./OfflineIpEstimate";
 import { EndpointObservation, matchServiceTrend } from "./EndpointObservation";
 import { ServiceHealth, useServiceHealth } from "./ServiceHealth";
 import { dimensions } from "../privacyAssessment";
@@ -1655,6 +1656,7 @@ export const NetworkProbePanel: React.FC<Props> = ({
                 </button>
               ))}
             </div>
+            {visible && <OfflineIpEstimate query={intelQuery} />}
           </div>
 
           {intelMode === "ip" && intelReport && (

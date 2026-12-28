@@ -1,0 +1,32 @@
+name: Monthly offline data candidate
+on:
+  schedule:
+    - cron: '23 4 6 * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  candidate:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: '1.26.11'
+          cache: false
+      - name: Build the verified kernel and validate candidate files
+        run: |
+          python3 -B scripts/bundle_core.py macos --output target/offline-core
+          python3 -B scripts/offline_candidate.py target/offline-core/sing-box
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: offline-data-for-review
+          path: target/offline-candidate/
+          if-no-files-found: error
+          retention-days: 35

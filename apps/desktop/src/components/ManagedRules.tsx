@@ -15,7 +15,7 @@ interface Status {
   tun_busy: boolean;
   route: number;
   record?: {
-    token: string; source: Source; automatic: boolean; checked_at: number; failures: number;
+    token: string; source: Source; automatic: boolean; checked_at: number; failures: number; next_check: number; last_failure?: string;
     current?: Version; previous?: Version; staged?: Version;
   };
 }
@@ -46,7 +46,8 @@ function message(reason: unknown) {
   return tr("规则集操作失败，请刷新状态后重试");
 }
 
-export function ManagedRules({ profileId, sources, children }: {
+export function ManagedRules({ profileId, sources, children, onRefresh }: {
+  onRefresh: (pid: string) => Promise<void>;
   profileId: string;
   sources: RuleSetStatus[];
   children: (managed?: string) => ReactNode;
@@ -61,6 +62,7 @@ export function ManagedRules({ profileId, sources, children }: {
   const [confirm, setConfirm] = useState<{ action: "apply" | "undo" | "remove"; token: string; route: number; running: boolean }>();
   const editor = useRef<HTMLDetailsElement>(null);
   const generation = useRef(0);
+  const sourceKey = JSON.stringify(sources.map(s => [s.tag, s.url, s.download_detour]));
   const load = useCallback(async (resetForm = true) => {
     const request = ++generation.current;
     const next = await invoke<Status>("managed_rule_status", { profileId });
@@ -84,7 +86,15 @@ export function ManagedRules({ profileId, sources, children }: {
     setConfirm(undefined);
     void load().catch(reason => { if (!cancelled) setError(message(reason)); });
     return () => { cancelled = true; ++generation.current; };
-  }, [load, sources]);
+  }, [load, sourceKey]);
+
+  useEffect(() => {
+    if (busy || !status?.record?.automatic) return;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void load(false).catch(reason => setError(message(reason)));
+    }, 30000);
+    return () => window.clearInterval(timer);
+  }, [busy, load, status?.record?.automatic]);
 
   const validSamples = !!hit.trim() && !!miss.trim() && hit.trim().toLowerCase() !== miss.trim().toLowerCase();
   const record = status?.record;
@@ -109,7 +119,7 @@ export function ManagedRules({ profileId, sources, children }: {
       reset = false;
       setError(message(reason));
     }
-    try { await load(reset); } catch (reason) { setStatus(undefined); setConfirm(undefined); setError(message(reason)); }
+    try { await Promise.all([load(reset && !!command), onRefresh(profileId)]); } catch (reason) { setStatus(undefined); setConfirm(undefined); setError(message(reason)); }
     finally { setBusy(false); }
   };
   const stage = (pause = false) => run("stage_managed_rule", {
@@ -136,7 +146,8 @@ export function ManagedRules({ profileId, sources, children }: {
           {versionRow(tr("候选版本"), record.staged)}
           {versionRow(tr("上个版本"), record.previous)}
           <div className={caption}>{tr("上次检查 · {0}", new Date(record.checked_at * 1000).toLocaleString())}</div>
-          {record.failures > 0 && <p className="text-[var(--ds-amber)]">{tr("上次检查失败，保留原版本")}</p>}
+          {record.automatic && !record.staged && record.next_check > 0 && <div className={caption}>{tr("下次检查 {0}", new Date(record.next_check * 1000).toLocaleString())}</div>}
+          {record.failures > 0 && <p className="text-[var(--ds-amber)]">{record.last_failure ? statusLabel(record.last_failure) : tr("上次检查失败，保留原版本")}</p>}
           {record.staged && <p>{tr("新版本已通过隔离验证")}</p>}
           {!selected && <p>{tr("当前来源已变更，取消托管后可重新选择。")}</p>}
           {status?.tun_busy && <p>{tr("请先关闭 TUN 并确认已清理")}</p>}
@@ -179,8 +190,6 @@ export function ManagedRules({ profileId, sources, children }: {
         </details>}
       </section>
     )}
-    {sources.some(s => s.source_type === "remote" && s.tag !== managed) &&
-      <p className="px-3.5 py-2.5 text-[var(--ds-text-secondary)]">{tr("内核管理 · 当前版本未知")}</p>}
     {children(managed)}
     {confirm && <ConfirmSheet title={action} action={action} destructive={confirm.action === "remove"}
       message={confirm.action === "remove" ? tr("删除本机托管版本，下次启动后由内核按原配置下载。")

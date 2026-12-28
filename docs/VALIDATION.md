@@ -35,7 +35,7 @@ pnpm --dir apps/desktop install --frozen-lockfile
 | 项目规则和 Skills | `python -B scripts/check-workflow.py`、`python -B scripts/test_workflow.py` | 入口、元数据、引用和失配拒绝。客户端实际发现受本地版本、信任设置影响。 |
 | 不变量与状态迁移 | `python -B scripts/check-invariants.py --summary` | 每个查询按预设匹配 SAT 反例或 UNSAT 性质，去掉参数可看模型。需另跑对应实现测试。 |
 | 代理恢复与编译 | `cargo test --locked -p macos-net --lib`、`cargo test --locked -p singbox-compiler --lib` | 模拟代理归属、配置与规则。 |
-| 离线规则集 | `cargo test --locked -p orchestrator --lib rule_seeds`，设置 `NODAL_ROUTE_TEST_SING_BOX` 指向 1.14+ 内核后追加 `-- --ignored` | 合成 Clash 配置检查普通和 TUN 暂存。真实内核测试需要 Python 3、OpenSSL 和回环端口，验证 503、证书拒绝、损坏更新、缓存重启与实际分流，不接管系统网络。离线包更新见 `scripts/build_rule_seeds.py`。 |
+| 离线规则集 | `cargo test --locked -p orchestrator --lib rule_seeds`，设置 `NODAL_ROUTE_TEST_SING_BOX` 指向 1.14+ 内核后追加 `-- --ignored` | 合成 Clash 和原生 JSON 配置。真实内核测试需要 Python 3、OpenSSL 和回环端口，验证 503、证书拒绝、损坏更新、缓存重启、DNS 广告规则启动与实际分流。使用本项目构建的内核时再设 `NR_TEST_BUNDLED_RULES=1` 校验控制器。 |
 | 服务路由 | `cargo test --locked -p orchestrator --lib service_routing` | 默认构建的预览失效、冲突与拒绝路径。 |
 | macOS 预览 | `cargo check --locked -p nodalroute-desktop --features service-tun-preview`、`cargo test --locked -p orchestrator --lib --features service-tun-preview` | 显式特性构建与隔离夹具。真实 PF、授权及路由另验。 |
 | 流量与 IPC | `cargo test --locked -p orchestrator --lib traffic_stats`、`cargo test --locked -p nodalroute-desktop offline_ipc` | 计数、落盘、窗口授权及接口形状。注意过滤后实际执行数。 |
@@ -67,3 +67,11 @@ python3 -B scripts/benchmark-traffic.py --baseline target/before.json > target/a
 ```
 
 Rust test 配置用 20,000 条合成连接填充 30 天账本。预热后测 20 次增量计数、未缓存的 30 天详情聚合与 JSON 序列化。记录原始微秒、p50、p95 和最后一次响应字节，正变化表示耗时或体积上升。CI 检查字节守恒、连接数和采样完整性，时间只报告。比较时复核机器与负载，脚本只校验系统、架构、编译器、配置名及夹具版本。该实验不包含进程扫描、实际 IPC、原生 CPU、内存和渲染，相关优化单独采样。
+
+## 离线数据候选验收
+
+[月度任务](../.github/workflows/offline-candidate.yml) 在每月 6 日 UTC 04:23 或手动触发时生成候选。任务只有仓库读取权限。下载失败、数据异常或规则无法通过内核检查时不上传新候选。保留上次随应用发布的快照。
+
+1. 核对候选中的 GeoSite 提交、DB-IP Country 和 ASN 月份、来源摘要与 [许可说明](../licenses/RuleSets.txt)。比较前后条目数和重点规则，确认 GeoIP、GeoSite 和广告过滤未缺失。
+2. 使用 `python3 -B scripts/offline_candidate.py /path/to/sing-box --output target/review-data` 重建当月候选。复现仓库中已固定版本时另加 `--inputs /path/to/inputs`，其中放置 `geosite.tar.gz`、`country.csv.gz`、`asn.csv.gz`。输出目录必须尚不存在。核对两个 ZIP 的 SHA-256 和清单。
+3. 确认后一起更新 `crates/orchestrator/assets/` 下的两个 ZIP、`offline-sources.json` 和 `licenses/RuleSets.txt`，运行 `cargo test --locked -p orchestrator --lib offline_ip`、上表的离线规则测试和桌面模拟验收。通过项目评审和发布流程分发。候选任务不会直接写入用户设备。

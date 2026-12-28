@@ -52,6 +52,8 @@ pub struct Record {
     applied_at: Option<i64>,
     next_check: i64,
     failures: u8,
+    #[serde(default)]
+    last_failure: Option<String>,
     // Never sent over IPC. Only meaningful for the last successfully checked body.
     #[serde(default)]
     etag: Option<String>,
@@ -153,7 +155,8 @@ fn read_rule(path: &Path, size: usize) -> RouteResult<Vec<u8>> {
 
 fn source(value: &Value) -> Option<Source> {
     let tag = value["tag"].as_str()?.trim();
-    if tag.is_empty()
+    if (tag == singbox_compiler::ads::TAG && value["url"] == singbox_compiler::ads::URL)
+        || tag.is_empty()
         || value["tag"] != tag
         || value.get("download_detour").is_some_and(|v| !v.is_string())
         || value
@@ -527,12 +530,14 @@ async fn download(
 }
 
 fn next_check(failures: u8) -> i64 {
-    let delay = if failures == 0 {
-        86400
-    } else {
-        (300i64 << failures.min(8)).min(86400)
+    let delay = match failures {
+        0 => 86400 + (Uuid::new_v4().as_u128() % 300) as i64,
+        1 => 300,
+        2 => 900,
+        3 => 1800,
+        _ => 3600,
     };
-    Utc::now().timestamp() + delay + (Uuid::new_v4().as_u128() % 300) as i64
+    Utc::now().timestamp() + delay
 }
 
 fn check_token(current: Option<&Record>, token: Option<&str>) -> RouteResult<()> {
@@ -561,6 +566,8 @@ impl Orchestrator {
             let mut record = load(&paths, &id)?;
             if let Some(r) = &mut record {
                 r.etag = None;
+                r.last_failure = r.last_failure.take().filter(|reason|
+                    matches!(reason.as_str(), CHANGED | UNCONFIRMED_PROXY | VERIFY | FETCH));
             }
             Ok::<_, RouteError>(ManagedStatus {
                 sources: sources(&compiled.output().compiled_json),
@@ -696,6 +703,7 @@ impl Orchestrator {
             automatic: false,
             next_check: 0,
             failures: 0,
+            last_failure: None,
             etag: None,
         });
         record.checked_at = Utc::now().timestamp();
@@ -703,6 +711,11 @@ impl Orchestrator {
             Err(e) => {
                 if request.token.is_some() {
                     record.failures = record.failures.saturating_add(1);
+                    record.last_failure = Some(match e.message.as_str() {
+                        UNCONFIRMED_PROXY => UNCONFIRMED_PROXY,
+                        VERIFY => VERIFY,
+                        _ => FETCH,
+                    }.into());
                     record.next_check = next_check(record.failures);
                     vault::save_json_atomic(&manifest(&paths, id), &record)?;
                 }
@@ -738,6 +751,7 @@ impl Orchestrator {
         record.automatic = request.automatic;
         record.next_check = next_check(0);
         record.failures = 0;
+        record.last_failure = None;
         vault::save_json_atomic(&manifest(&paths, id), &record)?;
         clean(&paths, id, Some(&record));
         Ok(())
@@ -782,6 +796,7 @@ impl Orchestrator {
                     && record.next_check <= now
                 {
                     record.checked_at = now;
+                    record.last_failure = Some(CHANGED.into());
                     record.failures = record.failures.saturating_add(1);
                     record.next_check = next_check(record.failures);
                     let _ = vault::save_json_atomic(&manifest(&data.paths, &id), &record);

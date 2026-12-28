@@ -220,3 +220,15 @@ fn a_mixed_port_is_not_proof_of_a_proxy_detour() {
     doc["route"]["rules"] = json!([{"rule_set":"other","outbound":"direct"}]);
     assert!(!proxy_path_matches(&doc, &entry, RoutingMode::Rule));
 }
+
+#[test]
+fn managed_retry_caps_at_an_hour_and_resets_after_success() {
+    for (failures, delay) in [(1, 300), (2, 900), (3, 1800), (4, 3600), (255, 3600)] {
+        let before = Utc::now().timestamp();
+        let due = next_check(failures);
+        assert!((before + delay..=Utc::now().timestamp() + delay).contains(&due));
+    }
+    let before = Utc::now().timestamp();
+    let due = next_check(0);
+    assert!((before + 86400..Utc::now().timestamp() + 86700).contains(&due));
+}

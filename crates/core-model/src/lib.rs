@@ -24,7 +24,7 @@ pub use network::{
 pub use observability::{
     AppTrafficBucket, CheckStatus, ConnectionRecord, ConnectionsSnapshot, DoctorCheckItem,
     DoctorReport, LogEntry, ProxiesSnapshot, ProxyGroupInfo, ProxyNodeInfo, RuleLabInput,
-    RuleLabTrace, RuleSetStatus, TrafficAppDetailSnapshot, TrafficAppKind,
+    RuleLabTrace, RuleSetStatus, RuleUpdate, TrafficAppDetailSnapshot, TrafficAppKind,
     TrafficAppLiveConnection, TrafficAppTarget, TrafficBreakdownItem, TrafficChartPoint,
     TrafficHourlyPoint, TrafficLivePoint, TrafficRange, TrafficSnapshot, TrafficStatsSnapshot,
     TrafficTotals,

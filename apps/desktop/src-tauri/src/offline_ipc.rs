@@ -23,6 +23,7 @@ fn desktop_as(dir: &tempfile::TempDir, label: &str) -> impl Fn(&str, Value) -> R
             get_snapshot,
             import_profile_text,
             copy_subscription_url,
+            offline_ip_lookup,
             save_profile_raw,
             exit_protection,
             set_exit_protection,
@@ -88,6 +89,7 @@ fn tray_popover_reaches_only_its_allowlisted_commands() {
         ("local_ai_access", json!({"action":"allow","item":"untrusted","checks":true,"proposals":true})),
         ("set_exit_protection", json!({"policy":{"mode":"block","services":[]},"revision":0,"reload":false})),
         ("probe_ai_service_detail", json!({"serviceId":"claude","force":true})),
+        ("offline_ip_lookup", json!({"query":"AS13335"})),
         ("probe_ip_intel", json!({"query":"1.1.1.1"})),
         ("probe_rdap", json!({"query":"example.org"})),
         ("probe_leaks", json!({})),
@@ -100,6 +102,21 @@ fn tray_popover_reaches_only_its_allowlisted_commands() {
     let other = desktop_as(&dir, "injected");
     assert_eq!(other("get_snapshot", json!({})).unwrap_err()["stage"], "Permission");
     assert!(desktop(&dir)("get_traffic_stats", json!({})).is_ok());
+}
+
+#[test]
+fn local_ip_estimates_need_no_profile_or_network() {
+    let dir = tempfile::tempdir().unwrap();
+    let invoke = desktop(&dir);
+    assert_eq!(
+        invoke("offline_ip_lookup", json!({"query":"AS13335"})).unwrap()["asn"],
+        13335
+    );
+    assert!(
+        invoke("offline_ip_lookup", json!({"query":"localhost"}))
+            .unwrap()
+            .is_null()
+    );
 }
 
 #[test]

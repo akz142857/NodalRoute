@@ -279,7 +279,22 @@ pub struct LogEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuleUpdate {
+    #[serde(default, skip_serializing)]
+    pub id: String,
+    pub source: String,
+    pub updated: i64,
+    pub next: i64,
+    pub failure: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuleSetStatus {
+    #[serde(default)]
+    pub bundled: bool,
+    #[serde(default)]
+    pub runtime: Option<RuleUpdate>,
     pub tag: String,
     pub source_type: String,
     pub format: String,

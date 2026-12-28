@@ -1,23 +1,90 @@
-//! Offline bootstrap for Clash translations on sing-box >= 1.14. The core
+//! Offline bootstrap for official remote rules on sing-box >= 1.14. The core
 //! prefers its URL-bound cache and refreshes through the original HTTP client.
 //! Install only on the staged copy, after user-managed local mappings.
 use super::*;
+use std::collections::HashMap;
 use std::io::{Cursor, Read};
 use std::sync::OnceLock;
-use zip::ZipArchive;
+use zip::{CompressionMethod, ZipArchive};
 
 const PACK: &[u8] = include_bytes!("../assets/rule-seeds.zip");
 
-fn seed(dir: &Path, entry: &Value) -> Option<(PathBuf, Vec<u8>)> {
+enum SeedPayload {
+    Borrowed(&'static [u8]),
+    Owned(Vec<u8>),
+}
+
+impl SeedPayload {
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Owned(bytes) => bytes,
+        }
+    }
+}
+
+struct SeedEntry {
+    payload: SeedPayload,
+    sha256: OnceLock<String>,
+}
+
+impl SeedEntry {
+    fn digest(&self) -> &str {
+        self.sha256
+            .get_or_init(|| hex::encode(Sha256::digest(self.payload.as_bytes())))
+            .as_str()
+    }
+}
+
+// Build a zero-copy lookup table once from the embedded ZIP so `available`,
+// `install`, and `normalize` run in O(1) without cloning 2,270 ZIP entries (I108).
+fn seed_index() -> &'static HashMap<String, SeedEntry> {
+    static INDEX: OnceLock<HashMap<String, SeedEntry>> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let Ok(mut archive) = ZipArchive::new(Cursor::new(PACK)) else {
+            return HashMap::new();
+        };
+        let mut map = HashMap::with_capacity(archive.len());
+        for i in 0..archive.len() {
+            let Ok(mut file) = archive.by_index(i) else {
+                continue;
+            };
+            let name = file.name().to_owned();
+            let payload = if file.compression() == CompressionMethod::Stored {
+                let start = file.data_start() as usize;
+                let end = start.saturating_add(file.size() as usize);
+                if let Some(slice) = PACK.get(start..end) {
+                    SeedPayload::Borrowed(slice)
+                } else {
+                    continue;
+                }
+            } else {
+                let mut bytes = Vec::with_capacity(file.size() as usize);
+                if file.read_to_end(&mut bytes).is_err() {
+                    continue;
+                }
+                SeedPayload::Owned(bytes)
+            };
+            map.insert(
+                name,
+                SeedEntry {
+                    payload,
+                    sha256: OnceLock::new(),
+                },
+            );
+        }
+        map
+    })
+}
+
+// Only exact HTTPS source identities qualify. Allow aliases and sing-box's
+// {tag} template, but never mirror URLs, credentials or custom clients.
+fn member(entry: &Value) -> Option<String> {
     let tag = entry["tag"].as_str()?;
-    let (family, _) = tag.split_once('-')?;
-    if !matches!(family, "geoip" | "geosite")
+    if tag.is_empty()
         || entry["type"] != "remote"
-        || entry["format"] != "binary"
-        || entry["url"]
-            != format!(
-                "https://raw.githubusercontent.com/SagerNet/sing-{family}/rule-set/{tag}.srs"
-            )
+        || entry.get("format").is_some_and(|v| v != "binary")
+        || entry.get("initial_path").is_some()
         || entry.get("http_client").is_some_and(|client| {
             !client
                 .as_object()
@@ -26,16 +93,40 @@ fn seed(dir: &Path, entry: &Value) -> Option<(PathBuf, Vec<u8>)> {
     {
         return None;
     }
-    static INDEX: OnceLock<Option<ZipArchive<Cursor<&[u8]>>>> = OnceLock::new();
-    let mut archive = INDEX
-        .get_or_init(|| ZipArchive::new(Cursor::new(PACK)).ok())
-        .clone()?;
-    let mut file = archive.by_name(&format!("{tag}.srs")).ok()?;
-    let mut bytes = Vec::with_capacity(file.size() as usize);
-    file.read_to_end(&mut bytes).ok()?;
+    let url = entry["url"].as_str()?.replace("{tag}", tag);
+    let (family, file) = url
+        .strip_prefix("https://raw.githubusercontent.com/SagerNet/sing-")?
+        .split_once("/rule-set/")?;
+    if !matches!(family, "geoip" | "geosite")
+        || !file.starts_with(&format!("{family}-"))
+        || !file.ends_with(".srs")
+        || file.contains(['/', '\\', '?', '#'])
+    {
+        return None;
+    }
+    let name = file.trim_end_matches(".srs");
+    if (tag.starts_with("geoip-") || tag.starts_with("geosite-")) && tag != name {
+        return None;
+    }
+    Some(file.to_owned())
+}
+
+pub(super) fn available(entry: &Value) -> bool {
+    member(entry).is_some_and(|name| seed_index().contains_key(&name))
+}
+
+fn seed_ref(dir: &Path, entry: &Value) -> Option<(PathBuf, &'static [u8])> {
+    let name = member(entry)?;
+    let item = seed_index().get(&name)?;
     // No part of the subscription tag is used in a filesystem path.
-    let sha = hex::encode(Sha256::digest(&bytes));
-    Some((dir.join(format!("nr-seed-{sha}.srs")), bytes))
+    let path = dir.join(format!("nr-seed-{}.srs", item.digest()));
+    Some((path, item.payload.as_bytes()))
+}
+
+#[cfg(test)]
+fn seed(dir: &Path, entry: &Value) -> Option<(PathBuf, Vec<u8>)> {
+    let (path, bytes) = seed_ref(dir, entry)?;
+    Some((path, bytes.to_vec()))
 }
 
 pub(super) fn install(dir: &Path, doc: &mut Value) -> RouteResult<()> {
@@ -47,11 +138,11 @@ pub(super) fn install(dir: &Path, doc: &mut Value) -> RouteResult<()> {
     };
     for entry in sets {
         if entry.get("initial_path").is_none()
-            && let Some((path, bytes)) = seed(dir, entry)
+            && let Some((path, bytes)) = seed_ref(dir, entry)
         {
             vault::reject_symlink(&path)?;
-            if !managed_rules::matches_file(&path, &bytes) {
-                vault::write_bytes_atomic(&path, &bytes)?;
+            if !managed_rules::matches_file(&path, bytes) {
+                vault::write_bytes_atomic(&path, bytes)?;
             }
             entry["initial_path"] = serde_json::json!(path);
         }
@@ -73,7 +164,7 @@ pub(super) fn normalize(dir: &Path, runtime: &mut Value, preview: &Value) {
     for (entry, source) in sets.iter_mut().zip(original) {
         if source.get("initial_path").is_none()
             && let Some(actual) = entry["initial_path"].as_str()
-            && let Some((path, _)) = seed(dir, source)
+            && let Some((path, _)) = seed_ref(dir, source)
             && path == Path::new(actual)
             && let Some(object) = entry.as_object_mut()
         {

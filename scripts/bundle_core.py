@@ -17,7 +17,7 @@ COMMIT = "45705f2fd5aaece9b64ee55802b5ec04e658c6a0"
 UPSTREAM = f"sing-box-{VERSION}.tar.gz"
 SOURCE = f"sing-box-{VERSION}-source.zip"
 SHA256 = "04cbbccd0efe6637527e0f2a0843b0f74ef02c3c50283fc8aadaa57298044389"
-TREE_SHA256 = "25ca95bf2dc18ced52c87aba0caad3fe61a00ceba60028a01775e459c326a12c"
+TREE_SHA256 = "ed8c8002959b59bc38a75c7cb3297cefc3f41e03a7873ad2f40d218377f5e851"
 GO = "go1.26.11"
 KIT = (ROOT / "proxy").is_dir() and (ROOT / "source/go.mod").is_file()
 # All .mod and .zip files used across the three targets, sorted by proxy path.
@@ -91,9 +91,108 @@ def prepare_source(src):
          "m.modeAccess.Lock()\n\tif newMode == m.mode {\n\t\tm.modeAccess.Unlock()\n"
          "\t\treturn\n\t}\n\tm.mode = newMode\n\tm.modeAccess.Unlock()\n"),
     ])
-    for package in ("dns/transport", "protocol/hysteria2"):
+    patch_rules(src)
+    for package in ("dns/transport", "protocol/hysteria2", "route/rule", "experimental/cachefile"):
         for helper in (ROOT / "scripts/singbox" / package).glob("*.go"):
             (src / package / helper.name).write_bytes(helper.read_text(encoding="utf-8").encode())
+
+
+def patch_rules(src):
+    remote = src / "route/rule/rule_set_remote.go"
+    original = remote.read_text()
+    cache = original[original.index("\tif s.cacheFile != nil {"):original.index("\tvar loadedFromInitialPath")]
+    update = original[original.index("func (s *RemoteRuleSet) updateOnce()"):original.index("func (s *RemoteRuleSet) fetch(")]
+    patch_source(remote, [
+        ("type RemoteRuleSet struct {", """type RemoteRuleSet struct {
+    nrState atomic.Pointer[nrState]
+    nrSource, nrFailure string
+    nrFailures, nrSize int
+    nrWriteFailed bool"""),
+        (cache, "\ts.nrRestore()\n"),
+        ("loadedFromInitialPath = true", 'loadedFromInitialPath = true\n            s.nrSource, s.nrSize = "initial", len(content)'),
+        ('return E.Cause(err, "initial rule-set: ", s.tag)\n\t\t}\n\t}', '''return E.Cause(err, "initial rule-set: ", s.tag)
+        }
+    }
+    if s.nrWriteFailed { s.nrFailure = "storage" }
+    s.nrPublish(s.nrNext(),s.nrFailure)'''),
+        (update, ""),
+        ('s.logger.Debug("updating rule-set ", s.tag, " from URL: ", s.url)', 's.logger.Debug("updating rule-set ", s.tag)'),
+        ("case http.StatusNotModified:", '''case http.StatusNotModified:
+        if s.lastEtag == "" || s.lastUpdated.IsZero() || s.nrWriteFailed {
+            s.lastEtag = ""
+            return nrHTTPError(response.StatusCode)
+        }'''),
+        ("if savedRuleSet != nil {", "if savedRuleSet != nil && bytes.Equal(savedRuleSet.URLHash,s.urlHash[:]) {"),
+        ('s.logger.Error("save rule-set updated time: ", err)', 's.nrWriteFailed = true\n                    s.logger.Error("save rule-set updated time: ", err)'),
+        ('return E.New("unexpected status: ", response.Status)', 'return nrHTTPError(response.StatusCode)'),
+        ('io.ReadAll(response.Body)', 'io.ReadAll(io.LimitReader(response.Body,(64<<20)+1))'),
+        ('err = s.loadBytes(content)\n\tif err != nil {\n\t\treturn err', '''if len(content)>64<<20 {s.nrFailure="too_large"; return E.New("rule-set too large")}
+    err = s.loadBytes(content)
+    if err != nil {
+        s.nrFailure="invalid"
+        return err'''),
+        ('eTagHeader := response.Header.Get("Etag")', '''s.nrSize = len(content)
+    s.lastEtag = ""
+    eTagHeader := response.Header.Get("Etag")'''),
+        ('err = s.cacheFile.SaveRuleSet(s.tag, &adapter.SavedBinary{','err = s.nrSave(&adapter.SavedBinary{'),
+        ('if err != nil {\n\t\t\ts.logger.Error("save rule-set cache: ", err)', '''s.nrWriteFailed = err != nil
+        s.nrSource = "remote"
+        if err != nil {
+            s.lastEtag = ""
+            s.logger.Error("save rule-set cache: ", err)'''),
+        ('s.logger.Info("updated rule-set ", s.tag)', 's.nrSource = "remote"\n    s.logger.Info("updated rule-set ", s.tag)'),
+    ])
+    patch_source(src / "route/rule/rule_set_updater.go", [
+        ("ruleSet.lastUpdated.Add(ruleSet.updateInterval)", "ruleSet.nrNext()"),
+        ("ruleSet.updateOnce()\n\t\t\tnextUpdates[i] = now.Add(ruleSet.updateInterval)",
+         "nextUpdates[i] = ruleSet.nrUpdate()"),
+    ])
+    patch_source(src / "experimental/cachefile/cache.go", [
+        ('import (', 'import (\n    "bytes"'),
+        ('bucketRuleSet  = []byte("rule_set")', 'bucketRuleSet  = []byte("rule_set")\n    nrPrevious = []byte("nr_previous_rules")'),
+        ('string(bucketRuleSet),', 'string(bucketRuleSet),\n        string(nrPrevious),'),
+        ('var savedSet adapter.SavedBinary', '''return c.nrLoad(tag, bucketRuleSet)
+}
+func (c *CacheFile) NRLoadPrevious(tag string) *adapter.SavedBinary {
+    return c.nrLoad(tag, nrPrevious)
+}
+func (c *CacheFile) nrLoad(tag string, key []byte) *adapter.SavedBinary {
+    var savedSet adapter.SavedBinary'''),
+        ('bucket := c.bucket(t, bucketRuleSet)', 'bucket := c.bucket(t, key)'),
+        ('func (c *CacheFile) SaveRuleSet(tag string, set *adapter.SavedBinary) error {', '''func (c *CacheFile) SaveRuleSet(tag string, set *adapter.SavedBinary) error {
+    return c.NRSave(tag, set, false)
+}
+func (c *CacheFile) NRSave(tag string, set *adapter.SavedBinary, rotate bool) error {'''),
+        ('return bucket.Put([]byte(tag), setBinary)', '''if rotate {
+            previous := bucket.Get([]byte(tag))
+            var old adapter.SavedBinary
+            if old.UnmarshalBinary(previous)==nil && bytes.Equal(old.URLHash,set.URLHash) && !bytes.Equal(old.Content,set.Content) {
+                backup,err:=c.createBucket(t,nrPrevious)
+                if err!=nil{return err}
+                if err=backup.Put([]byte(tag),previous); err!=nil{return err}
+            }
+        }
+        return bucket.Put([]byte(tag), setBinary)'''),
+    ])
+    patch_source(src / "route/router.go", [
+        ('func (r *Router) RuleSet(tag string)', '''func (r *Router) NRRuleStates() []any {
+    result := make([]any,0,len(r.ruleSets))
+    for _,set:=range r.ruleSets {
+        if remote,ok:=set.(interface{ NRState() any });ok {result=append(result,remote.NRState())}
+    }
+    return result
+}
+
+func (r *Router) RuleSet(tag string)'''),
+    ])
+    patch_source(src / "experimental/clashapi/server.go", [
+        ('r.Get("/version", version)', '''r.Get("/version", version)
+        if rules,ok:=s.router.(interface{NRRuleStates() []any});ok {
+            r.Get("/nr/rules",func(w http.ResponseWriter,request *http.Request){
+                render.JSON(w,request,rules.NRRuleStates())
+            })
+        }'''),
+    ])
 
 
 def patch_source(path, changes):
@@ -101,7 +200,7 @@ def patch_source(path, changes):
     for before, after in changes:
         require(source.count(before) == 1, f"Unexpected source in {path.name}")
         source = source.replace(before, after)
-    path.write_bytes(("// NodalRoute, 2026-12-22: protected DNS recovery on macOS.\n" + source).encode())
+    path.write_bytes(("// NodalRoute, 2026-12-28: desktop recovery and rule update changes.\n" + source).encode())
 
 
 def go_env():
@@ -179,6 +278,8 @@ See common/process/searcher_darwin.go and common/process/nodalroute_darwin.go.
 On macOS, protected DoH timeouts can renew a verified pinned Hysteria2
 session without changing routes. See dns/transport and protocol/hysteria2.
 Concurrent routing mode reads are synchronized in experimental/clashmode.
+Remote rule retry, previous copies and read-only status are added in route,
+experimental/cachefile and experimental/clashapi.
 Source revision: https://github.com/SagerNet/sing-box/tree/{COMMIT}
 Upstream archive SHA-256: {SHA256}
 

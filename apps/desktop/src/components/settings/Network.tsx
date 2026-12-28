@@ -71,7 +71,7 @@ export function ConnectionSettings({ settings: s, change }: SettingsEditor) {
     <Group title={tr("流量规则")}>
       <Toggle title={tr("优先使用 AI 策略组")} hint={tr("规则分流时，优先将 Claude、OpenAI、Gemini 和 Antigravity 交给 AI 策略组。全局自动选择时，若 Claude 仍有连接且当前节点测速成功，暂不切换到更快的节点。")}
         value={s.ai_core_stability} onChange={ai_core_stability => change({ ai_core_stability })} />
-      <Toggle title={tr("屏蔽广告与遥测域名")} value={s.block_ads_telemetry} onChange={block_ads_telemetry => change({ block_ads_telemetry })} />
+      <Toggle title={tr("屏蔽广告与遥测域名")} hint={tr("保留本地拦截列表，支持时通过代理更新内核 DNS 广告过滤规则。")} value={s.block_ads_telemetry} onChange={block_ads_telemetry => change({ block_ads_telemetry })} />
     </Group>
   </>;
 }

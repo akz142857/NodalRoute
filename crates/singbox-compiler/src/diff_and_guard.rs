@@ -442,6 +442,8 @@ pub fn inspect_rule_sets(doc: &Value) -> Vec<RuleSetStatus> {
                 && download_detour.as_deref() == Some("direct");
 
             Some(RuleSetStatus {
+                bundled: false,
+                runtime: None,
                 tag,
                 source_type,
                 format,

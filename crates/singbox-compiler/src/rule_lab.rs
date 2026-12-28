@@ -272,6 +272,17 @@ fn simulate(
     if target_ip.is_none() {
         if let Some(dns_rules) = compiled.pointer("/dns/rules").and_then(|v| v.as_array()) {
             for (idx, rule) in dns_rules.iter().enumerate() {
+                // This optional filter has no resolver of its own. Report the
+                // downstream resolver conditionally, never a measured DNS hit.
+                if rule["action"] == "reject" && rule["rule_set"][0] == crate::ads::TAG
+                    && rule.as_object().is_some_and(|r| r.len() == 2)
+                    && rule["rule_set"].as_array().is_some_and(|r| r.len() == 1)
+                    && compiled["route"]["rule_set"].as_array().is_some_and(|sets|
+                        sets.iter().any(|s|s["tag"]==crate::ads::TAG && s["url"]==crate::ads::URL))
+                {
+                    notes.push("DNS prediction applies only if the live ad filter allows this domain.".into());
+                    continue;
+                }
                 // A matching evaluate requires a live response and stops
                 // this simulation. Before that, no response is available.
                 if rule["action"] == "respond"

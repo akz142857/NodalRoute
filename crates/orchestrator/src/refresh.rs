@@ -968,7 +968,7 @@ impl Orchestrator {
             retention::Sink::Inherit,
             Some(&mut plan),
             None, // Offline validation only. Discover the interface on activation.
-            v114 && kind == SourceKind::ClashYaml,
+            v114,
         )?;
         preflight_check_config(bin, staged.path())
             .await

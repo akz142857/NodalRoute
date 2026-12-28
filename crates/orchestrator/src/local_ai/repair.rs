@@ -542,7 +542,7 @@ impl Access {
             retention::Sink::UserKernel,
             Some(&mut plan),
             egress.as_ref(),
-            v114 && kind == SourceKind::ClashYaml,
+            v114,
         )
         .map_err(|_| "storage")?;
         if fingerprint(doc(tmp.path())?) != fingerprint(expected.clone()) {

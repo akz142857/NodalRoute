@@ -1323,6 +1323,13 @@ async fn probe_leaks(state: State<'_, AppState>) -> CmdResult<LeakDiagnosticsRep
 }
 
 #[tauri::command]
+async fn offline_ip_lookup(query: String) -> Result<Option<orchestrator::offline_ip::Estimate>, &'static str> {
+    if query.len() > 64 { return Ok(None); }
+    tokio::task::spawn_blocking(move || orchestrator::offline_ip::lookup(&query))
+        .await.map_err(|_| "Offline IP lookup unavailable")
+}
+
+#[tauri::command]
 async fn probe_ip_intel(
     state: State<'_, AppState>,
     query: Option<String>,
@@ -1904,6 +1911,7 @@ fn main() {
             privacy_zone,
             privacy_routes,
             probe_leaks,
+            offline_ip_lookup,
             probe_ip_intel,
             probe_rdap,
             get_local_overview_bundle,

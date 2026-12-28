@@ -385,6 +385,8 @@ export interface LogEntry {
 }
 
 export interface RuleSetStatus {
+  bundled?: boolean;
+  runtime?: { source: "initial" | "cache" | "previous" | "remote"; updated: number; next: number; failure: string; size: number } | null;
   tag: string;
   source_type: string;
   format: string;

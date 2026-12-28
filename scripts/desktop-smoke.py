@@ -241,9 +241,12 @@ window.__TAURI_INTERNALS__ = {
       case "list_kernels": if (coreSource) return [{id:"fixture", name:"sing-box", version:"1.14.9", source:coreSource, path:"/tmp/sing-box", sha256:"0".repeat(64)}];
         return location.search === "?pins" ? [{id:"fixture", version:"1.14.9"}] : [];
       case "get_recent_logs": return [];
+      case "offline_ip_lookup": return arg.query === "AS13335" ? {asn:13335,owner:"Fixture Network",month:"2026-12"} : null;
       case "inspect_rule_sets": return [
-        {tag:"geoip-cn",source_type:"remote",url:"https://example.org/private-path/list.srs?token=hidden"},
-        {tag:"geosite-cn",source_type:"remote",update_interval:"21600s",download_detour:"Manual-Exit"}
+        {tag:"geoip-cn",source_type:"remote",url:"https://example.org/private-path/list.srs?token=hidden",
+          bundled:true,runtime:{source:"initial",updated:0,next:Math.floor(Date.now()/1000)+300,failure:"certificate",size:1024}},
+        {tag:"geosite-cn",source_type:"remote",update_interval:"21600s",download_detour:"Manual-Exit",
+          runtime:{source:"cache",updated:Math.floor(Date.now()/1000)-60,next:Math.floor(Date.now()/1000)+21540,failure:"",size:2048}}
       ];
       case "get_local_overview_bundle": return {};
       case "chain_preview":
@@ -1914,6 +1917,40 @@ def check_subscriptions(page, capture):
     page.emulate_media(color_scheme="light")
 
 
+def check_rule_updates(page, capture):
+    page.goto("https://app.test/?rule-updates")
+    for english in (False, True):
+        page.set_viewport_size({"width": 1280, "height": 840} if english else {"width": 880, "height": 600})
+        page.emulate_media(color_scheme="dark" if english else "light")
+        page.evaluate("lang => localStorage.setItem('nodalroute.language',lang)", "en" if english else "zh")
+        page.reload()
+        expect(page.get_by_role("button", name=re.compile("Claude")).first).to_be_visible()
+        page.keyboard.press("Meta+4")
+        tab = page.get_by_role("button", name="Rule Sets (2)" if english else "规则集 (2)", exact=True)
+        tab.focus()
+        page.keyboard.press("Enter")
+        expect(page.get_by_text("Using bundled rules" if english else "正在使用内置规则", exact=True)).to_be_visible()
+        expect(page.get_by_text("Certificate verification failed" if english else "证书校验失败", exact=False)).to_be_visible()
+        expect(page.get_by_text("Retry at" if english else "下次重试", exact=False)).to_be_visible()
+        expect(page.get_by_text("Using cache" if english else "正在使用缓存", exact=False)).to_be_visible()
+        expect(page.get_by_text("private-path", exact=False)).to_have_count(0)
+        page.get_by_text("Certificate verification failed" if english else "证书校验失败", exact=False).scroll_into_view_if_needed()
+        capture("rule-updates-en" if english else "rule-updates")
+        page.keyboard.press("Meta+5")
+        page.get_by_role("tab", name="IP & Blocklists" if english else "IP 情报与黑名单").click()
+        input_box = page.get_by_label("Look up IP, domain or ASN" if english else "查询 IP、域名或 ASN", exact=True)
+        input_box.fill("AS13335")
+        expect(page.get_by_text("DB-IP Lite",exact=False)).to_be_visible()
+        assert page.evaluate("!calls.includes('probe_ip_intel') && !calls.includes('probe_rdap')")
+        capture("offline-ip-en" if english else "offline-ip")
+        input_box.fill("127.0.0.1")
+        expect(page.get_by_text("DB-IP Lite",exact=False)).to_have_count(0)
+        expect(page.get_by_text("Address or ASN not found" if english else "本地库未收录",exact=False)).to_be_visible()
+    page.evaluate("localStorage.removeItem('nodalroute.language')")
+    page.set_viewport_size({"width": 880, "height": 600})
+    page.emulate_media(color_scheme="light")
+
+
 def smoke(page):
     def capture(name):
         if len(sys.argv) > 1:
@@ -1928,6 +1965,7 @@ def smoke(page):
     def nav(key):
         page.keyboard.press("Meta+" + key)
 
+    check_rule_updates(page, capture)
     check_subscriptions(page, capture)
     check_self_hosted(page)
     check_app_rule_warning(page)

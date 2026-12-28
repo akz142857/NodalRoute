@@ -23,6 +23,7 @@ mod link_monitor;
 pub mod local_ai;
 pub mod local_ops;
 pub mod managed_rules;
+pub mod offline_ip;
 #[cfg(test)]
 mod migration_tests;
 pub mod pinning;
@@ -30,6 +31,7 @@ pub mod port_conflict;
 mod refresh;
 mod retention;
 mod rule_seeds;
+mod rule_status;
 pub mod self_hosted;
 mod service_detail;
 pub mod service_routing;
@@ -2807,7 +2809,7 @@ impl Orchestrator {
             retention::Sink::Inherit,
             Some(&mut plan),
             egress.as_ref(),
-            v114 && source_kind == SourceKind::ClashYaml,
+            v114,
         )
         .map_err(discard)?;
         // Hash the exact staged bytes that pass `sing-box check` and are committed to
@@ -3463,13 +3465,6 @@ impl Orchestrator {
             .as_ref()
             .map(|k| k.recent_logs())
             .unwrap_or_default()
-    }
-
-    pub async fn inspect_rule_sets(&self, profile_id: &str) -> RouteResult<Vec<RuleSetStatus>> {
-        let out = self.preview_compile_cached(profile_id).await?;
-        Ok(singbox_compiler::diff_and_guard::inspect_rule_sets(
-            &out.output().compiled_json,
-        ))
     }
 
     pub async fn simulate_rule_lab(

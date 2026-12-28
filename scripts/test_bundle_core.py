@@ -19,6 +19,13 @@ def check_update_recovery(binary):
         cwd=core.ROOT, env=dict(os.environ, NODAL_ROUTE_TEST_SING_BOX=str(binary)), check=True,
     )
 
+    subprocess.run(
+        ["cargo", "test", "--locked", "-p", "orchestrator", "--lib",
+         "rule_seeds::tests::real_kernel", "--", "--ignored"],
+        cwd=core.ROOT, env=dict(os.environ, NODAL_ROUTE_TEST_SING_BOX=str(binary),
+                               NR_TEST_BUNDLED_RULES="1"), check=True,
+    )
+
 
 def test_bundle(*, update_recovery=False):
     with tempfile.TemporaryDirectory() as directory:
@@ -52,7 +59,7 @@ def test_bundle(*, update_recovery=False):
             archive.extractall(offline)
         # Exercise the exact patched sources shipped with the binary.
         subprocess.run(["go", "test", "-mod=readonly", "-race", "-tags", "with_quic,with_clash_api",
-                        "-run", "^TestNR", "./dns/transport", "./protocol/hysteria2"],
+                        "-run", "^TestNR", "./dns/transport", "./protocol/hysteria2", "./route/rule", "./experimental/cachefile"],
                        cwd=offline / "source", env=core.go_env(), check=True)
         go = Path(core.go(core.ROOT, core.go_env(), "env", "GOROOT")) / "bin"
         env = dict(os.environ, GOMODCACHE=str(work / "empty-cache"), PATH=f"{go}:{os.environ['PATH']}")

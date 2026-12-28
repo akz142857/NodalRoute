@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { RefreshCw } from "lucide-react";
 import { ConfirmSheet } from "./ConfirmSheet";
-import { statusLabel, tr } from "../interface";
+import { statusLabel, tr, useLanguage } from "../interface";
 import type { RuleSetStatus } from "../types";
 
 interface Source { identity: string; host: string; tag: string; proxy: boolean }
@@ -15,7 +15,7 @@ interface Status {
   tun_busy: boolean;
   route: number;
   record?: {
-    token: string; source: Source; automatic: boolean; checked_at: number; failures: number;
+    token: string; source: Source; automatic: boolean; checked_at: number; failures: number; next_check: number; last_failure?: string;
     current?: Version; previous?: Version; staged?: Version;
   };
 }
@@ -25,15 +25,15 @@ const caption = "text-[var(--ds-text-secondary)]";
 const primary = "rounded-lg bg-[var(--ds-accent)] px-3 py-1.5 font-medium text-white disabled:opacity-50";
 const field = "hig-input w-full min-w-0 rounded-lg px-2 py-1.5";
 
-function versionRow(label: string, version?: Version) {
+function versionRow(label: string, locale: string, version?: Version) {
   if (!version) return null;
   return (
-    <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
+    <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1 tabular-nums">
       <span className="font-medium">{label}</span>
       <span className="mono select-text break-all text-[11px]" title={version.sha256}>
         SHA-256 {version.sha256.slice(0, 12)}…
       </span>
-      <span className={caption}>{version.bytes.toLocaleString()} B · {new Date(version.verified_at * 1000).toLocaleString()}</span>
+      <span className={caption}>{version.bytes.toLocaleString(locale)} B · {new Date(version.verified_at * 1000).toLocaleString(locale)}</span>
     </div>
   );
 }
@@ -46,11 +46,14 @@ function message(reason: unknown) {
   return tr("规则集操作失败，请刷新状态后重试");
 }
 
-export function ManagedRules({ profileId, sources, children }: {
+export function ManagedRules({ profileId, sources, children, onRefresh }: {
+  onRefresh: (pid: string) => Promise<void>;
   profileId: string;
   sources: RuleSetStatus[];
   children: (managed?: string) => ReactNode;
 }) {
+  const language = useLanguage();
+  const locale = language === "en" ? "en-US" : "zh-CN";
   const [status, setStatus] = useState<Status>();
   const [source, setSource] = useState("");
   const [hit, setHit] = useState("");
@@ -61,6 +64,7 @@ export function ManagedRules({ profileId, sources, children }: {
   const [confirm, setConfirm] = useState<{ action: "apply" | "undo" | "remove"; token: string; route: number; running: boolean }>();
   const editor = useRef<HTMLDetailsElement>(null);
   const generation = useRef(0);
+  const sourceKey = JSON.stringify(sources.map(s => [s.tag, s.url, s.download_detour]));
   const load = useCallback(async (resetForm = true) => {
     const request = ++generation.current;
     const next = await invoke<Status>("managed_rule_status", { profileId });
@@ -84,7 +88,15 @@ export function ManagedRules({ profileId, sources, children }: {
     setConfirm(undefined);
     void load().catch(reason => { if (!cancelled) setError(message(reason)); });
     return () => { cancelled = true; ++generation.current; };
-  }, [load, sources]);
+  }, [load, sourceKey]);
+
+  useEffect(() => {
+    if (busy || !status?.record?.automatic) return;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void load(false).catch(reason => setError(message(reason)));
+    }, 30000);
+    return () => window.clearInterval(timer);
+  }, [busy, load, status?.record?.automatic]);
 
   const validSamples = !!hit.trim() && !!miss.trim() && hit.trim().toLowerCase() !== miss.trim().toLowerCase();
   const record = status?.record;
@@ -109,7 +121,7 @@ export function ManagedRules({ profileId, sources, children }: {
       reset = false;
       setError(message(reason));
     }
-    try { await load(reset); } catch (reason) { setStatus(undefined); setConfirm(undefined); setError(message(reason)); }
+    try { await Promise.all([load(reset && !!command), onRefresh(profileId)]); } catch (reason) { setStatus(undefined); setConfirm(undefined); setError(message(reason)); }
     finally { setBusy(false); }
   };
   const stage = (pause = false) => run("stage_managed_rule", {
@@ -132,11 +144,12 @@ export function ManagedRules({ profileId, sources, children }: {
         {error && <p role="alert" className="break-words text-[var(--ds-red)]">{error}</p>}
         {record && <div className="space-y-1.5 rounded-lg bg-[var(--ds-surface)] p-2.5">
           <div className="break-all font-medium">{record.source.tag} · {record.source.host}</div>
-          {versionRow(tr("当前版本"), record.current)}
-          {versionRow(tr("候选版本"), record.staged)}
-          {versionRow(tr("上个版本"), record.previous)}
-          <div className={caption}>{tr("上次检查 · {0}", new Date(record.checked_at * 1000).toLocaleString())}</div>
-          {record.failures > 0 && <p className="text-[var(--ds-amber)]">{tr("上次检查失败，保留原版本")}</p>}
+          {versionRow(tr("当前版本"), locale, record.current)}
+          {versionRow(tr("候选版本"), locale, record.staged)}
+          {versionRow(tr("上个版本"), locale, record.previous)}
+          <div className={`${caption} tabular-nums`}>{tr("上次检查 · {0}", new Date(record.checked_at * 1000).toLocaleString(locale))}</div>
+          {record.automatic && !record.staged && record.next_check > 0 && <div className={`${caption} tabular-nums`}>{tr("下次检查 {0}", new Date(record.next_check * 1000).toLocaleString(locale))}</div>}
+          {record.failures > 0 && <p className="text-[var(--ds-amber)]">{record.last_failure ? statusLabel(record.last_failure) : tr("上次检查失败，保留原版本")}</p>}
           {record.staged && <p>{tr("新版本已通过隔离验证")}</p>}
           {!selected && <p>{tr("当前来源已变更，取消托管后可重新选择。")}</p>}
           {status?.tun_busy && <p>{tr("请先关闭 TUN 并确认已清理")}</p>}
@@ -179,8 +192,6 @@ export function ManagedRules({ profileId, sources, children }: {
         </details>}
       </section>
     )}
-    {sources.some(s => s.source_type === "remote" && s.tag !== managed) &&
-      <p className="px-3.5 py-2.5 text-[var(--ds-text-secondary)]">{tr("内核管理 · 当前版本未知")}</p>}
     {children(managed)}
     {confirm && <ConfirmSheet title={action} action={action} destructive={confirm.action === "remove"}
       message={confirm.action === "remove" ? tr("删除本机托管版本，下次启动后由内核按原配置下载。")

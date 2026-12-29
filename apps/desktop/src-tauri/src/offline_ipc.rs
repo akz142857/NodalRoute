@@ -24,6 +24,7 @@ fn desktop_as(dir: &tempfile::TempDir, label: &str) -> impl Fn(&str, Value) -> R
             import_profile_text,
             copy_subscription_url,
             offline_ip_lookup,
+            get_profile_raw,
             save_profile_raw,
             exit_protection,
             set_exit_protection,
@@ -232,13 +233,16 @@ fn chain_preview_and_save_survive_desktop_restart_without_starting_a_core() {
     assert!(invoke("change_chain", unscoped).is_err());
     change["change"]["action"] = json!("disable");
     invoke("change_chain", change.clone()).unwrap();
-    invoke(
-        "save_profile_raw",
-        json!({
-            "profileId":profile["id"], "rawContent":raw.to_string().replace("Exit","Renamed")
-        }),
-    )
-    .unwrap();
+    let source = invoke("get_profile_raw", json!({"profileId": profile["id"]})).unwrap();
+    assert_eq!(source["raw"], raw.to_string());
+    let mut edit =
+        json!({"profileId":profile["id"], "rawContent":raw.to_string().replace("Exit","Renamed")});
+    assert!(invoke("save_profile_raw", edit.clone()).is_err());
+    edit["expectedVersion"] = source["version"].clone();
+    invoke("save_profile_raw", edit.clone()).unwrap();
+    edit["rawContent"] = source["raw"].clone();
+    let err = invoke("save_profile_raw", edit).unwrap_err();
+    assert_eq!(err["code"], "source_changed");
     let renamed = invoke("chain_preview", args.clone()).unwrap();
     assert_eq!(renamed["repair_only"], false);
     assert_eq!(renamed["rules"][0]["enabled"], false);
@@ -287,10 +291,17 @@ fn traffic_stats_and_app_icons_ipc_work_offline() {
         )
         .unwrap();
         assert_eq!(detail["range"], "last_7d");
+        assert_eq!(detail["controller_id"], json!(null));
         assert_eq!(detail["live_count"], 0);
         assert_eq!(detail["daily_30d"].as_array().unwrap().len(), 30);
         assert_eq!(detail["today_hourly"].as_array().unwrap().len(), 24);
     }
+    let stale = invoke(
+        "get_traffic_app_detail",
+        json!({"target":{"kind":"system"}, "controllerId":"detached", "includeConnections":true}),
+    )
+    .unwrap_err();
+    assert_eq!(stale["code"], "traffic_stale");
     for bad in [
         json!({"kind":"app","name":""}),
         json!({"kind":"app","name":"bad\nname"}),

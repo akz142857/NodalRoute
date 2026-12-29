@@ -75,6 +75,23 @@ impl Orchestrator {
         profile_id: &str,
         proposed: Option<&managed_rules::Record>,
     ) -> RouteResult<RuntimeSnapshot> {
+        self.start_cancellable_locked(profile_id, proposed, self.cancel_launch.subscribe())
+            .await
+    }
+
+    pub(super) async fn start_cancellable_locked(
+        &self,
+        profile_id: &str,
+        proposed: Option<&managed_rules::Record>,
+        mut cancel: watch::Receiver<()>,
+    ) -> RouteResult<RuntimeSnapshot> {
+        let cancelled = || {
+            RouteError::new(FailureStage::KernelPreflight, "已取消启动内核。")
+                .with_code("launch_cancelled")
+        };
+        if cancel.has_changed().unwrap_or(true) {
+            return Err(cancelled());
+        }
         let mut result = self.switch_profile_locked(profile_id, proposed, None).await;
         if let Err(error) = &result
             && let Some(conflict) = error.port_conflict.as_deref().filter(|c| c.tcp)
@@ -82,15 +99,24 @@ impl Orchestrator {
             && self.data.read().await.active_kernel.is_none()
         {
             let (port, lan) = (conflict.port, conflict.allow_lan);
-            result = match launch::wait_for_unowned_tcp_drain_on_wait(port, lan, || async {
+            let wait = launch::wait_for_unowned_tcp_drain_on_wait(port, lan, || async {
                 let mut guard = self.data.write().await;
                 if guard.active_kernel.is_none() {
                     guard.snapshot.kernel = KernelState::WaitingForPort { port };
                     self.publish_locked(&mut guard);
                 }
-            })
-            .await
-            {
+            });
+            let ready = tokio::select! {
+                biased;
+                _ = cancel.changed() => {
+                    let mut guard = self.data.write().await;
+                    guard.snapshot.kernel = KernelState::Stopped;
+                    self.publish_locked(&mut guard);
+                    return Err(cancelled());
+                }
+                ready = wait => ready,
+            };
+            result = match ready {
                 Ok(()) => self.switch_profile_locked(profile_id, proposed, None).await,
                 Err(drain_err) => Err(drain_err),
             };

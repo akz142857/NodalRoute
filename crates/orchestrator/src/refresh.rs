@@ -68,6 +68,10 @@ pub(super) fn stamp(g: &OrchestratorData, id: &str) -> RouteResult<[u8; 32]> {
             &g.exit.policy,
             g.service_routing.store.revision,
             g.active_kernel.as_ref().map(|k| &k.profile_id),
+            g.proxy_client()
+                .ok()
+                .as_ref()
+                .map(|api| api.controller_id()),
         ),
     )
     .map_err(|_| fail(CHANGED))?;
@@ -435,6 +439,82 @@ fn check_policy(
     Ok(())
 }
 
+// A missing controller response is only harmless if no choice can disappear.
+// An automatic child needs its own reading only while its parent follows it.
+fn selections_known(
+    old: &Value,
+    new: &Value,
+    live: Option<&ProxiesSnapshot>,
+    excluded: &[&str],
+) -> bool {
+    let layout = singbox_compiler::selection::Layout::from_config(old);
+    let old = tags(old);
+    let new = tags(new);
+    let excluded: HashSet<_> = excluded.iter().copied().collect();
+    let mut choices = HashMap::new();
+    for group in live.into_iter().flat_map(|p| &p.groups) {
+        if !group.is_selector() && !group.group_type.eq_ignore_ascii_case("urltest") {
+            continue;
+        }
+        let now = group
+            .now
+            .as_deref()
+            .filter(|now| group.all.iter().any(|name| name == now));
+        if choices.insert(group.name.as_str(), now).is_some() {
+            return false;
+        }
+    }
+    let mut affected = HashSet::new();
+    for (&tag, ob) in &old {
+        let Some(members) = ob["outbounds"].as_array() else {
+            continue;
+        };
+        let retained: HashSet<_> = new
+            .get(tag)
+            .filter(|n| n["type"] == ob["type"])
+            .and_then(|n| n["outbounds"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if members
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|m| excluded.contains(m) || !retained.contains(m))
+        {
+            affected.insert(tag);
+        }
+    }
+    let known = |tag: &str| {
+        let now = choices.get(tag).copied().flatten()?;
+        old.get(tag)?["outbounds"]
+            .as_array()?
+            .iter()
+            .any(|m| m == now && !now.is_empty())
+            .then_some(now)
+    };
+    for (&tag, ob) in &old {
+        if layout.is_internal(tag) {
+            continue;
+        }
+        let Some(members) = ob["outbounds"].as_array() else {
+            continue;
+        };
+        if affected.contains(tag)
+            || members
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|m| layout.is_internal(m) && affected.contains(m))
+        {
+            let Some(now) = known(tag) else { return false };
+            if layout.is_internal(now) && affected.contains(now) && known(now).is_none() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn disappeared(old: &Value, new: &Value, groups: &ProxiesSnapshot, excluded: &[&str]) -> usize {
     let layout = singbox_compiler::selection::Layout::from_config(old);
     let old = tags(old);
@@ -448,6 +528,7 @@ fn disappeared(old: &Value, new: &Value, groups: &ProxiesSnapshot, excluded: &[&
     let retained = |group: &str, member: &str| {
         !excluded.contains(&member)
             && new.get(group)
+                .filter(|next| old.get(group).is_some_and(|prev| prev["type"] == next["type"]))
                 .and_then(|v| v["outbounds"].as_array())
                 .is_some_and(|xs| xs.iter().any(|x| x == member))
     };
@@ -490,6 +571,7 @@ struct Candidate {
     pins: pinning::Verified,
     output: CompilationOutput,
     raw: String,
+    source_version: String,
     old: Value,
     info: Option<core_model::SubscriptionUserInfo>,
     service_renamed_tags: std::collections::BTreeMap<core_model::ServiceRouteId, String>,
@@ -686,6 +768,9 @@ impl Orchestrator {
                         pins: Default::default(),
                         output,
                         raw,
+                        source_version: singbox_compiler::service_routing::source_content_sha256(
+                            &old_raw,
+                        ),
                         old,
                         info: fetched.userinfo,
                         service_renamed_tags,
@@ -711,16 +796,38 @@ impl Orchestrator {
         // I60: Query loopback Clash API *before* acquiring op_lock so a slow or
         // wedged kernel cannot stall stop_kernel / panic_reset. Post-lock stamp
         // verification rejects any concurrent selector/route switch.
-        let live_groups = if was_running && matches!(&prepared, Ok((_, Prepared::Changed { .. }))) {
-            // Presentation hides the selection inside automatic groups. The
-            // refresh confirmation must bind the actual serving selections.
-            match self.active_api_client().await {
-                Ok(client) => client.get_proxies().await.ok(),
-                Err(_) => None,
-            }
-        } else {
-            None
-        };
+        let (runtime, live_groups) =
+            if was_running && matches!(&prepared, Ok((_, Prepared::Changed { .. }))) {
+                // A raw edit can be saved without a reload. Compare against the
+                // serving kernel's membership, not the newer, unapplied source.
+                let (path, client) = {
+                    let g = self.data.read().await;
+                    let path = g
+                        .active_kernel
+                        .as_ref()
+                        .filter(|k| k.profile_id == id)
+                        .map(|k| k.config_path.clone())
+                        .unwrap_or_else(|| paths.run_dir.join(format!("{id}.tun.json")));
+                    (path, g.proxy_client().ok())
+                };
+                let runtime = tokio::task::spawn_blocking(move || {
+                    vault::load_json_or_default::<Value>(&path)
+                        .ok()
+                        .filter(|doc| {
+                            doc["outbounds"]
+                                .as_array()
+                                .is_some_and(|obs| !obs.is_empty())
+                        })
+                });
+                // Presentation hides the selection inside automatic groups.
+                let groups = match client {
+                    Some(client) => client.get_proxies().await.ok(),
+                    None => None,
+                };
+                (runtime.await.ok().flatten(), groups)
+            } else {
+                (None, None)
+            };
 
         let op = self.op_lock.clone().lock_owned().await;
         let (active, tun, bin) = {
@@ -816,15 +923,32 @@ impl Orchestrator {
         }
         let mut confirmed = false;
         let excluded = candidate.pins.failed_tags(&candidate.output.compiled_json);
-        if active && !excluded.is_empty() && live_groups.is_none() {
-            return Err(fail("无法确认当前选中的节点，已保留原配置，请稍后重试。"));
+        if (active || tun)
+            && (changed || !excluded.is_empty())
+            && ((!excluded.is_empty() && live_groups.is_none())
+                || runtime.as_ref().is_none_or(|serving| {
+                    !selections_known(
+                        serving,
+                        &candidate.output.compiled_json,
+                        live_groups.as_ref(),
+                        &excluded,
+                    )
+                }))
+        {
+            let reason = "无法确认当前选中的节点，已保留原配置，请稍后重试。";
+            if scheduled {
+                let mut g = self.data.write().await;
+                g.edit_profile(id, |p| record_failure(p, reason))?;
+                self.publish_locked(&mut g);
+            }
+            return Err(fail(reason));
         }
         if changed
             && (active || tun)
-            && let Some(mut groups) = live_groups
+            && let (Some(serving), Some(mut groups)) = (runtime, live_groups)
         {
             let count = disappeared(
-                &candidate.old,
+                &serving,
                 &candidate.output.compiled_json,
                 &groups,
                 &excluded,
@@ -842,7 +966,7 @@ impl Orchestrator {
                 if confirmation.as_deref() != Some(&ticket) {
                     let reason = format!(
                         "Selection changed · {count} · {} → {}",
-                        source::proxy_count(&candidate.old),
+                        source::proxy_count(&serving),
                         source::proxy_count(&candidate.output.compiled_json)
                             .saturating_sub(excluded.len())
                     );
@@ -993,7 +1117,14 @@ impl Orchestrator {
         let previous = self.data.read().await.state.profiles.clone();
         let previous_routes = self.data.read().await.service_routing.store.clone();
         let epoch = self.data.read().await.eval_route;
-        vault::begin_refresh(paths, id)?;
+        service_routing::check_stored_policy(paths, &previous_routes)?;
+        vault::begin_refresh(paths, id, Some(&candidate.source_version)).map_err(|err| {
+            if err.code.as_deref() == Some("source_changed") {
+                fail(CHANGED)
+            } else {
+                err
+            }
+        })?;
         let commit: RouteResult<()> = async {
             // switch_profile_locked performs runtime injection, rule resolution,
             // guard installation and preflight before touching runtime or LKG.
@@ -1150,6 +1281,22 @@ mod tests {
         let isolated = |ps: &ProxiesSnapshot| {
             disappeared(&two.compiled_json, &two.compiled_json, ps, &["B"])
         };
+        assert!(selections_known(&two.compiled_json, &one.compiled_json, Some(&live), &[]));
+        let mut partial = live.clone();
+        partial.groups[1].now = None;
+        assert!(!selections_known(
+            &two.compiled_json,
+            &one.compiled_json,
+            Some(&partial),
+            &[]
+        ));
+        partial.groups[0].now = Some("A".into());
+        assert!(selections_known(
+            &two.compiled_json,
+            &one.compiled_json,
+            Some(&partial),
+            &[]
+        ));
         assert_eq!(missing(&live), 1);
         assert_eq!(isolated(&live), 1);
         live.groups[0].now = Some("A".into());
@@ -1161,6 +1308,37 @@ mod tests {
         assert_eq!(missing(&live), 2);
         live.groups[2].group_type = "Fallback".into();
         assert_eq!(missing(&live), 1);
+    }
+
+    #[test]
+    fn a_missing_selection_cannot_authorize_fallback_to_direct() {
+        let old = json!({"outbounds":[
+            {"tag":"Manual","type":"selector","default":"D","outbounds":["D","A","B"]},
+            {"type":"direct","tag":"D"},{"type":"http","tag":"A"},{"type":"http","tag":"B"}
+        ],"route":{"final":"Manual"}});
+        let mut new = old.clone();
+        new["outbounds"][0]["outbounds"] = json!(["D", "A"]);
+        new["outbounds"].as_array_mut().unwrap().pop();
+        let mut live: ProxiesSnapshot =
+            serde_json::from_value(json!({"nodes":{},"groups":[]})).unwrap();
+        assert!(!selections_known(&old, &new, None, &[]));
+        assert!(selections_known(&old, &old, None, &[]));
+        assert!(!selections_known(&old, &new, Some(&live), &[]));
+        live.groups.push(
+            serde_json::from_value(json!({
+                "name":"Manual","type":"Selector","all":["D","A","B"]
+            }))
+            .unwrap(),
+        );
+        for now in [None, Some(""), Some("unknown")] {
+            live.groups[0].now = now.map(str::to_owned);
+            assert!(!selections_known(&old, &new, Some(&live), &[]));
+        }
+        for (now, count) in [("B", 1), ("A", 0)] {
+            live.groups[0].now = Some(now.into());
+            assert!(selections_known(&old, &new, Some(&live), &[]));
+            assert_eq!(disappeared(&old, &new, &live, &[]), count);
+        }
     }
 
     #[test]

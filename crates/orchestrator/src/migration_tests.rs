@@ -141,8 +141,8 @@ async fn restart_restores_all_private_files_after_interrupted_write() {
     vault::write_bytes_atomic(&files[2], b"previous-lkg").unwrap();
     let before = files.each_ref().map(|f| fs::read(f).unwrap());
     for n in 1..=4 {
-        vault::begin_refresh(&paths, id).unwrap();
-        assert!(vault::begin_refresh(&paths, id).is_err());
+        vault::begin_refresh(&paths, id, None).unwrap();
+        assert!(vault::begin_refresh(&paths, id, None).is_err());
         for file in files.iter().take(n) {
             vault::write_bytes_atomic(file, b"incomplete").unwrap()
         }
@@ -159,7 +159,7 @@ async fn a_second_process_cannot_undo_or_overwrite_the_running_desktop() {
     let raw = paths.profile_raw_path(&id);
     let before = fs::read(&raw).unwrap();
     let desktop = vault::lock_desktop(&paths).unwrap();
-    vault::begin_refresh(&paths, &id).unwrap();
+    vault::begin_refresh(&paths, &id, None).unwrap();
     vault::write_bytes_atomic(&raw, b"half of a refresh").unwrap();
 
     let (reader, lock) = Orchestrator::open_beside_desktop(paths.clone(), false).unwrap();
@@ -382,6 +382,8 @@ async fn https_migration_and_user_kernel_refresh() {
                 .unwrap();
             let mut settings = app.get_settings().await;
             settings.mixed_port = allocate_loopback_port().unwrap();
+            // No external download dependencies in this loopback-only fixture.
+            settings.block_ads_telemetry = false;
             app.update_settings(settings).await.unwrap();
             app.start_or_reload_profile(id).await.unwrap();
             let files = [
@@ -404,6 +406,26 @@ async fn https_migration_and_user_kernel_refresh() {
             app.refresh_saved(id, None).await.unwrap();
             assert_eq!(app.data.read().await.eval_route, epoch);
             fs::write(&nodes, NEXT.replace("#A", "#B")).unwrap();
+            // An unapplied source edit already removed A. Only the running
+            // configuration proves that a refresh can drop the current choice.
+            let src = app.profile_source(id).await.unwrap();
+            app.save_profile_raw(id, NODE.replace("#A", "#B"), &src.version)
+                .await
+                .unwrap();
+            let before = files.each_ref().map(|f| fs::read(f).unwrap());
+            let original = {
+                let mut g = app.data.write().await;
+                let api = &mut g.active_kernel.as_mut().unwrap().api_client;
+                std::mem::replace(api, ClashApiClient::new("127.0.0.1:0", "fixture").unwrap())
+            };
+            let err = app.refresh_saved(id, None).await.unwrap_err();
+            assert!(err.message.contains("无法确认当前选中的节点"));
+            assert_eq!(files.each_ref().map(|f| fs::read(f).unwrap()), before);
+            {
+                let mut g = app.data.write().await;
+                assert_eq!(g.eval_route, epoch);
+                g.active_kernel.as_mut().unwrap().api_client = original;
+            }
             app.data
                 .write()
                 .await
@@ -422,8 +444,10 @@ async fn https_migration_and_user_kernel_refresh() {
             assert!(confirmation.message.starts_with("Selection changed"));
             app.refresh_saved(id, confirmation.detail).await.unwrap();
             assert!(app.get_profile_raw(id).await.unwrap().contains("#B"));
+            let runtime = fs::read(paths.profile_runtime_path(id)).unwrap();
             app.stop_kernel().await.unwrap();
             assert!(!paths.recovery_ledger.exists());
+            fs::write(paths.run_dir.join(format!("{id}.tun.json")), runtime).unwrap();
             // A data-only TUN owner, no privileged operation or OS change.
             let epoch = {
                 let mut g = app.data.write().await;
@@ -439,6 +463,12 @@ async fn https_migration_and_user_kernel_refresh() {
                 g.eval_route
             };
             fs::write(&nodes, NODE).unwrap();
+            let before = app.get_profile_raw(id).await.unwrap();
+            let err = app.refresh_saved(id, None).await.unwrap_err();
+            assert!(err.message.contains("无法确认当前选中的节点"));
+            assert_eq!(app.get_profile_raw(id).await.unwrap(), before);
+            // Same membership, changed endpoint. No choice can disappear.
+            fs::write(&nodes, NODE.replace("#A", "#B")).unwrap();
             app.refresh_saved(id, None).await.unwrap();
             let g = app.data.read().await;
             assert!(g.active_kernel.is_none() && g.eval_route == epoch);
@@ -614,6 +644,102 @@ async fn stale_protocol_notices_are_rechecked_once_without_network_or_source_cha
 }
 
 #[tokio::test]
+async fn unbound_source_edits_roll_back_compilation_and_index_failures() {
+    let (_temp, paths, app) = setup();
+    let p = app
+        .import_profile_text("local".into(), NODE.into(), None)
+        .await
+        .unwrap();
+    let src = app.profile_source(&p.id).await.unwrap();
+    let files = [
+        paths.profile_raw_path(&p.id),
+        paths.profile_compiled_path(&p.id),
+        paths.profiles_index.clone(),
+    ];
+    let before = files.each_ref().map(|f| fs::read(f).unwrap());
+    for injection in ["fail-edit-compiled", "fail-edit-index"] {
+        let marker = paths.root.join(injection);
+        fs::write(&marker, "").unwrap();
+        let error = app
+            .save_profile_raw(&p.id, NEXT.into(), &src.version)
+            .await
+            .unwrap_err();
+        assert_eq!(error.stage, FailureStage::StorageIo);
+        fs::remove_file(marker).unwrap();
+        assert_eq!(files.each_ref().map(|f| fs::read(f).unwrap()), before);
+        let reopened = Orchestrator::open_with_paths(paths.clone()).unwrap();
+        for current in [&app, &reopened] {
+            assert_eq!(current.get_profile_raw(&p.id).await.unwrap(), NODE);
+            assert_eq!(
+                current.list_profiles().await[0].last_compiled_hash,
+                p.last_compiled_hash
+            );
+        }
+    }
+    // An edit can also repair a missing compilation, preserving absence on rollback.
+    fs::remove_file(&files[1]).unwrap();
+    let marker = paths.root.join("fail-edit-index");
+    fs::write(&marker, "").unwrap();
+    assert!(
+        app.save_profile_raw(&p.id, NEXT.into(), &src.version)
+            .await
+            .is_err()
+    );
+    assert!(!files[1].exists());
+    fs::remove_file(marker).unwrap();
+    app.save_profile_raw(&p.id, NEXT.into(), &src.version)
+        .await
+        .unwrap();
+    assert!(files[1].is_file());
+}
+
+#[tokio::test]
+async fn preflight_must_not_overwrite_an_externally_restored_source() {
+    let (_temp, paths, app) = setup();
+    let p = app
+        .import_profile_text("local".into(), NODE.into(), None)
+        .await
+        .unwrap();
+    let first = app.profile_source(&p.id).await.unwrap();
+    vault::write_bytes_atomic(&paths.profile_raw_path(&p.id), NEXT.as_bytes()).unwrap();
+    let err = vault::begin_refresh(&paths, &p.id, Some(&first.version)).unwrap_err();
+    assert_eq!(err.code.as_deref(), Some("source_changed"));
+    assert!(!paths.root.join("refresh-undo.json").exists());
+    assert_eq!(app.get_profile_raw(&p.id).await.unwrap(), NEXT);
+}
+
+#[tokio::test]
+async fn two_source_editors_can_commit_only_one_version() {
+    let (_temp, paths, app) = setup();
+    let p = app
+        .import_profile_text("local".into(), NODE.into(), None)
+        .await
+        .unwrap();
+    let first = app.profile_source(&p.id).await.unwrap();
+    let other = app.profile_source(&p.id).await.unwrap();
+    let draft = NODE.replace("#A", "#C");
+    let (a, b) = tokio::join!(
+        app.save_profile_raw(&p.id, NEXT.into(), &first.version),
+        app.save_profile_raw(&p.id, draft.clone(), &other.version)
+    );
+    let winner = if a.is_ok() { NEXT } else { &draft };
+    assert_ne!(a.is_ok(), b.is_ok());
+    assert_eq!(
+        a.err().or_else(|| b.err()).unwrap().code.as_deref(),
+        Some("source_changed")
+    );
+    let index = fs::read(&paths.profiles_index).unwrap();
+    let err = app
+        .save_profile_raw(&p.id, first.raw, &first.version)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code.as_deref(), Some("source_changed"));
+    let reopened = Orchestrator::open_with_paths(paths.clone()).unwrap();
+    assert_eq!(reopened.get_profile_raw(&p.id).await.unwrap(), winner);
+    assert_eq!(fs::read(&paths.profiles_index).unwrap(), index);
+}
+
+#[tokio::test]
 async fn subscription_policy_upgrade_and_explicit_off_survive_restart() {
     let (_temp, paths, app) = setup();
     let local = app
@@ -631,7 +757,7 @@ async fn subscription_policy_upgrade_and_explicit_off_survive_restart() {
         (true, false, None, None),
         (false, true, None, None),
         (false, false, Some(2700), Some(2700)),
-        (false, false, None, Some(3600)),
+        (false, false, None, None),
     ] {
         legacy["wrapped"] = json!(wrapped);
         legacy["refresh_paused"] = json!(paused);
@@ -722,6 +848,22 @@ async fn scheduled_refresh_updates_inactive_subscription_and_usage_only_when_due
                 .unwrap();
             let _cleanup = Cleanup(paths.root.clone(), format!("sub-url-{}", p.id));
             assert_eq!(p.update_interval_secs, Some(3600));
+            // The old index could not distinguish a manual choice from an unset interval.
+            let mut legacy = serde_json::to_value(app.list_profiles().await).unwrap();
+            legacy[1]
+                .as_object_mut()
+                .unwrap()
+                .remove("refresh_policy_initialized");
+            legacy[1]["update_interval_secs"] = Value::Null;
+            legacy[1]["last_updated_at"] = Value::Null;
+            vault::save_json_atomic(&paths.profiles_index, &legacy).unwrap();
+            let app = Orchestrator::open_with_paths(paths.clone()).unwrap();
+            fs::write(&requests, "").unwrap();
+            app.refresh_due_subscriptions().await;
+            assert!(fs::read(&requests).unwrap().is_empty());
+            app.set_profile_update_interval(&p.id, Some(3600))
+                .await
+                .unwrap();
             let make_due = || async {
                 app.data
                     .write()

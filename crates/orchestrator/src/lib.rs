@@ -77,6 +77,13 @@ use tun_provider::{LaunchdTunProvider, TunComponentStatus, TunProvider};
 
 use crate::vault::{VaultPaths, VaultState};
 
+/// The version belongs to these exact bytes. Never log the editor contents.
+#[derive(Serialize)]
+pub struct ProfileSource {
+    pub raw: String,
+    pub version: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiagnosticBundle {
     pub exported_at: String,
@@ -122,6 +129,8 @@ struct OrchestratorData {
     active_kernel: Option<ManagedKernelProcess>,
     telemetry_tasks: Vec<tokio::task::JoinHandle<()>>,
     tun_tasks: Vec<tokio::task::JoinHandle<()>>,
+    // The live listener can differ from the next launch's saved preferences.
+    tun_allow_lan: Option<bool>,
     watchdog_task: Option<tokio::task::JoinHandle<()>>,
     compile_cache: HashMap<String, Arc<RuleLabPreview>>,
     cached_ai_report: Option<core_model::AiReadinessReport>,
@@ -169,6 +178,7 @@ impl OrchestratorData {
     /// TUN session. A replacement must never inherit them: the old controller
     /// credential and exit plan no longer describe the running daemon.
     fn reset_tun_runtime(&mut self) {
+        self.tun_allow_lan = None;
         self.snapshot.tun_isolated_nodes.clear();
         self.snapshot.tun_dns_ready = None;
         self.snapshot.tun_issue = None;
@@ -392,13 +402,9 @@ impl Orchestrator {
                     "Duplicate profile identifier",
                 ));
             }
-            if !profile.refresh_policy_initialized {
-                if profile.has_remote_url && !profile.wrapped && !profile.refresh_paused {
-                    profile.update_interval_secs.get_or_insert(refresh::DEFAULT_INTERVAL_SECS);
-                }
-                // Persist on the next normal index write. Opening a vault stays read-only.
-                profile.refresh_policy_initialized = true;
-            }
+            // Legacy null also meant "manual only". Only new imports may opt
+            // into the default interval. Persist the flag on the next normal write.
+            profile.refresh_policy_initialized = true;
             if profile.source_revision != imports::SOURCE_REVISION {
                 profile.source_checked = false;
             }
@@ -487,6 +493,7 @@ impl Orchestrator {
             active_kernel: None,
             telemetry_tasks: Vec::new(),
             tun_tasks: Vec::new(),
+            tun_allow_lan: None,
             watchdog_task: None,
             compile_cache: HashMap::new(),
             cached_ai_report: None,
@@ -857,6 +864,7 @@ impl Orchestrator {
 
             if let Some(tun) = recovered {
                 guard.snapshot.tun = tun.state;
+                guard.tun_allow_lan = tun.allow_lan;
                 if let TunState::Active {
                     profile_id: Some(id),
                     ..
@@ -1733,10 +1741,17 @@ impl Orchestrator {
         .map_err(|e| RouteError::new(FailureStage::StorageIo, e.to_string()))?
     }
 
+    pub async fn profile_source(&self, profile_id: &str) -> RouteResult<ProfileSource> {
+        let raw = self.get_profile_raw(profile_id).await?;
+        let version = singbox_compiler::service_routing::source_content_sha256(&raw);
+        Ok(ProfileSource { raw, version })
+    }
+
     pub async fn save_profile_raw(
         &self,
         profile_id: &str,
         raw_content: String,
+        expected_version: &str,
     ) -> RouteResult<ProfileMeta> {
         let _op = self.op_lock.lock().await;
         let source_kind = singbox_compiler::detect_source_kind(&raw_content)?;
@@ -1803,15 +1818,23 @@ impl Orchestrator {
         .await
         .map_err(|e| RouteError::new(FailureStage::CompileOverride, e.to_string()))??;
 
-        // A safe rename still changes both the source hash and the approved reference.
-        // Reuse the one-profile undo record so an interrupted edit restores both.
-        if referenced {
-            vault::begin_refresh(&paths, profile_id)?;
-        }
+        // Every edit commits source, compilation and index as a unit. No await
+        // between publishing the undo record and completing or rolling back.
         let mut guard = self.data.write().await;
-        let previous = referenced.then(|| (guard.state.profiles.clone(), guard.service_routing.store.clone()));
+        guard.profile(profile_id)?;
+        service_routing::check_stored_policy(&paths, &guard.service_routing.store)?;
+        let profiles = guard.state.profiles.clone();
+        let routes = guard.service_routing.store.clone();
+        vault::begin_refresh(&paths, profile_id, Some(expected_version))?;
         let result = (|| -> RouteResult<ProfileMeta> {
             vault::write_bytes_atomic(&paths.profile_raw_path(profile_id), raw_content.as_bytes())?;
+            #[cfg(test)]
+            if paths.root.join("fail-edit-compiled").exists() {
+                return Err(RouteError::new(
+                    FailureStage::StorageIo,
+                    "Injected compile write failure",
+                ));
+            }
             vault::write_bytes_atomic(
                 &paths.profile_compiled_path(profile_id),
                 compiled.compiled_pretty.as_bytes(),
@@ -1819,6 +1842,13 @@ impl Orchestrator {
 
             let proxy_count = singbox_compiler::source::proxy_count(&compiled.compiled_json);
 
+            #[cfg(test)]
+            if paths.root.join("fail-edit-index").exists() {
+                return Err(RouteError::new(
+                    FailureStage::StorageIo,
+                    "Injected index write failure",
+                ));
+            }
             guard.compile_cache.clear();
             let saved = guard.edit_profile(profile_id, |p| {
                 p.source_kind = source_kind;
@@ -1837,12 +1867,10 @@ impl Orchestrator {
                 &raw_content,
                 &svc_renamed,
             )?;
-            if referenced {
-                vault::finish_refresh(&paths)?;
-            }
+            vault::finish_refresh(&paths)?;
             Ok(saved)
         })();
-        if result.is_err() && let Some((profiles, routes)) = previous {
+        if result.is_err() {
             guard.state.profiles = profiles;
             guard.service_routing.store = routes;
             guard.compile_cache.clear();
@@ -2692,8 +2720,9 @@ impl Orchestrator {
             let handoff = data.active_kernel.as_ref().is_some_and(|k| k.mixed_port == mixed_port);
             (data.snapshot.routing_mode, data.mode_initialized, handoff)
         };
-        if !handoff
-            && !replace_active
+        if replace_active {
+            self.check_tun_reload_port(mixed_port, allow_lan).await?;
+        } else if !handoff
             && let Err(err) = self.check_or_recover_port(mixed_port, allow_lan).await
         {
             if cfg!(target_os = "macos")
@@ -2886,7 +2915,9 @@ impl Orchestrator {
                 old.shutdown().await?;
                 paths.purge_kernel_configs();
             }
-            if !replace_active {
+            if replace_active {
+                self.check_tun_reload_port(mixed_port, allow_lan).await?;
+            } else {
                 check_mixed_port(mixed_port, allow_lan)?;
             }
             if let Some(meta) = &applied_service_plan
@@ -2969,6 +3000,7 @@ impl Orchestrator {
                 data.exit.owned_tun_pid = *pid;
             }
             data.snapshot.tun = tun.clone();
+            data.tun_allow_lan = Some(allow_lan);
             data.snapshot.tun_isolated_nodes = isolated;
             if let Some(mode) = live_mode.filter(|_| service_verified) {
                 if data.profile(&profile_id).is_ok_and(|p| {

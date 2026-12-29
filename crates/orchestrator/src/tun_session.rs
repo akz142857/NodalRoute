@@ -109,6 +109,7 @@ pub(super) struct RecoveredTun {
     pub(super) state: TunState,
     pub(super) controller: Option<(ClashApiClient, RoutingMode)>,
     pub(super) plan: Option<Plan>,
+    pub(super) allow_lan: Option<bool>,
 }
 
 #[cfg(target_os = "macos")]
@@ -176,6 +177,50 @@ fn escalate(streak: u32, result: Health) -> (u32, Health) {
 }
 
 impl Orchestrator {
+    /// Only an authenticated, healthy session can explain a TCP bind failure
+    /// on the exact listener we are about to replace. Never retire a different
+    /// port owner as part of an in-place reload.
+    pub(super) async fn check_tun_reload_port(&self, port: u16, lan: bool) -> RouteResult<()> {
+        // macOS may allow a wildcard bind beside a more-specific loopback
+        // listener. Local proxy clients must reach this daemon on both scopes.
+        let check = check_mixed_port(port, lan).and_then(|()| {
+            if !lan {
+                return Ok(());
+            }
+            check_mixed_port(port, false).map_err(|mut error| {
+                if let Some(conflict) = &mut error.port_conflict {
+                    conflict.allow_lan = true;
+                }
+                error
+            })
+        });
+        let Err(error) = check else {
+            return Ok(());
+        };
+        let (client, pid, launchd) = {
+            let data = self.data.read().await;
+            let Some(pid) = data.automatic_tun_stop_pid() else {
+                return Err(error);
+            };
+            if !error.port_conflict.as_ref().is_some_and(|c| c.tcp)
+                || data.proxy_port() != Some(port)
+                || data.tun_allow_lan != Some(lan)
+                || data.snapshot.tun_issue.is_some()
+            {
+                return Err(error);
+            }
+            let launchd = matches!(&data.snapshot.tun, TunState::Active { provider, .. }
+                if provider == "launchd-singbox-tun");
+            (data.proxy_client()?, pid, launchd)
+        };
+        if (launchd && self.tun_status().await.running_pid != Some(pid))
+            || probe(&client, port).await.is_none()
+        {
+            return Err(error);
+        }
+        Ok(())
+    }
+
     // Ignore observations that raced a stop or a new handoff. Only a confirmed
     // disappearance may trigger the conflict-aware restoration of our lease.
     async fn publish_tun_health(&self, session: &TunState, health: Health) {
@@ -225,6 +270,7 @@ impl Orchestrator {
                 state: TunState::ResidualDetected {
                     detail: "TUN 服务正在运行，但没有找到对应的虚拟网卡。".into(),
                 },
+                allow_lan: None,
                 controller: None,
                 plan: None,
             });
@@ -238,6 +284,7 @@ impl Orchestrator {
                 state: TunState::ResidualDetected {
                     detail: "无法核实上次 TUN 会话的服务路由，已暂停自动接管。".into(),
                 },
+                allow_lan: None,
                 controller: None,
                 plan: None,
             });
@@ -270,6 +317,7 @@ impl Orchestrator {
                 state: TunState::ResidualDetected {
                     detail: "检测到 TUN 服务，但无法确认它使用的配置。".into(),
                 },
+                allow_lan: None,
                 controller: None,
                 plan: None,
             });
@@ -281,6 +329,7 @@ impl Orchestrator {
                 state: TunState::ResidualDetected {
                     detail: "检测到未核实的服务路由规则，已暂停自动接管 TUN。".into(),
                 },
+                allow_lan: None,
                 controller: None,
                 plan: None,
             });
@@ -300,6 +349,11 @@ impl Orchestrator {
             .and_then(|v| v["listen_port"].as_u64())
             .and_then(|p| u16::try_from(p).ok())
             .filter(|&p| p != 0);
+        let allow_lan = match inbound("mixed").and_then(|v| v["listen"].as_str()) {
+            Some("127.0.0.1") => Some(false),
+            Some("0.0.0.0") => Some(true),
+            _ => None,
+        };
         let controller = if let Some(port) = mixed_port
             && inbound("tun").is_some()
             && let Some(client) = saved_controller(&saved, port)
@@ -338,6 +392,7 @@ impl Orchestrator {
                 state: TunState::ResidualDetected {
                     detail: "服务策略待恢复，无法核实已有 TUN 的出口保护。".into(),
                 },
+                allow_lan: None,
                 controller: None,
                 plan: None,
             });
@@ -357,6 +412,7 @@ impl Orchestrator {
             },
             controller,
             plan,
+            allow_lan,
         })
     }
 
@@ -450,7 +506,7 @@ impl Orchestrator {
             data.state.settings.tun_stack.clone()
         };
         let status = tokio::task::spawn_blocking(inspect).await.ok();
-        let Some(RecoveredTun { state, controller: Some((client, mode)), plan: Some(plan) }) =
+        let Some(RecoveredTun { state, controller: Some((client, mode)), plan: Some(plan), allow_lan }) =
             self.recover_tun(status, stack).await
         else {
             return false;
@@ -476,6 +532,7 @@ impl Orchestrator {
             return false;
         }
         data.snapshot.tun = state;
+        data.tun_allow_lan = allow_lan;
         data.snapshot.tun_dns_ready = None;
         self.attach_tun_protection(&mut data, &client, plan);
         // This replaces the calling task. No await after this point.
@@ -660,6 +717,9 @@ impl Orchestrator {
         resume_proxy: bool,
         stop: impl FnOnce() -> RouteResult<()> + Send + 'static,
     ) -> RouteResult<RuntimeSnapshot> {
+        // A quit may arrive even while launchd is still stopping. Keep that
+        // cancellation visible through the port drain and proxy restoration.
+        let cancel = self.cancel_launch.subscribe();
         self.capture_final_traffic_fast().await;
         // A cancelled authorization must leave the existing route and ledger intact.
         tokio::task::spawn_blocking(stop).await.map_err(|e| {
@@ -688,7 +748,7 @@ impl Orchestrator {
             return Ok(snap);
         }
         if let Some(id) = resume {
-            match self.start_profile_locked(&id).await {
+            match self.start_cancellable_locked(&id, None, cancel).await {
                 Ok(snap) => return Ok(snap),
                 Err(err) => {
                     if matches!(

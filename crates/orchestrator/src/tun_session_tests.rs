@@ -355,6 +355,203 @@ impl SystemProxyBackend for Services {
     }
 }
 
+#[cfg(target_os = "macos")]
+async fn mock_tun_handoff(
+    paths: &VaultPaths,
+    port: u16,
+) -> (Orchestrator, Arc<Services>, NetworkServiceProxy) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut app = Orchestrator::open_with_paths(paths.clone()).unwrap();
+    let kernel = paths.root.join("mock-sing-box");
+    std::fs::write(&kernel, "#!/bin/sh\necho 'sing-box version 1.14.9'\n").unwrap();
+    std::fs::set_permissions(&kernel, std::fs::Permissions::from_mode(0o700)).unwrap();
+    app.register_kernel(
+        "test".into(),
+        kernel.to_string_lossy().into_owned(),
+        KernelSource::CustomBinary,
+    )
+    .await
+    .unwrap();
+    let mut settings = app.get_settings().await;
+    settings.auto_restore_on_exit = true;
+    settings.mixed_port = port;
+    settings.allow_lan = false;
+    app.update_settings(settings).await.unwrap();
+    let raw = json!({"outbounds":[{"type":"direct","tag":"direct"}]});
+    let profile = app
+        .import_profile_text("test".into(), raw.to_string(), None)
+        .await
+        .unwrap();
+    let original = NetworkServiceProxy {
+        service_id: "test".into(),
+        service_name: "Wi-Fi".into(),
+        is_active: true,
+        ..Default::default()
+    };
+    let services = Arc::new(Services(StdMutex::new(original.clone())));
+    app.proxy_backend = services.clone();
+    SystemProxyController::new(services.clone())
+        .enable_system_proxy(&paths.recovery_ledger, &["Wi-Fi".into()], port)
+        .unwrap();
+    {
+        let mut data = app.data.write().await;
+        data.service_routing.kill_switch_override = Some(false);
+        data.snapshot.tun = TunState::Active {
+            interface_name: "utun99".into(),
+            stack: "mixed".into(),
+            provider: "test".into(),
+            pid: Some(4242),
+            mixed_port: Some(port),
+            profile_id: Some(profile.id),
+        };
+        data.tun_allow_lan = Some(false);
+        data.exit.owned_tun_pid = Some(4242);
+        data.snapshot.system_proxy = SystemProxyState::Active {
+            services: vec!["Wi-Fi".into()],
+            mixed_port: port,
+            verified_at: Utc::now(),
+        };
+        app.publish_locked(&mut data);
+    }
+    (app, services, original)
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn tun_handoff_shutdown_cancels_port_wait_and_restores_owned_proxy() {
+    struct DenyRestore(Arc<Services>);
+    impl SystemProxyBackend for DenyRestore {
+        fn list_services(&self) -> RouteResult<Vec<NetworkServiceProxy>> {
+            self.0.list_services()
+        }
+
+        fn apply_service_proxy(
+            &self,
+            _: Option<&NetworkServiceProxy>,
+            _: &NetworkServiceProxy,
+        ) -> RouteResult<()> {
+            Err(RouteError::new(
+                FailureStage::SystemProxyRestore,
+                "mock failure",
+            ))
+        }
+    }
+
+    for (foreign, fail_restore) in [(false, false), (true, false), (false, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = VaultPaths::from_root(dir.path().into()).unwrap();
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let (mut app, services, mut expected) = mock_tun_handoff(&paths, port).await;
+        if fail_restore {
+            expected = services.0.lock().unwrap().clone();
+            app.proxy_backend = Arc::new(DenyRestore(services.clone()));
+        }
+        let other = app.clone();
+        let stop = tokio::spawn(async move {
+            let _op = other.op_lock.lock().await;
+            other.stop_tun_locked(true, || Ok(())).await
+        });
+        timeout(Duration::from_secs(5), async {
+            while !matches!(
+                app.get_snapshot().await.kernel,
+                KernelState::WaitingForPort { .. }
+            ) {
+                assert!(!stop.is_finished());
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        if foreign {
+            expected = services.0.lock().unwrap().clone();
+            expected.http_port = Some(port.saturating_sub(1));
+            *services.0.lock().unwrap() = expected.clone();
+        }
+        timeout(Duration::from_secs(4), app.shutdown_on_exit())
+            .await
+            .unwrap();
+        let stop_error = stop.await.unwrap().unwrap_err();
+        if fail_restore {
+            assert_eq!(stop_error.stage, FailureStage::SystemProxyRestore);
+        } else {
+            assert_eq!(stop_error.code.as_deref(), Some("launch_cancelled"));
+        }
+        assert_eq!(*services.0.lock().unwrap(), expected);
+        assert_eq!(paths.recovery_ledger.exists(), foreign || fail_restore);
+        let snap = app.get_snapshot().await;
+        assert!(matches!(snap.tun, TunState::Disabled));
+        assert!(matches!(snap.kernel, KernelState::Stopped));
+        assert_eq!(
+            matches!(snap.system_proxy, SystemProxyState::Conflict { .. }),
+            foreign
+        );
+        assert_eq!(
+            matches!(snap.system_proxy, SystemProxyState::Error { .. }),
+            fail_restore
+        );
+        assert!(app.data.read().await.active_kernel.is_none());
+        drop(socket);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn tun_handoff_reload_checks_new_port_and_scope_before_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = VaultPaths::from_root(dir.path().into()).unwrap();
+    let old = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let old_port = old.local_addr().unwrap().port();
+    let busy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (mut app, services, _) = mock_tun_handoff(&paths, old_port).await;
+    let client = ClashApiClient::new(
+        &old.local_addr().unwrap().to_string(),
+        generate_session_secret(),
+    )
+    .unwrap();
+    app.data.write().await.exit.tun_client = Some(client.clone());
+    app.test_tun_launch = Some(Arc::new(|_, _, _| {
+        Err(
+            RouteError::new(FailureStage::TunStart, "unexpected TUN launch")
+                .with_code("authorization_cancelled"),
+        )
+    }));
+    let before = app.get_snapshot().await;
+    let ledger = std::fs::read(&paths.recovery_ledger).unwrap();
+    let busy_port = busy.local_addr().unwrap().port();
+    for (port, lan) in [(busy_port, false), (busy_port, true), (old_port, true)] {
+        let mut settings = app.get_settings().await;
+        settings.mixed_port = port;
+        settings.allow_lan = lan;
+        app.update_preferences(settings).await.unwrap();
+        let err = app.reload_tun().await.unwrap_err();
+        assert_eq!(
+            err.stage,
+            FailureStage::MixedPortInUse,
+            "lan={lan}, {err:?}"
+        );
+        assert_eq!(err.port_conflict.unwrap().port, port);
+        let after = app.get_snapshot().await;
+        assert_eq!(after.tun, before.tun);
+        assert_eq!(after.system_proxy, before.system_proxy);
+        assert_eq!(
+            app.data
+                .read()
+                .await
+                .exit
+                .tun_client
+                .as_ref()
+                .unwrap()
+                .controller_id(),
+            client.controller_id()
+        );
+        assert_eq!(services.0.lock().unwrap().http_port, Some(old_port));
+        assert_eq!(std::fs::read(&paths.recovery_ledger).unwrap(), ledger);
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires NODAL_ROUTE_TEST_SING_BOX and local loopback sockets"]
 async fn normal_quit_resumes_only_the_last_selected_proxy() {

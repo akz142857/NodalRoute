@@ -1193,6 +1193,7 @@ export default function App() {
                   <TrafficPage
                     visible={nav === "traffic" && windowVisible && !settingsOpen}
                     running={!!connectionSession}
+                    controllerId={connectionSession ? snapshot.telemetry_id ?? null : null}
                     hideIp={hideIp}
                     onNotify={notify}
                   />

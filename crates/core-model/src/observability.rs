@@ -228,6 +228,9 @@ pub struct TrafficAppLiveConnection {
 pub struct TrafficAppDetailSnapshot {
     pub target: TrafficAppTarget,
     pub range: TrafficRange,
+    /// Public telemetry session that supplied the live fields, absent while stopped.
+    #[serde(default)]
+    pub controller_id: Option<String>,
     #[serde(default)]
     pub ledger_revision: u64,
     pub today_date: String,

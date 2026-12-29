@@ -169,10 +169,14 @@ async fn a_chain_dropped_without_a_kernel_keeps_its_name_reserved() {
     outbounds.push(squat);
     let group = outbounds.iter_mut().find(|o| o["tag"] == "AI").unwrap();
     group["outbounds"].as_array_mut().unwrap().push(json!("Asia → exit"));
-    let error = app.save_profile_raw(&id, doc.to_string()).await.unwrap_err();
+    let version = app.profile_source(&id).await.unwrap().version;
+    let error = app
+        .save_profile_raw(&id, doc.to_string(), &version)
+        .await
+        .unwrap_err();
     assert!(error.message.contains("同名"), "{error:?}");
     assert_eq!(std::fs::read_to_string(paths.profile_raw_path(&id)).unwrap(), raw);
-    app.save_profile_raw(&id, raw).await.unwrap();
+    app.save_profile_raw(&id, raw, &version).await.unwrap();
     // Nor can an override, whether new, edited or switched on.
     let outbounds = doc["outbounds"].as_array_mut().unwrap();
     if !outbounds.iter().any(|o| o["tag"] == "direct") {
@@ -1286,71 +1290,23 @@ async fn a_later_node_never_inherits_a_released_selection() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn live_tun_chain_preview_instant_switch_and_one_step_reload() {
-    use std::os::unix::fs::PermissionsExt;
+mod controller {
+    use super::*;
     use std::sync::{Arc, Mutex};
-
-    let clash = r#"
-proxies:
-  - { name: SG-02, type: socks5, server: 127.0.0.1, port: 10001 }
-  - { name: US-01, type: socks5, server: 127.0.0.1, port: 10002 }
-proxy-groups:
-  - { name: Manual-Exit, type: select, proxies: [SG-02, US-01] }
-rules:
-  - MATCH,Manual-Exit
-"#;
-    let dir = tempfile::tempdir().unwrap();
-    let mut app =
-        Orchestrator::open_with_paths(VaultPaths::from_root(dir.path().into()).unwrap()).unwrap();
-    let mut settings = app.get_settings().await;
-    settings.ai_core_stability = false;
-    settings.sniff.enabled = false;
-    let mixed_port = allocate_loopback_port().unwrap();
-    settings.mixed_port = mixed_port;
-    app.update_settings(settings).await.unwrap();
-
-    // Fake sing-box binary that accepts `check` and `version`.
-    let fake_bin = dir.path().join("fake-sing-box");
-    std::fs::write(&fake_bin, "#!/bin/sh\necho 'sing-box version 1.14.9'\nexit 0\n").unwrap();
-    std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    app.register_kernel(
-        "fake".into(),
-        fake_bin.to_string_lossy().into_owned(),
-        KernelSource::CustomBinary,
-    )
-    .await
-    .unwrap();
-
-    let p = app
-        .import_profile_text("tun-clash".into(), clash.into(), None)
-        .await
-        .unwrap();
-
-    // Mock SOCKS5 listener on mixed_port so tun_session::wait_ready succeeds.
-    let socks_listener = TcpListener::bind(("127.0.0.1", mixed_port)).await.unwrap();
-    let _socks_task = tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = socks_listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let mut buf = [0u8; 3];
-                if stream.read_exact(&mut buf).await.is_ok() {
-                    let _ = stream.write_all(&[5, 0]).await;
-                }
-            });
-        }
-    });
 
     // Shared mock Clash API state supporting GET /configs, GET /proxies, PUT /proxies/:group.
     type MockGroups = Arc<Mutex<BTreeMap<String, (Vec<String>, String)>>>;
     #[derive(Clone)]
-    struct MockApi {
-        groups: MockGroups,
-        mode: Arc<Mutex<String>>,
+    pub(super) struct MockApi {
+        pub(super) groups: MockGroups,
+        pub(super) mode: Arc<Mutex<String>>,
+        pub(super) global_fault: Arc<Mutex<&'static str>>,
+        pub(super) writes: Arc<Mutex<Vec<String>>>,
     }
-    async fn spawn_mock_api(addr: String, state: MockApi) -> tokio::task::JoinHandle<()> {
+    pub(super) async fn spawn_mock_api(
+        addr: String,
+        state: MockApi,
+    ) -> tokio::task::JoinHandle<()> {
         let listener = TcpListener::bind(&addr).await.unwrap();
         tokio::spawn(async move {
             loop {
@@ -1359,16 +1315,11 @@ rules:
                 };
                 let state = state.clone();
                 tokio::spawn(async move {
-                    let mut buf = vec![0u8; 8192];
-                    let Ok(n) = stream.read(&mut buf).await else {
-                        return;
-                    };
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let req = header(&mut stream).await;
                     let first = req.lines().next().unwrap_or("");
                     let mut parts = first.split_whitespace();
                     let method = parts.next().unwrap_or("");
                     let path = parts.next().unwrap_or("");
-                    let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
                     if method == "GET" && path == "/configs" {
                         let mode = state.mode.lock().unwrap().clone();
                         let payload = json!({ "mode": mode }).to_string();
@@ -1394,8 +1345,34 @@ rules:
                         );
                         let _ = stream.write_all(resp.as_bytes()).await;
                     } else if method == "PUT" && path.starts_with("/proxies/") {
+                        let size = req
+                            .lines()
+                            .find_map(|line| {
+                                let (key, value) = line.split_once(':')?;
+                                key.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap();
+                        let mut body = vec![0; size];
+                        stream.read_exact(&mut body).await.unwrap();
                         let group = path.trim_start_matches("/proxies/").replace("%20", " ");
-                        let updated = if let Ok(val) = serde_json::from_str::<Value>(body)
+                        state.writes.lock().unwrap().push(group.clone());
+                        if group == "GLOBAL" {
+                            let fault = *state.global_fault.lock().unwrap();
+                            let response = match fault {
+                                "reject" => Some("400 Bad Request"),
+                                "lost" => return,
+                                "stale" => Some("204 No Content"),
+                                _ => None,
+                            };
+                            if let Some(status) = response {
+                                let reply =
+                                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+                                let _ = stream.write_all(reply.as_bytes()).await;
+                                return;
+                            }
+                        }
+                        let updated = if let Ok(val) = serde_json::from_slice::<Value>(&body)
                             && let Some(target) = val["name"].as_str()
                         {
                             let mut map = state.groups.lock().unwrap();
@@ -1428,6 +1405,222 @@ rules:
             }
         })
     }
+}
+
+#[cfg(unix)]
+use controller::{MockApi, spawn_mock_api};
+
+#[cfg(unix)]
+const CHAIN_CLASH: &str = r#"
+proxies:
+  - { name: SG-02, type: socks5, server: 127.0.0.1, port: 10001 }
+  - { name: US-01, type: socks5, server: 127.0.0.1, port: 10002 }
+proxy-groups:
+  - { name: Manual-Exit, type: select, proxies: [SG-02, US-01] }
+rules:
+  - MATCH,Manual-Exit
+"#;
+
+#[cfg(unix)]
+fn loaded_controller() -> MockApi {
+    use std::sync::{Arc, Mutex};
+    MockApi {
+        groups: Arc::new(Mutex::new(BTreeMap::from([
+            (
+                "Manual-Exit".to_string(),
+                (
+                    vec!["SG-02".into(), "US-01".into(), "SG-02 → US-01".into()],
+                    "SG-02".into(),
+                ),
+            ),
+            (
+                "GLOBAL".to_string(),
+                (
+                    vec![
+                        "GLOBAL · Auto".into(),
+                        "Manual-Exit".into(),
+                        "SG-02".into(),
+                        "US-01".into(),
+                    ],
+                    "SG-02".into(),
+                ),
+            ),
+        ]))),
+        mode: Arc::new(Mutex::new("global".into())),
+        global_fault: Default::default(),
+        writes: Default::default(),
+    }
+}
+
+#[cfg(unix)]
+fn global_change(id: &str, preview: Preview, reload_tun: bool) -> Change {
+    Change {
+        profile: id.into(),
+        version: preview.version,
+        group: "Manual-Exit".into(),
+        landing: "US-01".into(),
+        transit: "SG-02".into(),
+        action: Action::Apply,
+        isolated: true,
+        reload_tun,
+        follow_global: true,
+    }
+}
+
+#[cfg(unix)]
+async fn check_global_faults(app: &Orchestrator, id: &str, state: &MockApi, reload: bool) {
+    for (fault, expected) in [
+        ("reject", "global_partial"),
+        ("lost", "global_unknown"),
+        ("stale", "global_partial"),
+    ] {
+        {
+            let mut groups = state.groups.lock().unwrap();
+            groups.get_mut("Manual-Exit").unwrap().1 = "SG-02".into();
+            groups.get_mut("GLOBAL").unwrap().1 = "SG-02".into();
+        }
+        if reload {
+            app.data
+                .write()
+                .await
+                .edit_profile(id, |p| {
+                    p.refresh_notice = Some("tun_rebuild".into());
+                })
+                .unwrap();
+        }
+        state.writes.lock().unwrap().clear();
+        *state.global_fault.lock().unwrap() = fault;
+        let preview = app.chain_preview(id).await.unwrap();
+        assert_eq!(preview.tun_needs_reload, reload);
+        let result = app
+            .change_chain(global_change(id, preview, reload))
+            .await
+            .unwrap();
+        assert_eq!(result.status, expected, "{fault}, reload={reload}");
+        let after = app.chain_preview(id).await.unwrap();
+        assert_eq!(after.selections["Manual-Exit"], "SG-02 → US-01");
+        assert_eq!(after.selections["GLOBAL"], "SG-02");
+        let recovery = after.recovery.as_ref().unwrap();
+        assert_eq!(recovery["previous_global"], "SG-02");
+        assert_eq!(recovery["current_global"], "SG-02");
+        let mut ack = global_change(id, after, false);
+        ack.action = Action::Acknowledge;
+        app.change_chain(ack).await.unwrap();
+        assert_eq!(*state.writes.lock().unwrap(), ["Manual-Exit", "GLOBAL"]);
+    }
+    *state.global_fault.lock().unwrap() = "";
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ordinary_chain_verifies_global_before_clearing_recovery() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let paths = VaultPaths::from_root(dir.path().into()).unwrap();
+    let app = Orchestrator::open_with_paths(paths.clone()).unwrap();
+    let p = app
+        .import_profile_text("ordinary".into(), CHAIN_CLASH.into(), None)
+        .await
+        .unwrap();
+    let mut save = global_change(&p.id, app.chain_preview(&p.id).await.unwrap(), false);
+    save.follow_global = false;
+    assert_eq!(app.change_chain(save).await.unwrap().status, "pending");
+    let config = paths.profile_runtime_path(&p.id);
+    vault::save_json_atomic(
+        &config,
+        &app.preview_compile(&p.id).await.unwrap().compiled_json,
+    )
+    .unwrap();
+    let state = loaded_controller();
+    let addr = format!("127.0.0.1:{}", allocate_loopback_port().unwrap());
+    let server = spawn_mock_api(addr.clone(), state.clone()).await;
+    let mixed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bin = dir.path().join("mock-kernel");
+    std::fs::write(&bin, "#!/bin/sh\nexec sleep 60\n").unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let kernel = singbox_manager::ManagedKernelProcess::spawn_and_probe(
+        p.id.clone(),
+        bin,
+        config,
+        paths.run_dir.clone(),
+        addr,
+        "mock".into(),
+        mixed.local_addr().unwrap().port(),
+    )
+    .await
+    .unwrap();
+    {
+        let mut data = app.data.write().await;
+        data.active_kernel = Some(kernel);
+        data.snapshot.routing_mode = RoutingMode::Global;
+        app.publish_locked(&mut data);
+    }
+    check_global_faults(&app, &p.id, &state, false).await;
+    let preview = app.chain_preview(&p.id).await.unwrap();
+    let result = app
+        .change_chain(global_change(&p.id, preview, false))
+        .await
+        .unwrap();
+    assert_eq!(result.status, "unverified");
+    assert!(!pending(&paths));
+    assert_eq!(state.groups.lock().unwrap()["GLOBAL"].1, "Manual-Exit");
+    let mut kernel = app.data.write().await.active_kernel.take().unwrap();
+    kernel.shutdown().await.unwrap();
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn live_tun_chain_preview_instant_switch_and_one_step_reload() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, Mutex};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut app =
+        Orchestrator::open_with_paths(VaultPaths::from_root(dir.path().into()).unwrap()).unwrap();
+    let mut settings = app.get_settings().await;
+    settings.ai_core_stability = false;
+    settings.sniff.enabled = false;
+    let mixed_port = allocate_loopback_port().unwrap();
+    settings.mixed_port = mixed_port;
+    app.update_settings(settings).await.unwrap();
+
+    // Fake sing-box binary that accepts `check` and `version`.
+    let fake_bin = dir.path().join("fake-sing-box");
+    std::fs::write(
+        &fake_bin,
+        "#!/bin/sh\necho 'sing-box version 1.14.9'\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    app.register_kernel(
+        "fake".into(),
+        fake_bin.to_string_lossy().into_owned(),
+        KernelSource::CustomBinary,
+    )
+    .await
+    .unwrap();
+
+    let p = app
+        .import_profile_text("tun-clash".into(), CHAIN_CLASH.into(), None)
+        .await
+        .unwrap();
+
+    // Mock SOCKS5 listener on mixed_port so tun_session::wait_ready succeeds.
+    let socks_listener = TcpListener::bind(("127.0.0.1", mixed_port)).await.unwrap();
+    let _socks_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = socks_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 3];
+                if stream.read_exact(&mut buf).await.is_ok() {
+                    let _ = stream.write_all(&[5, 0]).await;
+                }
+            });
+        }
+    });
 
     // Initial TUN session (before chain exists): Global mode pinned to SG-02 (not following Manual-Exit).
     let initial_api_port = allocate_loopback_port().unwrap();
@@ -1447,6 +1640,8 @@ rules:
             ),
         ]))),
         mode: Arc::new(Mutex::new("global".into())),
+        global_fault: Default::default(),
+        writes: Default::default(),
     };
     let _initial_server = spawn_mock_api(initial_addr.clone(), initial_state.clone()).await;
 
@@ -1474,6 +1669,8 @@ rules:
             profile_id: Some(p.id.clone()),
         };
         g.exit.tun_client = Some(ClashApiClient::new(&initial_addr, "secret-1").unwrap());
+        g.exit.owned_tun_pid = Some(4242);
+        g.tun_allow_lan = Some(false);
         app.publish_locked(&mut g);
     }
 
@@ -1528,25 +1725,7 @@ rules:
     // 3. Successful one-step TUN reload atomically replaces TUN, switches to chain clone, and follows GLOBAL.
     let reload_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let reload_count_clone = reload_count.clone();
-    let reloaded_state = MockApi {
-        groups: Arc::new(Mutex::new(BTreeMap::from([
-            (
-                "Manual-Exit".to_string(),
-                (
-                    vec!["SG-02".into(), "US-01".into(), "SG-02 → US-01".into()],
-                    "SG-02".into(),
-                ),
-            ),
-            (
-                "GLOBAL".to_string(),
-                (
-                    vec!["GLOBAL · Auto".into(), "Manual-Exit".into(), "SG-02".into(), "US-01".into()],
-                    "SG-02".into(),
-                ),
-            ),
-        ]))),
-        mode: Arc::new(Mutex::new("global".into())),
-    };
+    let reloaded_state = loaded_controller();
     let reloaded_state_for_launch = reloaded_state.clone();
     let rt_handle = tokio::runtime::Handle::current();
     app.test_tun_launch = Some(Arc::new(move |_, cfg, _| {
@@ -1627,6 +1806,27 @@ rules:
     let final_preview = app.chain_preview(&p.id).await.unwrap();
     assert!(final_preview.rules[0].active_in_group);
 
+    // Same labels and detour, but the active daemon still has the old transit.
+    let paths = app.data.read().await.paths.clone();
+    let raw = paths.profile_raw_path(&p.id);
+    vault::write_bytes_atomic(&raw, CHAIN_CLASH.replace("10001", "10101").as_bytes()).unwrap();
+    let stale = app.chain_preview(&p.id).await.unwrap();
+    assert!(stale.tun_needs_reload && !stale.rules[0].loaded_in_runtime);
+    reloaded_state.writes.lock().unwrap().clear();
+    let result = app
+        .change_chain(global_change(&p.id, stale, false))
+        .await
+        .unwrap();
+    assert_eq!(result.status, "tun_pending");
+    assert!(reloaded_state.writes.lock().unwrap().is_empty());
+    vault::write_bytes_atomic(&raw, CHAIN_CLASH.as_bytes()).unwrap();
+
+    check_global_faults(&app, &p.id, &reloaded_state, false).await;
+    check_global_faults(&app, &p.id, &reloaded_state, true).await;
+    assert_eq!(reload_count.load(std::sync::atomic::Ordering::SeqCst), 4);
+    let final_preview = app.chain_preview(&p.id).await.unwrap();
+    assert!(final_preview.rules[0].loaded_in_runtime);
+
     // 5. Cancelling admin auth during Disable leaves the live TUN selector untouched.
     app.test_tun_launch = Some(Arc::new(|_, _, _| {
         Err(RouteError::new(FailureStage::TunStart, "cancelled")
@@ -1698,6 +1898,8 @@ rules:
             profile_id: Some(p.id.clone()),
         };
         g.exit.tun_client = Some(ClashApiClient::new(&initial_addr, "secret-1").unwrap());
+        g.exit.owned_tun_pid = Some(7000);
+        g.tun_allow_lan = Some(false);
         app.publish_locked(&mut g);
     }
     app.test_tun_launch = Some(Arc::new(|_, _, _| {
@@ -1723,6 +1925,43 @@ rules:
 }
 
 #[test]
+fn tun_endpoint_identity_includes_nested_members_and_authentication() {
+    let loaded = json!({
+        "outbounds": [
+            {"tag": "clone", "type": "socks", "server": "127.0.0.1", "server_port": 10001,
+             "detour": "Relay", "password": "demo"},
+            {"tag": "Relay", "type": "selector", "outbounds": ["node"]},
+            {"tag": "node", "type": "socks", "server": "127.0.0.1", "server_port": 10002},
+            {"tag": "other", "type": "socks", "server": "127.0.0.1", "server_port": 10003}
+        ]
+    });
+    let members = BTreeMap::from([("G".to_string(), vec!["clone".to_string()])]);
+    let matches = |candidate: &Value| {
+        tun_rule_loaded(
+            &refresh::tags(candidate),
+            &refresh::tags(&loaded),
+            &members,
+            "G",
+            "Relay",
+            Some("clone"),
+        )
+    };
+    assert!(matches(&loaded));
+    for (i, key, change) in [
+        (0, "password", json!("other")),
+        (0, "server_port", json!(10004)),
+        (2, "server", json!("127.0.0.2")),
+    ] {
+        let mut candidate = loaded.clone();
+        candidate["outbounds"][i][key] = change;
+        assert!(!matches(&candidate), "outbounds[{i}].{key}");
+    }
+    let mut unrelated = loaded.clone();
+    unrelated["outbounds"][3]["server_port"] = json!(10005);
+    assert!(matches(&unrelated));
+}
+
+#[test]
 fn tun_rule_loaded_fails_closed_without_tun_doc_and_ignores_empty_detour() {
     let members = BTreeMap::from([(
         "Manual-Exit".to_string(),
@@ -1730,12 +1969,11 @@ fn tun_rule_loaded_fails_closed_without_tun_doc_and_ignores_empty_detour() {
     )]);
     // Without a readable .tun.json, an isolated clone name in the selector must not attest loaded state.
     assert!(!tun_rule_loaded(
-        None,
+        &HashMap::new(),
+        &HashMap::new(),
         &members,
         "Manual-Exit",
-        "US-01",
         "SG-02",
-        true,
         Some("SG-02 → US-01"),
     ));
     let doc = json!({

@@ -182,12 +182,20 @@ pub fn detect_service_conflicts(
         fmt_endpoint(current.socks_enabled, &current.socks_host, current.socks_port),
         fmt_endpoint(o.socks_enabled, &o.socks_host, o.socks_port),
     );
-    check(
-        "pac_proxy",
-        fmt_pac(w.pac_enabled, &w.pac_url),
-        fmt_pac(current.pac_enabled, &current.pac_url),
-        fmt_pac(o.pac_enabled, &o.pac_url),
-    );
+    // Disabling PAC leaves the URL in place. A later edit still belongs to
+    // the other writer, even if PAC was never switched back on.
+    if !pac_matches(w, current) {
+        // Conflict summaries cross IPC. A PAC URL can contain credentials.
+        let state = |s: &NetworkServiceProxy, label: &str| {
+            format!("{}:{label}", if s.pac_enabled { "on" } else { "off" })
+        };
+        check(
+            "pac_proxy",
+            state(w, "managed"),
+            state(current, "changed"),
+            state(o, "original"),
+        );
+    }
     if normalized_bypass(&w.bypass_domains) != normalized_bypass(&current.bypass_domains) {
         conflicts.push(ProxyConflict {
             service_id: record.service_id.clone(),
@@ -249,6 +257,7 @@ pub(crate) fn can_undo(
                 normalized_bypass(&before.bypass_domains) == normalized_bypass(&live.bypass_domains)
             }
             "windows_proxy" => true, // raw values checked above
+            "pac_proxy" => pac_matches(before, live),
             _ => field.current_value == field.original_value,
         })
 }
@@ -267,7 +276,11 @@ pub fn endpoints_match(a: &NetworkServiceProxy, b: &NetworkServiceProxy) -> bool
             == fmt_endpoint(b.https_enabled, &b.https_host, b.https_port)
         && fmt_endpoint(a.socks_enabled, &a.socks_host, a.socks_port)
             == fmt_endpoint(b.socks_enabled, &b.socks_host, b.socks_port)
-        && fmt_pac(a.pac_enabled, &a.pac_url) == fmt_pac(b.pac_enabled, &b.pac_url)
+        && pac_matches(a, b)
+}
+
+fn pac_matches(a: &NetworkServiceProxy, b: &NetworkServiceProxy) -> bool {
+    a.pac_enabled == b.pac_enabled && a.pac_url == b.pac_url
 }
 
 fn normalized_bypass(items: &[String]) -> Vec<String> {

@@ -327,6 +327,48 @@ fn native_aliases_templates_and_ad_shield_get_real_seeds() {
 
 #[tokio::test]
 #[ignore = "requires NODAL_ROUTE_TEST_SING_BOX >= 1.14 and loopback sockets"]
+async fn real_kernel_standalone_export_starts_without_seed_staging() {
+    let bin = PathBuf::from(std::env::var_os("NODAL_ROUTE_TEST_SING_BOX").unwrap());
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let raw = "proxies:\n  - {name: demo, type: socks5, server: 127.0.0.1, port: 1}\nrules:\n  - MATCH,demo\n";
+    let mut doc = singbox_compiler::compile_standalone(raw, SourceKind::ClashYaml)
+        .unwrap()
+        .compiled_json;
+    assert!(
+        doc["route"]["rule_set"]
+            .as_array()
+            .is_none_or(|sets| sets.iter().all(|s| s["type"] != "remote"))
+    );
+    // Only replace shared listener defaults and the API secret. No rule-seed installation.
+    let port = allocate_loopback_port().unwrap();
+    let addr = format!(
+        "127.0.0.1:{}",
+        crate::lifecycle::separate_api_port(port).unwrap()
+    );
+    let secret = generate_session_secret();
+    doc["inbounds"][0]["listen_port"] = json!(port);
+    doc["experimental"]["clash_api"]["external_controller"] = json!(addr);
+    doc["experimental"]["clash_api"]["secret"] = json!(secret);
+    let config = dir.join("standalone.json");
+    vault::save_json_atomic(&config, &doc).unwrap();
+    preflight_check_config(&bin, &config).await.unwrap();
+    let mut child = ManagedKernelProcess::spawn_and_probe(
+        "standalone".into(),
+        bin,
+        config,
+        dir.into(),
+        addr,
+        secret,
+        port,
+    )
+    .await
+    .unwrap();
+    child.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires NODAL_ROUTE_TEST_SING_BOX >= 1.14 and loopback sockets"]
 async fn real_kernel_native_json_and_ad_dns_start_offline() {
     let bin = PathBuf::from(std::env::var_os("NODAL_ROUTE_TEST_SING_BOX").unwrap());
     let tmp = tempfile::tempdir().unwrap();

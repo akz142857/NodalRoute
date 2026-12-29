@@ -48,6 +48,7 @@ function cacheIcon(app: string, uri: string | null) {
 interface Props {
   visible: boolean;
   running: boolean;
+  controllerId: string | null;
   hideIp: boolean;
   onNotify: (message: string) => void;
 }
@@ -79,7 +80,7 @@ interface SelectedApp {
   displayName: string;
 }
 
-export const TrafficPage = memo(function TrafficPage({ visible, running, hideIp, onNotify }: Props) {
+export const TrafficPage = memo(function TrafficPage({ visible, running, controllerId, hideIp, onNotify }: Props) {
   const language = useLanguage();
   const [stats, setStats] = useState<TrafficStatsSnapshot | null>(null);
   const [range, setRange] = useState<TrafficRange>("today");
@@ -431,6 +432,7 @@ export const TrafficPage = memo(function TrafficPage({ visible, running, hideIp,
         <TrafficAppDetailView
           visible={visible}
           running={running}
+          controllerId={controllerId}
           hideIp={hideIp}
           target={selectedApp.target}
           displayName={selectedDisplayName}

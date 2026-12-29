@@ -187,9 +187,9 @@ export const api = {
   previewCompile: (profileId: string) =>
     invoke<CompilationOutput>("preview_compile", { profileId }),
   getProfileRaw: (profileId: string) =>
-    invoke<string>("get_profile_raw", { profileId }),
-  saveProfileRaw: (profileId: string, rawContent: string) =>
-    invoke<ProfileMeta>("save_profile_raw", { profileId, rawContent }),
+    invoke<{raw: string; version: string}>("get_profile_raw", { profileId }),
+  saveProfileRaw: (profileId: string, rawContent: string, expectedVersion: string) =>
+    invoke<ProfileMeta>("save_profile_raw", { profileId, rawContent, expectedVersion }),
   updateProfileInfo: (profileId: string, name: string, remoteUrl: string | null, intervalSecs: number | null, via: boolean | null) =>
     invoke<ProfileMeta>("update_profile_info", { profileId, name, remoteUrl, intervalSecs, via }),
   deleteProfile: (profileId: string) =>
@@ -251,12 +251,14 @@ export const api = {
     range: TrafficRange = "today",
     refresh = false,
     includeConnections = false,
+    controllerId: string | null = null,
   ) =>
     invoke<TrafficAppDetailSnapshot>("get_traffic_app_detail", {
       target,
       range,
       refresh,
       includeConnections,
+      controllerId,
     }),
   resetTrafficStats: (range: TrafficRange = "today") =>
     invoke<TrafficStatsSnapshot>("reset_traffic_stats", { range }),
@@ -597,9 +599,11 @@ export function networkErrorSummary(e: { stage?: string; message: string; rolled
 export function formatError(err: unknown): string {
   if (typeof err === "object" && err !== null && "message" in err) {
     const e = err as { stage?: string; message: string; detail?: string; rolled_back?: boolean; code?: string | null };
+    if (e.code === "traffic_stale") return tr("流量会话已变化，请重试。");
+    if (e.code === "traffic_unavailable") return tr("无法读取实时连接，请重试。");
     if (
       e.code &&
-      ["protection_conflict", "verification_failed", "rule_conflict", "identity_changed", "unsupported_dependency", "stale_preview", "reload_required", "recovery_required"].includes(e.code)
+      ["protection_conflict", "verification_failed", "rule_conflict", "identity_changed", "unsupported_dependency", "stale_preview", "source_changed", "reload_required", "recovery_required"].includes(e.code)
     ) {
       return statusLabel(e.message);
     }

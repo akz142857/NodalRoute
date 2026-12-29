@@ -61,6 +61,52 @@ pub fn compile_profile(
     runtime: Option<&RuntimeInjection>,
     previous_compiled: Option<&Value>,
 ) -> RouteResult<CompilationOutput> {
+    compile_for_target(
+        profile_id,
+        raw_source,
+        source_kind,
+        overrides,
+        settings,
+        CompileTarget::Desktop(runtime),
+        previous_compiled,
+    )
+}
+
+/// A standalone CLI export does not pass through desktop rule-seed staging.
+/// Keep the local shield and any explicit sources without adding downloads.
+pub fn compile_standalone(
+    raw_source: &str,
+    source_kind: SourceKind,
+) -> RouteResult<CompilationOutput> {
+    compile_for_target(
+        "cli",
+        raw_source,
+        source_kind,
+        &[],
+        &AppSettings::default(),
+        CompileTarget::Standalone,
+        None,
+    )
+}
+
+enum CompileTarget<'a> {
+    Desktop(Option<&'a RuntimeInjection>),
+    Standalone,
+}
+
+fn compile_for_target(
+    profile_id: &str,
+    raw_source: &str,
+    source_kind: SourceKind,
+    overrides: &[OverrideLayer],
+    settings: &AppSettings,
+    target: CompileTarget<'_>,
+    previous_compiled: Option<&Value>,
+) -> RouteResult<CompilationOutput> {
+    let (runtime, supports_rule_seeds) = match target {
+        CompileTarget::Desktop(rt) => (rt, rt.is_none_or(|injection| injection.lan_dns.is_some())),
+        CompileTarget::Standalone => (None, false),
+    };
     if source_kind != SourceKind::UriList {
         source::check_size(raw_source)?;
     }
@@ -180,7 +226,7 @@ pub fn compile_profile(
     }
 
     // Desktop runtime discovery and initial_path both require sing-box 1.14.
-    if settings.block_ads_telemetry && runtime.is_none_or(|rt| rt.lan_dns.is_some()) {
+    if settings.block_ads_telemetry && supports_rule_seeds {
         ads::install(&mut doc, &injected_rules);
     }
 

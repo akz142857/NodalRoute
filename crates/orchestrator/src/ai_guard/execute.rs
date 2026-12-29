@@ -9,10 +9,32 @@ use crate::{Orchestrator, OrchestratorData};
 
 const CONTROL: &str = "https://www.cloudflare.com/cdn-cgi/trace";
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Probe {
+    Control,
+    Web,
+    Api,
+}
+
+impl Probe {
+    pub(super) fn target(url: &str) -> Self {
+        if core_model::ScoringPolicy::default_services()
+            .into_iter()
+            .flat_map(|service| service.endpoints)
+            .any(|ep| ep.is_api_endpoint && ep.url == url)
+        {
+            Self::Api
+        } else {
+            Self::Web
+        }
+    }
+}
+
 // Independent, non-redirecting requests through the active mixed port only.
-// Invariant I27: POST-only AI API roots return 400/401/403/405 on HEAD by design;
-// accept them as reachable when neither Cloudflare-challenged nor geo-blocked.
-pub(super) async fn health(port: u16, url: &str) -> Option<bool> {
+// Only the initial transport failure is evidence for starting a switch. An
+// ambiguous API denial followed by a failed GET must not trigger a new PUT.
+pub(super) async fn health(port: u16, url: &str, probe: Probe) -> Option<bool> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).ok()?;
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -23,9 +45,26 @@ pub(super) async fn health(port: u16, url: &str) -> Option<bool> {
         .build()
         .ok()?;
     let resp = client.head(url).send().await.ok()?;
-    let status = resp.status().as_u16();
-    let cf_challenged = resp.headers().contains_key("cf-mitigated");
-    Some(matches!(status, 200..=399 | 400 | 401 | 403 | 405) && !cf_challenged)
+    if resp.headers().contains_key("cf-mitigated") {
+        return Some(false);
+    }
+    if probe != Probe::Api {
+        return Some(resp.status().is_success());
+    }
+    match resp.status().as_u16() {
+        200..=299 | 401 | 405 => Some(true),
+        // A HEAD response cannot distinguish a regional denial from an API
+        // which does not support HEAD. Recheck once within the original budget.
+        400 | 403 => {
+            drop(resp);
+            let retry = tokio::time::timeout_at(deadline, client.get(url).send()).await;
+            Some(
+                matches!(retry, Ok(Ok(r)) if !r.headers().contains_key("cf-mitigated")
+                && matches!(r.status().as_u16(), 200..=299 | 401)),
+            )
+        }
+        _ => Some(false),
+    }
 }
 
 // Persist the attempt and disarm *before* the PUT: on a crash or an uncertain
@@ -69,7 +108,10 @@ impl Orchestrator {
         target: &str,
         event: &mut AutoGuardEvent,
     ) {
-        let (before, control) = tokio::join!(health(path.port, target), health(path.port, CONTROL));
+        let (before, control) = tokio::join!(
+            health(path.port, target, Probe::target(target)),
+            health(path.port, CONTROL, Probe::Control),
+        );
         if before.is_none() && control == Some(true) {
             self.switch_and_verify(route, path, candidate, target, CONTROL, event)
                 .await;
@@ -126,8 +168,10 @@ impl Orchestrator {
         // Do not hold the operation mutex across external requests. A manual
         // choice, network change or mode change supersedes the pending decision.
         let improved = if selected {
-            let (target, control) =
-                tokio::join!(health(path.port, target), health(path.port, control));
+            let (target, control) = tokio::join!(
+                health(path.port, target, Probe::target(target)),
+                health(path.port, control, Probe::Control),
+            );
             target == Some(true) && control == Some(true)
         } else {
             false

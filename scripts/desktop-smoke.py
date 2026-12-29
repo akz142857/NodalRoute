@@ -147,10 +147,17 @@ window.__TAURI_INTERNALS__ = {
       case "service_route_candidates":
         return {total:2,next_cursor:null,items:["A","B"].map(ref_id=>({
           ref_id,profile_id:ref_id, profile_name:"Sub "+ref_id, is_active_profile:ref_id==="A",
-          tag:"Same",protocol:"http",selectable:true
+          tag:window.srLabel || "Same",protocol:"http",selectable:true
         })).filter(n=>!arg.query || n.profile_name.includes(arg.query))};
       case "preview_service_route":
         window.srSelection=arg;
+        if (window.srLabel) return {
+          service:arg.service,token:null,before_summary:window.srLabel,after_summary:window.srLabel,
+          path_preview:window.srLabel,overridden_rules:[window.srLabel],
+          blocker_code:window.srBlock || "identity_changed",
+          blocker_message:window.srFallback ? null : "Source changed "+window.srLabel,
+          conflicts:["Conflict "+window.srLabel]
+        };
         return {service:arg.service,token:window.srGuard?null:"test",before_summary:"沿用原分流",
           after_summary:"Same · Sub B",path_preview:"本机 → Same → "+arg.service,
           overridden_rules:[],reload_required:snap.kernel_ready,offline_save_only:!snap.kernel_ready,
@@ -212,6 +219,10 @@ window.__TAURI_INTERNALS__ = {
       case "probe_ai_service_detail": return {service_id:arg.serviceId, dnsbl:[], geo_sources:[]};
       case "get_eval_history": return window.historyFixture || {points:[], node_stats:[], guard_events:[]};
       case "list_profiles": return snap.active_profile_id ? [...profiles] : [];
+      case "get_profile_raw": return {raw:"source A", version:"fixture-version"};
+      case "save_profile_raw":
+        window.attemptedEdit = arg;
+        throw {code:"source_changed",message:"订阅源码已更新，草稿尚未保存。请复制草稿后重新打开编辑器。"};
       case "copy_subscription_url":
         if (window.failCopy) throw {stage:"StorageIo",message:"无法写入剪贴板，请检查权限后重新复制。"};
         window.copyRequest = arg;
@@ -285,11 +296,16 @@ window.__TAURI_INTERNALS__ = {
       case "get_connection_count": return snap.tun_proxy_ready ? 12 : 0;
       case "get_connections": return {connections:[], upload_total:0, download_total:0};
       case "get_traffic_app_detail": {
+        const controller = arg.controllerId ?? null;
         const live = !window.trafficIdle;
         if (arg.refresh) await new Promise(resolve => window.finishRefresh = resolve);
+        if (arg.includeConnections && window.liveFailure) {
+          throw {code:"traffic_unavailable", message:"无法读取实时连接，请重试。"};
+        }
         if (arg.includeConnections && !live) await new Promise(resolve => window.finishLive = resolve);
         const totals = {upload:700_000,download:3_000_000};
         return {
+          controller_id:arg.includeConnections && window.staleLive ? "stale" : controller,
           target:arg.target, range:arg.range, ledger_revision:1, today_date:"2026-12-18",
           ...totals, today:totals, last_30d:totals, active_days_30d:1, bundle_path:null,
           proxy_bytes:3_700_000, direct_bytes:0, unattributed_bytes:0, tcp_bytes:3_700_000,
@@ -300,7 +316,7 @@ window.__TAURI_INTERNALS__ = {
           hosts:[], hosts_other:null, outbounds:[], outbounds_other:null,
           rules:[], rules_other:null, processes:[], processes_other:null,
           active_connections:arg.includeConnections && live ? [{
-            id:"test", host:"traffic.example", destination_ip:"192.0.2.1", destination_port:"443",
+            id:"test", host:controller === "second" ? "new.example" : "traffic.example", destination_ip:"192.0.2.1", destination_port:"443",
             network:"tcp", process:"Safari", rule:"", rule_payload:"", chains:["Proxy"],
             direct:false, ...totals, up_bps:0, down_bps:0, start:"2026-12-18T01:00:00Z"
           }] : []
@@ -347,6 +363,7 @@ window.__TAURI_INTERNALS__ = {
         };
       }
       case "reset_traffic_stats":
+        if (window.resetUnavailable) throw {code:"traffic_unavailable", message:"无法读取实时连接，请重试。"};
         window.trafficCleared = true;
         return {
           range:arg?.range || "today",
@@ -1057,6 +1074,36 @@ def check_service_routing(page, capture):
             expect(sheet).to_have_count(0)
             expect(page.get_by_text("已保存，尚未接管")).to_be_visible()
             assert page.evaluate('calls.filter(x=>x==="apply_service_route").length') == 1
+
+    # A stale candidate can return its old tag in both the message and the
+    # conflicts fallback. Re-render the same response after toggling privacy.
+    for lang, button, warning in [
+        ("zh", "选择出口", "节点来源或身份已变化"),
+        ("en", "Select Exit", "The node source or identity has changed"),
+    ]:
+        page.evaluate("""lang => {
+            localStorage.setItem("nodalroute.language", lang);
+            localStorage.setItem("nodalroute_hide_ip", "1");
+        }""", lang)
+        page.goto("https://app.test/")
+        page.evaluate('window.srLabel="node 192.0.2.8 [2001:db8::8]"')
+        page.locator('aside nav button[aria-keyshortcuts="Meta+9"]').click()
+        page.get_by_role("button", name=button).first.click()
+        sheet = page.get_by_role("dialog")
+        choice = sheet.get_by_role("button", name=re.compile("Sub B"))
+        for code, fallback, expected in [
+            ("identity_changed", False, warning),
+            ("rule_conflict", False, "Source changed"),
+            ("rule_conflict", True, "Conflict"),
+        ]:
+            page.evaluate("([code,fallback])=>{window.srBlock=code; window.srFallback=fallback}", [code, fallback])
+            choice.click()
+            expect(sheet.get_by_role("alert")).to_contain_text(expected)
+            for address in ["192.0.2.8", "2001:db8::8"]:
+                expect(sheet).not_to_contain_text(address)
+        page.evaluate("localStorage.setItem('nodalroute_hide_ip','0'); dispatchEvent(new StorageEvent('storage'))")
+        expect(sheet.get_by_role("alert")).to_contain_text("Conflict node 192.0.2.8 [2001:db8::8]")
+    page.evaluate("""for (const key of ["nodalroute.language","nodalroute_hide_ip"]) localStorage.removeItem(key)""")
 
 
 def check_exit_guard(page, capture):
@@ -1877,6 +1924,19 @@ def check_subscriptions(page, capture):
         page.keyboard.press("Enter")
         expect(page.get_by_text("Subscription URL copied. Keep it private." if english else "订阅链接已复制，请勿分享给他人。")).to_be_visible()
         assert page.evaluate("window.copyRequest") == {"profileId":"p1"}
+        more.click()
+        page.get_by_role("menuitem", name="Edit Source" if english else "编辑源码", exact=True).click()
+        sheet = page.get_by_role("dialog")
+        draft = sheet.locator("textarea")
+        expect(draft).to_have_value("source A")
+        draft.fill("local draft")
+        sheet.get_by_role("button", name="Validate and Save" if english else "校验并保存").click()
+        expect(sheet.get_by_role("alert")).to_contain_text("Your draft is unsaved" if english else "草稿尚未保存")
+        expect(draft).to_have_value("local draft")
+        assert page.evaluate("window.attemptedEdit") == {
+            "profileId":"p1", "rawContent":"local draft", "expectedVersion":"fixture-version"
+        }
+        sheet.get_by_role("button", name="Cancel" if english else "取消", exact=True).click()
         remote.get_by_role("button", name=re.compile("Refresh every" if english else "订阅每")).click()
         editor = page.get_by_role("dialog")
         interval = editor.get_by_role("combobox", name="Automatic refresh" if english else "定时自动刷新")
@@ -2748,6 +2808,30 @@ def check_detail_refresh(page):
     expect(table).to_contain_text("traffic.example")
     page.evaluate("finishRefresh()")
     expect(refresh).to_be_enabled()
+    # Replace the controller without changing the displayed PID or running state.
+    page.evaluate("window.finishRefresh = null")
+    refresh.click()
+    page.wait_for_function("!!window.finishRefresh")
+    page.evaluate("""publish("snapshot", {...snap, revision:3, telemetry_id:"second", kernel_ready:true,
+        kernel:{status:"running",pid:6,started_at:"t",kernel_version:"1.14.9",mixed_port:7890}})""")
+    expect(table).to_contain_text("new.example")
+    page.evaluate("finishRefresh()")
+    expect(refresh).to_be_enabled()
+    expect(table).not_to_contain_text("traffic.example")
+    page.evaluate("window.liveFailure = true")
+    live.press("ArrowLeft")
+    expect(page.get_by_role("tab", name="流量分析")).to_be_focused()
+    live.click()
+    expect(page.get_by_role("alert").filter(has_text="无法读取实时连接")).to_be_visible()
+    expect(page.get_by_text("该应用当前暂无活跃连接", exact=True)).to_have_count(0)
+    page.evaluate("window.liveFailure = false")
+    page.evaluate("window.staleLive = true")
+    live.press("ArrowLeft")
+    expect(page.get_by_role("tab", name="流量分析")).to_be_focused()
+    live.click()
+    expect(page.get_by_role("alert").filter(has_text="流量会话已变化")).to_be_visible()
+    expect(table).to_have_count(0)
+    page.evaluate("window.staleLive = false")
     # T16: keep the returning live request in flight while inspecting the DOM.
     page.evaluate("window.trafficIdle = true")
     live.press("ArrowLeft")
@@ -2814,6 +2898,11 @@ def check_traffic_page(page):
     tools.get_by_role("button", name="清零统计…").click()
     dialog = page.get_by_role("dialog", name="清零全部流量统计？")
     expect(dialog).to_be_visible()
+    page.evaluate("window.resetUnavailable = true")
+    dialog.get_by_role("button", name="清零统计", exact=True).click()
+    expect(dialog.get_by_role("alert")).to_contain_text("无法读取实时连接")
+    assert not page.evaluate("!!window.trafficCleared")
+    page.evaluate("window.resetUnavailable = false")
     dialog.get_by_role("button", name="清零统计", exact=True).click()
     expect(page.get_by_text("暂无流量统计记录")).to_be_visible()
 

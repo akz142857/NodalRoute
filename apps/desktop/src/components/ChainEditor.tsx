@@ -39,12 +39,20 @@ function resultInfo(
       tone: "warn",
     },
     tun_switched: {
-      text: tr("已切换到链式代理节点，立即生效（无需重启 TUN）。"),
+      text: tr("已核对 TUN 策略组选择，尚未验证实际流量。"),
       tone: "ok",
     },
     tun_applied: {
-      text: tr("链式代理已重载 TUN 并自动切换生效。"),
+      text: tr("TUN 已重载并核对策略组选择，尚未验证实际流量。"),
       tone: "ok",
+    },
+    global_partial: {
+      text: tr("策略组已选中链式节点，但全局出口未跟随。请核对当前选择。"),
+      tone: "warn",
+    },
+    global_unknown: {
+      text: tr("无法确认全局出口是否跟随，已停止重试。请核对两项选择。"),
+      tone: "warn",
     },
     verified: {
       text: tr("链式代理已生效并验证通过，目标流量已确认经由新链路。"),
@@ -306,6 +314,13 @@ export function ChainEditor({ profileId, onApplied, title, hideIp, active = true
       }
       await api.selectProxy(proxies.controller_id, "GLOBAL", globalFollow);
       if (seq !== generation.current) return;
+      const observed = await api.getProxies();
+      if (seq !== generation.current) return;
+      if (observed.controller_id !== proxies.controller_id ||
+          observed.groups.find(g => g.name === "GLOBAL")?.now !== globalFollow) {
+        setFeedback(resultInfo("global_unknown"));
+        return;
+      }
       setFeedback({ text: tr("全局代理已切换为跟随「{0}」。", display(globalFollow)), tone: "ok" });
     } catch (reason) {
       if (seq === generation.current) setFeedback({ text: formatError(reason), tone: "error" });
@@ -334,6 +349,9 @@ export function ChainEditor({ profileId, onApplied, title, hideIp, active = true
     }
     const loaded = ruleLoaded(r);
     if (isLive && r.active_in_group) {
+      if (preview?.routing_mode === "global" && globalSelection !== r.group) {
+        return { text: tr("组内已选 · 全局未跟随"), cls: "bg-[var(--ds-amber)]/14 text-[var(--ds-amber)]" };
+      }
       return { text: tr("生效中"), cls: "bg-[var(--ds-green)]/14 text-[var(--ds-green)]" };
     }
     if (isLive && loaded) {
@@ -433,6 +451,8 @@ export function ChainEditor({ profileId, onApplied, title, hideIp, active = true
                 display(recovery.current ?? "—"),
                 recovery.state === "before" ? tr("原规则") : recovery.state === "after" ? tr("新规则") : tr("规则已变化"),
               )
+              + (recovery.previous_global ? tr(" · 全局出口原选 {0} · 预期 {1} · 当前 {2}",
+                display(recovery.previous_global), display(recovery.group), display(recovery.current_global ?? "—")) : "")
             }
           >
             <button

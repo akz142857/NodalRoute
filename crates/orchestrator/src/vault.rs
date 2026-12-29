@@ -409,14 +409,17 @@ pub fn scan_clash_party_directory(dir: &Path) -> RouteResult<ClashPartyImport> {
 // validated ID, never from serialized filenames. Refresh never writes Keychain.
 // v2 stores raw backup files in `.refresh-undo/` (avoiding JSON-escaping tens
 // of MiB of compiled configs) and commits a small manifest at `refresh-undo.json`.
+// v3 also records exactly which service policy the transaction intends to write.
 // v1 inline manifests remain readable for seamless recovery across upgrades.
 #[derive(Serialize, serde::Deserialize)]
 #[serde(untagged)]
 enum RefreshUndo {
-    V2 {
+    Files {
         version: u8,
         id: String,
         has_lkg: bool,
+        #[serde(default)]
+        compiled_missing: bool,
         #[serde(default)]
         has_routes: bool,
     },
@@ -508,7 +511,11 @@ fn copy_private_file(src: &Path, dst: &Path) -> RouteResult<()> {
     write_bytes_atomic(dst, &bytes)
 }
 
-pub(super) fn begin_refresh(paths: &VaultPaths, id: &str) -> RouteResult<()> {
+pub(super) fn begin_refresh(
+    paths: &VaultPaths,
+    id: &str,
+    expected_version: Option<&str>,
+) -> RouteResult<()> {
     paths.validate_profile(id)?;
     let record = refresh_record(paths);
     let dir = refresh_backup_dir(paths);
@@ -521,12 +528,29 @@ pub(super) fn begin_refresh(paths: &VaultPaths, id: &str) -> RouteResult<()> {
             "Unfinished refresh. Restart to recover before writing.",
         ));
     }
+    let raw = fs::read(paths.profile_raw_path(id)).map_err(io_error)?;
+    if let Some(expected) = expected_version {
+        use sha2::{Digest, Sha256};
+        if hex::encode(Sha256::digest(&raw)) != expected {
+            return Err(RouteError::new(
+                FailureStage::SchemaGuard,
+                "订阅源码已更新，草稿尚未保存。请复制草稿后重新打开编辑器。",
+            )
+            .with_code("source_changed"));
+        }
+    }
     if dir.try_exists().map_err(io_error)? {
         fs::remove_dir_all(&dir).map_err(io_error)?;
     }
     private_dir(&dir)?;
-    copy_private_file(&paths.profile_raw_path(id), &dir.join("raw.txt"))?;
-    copy_private_file(&paths.profile_compiled_path(id), &dir.join("compiled.json"))?;
+    write_bytes_atomic(&dir.join("raw.txt"), &raw)?;
+    drop(raw);
+    let compiled = paths.profile_compiled_path(id);
+    reject_symlink(&compiled)?;
+    let compiled_missing = !compiled.try_exists().map_err(io_error)?;
+    if !compiled_missing {
+        copy_private_file(&compiled, &dir.join("compiled.json"))?;
+    }
     let lkg = paths.profile_lkg_path(id);
     let has_lkg = lkg.try_exists().map_err(io_error)?;
     if has_lkg {
@@ -537,13 +561,28 @@ pub(super) fn begin_refresh(paths: &VaultPaths, id: &str) -> RouteResult<()> {
     if let Some(bytes) = &routes {
         write_bytes_atomic(&dir.join("service-routes.json"), bytes)?;
     }
-    let manifest = RefreshUndo::V2 {
+    let manifest = RefreshUndo::Files {
         has_routes: routes.is_some(),
-        version: 2,
+        compiled_missing,
+        version: 3,
         id: id.to_owned(),
         has_lkg,
     };
     save_json_atomic(&record, &manifest)
+}
+
+// Stage the exact replacement before committing it. Until this point even a
+// crash during a kernel restart gives recovery no authority over the policy.
+pub(super) fn stage_refresh_routes(
+    paths: &VaultPaths,
+    next: &core_model::ServiceRouteStore,
+) -> RouteResult<tempfile::NamedTempFile> {
+    let dir = refresh_backup_dir(paths);
+    reject_symlink(&dir)?;
+    let bytes = serde_json::to_vec_pretty(next)
+        .map_err(|_| RouteError::new(FailureStage::StorageIo, "服务策略序列化失败。"))?;
+    write_bytes_atomic(&dir.join("routes-intended.json"), &bytes)?;
+    stage_json(&paths.root, &bytes)
 }
 
 pub(super) fn finish_refresh(paths: &VaultPaths) -> RouteResult<()> {
@@ -584,20 +623,26 @@ pub(super) fn restore_refresh(paths: &VaultPaths) -> RouteResult<()> {
             )
         })?;
     match undo {
-        RefreshUndo::V2 {
-            version: 2,
+        RefreshUndo::Files {
+            version: version @ (2 | 3),
             id,
-            has_lkg, has_routes,
+            has_lkg,
+            has_routes,
+            compiled_missing,
         } => {
             paths.validate_profile(&id)?;
             reject_symlink(&paths.profiles_index)?;
             let dir = refresh_backup_dir(paths);
             reject_symlink(&dir)?;
             copy_private_file(&dir.join("raw.txt"), &paths.profile_raw_path(&id))?;
-            copy_private_file(
-                &dir.join("compiled.json"),
-                &paths.profile_compiled_path(&id),
-            )?;
+            let compiled = paths.profile_compiled_path(&id);
+            if version == 3 && compiled_missing {
+                if compiled.try_exists().map_err(io_error)? {
+                    fs::remove_file(&compiled).map_err(io_error)?;
+                }
+            } else {
+                copy_private_file(&dir.join("compiled.json"), &compiled)?;
+            }
             let lkg_dst = paths.profile_lkg_path(&id);
             if has_lkg {
                 copy_private_file(&dir.join("lkg.json"), &lkg_dst)?;
@@ -606,6 +651,15 @@ pub(super) fn restore_refresh(paths: &VaultPaths) -> RouteResult<()> {
             }
             copy_private_file(&dir.join("profiles.json"), &paths.profiles_index)?;
             if has_routes {
+                if version == 3 {
+                    let intended = read_service_routes(&dir.join("routes-intended.json"))?;
+                    if intended.is_none()
+                        || read_service_routes(&paths.service_routes_file)? != intended
+                    {
+                        // No write or an external change. Never replace a different policy.
+                        return Ok(());
+                    }
+                }
                 // Restore the committed backup by renaming over the destination.
                 // Never read through a substituted link or write to its target.
                 let routes =
@@ -615,7 +669,7 @@ pub(super) fn restore_refresh(paths: &VaultPaths) -> RouteResult<()> {
                 write_bytes_atomic(&paths.service_routes_file, &routes)?;
             }
         }
-        RefreshUndo::V2 { .. } => {
+        RefreshUndo::Files { .. } => {
             return Err(RouteError::new(
                 FailureStage::StorageIo,
                 "Invalid refresh recovery record. Preserve the vault for recovery.",

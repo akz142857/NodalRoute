@@ -307,7 +307,12 @@ async fn service_routing_real_kernel_preserves_borrowed_credentials_boundary() {
         assert!(!fs::read_to_string(path).unwrap().contains(secret));
     }
     assert!(app.delete_profile(&b.id).await.is_err());
-    assert!(app.save_profile_raw(&b.id, raw("changed")).await.is_err());
+    let version = app.profile_source(&b.id).await.unwrap().version;
+    assert!(
+        app.save_profile_raw(&b.id, raw("changed"), &version)
+            .await
+            .is_err()
+    );
     app.restart_kernel().await.unwrap();
     assert!(fs::read_to_string(&runtime).unwrap().contains(secret));
     let preview = app
@@ -333,7 +338,14 @@ async fn service_routing_refresh_crash_restores_source_and_approval_together() {
     let raw = paths.profile_raw_path(&profile.id);
     let before = fs::read(&raw).unwrap();
     let approved = fs::read(&paths.service_routes_file).unwrap();
-    vault::begin_refresh(&paths, &profile.id).unwrap();
+    vault::begin_refresh(&paths, &profile.id, None).unwrap();
+    // Historical v2 journals predate write ownership. Keep their recovery path covered.
+    let record = paths.root.join("refresh-undo.json");
+    let mut legacy: serde_json::Value =
+        serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    legacy["version"] = json!(2);
+    legacy.as_object_mut().unwrap().remove("compiled_missing");
+    vault::save_json_atomic(&record, &legacy).unwrap();
     fs::write(&raw, b"partial").unwrap();
     fs::write(&paths.service_routes_file, b"partial").unwrap();
     #[cfg(unix)]

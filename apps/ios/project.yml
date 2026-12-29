@@ -1,0 +1,186 @@
+name: NodalRoute
+configs:
+  Debug: debug
+  Release: release
+  Store: release
+options:
+  deploymentTarget:
+    iOS: "17.0"
+  developmentLanguage: en
+  createIntermediateGroups: true
+  generateEmptyDirectories: false
+settings:
+  base:
+    NR_APP_ID: com.claycosmos.nodalroute.ios.m0
+    NR_DELIVERY: com.claycosmos.nodalroute.ios.delivery
+    ARCHS: arm64
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    ENABLE_DEBUG_DYLIB: NO
+    DEAD_CODE_STRIPPING: YES
+    NR_MOBILE_DIR: $(SRCROOT)/../../target/ios-xray-mobile/$(PLATFORM_NAME)
+    NR_XRAY: "YES"
+    SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) NR_XRAY_$(NR_XRAY)"
+    NR_NOTICE_DIR: $(SRCROOT)/../../target/ios-xray-mobile
+    SWIFT_OBJC_BRIDGING_HEADER: $(NR_MOBILE_DIR)/NRMobile.h
+    LIBRARY_SEARCH_PATHS: '$(inherited) "$(NR_MOBILE_DIR)"'
+    OTHER_LDFLAGS: $(inherited) -lNRMobile -framework Security -framework SystemConfiguration -lresolv
+  configs:
+    Debug:
+      NR_MOBILE_DIR: $(SRCROOT)/../../target/ios-local-dev/$(PLATFORM_NAME)
+      SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) DEBUG NR_XRAY_$(NR_XRAY)"
+    Store:
+      NR_APP_ID: com.claycosmos.nodalroute.ios
+      NR_DELIVERY: com.claycosmos.nodalroute.ios.store.delivery
+      SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) NR_STORE NR_XRAY_$(NR_XRAY)"
+targetTemplates:
+  Mobile:
+    platform: iOS
+    settings:
+      TARGETED_DEVICE_FAMILY: "1"
+    sources:
+      - path: Shared
+      - path: ../../scripts/ios/m0/MemorySample.swift
+        group: M0
+      - path: ../../scripts/ios/m0/PacketFlow.swift
+        group: M0
+      - path: ../../scripts/ios/m0/ProbeSupport.swift
+        group: M0
+    entitlements:
+      path: ${target_name}.entitlements
+      properties:
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)
+          - $(AppIdentifierPrefix)$(NR_DELIVERY)
+        com.apple.developer.networking.networkextension: [packet-tunnel-provider]
+targets:
+  NodalRoute:
+    templates: [Mobile]
+    type: application
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: $(NR_APP_ID)
+      # Exporting every Rust std symbol keeps unused process APIs alive in Debug.
+      ASSETCATALOG_COMPILER_APPICON_NAME: Route
+      ENABLE_TESTABILITY: NO
+      SWIFT_OBJC_BRIDGING_HEADER: NodalRouteApp/Bridge.h
+      HEADER_SEARCH_PATHS: '$(inherited) "$(NR_MOBILE_DIR)"'
+      OTHER_LDFLAGS: $(inherited) -lnr_ios
+    sources:
+      - NodalRouteApp
+      - path: StoreResources/Route.icon
+        type: file
+        buildPhase: resources
+      - path: ../desktop/src-tauri/icons/icon.png
+        group: Branding
+        buildPhase: resources
+    info:
+      path: NodalRouteApp/Info.plist
+      properties:
+        NRDeliveryGroup: $(AppIdentifierPrefix)$(NR_DELIVERY)
+        NRPrivateGroup: $(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleDisplayName: NodalRoute
+        NSLocalNetworkUsageDescription: "Connect to a local address only when your chosen profile or test requires it."
+        UIBackgroundModes: [fetch]
+        BGTaskSchedulerPermittedIdentifiers: ["$(PRODUCT_BUNDLE_IDENTIFIER).refresh"]
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+    postBuildScripts:
+      - name: Include store notices
+        basedOnDependencyAnalysis: false
+        script: |
+          set -eu
+          if [ "$CONFIGURATION" = Store ]; then
+            source="$NR_NOTICE_DIR/ThirdPartyNotices.txt"
+            test -s "$source" || { echo "Run experiments/ios-kernel/mobile.py before building Store"; exit 1; }
+            cp "$source" "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/ThirdPartyNotices.txt"
+            if [ "$NR_XRAY" = YES ]; then
+              test -s "$NR_NOTICE_DIR/Xray-MPL.zip"
+              cp "$NR_NOTICE_DIR/Xray-MPL.zip" "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/Xray-MPL.zip"
+            else
+              rm -f "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/Xray-MPL.zip"
+            fi
+            cp "$NR_NOTICE_DIR/SourceOffer.txt" "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/SourceOffer.txt"
+          fi
+    dependencies:
+      - target: PacketTunnel
+        embed: true
+  PacketTunnel:
+    templates: [Mobile]
+    type: app-extension
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: $(NR_APP_ID).PacketTunnel
+      APPLICATION_EXTENSION_API_ONLY: YES
+      SKIP_INSTALL: YES
+    sources: [PacketTunnel]
+    info:
+      path: PacketTunnel/Info.plist
+      properties:
+        NRDeliveryGroup: $(AppIdentifierPrefix)$(NR_DELIVERY)
+        NRPrivateGroup: $(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleDisplayName: NodalRoute Packet Tunnel
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PacketTunnelProvider
+  StoreChecks:
+    platform: iOS
+    type: bundle.unit-test
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: com.claycosmos.nodalroute.ios.StoreChecks
+      GENERATE_INFOPLIST_FILE: YES
+      TEST_HOST: "$(BUILT_PRODUCTS_DIR)/NodalRoute.app/NodalRoute"
+      BUNDLE_LOADER: "$(TEST_HOST)"
+    sources:
+      - StoreChecks
+      - NodalRouteApp/PurchaseAccess.swift
+      - path: StoreResources/Unlock.storekit
+        buildPhase: resources
+    dependencies:
+      - target: NodalRoute
+  StoreUI:
+    platform: iOS
+    type: bundle.ui-testing
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: com.claycosmos.nodalroute.ios.StoreUI
+      GENERATE_INFOPLIST_FILE: YES
+      TEST_TARGET_NAME: NodalRoute
+    sources: [StoreUI]
+    dependencies:
+      - target: NodalRoute
+schemes:
+  NodalRouteStore:
+    build:
+      targets:
+        NodalRoute: all
+        StoreChecks: [test]
+        StoreUI: [test]
+    run:
+      config: Store
+      storeKitConfiguration: StoreResources/Unlock.storekit
+    archive:
+      config: Store
+    test:
+      config: Store
+      targets: [StoreChecks, StoreUI]
+  NodalRoute:
+    build:
+      targets:
+        NodalRoute: all
+        StoreUI: [test]
+    test:
+      config: Debug
+      targets:
+        - name: StoreUI
+          selectedTests:
+            - PrivacyFlowTests/testLocalNodes()
+    run:
+      config: Debug

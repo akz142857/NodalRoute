@@ -1,0 +1,219 @@
+{
+  "github.com/apernet/quic-go": {
+    "archiveSHA256": "65b41c51e118a684c0da4e9f59e6fc4a6ee04588d79ea33d8ef9ce77c1d4b466",
+    "compiled": false,
+    "license": "MIT",
+    "rootSHA256": "77d0b7b53e8abb84cf4dd3f9945a7fdf27044240d2e8023966a721a9a46fe96e",
+    "version": "v0.65.1-0.20261109005002-2895f039137a"
+  },
+  "github.com/google/btree": {
+    "archiveSHA256": "faee8550c5fffb4ae1dadde5ccaccb13298726f9fad226bb4eed0c03c90a481d",
+    "compiled": true,
+    "license": "Apache-2.0",
+    "rootSHA256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    "version": "v1.1.2"
+  },
+  "github.com/google/uuid": {
+    "archiveSHA256": "d0f02f377217f42702e259684e06441edbf5140dddcc34ba9bea56038b38a6ed",
+    "compiled": false,
+    "license": "BSD-3-Clause",
+    "rootSHA256": "0a8d61ed3cbfd5312326e8126c31ce9c627a283adc99131b56896d29ada04b2d",
+    "version": "v1.6.0"
+  },
+  "github.com/gorilla/websocket": {
+    "archiveSHA256": "dbbd31dd0f08548c5dc43e4c2f12bbba66abff5252b224b1cd06afbb72783a76",
+    "compiled": true,
+    "license": "BSD-2-Clause",
+    "rootSHA256": "2be1b548b0387ca8948e1bb9434e709126904d15f622cc2d0d8e7f186e4d122d",
+    "version": "v1.5.3"
+  },
+  "github.com/juju/ratelimit": {
+    "archiveSHA256": "881dd22b8ec7dadbbb1e9d08ed7eb2c1f1ce8b6b4c48f739bb65f4c7d2ec12ed",
+    "compiled": false,
+    "license": "LicenseRef-LGPLv3-juju-linking-exception",
+    "rootSHA256": "a92f49abd3f15a3523b022a9b74fb885b53c228f8244c817add3a835427b10d9",
+    "version": "v1.0.2"
+  },
+  "github.com/klauspost/compress": {
+    "archiveSHA256": "680860caaacbb74f2010f32e4eb81f14cdc597e8a4633c7316946ab7cca5895a",
+    "compiled": true,
+    "license": "BSD-3-Clause AND Apache-2.0 AND MIT",
+    "rootSHA256": "0d9e582ee4bff57bf1189c9e514e6da7ce277f9cd3bc2d488b22fbb39a6d87cf",
+    "version": "v1.20.4"
+  },
+  "github.com/klauspost/cpuid/v2": {
+    "archiveSHA256": "4cd77a9cc99022734e2efdaaab8c1b6459c55490d75b954dc4d2560f50b178a3",
+    "compiled": true,
+    "license": "MIT",
+    "rootSHA256": "5d966570d7a442d4e969892860a914e542c97f262c873baee8f0aa48e1f40212",
+    "version": "v2.4.2"
+  },
+  "github.com/miekg/dns": {
+    "archiveSHA256": "185cba65412b17aabb691752f57e3df6d1b5d009f13dc5f6fd7704495ce064c3",
+    "compiled": true,
+    "license": "BSD-3-Clause",
+    "rootSHA256": "f200ff9bad73385db2ed81e23ee2c1fe069eb5776e17fae4ee85ad0a9e1361a5",
+    "version": "v1.1.74"
+  },
+  "github.com/molecule-man/go-brrr": {
+    "archiveSHA256": "8616b7b25491246ffe45ebc785510dc5b1b6d66b8390de3af3c26eeb7bb36a80",
+    "compiled": true,
+    "license": "MIT",
+    "rootSHA256": "a12fbad03be79cbaf575982d5dfa5ba515d42ffa4c08a42da137fe938e28e851",
+    "version": "v1.2.0"
+  },
+  "github.com/pires/go-proxyproto": {
+    "archiveSHA256": "f32871a7ca8d6a0d09f700962bc9489f98f410cb0c32581e6da7b67d2eaba309",
+    "compiled": true,
+    "license": "Apache-2.0",
+    "rootSHA256": "666f1951be1d543e744818d232bb311a4a310fd1d344288642c796fca39af3c7",
+    "version": "v0.16.0"
+  },
+  "github.com/quic-go/qpack": {
+    "archiveSHA256": "3ac037cd1747420bc00bd6a793b4b197a2359fc354de12dc2187477417564914",
+    "compiled": false,
+    "license": "MIT",
+    "rootSHA256": "1b6a897efd39b20b3cdce8cd306160d115dbded39d855ceeffe21dc11e4d53df",
+    "version": "v0.6.0"
+  },
+  "github.com/refraction-networking/utls": {
+    "archiveSHA256": "d0c332eec14903d8f9b13a4371a61e35e93ea121fa5a48878483eedc00be9c51",
+    "compiled": true,
+    "license": "BSD-3-Clause",
+    "rootSHA256": "2d36597f7117c38b006835ae7f537487207d8ec407aa9d9980794b2030cbc067",
+    "version": "v1.8.3-0.20261108164504-a13c59ffe98b"
+  },
+  "github.com/sagernet/gvisor": {
+    "archiveSHA256": "4948bbbcd3d1f409e3a7c6c6a9a7ff3a872e54a852239bc9d18f25894d072329",
+    "compiled": true,
+    "license": "Apache-2.0",
+    "rootSHA256": "0fbab5c58efbdf6d31e8085214f2dd821659c03d73cff3ed2b08e98826ea1cd9",
+    "version": "v0.0.0-20260727.0-sing-box-mod.1"
+  },
+  "github.com/vishvananda/netlink": {
+    "archiveSHA256": "213c83dcc66cbeca2b83eca59d08649fa5ea96f463a8c014e8d6b6d5e601887e",
+    "compiled": false,
+    "license": "Apache-2.0",
+    "rootSHA256": "04cf148229e562c643203d1ee8c43aae2022e5130e95ceb8ba8357a27c1a9abe",
+    "version": "v1.3.1"
+  },
+  "github.com/vishvananda/netns": {
+    "archiveSHA256": "07804b88c922c2a6780efe392ffef9d126eac584384eb3eb17bcadd34cfa9422",
+    "compiled": false,
+    "license": "Apache-2.0",
+    "rootSHA256": "04cf148229e562c643203d1ee8c43aae2022e5130e95ceb8ba8357a27c1a9abe",
+    "version": "v0.0.5"
+  },
+  "github.com/xtls/reality": {
+    "archiveSHA256": "3430f4d39e2419dc94a383903f243762f0afda533517a6d308438c7fe00b96bd",
+    "compiled": false,
+    "license": "MPL-2.0",
+    "rootSHA256": "7c1bcfe5b0a8009ffae73984bad8e3b5f6bc562f67d6d67bafb600a3b8c08c5e",
+    "version": "v0.0.0-20261108101329-4bb46b2afd8b"
+  },
+  "github.com/xtls/xray-core": {
+    "archiveSHA256": "83b91278932217682b961dd45644d900219b229a8d942d3cc3706e508295a581",
+    "compiled": true,
+    "license": "MPL-2.0",
+    "rootSHA256": "1f256ecad192880510e84ad60474eab7589218784b9a50bc7ceee34c2b91f1d5",
+    "version": "v1.260327.1-0.20261222153708-cb0b20ee851d"
+  },
+  "github.com/yuin/gopher-lua": {
+    "archiveSHA256": "7f7008875ea6784d67236c4598961001b546db2ec25ec19614619c83855681fd",
+    "compiled": false,
+    "license": "MIT",
+    "rootSHA256": "260ffdb7a4ba43069407382e611dab0797bcdabad46deb3d25b36af7f8204f66",
+    "version": "v1.1.2"
+  },
+  "go4.org/netipx": {
+    "archiveSHA256": "e15f57de368c92b826010181906f26112ba3a0d7fde7d94c8a8c60c525dc4044",
+    "compiled": true,
+    "license": "BSD-3-Clause",
+    "rootSHA256": "1bfc4f32f4ec8ca8fce54bd2d97784f003786753a69a78ca74ffae1574037fb9",
+    "version": "v0.0.0-20231129151722-fdeea329fbba"
+  },
+  "golang.org/x/crypto": {
+    "archiveSHA256": "65d1f92aa6115ad9e15e0e636e2ab81ec10e3975a91c648a42b63183cc2c0bc0",
+    "compiled": true,
+    "license": "BSD-3-Clause",
+    "rootSHA256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad",
+    "version": "v0.61.0"
+  },
+  "golang.org/x/crypto/x509roots/fallback": {
+    "archiveSHA256": "23a2f7fd5e693c276e8920ea60d7ed2c977d5f66dd933e6f0d021812e1964ed7",
+    "compiled": false,
+    "license": "BSD-3-Clause",
+    "rootSHA256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad",
+    "version": "v0.0.0-20261020153306-9f2b28d4331a"
+  },
+  "golang.org/x/exp": {
+    "archiveSHA256": "de285d08489fcd4d420a8561501e75b5124db0a48121dfc26e811959f518db4e",
+    "compiled": true,
+    "license": "BSD-3-Clause",
+    "rootSHA256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad",
+    "version": "v0.0.0-20260410095643-746e56fc9e2f"
+  },
+  "golang.org/x/net": {
+    "archiveSHA256": "b3aebf558583782a18b000993e0c0c0322fd011db5170718cc4650a4c4dab36b",
+    "compiled": true,
+    "license": "BSD-3-Clause",
+    "rootSHA256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad",
+    "version": "v0.65.0"
+  },
+  "golang.org/x/sync": {
+    "archiveSHA256": "c27da17d7e217dec0c2f8c715e5ce2b92815fa76fc08da13c41a73dd6a67dfe0",
+    "compiled": true,
+    "license": "BSD-3-Clause",
+    "rootSHA256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad",
+    "version": "v0.25.0"
+  },
+  "golang.org/x/sys": {
+    "archiveSHA256": "10f9cb628114e11cc863455fadc93013e1b666dc99267c37eb9125dabab4b02c",
+    "compiled": true,
+    "license": "BSD-3-Clause",
+    "rootSHA256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad",
+    "version": "v0.51.0"
+  },
+  "golang.org/x/text": {
+    "archiveSHA256": "548fc71c2caac7220b40ec9df5dd11f66f75879f9e27e674804825fb008521a0",
+    "compiled": true,
+    "license": "BSD-3-Clause",
+    "rootSHA256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad",
+    "version": "v0.45.0"
+  },
+  "golang.org/x/time": {
+    "archiveSHA256": "8cfb20e915fa5d6c3fd264304233f8d71a3385e48a37819239c532ad9da27f84",
+    "compiled": true,
+    "license": "BSD-3-Clause",
+    "rootSHA256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad",
+    "version": "v0.15.0"
+  },
+  "google.golang.org/grpc": {
+    "archiveSHA256": "ba13c792751bd440cc9bef496a35a7097b7bee23af53d6234c897415964f31c8",
+    "compiled": true,
+    "license": "Apache-2.0",
+    "rootSHA256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    "version": "v1.86.0"
+  },
+  "google.golang.org/protobuf": {
+    "archiveSHA256": "68f8a3174aff42950fd9bd02c11b45c6986eb8060508d124d1c3dd6bf86b9be6",
+    "compiled": true,
+    "license": "BSD-3-Clause",
+    "rootSHA256": "4835612df0098ca95f8e7d9e3bffcb02358d435dbb38057c844c99d7f725eb20",
+    "version": "v1.36.12"
+  },
+  "layeh.com/gopher-luar": {
+    "archiveSHA256": "f782e0d530ab4f5eaed187c5531528b1ca2eee81618e18673d968c4bb8330cb2",
+    "compiled": false,
+    "license": "MPL-2.0",
+    "rootSHA256": "fab3dd6bdab226f1c08630b1dd917e11fcb4ec5e1e020e2c16f83a0a13863e85",
+    "version": "v1.0.11"
+  },
+  "lukechampine.com/blake3": {
+    "archiveSHA256": "b2dce79125581947cfb6016c788c2dec5c0c81762e15f3e61a4960fefe8ccbf0",
+    "compiled": true,
+    "license": "MIT",
+    "rootSHA256": "7a576402565d51f9c0c7ee5a639aa91d49ed1a54c21a8d0b56f0d25e72d8b2f1",
+    "version": "v1.5.3"
+  }
+}

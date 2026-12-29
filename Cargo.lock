@@ -1855,6 +1855,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ios-bridge"
+version = "1.2.20"
+dependencies = [
+ "serde_json",
+ "singbox-compiler",
+]
+
+[[package]]
 name = "ipnet"
 version = "2.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

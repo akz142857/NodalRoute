@@ -25,7 +25,22 @@ impl Orchestrator {
         &self,
         bundle: sync_backup::BackupBundle,
     ) -> RouteResult<(usize, usize)> {
-        if bundle.version != 1 {
+        // iOS transfers only append standalone profiles. Old clients reject
+        // v2 instead of interpreting an empty desktop settings object as a reset.
+        let profiles_only = bundle.version == 2;
+        if profiles_only {
+            if bundle.settings != serde_json::json!({"profiles_only":true})
+                || bundle.overrides != serde_json::json!([])
+                || !bundle.profiles.as_array().is_some_and(|items| {
+                    items.len() == 1
+                        && items[0].as_object().is_some_and(|row| {
+                            row.len() == 2 && row.contains_key("name") && row.contains_key("raw")
+                        })
+                })
+            {
+                return Err(invalid());
+            }
+        } else if bundle.version != 1 {
             return Err(invalid());
         }
         let mut settings: AppSettings =
@@ -37,6 +52,16 @@ impl Orchestrator {
             serde_json::from_value(bundle.overrides).map_err(|_| invalid())?;
         let mut profiles: Vec<StoredProfile> =
             serde_json::from_value(bundle.profiles).map_err(|_| invalid())?;
+        if profiles_only {
+            let item = &profiles[0];
+            if item.name.trim().is_empty()
+                || item.name.len() > 64
+                || item.name.contains(char::is_control)
+                || singbox_compiler::ios::compile_node(&item.raw, 0).is_err()
+            {
+                return Err(invalid());
+            }
+        }
         let mut remap = HashMap::new();
         for profile in &mut profiles {
             let new = format!("prof-{}", uuid::Uuid::new_v4());
@@ -90,6 +115,9 @@ impl Orchestrator {
         let _op = self.op_lock.lock().await;
         let (paths, mut index, mut merged) = {
             let g = self.data.read().await;
+            if profiles_only {
+                settings = g.state.settings.clone();
+            }
             // A backup from another machine cannot opt this one into taking
             // over its proxy or TUN on launch, including by re-enabling autostart.
             settings.resume_traffic_on_launch = g.state.settings.resume_traffic_on_launch
@@ -156,6 +184,9 @@ impl Orchestrator {
             self.publish_locked(&mut g);
             before
         };
+        if profiles_only {
+            return Ok(counts);
+        }
         let bypass_changed = match self.commit_settings_locked(settings).await {
             Ok((_, changed)) => changed,
             Err(error) => {

@@ -1,0 +1,13 @@
+[package]
+name = "ios-bridge"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lib]
+name = "nr_ios"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+singbox-compiler = { path = "../singbox-compiler" }
+serde_json.workspace = true

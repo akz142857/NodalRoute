@@ -1,0 +1,38 @@
+{
+  "en-US": {
+    "name": "NodalRoute",
+    "subtitle": "Preview rules for your VPN",
+    "keywords": "network,proxy,routing,profiles,latency,DNS,IPv6",
+    "description": "Bring your own nodes or HTTPS subscription. Compare connection latency, organize favorites and preview domain routing in Rule Lab before you connect. Manage profiles and try local rule previews for free. A one-time in-app purchase unlocks VPN connections. No servers, traffic plan or subscription service included. Direct routes bypass the node. An interrupted tunnel may expose traffic. Read the data disclosure before you start.",
+    "beta": "Read the disclosure, try Rule Lab offline, compare a synthetic subscription update and test purchase restoration. Use only the assigned test device for VPN checks. Report the build, step and error category. Never send a subscription link, network destination or backup.",
+    "privacy": [
+      "NodalRoute does not operate relays. We do not collect, use, sell or disclose your VPN data to third parties. No advertising, tracking or analytics SDKs. No developer account is required to use the app.",
+      "The app keeps profiles, credentials, status and test history on your device for routing and troubleshooting. Keys and delivery secrets use Keychain. The app records your disclosure version locally. Apple handles purchases. StoreKit checks your entitlement locally.",
+      "Your chosen subscription and rule sources receive requests, including your IP and any token in the URL, during manual or enabled automatic checks. Tests and startup may contact your nodes and www.apple.com. Device DNS may resolve node names. Your chosen DNS and relay operators can observe requests they handle. Direct rules and interruptions may expose traffic to your network. Check each provider’s privacy terms.",
+      "Disable scheduled checks in settings. Disconnect, delete profiles and remove the VPN in iOS Settings when finished. Separately delete any exports. Backups contain credentials. Review redacted reports before sharing. Use the support link below for privacy questions without sending configuration or traffic details."
+    ],
+    "support": [
+      "No profile yet? Open Try Rule Lab to simulate a domain rule without connecting. Import only a trusted node or HTTPS subscription. Check compatibility before saving.",
+      "Already purchased? Open One-time unlock and restore with the same Apple Account. If verification fails, retry later. You can still disconnect.",
+      "Connection failed? Check iOS VPN permission, the selected node and the latest update. Keep the last working version. Do not replace another active VPN. Contact support with the app version and error category only."
+    ]
+  },
+  "zh-Hans": {
+    "name": "NodalRoute",
+    "subtitle": "连接前，先看 VPN 规则如何分流",
+    "keywords": "网络,代理,路由,配置,延迟,DNS,IPv6",
+    "description": "导入自备节点或 HTTPS 订阅，比较延迟、收藏节点，在规则实验室预览域名分流。配置管理和本地规则推演免费，一次性内购解锁 VPN 连接。应用不提供服务器、流量套餐或订阅服务。直连规则会绕过节点，隧道中断时流量可能离开隧道。请在使用前阅读数据披露。",
+    "beta": "阅读披露，离线试用规则实验室，使用合成订阅检查更新差异，测试恢复购买。仅用指定测试机验证 VPN。反馈仅提供版本、步骤和错误类别，请勿发送订阅、真实目标或备份。",
+    "privacy": [
+      "NodalRoute 不运营中继服务器。我们不收集、不使用、不出售您的 VPN 数据，也不向第三方披露这些数据。应用不含广告、追踪或分析 SDK，无需注册 NodalRoute 账号。",
+      "配置、凭据、状态及测速历史保存在设备上，用于路由和排障。密钥与交付凭据使用钥匙串。设备本地记录已阅读的披露版本。Apple 处理支付，应用通过 StoreKit 在设备上核验权益。",
+      "手动更新或启用自动检查后，所选订阅及规则源会收到请求，包括 IP 和链接中的令牌。测试及启动可能访问节点和 www.apple.com。系统 DNS 可能解析节点地址。您选择的 DNS 和节点服务商可以看到其处理的请求。直连及隧道中断时，网络运营方可能观察到流量。请核对各服务商政策。",
+      "可在设置中关闭自动检查。停止使用时先断开连接，再删除配置，在 iOS 设置中移除 VPN。另行删除已导出的文件。备份包含凭据，分享前请检查脱敏报告。如有隐私问题，请使用下方支持渠道，勿提交配置或流量信息。"
+    ],
+    "support": [
+      "没有配置也能试用规则实验室，无需联网即可推演域名规则。只导入可信节点或 HTTPS 订阅，保存前查看兼容性。",
+      "已购买请在一次性解锁页使用同一 Apple 账户恢复购买。若核验失败可稍后重试，仍可断开现有连接。",
+      "连接失败时，检查 iOS 授权、选中节点和最近更新，保留上次可用版本。请勿替换其他正在使用的 VPN。联系支持只需提供版本和错误类别。"
+    ]
+  }
+}

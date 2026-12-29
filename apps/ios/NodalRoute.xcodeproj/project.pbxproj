@@ -1,0 +1,1041 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 54;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		0948AB988729BE96C6BED191 /* MemorySample.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8CC69F8607332F96BA7C43FE /* MemorySample.swift */; };
+		0B6334BF01E1C8A9F2E4B518 /* SessionDiagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = CAA9A03770AFAF1834DE5C32 /* SessionDiagnostics.swift */; };
+		0D6A91E5F8C53D86113B801C /* NodeCompiler.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6039286E943B4C42AF82B48F /* NodeCompiler.swift */; };
+		1275DB36E0BE49099B507A6F /* PolicyEditors.swift in Sources */ = {isa = PBXBuildFile; fileRef = CFFBEC191298035088F461AD /* PolicyEditors.swift */; };
+		229836F5BDA09B4FC8DC40A2 /* ConfigDelivery.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70DE262141C9969A06672C00 /* ConfigDelivery.swift */; };
+		23E503343B2A6AE58C2BDD18 /* PacketTunnel.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 0D0681BADA707735FC3E7E2D /* PacketTunnel.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		2884CC196BFB2A7B6A12988F /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = AFFF8BAB637ADCBEC8DBA696 /* PrivacyInfo.xcprivacy */; };
+		2D04B421277B0585D5A1FF20 /* DeviceProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = E22657260C3774D1BE9918EA /* DeviceProbe.swift */; };
+		31DB8737D02111843CD9C147 /* ConfigDelivery.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70DE262141C9969A06672C00 /* ConfigDelivery.swift */; };
+		334AB13AE22AAAFB208A109F /* SubscriptionViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 213F12B900ADA940E1F2FE74 /* SubscriptionViews.swift */; };
+		3571367442D7DBDAA8BB66D5 /* PacketFlow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 665AB652E94CD9311BCBD085 /* PacketFlow.swift */; };
+		3897A0ED00AF93FEBC247971 /* BackupView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4A4E252864345C2E7F5F740A /* BackupView.swift */; };
+		46C8A52DD722C5B20E0FD512 /* PrivacyFlowTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B77B4DC88278E100B10233A8 /* PrivacyFlowTests.swift */; };
+		48F61A8C470D4B9AE4EF5F64 /* VPNPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC5A038EBB520E44B0CE614F /* VPNPanel.swift */; };
+		4ABB054EAA752889F1EBCA46 /* VPNController.swift in Sources */ = {isa = PBXBuildFile; fileRef = E88DCDE897C7067FB73AE11E /* VPNController.swift */; };
+		4B77646A12F052418F1C24A1 /* Subscription.swift in Sources */ = {isa = PBXBuildFile; fileRef = A221CEBBA8E4194226EAABAE /* Subscription.swift */; };
+		4F61AB524A73D91C22EEDDAF /* PurchaseAccess.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D469003D2195DA625E37243 /* PurchaseAccess.swift */; };
+		5209BB532F443E86AD2FB8D3 /* StabilityTrial.swift in Sources */ = {isa = PBXBuildFile; fileRef = 727741DA8ACB51BE0C19565F /* StabilityTrial.swift */; };
+		5D87B4C756CB5797AB26E522 /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = 9B917C1A745C383C7037FC97 /* InfoPlist.strings */; };
+		63355179C05F63FEF0CF1EBE /* PurchaseTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5878FD19385FA077BB3594B3 /* PurchaseTests.swift */; };
+		6839B34E4A856F0C0B6AF1E7 /* ProfileBackup.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8EBD3362E04850A56F6DD8EF /* ProfileBackup.swift */; };
+		69F2FFC6FEB93FA26EA03565 /* ProbeSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F2561DCE42AC5BE425C42C1 /* ProbeSupport.swift */; };
+		6F2896FF53B32B07D26EB934 /* TunnelHealth.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9895C74AD9136CC77CCA9DE /* TunnelHealth.swift */; };
+		79FA58FD763B8196B64FCC48 /* NodeImportSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = BDFA28DFBDE13D54328A710A /* NodeImportSection.swift */; };
+		7E8E2543F253E86F3CE2D500 /* PacketTunnelProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 60E0B738ED6B45A72542B6C2 /* PacketTunnelProvider.swift */; };
+		80AD907239A2467A17E9938E /* SystemVPN.swift in Sources */ = {isa = PBXBuildFile; fileRef = 27CDF73A77FD893AB3709F67 /* SystemVPN.swift */; };
+		81CA40268F166F92F9C995A9 /* Route.icon in Resources */ = {isa = PBXBuildFile; fileRef = 5B6F5D92637D227FBC203BC3 /* Route.icon */; };
+		86E8460A813C7FDA053C94FE /* NodalRouteApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4534D1CA055EA5E1D8305592 /* NodalRouteApp.swift */; };
+		88112EB7CACA204FF7174C0D /* ProfileStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B907DE8BE5F3468928FB006F /* ProfileStore.swift */; };
+		8D230F9C6CAB129B579F5BCB /* PurchaseAccess.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D469003D2195DA625E37243 /* PurchaseAccess.swift */; };
+		8EA7C0902F9485D2173370AC /* ConnectionState.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC8ACC8052CC785FE954EB9F /* ConnectionState.swift */; };
+		9673B22D19D882B8E0E8F866 /* SubscriptionManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 637988558CA4848C42FC76AA /* SubscriptionManager.swift */; };
+		9EC39786A793475D5556C6BD /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = B0937FCF78287E9F0EB02719 /* PrivacyInfo.xcprivacy */; };
+		A15F495BD73167F4B83484E0 /* LocalProfileView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 965BA04192553E7965E1883E /* LocalProfileView.swift */; };
+		A2718060B5ED2993F6732E4A /* StoreViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = D53E2EBE9CF46D3EBF084BC4 /* StoreViews.swift */; };
+		BBB0E8294766CA4E909CDA21 /* icon.png in Resources */ = {isa = PBXBuildFile; fileRef = C865AA6EF40BE558BDB73F19 /* icon.png */; };
+		BEA63FCCCB0D6619EFA6C94D /* TunnelHealth.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9895C74AD9136CC77CCA9DE /* TunnelHealth.swift */; };
+		C70554E1A444EC9353490F71 /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = E2ACA7EEE8E713B9CF039BEB /* Localizable.strings */; };
+		D2009A9227DE6B8D75AAC600 /* ProductViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE855BE0B9E7A0350C55A362 /* ProductViews.swift */; };
+		D2C791EB0ECF7A2894C2510C /* ProbeSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F2561DCE42AC5BE425C42C1 /* ProbeSupport.swift */; };
+		D5E4BD479104E7460338856B /* RoutingViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = B22A453FD1E06361AF2F4FBF /* RoutingViews.swift */; };
+		DDADD89EBDE1AFD77ACD76B8 /* RoutePolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0448264DF1891D61CB27C76D /* RoutePolicy.swift */; };
+		E11C6892FDC31EA9276EE8A0 /* PacketFlow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 665AB652E94CD9311BCBD085 /* PacketFlow.swift */; };
+		F5D51AA4A92E4DE1A0897AC2 /* KernelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F906668330921768DD77C16 /* KernelTests.swift */; };
+		F8EF052757DCD9C263583D3F /* MemorySample.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8CC69F8607332F96BA7C43FE /* MemorySample.swift */; };
+		FE180D60D1B2CCB9F4CD2DB8 /* Unlock.storekit in Resources */ = {isa = PBXBuildFile; fileRef = F61D72C7D9646365E4BE0695 /* Unlock.storekit */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		1E3E74B7DFB8C339A6B56196 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 3A69CE66D57DD944EDB15F60 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 9D191BF952A809298AFE35C2;
+			remoteInfo = NodalRoute;
+		};
+		ECCFB4049227C0D54F92333F /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 3A69CE66D57DD944EDB15F60 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = E58C4044BB4D5417F1DD72D0;
+			remoteInfo = PacketTunnel;
+		};
+		FA5B01E3598EF8A834A61B50 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 3A69CE66D57DD944EDB15F60 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 9D191BF952A809298AFE35C2;
+			remoteInfo = NodalRoute;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		333A83BA5CB5B43C7EF79798 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				23E503343B2A6AE58C2BDD18 /* PacketTunnel.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		0448264DF1891D61CB27C76D /* RoutePolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RoutePolicy.swift; sourceTree = "<group>"; };
+		0D0681BADA707735FC3E7E2D /* PacketTunnel.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = PacketTunnel.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		213F12B900ADA940E1F2FE74 /* SubscriptionViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubscriptionViews.swift; sourceTree = "<group>"; };
+		27CDF73A77FD893AB3709F67 /* SystemVPN.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemVPN.swift; sourceTree = "<group>"; };
+		2F906668330921768DD77C16 /* KernelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KernelTests.swift; sourceTree = "<group>"; };
+		4534D1CA055EA5E1D8305592 /* NodalRouteApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NodalRouteApp.swift; sourceTree = "<group>"; };
+		4A4E252864345C2E7F5F740A /* BackupView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackupView.swift; sourceTree = "<group>"; };
+		4D469003D2195DA625E37243 /* PurchaseAccess.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PurchaseAccess.swift; sourceTree = "<group>"; };
+		4F2561DCE42AC5BE425C42C1 /* ProbeSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ProbeSupport.swift; path = ../../scripts/ios/m0/ProbeSupport.swift; sourceTree = "<group>"; };
+		57785C1EB4855EDD9A3C2669 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
+		5878FD19385FA077BB3594B3 /* PurchaseTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PurchaseTests.swift; sourceTree = "<group>"; };
+		5B6F5D92637D227FBC203BC3 /* Route.icon */ = {isa = PBXFileReference; path = Route.icon; sourceTree = "<group>"; };
+		5D075100E33E1F0F79E76067 /* Bridge.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Bridge.h; sourceTree = "<group>"; };
+		6039286E943B4C42AF82B48F /* NodeCompiler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NodeCompiler.swift; sourceTree = "<group>"; };
+		60E0B738ED6B45A72542B6C2 /* PacketTunnelProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PacketTunnelProvider.swift; sourceTree = "<group>"; };
+		637988558CA4848C42FC76AA /* SubscriptionManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubscriptionManager.swift; sourceTree = "<group>"; };
+		665AB652E94CD9311BCBD085 /* PacketFlow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = PacketFlow.swift; path = ../../scripts/ios/m0/PacketFlow.swift; sourceTree = "<group>"; };
+		66AE6FD7FCB8887D3212B105 /* StoreUI.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = StoreUI.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		70DE262141C9969A06672C00 /* ConfigDelivery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfigDelivery.swift; sourceTree = "<group>"; };
+		727741DA8ACB51BE0C19565F /* StabilityTrial.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StabilityTrial.swift; sourceTree = "<group>"; };
+		771CAD6CCB8EDBCDDB1E6E19 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		7EABA6770BCBAE68E081B67D /* NodalRoute.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = NodalRoute.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		80BB69F5FDEC3ADE89473C74 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		850146410E19BF32253F80A4 /* StoreChecks.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = StoreChecks.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		8CC69F8607332F96BA7C43FE /* MemorySample.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = MemorySample.swift; path = ../../scripts/ios/m0/MemorySample.swift; sourceTree = "<group>"; };
+		8DF25E2ADC23B0EA8064E98E /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/Localizable.strings; sourceTree = "<group>"; };
+		8EBD3362E04850A56F6DD8EF /* ProfileBackup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileBackup.swift; sourceTree = "<group>"; };
+		965BA04192553E7965E1883E /* LocalProfileView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalProfileView.swift; sourceTree = "<group>"; };
+		A221CEBBA8E4194226EAABAE /* Subscription.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Subscription.swift; sourceTree = "<group>"; };
+		AF53D63F99DA62529ED15F5A /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		AFFF8BAB637ADCBEC8DBA696 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		B0937FCF78287E9F0EB02719 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		B0DC949307AE257E546BCD97 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/Localizable.strings"; sourceTree = "<group>"; };
+		B22A453FD1E06361AF2F4FBF /* RoutingViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RoutingViews.swift; sourceTree = "<group>"; };
+		B77B4DC88278E100B10233A8 /* PrivacyFlowTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrivacyFlowTests.swift; sourceTree = "<group>"; };
+		B907DE8BE5F3468928FB006F /* ProfileStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileStore.swift; sourceTree = "<group>"; };
+		BDFA28DFBDE13D54328A710A /* NodeImportSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NodeImportSection.swift; sourceTree = "<group>"; };
+		C865AA6EF40BE558BDB73F19 /* icon.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; name = icon.png; path = "../desktop/src-tauri/icons/icon.png"; sourceTree = "<group>"; };
+		CAA9A03770AFAF1834DE5C32 /* SessionDiagnostics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionDiagnostics.swift; sourceTree = "<group>"; };
+		CFFBEC191298035088F461AD /* PolicyEditors.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PolicyEditors.swift; sourceTree = "<group>"; };
+		D53E2EBE9CF46D3EBF084BC4 /* StoreViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StoreViews.swift; sourceTree = "<group>"; };
+		DC5A038EBB520E44B0CE614F /* VPNPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VPNPanel.swift; sourceTree = "<group>"; };
+		E22657260C3774D1BE9918EA /* DeviceProbe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceProbe.swift; sourceTree = "<group>"; };
+		E88DCDE897C7067FB73AE11E /* VPNController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VPNController.swift; sourceTree = "<group>"; };
+		E9895C74AD9136CC77CCA9DE /* TunnelHealth.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnelHealth.swift; sourceTree = "<group>"; };
+		EC8ACC8052CC785FE954EB9F /* ConnectionState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectionState.swift; sourceTree = "<group>"; };
+		F61D72C7D9646365E4BE0695 /* Unlock.storekit */ = {isa = PBXFileReference; path = Unlock.storekit; sourceTree = "<group>"; };
+		FE855BE0B9E7A0350C55A362 /* ProductViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProductViews.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		01747E79A7D349A050B1E11C /* Shared */ = {
+			isa = PBXGroup;
+			children = (
+				70DE262141C9969A06672C00 /* ConfigDelivery.swift */,
+				E9895C74AD9136CC77CCA9DE /* TunnelHealth.swift */,
+			);
+			path = Shared;
+			sourceTree = "<group>";
+		};
+		54804FA68B72F8AB4909E4A2 /* StoreUI */ = {
+			isa = PBXGroup;
+			children = (
+				B77B4DC88278E100B10233A8 /* PrivacyFlowTests.swift */,
+			);
+			path = StoreUI;
+			sourceTree = "<group>";
+		};
+		61F227609CD58AF33224C91A /* Branding */ = {
+			isa = PBXGroup;
+			children = (
+				C865AA6EF40BE558BDB73F19 /* icon.png */,
+			);
+			name = Branding;
+			sourceTree = "<group>";
+		};
+		713A2B08D01AE97A07E64794 /* StoreChecks */ = {
+			isa = PBXGroup;
+			children = (
+				2F906668330921768DD77C16 /* KernelTests.swift */,
+				5878FD19385FA077BB3594B3 /* PurchaseTests.swift */,
+			);
+			path = StoreChecks;
+			sourceTree = "<group>";
+		};
+		960F447F884FDBB147301EFD = {
+			isa = PBXGroup;
+			children = (
+				61F227609CD58AF33224C91A /* Branding */,
+				C51FEF8DDE1B3832678F2F79 /* M0 */,
+				A85D6CC492A2499C540E8EA2 /* NodalRouteApp */,
+				A2E195AFC8E8655F9DCB5647 /* PacketTunnel */,
+				01747E79A7D349A050B1E11C /* Shared */,
+				713A2B08D01AE97A07E64794 /* StoreChecks */,
+				A9F87B5989A9DCD909D44046 /* StoreResources */,
+				54804FA68B72F8AB4909E4A2 /* StoreUI */,
+				EB78257695D02F4B7A086D60 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		A2E195AFC8E8655F9DCB5647 /* PacketTunnel */ = {
+			isa = PBXGroup;
+			children = (
+				80BB69F5FDEC3ADE89473C74 /* Info.plist */,
+				60E0B738ED6B45A72542B6C2 /* PacketTunnelProvider.swift */,
+				B0937FCF78287E9F0EB02719 /* PrivacyInfo.xcprivacy */,
+			);
+			path = PacketTunnel;
+			sourceTree = "<group>";
+		};
+		A85D6CC492A2499C540E8EA2 /* NodalRouteApp */ = {
+			isa = PBXGroup;
+			children = (
+				4A4E252864345C2E7F5F740A /* BackupView.swift */,
+				5D075100E33E1F0F79E76067 /* Bridge.h */,
+				EC8ACC8052CC785FE954EB9F /* ConnectionState.swift */,
+				E22657260C3774D1BE9918EA /* DeviceProbe.swift */,
+				771CAD6CCB8EDBCDDB1E6E19 /* Info.plist */,
+				9B917C1A745C383C7037FC97 /* InfoPlist.strings */,
+				E2ACA7EEE8E713B9CF039BEB /* Localizable.strings */,
+				965BA04192553E7965E1883E /* LocalProfileView.swift */,
+				4534D1CA055EA5E1D8305592 /* NodalRouteApp.swift */,
+				6039286E943B4C42AF82B48F /* NodeCompiler.swift */,
+				BDFA28DFBDE13D54328A710A /* NodeImportSection.swift */,
+				CFFBEC191298035088F461AD /* PolicyEditors.swift */,
+				AFFF8BAB637ADCBEC8DBA696 /* PrivacyInfo.xcprivacy */,
+				FE855BE0B9E7A0350C55A362 /* ProductViews.swift */,
+				8EBD3362E04850A56F6DD8EF /* ProfileBackup.swift */,
+				B907DE8BE5F3468928FB006F /* ProfileStore.swift */,
+				4D469003D2195DA625E37243 /* PurchaseAccess.swift */,
+				0448264DF1891D61CB27C76D /* RoutePolicy.swift */,
+				B22A453FD1E06361AF2F4FBF /* RoutingViews.swift */,
+				CAA9A03770AFAF1834DE5C32 /* SessionDiagnostics.swift */,
+				727741DA8ACB51BE0C19565F /* StabilityTrial.swift */,
+				D53E2EBE9CF46D3EBF084BC4 /* StoreViews.swift */,
+				A221CEBBA8E4194226EAABAE /* Subscription.swift */,
+				637988558CA4848C42FC76AA /* SubscriptionManager.swift */,
+				213F12B900ADA940E1F2FE74 /* SubscriptionViews.swift */,
+				27CDF73A77FD893AB3709F67 /* SystemVPN.swift */,
+				E88DCDE897C7067FB73AE11E /* VPNController.swift */,
+				DC5A038EBB520E44B0CE614F /* VPNPanel.swift */,
+			);
+			path = NodalRouteApp;
+			sourceTree = "<group>";
+		};
+		A9F87B5989A9DCD909D44046 /* StoreResources */ = {
+			isa = PBXGroup;
+			children = (
+				5B6F5D92637D227FBC203BC3 /* Route.icon */,
+				F61D72C7D9646365E4BE0695 /* Unlock.storekit */,
+			);
+			path = StoreResources;
+			sourceTree = "<group>";
+		};
+		C51FEF8DDE1B3832678F2F79 /* M0 */ = {
+			isa = PBXGroup;
+			children = (
+				8CC69F8607332F96BA7C43FE /* MemorySample.swift */,
+				665AB652E94CD9311BCBD085 /* PacketFlow.swift */,
+				4F2561DCE42AC5BE425C42C1 /* ProbeSupport.swift */,
+			);
+			name = M0;
+			sourceTree = "<group>";
+		};
+		EB78257695D02F4B7A086D60 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				7EABA6770BCBAE68E081B67D /* NodalRoute.app */,
+				0D0681BADA707735FC3E7E2D /* PacketTunnel.appex */,
+				850146410E19BF32253F80A4 /* StoreChecks.xctest */,
+				66AE6FD7FCB8887D3212B105 /* StoreUI.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		0A6E1AE69DD9651DF212A220 /* StoreUI */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 0C475A25794F8EEED8F2AB3C /* Build configuration list for PBXNativeTarget "StoreUI" */;
+			buildPhases = (
+				FB12675127947F8E8D05E766 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				0EF871804FB9C821F2A63C1B /* PBXTargetDependency */,
+			);
+			name = StoreUI;
+			packageProductDependencies = (
+			);
+			productName = StoreUI;
+			productReference = 66AE6FD7FCB8887D3212B105 /* StoreUI.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+		64AB912E8404299667AC2745 /* StoreChecks */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 7C0B82ACF82A234F88926FFD /* Build configuration list for PBXNativeTarget "StoreChecks" */;
+			buildPhases = (
+				DDC8946B3977481E517C5F52 /* Sources */,
+				6F1B3C4CF1B0B21CB643EB23 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				D3AF4527C063C7CB5BE8E13D /* PBXTargetDependency */,
+			);
+			name = StoreChecks;
+			packageProductDependencies = (
+			);
+			productName = StoreChecks;
+			productReference = 850146410E19BF32253F80A4 /* StoreChecks.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		9D191BF952A809298AFE35C2 /* NodalRoute */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 7ADA376CA9677881E4F48646 /* Build configuration list for PBXNativeTarget "NodalRoute" */;
+			buildPhases = (
+				5FC4D765C985652052C223DA /* Sources */,
+				72EAC2E7643392B5409A854C /* Resources */,
+				333A83BA5CB5B43C7EF79798 /* Embed Foundation Extensions */,
+				D95D51BDB874211D2C3B6FE8 /* Include store notices */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				38918DB68CF783E0FD839B4D /* PBXTargetDependency */,
+			);
+			name = NodalRoute;
+			packageProductDependencies = (
+			);
+			productName = NodalRoute;
+			productReference = 7EABA6770BCBAE68E081B67D /* NodalRoute.app */;
+			productType = "com.apple.product-type.application";
+		};
+		E58C4044BB4D5417F1DD72D0 /* PacketTunnel */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 82BF54EB1CF1D11CEA531163 /* Build configuration list for PBXNativeTarget "PacketTunnel" */;
+			buildPhases = (
+				4E1EBEAA492C1882983AFE4D /* Sources */,
+				576198C26BCBEF4E912380CF /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = PacketTunnel;
+			packageProductDependencies = (
+			);
+			productName = PacketTunnel;
+			productReference = 0D0681BADA707735FC3E7E2D /* PacketTunnel.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		3A69CE66D57DD944EDB15F60 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1430;
+				TargetAttributes = {
+					0A6E1AE69DD9651DF212A220 = {
+						TestTargetID = 9D191BF952A809298AFE35C2;
+					};
+				};
+			};
+			buildConfigurationList = DEB4D322DD827D776D4FCEBB /* Build configuration list for PBXProject "NodalRoute" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+				"zh-Hans",
+			);
+			mainGroup = 960F447F884FDBB147301EFD;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 54;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				9D191BF952A809298AFE35C2 /* NodalRoute */,
+				E58C4044BB4D5417F1DD72D0 /* PacketTunnel */,
+				64AB912E8404299667AC2745 /* StoreChecks */,
+				0A6E1AE69DD9651DF212A220 /* StoreUI */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		576198C26BCBEF4E912380CF /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				9EC39786A793475D5556C6BD /* PrivacyInfo.xcprivacy in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		6F1B3C4CF1B0B21CB643EB23 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				FE180D60D1B2CCB9F4CD2DB8 /* Unlock.storekit in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		72EAC2E7643392B5409A854C /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				5D87B4C756CB5797AB26E522 /* InfoPlist.strings in Resources */,
+				C70554E1A444EC9353490F71 /* Localizable.strings in Resources */,
+				2884CC196BFB2A7B6A12988F /* PrivacyInfo.xcprivacy in Resources */,
+				81CA40268F166F92F9C995A9 /* Route.icon in Resources */,
+				BBB0E8294766CA4E909CDA21 /* icon.png in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		D95D51BDB874211D2C3B6FE8 /* Include store notices */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Include store notices";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\nif [ \"$CONFIGURATION\" = Store ]; then\n  source=\"$NR_NOTICE_DIR/ThirdPartyNotices.txt\"\n  test -s \"$source\" || { echo \"Run experiments/ios-kernel/mobile.py before building Store\"; exit 1; }\n  cp \"$source\" \"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/ThirdPartyNotices.txt\"\n  if [ \"$NR_XRAY\" = YES ]; then\n    test -s \"$NR_NOTICE_DIR/Xray-MPL.zip\"\n    cp \"$NR_NOTICE_DIR/Xray-MPL.zip\" \"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/Xray-MPL.zip\"\n  else\n    rm -f \"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/Xray-MPL.zip\"\n  fi\n  cp \"$NR_NOTICE_DIR/SourceOffer.txt\" \"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/SourceOffer.txt\"\nfi\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		4E1EBEAA492C1882983AFE4D /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				229836F5BDA09B4FC8DC40A2 /* ConfigDelivery.swift in Sources */,
+				F8EF052757DCD9C263583D3F /* MemorySample.swift in Sources */,
+				3571367442D7DBDAA8BB66D5 /* PacketFlow.swift in Sources */,
+				7E8E2543F253E86F3CE2D500 /* PacketTunnelProvider.swift in Sources */,
+				69F2FFC6FEB93FA26EA03565 /* ProbeSupport.swift in Sources */,
+				BEA63FCCCB0D6619EFA6C94D /* TunnelHealth.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		5FC4D765C985652052C223DA /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				3897A0ED00AF93FEBC247971 /* BackupView.swift in Sources */,
+				31DB8737D02111843CD9C147 /* ConfigDelivery.swift in Sources */,
+				8EA7C0902F9485D2173370AC /* ConnectionState.swift in Sources */,
+				2D04B421277B0585D5A1FF20 /* DeviceProbe.swift in Sources */,
+				A15F495BD73167F4B83484E0 /* LocalProfileView.swift in Sources */,
+				0948AB988729BE96C6BED191 /* MemorySample.swift in Sources */,
+				86E8460A813C7FDA053C94FE /* NodalRouteApp.swift in Sources */,
+				0D6A91E5F8C53D86113B801C /* NodeCompiler.swift in Sources */,
+				79FA58FD763B8196B64FCC48 /* NodeImportSection.swift in Sources */,
+				E11C6892FDC31EA9276EE8A0 /* PacketFlow.swift in Sources */,
+				1275DB36E0BE49099B507A6F /* PolicyEditors.swift in Sources */,
+				D2C791EB0ECF7A2894C2510C /* ProbeSupport.swift in Sources */,
+				D2009A9227DE6B8D75AAC600 /* ProductViews.swift in Sources */,
+				6839B34E4A856F0C0B6AF1E7 /* ProfileBackup.swift in Sources */,
+				88112EB7CACA204FF7174C0D /* ProfileStore.swift in Sources */,
+				4F61AB524A73D91C22EEDDAF /* PurchaseAccess.swift in Sources */,
+				DDADD89EBDE1AFD77ACD76B8 /* RoutePolicy.swift in Sources */,
+				D5E4BD479104E7460338856B /* RoutingViews.swift in Sources */,
+				0B6334BF01E1C8A9F2E4B518 /* SessionDiagnostics.swift in Sources */,
+				5209BB532F443E86AD2FB8D3 /* StabilityTrial.swift in Sources */,
+				A2718060B5ED2993F6732E4A /* StoreViews.swift in Sources */,
+				4B77646A12F052418F1C24A1 /* Subscription.swift in Sources */,
+				9673B22D19D882B8E0E8F866 /* SubscriptionManager.swift in Sources */,
+				334AB13AE22AAAFB208A109F /* SubscriptionViews.swift in Sources */,
+				80AD907239A2467A17E9938E /* SystemVPN.swift in Sources */,
+				6F2896FF53B32B07D26EB934 /* TunnelHealth.swift in Sources */,
+				4ABB054EAA752889F1EBCA46 /* VPNController.swift in Sources */,
+				48F61A8C470D4B9AE4EF5F64 /* VPNPanel.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		DDC8946B3977481E517C5F52 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F5D51AA4A92E4DE1A0897AC2 /* KernelTests.swift in Sources */,
+				8D230F9C6CAB129B579F5BCB /* PurchaseAccess.swift in Sources */,
+				63355179C05F63FEF0CF1EBE /* PurchaseTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		FB12675127947F8E8D05E766 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				46C8A52DD722C5B20E0FD512 /* PrivacyFlowTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		0EF871804FB9C821F2A63C1B /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 9D191BF952A809298AFE35C2 /* NodalRoute */;
+			targetProxy = FA5B01E3598EF8A834A61B50 /* PBXContainerItemProxy */;
+		};
+		38918DB68CF783E0FD839B4D /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = E58C4044BB4D5417F1DD72D0 /* PacketTunnel */;
+			targetProxy = ECCFB4049227C0D54F92333F /* PBXContainerItemProxy */;
+		};
+		D3AF4527C063C7CB5BE8E13D /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 9D191BF952A809298AFE35C2 /* NodalRoute */;
+			targetProxy = 1E3E74B7DFB8C339A6B56196 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin PBXVariantGroup section */
+		9B917C1A745C383C7037FC97 /* InfoPlist.strings */ = {
+			isa = PBXVariantGroup;
+			children = (
+				AF53D63F99DA62529ED15F5A /* en */,
+				57785C1EB4855EDD9A3C2669 /* zh-Hans */,
+			);
+			name = InfoPlist.strings;
+			sourceTree = "<group>";
+		};
+		E2ACA7EEE8E713B9CF039BEB /* Localizable.strings */ = {
+			isa = PBXVariantGroup;
+			children = (
+				8DF25E2ADC23B0EA8064E98E /* en */,
+				B0DC949307AE257E546BCD97 /* zh-Hans */,
+			);
+			name = Localizable.strings;
+			sourceTree = "<group>";
+		};
+/* End PBXVariantGroup section */
+
+/* Begin XCBuildConfiguration section */
+		0E88698F70FB31AB7BAEFF79 /* Store */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.claycosmos.nodalroute.ios.StoreChecks;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/NodalRoute.app/NodalRoute";
+			};
+			name = Store;
+		};
+		1F12EAFFCFBBA02DC2A193E0 /* Store */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = Route;
+				CODE_SIGN_ENTITLEMENTS = NodalRoute.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				ENABLE_TESTABILITY = NO;
+				HEADER_SEARCH_PATHS = "$(inherited) \"$(NR_MOBILE_DIR)\"";
+				INFOPLIST_FILE = NodalRouteApp/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				OTHER_LDFLAGS = "$(inherited) -lnr_ios";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(NR_APP_ID)";
+				SDKROOT = iphoneos;
+				SWIFT_OBJC_BRIDGING_HEADER = NodalRouteApp/Bridge.h;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Store;
+		};
+		41EAB597D66309AD171D21D6 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEAD_CODE_STRIPPING = YES;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_DEBUG_DYLIB = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LIBRARY_SEARCH_PATHS = "$(inherited) \"$(NR_MOBILE_DIR)\"";
+				MARKETING_VERSION = 0.1.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				NR_APP_ID = com.claycosmos.nodalroute.ios.m0;
+				NR_DELIVERY = com.claycosmos.nodalroute.ios.delivery;
+				NR_MOBILE_DIR = "$(SRCROOT)/../../target/ios-local-dev/$(PLATFORM_NAME)";
+				NR_NOTICE_DIR = "$(SRCROOT)/../../target/ios-xray-mobile";
+				NR_XRAY = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				OTHER_LDFLAGS = "$(inherited) -lNRMobile -framework Security -framework SystemConfiguration -lresolv";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) DEBUG NR_XRAY_$(NR_XRAY)";
+				SWIFT_OBJC_BRIDGING_HEADER = "$(NR_MOBILE_DIR)/NRMobile.h";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		4CF2EB43BBFD8B2A98770710 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = Route;
+				CODE_SIGN_ENTITLEMENTS = NodalRoute.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				ENABLE_TESTABILITY = NO;
+				HEADER_SEARCH_PATHS = "$(inherited) \"$(NR_MOBILE_DIR)\"";
+				INFOPLIST_FILE = NodalRouteApp/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				OTHER_LDFLAGS = "$(inherited) -lnr_ios";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(NR_APP_ID)";
+				SDKROOT = iphoneos;
+				SWIFT_OBJC_BRIDGING_HEADER = NodalRouteApp/Bridge.h;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+		6CD2663DD4BC51843A1EE322 /* Store */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.claycosmos.nodalroute.ios.StoreUI;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = NodalRoute;
+			};
+			name = Store;
+		};
+		7172B8302A068FA8B9FA4003 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.claycosmos.nodalroute.ios.StoreChecks;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/NodalRoute.app/NodalRoute";
+			};
+			name = Release;
+		};
+		71B723C153634DC06A946EC9 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEAD_CODE_STRIPPING = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_DEBUG_DYLIB = NO;
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LIBRARY_SEARCH_PATHS = "$(inherited) \"$(NR_MOBILE_DIR)\"";
+				MARKETING_VERSION = 0.1.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				NR_APP_ID = com.claycosmos.nodalroute.ios.m0;
+				NR_DELIVERY = com.claycosmos.nodalroute.ios.delivery;
+				NR_MOBILE_DIR = "$(SRCROOT)/../../target/ios-xray-mobile/$(PLATFORM_NAME)";
+				NR_NOTICE_DIR = "$(SRCROOT)/../../target/ios-xray-mobile";
+				NR_XRAY = YES;
+				OTHER_LDFLAGS = "$(inherited) -lNRMobile -framework Security -framework SystemConfiguration -lresolv";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) NR_XRAY_$(NR_XRAY)";
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OBJC_BRIDGING_HEADER = "$(NR_MOBILE_DIR)/NRMobile.h";
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+		8F09DD661E667999D00AF947 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = Route;
+				CODE_SIGN_ENTITLEMENTS = NodalRoute.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				ENABLE_TESTABILITY = NO;
+				HEADER_SEARCH_PATHS = "$(inherited) \"$(NR_MOBILE_DIR)\"";
+				INFOPLIST_FILE = NodalRouteApp/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				OTHER_LDFLAGS = "$(inherited) -lnr_ios";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(NR_APP_ID)";
+				SDKROOT = iphoneos;
+				SWIFT_OBJC_BRIDGING_HEADER = NodalRouteApp/Bridge.h;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		AA949E61C4C821710318B2F5 /* Store */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = PacketTunnel.entitlements;
+				INFOPLIST_FILE = PacketTunnel/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(NR_APP_ID).PacketTunnel";
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Store;
+		};
+		C7D2814B05B01982F6FDD944 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = PacketTunnel.entitlements;
+				INFOPLIST_FILE = PacketTunnel/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(NR_APP_ID).PacketTunnel";
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		CA9E17715BB8787E6B67F046 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.claycosmos.nodalroute.ios.StoreChecks;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/NodalRoute.app/NodalRoute";
+			};
+			name = Debug;
+		};
+		D5E1EB47A25DFCA60D38071E /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = PacketTunnel.entitlements;
+				INFOPLIST_FILE = PacketTunnel/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(NR_APP_ID).PacketTunnel";
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+		D923A71E6AD7296488170B4D /* Store */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEAD_CODE_STRIPPING = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_DEBUG_DYLIB = NO;
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LIBRARY_SEARCH_PATHS = "$(inherited) \"$(NR_MOBILE_DIR)\"";
+				MARKETING_VERSION = 0.1.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				NR_APP_ID = com.claycosmos.nodalroute.ios;
+				NR_DELIVERY = com.claycosmos.nodalroute.ios.store.delivery;
+				NR_MOBILE_DIR = "$(SRCROOT)/../../target/ios-xray-mobile/$(PLATFORM_NAME)";
+				NR_NOTICE_DIR = "$(SRCROOT)/../../target/ios-xray-mobile";
+				NR_XRAY = YES;
+				OTHER_LDFLAGS = "$(inherited) -lNRMobile -framework Security -framework SystemConfiguration -lresolv";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) NR_STORE NR_XRAY_$(NR_XRAY)";
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OBJC_BRIDGING_HEADER = "$(NR_MOBILE_DIR)/NRMobile.h";
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Store;
+		};
+		E09BA131BEA178C2D4FBD46A /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.claycosmos.nodalroute.ios.StoreUI;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = NodalRoute;
+			};
+			name = Debug;
+		};
+		F14E6B1B6E9DECF50A5481FC /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.claycosmos.nodalroute.ios.StoreUI;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = NodalRoute;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		0C475A25794F8EEED8F2AB3C /* Build configuration list for PBXNativeTarget "StoreUI" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				E09BA131BEA178C2D4FBD46A /* Debug */,
+				F14E6B1B6E9DECF50A5481FC /* Release */,
+				6CD2663DD4BC51843A1EE322 /* Store */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		7ADA376CA9677881E4F48646 /* Build configuration list for PBXNativeTarget "NodalRoute" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				8F09DD661E667999D00AF947 /* Debug */,
+				4CF2EB43BBFD8B2A98770710 /* Release */,
+				1F12EAFFCFBBA02DC2A193E0 /* Store */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		7C0B82ACF82A234F88926FFD /* Build configuration list for PBXNativeTarget "StoreChecks" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				CA9E17715BB8787E6B67F046 /* Debug */,
+				7172B8302A068FA8B9FA4003 /* Release */,
+				0E88698F70FB31AB7BAEFF79 /* Store */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		82BF54EB1CF1D11CEA531163 /* Build configuration list for PBXNativeTarget "PacketTunnel" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C7D2814B05B01982F6FDD944 /* Debug */,
+				D5E1EB47A25DFCA60D38071E /* Release */,
+				AA949E61C4C821710318B2F5 /* Store */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		DEB4D322DD827D776D4FCEBB /* Build configuration list for PBXProject "NodalRoute" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				41EAB597D66309AD171D21D6 /* Debug */,
+				71B723C153634DC06A946EC9 /* Release */,
+				D923A71E6AD7296488170B4D /* Store */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 3A69CE66D57DD944EDB15F60 /* Project object */;
+}

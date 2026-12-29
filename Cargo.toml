@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/core-model",
+    "crates/ios-bridge",
     "crates/singbox-compiler",
     "crates/singbox-manager",
     "crates/macos-net",

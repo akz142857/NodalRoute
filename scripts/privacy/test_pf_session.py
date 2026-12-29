@@ -51,6 +51,7 @@ class Session(unittest.TestCase):
         self.script = self.script.replace('case "$1" in\narm)', r"""
 chown() { :; }
 awake() { if [ -f uptime ]; then cat uptime; else return 1; fi; }
+date() { if [ "$1" = +%s ] && [ -f wall ]; then cat wall; else command date "$@"; fi; }
 stat() { [ "$1" = -f ] && [ "$2" = %m ] && python3 -c 'import os,sys; print(int(os.stat(sys.argv[1]).st_mtime))' "$3"; }
 fingerprint() { if [ -f changed ]; then echo altered; else echo pinned; fi; }
 start_watch() { echo fixture > session/session; }
@@ -190,7 +191,9 @@ arm)""")
 
     def pulse_at(self, drift, uptime, age, up):
         """Set the wall-clock age of the measurement and the awake clock."""
-        now = time.time()
+        # The shell may read the clock in the next second after setting mtime.
+        now = int(time.time())
+        (self.root / "wall").write_text(str(now))
         os.utime(drift, (now - age, now - age))
         uptime.write_text(str(up))
         self.invoke("pulse", iface="fixture")

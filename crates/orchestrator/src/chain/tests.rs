@@ -1303,6 +1303,7 @@ mod controller {
         pub(super) global_fault: Arc<Mutex<&'static str>>,
         pub(super) writes: Arc<Mutex<Vec<String>>>,
     }
+    // Each accepted stream serves exactly one request. Prevent reuse after a reply.
     pub(super) async fn spawn_mock_api(
         addr: String,
         state: MockApi,
@@ -1324,7 +1325,7 @@ mod controller {
                         let mode = state.mode.lock().unwrap().clone();
                         let payload = json!({ "mode": mode }).to_string();
                         let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
                             payload.len(),
                             payload
                         );
@@ -1339,7 +1340,7 @@ mod controller {
                         }
                         let payload = json!({ "proxies": proxies }).to_string();
                         let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
                             payload.len(),
                             payload
                         );
@@ -1367,7 +1368,7 @@ mod controller {
                             };
                             if let Some(status) = response {
                                 let reply =
-                                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+                                    format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
                                 let _ = stream.write_all(reply.as_bytes()).await;
                                 return;
                             }
@@ -1389,16 +1390,16 @@ mod controller {
                         };
                         if updated {
                             let _ = stream
-                                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
                                 .await;
                         } else {
                             let _ = stream
-                                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                                .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
                                 .await;
                         }
                     } else {
                         let _ = stream
-                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                            .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}")
                             .await;
                     }
                 });

@@ -1,0 +1,9 @@
+{
+ "log":{"disabled":true},
+ "inbounds":[{"type":"tun","tag":"m0b","interface_name":"memory0","mtu":1280,
+   "address":["192.0.2.1/30","2001:db8::1/126"],"stack":"gvisor","auto_route":false}],
+ "outbounds":[],
+ "route":{"rules":[{"ip_cidr":["192.0.2.42/32","2001:db8::42/128"],"port":41001,"network":["tcp","udp"],
+   "action":"route","outbound":"probe"},{"ip_cidr":["192.0.2.42/32","2001:db8::42/128"],"port":53,"network":"udp",
+   "action":"route","outbound":"probe"},{"action":"reject"}],"final":"probe"}
+}

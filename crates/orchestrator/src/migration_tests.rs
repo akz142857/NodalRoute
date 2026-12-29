@@ -910,3 +910,26 @@ async fn scheduled_refresh_updates_inactive_subscription_and_usage_only_when_due
         })
         .await;
 }
+
+#[tokio::test]
+async fn mobile_profile_backup_only_appends_without_resetting_settings() {
+    let (_temp, _, app) = setup();
+    let bundle = sync_backup::BackupBundle {
+        version: 2,
+        exported_at: String::new(),
+        settings: json!({"profiles_only":true}),
+        overrides: json!([]),
+        profiles: json!([{"name":"Phone","raw":"ss://aes-128-gcm:synthetic@node.test:443#Phone"}]),
+    };
+    let mut invalid = bundle.clone();
+    invalid.profiles[0]["remote_url"] = json!(SOURCE);
+    assert!(app.restore_bundle(invalid).await.is_err());
+    let mut invalid = bundle.clone();
+    invalid.profiles[0]["raw"] = json!(r#"{"outbounds":[],"route":{}}"#);
+    assert!(app.restore_bundle(invalid).await.is_err());
+    assert!(app.list_profiles().await.is_empty());
+    app.data.write().await.state.settings.auto_update_kernel = false;
+    assert_eq!(app.restore_bundle(bundle).await.unwrap(), (1, 0));
+    assert!(!app.data.read().await.state.settings.auto_update_kernel);
+    assert_eq!(app.list_profiles().await.len(), 1);
+}

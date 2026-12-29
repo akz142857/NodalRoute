@@ -17,6 +17,9 @@ pub use internal_dns::{
     validate_internal_dns,
 };
 pub use managed_dns::validate_dns_settings;
+pub mod ios;
+pub mod ios_policy;
+#[cfg(not(target_os = "ios"))]
 pub mod js_sandbox;
 pub mod override_engine;
 pub mod rule_lab;
@@ -220,7 +223,15 @@ fn compile_for_target(
                 override_engine::apply_layered_patch(&mut doc, &patch)?;
             }
             OverrideKind::JsScript => {
-                doc = js_sandbox::run_js_override(&layer.content, &doc)?;
+                #[cfg(target_os = "ios")]
+                return Err(RouteError::new(
+                    FailureStage::CompileOverride,
+                    "JavaScript overrides are unavailable on iOS",
+                ));
+                #[cfg(not(target_os = "ios"))]
+                {
+                    doc = js_sandbox::run_js_override(&layer.content, &doc)?;
+                }
             }
         }
     }

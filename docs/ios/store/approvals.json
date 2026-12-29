@@ -1,0 +1,28 @@
+{
+  "candidate": "",
+  "organization": "",
+  "privacyURL": "",
+  "supportURL": "",
+  "territories": {},
+  "evidence": {},
+  "distribution": {
+    "route": "",
+    "kitSHA256": "",
+    "mplSHA256": "",
+    "sourceRights": "",
+    "organization": "",
+    "territories": [],
+    "validThrough": "",
+    "combinedWork": "",
+    "appleSigningAndTerms": "",
+    "thirdPartyAudit": "",
+    "brandReview": "",
+    "wholeWorkLicense": "",
+    "sourceDelivery": "",
+    "installationReview": "",
+    "noAdditionalRestrictions": "",
+    "rightsChain": "",
+    "storeAndBetaPermission": "",
+    "modules": {}
+  }
+}

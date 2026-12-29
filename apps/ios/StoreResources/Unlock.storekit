@@ -1,0 +1,19 @@
+{
+  "identifier": "DF8D93D5-21BC-4060-8AB3-905247C99B70",
+  "nonRenewingSubscriptions": [],
+  "products": [{
+    "displayPrice": "4.99",
+    "familyShareable": false,
+    "internalID": "100000001",
+    "localizations": [
+      {"description":"Connect your own nodes with the system VPN.","displayName":"VPN connections","locale":"en_US"},
+      {"description":"使用自己的节点建立系统 VPN 连接。","displayName":"VPN 连接","locale":"zh_Hans"}
+    ],
+    "productID": "com.claycosmos.nodalroute.ios.unlock",
+    "referenceName": "VPN connections",
+    "type": "NonConsumable"
+  }],
+  "settings": {"_locale":"en_US","_storefront":"USA","_failTransactionsEnabled":false},
+  "subscriptionGroups": [],
+  "version": {"major":3,"minor":0}
+}

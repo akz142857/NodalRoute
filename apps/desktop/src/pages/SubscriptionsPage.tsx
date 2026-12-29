@@ -144,8 +144,15 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
   };
 
   // Edit raw source sheet
-  const [editRawTarget, setEditRawTarget] = useState<ProfileMeta | null>(null);
+  const [editRawTarget, setEditRawTarget] = useState<{id: string; name: string; version: string} | null>(null);
   const [rawContent, setRawContent] = useState("");
+  const [rawError, setRawError] = useState("");
+  const [savingRaw, setSavingRaw] = useState(false);
+  const closeRawEditor = () => {
+    setEditRawTarget(null);
+    setRawContent("");
+    setRawError("");
+  };
 
   const handlePasteUrl = async () => {
     try {
@@ -311,9 +318,10 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
         onSelect: async () => {
           const gen = ++rawRequestGen.current;
           try {
-            const raw = await api.getProfileRaw(p.id);
+            const {raw, version} = await api.getProfileRaw(p.id);
             if (rawRequestGen.current !== gen) return;
-            setEditRawTarget(p);
+            setEditRawTarget({id: p.id, name: p.name, version});
+            setRawError("");
             setRawContent(raw);
           } catch (e) {
             if (rawRequestGen.current === gen) onNotify(formatError(e));
@@ -1095,23 +1103,34 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
         title={tr("编辑订阅源码 · {0}", editRawTarget?.name ?? "")}
         subtitle={tr("保存后可在覆写页检查编译警告，重启内核后生效")}
         maxWidthClass="w-[min(680px,calc(100vw-2rem))]"
-        onClose={() => setEditRawTarget(null)}
+        onClose={() => { if (!savingRaw) closeRawEditor(); }}
         footer={
           <>
             <button
               type="button"
-              onClick={() => setEditRawTarget(null)}
+              disabled={savingRaw}
+              onClick={closeRawEditor}
               className="hig-bezel rounded-lg px-3.5 py-1.5 text-[12px] font-medium"
             >
               {tr("取消")}
             </button>
             <button
               type="button"
+              disabled={savingRaw}
               onClick={async () => {
-                if (!editRawTarget) return;
+                if (!editRawTarget || savingRaw) return;
+                setSavingRaw(true);
+                setRawError("");
                 try {
-                  await api.saveProfileRaw(editRawTarget.id, rawContent);
-                  setEditRawTarget(null);
+                  await api.saveProfileRaw(editRawTarget.id, rawContent, editRawTarget.version);
+                } catch (e) {
+                  setRawError(formatError(e));
+                  return;
+                } finally {
+                  setSavingRaw(false);
+                }
+                closeRawEditor();
+                try {
                   await onRefreshData();
                   onNotify(tr("源码已保存并重新编译校验通过"));
                 } catch (e) {
@@ -1125,8 +1144,10 @@ export const SubscriptionsPage: React.FC<Props> = React.memo(({
           </>
         }
       >
+        {rawError && <p role="alert" className="mb-2 text-[12px] text-[var(--ds-red)]">{rawError}</p>}
         <textarea
           rows={18}
+          readOnly={savingRaw}
           value={rawContent}
           onChange={(e) => setRawContent(e.target.value)}
           className="hig-input mono w-full rounded-xl p-3.5 text-[11.5px] leading-relaxed"

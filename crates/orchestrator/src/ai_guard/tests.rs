@@ -238,6 +238,74 @@ async fn cooldown_hourly_cap_and_clock_reversal_survive_clearing_history() {
 }
 
 #[tokio::test]
+async fn health_requires_positive_control_and_rechecks_ambiguous_api_denials() {
+    use execute::Probe;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    assert!(Probe::target("https://api.openai.com/v1/models") == Probe::Api);
+    assert!(Probe::target("https://api.openai.com/unknown") == Probe::Web);
+    for (kind, status, retry, challenged, expected) in [
+        (Probe::Control, 200, None, false, true),
+        (Probe::Control, 302, None, false, false),
+        (Probe::Control, 403, None, false, false),
+        (Probe::Control, 401, None, false, false),
+        (Probe::Control, 405, None, false, false),
+        (Probe::Web, 403, None, false, false),
+        (Probe::Web, 401, None, false, false),
+        (Probe::Api, 401, None, false, true),
+        (Probe::Api, 405, None, false, true),
+        (Probe::Api, 403, Some(403), false, false),
+        (Probe::Api, 400, Some(400), false, false),
+        (Probe::Api, 403, Some(401), false, true),
+        (Probe::Api, 400, Some(200), false, true),
+        (Probe::Api, 403, Some(0), false, false),
+        (Probe::Api, 403, None, true, false),
+        (Probe::Api, 200, None, true, false),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            for (method, code) in [("HEAD", Some(status)), ("GET", retry)] {
+                let Some(code) = code else { break };
+                let (sock, _) = listener.accept().await.unwrap();
+                let mut input = BufReader::new(sock);
+                let mut line = String::new();
+                input.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with(method));
+                while !line.is_empty() && line != "\r\n" {
+                    line.clear();
+                    input.read_line(&mut line).await.unwrap();
+                }
+                if code == 0 {
+                    return;
+                }
+                let cf = if challenged {
+                    "cf-mitigated: challenge\r\n"
+                } else {
+                    ""
+                };
+                let body = if method == "GET" && matches!(code, 400 | 403) {
+                    "unsupported_country"
+                } else {
+                    ""
+                };
+                let reply = format!(
+                    "HTTP/1.1 {code} Test\r\n{cf}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                input.get_mut().write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let result = execute::health(port, "http://service.test/", kind).await;
+        assert_eq!(result, Some(expected), "status={status}, retry={retry:?}");
+        tokio::time::timeout(std::time::Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
 #[ignore = "requires NODAL_ROUTE_TEST_SING_BOX and loopback sockets"]
 async fn real_selector_switch_rollback_and_manual_override() {
     use core_model::KernelSource;
@@ -265,16 +333,19 @@ async fn real_selector_switch_rollback_and_manual_override() {
     let mut sinks = vec![];
     let mut observed = vec![];
     let failed = Arc::new(AtomicBool::new(false));
+    let forbidden = Arc::new(AtomicUsize::new(0));
     for tag in ["A", "B", "direct"] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         sinks.push(json!({"type":"http","tag":tag,"server":"127.0.0.1","server_port":listener.local_addr().unwrap().port()}));
         let calls = Arc::new(AtomicUsize::new(0));
         observed.push(calls.clone());
         let failed = failed.clone();
+        let forbidden = forbidden.clone();
         tokio::spawn(async move {
             while let Ok((mut sock, _)) = listener.accept().await {
                 let calls = calls.clone();
                 let failed = failed.clone();
+                let forbidden = forbidden.clone();
                 tokio::spawn(async move {
                     let mut buf = [0; 2048];
                     let _ = sock.read(&mut buf).await;
@@ -284,7 +355,12 @@ async fn real_selector_switch_rollback_and_manual_override() {
                     }
                     let _ = sock.read(&mut buf).await;
                     tokio::time::sleep(std::time::Duration::from_millis(260)).await;
-                    let status = if tag == "B" && failed.load(Ordering::SeqCst) {
+                    let status = if matches!(
+                        (tag, forbidden.load(Ordering::SeqCst)),
+                        ("B", 1) | ("direct", 2)
+                    ) {
+                        "403 Forbidden"
+                    } else if tag == "B" && failed.load(Ordering::SeqCst) {
                         "503 Failed"
                     } else {
                         "200 OK"
@@ -315,7 +391,11 @@ async fn real_selector_switch_rollback_and_manual_override() {
     let target = "http://api.openai.com:443/";
     let control = "http://example.test:443/";
     assert_eq!(
-        observe(&mut path, execute::health(port, target)).await,
+        observe(
+            &mut path,
+            execute::health(port, target, execute::Probe::Api)
+        )
+        .await,
         Some(true)
     );
     let path = path.expect("new connections must be attributed");
@@ -410,6 +490,17 @@ async fn real_selector_switch_rollback_and_manual_override() {
     assert!(path.owns("B").await);
     app.select_proxy("Dedicated", "A").await.unwrap();
     assert!(!app.get_settings().await.ai_guard.auto_switch);
+    for denied in [1, 2] {
+        forbidden.store(denied, Ordering::SeqCst);
+        app.switch_and_verify(arm().await, &path, "B", target, control, &mut event)
+            .await;
+        assert_eq!(event.kind, "rolled_back");
+        assert!(path.owns("A").await);
+        let data = app.data.read().await;
+        assert!(!data.state.settings.ai_guard.auto_switch);
+        assert!(Gate::read(&data).unwrap().authorized.is_none());
+    }
+    forbidden.store(0, Ordering::SeqCst);
     failed.store(true, Ordering::SeqCst);
     app.switch_and_verify(arm().await, &path, "B", target, control, &mut event)
         .await;
@@ -417,8 +508,9 @@ async fn real_selector_switch_rollback_and_manual_override() {
     assert!(path.owns("A").await);
     assert!(!app.get_settings().await.ai_guard.auto_switch);
     let generation = arm().await;
+    let before_manual = observed[1].load(Ordering::SeqCst);
     let manual = async {
-        while observed[1].load(Ordering::SeqCst) < 3 {
+        while observed[1].load(Ordering::SeqCst) == before_manual {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         app.select_proxy("Dedicated", "B").await.unwrap();

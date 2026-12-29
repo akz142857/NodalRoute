@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand, ValueEnum};
-use core_model::{AppSettings, NetworkInitPreset, RuleLabInput};
+use core_model::{NetworkInitPreset, RuleLabInput};
 use orchestrator::Orchestrator;
 
 #[derive(Parser)]
@@ -184,15 +184,7 @@ async fn main() {
             } else {
                 raw
             };
-            match singbox_compiler::compile_profile(
-                "cli",
-                &raw,
-                kind,
-                &[],
-                &AppSettings::default(),
-                None,
-                None,
-            ) {
+            match singbox_compiler::compile_standalone(&raw, kind) {
                 Ok(compiled) => {
                     let compiled = if orchestrator::pinning::required(&compiled.compiled_json) {
                         if !verify_pins {
@@ -263,15 +255,7 @@ async fn main() {
                 eprintln!("{e}");
                 std::process::exit(1)
             });
-            let compiled = match singbox_compiler::compile_profile(
-                "cli",
-                &raw,
-                kind,
-                &[],
-                &AppSettings::default(),
-                None,
-                None,
-            ) {
+            let compiled = match singbox_compiler::compile_standalone(&raw, kind) {
                 Ok(c) => c,
                 Err(e) => {
                     eprintln!("Compile error: {e}");

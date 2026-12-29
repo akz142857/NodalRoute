@@ -30,6 +30,7 @@ type ViewMode = "analytics" | "live";
 interface Props {
   visible: boolean;
   running: boolean;
+  controllerId: string | null;
   hideIp: boolean;
   target: TrafficAppTarget;
   displayName: string;
@@ -54,13 +55,14 @@ function cacheHeroIcon(app: string, uri: string | null) {
 }
 
 export const TrafficAppDetailView = memo(function TrafficAppDetailView({
-  visible, running, hideIp, target, displayName, iconUrl, range, onRangeChange, onBack, onNotify,
+  visible, running, controllerId, hideIp, target, displayName, iconUrl, range, onRangeChange, onBack, onNotify,
 }: Props) {
   const language = useLanguage();
   const tabBaseId = useId();
   const curTargetKey = targetId(target);
 
-  const [detail, setDetail] = useState<TrafficAppDetailSnapshot | null>(null);
+  const [lastDetail, setDetail] = useState<TrafficAppDetailSnapshot | null>(null);
+  const detail = lastDetail?.controller_id === controllerId ? lastDetail : null;
   const [history, setHistory] = useState<TrafficAppDetailSnapshot | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [viewState, setViewState] = useState<{ targetKey: string; mode: ViewMode }>({
@@ -84,6 +86,8 @@ export const TrafficAppDetailView = memo(function TrafficAppDetailView({
   const includeConnections = hasViewTabs && viewMode === "live";
 
   const reqGen = useRef(0);
+  const controllerRef = useRef(controllerId);
+  controllerRef.current = controllerId;
   // Track manual refreshes independently of `reqGen` so background polls never strand `refreshing=true` (T15).
   const manualInFlightRef = useRef(0);
   const rangeRef = useRef(range);
@@ -108,14 +112,19 @@ export const TrafficAppDetailView = memo(function TrafficAppDetailView({
   // Reset per-target state and invalidate any in-flight IPC when switching apps.
   useEffect(() => {
     reqGen.current += 1;
-    setDetail(null);
     setHistory(null);
-    setLoadError(null);
     setViewState({ targetKey: curTargetKey, mode: "analytics" });
-    setLiveState({ targetKey: curTargetKey, loaded: false, items: EMPTY_LIVE_CONNS });
     viewFloor.reset();
     breakdownFloor.reset();
   }, [curTargetKey, viewFloor.reset, breakdownFloor.reset]);
+
+  // Keep the selected tab and history while discarding the detached controller's live data.
+  useEffect(() => {
+    reqGen.current += 1;
+    setDetail(null);
+    setLoadError(null);
+    setLiveState({ targetKey: curTargetKey, loaded: false, items: EMPTY_LIVE_CONNS });
+  }, [controllerId, curTargetKey]);
 
   // Upgrade the single opened detail hero icon to 128px @2x Retina on demand (list uses fast 48px).
   useEffect(() => {
@@ -155,6 +164,7 @@ export const TrafficAppDetailView = memo(function TrafficAppDetailView({
     if (next === viewModeRef.current) return;
     viewFloor.lock(false);
     if (next === "live") breakdownFloor.reset();
+    setLoadError(null);
     setViewState({ targetKey: targetKeyRef.current, mode: next });
   }, [viewFloor.lock, breakdownFloor.reset]);
 
@@ -166,20 +176,20 @@ export const TrafficAppDetailView = memo(function TrafficAppDetailView({
     manual = false,
     withConnections = false,
   ) => {
+    if (controllerRef.current !== controllerId) return;
     const gen = ++reqGen.current;
     const expectedKey = targetId(targetVal);
+    const isCurrent = () =>
+      mountedRef.current && gen === reqGen.current && controllerRef.current === controllerId &&
+      targetKeyRef.current === expectedKey && rangeRef.current === targetRange;
     if (manual) {
       manualInFlightRef.current += 1;
       setRefreshing(true);
     }
     try {
-      const data = await api.getTrafficAppDetail(targetVal, targetRange, manual, withConnections);
-      if (
-        mountedRef.current &&
-        gen === reqGen.current &&
-        targetKeyRef.current === expectedKey &&
-        rangeRef.current === targetRange
-      ) {
+      const data = await api.getTrafficAppDetail(targetVal, targetRange, manual, withConnections, controllerId);
+      if (isCurrent()) {
+        if (data.controller_id !== controllerId) throw new Error(tr("流量会话已变化，请重试。"));
         setLoadError(null);
         setDetail(data);
         setHistory(prev => (historyUnchanged(prev, data) ? prev : data));
@@ -188,9 +198,13 @@ export const TrafficAppDetailView = memo(function TrafficAppDetailView({
         }
       }
     } catch (error) {
-      if (mountedRef.current && gen === reqGen.current) {
+      if (isCurrent()) {
         const msg = formatError(error);
-        if (manual) onNotify(msg);
+        if (withConnections) {
+          setLiveState({ targetKey: expectedKey, loaded: false, items: EMPTY_LIVE_CONNS });
+          setDetail(null);
+          setLoadError(msg);
+        } else if (manual) onNotify(msg);
         else setLoadError(msg);
       }
     } finally {
@@ -201,7 +215,7 @@ export const TrafficAppDetailView = memo(function TrafficAppDetailView({
         }
       }
     }
-  }, [onNotify]);
+  }, [controllerId, onNotify]);
 
   // Single-connection close reloads live list without toggling the global manual refresh spinner.
   const reloadLive = useCallback(() => load(target, rangeRef.current, false, true), [load, target]);
@@ -263,7 +277,7 @@ export const TrafficAppDetailView = memo(function TrafficAppDetailView({
   const liveCount = detail?.live_count ?? 0;
   const liveDirectCount = detail?.live_direct_count ?? 0;
   const liveProxyCount = detail?.live_proxy_count ?? Math.max(0, liveCount - liveDirectCount);
-  const liveLoadedForTarget = liveState.targetKey === curTargetKey && liveState.loaded;
+  const liveLoadedForTarget = detail !== null && liveState.targetKey === curTargetKey && liveState.loaded;
   const activeConns = liveLoadedForTarget ? liveState.items : EMPTY_LIVE_CONNS;
   const liveLoading = includeConnections && running && !liveLoadedForTarget;
   const totalBytes = history ? history.upload + history.download : 0;
@@ -354,7 +368,7 @@ export const TrafficAppDetailView = memo(function TrafficAppDetailView({
         </div>
       </header>
 
-      {loadError && !history && (
+      {loadError && (!history || includeConnections) && (
         <div role="alert" className="tstats-error-bar hig-card">
           <span className="truncate">{tr("加载应用详情失败")}：{loadError}</span>
           <button
@@ -376,7 +390,8 @@ export const TrafficAppDetailView = memo(function TrafficAppDetailView({
         style={viewFloor.style}
       >
         {includeConnections ? (
-          <LiveConnectionsView
+          !loadError && <LiveConnectionsView
+            key={controllerId}
             targetKey={curTargetKey}
             running={running}
             hideIp={hideIp}

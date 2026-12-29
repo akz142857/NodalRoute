@@ -1,4 +1,4 @@
-//! Single-profile, single-selector chain changes. A PUT acknowledgement is
+//! Single-profile chain changes with optional GLOBAL follow. A PUT acknowledgement is
 //! never evidence of the final selection. Recovery records confer no authority.
 use super::*;
 use core_model::profile::ScopedChain;
@@ -52,6 +52,10 @@ struct Record {
     after: Option<ScopedChain>,
     previous: String,
     expected: String,
+    // A second choice is only authorized for an explicit GLOBAL follow request.
+    // Keep the original selection through a partial write or restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_global: Option<String>,
     version: String,
     #[serde(default)]
     isolated: bool,
@@ -230,31 +234,47 @@ async fn selections(api: &ClashApiClient) -> RouteResult<Selections> {
     Ok(live_proxies(api).await?.0)
 }
 
+// A subscription or raw edit can replace the endpoint behind an unchanged tag.
+// Compare the actual clone (or in-place landing) and the complete relay graph.
 fn tun_rule_loaded(
-    tun_doc: Option<&Value>,
+    configured: &HashMap<&str, &Value>,
+    loaded: &HashMap<&str, &Value>,
     tun_members: &BTreeMap<String, Vec<String>>,
     group: &str,
-    landing: &str,
     transit: &str,
-    isolated: bool,
     applied_tag: Option<&str>,
 ) -> bool {
     let Some(tag) = applied_tag else {
         return false;
     };
-    if isolated {
-        let in_group = tun_members
+    if (!group.is_empty()
+        && !tun_members
             .get(group)
-            .is_some_and(|m| m.iter().any(|item| item == tag));
-        let detour_ok = tun_doc.is_some_and(|doc| {
-            node(doc, tag).is_some_and(|n| n["detour"].as_str() == Some(transit))
-        });
-        in_group && detour_ok
-    } else {
-        tun_doc.is_some_and(|doc| {
-            node(doc, landing).is_some_and(|n| n["detour"].as_str() == Some(transit))
-        })
+            .is_some_and(|m| m.iter().any(|item| item == tag)))
+        || !loaded.get(tag).is_some_and(|n| n["detour"] == transit)
+    {
+        return false;
     }
+    let mut pending = vec![tag];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(name) = pending.pop() {
+        if !seen.insert(name) {
+            continue;
+        }
+        let Some(node) = configured.get(name) else {
+            return false;
+        };
+        if loaded.get(name) != Some(node) {
+            return false;
+        }
+        if let Some(next) = node["detour"].as_str().filter(|s| !s.is_empty()) {
+            pending.push(next);
+        }
+        if let Some(members) = node["outbounds"].as_array() {
+            pending.extend(members.iter().filter_map(Value::as_str));
+        }
+    }
+    true
 }
 
 fn tun_chains_stale(doc: &Value, tun_doc: Option<&Value>, rules: &[RuleItem]) -> bool {
@@ -334,6 +354,7 @@ impl Orchestrator {
             instance,
             raw,
             kind,
+            tun_rebuild,
             overrides,
         ) = {
             let g = self.data.read().await;
@@ -353,7 +374,7 @@ impl Orchestrator {
                 } if pid == id && g.snapshot.tun_issue.is_none() => g.exit.tun_client.clone(),
                 _ => None,
             };
-            let kind = g.profile(id)?.source_kind;
+            let profile = g.profile(id)?;
             let raw = std::fs::read_to_string(g.paths.profile_raw_path(id)).map_err(|_| stale())?;
             (
                 refresh::stamp(&g, id)?,
@@ -365,7 +386,8 @@ impl Orchestrator {
                 g.snapshot.routing_mode,
                 g.snapshot.instance_id.clone(),
                 raw,
-                kind,
+                profile.source_kind,
+                profile.refresh_notice.as_deref() == Some("tun_rebuild"),
                 g.state.overrides.clone(),
             )
         };
@@ -435,6 +457,8 @@ impl Orchestrator {
                 "profile": r.profile, "profile_name": owner, "group": r.group, "landing": r.landing,
                 "previous": r.previous, "expected": r.expected, "state": state, "isolated": r.isolated,
                 "current": if r.profile==id {selected.get(&r.group)} else {None},
+                "previous_global": r.previous_global,
+                "current_global": if r.profile==id {selected.get("GLOBAL")} else {None},
                 "before": r.before, "after": r.after,
             })
         });
@@ -446,12 +470,20 @@ impl Orchestrator {
                 repair_only,
                 &selected,
                 tun_live,
+                tun_rebuild,
+                &tun_doc,
                 &record,
                 &draft,
             ))
             .map_err(|_| stale())?,
         ));
         let mut clone_tags = std::collections::HashSet::new();
+        let configured = if tun_live {
+            refresh::tags(&doc)
+        } else {
+            HashMap::new()
+        };
+        let loaded = tun_doc.as_ref().map(refresh::tags).unwrap_or_default();
         let rules: Vec<RuleItem> = raw_rules
             .into_iter()
             .map(|r| {
@@ -478,14 +510,13 @@ impl Orchestrator {
                 let active_in_config = applied_tag.is_some();
                 let loaded_in_runtime = if api.is_some() {
                     active_in_config
-                } else if tun_live {
+                } else if tun_live && !tun_rebuild {
                     tun_rule_loaded(
-                        tun_doc.as_ref(),
+                        &configured,
+                        &loaded,
                         &tun_members,
                         &group,
-                        r.landing_tag.trim(),
                         r.transit_tag.trim(),
-                        isolated,
                         applied_tag.as_deref(),
                     )
                 } else {
@@ -513,7 +544,8 @@ impl Orchestrator {
                 }
             })
             .collect();
-        let tun_needs_reload = tun_live && tun_chains_stale(&doc, tun_doc.as_ref(), &rules);
+        let tun_needs_reload =
+            tun_live && (tun_rebuild || tun_chains_stale(&doc, tun_doc.as_ref(), &rules));
         let global_follow = layout.follow.clone();
         let global_selection = selected.get("GLOBAL").cloned();
         let refs = singbox_compiler::chain_references(&doc);
@@ -1186,6 +1218,16 @@ impl Orchestrator {
             c.landing.clone()
         };
         let selected = preview.selections;
+        let previous_global = if activate && c.follow_global {
+            if preview.routing_mode != RoutingMode::Global
+                || layout.follow.as_deref() != Some(c.group.as_str())
+            {
+                return Err(stale());
+            }
+            Some(selected.get("GLOBAL").cloned().ok_or_else(stale)?)
+        } else {
+            None
+        };
         let previous = selected.get(&c.group).cloned().unwrap_or_default();
         let removing_selected_clone = !activate
             && old_clone
@@ -1208,6 +1250,7 @@ impl Orchestrator {
             after,
             previous,
             expected,
+            previous_global,
             version: c.version,
             isolated: is_isolated,
             old_clone_tag,
@@ -1259,30 +1302,20 @@ impl Orchestrator {
             && old.is_some_and(|rule| rule.loaded_in_runtime);
         let Some(api) = api else {
             // Instant hot-switch inside live TUN when the chain node is already loaded.
-            if already_loaded_in_tun && activate && tun_api.is_some() {
+            if already_loaded_in_tun
+                && activate
+                && let Some(api) = tun_api
+            {
                 if preview.kill_switch {
                     return Err(invalid(
                         "当前已开启断线保护，请先在概览解除保护后再切换链式节点。",
                     ));
                 }
-                if let Err(err) = self.select_proxy_locked(&r.group, &r.expected).await {
-                    if err.stage == FailureStage::SelectorRejected {
-                        return Ok(self.outcome("write_failed", None).await);
-                    }
-                    return Ok(self.outcome("write_unknown", None).await);
-                }
-                if c.follow_global
-                    && preview.routing_mode == RoutingMode::Global
-                    && layout.follow.as_deref() == Some(r.group.as_str())
-                    && selected.get("GLOBAL").map(String::as_str) != Some(r.group.as_str())
+                if let Some(status) = self
+                    .select_tun_chain(&api, r, preview.routing_mode, &file)
+                    .await?
                 {
-                    let _ = self.select_proxy_locked("GLOBAL", &r.group).await;
-                }
-                let Some(observed) = self.read_selections().await else {
-                    return Ok(self.outcome("read_failed", None).await);
-                };
-                if observed.get(&r.group) != Some(&r.expected) {
-                    return Ok(self.outcome("mismatch", None).await);
+                    return Ok(self.outcome(status, None).await);
                 }
                 clear_draft()?;
                 return Ok(self.outcome("tun_switched", None).await);
@@ -1331,8 +1364,15 @@ impl Orchestrator {
                         // only after reload succeeds, so cancellation has zero live side effects.
                         if let Some((group, _)) = released
                             && let Some(next) = settled.get(group)
+                            && (self.select_proxy_locked(group, next).await.is_err()
+                                || self
+                                    .read_selections()
+                                    .await
+                                    .as_ref()
+                                    .and_then(|s| s.get(group))
+                                    != Some(next))
                         {
-                            let _ = self.select_proxy_locked(group, next).await;
+                            return Ok(self.outcome("write_unknown", None).await);
                         }
                         if !activate {
                             return Ok(self
@@ -1346,24 +1386,12 @@ impl Orchestrator {
                                 )
                                 .await);
                         }
-                        if let Err(err) = self.select_proxy_locked(&r.group, &r.expected).await {
-                            if err.stage == FailureStage::SelectorRejected {
-                                return Ok(self.outcome("write_failed", None).await);
-                            }
-                            return Ok(self.outcome("write_unknown", None).await);
-                        }
-                        if c.follow_global
-                            && preview.routing_mode == RoutingMode::Global
-                            && layout.follow.as_deref() == Some(r.group.as_str())
-                            && preview.global_selection.as_deref() != Some(r.group.as_str())
+                        let api = self.active_api_client().await?;
+                        if let Some(status) = self
+                            .select_tun_chain(&api, r, preview.routing_mode, &file)
+                            .await?
                         {
-                            let _ = self.select_proxy_locked("GLOBAL", &r.group).await;
-                        }
-                        let Some(observed) = self.read_selections().await else {
-                            return Ok(self.outcome("read_failed", None).await);
-                        };
-                        if observed.get(&r.group) != Some(&r.expected) {
-                            return Ok(self.outcome("mismatch", None).await);
+                            return Ok(self.outcome(status, None).await);
                         }
                         return Ok(self.outcome("tun_applied", None).await);
                     }
@@ -1453,7 +1481,8 @@ impl Orchestrator {
             }
             return Ok(self.outcome("reload_unknown", None).await);
         }
-        let Some(post_reload) = self.read_selections().await else {
+        let api = self.active_api_client().await?;
+        let Ok(post_reload) = checked_selections(&api, preview.routing_mode).await else {
             return Ok(self.outcome("reload_mismatch", None).await);
         };
         // Replaced in its own group: the final selection below stores the new clone.
@@ -1497,8 +1526,7 @@ impl Orchestrator {
         };
         let mut applied = post_reload.clone();
         applied.insert(r.group.clone(), r.expected.clone());
-        let read = self.read_selections().await;
-        let Some(observed) = read else {
+        let Ok(observed) = checked_selections(&api, preview.routing_mode).await else {
             return Ok(self.outcome("read_failed", None).await);
         };
         if observed != applied {
@@ -1527,6 +1555,11 @@ impl Orchestrator {
         }
         if write.is_err() && current_group_selection == r.expected {
             return Ok(self.outcome("write_unknown", None).await);
+        }
+        if r.previous_global.is_some()
+            && let Err(status) = self.confirm_global_follow(&api, r, &mut applied).await
+        {
+            return Ok(self.outcome(status, None).await);
         }
         let (version, route, api, port, actual, rule_mode) = {
             let g = self.data.read().await;
@@ -1569,14 +1602,6 @@ impl Orchestrator {
         }
         clear()?;
         clear_draft()?;
-        if result != "rolled_back"
-            && c.follow_global
-            && mode == RoutingMode::Global
-            && layout.follow.as_deref() == Some(r.group.as_str())
-            && applied.get("GLOBAL").map(String::as_str) != Some(r.group.as_str())
-        {
-            let _ = self.select_proxy_locked("GLOBAL", &r.group).await;
-        }
         Ok(self
             .outcome(
                 if write.is_err() && result == "verified" {
@@ -1587,6 +1612,85 @@ impl Orchestrator {
                 Some(evidence),
             )
             .await)
+    }
+
+    // The caller holds op_lock. Verify the first choice before issuing a second PUT,
+    // then check the complete selection on that same controller. Never replay a
+    // write or blindly undo changes on an ambiguous acknowledgement.
+    async fn confirm_global_follow(
+        &self,
+        api: &ClashApiClient,
+        r: &Record,
+        applied: &mut Selections,
+    ) -> Result<(), &'static str> {
+        let same_controller = async || {
+            self.active_api_client()
+                .await
+                .is_ok_and(|active| active.controller_id() == api.controller_id())
+        };
+        if !same_controller().await {
+            return Err("global_unknown");
+        }
+        let current = applied.get("GLOBAL").ok_or("global_unknown")?;
+        if current == &r.group {
+            return Ok(());
+        }
+        if Some(current) != r.previous_global.as_ref() {
+            return Err("global_unknown");
+        }
+        let write = self.select_proxy_locked("GLOBAL", &r.group).await;
+        let observed = checked_selections(api, RoutingMode::Global)
+            .await
+            .map_err(|_| "global_unknown")?;
+        if !same_controller().await {
+            return Err("global_unknown");
+        }
+        applied.insert("GLOBAL".into(), r.group.clone());
+        if observed == *applied {
+            return Ok(());
+        }
+        if observed.get(&r.group) == Some(&r.expected)
+            && observed.get("GLOBAL").is_some_and(|g| g != &r.group)
+            && (write.is_ok() || write.is_err_and(|e| e.stage == FailureStage::SelectorRejected))
+        {
+            return Err("global_partial");
+        }
+        Err("global_unknown")
+    }
+
+    async fn select_tun_chain(
+        &self,
+        api: &ClashApiClient,
+        r: &Record,
+        mode: RoutingMode,
+        file: &Path,
+    ) -> RouteResult<Option<&'static str>> {
+        let follow = r.previous_global.is_some();
+        if follow {
+            vault::save_json_atomic(file, r)?;
+        }
+        if let Err(err) = self.select_proxy_locked(&r.group, &r.expected).await {
+            if err.stage == FailureStage::SelectorRejected {
+                if follow {
+                    vault::save_json_atomic(file, &Option::<Record>::None)?;
+                }
+                return Ok(Some("write_failed"));
+            }
+            return Ok(Some("write_unknown"));
+        }
+        let Ok(mut applied) = checked_selections(api, mode).await else {
+            return Ok(Some("read_failed"));
+        };
+        if applied.get(&r.group) != Some(&r.expected) {
+            return Ok(Some("mismatch"));
+        }
+        if follow {
+            if let Err(status) = self.confirm_global_follow(api, r, &mut applied).await {
+                return Ok(Some(status));
+            }
+            vault::save_json_atomic(file, &Option::<Record>::None)?;
+        }
+        Ok(None)
     }
 
     async fn read_selections(&self) -> Option<Selections> {

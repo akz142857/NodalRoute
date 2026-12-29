@@ -564,7 +564,8 @@ async fn binding_persists_by_local_profile_and_real_endpoint_and_survives_restar
     assert_eq!(restored.binding.as_ref().unwrap().ssh, Some(ssh_cfg()));
 
     let changed_raw = sample_profile_json().replace("24443", "8443");
-    reopened.save_profile_raw(&p1.id, changed_raw).await.unwrap();
+    let version = reopened.profile_source(&p1.id).await.unwrap().version;
+    reopened.save_profile_raw(&p1.id, changed_raw, &version).await.unwrap();
     let after_change = reopened.get_self_hosted_node_status(&p1.id, "Self-HY2").await.unwrap();
     assert!(after_change.binding.is_none());
     let old = restored.binding.unwrap();
@@ -2946,8 +2947,9 @@ async fn p2_patrol_lifecycle_binding_changes_partial_failure_and_local_persisten
         "route": {"final": "Proxy"}
     })
     .to_string();
+    let version = reopened.profile_source(&profile.id).await.unwrap().version;
     reopened
-        .save_profile_raw(&profile.id, changed_profile)
+        .save_profile_raw(&profile.id, changed_profile, &version)
         .await
         .unwrap();
     let after_sub_edit = reopened.get_self_hosted_fleet_overview().await.unwrap();

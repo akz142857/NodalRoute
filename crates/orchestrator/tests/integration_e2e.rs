@@ -1492,7 +1492,8 @@ async fn real_independent_global_and_pinnable_urltest() {
     let mut refreshed = raw;
     refreshed["outbounds"].as_array_mut().unwrap().pop();
     refreshed["outbounds"][2]["outbounds"] = json!(["A"]);
-    app.save_profile_raw(&profile.id, refreshed.to_string())
+    let version = app.profile_source(&profile.id).await.unwrap().version;
+    app.save_profile_raw(&profile.id, refreshed.to_string(), &version)
         .await
         .unwrap();
     app.start_or_reload_profile(&profile.id).await.unwrap();

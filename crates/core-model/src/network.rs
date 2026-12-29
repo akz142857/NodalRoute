@@ -75,5 +75,8 @@ pub struct ProxyConflict {
 pub struct RecoveryReport {
     pub restored_services: Vec<String>,
     pub conflicts: Vec<ProxyConflict>,
+    // Keep raw proxy settings in the local recovery file and Rust diagnostics.
+    // IPC consumers need the conflicts only, never the saved PAC URLs.
+    #[serde(skip)]
     pub remaining_ledger: Option<RecoveryLedger>,
 }

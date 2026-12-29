@@ -359,12 +359,19 @@ check("I26 TUN intercepting ordinary sockets cannot imply leak or safety", net_v
       "(and matchesSystem udpIsHttp (not udpIsDirect) (distinct newUdpVerdict 2))")
 
 # I27. AI Guard health probe & same-IP stabilizer consistency.
-ai_guard_m = variables("Bool", "cfChallenged geoBlocked securityChanged") + variables("Int", "status") + """
+ai_guard_m = variables("Bool", "cfChallenged geoBlocked securityChanged apiTarget followChallenge") + variables("Int", "status followStatus") + """
 (assert (and (>= status 100) (<= status 599)))
+(assert (and (>= followStatus 0) (<= followStatus 599)))
 (define-fun oldHealth () Bool (or (and (>= status 200) (<= status 399)) (= status 401)))
+(define-fun positive ((s Int)) Bool (and (>= s 200) (<= s 299)))
+(define-fun controlHealth () Bool (and (not cfChallenged) (positive status)))
+(define-fun ambiguous () Bool (or (= status 400) (= status 403)))
+(define-fun followHealthy () Bool
+    (and (not followChallenge) (or (positive followStatus) (= followStatus 401))))
 (define-fun newHealth () Bool
-    (and (not cfChallenged) (not geoBlocked)
-         (or (and (>= status 200) (<= status 399)) (= status 400) (= status 401) (= status 403) (= status 405))))
+    (and (not cfChallenged)
+         (or (positive status)
+             (and apiTarget (or (= status 401) (= status 405) (and ambiguous followHealthy))))))
 (define-fun oldStabilizeDamps () Bool (not cfChallenged))
 (define-fun newStabilizeDamps () Bool (and (not cfChallenged) (not geoBlocked) (not securityChanged)))
 """
@@ -372,8 +379,14 @@ check("I27 POST-only 405 endpoint causes false rollback", ai_guard_m,
       "(and (= status 405) (not cfChallenged) (not geoBlocked) (not oldHealth))", True)
 check("I27 geo-block regression damped by EMA", ai_guard_m,
       "(and geoBlocked oldStabilizeDamps)", True)
-check("I27 reachable API accepted and security changes bypass EMA", ai_guard_m,
-      "(or (and (= status 405) (not cfChallenged) (not geoBlocked) (not newHealth)) (and (or cfChallenged geoBlocked securityChanged) newStabilizeDamps))")
+check("I27 known API HEAD auth and method responses accepted and security changes bypass EMA", ai_guard_m,
+      "(or (and apiTarget (or (= status 401) (= status 405)) (not cfChallenged) (not newHealth)) (and (or cfChallenged geoBlocked securityChanged) newStabilizeDamps))")
+check("I27 denied or inconclusive follow-up and non-success controls cannot re-arm", ai_guard_m,
+      """(or (and controlHealth (or cfChallenged (not (positive status))))
+             (and newHealth (or cfChallenged
+                                (and (not apiTarget) (not (positive status)))
+                                (and ambiguous (or followChallenge (= followStatus 0)
+                                                   (= followStatus 400) (= followStatus 403))))))""")
 
 # I28. Clash tag uniqueness & concrete proxy transit check.
 clash_tag = variables("Int", "t1 t2 t3") + variables("Bool", "transitIsProxy transitContainsFrom") + """
@@ -1180,6 +1193,36 @@ check("T9 eviction outside the scan window double-counts", t9,
 check("T9 retained baseline: attributed stays equal to baseline and bounded by the counter", t9,
       "(or (distinct newAttr newBase) (> newBase next) (< newBase base))")
 
+# T2 + T9. One connection, moved outside the scanned prefix during an active
+# reset. Its counter is c at the cut, next when it re-enters. An untracked
+# connection had no previously recorded baseline. Include T1's total floor.
+t_reset_window = t9 + variables("Bool", "received sameOwner accepted diskOk tracked") + """
+(define-fun commit () Bool (and received sameOwner accepted diskOk))
+(define-fun oldCut () Int (ite (and received inWindow) c (ite tracked base 0)))
+(define-fun newCut () Int (ite commit c oldCut))
+(define-fun increment ((cut Int)) Int (- next cut))
+(define-fun total ((cut Int)) Int (ite (> (increment cut) (- next c)) (increment cut) (- next c)))
+"""
+check("T2 missed final sample resurrects old bytes after reset", t_reset_window,
+      "(and (not received) diskOk tracked (= next c) (> (total oldCut) 0))", True)
+check("T2/T9 an accepted but unscanned connection can resurrect old bytes", t_reset_window,
+      "(and commit (not inWindow) tracked (= next c) (> (total oldCut) 0))", True)
+check("T2/T9 committed reset counts only later bytes, including untracked overflow", t_reset_window,
+      """(and commit (or (not received) (not sameOwner) (not accepted) (not diskOk)
+           (distinct (increment newCut) (- next c)) (distinct (total newCut) (- next c))))""")
+
+# T5. Daily retention must persist independently of whether traffic increased.
+t_roll = variables("Bool", "expired dirty newBytes tick idle writeOk") + """
+(define-fun oldPending () Bool (or dirty (and tick (not idle) newBytes)))
+(define-fun newPending () Bool (or oldPending expired))
+(define-fun stillOnDisk () Bool (and expired (not (and newPending writeOk))))
+(define-fun retry () Bool (and newPending (not writeOk)))
+"""
+check("T5 zero-delta or idle rollover can skip a necessary write", t_roll,
+      "(and expired writeOk (not newBytes) (not oldPending))", True)
+check("T5 rollover on tick, idle or exit flush removes expired days or remains retryable", t_roll,
+      "(and stillOnDisk (or writeOk (not retry)))")
+
 # I64. Central IPC authorization. Labels: 0 main, 1 tray popover, 2 any other.
 # 'listed' means the command is in the tray allowlist; 'ownCheck' is an ad hoc
 # label test inside the command body, which most commands lacked.
@@ -1387,6 +1430,16 @@ check("T16 stale liveState after tab switch shows non-zero total alongside 0 pro
       "(and reenteredLive (> oldShownTotal 0) (= (+ freshProxy freshDirect) 0))", True)
 check("T16 invalidating liveState on tab exit eliminates contradictory live counts", t16,
       "(and reenteredLive (or (> newShownItems 0) (distinct newShownTotal (+ freshProxy freshDirect))))")
+
+t_live_owner = variables("Int", "requested fetched atCommit atRender") + variables("Bool", "running success") + """
+(define-fun commit () Bool (and success (= requested fetched) (= fetched atCommit)))
+(define-fun show () Bool (and running commit (= requested atRender)))
+"""
+check("T16 running alone lets late connections replace the new controller's rows", t_live_owner,
+      "(and running success (= requested fetched) (distinct fetched atRender))", True)
+check("T16 live rows require a successful fetch for the same controller through render", t_live_owner,
+      """(or (and commit (distinct requested atCommit))
+             (and show (or (not success) (distinct atCommit atRender) (distinct fetched atRender))))""")
 
 # Exit intelligence E07–E10.
 # E07: Fact-deduplicated shadow scoring — capped max per category, unknown composite

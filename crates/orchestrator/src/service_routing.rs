@@ -652,6 +652,20 @@ pub(crate) fn check_source_mutation(
     }
 }
 
+pub(super) fn check_stored_policy(
+    paths: &vault::VaultPaths,
+    expected: &ServiceRouteStore,
+) -> RouteResult<()> {
+    if !stored_policy_matches(paths, expected) {
+        return Err(RouteError::new(
+            FailureStage::SchemaGuard,
+            "已保存的服务策略发生变化，请重新打开应用核对策略。",
+        )
+        .with_code("stale_preview"));
+    }
+    Ok(())
+}
+
 /// Atomically updates `tag_hint` and `source_content_sha256` after a verified safe source edit/refresh.
 pub(crate) fn commit_safe_source_update_locked(
     data: &mut OrchestratorData,
@@ -659,6 +673,7 @@ pub(crate) fn commit_safe_source_update_locked(
     new_raw: &str,
     renamed_tags: &BTreeMap<ServiceRouteId, String>,
 ) -> RouteResult<()> {
+    check_stored_policy(&data.paths, &data.service_routing.store)?;
     if !data.service_routing.has_active_bindings() {
         return Ok(());
     }
@@ -677,7 +692,9 @@ pub(crate) fn commit_safe_source_update_locked(
         }
     }
     if touched {
-        vault::save_json_atomic(&data.paths.service_routes_file, &next_store)?;
+        let staged = vault::stage_refresh_routes(&data.paths, &next_store)?;
+        check_stored_policy(&data.paths, &data.service_routing.store)?;
+        vault::commit_file(staged, &data.paths.service_routes_file)?;
         data.service_routing.store = next_store;
     }
     Ok(())
@@ -1651,13 +1668,9 @@ impl Orchestrator {
                     .with_code("protection_conflict"));
             }
 
-            if !stored_policy_matches(&data.paths, &data.service_routing.store) {
+            if let Err(err) = check_stored_policy(&data.paths, &data.service_routing.store) {
                 data.service_routing.pending_previews.clear();
-                return Err(RouteError::new(
-                    FailureStage::SchemaGuard,
-                    "已保存的服务策略发生变化，请重新打开应用核对策略。",
-                )
-                .with_code("stale_preview"));
+                return Err(err);
             }
 
             // A retry must identify the same approval. Never replay a cached
@@ -2540,6 +2553,108 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn source_edits_preserve_externally_restored_blocks_even_at_same_revision() {
+        let (_dir, paths, orch, _prof_a, prof_b) = setup_ab().await;
+        bind_claude_to_b1(&orch, &prof_b).await;
+        let previous = read_store(&paths).unwrap();
+        let before = orch.profile_source(&prof_b).await.unwrap();
+        let other = Orchestrator::open_with_paths(paths.clone()).unwrap();
+        other
+            .data
+            .write()
+            .await
+            .service_routing
+            .kill_switch_override = Some(false);
+        let preview = other
+            .preview_service_route(
+                ServiceRouteId::Gemini,
+                ServiceRouteAction::BlockService { reason: None },
+            )
+            .await
+            .unwrap();
+        other
+            .apply_service_route(preview.token.unwrap(), "external".into(), false)
+            .await
+            .unwrap();
+        drop(other);
+        let mut restored = read_store(&paths).unwrap();
+        assert_eq!(restored.bindings.len(), 2);
+        for revision in [restored.revision, previous.revision] {
+            restored.revision = revision;
+            for binding in restored.bindings.values_mut() {
+                binding.revision = revision;
+            }
+            validate_store_integrity(&restored).unwrap();
+            vault::save_json_atomic(&paths.service_routes_file, &restored).unwrap();
+            let err = orch
+                .save_profile_raw(
+                    &prof_b,
+                    fixture_b().replace("203.0.113.22", "203.0.113.23"),
+                    &before.version,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code.as_deref(), Some("stale_preview"));
+            assert_eq!(read_store(&paths).unwrap(), restored);
+            assert_eq!(orch.get_profile_raw(&prof_b).await.unwrap(), before.raw);
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_source_update_only_undoes_its_own_policy() {
+        let (_dir, paths, orch, _prof_a, prof_b) = setup_ab().await;
+        bind_claude_to_b1(&orch, &prof_b).await;
+        let prior = read_store(&paths).unwrap();
+        let raw = fixture_b();
+        let updated = raw.replace("\"B1\"", "\"B1-new\"");
+        for external in [false, true] {
+            vault::begin_refresh(&paths, &prof_b, None).unwrap();
+            vault::write_bytes_atomic(&paths.profile_raw_path(&prof_b), updated.as_bytes())
+                .unwrap();
+            let mut data = orch.data.write().await;
+            commit_safe_source_update_locked(
+                &mut data,
+                &prof_b,
+                &updated,
+                &BTreeMap::from([(ServiceRouteId::Claude, "B1-new".into())]),
+            )
+            .unwrap();
+            assert_ne!(read_store(&paths).unwrap(), prior);
+            data.service_routing.store = prior.clone();
+            drop(data);
+            let mut expected = prior.clone();
+            if external {
+                expected.revision += 1;
+                expected
+                    .bindings
+                    .get_mut(&ServiceRouteId::Claude)
+                    .unwrap()
+                    .target = ServiceBindingTarget::Blocked { reason: None };
+                vault::save_json_atomic(&paths.service_routes_file, &expected).unwrap();
+            }
+            vault::recover_refresh(&paths).unwrap();
+            assert_eq!(read_store(&paths).unwrap(), expected);
+            assert_eq!(orch.get_profile_raw(&prof_b).await.unwrap(), raw);
+        }
+        // Drift before the final write must also survive compensation.
+        vault::save_json_atomic(&paths.service_routes_file, &prior).unwrap();
+        vault::begin_refresh(&paths, &prof_b, None).unwrap();
+        let mut external = prior.clone();
+        external
+            .bindings
+            .get_mut(&ServiceRouteId::Claude)
+            .unwrap()
+            .target = ServiceBindingTarget::Blocked { reason: None };
+        vault::save_json_atomic(&paths.service_routes_file, &external).unwrap();
+        let mut data = orch.data.write().await;
+        let err = commit_safe_source_update_locked(&mut data, &prof_b, &updated, &BTreeMap::new())
+            .unwrap_err();
+        assert_eq!(err.code.as_deref(), Some("stale_preview"));
+        vault::recover_refresh(&paths).unwrap();
+        assert_eq!(read_store(&paths).unwrap(), external);
+    }
+
+    #[tokio::test]
     async fn referenced_inactive_subscription_mutations_and_deletes_are_guarded() {
         let (_dir, paths, orch, _prof_a, prof_b) = setup_ab().await;
         bind_claude_to_b1(&orch, &prof_b).await;
@@ -2550,9 +2665,10 @@ mod tests {
         assert!(paths.profile_raw_path(&prof_b).exists());
 
         // 2. Editing B's raw source to rotate password or change server IP is rejected.
+        let version = orch.profile_source(&prof_b).await.unwrap().version;
         let pw_changed = fixture_b().replace(BORROWED_SECRET, "rotated-secret");
         let pw_err = orch
-            .save_profile_raw(&prof_b, pw_changed)
+            .save_profile_raw(&prof_b, pw_changed, &version)
             .await
             .unwrap_err();
         assert_eq!(pw_err.code.as_deref(), Some("identity_changed"));
@@ -2564,14 +2680,16 @@ mod tests {
 
         let ip_changed = fixture_b().replace("203.0.113.21", "203.0.113.99");
         let ip_err = orch
-            .save_profile_raw(&prof_b, ip_changed)
+            .save_profile_raw(&prof_b, ip_changed, &version)
             .await
             .unwrap_err();
         assert_eq!(ip_err.code.as_deref(), Some("identity_changed"));
 
         // 3. Unique rename with identical identity + identical secret is allowed and updates tag_hint.
         let renamed = fixture_b().replace("\"B1\"", "\"B1-JP\"");
-        orch.save_profile_raw(&prof_b, renamed).await.unwrap();
+        orch.save_profile_raw(&prof_b, renamed, &version)
+            .await
+            .unwrap();
         let status = orch
             .service_routes_status(Some(ServiceRouteId::Claude))
             .await

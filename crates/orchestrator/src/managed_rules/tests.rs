@@ -29,6 +29,82 @@ fn exact_https_source_consent_and_unique_tag() {
 }
 
 #[test]
+fn managed_ad_source_survives_shield_and_runtime_compilation() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = VaultPaths::from_root(temp.path().to_owned()).unwrap();
+    let id = "profile";
+    let item = json!({"type":"remote","tag":"my-ads","format":"binary",
+        "url":singbox_compiler::ads::URL,"http_client":{"detour":"node"}});
+    let input = json!({
+        "outbounds":[{"type":"socks","tag":"node","server":"127.0.0.1","server_port":1}],
+        "dns":{"servers":[{"type":"udp","server":"127.0.0.1","tag":"remote","detour":"node"}]},
+        "route":{"final":"node","rule_set":[item],"rules":[{"rule_set":["my-ads"],"action":"reject"}]}
+    });
+    let mut seeded = input.clone();
+    rule_seeds::install(temp.path(), &mut seeded).unwrap();
+    let bytes = std::fs::read(sets(&seeded)[0]["initial_path"].as_str().unwrap()).unwrap();
+    let path = revision_path(&paths, id, &digest(&bytes)).unwrap();
+    vault::write_bytes_atomic(&path, &bytes).unwrap();
+    let record = Record {
+        source: source(&item).unwrap(),
+        token: "fixture".into(),
+        current: Some(Revision {
+            sha256: digest(&bytes),
+            bytes: bytes.len(),
+            hit: "a.invalid".into(),
+            miss: "b.invalid".into(),
+            verified_at: 1,
+        }),
+        previous: None,
+        staged: None,
+        automatic: false,
+        checked_at: 1,
+        applied_at: Some(1),
+        next_check: 0,
+        failures: 0,
+        last_failure: None,
+        etag: None,
+    };
+    vault::save_json_atomic(&manifest(&paths, id), &record).unwrap();
+    for enable_tun in [false, true] {
+        let runtime = singbox_compiler::RuntimeInjection {
+            mixed_port: 1090,
+            allow_lan: false,
+            clash_api_addr: "127.0.0.1:1091".into(),
+            clash_api_secret: generate_session_secret(),
+            cache_file_path: None,
+            enable_tun,
+            lan_dns: Some(singbox_compiler::LanDns::HostsOnly),
+            tun_stack: "system".into(),
+            routing_mode: Default::default(),
+        };
+        for block_ads_telemetry in [false, true] {
+            let settings = AppSettings {
+                block_ads_telemetry,
+                ..Default::default()
+            };
+            let compiled = singbox_compiler::compile_profile(
+                id,
+                &input.to_string(),
+                SourceKind::SingBoxJson,
+                &[],
+                &settings,
+                Some(&runtime),
+                None,
+            )
+            .unwrap();
+            assert!(source_matches(&compiled.compiled_json, &record));
+            assert_eq!(sets(&compiled.compiled_json), std::slice::from_ref(&item));
+            let resolved = resolve(&paths, id, compiled, None).unwrap();
+            assert_eq!(sets(&resolved.compiled_json)[0]["path"], json!(path));
+        }
+    }
+    let mut duplicate = item.clone();
+    duplicate["tag"] = json!("other");
+    assert!(sources(&json!({"route":{"rule_set":[item,duplicate]}})).is_empty());
+}
+
+#[test]
 fn invalid_path_tampering_and_interrupted_manifest_are_fail_closed() {
     let dir = tempfile::tempdir().unwrap();
     let paths = VaultPaths::from_root(dir.path().join("vault")).unwrap();

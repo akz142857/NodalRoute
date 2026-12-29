@@ -826,6 +826,73 @@ mod tests {
     }
 
     #[test]
+    fn recovery_and_update_preserve_external_pac_even_while_disabled() {
+        for suspend in [false, true] {
+            for (originally_on, original_url, now_on, current_url) in [
+                (true, Some("a"), false, Some("a")),
+                (true, Some("a"), false, Some("b")),
+                (true, Some("a"), true, Some("b")),
+                (true, Some("a"), false, None),
+                (false, Some("a"), false, Some("a")),
+                (false, None, false, None),
+                (false, None, false, Some("b")),
+            ] {
+                let dir = TempDir::new().unwrap();
+                let path = dir.path().join("ledger.json");
+                let url = |name| format!("https://{name}.example/proxy.pac");
+                let mut original = sample_wifi_with_pac();
+                original.pac_enabled = originally_on;
+                original.pac_url = original_url.map(url);
+                let services = Arc::new(Mutex::new(vec![original.clone()]));
+                let ctrl = SystemProxyController::new(MockBackend {
+                    services: services.clone(),
+                    drop_socks_on_write: false,
+                });
+                ctrl.enable_system_proxy(&path, &["Wi-Fi".into()], 7890)
+                    .unwrap();
+                let lease = ledger::load_ledger(&path).unwrap().unwrap();
+                let mut current = lease.services[0].written.clone();
+                current.pac_enabled = now_on;
+                current.pac_url = current_url.map(url);
+                services.lock().unwrap()[0] = current.clone();
+                let conflicts = if suspend {
+                    ctrl.suspend_for_update(&path, &lease).unwrap()
+                } else {
+                    let report = ctrl.restore_from_ledger(&path).unwrap();
+                    let wire = serde_json::to_value(&report).unwrap();
+                    assert!(wire.get("remaining_ledger").is_none());
+                    assert!(!wire.to_string().contains(".example"));
+                    assert_eq!(
+                        report.remaining_ledger.is_some(),
+                        original_url != current_url
+                    );
+                    report.conflicts
+                };
+                if original_url == current_url {
+                    assert!(ledger::can_undo(&original, &current, &original));
+                    assert!(conflicts.is_empty());
+                    assert_eq!(services.lock().unwrap()[0], original);
+                    assert!(!path.exists());
+                } else {
+                    assert!(!ledger::can_undo(
+                        &original,
+                        &lease.services[0].written,
+                        &current
+                    ));
+                    assert!(conflicts.iter().any(|c| c.field == "pac_proxy"));
+                    assert!(
+                        !serde_json::to_string(&conflicts)
+                            .unwrap()
+                            .contains(".example")
+                    );
+                    assert_eq!(services.lock().unwrap()[0], current);
+                    assert_eq!(ledger::load_ledger(&path).unwrap(), Some(lease));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn startup_resume_skips_replaced_inactive_or_occupied_services() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("ledger.json");

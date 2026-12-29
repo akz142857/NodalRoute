@@ -341,6 +341,7 @@ export interface TrafficAppLiveConnection {
 }
 
 export interface TrafficAppDetailSnapshot {
+  controller_id: string | null;
   target: TrafficAppTarget;
   range: TrafficRange;
   ledger_revision?: number;

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Ban, Check, RefreshCw, RotateCcw, Search, ShieldAlert, ShieldCheck, Waypoints } from "lucide-react";
 import { api, formatError, maskNodeName } from "../api";
+import { scrubIpAddresses } from "../ipPrivacy";
 import { serviceNames } from "../exitProtection";
 import { tr } from "../interface";
 import { AppleSheet } from "./AppleSheet";
@@ -106,6 +107,8 @@ export function ServiceRouteSheet({ open, item, status, hideIp = false, onClose,
   }, [item.service]);
 
   const previewOnly = status.protection_blocked || preview?.blocker_code === "protection_conflict";
+  // Redact at render time so toggling privacy also covers stale IPC responses.
+  const message = (text: string) => scrubIpAddresses(text, hideIp);
   const protectionReason = status.protection_reason ?? preview?.blocker_message
     ?? tr("当前保护下只能预览，原保护与线路保持不变。");
   const handleApply = async () => {
@@ -207,7 +210,7 @@ export function ServiceRouteSheet({ open, item, status, hideIp = false, onClose,
           </div>
           {!c.selectable && c.unavailable_reason && (
             <div className="mt-0.5 text-[11px] text-amber-700 dark:text-amber-400">
-              {tr("不可选")} · {c.unavailable_reason}
+              {tr("不可选")} · {message(c.unavailable_reason)}
             </div>
           )}
         </div>
@@ -272,13 +275,13 @@ export function ServiceRouteSheet({ open, item, status, hideIp = false, onClose,
         {previewOnly && (
           <div className="flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-800 dark:text-amber-200">
             <ShieldAlert size={15} className="mt-0.5 shrink-0" />
-            <span>{protectionReason}</span>
+            <span>{message(protectionReason)}</span>
           </div>
         )}
 
         {item.excluded_note && (
           <p className="rounded-lg bg-black/[0.03] px-3 py-2 text-[11.5px] text-[var(--ds-text-secondary)] dark:bg-white/[0.04]">
-            {item.excluded_note}
+            {message(item.excluded_note)}
           </p>
         )}
 
@@ -381,7 +384,7 @@ export function ServiceRouteSheet({ open, item, status, hideIp = false, onClose,
             </p>}
             {preview.direct_risk_warning && (
               <p className="text-[11px] text-amber-700 dark:text-amber-400">
-                {preview.direct_risk_warning}
+                {message(preview.direct_risk_warning)}
               </p>
             )}
             {preview.overridden_rules.length > 0 && (
@@ -398,7 +401,9 @@ export function ServiceRouteSheet({ open, item, status, hideIp = false, onClose,
             )}
             {preview.blocker_code && preview.blocker_code !== "protection_conflict" && (
               <div role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-2 text-[11.5px] text-red-700 dark:text-red-300">
-                {preview.blocker_message ?? preview.conflicts.join("；")}
+                {preview.blocker_code === "identity_changed"
+                  ? tr("节点来源或身份已变化，请刷新节点列表后重新选择。")
+                  : message(preview.blocker_message ?? preview.conflicts.join("；"))}
               </div>
             )}
           </div>
@@ -423,7 +428,7 @@ export function ServiceRouteSheet({ open, item, status, hideIp = false, onClose,
           </div>
           {verification && (
             <div className="space-y-1.5 pt-1 text-[11.5px]">
-              <p className="text-[var(--ds-text-secondary)]">{verification.note}</p>
+              <p className="text-[var(--ds-text-secondary)]">{message(verification.note)}</p>
               {verification.hosts.map((h) => (
                 <div key={h.host} className="rounded-lg bg-black/[0.03] px-2.5 py-1.5 dark:bg-white/[0.04]">
                   <div className="flex items-center justify-between gap-2">
@@ -445,7 +450,7 @@ export function ServiceRouteSheet({ open, item, status, hideIp = false, onClose,
 
         {error && (
           <p role="alert" className="break-words text-xs text-[var(--ds-red)]">
-            {error}
+            {message(error)}
           </p>
         )}
       </div>

@@ -12,7 +12,7 @@ use core_model::{
     TrafficStatsSnapshot, TrafficTotals, TunState,
 };
 use serde::{Deserialize, Serialize};
-use singbox_manager::{TelemetryEvent, TrafficConnectionsSample};
+use singbox_manager::{ClashApiClient, TelemetryEvent, TrafficConnectionsSample};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 use tokio::time::{MissedTickBehavior, interval, timeout};
@@ -27,6 +27,15 @@ const FLUSH_INTERVAL: Duration = Duration::from_secs(30);
 const POLL_TIMEOUT: Duration = Duration::from_millis(1200);
 const FAST_CAPTURE_TIMEOUT: Duration = Duration::from_millis(250);
 const EXIT_FLUSH_TIMEOUT: Duration = Duration::from_millis(400);
+
+fn stale_traffic() -> RouteError {
+    RouteError::new(FailureStage::ApiProbe, "流量会话已变化，请重试。").with_code("traffic_stale")
+}
+
+fn unavailable_traffic() -> RouteError {
+    RouteError::new(FailureStage::ApiProbe, "无法读取实时连接，请重试。")
+        .with_code("traffic_unavailable")
+}
 
 const MAX_DAILY_RETENTION: usize = 30;
 const MAX_DAILY_APPS: usize = 100;
@@ -118,10 +127,12 @@ enum SessionId {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum EphemeralKey {
     Tun {
+        controller_id: String,
         pid: Option<u32>,
         interface_name: String,
     },
     Kernel {
+        controller_id: String,
         started_at_ms: i64,
     },
 }
@@ -708,6 +719,13 @@ struct SeenConnection {
     epoch: u64,
 }
 
+#[derive(Default)]
+struct OverflowBaseline {
+    upload: u64,
+    download: u64,
+    epoch: u64,
+}
+
 struct SnapshotCache {
     version: u64,
     today: NaiveDate,
@@ -806,6 +824,8 @@ struct TrackerInner {
     ledger: PersistedTrafficLedger,
     session: TrafficTotals,
     seen_conns: HashMap<String, SeenConnection>,
+    // Store only counters for untracked IDs at reset or cold resume, never metadata.
+    overflow_baselines: HashMap<String, OverflowBaseline>,
     /// O(1) incremental `(proxy_count, direct_count)` per app derived from `seen_conns`.
     live_counts: HashMap<Option<String>, (usize, usize)>,
     live_history: VecDeque<LiveSpeedSample>,
@@ -827,6 +847,40 @@ struct TrackerInner {
 }
 
 impl TrackerInner {
+    fn sync_overflow(&mut self, sample: &TrafficConnectionsSample) {
+        self.overflow_baselines.clear();
+        for conn in sample.connections.iter().skip(MAX_SEEN_CONNS) {
+            if let Some(seen) = self.seen_conns.get_mut(&conn.id) {
+                seen.upload = seen.upload.max(conn.upload);
+                seen.download = seen.download.max(conn.download);
+            } else {
+                self.overflow_baselines.insert(
+                    conn.id.clone(),
+                    OverflowBaseline {
+                        upload: conn.upload,
+                        download: conn.download,
+                        epoch: self.seen_gen,
+                    },
+                );
+            }
+        }
+    }
+
+    fn roll_day(&mut self, today: NaiveDate) {
+        if self.last_compacted_day == Some(today) {
+            return;
+        }
+        self.dirty |= compact_ledger(&mut self.ledger, today);
+        self.last_compacted_day = Some(today);
+        if let Some(active) = &mut self.active_session {
+            active.sync_app_headroom();
+        }
+        for seen in self.seen_conns.values_mut() {
+            seen.counted = false;
+        }
+        self.bump_past_version();
+    }
+
     fn bump_version(&mut self) {
         self.version = self.version.wrapping_add(1);
         self.cache = None;
@@ -888,6 +942,7 @@ impl TrafficTracker {
                 session: TrafficTotals::default(),
                 recent_owners: VecDeque::new(),
                 seen_conns: HashMap::new(),
+                overflow_baselines: HashMap::new(),
                 live_counts: HashMap::new(),
                 live_history: VecDeque::new(),
                 last_ingest_at: None,
@@ -933,10 +988,12 @@ impl TrafficTracker {
         built.as_ref().clone()
     }
 
-    pub(crate) fn app_detail(
+    fn app_detail(
         &self,
         target: TrafficAppTarget,
         range: TrafficRange,
+        session: Option<&SessionId>,
+        connections: Option<&[core_model::ConnectionRecord]>,
     ) -> TrafficAppDetailSnapshot {
         let today = Local::now().date_naive();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -980,36 +1037,43 @@ impl TrafficTracker {
             built
         };
         let mut out = base.as_ref().clone();
-        attach_live_summary(
-            &mut out,
-            &inner.live_counts,
-            &inner.live_history,
-            inner.last_ingest_at,
-        );
+        if inner
+            .active_session
+            .as_ref()
+            .is_some_and(|s| Some(&s.id) == session)
+        {
+            attach_live_summary(
+                &mut out,
+                &inner.live_counts,
+                &inner.live_history,
+                inner.last_ingest_at,
+            );
+            if let Some(conns) = connections {
+                let rates_stale = inner
+                    .last_ingest_at
+                    .is_none_or(|t| t.elapsed() > LIVE_STALE_AFTER);
+                attach_live_connections_inner(&mut out, conns, &inner.seen_conns, rates_stale);
+            }
+        } else if let Some(conns) = connections {
+            // A newly selected controller may not have a tracker sample yet.
+            attach_live_connections_inner(&mut out, conns, &HashMap::new(), true);
+        }
         out
     }
 
-    pub(crate) fn attach_live_connections(
+    fn ingest(
         &self,
-        snap: &mut TrafficAppDetailSnapshot,
-        conns: &[core_model::ConnectionRecord],
-    ) {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let rates_stale = inner
-            .last_ingest_at
-            .is_none_or(|t| t.elapsed() > LIVE_STALE_AFTER);
-        attach_live_connections_inner(snap, conns, &inner.seen_conns, rates_stale);
-    }
-
-    fn ingest(&self, session_id: &SessionId, snap: &TrafficConnectionsSample, probed: bool) -> bool {
+        session_id: &SessionId,
+        snap: &TrafficConnectionsSample,
+        probed: bool,
+    ) -> RouteResult<bool> {
         let local_now = Local::now();
         let today = local_now.date_naive();
         let local_hour = local_now.hour() as u8;
         let now = local_now.with_timezone(&Utc);
         let mono_now = Instant::now();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.last_sample = Some(mono_now);
-        ingest_at(
+        let changed = ingest_at(
             &mut inner,
             session_id,
             snap,
@@ -1020,7 +1084,9 @@ impl TrafficTracker {
                 now,
                 mono_now: Some(mono_now),
             },
-        )
+        )?;
+        inner.last_sample = Some(mono_now);
+        Ok(changed)
     }
 
     pub(crate) fn recent_owners(&self) -> Vec<OwnerSample> {
@@ -1039,7 +1105,9 @@ impl TrafficTracker {
 
     fn mark_idle(&self) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.roll_day(Local::now().date_naive());
         inner.seen_conns.clear();
+        inner.overflow_baselines.clear();
         inner.live_counts.clear();
         inner.live_history.clear();
         inner.last_ingest_at = None;
@@ -1079,17 +1147,19 @@ impl TrafficTracker {
 
     fn should_flush(&self) -> bool {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.dirty && inner.last_flush.elapsed() >= FLUSH_INTERVAL
+        inner.last_compacted_day != Some(Local::now().date_naive())
+            || (inner.dirty && inner.last_flush.elapsed() >= FLUSH_INTERVAL)
     }
 
-    fn fill_cached<T: ProcessSlot>(&self, items: &mut [T]) -> bool {
+    fn fill_cached<T: ProcessSlot>(&self, items: &mut [T], session: Option<&SessionId>) -> bool {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let matching = session.is_none() || inner.active_session.as_ref().map(|s| &s.id) == session;
         let mut needs_probe = false;
         for conn in items.iter_mut().take(MAX_SEEN_CONNS) {
             if conn.process_mut().is_some() {
                 continue;
             }
-            if let Some(seen) = inner.seen_conns.get(conn.conn_id()) {
+            if matching && let Some(seen) = inner.seen_conns.get(conn.conn_id()) {
                 if let Some(proc_name) = &seen.resolved_process {
                     *conn.process_mut() = Some(proc_name.clone());
                     continue;
@@ -1137,8 +1207,11 @@ impl TrafficTracker {
     }
 
     #[cfg(target_os = "macos")]
-    fn write_back_processes<T: ProcessSlot>(&self, items: &mut [T]) {
+    fn write_back_processes<T: ProcessSlot>(&self, items: &mut [T], session: Option<&SessionId>) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if session.is_some() && inner.active_session.as_ref().map(|s| &s.id) != session {
+            return;
+        }
         let mut counts_changed = false;
         for conn in items.iter_mut().take(MAX_SEEN_CONNS) {
             if let Some(seen) = inner.seen_conns.get_mut(conn.conn_id()) {
@@ -1183,7 +1256,8 @@ impl TrafficTracker {
 
     async fn flush_locked(&self, force: bool) -> RouteResult<()> {
         let snapshot = {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.roll_day(Local::now().date_naive());
             if !force && !inner.dirty {
                 return Ok(());
             }
@@ -1218,7 +1292,11 @@ impl TrafficTracker {
     }
 
     /// Commits zeroed ledger to disk BEFORE mutating in-memory state (Invariants T2 & T13).
-    async fn reset_locked(&self, range: TrafficRange) -> RouteResult<TrafficStatsSnapshot> {
+    async fn reset_locked(
+        &self,
+        range: TrafficRange,
+        baseline: Option<&TrafficConnectionsSample>,
+    ) -> RouteResult<TrafficStatsSnapshot> {
         let candidate = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             PersistedTrafficLedger {
@@ -1260,6 +1338,11 @@ impl TrafficTracker {
         // Reset per-connection counted flag so active connections register in the fresh epoch (T11).
         for seen in inner.seen_conns.values_mut() {
             seen.counted = false;
+        }
+        if let Some(sample) = baseline {
+            inner.sync_overflow(sample);
+        } else {
+            inner.overflow_baselines.clear();
         }
         inner.dirty = false;
         inner.last_flush = Instant::now();
@@ -1345,31 +1428,27 @@ fn ingest_at(
     snap: &TrafficConnectionsSample,
     probed_fallback: bool,
     clock: IngestClock,
-) -> bool {
+) -> RouteResult<bool> {
     let IngestClock {
         today,
         local_hour,
         now,
         mono_now,
     } = clock;
-    let day_changed = inner.last_compacted_day != Some(today);
+    inner.roll_day(today);
     let (mut active, resumed_cold) = match &inner.active_session {
         // Attached to this exact session in memory: reject out-of-order snapshots (T1).
         Some(cur) if cur.id == *session_id => {
             if snap.upload_total < cur.raw_up || snap.download_total < cur.raw_down {
-                return false;
+                return Err(stale_traffic());
             }
-            let mut next = cur.clone();
-            if day_changed {
-                next.sync_app_headroom();
-            }
-            (next, false)
+            (cur.clone(), false)
         }
         // Cold attach: only a `Verified` session may resume a persisted `last_session` (T4).
         _ => match (session_id, &inner.ledger.last_session) {
             (SessionId::Verified(key), Some(hw)) if hw.key == *key => {
                 if snap.upload_total < hw.upload_total || snap.download_total < hw.download_total {
-                    return false;
+                    return Err(stale_traffic());
                 }
                 let resumed = hw.upload_total > 0 || hw.download_total > 0;
                 inner.seen_conns.clear();
@@ -1406,21 +1485,12 @@ fn ingest_at(
         },
     };
 
-    if day_changed {
-        compact_ledger(&mut inner.ledger, today);
-        inner.last_compacted_day = Some(today);
-        // Reset per-connection counted flag on midnight rollover so long-lived connections register today (T11).
-        for seen in inner.seen_conns.values_mut() {
-            seen.counted = false;
-        }
-        inner.bump_past_version();
-    }
-
     let same_session = inner
         .active_session
         .as_ref()
         .is_some_and(|s| s.id == *session_id);
     if !same_session {
+        inner.overflow_baselines.clear();
         inner.recent_owners.clear();
         inner.live_history.clear();
         inner.last_ingest_at = None;
@@ -1452,6 +1522,9 @@ fn ingest_at(
     }
     inner.seen_gen = inner.seen_gen.wrapping_add(1);
     let epoch = inner.seen_gen;
+    if resumed_cold {
+        inner.sync_overflow(snap);
+    }
     let today_key = fmt_day(today, 0);
     let mut app_up_delta_sum: u64 = 0;
     let mut app_down_delta_sum: u64 = 0;
@@ -1536,15 +1609,17 @@ fn ingest_at(
             let resolved_process = incoming_proc.map(ToOwned::to_owned);
             let meta = ConnMeta::from_conn(conn, resolved_process.as_deref());
             let probed = resolved_process.is_some() || probed_fallback;
-            let has_bytes = !resumed_cold && (conn.upload > 0 || conn.download > 0);
-            let (up_bps, down_bps) = if has_bytes {
-                calc_rate(conn.upload, conn.download)
-            } else {
-                (0, 0)
-            };
+            let base = inner
+                .overflow_baselines
+                .remove(&conn.id)
+                .unwrap_or_default();
+            let du = conn.upload.saturating_sub(base.upload);
+            let dd = conn.download.saturating_sub(base.download);
+            let has_bytes = !resumed_cold && (du > 0 || dd > 0);
+            let (up_bps, down_bps) = if has_bytes { calc_rate(du, dd) } else { (0, 0) };
             let seen_ref = seen_conns.entry(conn.id.clone()).or_insert(SeenConnection {
-                upload: conn.upload,
-                download: conn.download,
+                upload: conn.upload.max(base.upload),
+                download: conn.download.max(base.download),
                 up_bps,
                 down_bps,
                 direct: conn.direct,
@@ -1557,7 +1632,7 @@ fn ingest_at(
             if !has_bytes {
                 continue;
             }
-            (conn.upload, conn.download, true, &*seen_ref)
+            (du, dd, true, &*seen_ref)
         };
 
         app_up_delta_sum = app_up_delta_sum.saturating_add(d_up);
@@ -1603,9 +1678,12 @@ fn ingest_at(
             seen.epoch = epoch;
             seen.up_bps = 0;
             seen.down_bps = 0;
+        } else if let Some(base) = inner.overflow_baselines.get_mut(&conn.id) {
+            base.epoch = epoch;
         }
     }
     inner.seen_conns.retain(|_, v| v.epoch == epoch);
+    inner.overflow_baselines.retain(|_, v| v.epoch == epoch);
     inner.rebuild_live_counts();
 
     // Z3-proven conservation transition (T1 & T3): acc' = max(acc, snap, app + app_delta).
@@ -1701,9 +1779,9 @@ fn ingest_at(
         }
         inner.dirty = true;
         inner.bump_version();
-        true
+        Ok(true)
     } else {
-        false
+        Ok(false)
     }
 }
 
@@ -2388,6 +2466,7 @@ fn finalize_app_detail(
         .collect();
 
     TrafficAppDetailSnapshot {
+        controller_id: None,
         target: past.target.clone(),
         range: past.range,
         ledger_revision,
@@ -2861,8 +2940,15 @@ impl Orchestrator {
         })
     }
 
-    async fn active_traffic_target(&self) -> Option<(SessionId, singbox_manager::ClashApiClient)> {
+    async fn active_traffic_target(&self) -> Option<(SessionId, ClashApiClient)> {
         let data = self.data.read().await;
+        self.traffic_target_for(&data)
+    }
+
+    fn traffic_target_for(
+        &self,
+        data: &crate::OrchestratorData,
+    ) -> Option<(SessionId, ClashApiClient)> {
         let client = data.proxy_client().ok()?;
         let id = match (&data.snapshot.tun, &data.snapshot.kernel) {
             (
@@ -2874,6 +2960,7 @@ impl Orchestrator {
                 _,
             ) => verified_tun_session(*pid, interface_name).unwrap_or_else(|| {
                 self.traffic.ephemeral_session_id(EphemeralKey::Tun {
+                    controller_id: client.controller_id().to_owned(),
                     pid: *pid,
                     interface_name: interface_name.clone(),
                 })
@@ -2888,12 +2975,29 @@ impl Orchestrator {
             }
             (_, KernelState::Running { started_at, .. }) => {
                 self.traffic.ephemeral_session_id(EphemeralKey::Kernel {
+                    controller_id: client.controller_id().to_owned(),
                     started_at_ms: started_at.timestamp_millis(),
                 })
             }
             _ => return None,
         };
         Some((id, client))
+    }
+
+    // Keep this read guard through the commit so a controller cannot detach between
+    // the post-fetch identity check and the mutation or response.
+    async fn verify_traffic_target(
+        &self,
+        expected: Option<(&SessionId, &ClashApiClient)>,
+    ) -> RouteResult<tokio::sync::RwLockReadGuard<'_, crate::OrchestratorData>> {
+        let data = self.data.read().await;
+        let current = self.traffic_target_for(&data);
+        if current.as_ref().map(|(s, c)| (s, c.controller_id()))
+            != expected.map(|(s, c)| (s, c.controller_id()))
+        {
+            return Err(stale_traffic());
+        }
+        Ok(data)
     }
 
     #[cfg(target_os = "macos")]
@@ -2912,11 +3016,17 @@ impl Orchestrator {
         snap: &mut ConnectionsSnapshot,
         write_back: bool,
     ) -> bool {
-        self.enrich_slice(&mut snap.connections, write_back).await
+        self.enrich_slice(&mut snap.connections, write_back, None)
+            .await
     }
 
-    async fn enrich_slice<T: ProcessSlot>(&self, items: &mut [T], write_back: bool) -> bool {
-        if !self.traffic.fill_cached(items) {
+    async fn enrich_slice<T: ProcessSlot>(
+        &self,
+        items: &mut [T],
+        write_back: bool,
+        session: Option<&SessionId>,
+    ) -> bool {
+        if !self.traffic.fill_cached(items, session) {
             return false;
         }
         #[cfg(target_os = "macos")]
@@ -2987,7 +3097,7 @@ impl Orchestrator {
                     }
                 }
                 if write_back {
-                    self.traffic.write_back_processes(items);
+                    self.traffic.write_back_processes(items, session);
                 }
             }
             true
@@ -3008,12 +3118,16 @@ impl Orchestrator {
     ) {
         if let Ok(Ok(mut snap)) = timeout(req_timeout, client.get_traffic_connections()).await {
             let probed = if enrich {
-                self.enrich_slice(&mut snap.connections, false).await
+                self.enrich_slice(&mut snap.connections, false, Some(session_id))
+                    .await
             } else {
-                self.traffic.fill_cached(&mut snap.connections);
+                self.traffic
+                    .fill_cached(&mut snap.connections, Some(session_id));
                 false
             };
-            self.traffic.ingest(session_id, &snap, probed);
+            if let Ok(_owner) = self.verify_traffic_target(Some((session_id, client))).await {
+                let _ = self.traffic.ingest(session_id, &snap, probed);
+            }
         }
     }
 
@@ -3066,39 +3180,45 @@ impl Orchestrator {
         range: TrafficRange,
         refresh: bool,
         include_connections: bool,
-    ) -> TrafficAppDetailSnapshot {
+        controller_id: Option<&str>,
+    ) -> RouteResult<TrafficAppDetailSnapshot> {
         let started_at = Instant::now();
         let need_live_fetch = include_connections && !matches!(target, TrafficAppTarget::Other);
         let need_refresh = refresh || self.traffic.needs_initial_sample();
-        let active_target = if need_refresh || need_live_fetch {
-            self.active_traffic_target().await
-        } else {
-            None
-        };
+        let active_target = self.active_traffic_target().await;
+        let expected = active_target.as_ref().map(|(s, c)| (s, c));
+        if expected.map(|(_, client)| client.controller_id()) != controller_id {
+            return Err(stale_traffic());
+        }
 
         let mut live_snap: Option<ConnectionsSnapshot> = None;
 
-        if need_live_fetch
-            && let Some((session_id, client)) = &active_target
-        {
+        if need_live_fetch && let Some((session_id, client)) = expected {
             // Single HTTP fetch for live view (+ optional coalesced refresh) instead of 2x /connections.
-            if let Ok(Ok(mut snap)) = timeout(POLL_TIMEOUT, client.get_connections()).await {
-                // Write back resolved processes so shared 3s scan budget never drops attribution (T12).
-                let probed = self.enrich_connections_processes(&mut snap, true).await;
-                if need_refresh {
-                    let _guard = self.traffic.op_mu.lock().await;
-                    if self.traffic.needs_initial_sample()
-                        || !self.traffic.sampled_since(started_at, REFRESH_COOLDOWN)
-                    {
-                        let projected = sample_from_connections(&snap);
-                        self.traffic.ingest(session_id, &projected, probed);
-                    }
-                }
-                live_snap = Some(snap);
+            let mut snap = timeout(POLL_TIMEOUT, client.get_connections())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .ok_or_else(unavailable_traffic)?;
+            let probed = self
+                .enrich_slice(&mut snap.connections, false, Some(session_id))
+                .await;
+            let _guard = self.traffic.op_mu.lock().await;
+            let _owner = self.verify_traffic_target(expected).await?;
+            if need_refresh
+                && (self.traffic.needs_initial_sample()
+                    || !self.traffic.sampled_since(started_at, REFRESH_COOLDOWN))
+            {
+                let projected = sample_from_connections(&snap);
+                self.traffic.ingest(session_id, &projected, probed)?;
             }
-        } else if need_refresh
-            && let Some((session_id, client)) = &active_target
-        {
+            #[cfg(target_os = "macos")]
+            if probed {
+                self.traffic
+                    .write_back_processes(&mut snap.connections, Some(session_id));
+            }
+            live_snap = Some(snap);
+        } else if need_refresh && let Some((session_id, client)) = expected {
             let _guard = self.traffic.op_mu.lock().await;
             if self.traffic.needs_initial_sample()
                 || !self.traffic.sampled_since(started_at, REFRESH_COOLDOWN)
@@ -3108,14 +3228,15 @@ impl Orchestrator {
             }
         }
 
-        let mut detail = self.traffic.app_detail(target, range);
-
-        if let Some(snap) = &live_snap {
-            self.traffic
-                .attach_live_connections(&mut detail, &snap.connections);
-        }
-
-        detail
+        let _owner = self.verify_traffic_target(expected).await?;
+        let mut detail = self.traffic.app_detail(
+            target,
+            range,
+            expected.map(|(session, _)| session),
+            live_snap.as_ref().map(|s| s.connections.as_slice()),
+        );
+        detail.controller_id = controller_id.map(str::to_owned);
+        Ok(detail)
     }
 
     pub fn traffic_bundle_paths(&self, apps: &[String]) -> HashMap<String, String> {
@@ -3128,10 +3249,31 @@ impl Orchestrator {
     ) -> RouteResult<TrafficStatsSnapshot> {
         let _guard = self.traffic.op_mu.lock().await;
         if let Some((session_id, client)) = self.active_traffic_target().await {
-            self.sample_locked(&session_id, &client, false, FAST_CAPTURE_TIMEOUT)
-                .await;
+            // Unlike best-effort teardown, a reset requires an accepted fresh baseline.
+            let mut snap = timeout(POLL_TIMEOUT, client.get_traffic_connections())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .ok_or_else(unavailable_traffic)?;
+            let _owner = self
+                .verify_traffic_target(Some((&session_id, &client)))
+                .await?;
+            self.traffic
+                .fill_cached(&mut snap.connections, Some(&session_id));
+            self.traffic.ingest(&session_id, &snap, false)?;
+            return self.traffic.reset_locked(range, Some(&snap)).await;
         }
-        self.traffic.reset_locked(range).await
+        let data = self.verify_traffic_target(None).await?;
+        if data.active_kernel.is_some()
+            || matches!(data.snapshot.kernel, KernelState::Running { .. })
+            || matches!(
+                data.snapshot.tun,
+                TunState::Active { .. } | TunState::Installing
+            )
+        {
+            return Err(unavailable_traffic());
+        }
+        self.traffic.reset_locked(range, None).await
     }
 }
 
@@ -3528,6 +3670,7 @@ mod tests {
             session: TrafficTotals::default(),
             recent_owners: VecDeque::new(),
             seen_conns: HashMap::new(),
+            overflow_baselines: HashMap::new(),
             live_counts: HashMap::new(),
             live_history: VecDeque::new(),
             last_ingest_at: None,
@@ -3569,6 +3712,7 @@ mod tests {
                 mono_now: None,
             },
         )
+        .unwrap_or(false)
     }
 
     #[test]
@@ -4060,7 +4204,7 @@ mod tests {
                 1500,
             )],
         };
-        tracker.ingest(&sid, &snap, false);
+        tracker.ingest(&sid, &snap, false).unwrap();
         {
             let _g = tracker.op_mu.lock().await;
             tracker.flush_locked(true).await.unwrap();
@@ -4070,7 +4214,12 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         {
             let _g = tracker.op_mu.lock().await;
-            assert!(tracker.reset_locked(TrafficRange::Today).await.is_err());
+            assert!(
+                tracker
+                    .reset_locked(TrafficRange::Today, Some(&snap))
+                    .await
+                    .is_err()
+            );
         }
         assert_eq!(
             tracker.snapshot(TrafficRange::All).lifetime,
@@ -4083,10 +4232,13 @@ mod tests {
         std::fs::remove_dir(&path).unwrap();
         {
             let _g = tracker.op_mu.lock().await;
-            let cleared = tracker.reset_locked(TrafficRange::Today).await.unwrap();
+            let cleared = tracker
+                .reset_locked(TrafficRange::Today, Some(&snap))
+                .await
+                .unwrap();
             assert_eq!(cleared.lifetime, TrafficTotals::default());
         }
-        assert!(!tracker.ingest(&sid, &snap, false));
+        assert!(!tracker.ingest(&sid, &snap, false).unwrap());
         // Even if c1 reports +50 bytes while upload_total stays at 1000, post-reset total must be 50 (T3).
         let after = TrafficConnectionsSample {
             upload_total: 1000,
@@ -4099,8 +4251,273 @@ mod tests {
                 1500,
             )],
         };
-        assert!(tracker.ingest(&sid, &after, false));
+        assert!(tracker.ingest(&sid, &after, false).unwrap());
         assert_eq!(tracker.snapshot(TrafficRange::Today).today.upload, 50);
+    }
+
+    #[tokio::test]
+    async fn review_reset_captures_connections_beyond_the_scan_window() {
+        let sid = SessionId::Verified("kernel:fixture".into());
+        let sample = |uploaded: u64, front: bool| {
+            let mut connections = (0..MAX_SEEN_CONNS)
+                .map(|i| make_conn(&format!("f{i}"), None, false, 0, 0))
+                .collect::<Vec<_>>();
+            let conn = make_conn("target", Some("/usr/bin/demo"), false, uploaded, 0);
+            connections.insert(if front { 0 } else { MAX_SEEN_CONNS }, conn);
+            TrafficConnectionsSample {
+                upload_total: uploaded,
+                download_total: 0,
+                connections,
+            }
+        };
+        for (previously_tracked, restart) in [(true, false), (false, false), (true, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("traffic-stats.json");
+            let tracker = TrafficTracker::open(path.clone(), true);
+            tracker
+                .ingest(&sid, &sample(100, previously_tracked), false)
+                .unwrap();
+            let baseline = sample(150, false);
+            tracker.ingest(&sid, &baseline, false).unwrap();
+            tracker
+                .reset_locked(TrafficRange::Today, Some(&baseline))
+                .await
+                .unwrap();
+            let tracker = if restart {
+                drop(tracker);
+                let reopened = TrafficTracker::open(path.clone(), true);
+                // The first sample of a verified, resumed session is still over the limit.
+                assert!(!reopened.ingest(&sid, &baseline, false).unwrap());
+                reopened
+            } else {
+                tracker
+            };
+            for (uploaded, expected) in [(150, 0), (160, 10)] {
+                tracker
+                    .ingest(&sid, &sample(uploaded, true), false)
+                    .unwrap();
+                tracker.flush_locked(false).await.unwrap();
+                let reopened = TrafficTracker::open(path.clone(), true);
+                for view in [&tracker, &reopened] {
+                    assert_demo_traffic(view, expected);
+                }
+            }
+        }
+    }
+
+    fn assert_demo_traffic(tracker: &TrafficTracker, expected: u64) {
+        let stats = tracker.snapshot(TrafficRange::Today);
+        assert_eq!(stats.today.upload, expected);
+        assert_eq!(stats.lifetime.upload, expected);
+        assert_eq!(stats.apps.iter().map(|a| a.upload).sum::<u64>(), expected);
+        assert_eq!(
+            stats
+                .apps
+                .iter()
+                .find(|a| a.kind == TrafficAppKind::App("demo".into()))
+                .map_or(0, |a| a.upload),
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn review_rollover_persists_retention_without_new_bytes() {
+        let today = Local::now().date_naive();
+        let expired = fmt_day(today, 30);
+        let sid = SessionId::Verified("kernel:fixture".into());
+        let sample = TrafficConnectionsSample {
+            upload_total: 123,
+            download_total: 0,
+            connections: vec![make_conn("target", Some("/usr/bin/demo"), false, 123, 0)],
+        };
+        for trigger in ["sample", "idle", "exit"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("traffic-stats.json");
+            let tracker = TrafficTracker::open(path.clone(), true);
+            {
+                let mut inner = tracker.inner.lock().unwrap();
+                ingest_test(
+                    &mut inner,
+                    &sid,
+                    &sample,
+                    false,
+                    today - chrono::Duration::days(30),
+                    12,
+                    Utc::now(),
+                );
+                inner.roll_day(today - chrono::Duration::days(1));
+                vault::save_json_atomic(&path, &inner.ledger).unwrap();
+                inner.dirty = false;
+            }
+            assert!(std::fs::read_to_string(&path).unwrap().contains("demo"));
+            assert!(tracker.should_flush());
+            match trigger {
+                "sample" => assert!(!tracker.ingest(&sid, &sample, false).unwrap()),
+                "idle" => {
+                    assert!(tracker.mark_idle());
+                    let saved = dir.path().join("saved");
+                    std::fs::rename(&path, &saved).unwrap();
+                    std::fs::create_dir(&path).unwrap();
+                    assert!(tracker.flush_locked(false).await.is_err());
+                    std::fs::remove_dir(&path).unwrap();
+                    std::fs::rename(saved, &path).unwrap();
+                    assert!(tracker.mark_idle(), "failed flush must remain retryable");
+                }
+                "exit" => {} // No tick between midnight and the exit flush.
+                _ => unreachable!(),
+            }
+            tracker.flush_locked(false).await.unwrap();
+            let on_disk: PersistedTrafficLedger = vault::load_json_or_default(&path).unwrap();
+            assert!(!on_disk.daily.contains_key(&expired));
+            assert!(!std::fs::read_to_string(path).unwrap().contains("demo"));
+            assert_eq!(on_disk.lifetime.upload, 0);
+        }
+    }
+
+    async fn attach_fixture_controller(
+        app: &Orchestrator,
+        listener: Option<&tokio::net::TcpListener>,
+    ) {
+        let mut data = app.data.write().await;
+        data.snapshot.tun = TunState::Active {
+            pid: None,
+            interface_name: "fixture".into(),
+            provider: "test".into(),
+            stack: "mixed".into(),
+            mixed_port: Some(7890),
+            profile_id: None,
+        };
+        data.snapshot.tun_issue = None;
+        data.exit.tun_client = listener
+            .map(|l| ClashApiClient::new(&l.local_addr().unwrap().to_string(), "fixture").unwrap());
+        app.publish_locked(&mut data);
+    }
+
+    async fn reply_to_traffic(
+        listener: &tokio::net::TcpListener,
+        replace: Option<&Orchestrator>,
+        body: &str,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut socket, _) = timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut buf = [0; 1024];
+        assert!(socket.read(&mut buf).await.unwrap() > 0);
+        if let Some(app) = replace {
+            // Same port, PID and interface, different controller.
+            attach_fixture_controller(app, Some(listener)).await;
+        }
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn review_reset_refuses_unavailable_active_controller() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = vault::VaultPaths::from_root(dir.path().to_owned()).unwrap();
+        let app = Orchestrator::open_with_paths(paths).unwrap();
+        attach_fixture_controller(&app, None).await;
+        let err = app
+            .reset_traffic_stats(TrafficRange::Today)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code.as_deref(), Some("traffic_unavailable"));
+    }
+
+    #[tokio::test]
+    async fn review_reset_requires_fresh_accepted_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = vault::VaultPaths::from_root(dir.path().to_owned()).unwrap();
+        let app = Orchestrator::open_with_paths(paths).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        attach_fixture_controller(&app, Some(&listener)).await;
+        let (sid, _) = app.active_traffic_target().await.unwrap();
+        let sample = |up| TrafficConnectionsSample {
+            upload_total: up,
+            download_total: 0,
+            connections: vec![make_conn("demo", Some("/usr/bin/demo"), false, up, 0)],
+        };
+        app.traffic.ingest(&sid, &sample(100), false).unwrap();
+        app.traffic.flush_locked(false).await.unwrap();
+        let reset = || app.reset_traffic_stats(TrafficRange::Today);
+        // Keep the HTTP socket open but never reply. A stale counter must also fail.
+        let (result, _socket) =
+            tokio::join!(reset(), timeout(Duration::from_secs(3), listener.accept()));
+        assert_eq!(
+            result.unwrap_err().code.as_deref(),
+            Some("traffic_unavailable")
+        );
+        let (result, ()) = tokio::join!(
+            reset(),
+            reply_to_traffic(&listener, None, r#"{"uploadTotal":90}"#)
+        );
+        assert_eq!(result.unwrap_err().code.as_deref(), Some("traffic_stale"));
+        assert_demo_traffic(&app.traffic, 100);
+        assert_demo_traffic(&TrafficTracker::open(app.traffic.path.clone(), false), 100);
+        let body = r#"{"uploadTotal":150,"downloadTotal":0,"connections":[{"id":"demo","upload":150,"metadata":{"processPath":"/usr/bin/demo"}}]}"#;
+        let (result, ()) = tokio::join!(reset(), reply_to_traffic(&listener, None, body));
+        assert_eq!(result.unwrap().lifetime.upload, 0);
+        for (up, expected) in [(150, 0), (160, 10)] {
+            app.traffic.ingest(&sid, &sample(up), false).unwrap();
+            app.traffic.flush_locked(false).await.unwrap();
+            assert_demo_traffic(&app.traffic, expected);
+            assert_demo_traffic(
+                &TrafficTracker::open(app.traffic.path.clone(), false),
+                expected,
+            );
+        }
+        let (result, ()) = tokio::join!(reset(), reply_to_traffic(&listener, Some(&app), body));
+        assert_eq!(result.unwrap_err().code.as_deref(), Some("traffic_stale"));
+        assert_demo_traffic(&app.traffic, 10);
+    }
+
+    #[tokio::test]
+    async fn review_detail_rejects_detached_controller_and_distinguishes_empty_from_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = vault::VaultPaths::from_root(dir.path().to_owned()).unwrap();
+        let app = Orchestrator::open_with_paths(paths).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        attach_fixture_controller(&app, Some(&listener)).await;
+        let (_, a) = app.active_traffic_target().await.unwrap();
+        let detail = |id| {
+            app.get_traffic_app_detail(
+                TrafficAppTarget::System,
+                TrafficRange::Today,
+                true,
+                true,
+                Some(id),
+            )
+        };
+        let body = r#"{"uploadTotal":42,"connections":[{"id":"old","upload":42,"metadata":{"host":"old.example"}}]}"#;
+        let (result, ()) = tokio::join!(
+            detail(a.controller_id()),
+            reply_to_traffic(&listener, Some(&app), body)
+        );
+        assert_eq!(result.unwrap_err().code.as_deref(), Some("traffic_stale"));
+        assert!(app.traffic.needs_initial_sample());
+        assert_eq!(app.traffic.snapshot(TrafficRange::Today).today.upload, 0);
+        let (_, b) = app.active_traffic_target().await.unwrap();
+        let (result, ()) = tokio::join!(
+            detail(b.controller_id()),
+            reply_to_traffic(&listener, None, "bad json")
+        );
+        assert_eq!(
+            result.unwrap_err().code.as_deref(),
+            Some("traffic_unavailable")
+        );
+        let empty = r#"{"uploadTotal":0,"downloadTotal":0,"connections":[]}"#;
+        let (result, ()) = tokio::join!(
+            detail(b.controller_id()),
+            reply_to_traffic(&listener, None, empty)
+        );
+        let detail = result.unwrap();
+        assert_eq!(detail.controller_id.as_deref(), Some(b.controller_id()));
+        assert!(detail.active_connections.is_empty());
     }
 
     #[test]
@@ -4127,6 +4544,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let tracker = TrafficTracker::open(dir.path().join("traffic-stats.json"), true);
         let key = EphemeralKey::Tun {
+            controller_id: "fixture".into(),
             pid: None,
             interface_name: "utun9".into(),
         };
@@ -4144,8 +4562,8 @@ mod tests {
             download_total: 2_500,
             connections: vec![],
         };
-        assert!(tracker.ingest(&sid1, &s1, false));
-        assert!(tracker.ingest(&sid2, &s2, false));
+        assert!(tracker.ingest(&sid1, &s1, false).unwrap());
+        assert!(tracker.ingest(&sid2, &s2, false).unwrap());
         assert_eq!(
             tracker.snapshot(TrafficRange::All).lifetime,
             TrafficTotals {
@@ -4455,15 +4873,35 @@ mod tests {
             let mut inner = tracker.inner.lock().unwrap();
             assert!(ingest_test(&mut inner, &sid, &snap1, true, today, 10, t0));
         }
-        let d_alpha = tracker.app_detail(TrafficAppTarget::App("Alpha".into()), TrafficRange::Today);
-        let d_beta = tracker.app_detail(TrafficAppTarget::App("Beta".into()), TrafficRange::Today);
-        let d_sys = tracker.app_detail(TrafficAppTarget::System, TrafficRange::Today);
+        let d_alpha = tracker.app_detail(
+            TrafficAppTarget::App("Alpha".into()),
+            TrafficRange::Today,
+            Some(&sid),
+            None,
+        );
+        let d_beta = tracker.app_detail(
+            TrafficAppTarget::App("Beta".into()),
+            TrafficRange::Today,
+            Some(&sid),
+            None,
+        );
+        let d_sys = tracker.app_detail(
+            TrafficAppTarget::System,
+            TrafficRange::Today,
+            Some(&sid),
+            None,
+        );
         assert_eq!(d_alpha.rank, Some(1));
         assert_eq!(d_beta.rank, Some(2));
         assert_eq!(d_sys.rank, Some(3));
 
         // Second call hits cache with identical historical base & still reflects live counts.
-        let d_sys_cached = tracker.app_detail(TrafficAppTarget::System, TrafficRange::Today);
+        let d_sys_cached = tracker.app_detail(
+            TrafficAppTarget::System,
+            TrafficRange::Today,
+            Some(&sid),
+            None,
+        );
         assert_eq!(d_sys_cached, d_sys);
         assert_eq!(d_sys_cached.live_count, 1);
         assert_eq!(d_sys_cached.live_proxy_count, 1);
@@ -4482,7 +4920,12 @@ mod tests {
             let mut inner = tracker.inner.lock().unwrap();
             assert!(ingest_test(&mut inner, &sid, &snap2, true, today, 10, t0 + chrono::Duration::seconds(3)));
         }
-        let d_beta_after = tracker.app_detail(TrafficAppTarget::App("Beta".into()), TrafficRange::Today);
+        let d_beta_after = tracker.app_detail(
+            TrafficAppTarget::App("Beta".into()),
+            TrafficRange::Today,
+            Some(&sid),
+            None,
+        );
         assert_eq!(d_beta_after.download, 4_000);
         assert_eq!(d_beta_after.rank, Some(1));
         assert_eq!(d_beta_after.live_down_bps, 1_000);
@@ -4566,18 +5009,21 @@ mod tests {
                 3_000,
             )],
         };
-        assert!(ingest_at(
-            &mut inner,
-            &sid,
-            &s1,
-            true,
-            IngestClock {
-                today: d,
-                local_hour: 14,
-                now: w0,
-                mono_now: Some(t0),
-            }
-        ));
+        assert!(
+            ingest_at(
+                &mut inner,
+                &sid,
+                &s1,
+                true,
+                IngestClock {
+                    today: d,
+                    local_hour: 14,
+                    now: w0,
+                    mono_now: Some(t0),
+                }
+            )
+            .unwrap()
+        );
 
         // Tick 2 (2s later): Safari +2_000 down, +1_000 unattributed -> Safari 1_000 B/s, System 500 B/s.
         let s2 = TrafficConnectionsSample {
@@ -4591,18 +5037,21 @@ mod tests {
                 5_000,
             )],
         };
-        assert!(ingest_at(
-            &mut inner,
-            &sid,
-            &s2,
-            true,
-            IngestClock {
-                today: d,
-                local_hour: 14,
-                now: w0 + chrono::Duration::seconds(2),
-                mono_now: Some(t0 + Duration::from_secs(2)),
-            }
-        ));
+        assert!(
+            ingest_at(
+                &mut inner,
+                &sid,
+                &s2,
+                true,
+                IngestClock {
+                    today: d,
+                    local_hour: 14,
+                    now: w0 + chrono::Duration::seconds(2),
+                    mono_now: Some(t0 + Duration::from_secs(2)),
+                }
+            )
+            .unwrap()
+        );
 
         let sys_detail = build_app_detail(
             &inner.ledger,

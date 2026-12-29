@@ -86,6 +86,7 @@ export type ChainPreview = {
   draft: { landing: string; transit: string } | null;
   recovery: {
     profile: string; profile_name?: string; group: string; landing: string; previous: string; expected: string; current: string | null;
+    previous_global?: string | null; current_global?: string | null;
     state: "before" | "after" | "changed";
   } | null;
 };

@@ -59,7 +59,18 @@ pub(super) fn install(doc: &mut Value, injected: &[(String, ProvenanceOrigin)]) 
     else {
         return;
     };
-    if sets.iter().any(|item| item["tag"] == TAG) {
+    // A user-owned source may already have a confirmed local revision.
+    // Keep its tag, download path and unique URL identity intact.
+    if sets.iter().any(|item| {
+        item["tag"] == TAG
+            || item["url"].as_str().is_some_and(|url| {
+                url == URL
+                    || (url.contains("{tag}")
+                        && item["tag"]
+                            .as_str()
+                            .is_some_and(|tag| url.replace("{tag}", tag) == URL))
+            })
+    }) {
         return;
     }
     sets.push(json!({"tag":TAG,"type":"remote","format":"binary","url":URL,"http_client":{"detour":detour}}));
@@ -91,6 +102,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn standalone_exports_keep_local_filters_and_explicit_user_sources() {
+        let local = "proxies:\n  - {name: demo, type: socks5, server: 127.0.0.1, port: 9001}\nrules:\n  - MATCH,demo\n";
+        let kind = SourceKind::ClashYaml;
+        let export = compile_standalone(local, kind).unwrap();
+        assert!(!export.compiled_pretty.contains(TAG));
+        assert!(export.compiled_pretty.contains("doubleclick.net"));
+        assert!(
+            export.compiled_json["route"]["rule_set"]
+                .as_array()
+                .is_none_or(|sets| sets.iter().all(|s| s["type"] != "remote"))
+        );
+        let desktop =
+            compile_profile("p", local, kind, &[], &AppSettings::default(), None, None).unwrap();
+        assert!(desktop.compiled_pretty.contains(TAG));
+
+        let custom = json!({"type":"remote","tag":"custom","url":"https://example.invalid/user.srs","format":"binary"});
+        let doc = json!({"outbounds":[{"tag":"D","type":"direct"}],"route":{"rule_set":[custom]}});
+        let out = compile_standalone(&doc.to_string(), SourceKind::SingBoxJson).unwrap();
+        assert_eq!(out.compiled_json["route"]["rule_set"], json!([custom]));
+    }
+
+    #[test]
     fn automatic_download_never_adds_a_direct_or_mixed_exit() {
         let mut doc = json!({
             "route":{"rules":[]},
@@ -114,6 +147,12 @@ mod tests {
         assert_eq!(doc, malformed);
 
         doc["dns"] = json!({"servers":[{"detour":"p"}]});
+        let mut owned = doc.clone();
+        owned["route"]["rule_set"] = json!([{"tag":"geosite-category-ads-all",
+            "type":"remote","url":URL.replace("geosite-category-ads-all", "{tag}")}]);
+        let expected = owned.clone();
+        install(&mut owned, &injected);
+        assert_eq!(owned, expected);
         install(&mut doc, &injected);
         install(&mut doc, &injected);
         assert_eq!(doc["route"]["rule_set"].as_array().unwrap().len(), 1);

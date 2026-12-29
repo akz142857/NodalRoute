@@ -269,10 +269,13 @@ async fn preview_compile(
 }
 
 #[tauri::command]
-async fn get_profile_raw(state: State<'_, AppState>, profile_id: String) -> CmdResult<String> {
+async fn get_profile_raw(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> CmdResult<orchestrator::ProfileSource> {
     state
         .orch
-        .get_profile_raw(&profile_id)
+        .profile_source(&profile_id)
         .await
         .map_err(Into::into)
 }
@@ -282,10 +285,11 @@ async fn save_profile_raw(
     state: State<'_, AppState>,
     profile_id: String,
     raw_content: String,
+    expected_version: String,
 ) -> CmdResult<ProfileMeta> {
     state
         .orch
-        .save_profile_raw(&profile_id, raw_content)
+        .save_profile_raw(&profile_id, raw_content, &expected_version)
         .await
         .map_err(Into::into)
 }
@@ -605,19 +609,22 @@ async fn get_traffic_app_detail(
     range: Option<TrafficRange>,
     refresh: Option<bool>,
     include_connections: Option<bool>,
+    controller_id: Option<String>,
 ) -> CmdResult<TrafficAppDetailSnapshot> {
     if let Err(msg) = target.validate() {
         return Err(core_model::RouteError::new(core_model::FailureStage::SchemaGuard, msg).into());
     }
-    Ok(state
+    state
         .orch
         .get_traffic_app_detail(
             target,
             range.unwrap_or_default(),
             refresh.unwrap_or(false),
             include_connections.unwrap_or(false),
+            controller_id.as_deref(),
         )
-        .await)
+        .await
+        .map_err(Into::into)
 }
 
 #[tauri::command]
